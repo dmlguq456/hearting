@@ -939,20 +939,28 @@ def _classify_agent_processes(meta, resources, *, terminal=False):
 def identity_unobservable(meta):
     """True once an open row's identity can never be had from this observer.
 
-    The row names a namespace-local PID recorded from another PID namespace,
-    that namespace is readable here and differs, no host mapping gives an
-    authoritative identity, and a complete tag walk found nothing it could
-    attribute (``observer-namespace-mismatch``). That is a fact about where
-    this observer stands, not a read that may succeed next time: a procfs read
-    failure, a visible tagged process, or any identity keeps the ordinary
-    answer. Nothing is signalled on the strength of this answer.
+    The row names a namespace-local PID recorded from another PID namespace, no
+    host mapping gives an authoritative identity, every PID namespace the row
+    recorded has left the host (``namespace_gone``: nothing the attempt started
+    can be running anywhere, so an environment denied here cannot be its
+    descendant's), and a fresh, complete tag walk attributed nothing
+    (``observer-namespace-mismatch``). That is an exact fact, not a read that
+    may succeed next time: a recorded namespace still present (the child may
+    share this observer's PID space with an environment it denies for now), an
+    unverifiable namespace walk, a procfs read failure, a visible tagged
+    process, or any identity keeps the ordinary answer. Nothing is signalled on
+    the strength of this answer.
     """
     if DC.authoritative_process_identities(meta):
         return False
     current, recorded = DC.process_namespace_identity(), meta.get("pid_observer_ns", "")
     if not current or not recorded or current == recorded or meta.get("pid_scope") != "namespace-local":
         return False
-    probe = DC.attempt_tagged_descendants(meta)
+    if DC.namespace_gone(meta) != "extinct":
+        return False
+    # A caller's shared snapshot may predate a process born meanwhile.
+    with DC.process_table_scan_scope(fresh=True):
+        probe = DC.attempt_tagged_descendants(meta)
     return probe.state == "unverifiable" and probe.reason == "observer-namespace-mismatch"
 
 

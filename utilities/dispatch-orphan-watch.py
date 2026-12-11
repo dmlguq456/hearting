@@ -365,6 +365,9 @@ def _park_unobservable_close(args, result) -> bool:
     Asking again only repeats the same answer, so the watch stops. Nothing is
     signalled or changed; the reason goes to the existing parent notice
     (`process-unverifiable`, which grants no action) and to this watch's log.
+    The notice is what lets the watch end: while it cannot be recorded, the
+    watch keeps its ordinary pass and records it on a later one, as a recovery
+    notice is retried.
     """
     import route_parent_close
     if not route_parent_close.unobservable_pending(result):
@@ -373,9 +376,12 @@ def _park_unobservable_close(args, result) -> bool:
     try:
         from dispatch_supervision import materialize
         materialize(Path(args.jobs), {args.attempt_id, *children}, reason="process-unverifiable")
-    except Exception as exc:  # noqa: BLE001 -- the log line below still names the reason
-        print(f"orphan-close-notice-unrecorded attempt_id={args.attempt_id} reason={exc}",
-              file=sys.stderr, flush=True)
+    except Exception as exc:  # noqa: BLE001 -- named once, then retried on the next pass
+        if not getattr(args, "close_notice_failed", False):
+            print(f"orphan-close-notice-unrecorded attempt_id={args.attempt_id} reason={exc}",
+                  file=sys.stderr, flush=True)
+            args.close_notice_failed = True
+        return False
     print(f"orphan-close-unobservable attempt_id={args.attempt_id} "
           f"children={','.join(children)} reason=identity-unconfirmable-from-this-namespace",
           file=sys.stderr, flush=True)

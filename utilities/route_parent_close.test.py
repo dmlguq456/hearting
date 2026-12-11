@@ -289,7 +289,7 @@ class ParentCloseTest(unittest.TestCase):
     def terminal_fail_stage(self, *, parent="att-owner", name="att-terminal-fail",
                             status="done", foreground=True, cleanup=True,
                             invalid_foreground=False, cleanup_overrides=None,
-                            cleanup_digest=None):
+                            cleanup_digest=None, pid_ns=None):
         import base64
 
         attempt_id = self.aid(name)
@@ -297,7 +297,7 @@ class ParentCloseTest(unittest.TestCase):
         metadata = {
             "registered_worker": "1", "launch_claimed": "1", "launch_started": "1",
             "pid_scope": "namespace-local", "pid": "99999996", "pid_start": "123456",
-            "pgid": "99999996", "pid_ns": external_namespace,
+            "pgid": "99999996", "pid_ns": pid_ns or external_namespace,
             "pid_observer_ns": external_namespace,
             "route_node": self.route["nodes"][0]["id"],
             "failure_class": "fail", "note": "worker-failed",
@@ -384,6 +384,30 @@ class ParentCloseTest(unittest.TestCase):
         fields, current = CLOSE._rows(self.jobs)[child["attempt_id"]]
         self.assertEqual(fields[1], "open")
         self.assertNotIn("parent_close_settled", current)
+
+    def test_open_child_in_this_pid_space_with_a_denied_environment_is_not_marked(self):
+        # Review of 816d8d799: the recorder stood outside, but the child runs in this
+        # observer's PID space and denies its environment for now (not dumpable; an exec
+        # can make it readable again). Its namespace is present, not gone: keep watching.
+        self.row("att-owner")
+        child = self.terminal_fail_stage(status="open", name="att-open-same-space", foreground=False,
+                                         cleanup=False, pid_ns=DC.process_namespace_identity())
+        hidden = subprocess.Popen(
+            [sys.executable, "-c", "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); "
+             "print('ready', flush=True); time.sleep(60)"],
+            env={**os.environ, "AGENT_DISPATCH_ATTEMPT_ID": child["attempt_id"]},
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(hidden.stdout.close)
+        self.addCleanup(hidden.wait)
+        self.addCleanup(hidden.kill)
+        self.assertEqual(hidden.stdout.readline().strip(), "ready")
+        self.assertEqual(DC.namespace_gone(child), "present")
+        self.assertFalse(CLOSE.identity_unobservable(child))
+        with mock.patch.object(CLOSE, "_signal") as signalled:
+            result = self.close()
+        self.assertIn(child["attempt_id"], result.get("pending_attempts", []), result)
+        self.assertNotIn("unobservable_attempts", result)
+        signalled.assert_not_called()
 
     def test_open_child_with_a_transient_read_failure_is_not_marked(self):
         self.row("att-owner")  # the owner is already gone; only the child can remain

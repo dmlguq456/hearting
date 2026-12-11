@@ -2,6 +2,7 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import io
 import json
 import subprocess
 import sys
@@ -434,6 +435,23 @@ class UnobservableCloseWatchTest(unittest.TestCase):
         slept.assert_not_called()
         self.assertTrue(args.close_parked)
         notice.assert_called_once_with(self.jobs, {"att-idle", "att-child"}, reason="process-unverifiable")
+
+    def test_a_notice_that_cannot_be_recorded_keeps_the_watch(self):
+        # The notice is what lets the watch end; a failed one is named once and retried.
+        args = self.args()
+        parked = [dict(self.PARKED), dict(self.PARKED), {"state": "cancelled"}]
+        with mock.patch.object(self.watch, "process_start", return_value="1"), \
+             mock.patch.object(self.watch.time, "sleep") as slept, \
+             mock.patch.object(self.watch, "follow_installed_release"), \
+             mock.patch("route_parent_close.recover_attempt", side_effect=parked) as recover, \
+             mock.patch("dispatch_supervision.materialize", side_effect=OSError("unbound")) as notice, \
+             mock.patch.object(self.watch, "_remove_supervisor_state"), \
+             mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            code = self.watch.watch(args)
+        self.assertEqual(code, 0)
+        self.assertEqual((recover.call_count, notice.call_count, slept.call_count), (3, 2, 2))
+        self.assertFalse(getattr(args, "close_parked", False))
+        self.assertEqual(err.getvalue().count("orphan-close-notice-unrecorded"), 1)
 
     def test_transient_or_mixed_pending_is_judged_again(self):
         for result in ({"state": "termination-pending", "pending_attempts": ["att-child"]},
