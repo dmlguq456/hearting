@@ -1879,7 +1879,10 @@ def node_inputs_prompt(route, node_id, output_dir) -> str:
     return ("Inputs from this cycle: " + ", ".join(rows) + "\n") if rows else ""
 
 
-def qa_primary_items_sidecar(route, node_id, primary_report):
+_PLAN_NOT_READ = object()
+
+
+def qa_primary_items_sidecar(route, node_id, primary_report, *, plan=_PLAN_NOT_READ):
     """The exact required done-when sidecar for a bound QA primary report."""
     if not primary_report:
         return ""
@@ -1888,7 +1891,8 @@ def qa_primary_items_sidecar(route, node_id, primary_report):
     if not str(node.get("unit") or "").startswith("qa/"):
         return ""
     import route_plan as RP
-    plan = RP.leg_plan(route)
+    if plan is _PLAN_NOT_READ:
+        plan = RP.leg_plan(route)
     if not ((plan or {}).get("leg") or {}).get("done_when"):
         return ""
     primary = Path(primary_report)
@@ -2465,7 +2469,7 @@ def plan_leg_prompt(route, node_id=None, primary_report=None) -> str:
                 "on your assignment and the checks your environment can run. A listed check it cannot "
                 f"run is handed over to {_named(verification_receivers(route, node_id))}, "
                 "not left unfinished:\n" + "\n".join(lines) + "\n\n")
-    sidecar = qa_primary_items_sidecar(route, node_id, primary_report)
+    sidecar = qa_primary_items_sidecar(route, node_id, primary_report, plan=plan)
     if sidecar:
         lines.append(
             f"Record each done-when item in the required primary sidecar `{sidecar}`: "

@@ -1454,7 +1454,7 @@ def _interview_questions(rows):
         return {"id": qid, "topic": "", "question": "", "kind": kind, "options": options,
                 "recommended": 0, "why": ""}
     option = {"label": "", "means": ""}
-    if len(valid) == 1 or RP.proposals_equal(rows):
+    if len(valid) == 1 or RP.same_start_meaning(rows):
         choice = blank(FI.ROUTE_QUESTION_ID, "yes-no", [{**option, FI.PROPOSAL_MARK: valid[0]["node"]}, dict(option)])
     else:
         choice = blank(FI.ROUTE_QUESTION_ID, "choice", [{**option, FI.PROPOSAL_MARK: row["node"]} for row in valid])
@@ -1493,7 +1493,7 @@ def _automatic_direction(route, rows, output):
     if os.environ.get("AGENT_DISPATCH_REGISTERED_WORKER") == "1":
         return None
     single = len(rows) == 1 and rows[0]["proposal"] is not None
-    if not (single or RP.proposals_equal(rows)) or any(_start_approval_keys(row) for row in rows):
+    if not (single or RP.same_start_meaning(rows)) or any(_start_approval_keys(row) for row in rows):
         return None
     if any(row.get("repository_preparation") or not _harmless_read_notes(row) for row in rows):
         return None   # a part the compile cut or left out is a difference only the person can see
@@ -1665,6 +1665,36 @@ def _with_name_warnings(route, question, step):
     return {**step, **extra, "next_step": step.get("next_step", "") + note}
 
 
+def _selected_proposal_row(rows, interview, label, proposal):
+    """Resolve a recorded option to a verified source, without treating a graph as identity."""
+    field = interview.get("route_proposals") or {}
+    question = next((q for q in interview.get("questions") or []
+                     if q.get("id") == field.get("question")), {})
+    option = next((o for o in question.get("options") or [] if o.get("label") == label), {})
+    marked = option.get("proposal")
+    valid = [row for row in rows if row.get("proposal") is not None]
+    matches = [row for row in valid if RP.same_proposal(row["proposal"], proposal,
+                                                        resolved=row["facts"]["legs"])]
+    if marked is not None:
+        return next((row for row in matches if row["node"] == marked
+                     and row["proposal"].get("execution_scope", "complete") ==
+                     proposal.get("execution_scope", "complete")), None)
+    # Old hand-written cards can omit plan fields. Prefer a complete exact copy;
+    # otherwise only an unambiguous source or equivalent sources can be used.
+    def full_match(row):
+        own = row["proposal"]
+        try:
+            copies = [RP._normal_leg(leg, i) for i, leg in enumerate(proposal["legs"])]
+            return copies == own["legs"] and proposal.get("summary") == own.get("summary")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+    exact = [row for row in matches if full_match(row)]
+    candidates = exact or matches
+    if len(candidates) == 1 or (len(candidates) == 2 and RP.same_start_meaning(candidates)):
+        return candidates[0]
+    return None
+
+
 def _interview_repository_preparation(route, jobs, interview, original):
     """Bind runtime preparation facts when the question is registered, before its answer."""
     interview = {key: value for key, value in interview.items() if key != "repository_preparation"}
@@ -1676,10 +1706,10 @@ def _interview_repository_preparation(route, jobs, interview, original):
     for label, proposal in proposals.items():
         previous = ((original.get("route_proposals") or {}).get("by_option") or {}).get(label)
         saved = (original.get("repository_preparation") or {}).get(label)
-        if saved and previous and RP.same_proposal(previous, proposal):
+        if saved and previous == proposal and original.get("questions") == interview.get("questions"):
             bindings[label] = saved
             continue
-        row = next((row for row in rows if row.get("proposal") and RP.same_proposal(row["proposal"], proposal)), None)
+        row = _selected_proposal_row(rows, interview, label, proposal)
         if row and row.get("repository_preparation"):
             bindings[label] = row["repository_preparation"]
     return {**interview, "repository_preparation": bindings} if bindings else interview
@@ -1809,11 +1839,12 @@ def _decide(route, jobs, root, record, output, briefs, intent):
     if choice["state"] != "selected":
         return ended({"declined": "route-declined", "off-menu": "route-off-menu"}.get(choice["state"], "route-unanswered"), shown)
     valid = [row for row in rows if row["proposal"] is not None]
-    match = (next((row for row in valid if RP.same_proposal(row["proposal"], choice["proposal"])), None)
-             or next((row for row in valid if RP.same_proposal(row["proposal"], choice["proposal"],
-                                                                resolved=row["facts"]["legs"])), None))
+    match = _selected_proposal_row(valid, interview, choice["label"], choice["proposal"])
     if match is None:
         return ended("proposal-not-verified", shown)
+    for row in shown:
+        if row["node"] == match["node"]:
+            row["selected"] = True
     given = []
     for row in FI.approvals_given(interview, answers, choice["proposal"]):
         parts = sorted({item["part"] for item in match["facts"]["start_approvals"]

@@ -815,6 +815,18 @@ def proposals_equal(rows) -> bool:
     return first["facts"]["legs"] == second["facts"]["legs"] and scope_key(first) == scope_key(second)
 
 
+def same_start_meaning(rows) -> bool:
+    """Whether equal graphs also have the same work and start boundaries."""
+    if not proposals_equal(rows):
+        return False
+    def meaning(row):
+        proposal = row["proposal"]
+        return (proposal.get("execution_scope", "complete"),
+                [{key: leg.get(key) for key in ("field", "done_when", "verify", "hands_over", "parallel", "extra_stages")}
+                 for leg in proposal["legs"]], row.get("repository_preparation") or [])
+    return meaning(rows[0]) == meaning(rows[1])
+
+
 def wording_differs(rows) -> bool:
     if len(rows) != 2 or any(row["proposal"] is None for row in rows):
         return False
@@ -1118,9 +1130,10 @@ def leg_plan(route):
     if binding["digest"] != sealed["digest"]:
         return None
     decision = binding["record"]["decision"]
-    adopted = next((row.get("brief_path") for row in decision.get("proposals") or []
-                    if isinstance(row, dict) and isinstance(row.get("proposal"), dict)
-                    and same_proposal(row["proposal"], decision["proposal"])), None)
+    rows = [row for row in decision.get("proposals") or [] if isinstance(row, dict)
+            and row.get("proposal") == decision["proposal"]]
+    marked = [row for row in rows if row.get("selected") is True]
+    adopted = (marked or rows or [{}])[0].get("brief_path")
     legs, index = binding["legs"], binding["index"]
     return {"index": index, "leg": binding["leg"], "legs": legs, "adopted_brief": adopted,
             "handed_over": [{"leg": at, "items": legs[at]["hands_over"]} for at in range(index)
