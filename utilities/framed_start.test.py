@@ -768,6 +768,42 @@ class RuntimeBuiltInterviewTest(StartBase):
         self.assertEqual([o.get(FI.PROPOSAL_MARK) for o in questions[0]["options"]], ["frame", None])
         self.assertTrue(all(q["question"] == "" and q["why"] == "" for q in questions))   # wording is the session's
 
+    def test_same_graph_distinct_completion_selects_and_replays_the_marked_brief(self):
+        first = {**DIRECT, "done_when": ["first result"], "verify": "check first"}
+        second = {**DIRECT, "done_when": ["second result"], "verify": "check second",
+                  "hands_over": ["second report"]}
+        self.set_briefs(first, second)
+        questions = self.built()
+        self.assertEqual(questions[0]["kind"], "choice")
+        interview = self.submit(self.worded(questions), {FI.ROUTE_QUESTION_ID: 1})
+        rows = W._proposal_rows(self.route, self.jobs, *W._framed_cycle(self.route))
+        options = interview["route_proposals"]["by_option"]
+        for ordered in (rows, list(reversed(rows))):
+            for index, node in enumerate(F.FRAME_IDS):
+                label = f"Option {index}"
+                self.assertEqual(W._selected_proposal_row(ordered, interview, label, options[label])["node"], node)
+        self.assertIsNone(W._selected_proposal_row(rows, interview, "Option 1",
+                                                  {**options["Option 1"], "execution_scope": "report"}))
+        self.assertEqual(self.settle()["state"], "inline")
+        record = self.record()
+        self.assertEqual(record["decision"]["proposal"]["legs"][0]["verify"], "check second")
+        selected = [row for row in record["decision"]["proposals"] if row.get("selected")]
+        self.assertEqual([row["node"] for row in selected], ["frame-alternative"])
+        route = json.loads(self.leg_routes()[0].read_text(encoding="utf-8"))
+        plan = RP.leg_plan(route)
+        self.assertTrue(plan["adopted_brief"].endswith("shards/frame-alternative/direction-brief.md"))
+        self.assertEqual(plan["leg"]["hands_over"], ["second report"])
+        self.settle()
+        self.assertEqual(self.record()["digest"], record["digest"])
+        self.assertEqual(len(self.leg_routes()), 1)
+
+    def test_legacy_sparse_same_graph_choice_does_not_guess_between_distinct_plans(self):
+        self.set_briefs({**DIRECT, "verify": "check first"}, {**DIRECT, "verify": "check second"})
+        self.set_interview({"legs": [DIRECT]})
+        self.settle()
+        self.assertEqual(self.record()["decision"]["selected"], RP.NONE)
+        self.assertEqual(self.record()["decision"]["reason"], "proposal-not-verified")
+
     def test_different_proposals_get_one_choice_per_brief_and_each_selects_its_own_route(self):
         for choice, expected in ((0, "inline"), (1, "running")):
             with self.subTest(choice=choice):
@@ -1298,7 +1334,9 @@ class LegPlanTest(StartBase):
         self.assertNotIn("items.json", owner)
         test_node = next(n["id"] for n in route["nodes"] if str(n.get("unit") or "").startswith("qa/"))
         primary = str(self.root / "test-report.md")
-        verifier = WB.plan_leg_prompt(route, test_node, primary)
+        with mock.patch.object(RP, "leg_plan", wraps=RP.leg_plan) as read_plan:
+            verifier = WB.plan_leg_prompt(route, test_node, primary)
+        self.assertEqual(read_plan.call_count, 1)
         self.assertIn(f"`{primary}.items.json`", verifier)
         self.assertIn('"route_id": "' + route["route_id"] + '"', verifier)
         self.assertEqual(WB.plan_leg_prompt({**route, "route_plan": None}, test_node), "")
@@ -3013,6 +3051,46 @@ class InterruptionTest(OwnCheckout, StartBase):
         self.assertEqual({k: v for k, v in second.items() if k != "route_decision"},
                          {k: v for k, v in first.items() if k != "route_decision"})
         self.assertEqual((self.record_path().read_bytes(), self.registry_rows(), [p.name for p in self.leg_routes()]), before)
+
+    def test_selected_same_graph_brief_survives_crash_and_resume(self):
+        for boundary in ("after-intent-save", "after-decision-write", "after-route-publish", "after-first-start"):
+            with self.subTest(boundary=boundary):
+                self.tearDown()
+                self.setUp()
+                self.set_briefs({**CODE_STAGED, "verify": "first check"},
+                                {**CODE_STAGED, "verify": "chosen check", "done_when": ["chosen result"]})
+                def readiness(route, jobs):
+                    return {"tuples": [{**T.nested("claude", "codex"), "checked_worktree": str(Path(route["cwd"]).resolve())}],
+                            "candidates": T.registered_headless()["candidates"]}
+                with mock.patch.object(R, "proposal_readiness", side_effect=readiness):
+                    rows = W._proposal_rows(self.route, self.jobs, *W._framed_cycle(self.route))
+                questions = W._interview_questions(rows)
+                for number, item in enumerate(questions):
+                    item.update(topic=f"topic {number}", question=f"Question {number}?", why="Choose.")
+                    for at, option in enumerate(item["options"]):
+                        option.update(label=f"Option {at}", means=f"Option {at}")
+                interview = {"schema": FI.SCHEMA, "route_id": self.route["route_id"], "round": 1,
+                             "summary": "-", "understanding": "Do the requested work.",
+                             "brief": {"problem": "p", "outcome": "o", "affected": "a", "constraints": "c", "open": ""},
+                             "questions": questions}
+                with mock.patch.object(R, "proposal_readiness", side_effect=readiness):
+                    interview, errors = W._marked_route_proposals(self.route, self.jobs, interview)
+                self.assertEqual(errors, [])
+                self.assertIn("route_proposals", interview, (questions, rows))
+                answers = {"schema": FI.ANSWERS_SCHEMA, "route_id": self.route["route_id"], "round": 1,
+                           "actor_kind": "user", "understanding_confirmed": True, "correction": "",
+                           "answers": {FI.ROUTE_QUESTION_ID: {"choice": 1, "note": ""}}}
+                base = Path(self._tmp.name)
+                (base / "interview.json").write_text(json.dumps(interview), encoding="utf-8")
+                (base / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
+                self.assertEqual(self.run_driver(boundary).returncode, CRASH_EXIT)
+                result = self.result_of(self.run_driver())
+                self.assertEqual(result.get("state"), "running", (result, self.record()["decision"]))
+                self.assert_settled_once(result)
+                record = self.record()
+                self.assertEqual(record["decision"]["proposal"]["legs"][0]["verify"], "chosen check")
+                route = json.loads(self.leg_routes()[0].read_text(encoding="utf-8"))
+                self.assertTrue(RP.leg_plan(route)["adopted_brief"].endswith("frame-alternative/direction-brief.md"))
 
     def test_a164_6_every_boundary_resumes_to_one_record_one_route_and_one_attempt(self):
         for boundary in BOUNDARIES:
