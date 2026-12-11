@@ -3076,7 +3076,7 @@
   },
   "peer.steward_panel.let_go": {
    "en": "This session no longer supervises {targets}.",
-   "ko": "이 세션은 이제 {targets}을(를) 감독하지 않습니다."
+   "ko": "이 세션은 이제 감독하지 않습니다: {targets}."
   },
   "peer.steward_panel.more": {
    "en": "{shown} and {count} more",
@@ -3104,7 +3104,7 @@
   },
   "peer.steward_panel.taken_over": {
    "en": "The person moved {targets} from this session's supervision to session {steward} in the panel. This session no longer instructs the sessions moved.",
-   "ko": "사람이 패널에서 {targets}의 감독을 이 세션에서 {steward} 세션으로 옮겼습니다. 이 세션은 이제 옮겨 간 세션에 지시하지 않습니다."
+   "ko": "사람이 패널에서 이 세션이 감독하던 세션의 감독을 {steward} 세션으로 옮겼습니다: {targets}. 이 세션은 이제 옮겨 간 세션에 지시하지 않습니다."
   },
   "peer.steward_panel.target_let_go": {
    "en": "[Supervision] The person, in the panel, took this session off the supervision of session {steward}. That session no longer instructs this session.",
@@ -3116,7 +3116,7 @@
   },
   "peer.steward_panel.took": {
    "en": "This session now supervises {targets}.",
-   "ko": "이제 이 세션이 {targets}을(를) 감독합니다."
+   "ko": "이제 이 세션이 감독합니다: {targets}."
   },
   "questions.no_choices_hint": {
    "en": "Registered without choices. From the next question, when the answer can be picked, give two or more with --choice (mark the recommended one with --recommend).",

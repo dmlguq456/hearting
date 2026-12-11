@@ -46,8 +46,8 @@ EN = {"steward": "The person changed, in the panel, which sessions this session 
       "target_let_go": "[Supervision] The person, in the panel, took this session off the supervision of session [e9] claude:%s. "
                        "That session no longer instructs this session." % ME}
 KO = {"steward": "사람이 패널에서 이 세션([e9])이 감독하는 세션을 바꿨습니다. {changes}", "on": "이 세션은 이제 감독입니다.",
-      "off": "이 세션은 이제 감독이 아닙니다.", "took": "이제 이 세션이 {targets}을(를) 감독합니다.",
-      "let_go": "이 세션은 이제 {targets}을(를) 감독하지 않습니다.",
+      "off": "이 세션은 이제 감독이 아닙니다.", "took": "이제 이 세션이 감독합니다: {targets}.",
+      "let_go": "이 세션은 이제 감독하지 않습니다: {targets}.",
       "next": "다음: 지금 `peer-steward steward check`를 한 번 돌려 맡은 세션의 상태를 보고, 세션마다 필요한 지시를 보내세요.",
       "target_took": "[감독 지정] 사람이 패널에서 이 세션의 감독을 [e9] claude:%s 세션에게 맡겼습니다. 이제 그 세션이 이 세션에 "
                      "지시를 보냅니다." % ME,

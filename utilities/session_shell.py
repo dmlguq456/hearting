@@ -1770,8 +1770,11 @@ def _panel_steward(binding, request):
     # Piece E: the steward and each target taken or let go are told what changed; a notice not registered changes no relation.
     role = "" if before["steward"] == after["steward"] else "on" if after["steward"] else "off"
     lost = _steward_notices(steward, harness, sid, moved[True], moved[False], role,
-                            held=[(row["harness"], row["sid"], row.get("tag")) for row in after["rows"] if row["held"]])
-    lost = _tell_runtime(taken_over) or lost
+                            held=[(row["harness"], row["sid"], row.get("tag")) for row in after["rows"] if row["held"]],
+                            steward_on=bool(after["steward"]))
+    # Each earlier steward's notice is written here, just before it is told (`_takeover_notice`): one waiting for it then is
+    # one this notice stands for (12-11, rv-2310 a2).
+    lost = _tell_runtime([_takeover_notice(*moved_away) for moved_away in taken_over]) or lost
     note = reasons.get("off", "") if step == "off" else "" if after["steward"] else reasons.get("on", "")
     # 12-09: a release the role's state refused is said once (the role is a newer session's; its /clear is not confirmed yet),
     # and a notice not registered on its own (``lost``), never in place of another reason.
@@ -1787,14 +1790,13 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
     """Scene 4 (12-08): a panel SAVE (never a CLI `watch`) takes over each target it newly checks (``chosen``), on the list's own
     screen rows (``screen``): another same-repository steward's claim there no newer than this one's (Fleet's claim table: no worker's
     wait for its launcher) is let go ``before=`` it, judged under the grant lock while this one's claim (``taker=``) still stands
-    there. ``[(harness, sid, notice)]``: one per steward shown. ``seen`` (12-09, the panel's lines), filled when given:
+    there. ``[(steward shown, [targets], me, the screen's rows)]``: one per steward shown, its notice written at the save's end
+    (`_takeover_notice`). ``seen`` (12-09, the panel's lines), filled when given:
     ``{target: {"took-over" | "newer": {steward shown: None}}}``, each release that let that steward go or that it kept, chosen
     again since (``newer``: an entry of its since; ``rewatched``: a watch it armed since). A claim an entry makes under an
     old ID of a target's row (a person's /clear, before its first prompt or since its lineage left that window) is on that
-    row (`join_old_ids`, 12-11). Each earlier steward is told as a Hearting notice (`_tell_runtime`): the person moved them;
-    one of its panel notices still waiting, this one stands for it and says which sessions it supervises now."""
+    row (`join_old_ids`, 12-11)."""
     from fleet.collectors import steward as fleet
-    from fleet.config import ui_text
     table, me, told, joined = {}, (harness, sid), {}, screen
     markers, relations = fleet.read_markers(), fleet.read_relations()  # one read for the join and the claims
     with contextlib.suppress(Exception):  # unread, the screen's own join (as before)
@@ -1811,18 +1813,23 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
                 told.setdefault(shown, {})[target] = None
             if seen is not None and (answer.get("marker") == "removed" or answer.get("reason") in ("newer", "rewatched")):
                 seen.setdefault(target, {}).setdefault("took-over" if answer.get("marker") == "removed" else "newer", {})[shown] = None
-    told_now = []
-    for shown, targets in told.items():
-        # (its targets now, read only when a notice of its waits: this one says where it stands)
-        held = [(str(row.get("harness") or "").lower(), row["session_id"]) for row in fleet.role_targets(
-            *shown, sessions=joined, include_native=True) if row.get("session_id")] if _panel_waiting(*shown) else None
+    return [(shown, list(targets), me, joined) for shown, targets in told.items()]
 
-        def build(count, title, targets=list(targets), held=held):
-            names = lambda rows: _notice_names(rows, ui_text, count, title)  # noqa: E731
-            return (ui_text("peer.steward_panel.taken_over", steward=_notice_name(*me, title=title), targets=names(targets)),
-                    False, held)
-        told_now.append(_panel_notice(*shown, ui_text, build))
-    return told_now
+
+def _takeover_notice(shown, targets, me, joined):
+    """The Hearting notice to a steward a takeover let go (``shown``): the person moved ``targets`` to ``me``. One of its panel
+    notices still waiting as this is written, this one stands for it and says where it stands now: its role and the sessions
+    it supervises (Fleet's own reads, after the releases)."""
+    from fleet.collectors import steward as fleet
+    from fleet.config import ui_text
+    held = on = None
+    if _panel_waiting(*shown):
+        with contextlib.suppress(Exception):   # (unread: told as a plain takeover)
+            held = [(str(row.get("harness") or "").lower(), row["session_id"]) for row in fleet.role_targets(
+                *shown, sessions=joined, include_native=True) if row.get("session_id")]
+            on = bool(fleet.role_flag(*shown, sessions=joined))
+    return _panel_notice(*shown, ui_text, lambda names, name: ui_text(
+        "peer.steward_panel.taken_over", steward=name(*me), targets=names(targets)), held=held, on=on)
 
 
 def _notice_name(harness, sid, title=True, tag=None):
@@ -1846,11 +1853,13 @@ def _notice_self(harness, sid):
     return "[%s]" % tag if tag else "%s:%s" % (harness, sid)
 
 
-def _notice_names(rows, ui_text, shown=6, title=True):
-    """``rows`` (``(harness, sid[, tag])``) named in one line: the first ``shown``, then how many more; none shown, how many."""
+def _notice_names(rows, ui_text, shown=6, title=True, name=None):
+    """``rows`` (``(harness, sid[, tag])``) named in one line: the first ``shown``, then how many more; none shown, how many.
+    ``name(harness, sid, title, tag)``: a session's name (a caller fitting one notice names each session once)."""
     if not shown:
         return ui_text("peer.steward_panel.count", count=len(rows))
-    names = [_notice_name(row[0], row[1], title, tag=row[2] if len(row) > 2 else None) for row in rows[:shown]]
+    name = name or (lambda h, s, t, tag=None: _notice_name(h, s, t, tag=tag))
+    names = [name(row[0], row[1], title, row[2] if len(row) > 2 else None) for row in rows[:shown]]
     rest = len(rows) - len(names)
     return ui_text("peer.steward_panel.more", shown=", ".join(names), count=rest) if rest > 0 else ", ".join(names)
 
@@ -1865,25 +1874,34 @@ def _panel_waiting(harness, sid):
         return False
 
 
-def _panel_notice(harness, sid, ui_text, build):
-    """One Hearting notice to a steward, ``(harness, sid, subject, text, required_action)``. ``build(count, title)`` gives its
-    words (each list named with ``count`` names, their summaries when ``title``), whether it took any, and the sessions it
-    supervises now, or None:
-    given those (a panel notice of its still waits, which this one stands for, `session_notice.notice_is_current`), the text
-    says them too. Its next step, when it supervises any (or took some), is its last sentence and rides as `run-steward-check`.
+def _panel_notice(harness, sid, ui_text, build, *, taken=False, held=None, on=None):
+    """One Hearting notice to a steward, ``(harness, sid, subject, text, required_action)``. ``build(names, name)`` gives its
+    words, naming lists with ``names(rows)`` and one session with ``name(harness, sid)``; ``taken``: whether it took any.
+    ``held`` (the sessions it supervises now) and ``on`` (its role) are given when a panel notice of its still waits, which
+    this one stands for (`session_notice.notice_is_current`): the text then says them too, ``on`` unless the words said the
+    role already. Its next step, when it supervises any (or took some), is its last sentence and rides as `run-steward-check`.
     The text is the first that the notice's receipt takes whole (`session_notice.validate`: six names a list with their
-    summaries, then fewer, then without summaries, then a count), so it is never cut and its next step always stays."""
+    summaries, then fewer, then without summaries, then a count), so it is never cut and its next step always stays. Each
+    session is named once (its number and summary are read once), however many tries the fitting takes."""
     import session_notice
     subject, key = ui_text("peer.steward_panel.subject"), session_notice.panel_key(harness, sid, 10 ** 19, 99)
-    text = action = ""
+    known = {}
+
+    def name(h, s, title, tag=None):
+        if (h, s, title, tag) not in known:
+            known[(h, s, title, tag)] = _notice_name(h, s, title, tag=tag)
+        return known[(h, s, title, tag)]
+    action = "run-steward-check" if taken or held else "read-notice"
+    text = ""
     for title, counts in ((True, range(6, 0, -1)), (False, range(6, -1, -1))):
         for count in counts:
-            words, taken, held = build(count, title)
-            parts = [words]
+            names = lambda rows: _notice_names(rows, ui_text, count, title, name)  # noqa: E731
+            parts = [build(names, lambda h, s: name(h, s, title))]
             if held is not None:
-                parts.append(ui_text("peer.steward_panel.held", targets=_notice_names(held, ui_text, count, title))
-                             if held else ui_text("peer.steward_panel.held_none"))
-            action = "run-steward-check" if taken or held else "read-notice"
+                if on is not None:
+                    parts.append(ui_text("peer.steward_panel." + ("on" if on else "off")))
+                parts.append(ui_text("peer.steward_panel.held", targets=names(held)) if held
+                             else ui_text("peer.steward_panel.held_none"))
             if action == "run-steward-check":
                 parts.append(ui_text("peer.steward_panel.next"))
             text = " ".join(" ".join(parts).split())
@@ -1896,33 +1914,35 @@ def _panel_notice(harness, sid, ui_text, build):
     return harness, sid, subject, text, action
 
 
-def _steward_notices(steward, harness, sid, taken, released, role, held=()):
+def _steward_notices(steward, harness, sid, taken, released, role, held=(), steward_on=None):
     """Piece E (12-07): what a SAVE or TURN OFF changed (``taken``/``released``: ``(harness, sid, tag)``; ``role``: ``on``, ``off``
-    or ``""``; ``held``: the targets it supervises now), told once to the steward and once to each target. 12-11: the person did
-    it, so each sentence names the person as its subject and this session or the target as its object, never a bare `took [bf]`
-    a steward can read as [bf] taking it. The steward is told as a Hearting notice (`_panel_notice`, `_tell_runtime`: sent by
-    Hearting's runtime, not by this window's own session, with the check to run next when it was given targets; one of its
-    panel notices still waiting, this one stands for it and says which sessions it supervises now). Each target is told by its
-    steward through `peer-steward prompt`'s own path (`_tell`): sealed and recorded, its pending row handed to the delivery duty,
-    held while a person types there, an identical pending notice reused, its reply address the steward. True when one was not
+    or ``""``; ``held``: the targets it supervises now; ``steward_on``: its role now), told once to each target and once to the
+    steward. 12-11: the person did it, so each sentence names the person as its subject and this session or the target as its
+    object, never a bare `took [bf]` a steward can read as [bf] taking it. Each target is told first, by its steward through
+    `peer-steward prompt`'s own path (`_tell`): sealed and recorded, its pending row handed to the delivery duty, held while a
+    person types there, an identical pending notice reused, its reply address the steward. The steward is told then, as a
+    Hearting notice (`_panel_notice`, `_tell_runtime`: sent by Hearting's runtime, not by this window's own session, with the
+    check to run next when it was given targets), written just before it is told: one of its panel notices waiting then
+    (another panel's takeover included), this one stands for it and says where it stands now. True when one was not
     registered."""
     from fleet.config import ui_text
-    told = []
-    if role or taken or released:
-        now = list(held) if _panel_waiting(harness, sid) else None
-
-        def build(count, title):
-            names = lambda rows: _notice_names(rows, ui_text, count, title)  # noqa: E731
-            parts = [ui_text("peer.steward_panel." + role)] if role else []
-            parts += [ui_text("peer.steward_panel." + key, targets=names(rows))
-                      for key, rows in (("took", taken), ("let_go", released)) if rows]
-            return ui_text("peer.steward_panel.steward", me=_notice_self(harness, sid), changes=" ".join(parts)), bool(taken), now
-        told.append(_panel_notice(harness, sid, ui_text, build))
-    notices = [(h, s, ui_text("peer.steward_panel.target_" + key, steward=_notice_name(harness, sid)))
+    me = _notice_name(harness, sid)   # (named once for every target's notice)
+    notices = [(h, s, ui_text("peer.steward_panel.target_" + key, steward=me))
                for key, rows in (("took", taken), ("let_go", released)) for h, s, _tag in rows]
     # The targets first: this save hands each its notice itself (into an idle, empty window at once), before the steward's
     # notice wakes the courier, which would otherwise race this save for the same window.
     lost = _tell(steward, notices, "steward-panel")
+    told = []
+    if role or taken or released:
+        waiting = _panel_waiting(harness, sid)   # (read here, after the targets' seconds: rv-2310 a2)
+
+        def build(names, _name):
+            parts = [ui_text("peer.steward_panel." + role)] if role else []
+            parts += [ui_text("peer.steward_panel." + key, targets=names(rows))
+                      for key, rows in (("took", taken), ("let_go", released)) if rows]
+            return ui_text("peer.steward_panel.steward", me=_notice_self(harness, sid), changes=" ".join(parts))
+        told.append(_panel_notice(harness, sid, ui_text, build, taken=bool(taken), held=list(held) if waiting else None,
+                                  on=None if role else steward_on))
     return _tell_runtime(told) or lost
 
 

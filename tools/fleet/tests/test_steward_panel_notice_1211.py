@@ -18,6 +18,11 @@ and nothing said whether the sessions it was given got their notice. The four te
 6. (🟡3) A long notice names fewer sessions ("and N more") and keeps its last sentence, the next step: never cut at 600.
 7. (🟡4) A notice whose record was kept before its duty failed is registered (recovery rebuilds the duty): never "not sent",
    and never written a second time under the same key.
+8. (re-review rv-2310 a2 🟡1) A notice another panel gave the steward while this save told its targets is one this save's
+   notice stands for: it is judged just before the steward is told, and says where the steward stands now.
+9. (a2 🟡2) Standing for one that waits, the notice says the steward's role too (on, after a role turned on and let go).
+10. (a2 🟡3) Korean: no particle after a shortened list ("외 6개을(를)", "세션 8개을(를)").
+11. (a2 🟡5) Fitting a long notice reads each session's number and summary once.
 
 The relation is the stand-in of the piece-D tests (``Relation``); tests 2 to 4 run the real `peer-steward` `cmd_prompt`, the real
 pending stores and the real notice courier under throwaway roots, every receiving end a recording fake (``Ends``). No harness,
@@ -38,6 +43,7 @@ for _path in (str(Path(__file__).resolve().parent), str(ROOT / "tools"), str(ROO
         sys.path.insert(0, _path)
 
 from fleet.collectors import steward as collector  # noqa: E402
+from collections import Counter  # noqa: E402
 from fleet.config import ui_text  # noqa: E402
 import session_notice  # noqa: E402
 import session_shell  # noqa: E402
@@ -67,13 +73,13 @@ WORDS = {
     "ko": {"subject": "감독 지정",
            "steward": "사람이 패널에서 이 세션([e9])이 감독하는 세션을 바꿨습니다. {changes}",
            "on": "이 세션은 이제 감독입니다.", "off": "이 세션은 이제 감독이 아닙니다.",
-           "took": "이제 이 세션이 {targets}을(를) 감독합니다.", "let_go": "이 세션은 이제 {targets}을(를) 감독하지 않습니다.",
+           "took": "이제 이 세션이 감독합니다: {targets}.", "let_go": "이 세션은 이제 감독하지 않습니다: {targets}.",
            "target_took": "[감독 지정] 사람이 패널에서 이 세션의 감독을 %s 세션에게 맡겼습니다. 이제 그 세션이 이 세션에 지시를 "
                           "보냅니다." % STEWARD_NAME,
            "target_let_go": "[감독 지정] 사람이 패널에서 이 세션을 %s 세션의 감독에서 뺐습니다. 이제 그 세션은 이 세션에 지시하지 "
                             "않습니다." % STEWARD_NAME,
-           "taken_over": "사람이 패널에서 {targets}의 감독을 이 세션에서 %s 세션으로 옮겼습니다. 이 세션은 이제 옮겨 간 세션에 "
-                         "지시하지 않습니다." % STEWARD_NAME,
+           "taken_over": "사람이 패널에서 이 세션이 감독하던 세션의 감독을 %s 세션으로 옮겼습니다: {targets}. 이 세션은 이제 "
+                         "옮겨 간 세션에 지시하지 않습니다." % STEWARD_NAME,
            "held": "지금 이 세션이 감독하는 세션: {targets}.", "held_none": "지금 이 세션이 감독하는 세션은 없습니다."},
 }
 
@@ -159,6 +165,37 @@ class Words(unittest.TestCase):
                 self.assertEqual(notices, [(ME, words["subject"], steward_text(lang, took=[B]), "run-steward-check"),
                                            (D, words["subject"], words["taken_over"].format(targets=NAME[B]), "read-notice")])
                 self.assertEqual(told_by_steward(relation), [(B, words["target_took"])])
+
+
+class Fitting(unittest.TestCase):
+    MANY = [("claude", "1111aaaa-0000-4000-8000-0000000001%02d" % n, None) for n in range(8)]
+
+    def test_10_no_korean_particle_follows_a_shortened_list(self):
+        with named("ko"):
+            for shown in (0, 2, 6):
+                names = session_shell._notice_names(self.MANY, ui_text, shown)
+                for key, fields in (("took", {}), ("let_go", {}), ("held", {}),
+                                    ("taken_over", {"steward": STEWARD_NAME})):
+                    with self.subTest(shown=shown, key=key):
+                        line = ui_text("peer.steward_panel." + key, targets=names, **fields)
+                        self.assertNotRegex(line, r"개\s*(을|를|의|이|가|은|는)")
+                        self.assertIn(names + ".", line)
+
+    def test_11_fitting_a_long_notice_reads_each_session_once(self):
+        many = [sid for _h, sid, _t in self.MANY]
+        read = Counter()
+
+        def title(harness, sid):
+            read[sid] += 1
+            return "a summary of the work that runs on and on"
+        relation = Relation(False, set(), many)
+        relation.key.update({sid: ("claude", sid) for sid in many})
+        with named("en"), mock.patch("fleet.herdr_projection.session_title", title):
+            relation.save({"step": "save", "changes": [{"harness": "claude", "sid": sid, "want": True} for sid in many]})
+        ((_target, text, action, _subject),) = relation.told
+        self.assertTrue(text.endswith(NEXT["en"]) and action == "run-steward-check", text)
+        self.assertRegex(text, r" and \d+ more\b")   # (it did take more than one try)
+        self.assertEqual((max(read[sid] for sid in many), max(read.values())), (1, 1))   # each named one read once, at most
 
 
 class Reach(RealPrompt):
@@ -292,7 +329,9 @@ run(async()=>{
                           ends)
                 self.save(relation, {"step": "save", "changes": [want(B, False)]}, ends)
                 self.assertEqual(relation.held, {C} if scene == "one-left" else set())
-                now = (words["held"].format(targets=NAME[C]) + " " + NEXT[lang]) if scene == "one-left" else words["held_none"]
+                # (the role still on, said beside where it stands: a2 🟡2)
+                now = words["on"] + " " + ((words["held"].format(targets=NAME[C]) + " " + NEXT[lang]) if scene == "one-left"
+                                           else words["held_none"])
                 line = "- %s: %s (required_action=%s)" % (words["subject"], words["steward"].format(
                     changes=words["let_go"].format(targets=NAME[B]) + " " + now), "run-steward-check" if scene == "one-left"
                     else "read-notice")
@@ -325,6 +364,7 @@ run(async()=>{
                 self.assertLessEqual(len(kept["text"]), session_notice.MAX_TEXT)
                 self.assertTrue(kept["text"].endswith(NEXT[lang]), kept["text"])
                 self.assertRegex(kept["text"], more)
+                self.assertNotRegex(kept["text"], r"개\s*(을|를)")
                 self.assertIn(WORDS[lang]["on"], kept["text"])
 
     def test_7_a_notice_kept_before_its_duty_failed_is_registered(self):
@@ -335,6 +375,35 @@ run(async()=>{
         with mock.patch.object(peer_obligations.ObligationStore, "create", refused):
             lost = session_shell._tell_runtime([("claude", ME, "Supervision", "a notice", "read-notice")])
         self.assertEqual((lost, [r["receipt"]["text"] for r in self.stored(ME)]), (False, ["a notice"]))
+
+    def test_8_a_notice_another_panel_gave_while_the_targets_were_told_is_one_this_one_stands_for(self):
+        import dispatch_session_sweep as sweep
+        words = WORDS["en"]
+        moved = words["taken_over"].format(targets=NAME[A])
+
+        def told_meanwhile(steward, notices, ref):
+            # (as this save tells its targets, another panel's takeover tells the same steward)
+            session_shell._tell_runtime([("claude", ME, words["subject"], moved, "read-notice")])
+            return False
+        with mock.patch.object(session_shell, "_tell", told_meanwhile), \
+                mock.patch.object(self.steward.peer_obligations, "ensure_normal_runner"):
+            lost = session_shell._steward_notices(self.steward, "claude", ME, [("codex", C, "03")], [], "",
+                                                  held=[("opencode", B, "02"), ("codex", C, "03")])
+        self.assertFalse(lost)
+        visible = sweep.activate(session_notice._registry(None).resolve().parent, "claude-parent-runtime", ME,
+                                 request_recovery=False)
+        self.assertEqual([r["receipt"]["text"] for r in visible], [words["steward"].format(changes=" ".join((
+            words["took"].format(targets=NAME[C]), words["held"].format(targets=NAME[B] + ", " + NAME[C]), NEXT["en"])))])
+
+    def test_9_standing_for_one_that_waits_it_says_the_role_too(self):
+        words = WORDS["en"]
+        relation = Relation(False, set(), [A, B])
+        self.save(relation, {"step": "save", "changes": [want(B, True)]}, Ends({ME: "form"}))   # the role on, [02] taken
+        self.save(relation, {"step": "save", "changes": [want(B, False)]}, Ends({ME: "form"}))  # [02] let go; the role stays
+        self.assertTrue(relation.steward)
+        kept = self.stored(ME)[-1]["receipt"]
+        self.assertEqual((kept["text"], kept["required_action"]), (words["steward"].format(changes=" ".join((
+            words["let_go"].format(targets=NAME[B]), words["on"], words["held_none"]))), "read-notice"))
 
 
 if __name__ == "__main__":
