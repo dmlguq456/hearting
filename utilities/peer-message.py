@@ -251,6 +251,63 @@ def _late_delivery_prefix(row, now=None):
     return "[지연 전달 — 원래 보낸 시각 %s, %s] (ref %s)\n" % (sent_at, delay, ref[:8])
 
 
+def _valid_delay_header(value, ref):
+    """The stored fixed header, only when it is exactly this row's own header line."""
+    if not isinstance(value, str) or not isinstance(ref, str):
+        return None
+    match = _DISPLAY_DELAY_PREFIX_RE.match(value)
+    if match and match.end() == len(value) and match.group("ref8") == ref[:8]:
+        return value
+    return None
+
+
+def _delay_header_for(row, now=None):
+    """The header a send of ``row`` uses: the one fixed on the row at its first send
+    (``delay_header``), else a freshly computed one. A carrier that only reads
+    (``pasted_text`` on an unfixed row) still gets a header; every mutating first-send
+    boundary stores it via ``_fix_delay_header`` so retries never recompute it."""
+    if isinstance(row, dict):
+        stored = _valid_delay_header(row.get("delay_header"), row.get("ref"))
+        if stored is not None:
+            return stored
+    return _late_delivery_prefix(row, now=now)
+
+
+def _row_is_runtime_display(row, record=None):
+    """Whether ``row`` is a runtime display-form row. Such rows never carry the delay
+    header: the header in front of a bare ``↳`` line would break the receiver gates
+    (``looks_like_display_text`` 3 copies) that require ``↳`` first."""
+    if not isinstance(row, dict):
+        return False
+    shown = row.get("display")
+    if isinstance(shown, dict) and shown.get("kind") == "runtime":
+        return True
+    entry = record.get("display") if isinstance(record, dict) else None
+    if isinstance(entry, dict) and entry.get("kind") == "runtime":
+        return True
+    if (row.get("from") or {}).get("harness") == "runtime":
+        return True
+    return False
+
+
+def _fix_delay_header(row):
+    """Return ``row`` with its delay header fixed on it (pure; caller persists under
+    ``pending_lock``). No-trailer and runtime display rows never get one; a fresh row
+    inside the threshold stays untouched."""
+    if not isinstance(row, dict) or row.get("no_trailer"):
+        return row
+    if _valid_delay_header(row.get("delay_header"), row.get("ref")) is not None:
+        return row
+    if _row_is_runtime_display(row):
+        return row
+    header = _late_delivery_prefix(row)
+    if header is None:
+        if "delay_header" in row:
+            return {key: value for key, value in row.items() if key != "delay_header"}
+        return row
+    return dict(row, delay_header=header)
+
+
 def looks_like_display_text(text):
     """Cheap gate for a receiver: could this prompt be a form-2 text? (Not an authority.)"""
     if not isinstance(text, str) or not text:
@@ -602,6 +659,7 @@ def pasted_text(row, *, strict=False):
         return text
     shown = row.get("display") if isinstance(row, dict) else None
     visible = text
+    runtime_display = _row_is_runtime_display(row)
     if (isinstance(shown, dict) and shown.get("form") == _DISPLAY_FORM
             and not row.get("no_trailer")):
         try:
@@ -611,6 +669,7 @@ def pasted_text(row, *, strict=False):
                 raise ValueError("peer-display-unreadable")
             record = None
         if record is not None:
+            runtime_display = runtime_display or _row_is_runtime_display(row, record)
             try:
                 entry = record.get("display")
                 if isinstance(entry, dict) and entry.get("sha256") == shown.get("sha256"):
@@ -625,7 +684,10 @@ def pasted_text(row, *, strict=False):
                         visible = candidate
             except (KeyError, TypeError, AttributeError):
                 pass
-    prefix = _late_delivery_prefix(row)
+    # A runtime display row never carries the header (its bare ``↳`` line must stay
+    # first for the receiver gates); every other row uses the header fixed on it at
+    # its first send, so a retry never recomputes a different minute.
+    prefix = None if runtime_display else _delay_header_for(row)
     return prefix + visible if prefix else visible
 
 
@@ -1783,7 +1845,7 @@ def reserve_pending_first_input(ref, recipient, process_proof, *, claimant=None)
         claim = {"token": secrets.token_hex(16), "pid": claimant.get("pid"),
                  "start": claimant.get("start"), "first_input": True,
                  "recipient": _rpc_claim_recipient(recipient)}
-        updated = dict(row, rpc_claim=claim)
+        updated = _fix_delay_header(dict(row, rpc_claim=claim))
         _save_pending(updated)
         return updated
 
@@ -3240,8 +3302,9 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
         claim = {"token": secrets.token_hex(16), "pid": claimant.get("pid"),
                  "start": claimant.get("start"), "receipt": receipt,
                  "recipient": _rpc_claim_recipient(recipient)}
-        _save_pending(dict(row, rpc_claim=claim))
-        return dict(row, rpc_claim=claim)
+        fixed = _fix_delay_header(row)
+        _save_pending(dict(fixed, rpc_claim=claim))
+        return dict(fixed, rpc_claim=claim)
 
 
 def _registered_submission_current(row):
@@ -3290,8 +3353,8 @@ def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None):
             return None
         if not _registered_submission_current(current):
             return None
-        updated = dict(current, state="unverified", receipt=receipt or claim.get("receipt")
-                       or "delivery-inflight")
+        updated = _fix_delay_header(dict(current, state="unverified", receipt=receipt or claim.get("receipt")
+                       or "delivery-inflight"))
         _save_pending(updated)
         return updated
 
@@ -3581,6 +3644,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
                     or process_identity_disposition(claim["pid"], claim.get("start", "")) != "dead"):
                 return {"status": "unverified", "reason": "peer-native-inflight"}
         claim = {"token": token, "pid": os.getpid(), "start": process_start_ticks(os.getpid())}
+        row = _fix_delay_header(row)
         _save_pending(dict(row, rpc_claim=claim))
         steer = _codex_steer_eligible(row)
         if row.get("codex_first_input"):
@@ -5414,7 +5478,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                     system.append(agent)
                 if secret:
                     claimed["shown_text"], claimed["secret_answer"] = shown, True
-                prefix = _late_delivery_prefix(claimed)
+                prefix = None if _row_is_runtime_display(claimed) else _delay_header_for(claimed)
                 if prefix:
                     # The header rides in front of whatever this boundary shows;
                     # `shown_text` keeps `_fit_claude_context` able to find,

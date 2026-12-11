@@ -2578,6 +2578,18 @@ def _backend_operation(request: dict) -> dict:
         owner = process(claim.get("pid"))
         if not owner or owner["start"] != claim.get("start"):
             return {"ok": False, "reason": "claimant-unavailable"}
+        # Fix the late-delivery header on the row before sending, so this payload and
+        # every retry/reuse of the row carry the same text.
+        try:
+            with peer.pending_lock(request.get("ref")):
+                current = peer._read_pending(request.get("ref"))
+                if current and current.get("rpc_claim") == claim:
+                    fixed = peer._fix_delay_header(current)
+                    if fixed != current:
+                        peer._save_pending(fixed)
+                    row = fixed
+        except (BlockingIOError, OSError, ValueError, TypeError):
+            pass
         text = peer.pasted_text(row)
         if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 32768
                 or any(ord(c) < 32 and c not in "\n\t" or ord(c) == 127 for c in text)):
