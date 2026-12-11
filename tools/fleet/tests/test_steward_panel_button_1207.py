@@ -522,7 +522,7 @@ run(async()=>{
                         else {"status": "none", "watches": 0, "marker": "kept", "reason": kept})
             relation.module.release_steward_target = staticmethod(released)
 
-            def claims(harness, sid, sessions=None, include_native=False, _claims=None):   # (Fleet's claim table: D's on B, A's on C)
+            def claims(harness, sid, sessions=None, include_native=False, _claims=None, **_reads):   # (Fleet's claim table: D's on B, A's on C)
                 mine = (2.0, ("claude", ME), ("claude", ME), "2026-12-09T00:00:02Z")
                 _claims[("opencode", B)] = [(1.0, ("claude", D), ("claude", D), "2026-12-09T00:00:01Z"), mine]
                 _claims[("codex", C)] = [(1.0, ("claude", A), ("claude", A), "2026-12-09T00:00:01Z"), mine]

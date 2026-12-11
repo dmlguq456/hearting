@@ -852,7 +852,7 @@ def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pa
     move it: Fleet's `target_aim`) is this target's: the grant renews it under this ID with its
     record (12-09), judged on the native registry's rows (the grant asks Herdr nothing; an ID with
     a row of its own there is its own target, #2213). ``aimed``: a wait's rule, locked here so its
-    admission under the grant lock reads no screen."""
+    admission under the grant lock reads no screen; the renewal shares its one lineage read."""
     if from_identity is not None:
         from_sid, from_harness = from_identity[0], from_identity[1]
     else:
@@ -870,7 +870,8 @@ def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pa
         steward_seat = _steward_seat(from_harness, from_sid)
     same, fleet = None, peer_message._fleet_steward()
     with contextlib.suppress(Exception):  # unread, the entry under this ID alone is renewed (as before)
-        same = fleet.target_aim(to["harness"], sid, whole=False) if fleet and sid else None
+        same = fleet.target_aim(to["harness"], sid, whole=False, lineage=getattr(aimed, "lineage", None)) if (
+            fleet and sid) else None
     if aimed is not None:
         aimed.lock()  # under the grant lock, no screen read
     result = peer_message.grant_steward(from_harness, from_sid, to, "watch", _utc_now(),
@@ -916,15 +917,16 @@ def _observe_target(payload, target, *, server=None):
 def _aims_at(harness, sid, screens=None):
     """Fleet's one rule naming an entry or a watch's agent this target, the row it shows (`target_aim`: after a person's
     /clear, an old ID with no row of its own is the target's), on the screen's rows read at most once per harness
-    (``screens`` shares that read: a panel SAVE's releases; a wait as it begins and under the grant lock)."""
+    (``screens`` shares that read: a panel SAVE's releases; a wait as it begins and under the grant lock), their lineage
+    asked against this target alone (no lineage graph)."""
     fleet = peer_message._fleet_steward()
     if fleet is None:  # no Fleet: the target's own ID alone
         aimed = lambda e: isinstance(e, dict) and e.get("harness") == harness and bool(sid) and e.get("session_id") == sid  # noqa: E731
         aimed.lock = lambda: None
         return aimed
-    screens, lineage = {} if screens is None else screens, fleet.Lineage()  # one lineage read for the pass
+    screens = {} if screens is None else screens
     return fleet.target_aim(harness, sid, lambda: screens[harness] if harness in screens else screens.setdefault(
-        harness, _live_keys(harness, lineage)), lineage)
+        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), drawn=True)
 
 
 def _watch_agent(record):
@@ -935,15 +937,21 @@ def _watch_agent(record):
 def _names_target(steward, harness, sid, pane=None, aimed=None):
     """Whether ``steward`` (``(sid, harness)``) names this target now: an entry of its marker (under the target's ID or an
     old one of its row, ``aimed`` (`_aims_at`), or a launch entry on its window), else one a role it holds after its own
-    /clear carries. Unreadable: None."""
+    /clear carries. Unreadable: None. An entry under the target's own ID, or a launch entry, is asked first, then one on
+    the target's window: another reads that entry's window ledger and lineage."""
     try:
         aimed = aimed or _aims_at(harness, sid)
-        mine = lambda e: isinstance(e, dict) and (aimed(e) or e.get("harness") == harness and (  # noqa: E731
-            bool(pane) and not e.get("session_id") and e.get("pane") == pane))
+        own = lambda e: isinstance(e, dict) and e.get("harness") == harness and (  # noqa: E731
+            bool(sid) and e.get("session_id") == sid or bool(pane) and not e.get("session_id") and e.get("pane") == pane)
         holder = {"harness": steward[1], "sid": steward[0]}
-        return any(map(mine, peer_message.steward_evidence_targets(_read_json(peer_message.steward_marker_path(
-            steward[1], steward[0]))))) or any(mine(entry) for row in peer_message.open_roles_of(steward[1], steward[0])
-                                              if row.get("holder") == holder for entry in row.get("targets") or ())
+        entries = list(peer_message.steward_evidence_targets(_read_json(peer_message.steward_marker_path(
+            steward[1], steward[0]))))
+        if any(map(own, entries)):
+            return True
+        entries += [entry for row in peer_message.open_roles_of(steward[1], steward[0]) if row.get("holder") == holder
+                    for entry in row.get("targets") or ()]
+        return any(map(own, entries)) or any(isinstance(e, dict) and aimed(e) for e in sorted(
+            entries, key=lambda e: not (isinstance(e, dict) and bool(pane) and e.get("pane") == pane)))
     except Exception:  # noqa: BLE001 - a wait's answer is printed whatever this reads
         return None
 
@@ -10065,7 +10073,8 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             step = ("kept", "release-check-failed")
             if keys:  # no seat, no handover: the roles read above stand
                 held, refused = refusal([row for key in keys for row in handover.resolved_steward_relations(
-                    seat_key=key) if me in (row.get("origin"), row.get("holder"))])
+                    seat_key=key, strict=True)  # a failed read is a failure, not an empty ledger
+                    if me in (row.get("origin"), row.get("holder"))])
                 if refused:
                     result.update(refused)
                     return result

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 from . import native_display, session_registry
 from .collectors import claude, codex, opencode
-from .collectors.procscan import read_proc_start
+from .collectors.procscan import read_proc_start, same_start
 
 
 _LIMIT = 512
@@ -230,7 +230,7 @@ class NativeDisplayReader:
         if read_proc_start(int(pid)) != start:
             return dict.fromkeys(_CELLS)
         current = session_registry.read(harness, int(pid), raise_unread=True)
-        if (current and str(current.get("procStart")) == start
+        if (current and same_start(str(current.get("procStart")), start)
                 and current.get("sessionId") and current["sessionId"] != sid):
             return dict.fromkeys(_CELLS)
         observed = False
