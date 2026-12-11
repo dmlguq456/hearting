@@ -10065,7 +10065,8 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
             step = ("kept", "release-check-failed")
             if keys:  # no seat, no handover: the roles read above stand
                 held, refused = refusal([row for key in keys for row in handover.resolved_steward_relations(
-                    seat_key=key) if me in (row.get("origin"), row.get("holder"))])
+                    seat_key=key, strict=True)  # a failed read is a failure, not an empty ledger
+                    if me in (row.get("origin"), row.get("holder"))])
                 if refused:
                     result.update(refused)
                     return result
