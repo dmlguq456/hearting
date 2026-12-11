@@ -5,8 +5,10 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -1266,6 +1268,175 @@ class BackgroundShellJobsTests(unittest.TestCase):
         self.assertTrue(delta["covered"])
         self.assertEqual(delta["offset"], size)
 
+    @staticmethod
+    def _numbered_jsonl(path, marker, count, line_bytes=64):
+        rows = []
+        for index in range(count):
+            line = json.dumps({"n": index, "m": marker},
+                              separators=(",", ":")).encode()
+            line = line + b" " * (line_bytes - 1 - len(line)) + b"\n"
+            assert len(line) == line_bytes
+            rows.append(line)
+        blob = b"".join(rows)
+        path.write_bytes(blob)
+        return blob
+
+    def test_catchup_inplace_rewrite_midloop_discards_tick_and_rereads(self):
+        # Y1 (12-11 review 🟡1): an in-place rewrite (same inode) during the
+        # catch-up loop splices two generations into one stream on a pinned
+        # fd. The post-loop head-256 comparison must discard the whole tick
+        # (lines=[], reset=True) instead of delivering the splice; the next
+        # tick re-reads the new generation alone. A rename mid-loop stays
+        # safe the old way: the pinned fd finishes the old generation and
+        # the next tick resets on the stamp change.
+        path = self.root / "splice.jsonl"
+        old_blob = self._numbered_jsonl(path, "old", 2048)
+        new_blob = self._numbered_jsonl(self.root / "splice-new.jsonl", "new", 2048)
+        self.assertEqual(len(old_blob), len(new_blob))
+        real_pread = os.pread
+        rewritten = []
+
+        def rewrite_once(fd, count, offset):
+            if offset == 4096 and not rewritten:
+                rewritten.append(True)
+                with open(path, "wb") as stream:
+                    stream.write(new_blob)
+            return real_pread(fd, count, offset)
+
+        with mock.patch.object(shell_jobs, "CATCHUP_CHUNK_BYTES", 4096), \
+                mock.patch.object(shell_jobs, "CATCHUP_BUDGET_S", 30), \
+                mock.patch.object(shell_jobs.os, "pread", side_effect=rewrite_once):
+            spliced = shell_jobs.jsonl_delta(path, "splice-source")
+        self.assertTrue(rewritten)
+        self.assertEqual(spliced["lines"], [])
+        self.assertTrue(spliced["reset"])
+        self.assertEqual(spliced["reason"], "source-rewritten-during-read")
+        follow = shell_jobs.jsonl_delta(path, "splice-source")
+        self.assertFalse(follow["reset"])
+        self.assertEqual({row["m"] for row in follow["lines"]}, {"new"})
+        self.assertEqual([row["n"] for row in follow["lines"]], list(range(2048)))
+
+        path = self.root / "rename.jsonl"
+        self._numbered_jsonl(path, "old", 2048)
+        replacement = self.root / "rename-new.jsonl"
+        new_blob = self._numbered_jsonl(replacement, "new", 2048)
+        renamed = []
+
+        def rename_once(fd, count, offset):
+            if offset == 4096 and not renamed:
+                renamed.append(True)
+                os.replace(replacement, path)
+            return real_pread(fd, count, offset)
+
+        with mock.patch.object(shell_jobs, "CATCHUP_CHUNK_BYTES", 4096), \
+                mock.patch.object(shell_jobs, "CATCHUP_BUDGET_S", 30), \
+                mock.patch.object(shell_jobs.os, "pread", side_effect=rename_once):
+            pinned = shell_jobs.jsonl_delta(path, "rename-source")
+        self.assertTrue(renamed)
+        # Cold start resets once; the pinned fd still delivers the old
+        # generation whole, with no splice.
+        self.assertEqual({row["m"] for row in pinned["lines"]}, {"old"})
+        self.assertEqual([row["n"] for row in pinned["lines"]], list(range(2048)))
+        follow = shell_jobs.jsonl_delta(path, "rename-source")
+        self.assertTrue(follow["reset"])
+        self.assertEqual({row["m"] for row in follow["lines"]}, {"new"})
+
+    def test_catchup_chunk_failure_boundary_gives_exactly_once(self):
+        # Y2 (12-11 review 🟡2): when a chunk read fails, the stored boundary
+        # must advance to the last good chunk end; otherwise the next tick
+        # mistakes the failure for a generation change, resets, and
+        # re-delivers lines the failed tick already returned.
+        path = self.root / "chunkfail.jsonl"
+        self._numbered_jsonl(path, "old", 2048)
+        real_pread = os.pread
+        failed = []
+
+        def fail_second_chunk(fd, count, offset):
+            if offset == 4096 and not failed:
+                failed.append(True)
+                raise OSError("injected-chunk-failure")
+            return real_pread(fd, count, offset)
+
+        with mock.patch.object(shell_jobs, "CATCHUP_CHUNK_BYTES", 4096), \
+                mock.patch.object(shell_jobs, "CATCHUP_BUDGET_S", 30), \
+                mock.patch.object(shell_jobs.os, "pread", side_effect=fail_second_chunk):
+            first = shell_jobs.jsonl_delta(path, "chunkfail-source")
+        self.assertTrue(failed)
+        self.assertEqual(first["state"], "unavailable")
+        self.assertEqual([row["n"] for row in first["lines"]], list(range(64)))
+        with mock.patch.object(shell_jobs, "CATCHUP_CHUNK_BYTES", 4096), \
+                mock.patch.object(shell_jobs, "CATCHUP_BUDGET_S", 30):
+            second = shell_jobs.jsonl_delta(path, "chunkfail-source")
+        self.assertFalse(second["reset"])
+        self.assertEqual([row["n"] for row in first["lines"] + second["lines"]],
+                         list(range(2048)))
+
+    def test_boundary_read_failure_keeps_cursor_without_spurious_reset(self):
+        # Y2 second path: the boundary pread at loop end fails. The stored
+        # boundary is refreshed from bytes already read, so the next tick
+        # (with appended lines) neither resets nor re-delivers old lines.
+        path = self.root / "boundfail.jsonl"
+        self._numbered_jsonl(path, "old", 2048)
+        size = path.stat().st_size
+        real_pread = os.pread
+        failed = []
+
+        def fail_boundary(fd, count, offset):
+            if offset == size - 256 and count == 256 and not failed:
+                failed.append(True)
+                raise OSError("injected-boundary-failure")
+            return real_pread(fd, count, offset)
+
+        with mock.patch.object(shell_jobs.os, "pread", side_effect=fail_boundary):
+            first = shell_jobs.jsonl_delta(path, "boundfail-source")
+        self.assertTrue(failed)
+        self.assertEqual(first["state"], "unavailable")
+        self.assertEqual([row["n"] for row in first["lines"]], list(range(2048)))
+        with open(path, "ab") as stream:
+            for index in range(2048, 2112):
+                line = json.dumps({"n": index, "m": "old"},
+                                  separators=(",", ":")).encode()
+                stream.write(line + b" " * (64 - 1 - len(line)) + b"\n")
+        second = shell_jobs.jsonl_delta(path, "boundfail-source")
+        self.assertFalse(second["reset"])
+        self.assertEqual([row["n"] for row in second["lines"]], list(range(2048, 2112)))
+
+    def test_head_recheck_transient_failure_keeps_lines_without_reset(self):
+        # 🟡2 (12-11 review): a transient OSError from the post-loop head
+        # re-read alone must not be treated as a generation mismatch. The
+        # tick's lines are kept with ``unavailable`` and the cursor/boundary
+        # stay at the last good end, so the next tick delivers only the
+        # append (no rewind to byte zero, no re-delivery). A real head
+        # mismatch still discards the tick (see the in-place rewrite test).
+        path = self.root / "headfail.jsonl"
+        self._numbered_jsonl(path, "old", 2048)
+        real_pread = os.pread
+        head_reads = []
+
+        def fail_head_recheck(fd, count, offset):
+            # Entry snapshot and post-loop recheck are the only 256-byte
+            # reads at offset 0 in this tick (chunk reads are far larger).
+            if offset == 0 and count == 256:
+                head_reads.append(True)
+                if len(head_reads) == 2:
+                    raise OSError("injected-head-recheck-failure")
+            return real_pread(fd, count, offset)
+
+        with mock.patch.object(shell_jobs.os, "pread", side_effect=fail_head_recheck):
+            first = shell_jobs.jsonl_delta(path, "headfail-source")
+        self.assertGreaterEqual(len(head_reads), 2)
+        self.assertEqual(first["state"], "unavailable")
+        self.assertEqual(first["reason"], "OSError")
+        self.assertEqual([row["n"] for row in first["lines"]], list(range(2048)))
+        with open(path, "ab") as stream:
+            for index in range(2048, 2112):
+                line = json.dumps({"n": index, "m": "old"},
+                                  separators=(",", ":")).encode()
+                stream.write(line + b" " * (64 - 1 - len(line)) + b"\n")
+        second = shell_jobs.jsonl_delta(path, "headfail-source")
+        self.assertFalse(second["reset"])
+        self.assertEqual([row["n"] for row in second["lines"]], list(range(2048, 2112)))
+
     def test_catchup_seam_straddling_update_line_completes_next_tick(self):
         # F3/2.4 seam: a task_updated line straddling a chunk boundary stays in
         # carry (no gap, not running yet) and completes on the next tick.
@@ -1532,6 +1703,360 @@ class BackgroundShellJobsTests(unittest.TestCase):
         static_file = shell_jobs.correlate_output_writers(
             exact, [], namespace=namespace, root_pid=pid)
         self.assertEqual(static_file["process_state"], "unknown")
+
+    def test_wrapper_shell_only_writer_is_exact_evidence(self):
+        # 12-11 second cause: `sh -c 'sleep 30 > inner.out'` with the shell's
+        # own stdout on the session output file. exec_children descends past
+        # the wrapper to the leaf (sleep), which never holds the output file;
+        # the verified wrapper ancestor does, and that is exact evidence.
+        # Once the wrapper ends the job is down again, and a chain rooted at
+        # another session never binds.
+        if not os.path.isdir("/proc"):
+            self.skipTest("requires /proc")
+        output = self.root / "wrapper-held.output"
+        inner_out = self.root / "inner.out"
+        output_handle = open(output, "wb")
+        wrapper = None
+        leaf_pid = None
+        try:
+            wrapper = subprocess.Popen(
+                ["sh", "-c", "sleep 30 > '%s'" % inner_out],
+                stdout=output_handle, stderr=subprocess.DEVNULL)
+            root_pid = os.getpid()
+            root_start = shell_jobs._proc_start(root_pid)
+            namespace = shell_jobs._pid_namespace(root_pid)
+            leaf = None
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                tree = procscan.proc_tree()
+                kids = procscan.children_index(tree)
+                candidates = procscan.exec_children(
+                    root_pid, tree=tree, kids=kids, min_age=0,
+                    expected_start=root_start)
+                leaf = next(
+                    (item for item in candidates
+                     if wrapper.pid in [step["pid"] for step in item.get("ancestry", [])]
+                     and item["pid"] != wrapper.pid),
+                    None)
+                if leaf is not None:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(leaf, "exec_children never descended past the wrapper shell")
+            leaf_pid = leaf["pid"]
+            self.assertFalse(shell_jobs._fd_is_writer(leaf_pid, str(output)))
+            self.assertTrue(shell_jobs._fd_is_writer(wrapper.pid, str(output)))
+
+            now = time.time()
+            job = {
+                "harness": "claude", "session_id": "sid-wrapper", "attempt_id": None,
+                "source_generation": "gen-wrapper", "source_locator": "/tmp/wrapper.jsonl",
+                "native_id": "task-wrapper", "native_status": "acknowledged",
+                "background_state": "confirmed", "background_source": "native-task-id",
+                "current_generation_valid": True, "current_execution_state": "unknown",
+                "current_execution_reason": "background-acknowledgement-is-not-execution-proof",
+                "started_at": now - 120, "output_path": str(output),
+                "process_state": "unknown", "output_coverage": "sampled",
+            }
+            tree = procscan.proc_tree()
+            kids = procscan.children_index(tree)
+            seen = shell_jobs.observe_jobs(
+                [job], now=now, parent_pid=root_pid, parent_start=root_start,
+                tree=tree, kids=kids)
+            self.assertEqual(seen[0]["process_state"], "alive")
+            self.assertEqual(seen[0]["current_execution_state"], "running")
+            self.assertEqual(seen[0]["process_identity"]["pid"], wrapper.pid)
+
+            foreign_root = root_pid + 424242
+            foreign = {
+                "pid": leaf_pid, "root_pid": foreign_root,
+                "proc_start": leaf["proc_start"], "ownership_verified": True,
+                "ancestry": [{"pid": foreign_root, "ppid": 0, "start": "1"},
+                             {"pid": wrapper.pid, "ppid": foreign_root,
+                              "start": shell_jobs._proc_start(wrapper.pid)},
+                             {"pid": leaf_pid, "ppid": wrapper.pid,
+                              "start": leaf["proc_start"]}],
+            }
+            bound = shell_jobs.correlate_output_writers(
+                job, [foreign], namespace=namespace, root_pid=root_pid)
+            self.assertEqual(bound["process_state"], "unknown")
+            self.assertEqual(bound["process_reason"], "exact-writer-not-observed")
+
+            wrapper.kill()
+            wrapper.wait(timeout=10)
+            os.kill(leaf_pid, signal.SIGKILL)
+            tree = procscan.proc_tree()
+            kids = procscan.children_index(tree)
+            gone = shell_jobs.observe_jobs(
+                [job], now=now + 1, parent_pid=root_pid, parent_start=root_start,
+                tree=tree, kids=kids)
+            self.assertEqual(gone[0]["process_state"], "dead")
+            self.assertNotEqual(gone[0]["current_execution_state"], "running")
+        except OSError as exc:
+            self.skipTest("cannot spawn the wrapper-shell fixture: %s" % exc)
+        finally:
+            output_handle.close()
+            if wrapper is not None and wrapper.poll() is None:
+                wrapper.kill()
+                wrapper.wait(timeout=10)
+            if leaf_pid is not None:
+                try:
+                    os.kill(leaf_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _kill_wrapper_group(wrapper, leaf_pids=()):
+        for pid in leaf_pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            os.killpg(wrapper.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            wrapper.wait(timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def _wrapper_candidates(self, root_pid, root_start, wrapper_pid):
+        tree = procscan.proc_tree()
+        kids = procscan.children_index(tree)
+        candidates = procscan.exec_children(
+            root_pid, tree=tree, kids=kids, min_age=0, expected_start=root_start)
+        return [item for item in candidates
+                if wrapper_pid in [step["pid"] for step in item.get("ancestry", [])]]
+
+    @staticmethod
+    def _poll_until(probe, timeout=10):
+        deadline = time.time() + timeout
+        while True:
+            value = probe()
+            if value:
+                return value
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.05)
+
+    def _wrapper_job(self, output, native_id):
+        now = time.time()
+        return {
+            "harness": "claude", "session_id": "sid-%s" % native_id,
+            "attempt_id": None, "source_generation": "gen-%s" % native_id,
+            "source_locator": "/tmp/%s.jsonl" % native_id,
+            "native_id": native_id, "native_status": "acknowledged",
+            "background_state": "confirmed", "background_source": "native-task-id",
+            "current_generation_valid": True, "current_execution_state": "unknown",
+            "current_execution_reason": "background-acknowledgement-is-not-execution-proof",
+            "started_at": now - 120, "output_path": str(output),
+            "process_state": "unknown", "output_coverage": "sampled",
+        }
+
+    def _observe_wrapper_job(self, job, root_pid, root_start):
+        tree = procscan.proc_tree()
+        kids = procscan.children_index(tree)
+        return shell_jobs.observe_jobs(
+            [dict(job)], now=time.time(), parent_pid=root_pid,
+            parent_start=root_start, tree=tree, kids=kids)[0]
+
+    def test_writer_evidence_folding_leaf_beats_ancestor_and_dedupes_wrapper(self):
+        # 🔴1 folding, deterministically: matches are folded by (pid, start)
+        # before counting, a leaf holding the file outranks ancestor matches
+        # across candidates, ancestor-only matches dedupe to the wrapper,
+        # and two distinct holding leaves still read multiple-output-writers.
+        root_pid, wrapper_pid = 900001, 100
+        starts = {root_pid: "root-start", wrapper_pid: "wrapper-start",
+                  111: "leaf-a-start", 112: "leaf-b-start"}
+
+        def candidate(pid):
+            return {"pid": pid, "root_pid": root_pid, "proc_start": starts[pid],
+                    "ownership_verified": True,
+                    "ancestry": [{"pid": root_pid, "ppid": 0, "start": starts[root_pid]},
+                                 {"pid": wrapper_pid, "ppid": root_pid,
+                                  "start": starts[wrapper_pid]},
+                                 {"pid": pid, "ppid": wrapper_pid, "start": starts[pid]}]}
+
+        candidates = [candidate(111), candidate(112)]
+        path = self.root / "folding.log"
+        path.touch()
+
+        real_observe = shell_jobs._observe_proc_value
+
+        def observe(pid, kind):
+            if pid == "self":
+                return real_observe(pid, kind)
+            value = "pid:[target]" if kind == "pid_namespace" else starts[pid]
+            return shell_jobs.ProcObservation("observed", value)
+
+        def correlate(writers, native_id):
+            job = {"harness": "claude", "session_id": "sid-folding",
+                   "native_id": native_id, "source_generation": "1",
+                   "output_path": str(path)}
+            with mock.patch.object(shell_jobs, "_observe_proc_value",
+                                   side_effect=observe), \
+                    mock.patch.object(shell_jobs, "_fd_is_writer",
+                                      side_effect=lambda pid, _path: pid in writers):
+                return shell_jobs.correlate_output_writers(
+                    job, candidates, namespace="pid:[target]", root_pid=root_pid)
+
+        pipeline = correlate({wrapper_pid, 112}, "task-fold-pipeline")
+        self.assertEqual(pipeline["process_state"], "alive")
+        self.assertEqual(pipeline["process_identity"]["pid"], 112)
+
+        parallel = correlate({wrapper_pid}, "task-fold-parallel")
+        self.assertEqual(parallel["process_state"], "alive")
+        self.assertEqual(parallel["process_identity"]["pid"], wrapper_pid)
+
+        multiple = correlate({111, 112}, "task-fold-multiple")
+        self.assertEqual(multiple["process_state"], "unknown")
+        self.assertEqual(multiple["process_reason"], "multiple-output-writers")
+
+    def test_pipeline_leaf_holder_wins_over_wrapper_ancestor(self):
+        # 🔴1 probe D2 shape: `sleep 30 | cat` with only cat holding the
+        # session output file. The sleep candidate must not re-count the
+        # wrapper above cat: the job stays running with evidence pid cat.
+        if not os.path.isdir("/proc"):
+            self.skipTest("requires /proc")
+        output = self.root / "pipeline-held.output"
+        output_handle = open(output, "wb")
+        wrapper = None
+        leaf_pids = []
+        try:
+            wrapper = subprocess.Popen(
+                ["sh", "-c", "sleep 30 | cat"], stdout=output_handle,
+                stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                start_new_session=True)
+            root_pid = os.getpid()
+            root_start = shell_jobs._proc_start(root_pid)
+
+            def find_stages():
+                by_comm = {item.get("comm"): item for item in
+                           self._wrapper_candidates(root_pid, root_start, wrapper.pid)
+                           if item["pid"] != wrapper.pid}
+                return by_comm if {"cat", "sleep"} <= set(by_comm) else None
+
+            stages = self._poll_until(find_stages)
+            self.assertIsNotNone(stages, "pipeline stages never became candidates")
+            cat_pid, sleep_pid = stages["cat"]["pid"], stages["sleep"]["pid"]
+            leaf_pids = [cat_pid, sleep_pid]
+            self.assertTrue(shell_jobs._fd_is_writer(cat_pid, str(output)))
+            self.assertFalse(shell_jobs._fd_is_writer(sleep_pid, str(output)))
+            self.assertTrue(shell_jobs._fd_is_writer(wrapper.pid, str(output)))
+
+            seen = self._observe_wrapper_job(
+                self._wrapper_job(output, "task-pipeline"), root_pid, root_start)
+            self.assertEqual(seen["process_state"], "alive")
+            self.assertEqual(seen["current_execution_state"], "running")
+            self.assertEqual(seen["process_identity"]["pid"], cat_pid)
+        except OSError as exc:
+            self.skipTest("cannot spawn the pipeline fixture: %s" % exc)
+        finally:
+            output_handle.close()
+            if wrapper is not None:
+                self._kill_wrapper_group(wrapper, leaf_pids)
+
+    def test_parallel_leaves_share_wrapper_as_single_writer(self):
+        # 🔴1 probe D shape: `sleep & sleep & wait` with only the wrapper
+        # holding the output file. Both leaves reach the same wrapper;
+        # folded by (pid, start) it is one writer, not two.
+        if not os.path.isdir("/proc"):
+            self.skipTest("requires /proc")
+        output = self.root / "parallel-held.output"
+        inner_a, inner_b = self.root / "inner-a.out", self.root / "inner-b.out"
+        output_handle = open(output, "wb")
+        wrapper = None
+        leaf_pids = []
+        try:
+            script = "sleep 30 > '%s' & sleep 30 > '%s' & wait" % (inner_a, inner_b)
+            wrapper = subprocess.Popen(
+                ["sh", "-c", script], stdout=output_handle,
+                stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                start_new_session=True)
+            root_pid = os.getpid()
+            root_start = shell_jobs._proc_start(root_pid)
+
+            def find_leaves():
+                leaves = [item for item in
+                          self._wrapper_candidates(root_pid, root_start, wrapper.pid)
+                          if item["pid"] != wrapper.pid]
+                return leaves if len({item["pid"] for item in leaves}) >= 2 else None
+
+            leaves = self._poll_until(find_leaves)
+            self.assertIsNotNone(leaves, "parallel leaves never became candidates")
+            leaf_pids = [item["pid"] for item in leaves]
+            self.assertTrue(shell_jobs._fd_is_writer(wrapper.pid, str(output)))
+            for leaf_pid in leaf_pids:
+                self.assertFalse(shell_jobs._fd_is_writer(leaf_pid, str(output)))
+
+            seen = self._observe_wrapper_job(
+                self._wrapper_job(output, "task-parallel"), root_pid, root_start)
+            self.assertEqual(seen["process_state"], "alive")
+            self.assertEqual(seen["current_execution_state"], "running")
+            self.assertEqual(seen["process_identity"]["pid"], wrapper.pid)
+        except OSError as exc:
+            self.skipTest("cannot spawn the parallel fixture: %s" % exc)
+        finally:
+            output_handle.close()
+            if wrapper is not None:
+                self._kill_wrapper_group(wrapper, leaf_pids)
+
+    def test_wrapper_evidence_survives_leaf_turnover_while_wrapper_lives(self):
+        # 🔴1 follow-up: with the wrapper as evidence pid, the dead
+        # judgement is bound to the wrapper's lifetime. The first leaf
+        # (`sleep 2`) ends and a new leaf starts under the same wrapper;
+        # the next tick must still read running with evidence pid wrapper
+        # (folded across the turnover), not dead from the first leaf.
+        if not os.path.isdir("/proc"):
+            self.skipTest("requires /proc")
+        output = self.root / "turnover-held.output"
+        inner_a, inner_b = self.root / "turnover-a.out", self.root / "turnover-b.out"
+        output_handle = open(output, "wb")
+        wrapper = None
+        leaf_pids = []
+        try:
+            script = "sleep 2 > '%s'; sleep 30 > '%s'" % (inner_a, inner_b)
+            wrapper = subprocess.Popen(
+                ["sh", "-c", script], stdout=output_handle,
+                stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                start_new_session=True)
+            root_pid = os.getpid()
+            root_start = shell_jobs._proc_start(root_pid)
+            job = self._wrapper_job(output, "task-turnover")
+
+            def find_leaf(exclude_pid=None):
+                leaves = [item for item in
+                          self._wrapper_candidates(root_pid, root_start, wrapper.pid)
+                          if item["pid"] != wrapper.pid
+                          and item["pid"] != exclude_pid]
+                return leaves[0] if leaves else None
+
+            first_leaf = self._poll_until(find_leaf)
+            self.assertIsNotNone(first_leaf, "first leaf never became a candidate")
+            leaf_pids.append(first_leaf["pid"])
+            first_seen = self._observe_wrapper_job(job, root_pid, root_start)
+            self.assertEqual(first_seen["current_execution_state"], "running")
+            self.assertEqual(first_seen["process_identity"]["pid"], wrapper.pid)
+
+            second_leaf = self._poll_until(
+                lambda: find_leaf(exclude_pid=first_leaf["pid"]))
+            self.assertIsNotNone(second_leaf, "second leaf never replaced the first")
+            leaf_pids.append(second_leaf["pid"])
+            self.assertNotEqual(second_leaf["pid"], first_leaf["pid"])
+            self.assertNotIn(first_leaf["pid"], [
+                item["pid"] for item in
+                self._wrapper_candidates(root_pid, root_start, wrapper.pid)])
+
+            second_seen = self._observe_wrapper_job(job, root_pid, root_start)
+            self.assertEqual(second_seen["process_state"], "alive")
+            self.assertEqual(second_seen["current_execution_state"], "running")
+            self.assertEqual(second_seen["process_identity"]["pid"], wrapper.pid)
+        except OSError as exc:
+            self.skipTest("cannot spawn the turnover fixture: %s" % exc)
+        finally:
+            output_handle.close()
+            if wrapper is not None:
+                self._kill_wrapper_group(wrapper, leaf_pids)
 
     def test_previous_writer_death_requires_same_observer_positive_evidence(self):
         path = self.root / "previous-writer.log"
