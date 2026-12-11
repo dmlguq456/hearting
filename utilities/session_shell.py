@@ -1300,7 +1300,9 @@ def block_labels(editor: int) -> dict:
     labels = {key: ui_text("fleet.session_block." + key) for key in (
         *states, "choose", "choose_write", "writing", "writing_choices", "secret_writing_choices", "send", "navigate", "navigate_write",
         "text", "changed", "complete", "busy", "empty", "full", "more", "more_choose", "more_down",
-        "more_page", "more_choices", "sent", "questions", "paste_stalled", "pasting")}
+        "more_page", "more_choices", "sent", "questions", "paste_stalled", "pasting",
+        # 12-11: a question where several may be chosen (`{count}`: how many are on, filled by the editor).
+        "multi_choose", "multi_choose_on")}
     # A sent answer this window has not taken because its screen is too large to read (host `lastHold`).
     labels["hold_screen_large"] = ui_text("peer.delivery.hold_screen_large")
     # 11-28: each waiting question's row leads with the folded strip's word (`◑답 대기`, `◑ to answer`).

@@ -148,7 +148,8 @@ class RedirectTest(Base):
         for part in ("Q1.", "Q2.", "Which scope?"):
             self.assertNotIn(part, checks["question"])
 
-    def test_a_single_multiselect_or_preview_question_is_written_as_text(self):
+    def test_a_single_preview_question_is_written_as_text_and_a_multiselect_one_keeps_its_choices(self):
+        # 12-11 (the person: "애초에 하나만 고르는 모양도 아니고 그냥 선지가 안떴어"): only a preview makes a text question.
         for extra in ({"multiSelect": True}, {"multiSelect": False, "preview": "layout"}):
             with self.subTest(extra=extra):
                 option = {"label": "A", "description": "a"}
@@ -157,7 +158,8 @@ class RedirectTest(Base):
                 payload = claude_payload([{"question": "Pick?", "multiSelect": extra["multiSelect"],
                                            "options": [option, {"label": "B", "description": "b"}]}])
                 (question,) = self.registered("claude", redirect.redirect("claude", payload))
-                self.assertEqual(question["choices"], [])
+                self.assertEqual((question["choices"], question.get("multi")),
+                                 ([], None) if "preview" in extra else (["A", "B"], True))
                 self.answered("claude")
 
     def test_the_three_harnesses_register_the_same_question(self):

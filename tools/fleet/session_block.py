@@ -67,7 +67,8 @@ def sent_values(sent, questions=()):
             shown = _drawable(label or value)
             if shown.strip():
                 out.append(shown)
-    return out[:4]
+    # 12-11: every value a several-choice answer holds (eight choices and a note; four before).
+    return out[:9]
 
 
 def sent_answer_line(sent=(), *, wait="", mark=True, questions=()):
@@ -142,6 +143,12 @@ def question_presentations(items, columns, *, native_wait=None, own=True, brief_
                      (f" · {number}/{boxes} · ", "dim")]
         heading = [("" if native_wait is not None else "◑ ", key), *count,
                    (ui_text("fleet.session_block." + ("compact_" if columns < 64 else "") + state), key)]
+        # 12-11 (the person: "복수선택 옵션도 가능하게", design 가): a question where several may be chosen says so
+        # after its state, and each choice row keeps four cells more for the popup's `[x]`/`[ ]` box.
+        several = question.get("multi") is True and item.get("answer_kind") != "decision" and bool(
+            question.get("choices"))
+        if several:
+            heading.append((" · " + ui_text("fleet.session_block.multi"), key))
         source = []
         decision = item.get("answer_kind") == "decision"
         choices = ["approve", "reject", "defer"] if decision else question.get("choices") or []
@@ -152,11 +159,13 @@ def question_presentations(items, columns, *, native_wait=None, own=True, brief_
             label = choice.get("label", choice.get("value", "?")) if isinstance(choice, dict) else choice
             # 11-17: the number in the question's rose, two cells before the words (the popup bolds it).
             prefix = str(choice_number) + "  "
+            recommended = question.get("recommended")
             recommendation = (ui_text("fleet.session_block.recommended")
-                              if question.get("recommended") == choice_number - 1 else "")
+                              if recommended == choice_number - 1 or several and isinstance(recommended, list)
+                              and choice_number - 1 in recommended else "")
             parts = question_label(label, recommendation)
             # Two cells stay free before the number for the editor's mark column (spec E9 rule 53).
-            room = max(1, width - cell_width(prefix) - 2)
+            room = max(1, width - cell_width(prefix) - 2 - (4 if several else 0))
             for line_index, line in enumerate(wrap_words(parts, room)):
                 options.append([(prefix, "g_blocked") if line_index == 0 else (" " * cell_width(prefix), "dim"), *line])
             # 11-27 (design 가): the choice's words on the rows under its name, from its name's first cell,
@@ -172,7 +181,9 @@ def question_presentations(items, columns, *, native_wait=None, own=True, brief_
                        if state == "open" else [[(ui_text("fleet.session_block." + state), "dim")]],
         }
         if brief_columns is not None and state not in _SENT_STATES:
-            question["display"]["brief_line"] = _brief_line(question)
+            question["display"]["brief_line"] = _brief_line(question) + ([
+                (" · ", "dim"), (ui_text("fleet.session_block.multi_brief", count=len(choices)), "dim")]
+                if several else [])
     return items
 
 
