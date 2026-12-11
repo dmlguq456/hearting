@@ -97,6 +97,19 @@ class PreferenceExchangeTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout.strip()
 
+    def merged(self, name, addresses, keep):
+        """``(kept body, merged addresses in the graveyard, decision operations)`` on one store: the
+        decision is one ``merge`` operation and the other addresses leave the record table."""
+        with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
+            live = dict(con.execute("SELECT id, body FROM records WHERE id IN (%s) AND status='active'"
+                                    % ",".join("?" * len(addresses)), addresses))
+            buried = sorted(r for (r,) in con.execute("SELECT DISTINCT record_id FROM sync_graveyard WHERE effective=1"))
+            decisions = [json.loads(bytes(raw)) for (raw,) in con.execute("SELECT payload_bytes FROM sync_objects")]
+        decisions = [d for d in decisions if d["provenance"].get("reason") == "explicit-split-key-resolution"]
+        self.assertEqual(list(live), [keep], name)
+        self.assertTrue(all(d["kind"] == "merge" for d in decisions), name)
+        return live[keep], [r for r in buried if r in addresses], len(decisions)
+
     def delivery(self, name, rid):
         with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
             return con.execute("SELECT delivery_state FROM records WHERE id=?", (rid,)).fetchone()[0]
@@ -344,9 +357,7 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
             self.mem(second, "resolve", new, LAST, "--parents", *[v["op_id"] for v in shown])
             self.sync(second, first, second)
             for name in ("a", "b"):
-                with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
-                    rows = dict(con.execute("SELECT id, status FROM records WHERE id IN (?, ?)", (old, new)))
-                self.assertEqual(rows, {new: "active", old: "superseded"}, name)   # both kept, one in use
+                self.assertEqual(self.merged(name, [old, new], new)[:2], (LAST, [old]), name)   # one in use, one buried
                 self.assertFalse([c for c in self.conflicts(name) if c.get("kind") == "split-key"], name)
                 tags, _links = self.row(name, new)
                 self.assertIn("preference-said:" + T4, tags)
@@ -382,14 +393,7 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
             self.mem(name, "sync", "--json", remote=True)
         for name in stores:
             self.assertEqual(self.conflicts(name), [])
-            with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
-                for rid in addresses:
-                    status, body, canonical = con.execute(
-                        "SELECT status,body,canonical_id FROM records WHERE id=?", (rid,)).fetchone()
-                    self.assertEqual(canonical, keep)
-                    self.assertEqual(status, "active" if rid == keep else "superseded")
-                    if rid == keep:
-                        self.assertEqual(body, chosen)
+            self.assertEqual(self.merged(name, addresses, keep), (chosen, sorted(set(addresses) - {keep}), 1), name)
             tags, links = self.row(name, keep)
             self.assertEqual("preference-said:" + T4 in tags, chosen == LAST)
             self.assertEqual("evidence:legacy" in links, chosen == LAST)
@@ -431,6 +435,35 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
             self.assertIn(FIRST, output)
             self.assertNotIn(OTHER, output)
             self.assertNotIn(LAST, output)
+
+    def test_a_concurrent_pending_write_holds_back_the_whole_split_decision(self):
+        key = "date-holdback"
+        (keep,) = self.tidy("a", "first", FIRST, SAID_FIRST, T1, key=key)["added"]
+        other = self.driver("b", (
+            "from pathlib import Path\n"
+            "project = mem.project_key(Path.cwd(), seed=True)\n"
+            f"source = mem.preference_source('project', project, [], {key!r})\n"
+            f"print(mem.write_record('durable', 'project', 'preference', {LAST!r}, cwd_origin=project, "
+            f"source=source, record_id='legacy-holdback', tags=['preference-origin:direct','preference-said:{T4}'], "
+            "links=['evidence:legacy'], quiet=True))"))
+        self.sync("a", "b", "a", "b")
+        variants = json.loads(self.mem("a", "show-conflict", keep, "--json").stdout)["variants"]
+        self.mem("a", "resolve", keep, "Use the sidebar for all dates in a table.",
+                 "--parents", *[v["op_id"] for v in variants])
+        self.mem("b", "add", "durable", "decision", LAST, "--scope", "project", "--requires-consume")  # concurrently
+        self.assertEqual(self.delivery("b", other), "pending")
+        self.sync("a", "b", "a", "b")
+        for name in ("a", "b"):
+            with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
+                rows = {rid: (status, body, delivery) for rid, status, body, delivery in con.execute(
+                    "SELECT id, status, body, delivery_state FROM records WHERE id IN (?, ?)", (keep, other))}
+                blocked = [result for (result,) in con.execute(
+                    "SELECT a.result FROM sync_applied a JOIN sync_objects o USING(op_id) WHERE o.kind='merge'")]
+            # Neither the retirement nor the new words: the one decision waits whole; the pending write stays.
+            self.assertEqual(rows, {keep: ("active", FIRST, "ordinary"), other: ("active", LAST, "pending")}, name)
+            self.assertEqual(blocked, ["blocked:blocked-concurrency"], name)
+            (split,) = [c for c in self.conflicts(name) if c.get("kind") == "split-key"]
+            self.assertEqual(sorted(split["record_ids"]), sorted([keep, other]), name)
 
     def test_resolving_with_a_pending_variant_keeps_it_pending_and_both_stores_exchange(self):
         (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1)["added"]

@@ -1361,7 +1361,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                  journal_insert_only=False, journal_actor=None,
                  journal_cwd=_WRITE_EVENT_CWD_UNSET, headline=None, aliases=None,
                  entities=None, topics=None, artifact_refs=None, auto_topics=None,
-                 record_id=None, dedup_body=True, upsert=None, guard=None):
+                 record_id=None, dedup_body=True, upsert=None, guard=None, before_commit=None):
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
@@ -1373,6 +1373,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     prev_links)`` decides, inside the transaction, what a matching ``source`` keeps:
     ``(body, tags, links)``, or ``None`` to leave that record untouched. ``guard(con)`` runs
     first inside the same transaction; a truthy result writes nothing and returns None.
+    ``before_commit(con, op_id)`` hears the operation an update or insert records, before it commits.
     """
     assert tier in TIERS and scope in SCOPES
     topics = canonical_repo_topics(topics)
@@ -1489,9 +1490,11 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                             (existing, _cjk_shadow_text(body)))
             if upsert is None or replaced:  # a kept body keeps its capsule as well
                 refresh_capsule(existing, body_replaced=True)
-            _capture_v2_operation(
+            operation = _capture_v2_operation(
                 con, "put", post_ids=[existing], reason="source-upsert"
             )
+            if before_commit is not None:
+                before_commit(con, operation["op_id"])
             con.commit()
             kept = _source_history_append(replaced) if replaced else False
             if not quiet:
@@ -1592,7 +1595,9 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
         _validate_apid_state(json.loads(stored[0]), json.loads(stored[1]))
         if _apid_set(json.loads(stored[0])) != _apid_set(meta["entities"]):
             raise ApidCapacityError("apid-exact-write-mismatch")
-        _capture_v2_operation(con, "put", post_ids=[sid], reason="record-write")
+        operation = _capture_v2_operation(con, "put", post_ids=[sid], reason="record-write")
+        if before_commit is not None:
+            before_commit(con, operation["op_id"])
         con.commit()
         if retired:
             _source_history_append(retired)
@@ -4157,7 +4162,7 @@ def supersede(rid, by_rid, guard=None, *, before_commit=None):
         con.close()
 
 
-def activate(rid, *, guard=None):
+def activate(rid, *, guard=None, before_commit=None):
     """Guarded reversal: reactivate only after its current successor is inactive."""
     con = get_con()
     try:
@@ -4190,7 +4195,9 @@ def activate(rid, *, guard=None):
             "UPDATE records SET status='active',canonical_id=id,superseded_by=NULL,updated=? WHERE id=?",
             (today(), rid))
         _sync_capsule_row(con, rid)
-        _capture_v2_operation(con, "put", post_ids=[rid], reason="activate")
+        operation = _capture_v2_operation(con, "put", post_ids=[rid], reason="activate")
+        if before_commit is not None:
+            before_commit(con, operation["op_id"])
         con.commit()
         print(f"[activate] {rid}")
         _append_write_event("activate", rid, tier=meta.get("tier"), scope=meta.get("scope"),
@@ -5563,8 +5570,9 @@ def _settled_state(variants, body, fallback):
 def _resolve_split(con, rid, split, body, parents, *, headline=None, aliases=None, entities=None,
                    topics=None, artifact_refs=None):
     """Settle one key held by several active records (inside the caller's transaction): ``rid`` keeps
-    the chosen words and each other address is retired into it. The content write and all edges
-    commit together. Every record stays in the history; a pending one must be consumed first."""
+    the chosen words and every other address merges into it, all as one ``merge`` operation that
+    each replica applies whole or not at all. The merged addresses stay in the graveyard and the
+    operation log; a pending one must be consumed first."""
     variants = _split_variants(con, split)
     for item in variants:
         if item["diagnostic_id"] != "split-key":
@@ -5591,23 +5599,30 @@ def _resolve_split(con, rid, split, body, parents, *, headline=None, aliases=Non
         if value is not None:
             state[name] = sorted(set(value))
     _validate_apid_state(state.get("entities", []), state.get("artifact_refs", []))
-    _materialize_fold_state(con, rid, state)
-    # A supersede changes only its source. Its target must already replay to the selected state.
-    retained = _record_state(con, rid)
-    namespace = _state_namespace(retained)
-    if retained != states[rid]:
-        _capture_v2_operation(con, "put", post_ids=[rid], reason="explicit-split-key-resolution")
+    # D-62/D-63: one decision over several records is one operation. ``merge`` is the protocol's
+    # multi-record kind: the kept address carries the chosen words and every other address is a
+    # tombstoned source with an edge into it, so a concurrent head on any of them blocks the whole
+    # decision on every replica instead of applying part of it. The others stay in the graveyard.
     others = [record for record in split["ids"] if record != rid]
+    prior_states = {record: _record_state(con, record) for record in split["ids"]}
+    graveyard_lines = []
     for record in others:
-        con.execute("UPDATE records SET status='superseded',canonical_id=?,superseded_by=?,updated=? WHERE id=?",
-                    (rid, rid, today(), record))
-        _sync_capsule_row(con, record)
-        operation = _capture_v2_operation(
-            con, "supersede", post_ids=[record, rid],
-            edges={record: {"source": record, "target": rid, "scope": namespace}},
-            reason="explicit-split-key-resolution")
+        line = _graveyard_prepare(con, record, action="merge", canonical=rid)
+        if line is None:
+            print(f"[resolve] graveyard failed; nothing changed: {record}")
+            return False
+        graveyard_lines.append(line)
+    _materialize_fold_state(con, rid, state)
+    namespace = _state_namespace(_record_state(con, rid))
+    for record in others:
+        _delete_rows(con, record)
+    operation = _capture_v2_operation(
+        con, "merge", post_ids=[rid], tombstones={record: "merge" for record in others},
+        edges={record: {"source": record, "target": rid, "scope": namespace} for record in others},
+        prior_states=prior_states, reason="explicit-split-key-resolution")
     con.commit()
-    print(f"[resolve] {rid} keeps the rule; {', '.join(others)} retired into it → {operation['op_id']}")
+    _graveyard_flush(graveyard_lines)
+    print(f"[resolve] {rid} keeps the rule; {', '.join(others)} merged into it → {operation['op_id']}")
     return True
 
 

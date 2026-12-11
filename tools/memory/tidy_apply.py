@@ -926,9 +926,14 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
         return False
     if op["op"] == "reinforce":
         now = _digest(con, op["id"])
-        if now and now["strength"] == (op["before"]["strength"] + 1):
+        landed = _tidy_reinforce_landed(mem, con, op["id"], op["before"]["strength"] + 1)
+        if landed:
             op["after"] = now
             return True
+        if landed is None or (now and now["strength"] == op["before"]["strength"] + 1):
+            # The strength moved, but not by the tidy writer's logged reinforce (a person's own
+            # `mem reinforce`, say), or the log cannot say: keep the journal open, the strength as it is.
+            op["unsettled"] = "unknown"
         return False
     return False
 
@@ -1022,14 +1027,14 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                 if old is None or new is None:
                     return t("tidy.undo.either_gone", old=op["old_id"], new=op["new_id"])
                 if (last.get(op["old_id"]) == op["seq"]
-                        and not _matches_action(mem, con, op, op["old_id"], after.get("old"))):
+                        and not _matches_action(mem, con, op, op["old_id"], after.get("old"), journal.doc["ops"])):
                     return t("tidy.undo.changed", record=op["old_id"])
                 if (last.get(op["new_id"]) == op["seq"]
                         and not (marker_hint and new["status"] == "superseded" and new["superseded_by"] == marker_hint)
-                        and not _matches_action(mem, con, op, op["new_id"], after.get("new"))):
+                        and not _matches_action(mem, con, op, op["new_id"], after.get("new"), journal.doc["ops"])):
                     return t("tidy.undo.changed", record=op["new_id"])
             elif op["op"] == "reinforce":
-                if not _matches_action(mem, con, op, op["id"], op.get("after")):
+                if not _matches_action(mem, con, op, op["id"], op.get("after"), journal.doc["ops"]):
                     return t("tidy.undo.changed", record=op["id"])
     finally:
         con.close()
@@ -1043,13 +1048,51 @@ def _undo_state_sha(state: dict) -> str:
     return _sha(json.dumps(fields, sort_keys=True, ensure_ascii=False))
 
 
-def _matches_action(mem, con, op: dict, rid: str, expected: dict) -> bool:
+def _heads(con, rid: str) -> Optional[list]:
+    try:
+        return sorted(row[0] for row in con.execute("SELECT op_id FROM sync_frontier WHERE record_id=?", (rid,)))
+    except sqlite3.Error:
+        return None
+
+
+def _head_operation(mem, con, rid: str):
+    """``(op_id, provenance, mutation)`` of the record's single current head, else None."""
+    try:
+        rows = con.execute("SELECT f.op_id, o.payload_bytes FROM sync_frontier f JOIN sync_objects o USING(op_id) "
+                           "WHERE f.record_id=?", (rid,)).fetchall()
+        if len(rows) != 1:
+            return None
+        payload = mem.protocol_v2.canonical_loads(bytes(rows[0][1]))
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    mutation = next((m for m in payload.get("mutations") or () if m.get("record_id") == rid), None)
+    return rows[0][0], payload.get("provenance") or {}, mutation
+
+
+def _expected_head(chain, op: dict, rid: str) -> Optional[str]:
+    """The operation that must be the record's head when ``op`` is undone: its own write, or — when a
+    later step of the batch touched the same record — the restore this undo wrote for that step
+    (None: that step's restore left no operation id, so only the state can be compared)."""
+    later = sorted((o for o in chain if o.get("seq", -1) > op.get("seq", -1)
+                    and rid in (o.get("id"), o.get("old_id"), o.get("new_id"))), key=lambda o: o["seq"])
+    return later[0].get("restore_op") if later else op.get("write_op")
+
+
+def _matches_action(mem, con, op: dict, rid: str, expected: dict, chain=()) -> bool:
+    """The record still holds what the batch's step wrote: the state its applying transaction recorded
+    and, as its current head, that very operation — a later write that recreates the same state
+    (a same-day ``mem reinforce``) is someone else's."""
     state = mem._record_state(con, rid)
     if not state:
         return False
     current = _undo_state_sha(state)
     if "applied_sha" in op:
-        return op["applied_sha"].get(rid) == current
+        if op["applied_sha"].get(rid) != current:
+            return False
+        head = _expected_head(chain, op, rid)
+        return head is None or _heads(con, rid) == [head]
     # Older journals kept only a digest. The sole current operation can supply
     # the missing evidence when its recorded state also agrees with the local access date.
     if _digest(con, rid) != expected:
@@ -1062,10 +1105,57 @@ def _matches_action(mem, con, op: dict, rid: str, expected: dict) -> bool:
         payload = mem.protocol_v2.canonical_loads(bytes(heads[0][0]))
     except (sqlite3.Error, ValueError, TypeError):
         return False
-    if not isinstance(payload, dict) or (payload.get("provenance") or {}).get("reason") != op["op"]:
-        return False
+    provenance = (payload.get("provenance") or {}) if isinstance(payload, dict) else {}
+    if provenance.get("reason") != op["op"] or provenance.get("actor") != ACTOR:
+        return False  # the batch's writer, not a person's same-named command
     return any(m["record_id"] == rid and _undo_state_sha(m["post_state"]) == current
                for m in payload["mutations"] if "post_state" in m)
+
+
+def _restored_here(mem, con, op: dict, rid: str) -> bool:
+    """The record's head is the restore this undo wrote for ``op`` (an older journal without its id:
+    a head written by the tidy writer as such a restore, holding the current state)."""
+    if "restore_op" in op:
+        return _heads(con, rid) == [op["restore_op"]]
+    head = _head_operation(mem, con, rid)
+    if head is None:
+        return False
+    _op_id, provenance, mutation = head
+    state = mem._record_state(con, rid)
+    return (provenance.get("actor") == ACTOR and provenance.get("reason") in ("tidy-undo-reinforce", "activate")
+            and bool(mutation) and "post_state" in mutation and state is not None
+            and _undo_state_sha(mutation["post_state"]) == _undo_state_sha(state))
+
+
+def _journal_restore(journal, op: dict):
+    """A ``before_commit`` hook: keep the restore operation's id with its step before it commits."""
+    def hook(_con, operation_id):
+        op["restore_op"] = operation_id
+        journal.flush()
+    return hook
+
+
+def _tidy_reinforce_landed(mem, con, rid: str, strength: int):
+    """For an older journal's unfinished reinforce: True when the store's log holds a reinforce of
+    ``rid`` to ``strength`` by the tidy writer, False when the readable log has none, None when it
+    cannot be read."""
+    try:
+        rows = con.execute("SELECT payload_bytes FROM sync_objects WHERE instr(CAST(payload_bytes AS TEXT), ?) > 0",
+                           (rid,)).fetchall()
+    except sqlite3.Error:
+        return None
+    for (raw,) in rows:
+        try:
+            payload = mem.protocol_v2.canonical_loads(bytes(raw))
+        except (ValueError, TypeError):
+            continue
+        provenance = payload.get("provenance") or {}
+        if provenance.get("actor") != ACTOR or provenance.get("reason") != "reinforce":
+            continue
+        if any(m.get("record_id") == rid and (m.get("post_state") or {}).get("strength") == strength
+               for m in payload.get("mutations") or ()):
+            return True
+    return False
 
 
 def _restore_strength(mem, journal, op: dict) -> bool:
@@ -1074,7 +1164,7 @@ def _restore_strength(mem, journal, op: dict) -> bool:
     con = mem.get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
-        if not _matches_action(mem, con, op, rid, op.get("after")):
+        if not _matches_action(mem, con, op, rid, op.get("after"), journal.doc["ops"]):
             con.rollback()
             return False
         state = mem._record_state(con, rid)
@@ -1082,7 +1172,8 @@ def _restore_strength(mem, journal, op: dict) -> bool:
         journal.flush()
         con.execute("UPDATE records SET strength=?, last_accessed=? WHERE id=?",
                     (before["strength"], before["last_accessed"], rid))
-        mem._capture_v2_operation(con, "put", post_ids=[rid], reason="tidy-undo-reinforce")
+        operation = mem._capture_v2_operation(con, "put", post_ids=[rid], reason="tidy-undo-reinforce")
+        _journal_restore(journal, op)(con, operation["op_id"])
         con.commit()
         mem._append_write_event("tidy-undo-reinforce", rid, tier=state["tier"], scope=state["scope"],
                                 rtype=state["type"], actor=ACTOR)
@@ -1091,7 +1182,7 @@ def _restore_strength(mem, journal, op: dict) -> bool:
         con.close()
 
 
-def _restore_update(mem, op: dict, pkey: str, cwd: str) -> bool:
+def _restore_update(mem, op: dict, pkey: str, cwd: str, journal=None) -> bool:
     """Put back the words, grounds and title a batch's update replaced (the batch's own words go to
     ``mem history``), only if the rule still holds what the batch wrote when the restoring write runs;
     idempotent."""
@@ -1108,7 +1199,8 @@ def _restore_update(mem, op: dict, pkey: str, cwd: str) -> bool:
         guard=lambda con: mem.find_by_source("durable", "project", "preference", op["source"], pkey, con) != op["id"]
         or not _matches_journal_write(con, op),
         upsert=lambda *_: (before["body"], before["tags"], before["links"]), dedup_body=False, quiet=True,
-        journal_action="tidy-undo", journal_actor=ACTOR, journal_cwd=cwd)
+        journal_action="tidy-undo", journal_actor=ACTOR, journal_cwd=cwd,
+        before_commit=_journal_restore(journal, op) if journal is not None else None)
     return rid == op["id"]
 
 
@@ -1130,7 +1222,8 @@ def _undone_here(mem, con, op: dict) -> bool:
     not done by it."""
     if op["op"] == "reinforce" and "restored_sha" in op:
         state = mem._record_state(con, op["id"])
-        return state is not None and _undo_state_sha(state) == op["restored_sha"]
+        return (state is not None and _undo_state_sha(state) == op["restored_sha"]
+                and _restored_here(mem, con, op, op["id"]))
     target = op.get("undo_to") or {}
     if not target:
         return False
@@ -1140,7 +1233,10 @@ def _undone_here(mem, con, op: dict) -> bool:
             return False
         if "restored_sha" in op:
             state = mem._record_state(con, op["old_id"])
-            return state is not None and _undo_state_sha(state) == op["restored_sha"]
+            return (state is not None and _undo_state_sha(state) == op["restored_sha"]
+                    and _restored_here(mem, con, op, op["old_id"]))
+    if "restore_op" in op and any(_heads(con, rid) != [op["restore_op"]] for rid in target):
+        return False
     return all(_full(con, rid) == state for rid, state in target.items())
 
 
@@ -1164,10 +1260,13 @@ def _record_undo_to(mem, journal, op: dict, changes: dict) -> None:
     journal.flush()
 
 
-def _reactivate(mem, op: dict) -> tuple:
-    """Check the retired record under the lock that will activate it."""
+def _reactivate(mem, journal, op: dict) -> tuple:
+    """Check the retired record (state and head) under the lock that will activate it, and keep the
+    activation's operation id with the step before it commits."""
     rid = op["old_id"]
-    return _quiet(mem.activate, rid, guard=lambda con: not _matches_action(mem, con, op, rid, op["after"]["old"]))
+    return _quiet(mem.activate, rid, guard=lambda con: not _matches_action(mem, con, op, rid, op["after"]["old"],
+                                                                           journal.doc["ops"]),
+                  before_commit=_journal_restore(journal, op))
 
 
 def _as_before(state: Optional[dict], before: dict) -> bool:
@@ -1194,7 +1293,7 @@ def _retired_into(mem, rid: str, added: set) -> bool:
     return bool(now) and now["status"] == "superseded" and now["superseded_by"] in added
 
 
-def _takedown(mem, rid: str, marker: str, op: dict) -> tuple:
+def _takedown(mem, rid: str, marker: str, op: dict, chain=()) -> tuple:
     """Retire a row once, checking the recorded state inside the write."""
     con = mem.get_con()
     try:
@@ -1204,7 +1303,7 @@ def _takedown(mem, rid: str, marker: str, op: dict) -> tuple:
     if now and now["status"] == "superseded" and now["superseded_by"] == marker:
         return True, ""
     guard = ((lambda c: not _matches_journal_write(c, op)) if op["op"] == "add"
-             else (lambda c: not _matches_action(mem, c, op, rid, op["after"]["new"])))
+             else (lambda c: not _matches_action(mem, c, op, rid, op["after"]["new"], chain)))
     return _quiet(mem.supersede, rid, marker, guard=guard)
 
 
@@ -1269,13 +1368,13 @@ def undo_batch(mem, batch_id: str) -> tuple:
             _record_undo_to(mem, journal, op, {op["id"]: {
                 "body": before["body"], "tags": sorted(set(before["tags"])), "links": sorted(set(before["links"])),
                 "headline": before["headline"]}})
-            ok = _restore_update(mem, op, pkey, cwd)
+            ok = _restore_update(mem, op, pkey, cwd, journal)
             fail = "" if ok else t("tidy.undo.changed", record=op["id"])
         elif op["op"] == "supersede":
             _record_undo_to(mem, journal, op, {op["old_id"]: {"status": "active", "superseded_by": None}})
-            ok, text = _takedown(mem, op["new_id"], marker, op)
+            ok, text = _takedown(mem, op["new_id"], marker, op, journal.doc["ops"])
             if ok:
-                ok, text = _reactivate(mem, op)
+                ok, text = _reactivate(mem, journal, op)
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
         elif _retired_into(mem, op["id"], added_here):
             ok, fail = True, ""  # this batch's own chain already took it out of use (one it added replaced it)
@@ -1296,7 +1395,7 @@ def undo_batch(mem, batch_id: str) -> tuple:
             found_back.append(op["old_id"])
         elif ok:
             _record_undo_to(mem, journal, op, {op["old_id"]: {"status": "active", "superseded_by": None}})
-            ok, text = _reactivate(mem, op)
+            ok, text = _reactivate(mem, journal, op)
         if not ok:
             journal.flush()
             fail = (t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100]) if text

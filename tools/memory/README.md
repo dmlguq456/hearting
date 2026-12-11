@@ -388,9 +388,12 @@ inspect and resolve those versions at that ID first. The other address stays wit
 the remaining address conflict is settled. Worker inputs, session summaries, candidates
 and recall omit the disputed records until resolution. The original prompt remains evidence of
 what an earlier worker was given. `mem resolve <id> [words] --parents
-<every head>` saves the chosen words at `<id>` and retires the other addresses in one transaction.
-Peers replay a changed target before the individual retirements. A pending record must be consumed
-first. `preference-said:<UTC time>` records when the user said the kept words. A
+<every head>` records the whole decision as one `merge` operation (D-62): the chosen words at
+`<id>`, every other address a merged source that leaves the record table for the graveyard and the
+operation log. Every replica applies it whole or not at all: a concurrent change to any of the
+addresses elsewhere (a pending write, say) holds back both the retirements and the new words as
+D-63 `blocked-concurrency`, and the split stays listed until it is settled again. A pending record
+must be consumed first. `preference-said:<UTC time>` records when the user said the kept words. A
 manual write is said now and replaces the body (`mem history <id>` keeps the old body, tags and
 links in the store that replaced it). Session tidy writes only words quoted from its own input,
 timed by the transcript row that holds them (the input's `said` list; an answer's `answered_at`;
@@ -423,10 +426,15 @@ title, tags, links, status, successor, strength, delivery, access date); a retry
 without writing only when the record holds exactly that state, and after any later change — a
 same-words write, a pending mark, a new title or ground, a read that moved the access date —
 refuses with the journal open and the record as it is. For reinforcement and replacement, the
-journal records the applied state inside the applying transaction. Undo checks that state
-under its write lock. A later read that advances the access date is protected even if it
-occurs before the restoring commit. Older journals can use the recorded operation when
-it still accounts for the current row and its access date. A change to a kept rule does not use the batch's ten new
+journal records the applied state and its operation inside the applying transaction, and each
+restore records its own operation inside the restoring one. Undo checks, under its write lock, the
+state and the record's current head together: still to undo only while the head is the batch's
+operation (or this undo's restore of a later step on the same record), already undone only while
+it is this undo's restore — a later write that recreates the same state, such as a same-day `mem
+reinforce`, is a person's and leaves the journal open. A later read that advances the access date
+is protected even if it occurs before the restoring commit. An earlier build's journal counts an
+operation as the batch's only when the log shows it written by the tidy writer (`tidy-applier`);
+otherwise its reinforce or write stays open as `unknown`. A change to a kept rule does not use the batch's ten new
 records. Times compare as UTC: in one session the harness's own clock orders its rows; across
 sessions and servers the order is only as good as their clocks agree. One `route:<id>` link of this
 session's own route fills a missing `field:`/`unit:` even among several routes.

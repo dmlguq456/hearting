@@ -921,6 +921,71 @@ class PreferenceWriteTest(unittest.TestCase):
                 self.assertEqual(([r.returncode for r in runs], bool(closed)), ([1, 1], False), later)
                 self.assertNotIn("already", runs[0].stdout)
 
+    def test_a_later_write_that_recreates_the_batchs_state_is_not_the_batchs(self):
+        day = lambda d: f"mem.today = lambda: '2026-12-{d:02d}'\n"
+        stop = ("real = tidy_apply._restore_strength\n"
+                "def wrap(*a, **k):\n    assert real(*a, **k)\n    os._exit(75)\ntidy_apply._restore_strength = wrap\n")
+        body = "Keep the dataset revision beside every chart in the report."
+        self.patched(day(1), *self.tidy_files([{"kind": "add", "type": "lesson", "tier": "durable", "body": body,
+                                                "source_key": "same-day"}], "l1", convo(("user", "음", T1))))
+        rid = self.id_of(body)
+        self.patched(day(4), *self.tidy_files([{"kind": "reinforce", "target_id": rid}], "r1", convo(("user", "음", T1))))
+        applied = self.full_row(rid)[0]
+        self.assertEqual(self.patched(stop, "tidy-undo", "r1").returncode, 75)
+        self.patched(day(4), "reinforce", rid)                                  # a person, the same day
+        ready = self.full_row(rid)
+        self.assertEqual(ready[0], applied)                                     # the very state the batch wrote
+        codes = [self.mem("tidy-undo", "r1", ok=False).returncode for _ in range(2)]
+        self.assertEqual((codes, self.full_row(rid)), ([1, 1], ready))         # strength 2, its date, no operation
+        self.assertFalse(json.loads(self.journal("r1").read_text())["undone"])
+        # After an undo brought a replaced lesson back, a person saves that same lesson again: the state
+        # is the one the undo left, but the record's last write is theirs, so the retry leaves it open.
+        lesson = "Record the chart revision note beside every chart in the report."
+        self.patched(day(1), *self.tidy_files([{"kind": "add", "type": "lesson", "tier": "durable", "body": lesson,
+                                                "source_key": "resaved"}], "l2", convo(("user", "음", T1))))
+        old = self.id_of(lesson)
+        self.tidy([self.pref_action(body="Rule: dates go in the first column of every chart table.", source_key="rs",
+                                    new_ref="p"), {"kind": "supersede", "old_id": old, "new_ref": "p"}], "s2",
+                  convo(("user", SAID, T1)))
+        after_activate = "real = mem.activate\ndef wrap(rid, **kw):\n    assert real(rid, **kw)\n    os._exit(75)\nmem.activate = wrap\n"
+        self.assertEqual(self.patched(after_activate, "tidy-undo", "s2").returncode, 75)
+        restored = self.full_row(old)
+        self.mem("add", "durable", "lesson", lesson, "--scope", "project", "--source", "resaved")
+        self.assertEqual(self.full_row(old)[0], restored[0])                    # same state, a new operation
+        codes = [self.mem("tidy-undo", "s2", ok=False).returncode for _ in range(2)]
+        self.assertEqual(codes, [1, 1])
+        self.assertFalse(json.loads(self.journal("s2").read_text())["undone"])
+
+    def legacy_reinforce_journal(self, batch, rid, before):
+        """An earlier build's journal for a reinforce that stopped at ``intent`` (it kept no operation id)."""
+        project = json.loads(self.journal("l-legacy").read_text())["project_key"]
+        self.journal(batch).parent.mkdir(parents=True)
+        self.journal(batch).write_text(json.dumps({
+            "schema_version": 1, "batch_id": batch, "project_key": project, "cwd": str(self.root / "project"),
+            "created": "2026-12-04T00:00:00Z", "undone": None,
+            "ops": [{"op": "reinforce", "id": rid, "before": before, "seq": 0, "state": "intent"}]}))
+
+    def test_an_earlier_builds_reinforce_intent_counts_only_the_tidy_writers_reinforce(self):
+        bodies = ("Keep the chart legend below each figure in drafts.", "Keep the chart legend left of each figure.")
+        self.tidy([{"kind": "add", "type": "lesson", "tier": "durable", "body": b, "source_key": f"legacy-{n}"}
+                   for n, b in enumerate(bodies)], "l-legacy", convo(("user", "음", T1)))
+        person, writer = (self.id_of(b) for b in bodies)
+        for rid, batch in ((person, "old-person"), (writer, "old-writer")):
+            row = self.full_row(rid)[0]
+            self.legacy_reinforce_journal(batch, rid, {"strength": row[5], "last_accessed": row[8]})
+        self.mem("reinforce", person)                                           # only a person reinforced it
+        ready = self.full_row(person)
+        for _ in range(2):
+            refused = self.mem("tidy-undo", "old-person", ok=False)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn(person, refused.stdout)
+        self.assertEqual(self.full_row(person), ready)
+        self.assertFalse(json.loads(self.journal("old-person").read_text())["undone"])
+        self.mem("reinforce", writer, MEM_ACTOR="tidy-applier")                # the earlier build's own write
+        self.assertEqual(self.mem("tidy-undo", "old-writer").returncode, 0)
+        self.assertEqual(self.full_row(writer)[0][5], 1)
+        self.assertTrue(json.loads(self.journal("old-writer").read_text())["undone"])
+
     def test_a_history_restore_after_an_interrupted_write_is_reported_and_kept(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
         before = self.active()[rid]
