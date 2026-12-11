@@ -1,0 +1,1 @@
+../../../../tools/install/release_liveness_darwin.test.py

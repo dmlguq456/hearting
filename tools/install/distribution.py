@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import plistlib
+import queue
 import re
 import shutil
 import stat
@@ -4407,7 +4408,8 @@ def _projection_pointer(value: str, family: str) -> Path | None:
     return None
 
 
-def _projection_targets(entry: Path, projections: list[str], family: str) -> set[str] | None:
+def _projection_targets(started: float | None, projections: list[str],
+                        family: str) -> set[str] | None:
     """The releases a process started through a moving link can lean on, or None.
 
     A process that holds its code root open -- `dispatch_contract._CODE_ROOT_FD`
@@ -4428,7 +4430,6 @@ def _projection_targets(entry: Path, projections: list[str], family: str) -> set
     So a window older than its link's last move keeps the family until it is
     started again, and then holds its own release through its descriptor.
     """
-    started = _process_started_at(entry)
     if not projections or started is None:
         return None
     margin = _POINTER_ROTATION_MARGIN_SECONDS
@@ -4490,6 +4491,223 @@ def _named_descriptors(arguments: list[str], pid: str) -> list[str]:
     return numbers
 
 
+class _ProcEntry:
+    """One Linux `/proc` entry, read exactly as the release scan always read it."""
+
+    def __init__(self, entry: Path) -> None:
+        self.entry, self.pid = entry, entry.name
+
+    def owner(self) -> int | None:
+        try:
+            return self.entry.stat().st_uid
+        except OSError:
+            return None
+
+    def words(self, name: str) -> str | None:
+        """`environ` or `cmdline` as NUL-separated text; None when unread."""
+        try:
+            return (self.entry / name).read_text(encoding="utf-8", errors="replace")
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def paths(self) -> list[tuple[str, int | None]]:
+        """`(path, descriptor)` for cwd, exe and each descriptor read; cwd and exe have none."""
+        links = [self.entry / "cwd", self.entry / "exe"]
+        try:
+            links.extend((self.entry / "fd").iterdir())
+        except OSError:
+            pass
+        found = []
+        for link in links:
+            try:
+                value = os.readlink(link)
+            except OSError:
+                continue
+            found.append((value, int(link.name) if link.parent == self.entry / "fd" else None))
+        return found
+
+    def identity(self, descriptor: int) -> tuple[int, int] | None:
+        try:
+            info = (self.entry / "fd" / str(descriptor)).stat()
+        except OSError:
+            return None
+        return info.st_dev, info.st_ino
+
+    def is_directory(self, descriptor: int) -> bool:
+        return os.path.isdir(self.entry / "fd" / str(descriptor))
+
+    def named_descriptors(self, arguments: list[str]) -> list[str]:
+        return _named_descriptors(arguments, self.pid)
+
+    def descriptor(self, number: str) -> str:
+        return os.readlink(self.entry / "fd" / number)
+
+    def alive(self) -> bool:
+        return self.entry.exists()
+
+    def started_at(self) -> float | None:
+        return _process_started_at(self.entry)
+
+
+class _LibprocProcess:
+    """One macOS process, read through `utilities/process_row.py` (libproc, sysctl).
+
+    The same kinds of facts as `_ProcEntry`: environment, argv, cwd, executable,
+    open files. One differs: macOS withholds the environment of its platform
+    binaries (`/bin/zsh`, `/bin/sh`, `/bin/bash`, `/bin/sleep`, `ssh`) and of some
+    app helpers -- `KERN_PROCARGS2` ends after argv, so `environ()` reads an empty
+    list (402 of 454 own processes on a Mac, 12-10). Such a process is judged by
+    argv, cwd, executable and open files alone, and is not counted as unreadable.
+    """
+
+    def __init__(self, reader, pid: int) -> None:
+        self.reader, self.number, self.pid = reader, pid, str(pid)
+        self.directories: set[int] = set()
+
+    def owner(self) -> int | None:
+        # Another user's process reads as nothing (pid 1 too), like a gone one.
+        row = self.reader.row(self.number)
+        return None if row is None else row["uid"]
+
+    def words(self, name: str) -> str | None:
+        read = self.reader.environ if name == "environ" else self.reader.argv
+        words = read(self.number)
+        return None if words is None else b"\0".join(words).decode("utf-8", "replace")
+
+    def paths(self) -> list[tuple[str, int | None]] | None:
+        """As `_ProcEntry.paths`; None when the reads have not answered in time.
+
+        libproc fills a stat of the cwd and of each open file (`vn_stat`), so a
+        process working on a network mount that stopped answering stalls here.
+        """
+        answered, found = _answered(("paths", self.number), self._paths)
+        return found if answered else None
+
+    def _paths(self) -> list[tuple[str, int | None]]:
+        found = [(_darwin_path(value), None)
+                 for value in (self.reader.cwd(self.number), self.reader.executable(self.number))
+                 if value]
+        files = self.reader.open_files(self.number) or []
+        self.directories = {descriptor for descriptor, _path, is_dir in files if is_dir}
+        return found + [(_darwin_path(path), descriptor) for descriptor, path, _is_dir in files]
+
+    def identity(self, descriptor: int) -> tuple[int, int] | None:
+        # Asked only of this process's own descriptors.
+        try:
+            info = os.fstat(descriptor)
+        except OSError:
+            return None
+        return info.st_dev, info.st_ino
+
+    def is_directory(self, descriptor: int) -> bool:
+        return descriptor in self.directories
+
+    def named_descriptors(self, arguments: list[str]) -> list[str]:
+        # `/proc/self/fd/N` names nothing on macOS: there is no `/proc`.
+        return []
+
+    def started_at(self) -> float | None:
+        row = self.reader.row(self.number)
+        return None if row is None else float(row["start"])  # whole seconds since the epoch
+
+
+def _darwin_path(value: str) -> str:
+    """A path macOS may name through the data volume, as the same path from `/`."""
+    data = "/System/Volumes/Data/"
+    return value[len(data) - 1:] if value.startswith(data) else value
+
+
+# A Mac's network mount stops answering while its tunnel is down (12-10: 4 of
+# 453 own processes had an argv path on nfs or autofs). Pruning runs inside the
+# update's distribution lock and the dispatch admission locks, and the
+# scheduled job has no time bound: one such path held every lock until it
+# answered, asked again for each release (measured: 8 s per ask, 24 s for three).
+# The same holds for libproc's cwd and open-file reads and for following a
+# projected argv path to its pointer (review 2026-12-11).
+_PATH_ANSWER_SECONDS = 5.0
+_UNANSWERED_PATHS: set = set()  # what did not answer: ("path", p), ("paths", pid), ("pointer", ps)
+_PATH_WORKER: list = []  # the requests queue of the thread answering now
+
+
+def _answered(key: tuple, call) -> tuple[bool, object]:
+    """`(True, call())`; on macOS `(False, None)` when it has not answered in time.
+
+    The call runs on one daemon thread. A key that did not answer is not asked
+    again in this process; the thread left waiting on it stays behind, and the
+    next call gets a thread of its own. Linux calls directly, as before.
+    """
+    if sys.platform != "darwin":
+        return True, call()
+    if key in _UNANSWERED_PATHS:
+        return False, None
+    if not _PATH_WORKER:
+        requests = queue.SimpleQueue()
+
+        def serve() -> None:
+            while True:
+                asked, answer, done = requests.get()
+                try:
+                    answer.append((True, asked()))
+                except Exception as exc:  # noqa: BLE001 - raised again by the asker
+                    answer.append((False, exc))
+                done.set()
+
+        threading.Thread(target=serve, name="release-path-resolver", daemon=True).start()
+        _PATH_WORKER.append(requests)
+    answer, done = [], threading.Event()
+    _PATH_WORKER[0].put((call, answer, done))
+    if not done.wait(_PATH_ANSWER_SECONDS):
+        _UNANSWERED_PATHS.add(key)
+        _PATH_WORKER.clear()
+        return False, None
+    succeeded, value = answer[0]
+    if not succeeded:
+        raise value
+    return True, value
+
+
+def _resolved(value: str) -> str | None:
+    """`os.path.realpath(value)`; on macOS None when it has not answered in time."""
+    answered, resolved = _answered(("path", value), lambda: os.path.realpath(value))
+    return resolved if answered else None
+
+
+@functools.cache
+def _process_row_module():
+    """`utilities/process_row.py` of the release this file runs from, or None.
+
+    The standalone copy in install.sh runs outside any release and has none.
+    """
+    here = Path(__file__).resolve()
+    if here.parent.name != "install" or here.parent.parent.name != "tools":
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "_hearting_process_row", here.parents[2] / "utilities" / "process_row.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        return None
+
+
+def _live_processes() -> list | None:
+    """Every process the release scan reads, or None when the list cannot be read.
+
+    Linux reads `/proc`. macOS has none; `utilities/process_row.py` reads the
+    same facts through libproc and sysctl, and without it the list is unreadable.
+    """
+    if sys.platform == "darwin":
+        reader = _process_row_module()
+        pids = None if reader is None else reader.pids()
+        return None if pids is None else [_LibprocProcess(reader, pid) for pid in pids]
+    try:
+        return [_ProcEntry(entry) for entry in Path("/proc").iterdir() if entry.name.isdigit()]
+    except OSError:
+        return None
+
+
 def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
     """Is any live process running out of this release right now?
 
@@ -4514,41 +4732,44 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
     Contract: a harness script or service resolves its own code from
     `Path(__file__).resolve()` or `AGENT_HOME`, never from a projection path
     it receives as an argument; the assumption relies on that contract.
-    A `/proc` that cannot be
+    A process list that cannot be
     enumerated returns in-use: undecidable is in use, like every other source
     here. A pid that disappears mid-scan is skipped -- that one is decidable
-    (it is gone).
+    (it is gone). Linux reads `/proc`; macOS reads the same facts through
+    libproc (`_live_processes`), and the verdict below is the same for both.
+    Known macOS limit, stated rather than hidden: most processes there (shells,
+    `sleep`, `ssh`) show no environment, so a release named only in such a
+    process's environment is not seen. On Linux (12-10) 1 of 55 holds came from
+    the environment alone, an opencode process -- a kind macOS does read. Also
+    macOS only: a path read that does not answer (`_answered`: an argv path, the
+    cwd and open files libproc stats, a projected path's pointer) keeps the
+    release instead of holding the update and its locks until it does.
     """
 
     real = os.path.realpath(candidate)
     prefix = real.rstrip("/") + "/"
-    proc = Path("/proc")
-    try:
-        entries = [entry for entry in proc.iterdir() if entry.name.isdigit()]
-    except OSError:
+    processes = _live_processes()
+    if processes is None:
         return True, "proc-unreadable"
     uid = os.getuid()
     opaque = 0
     owned_fds = _registry_lock_owned_fds()
-    for entry in entries:
-        try:
-            if entry.stat().st_uid != uid:
-                # Noise reduction, not a correctness gate: another user's
-                # process cannot be running out of this user's
-                # `~/.local/share` release tree, and skipping them keeps the
-                # opaque-process count below from naming hundreds of foreign
-                # pids. Because unreadable processes are skipped rather than
-                # treated as undecidable, removing this filter changes no
-                # verdict -- so no test claims otherwise.
-                continue
-        except OSError:
+    for process in processes:
+        if process.owner() != uid:
+            # Noise reduction, not a correctness gate: another user's
+            # process cannot be running out of this user's
+            # `~/.local/share` release tree, and skipping them keeps the
+            # opaque-process count below from naming hundreds of foreign
+            # pids. Because unreadable processes are skipped rather than
+            # treated as undecidable, removing this filter changes no
+            # verdict -- so no test claims otherwise. A process gone
+            # before it was read (no owner) is skipped too.
             continue
         readable = False
         arguments = []
         for name, separator in (("environ", "\0"), ("cmdline", "\0")):
-            try:
-                blob = (entry / name).read_text(encoding="utf-8", errors="replace")
-            except (OSError, UnicodeDecodeError):
+            blob = process.words(name)
+            if blob is None:
                 continue
             readable = True
             for field in blob.split(separator):
@@ -4556,14 +4777,9 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
                     continue
                 value = field.split("=", 1)[1] if name == "environ" and "=" in field else field
                 if value == real or value.startswith(prefix):
-                    return True, f"live-process:{entry.name}"
+                    return True, f"live-process:{process.pid}"
                 if name == "cmdline":
                     arguments.append(value)
-        links = [entry / "cwd", entry / "exe"]
-        try:
-            links.extend((entry / "fd").iterdir())
-        except OSError:
-            pass
         release_reference = False
         family = str(candidate.parent.resolve()).rstrip("/") + "/"
         # Assumption: a process whose python or shell script is a real path
@@ -4581,49 +4797,41 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
         # superseded.
         script = _interpreted_script(arguments)
         if (script and script.startswith(family)
-                and os.path.realpath(script) == script):
+                and _resolved(script) == script):
             release_reference = True
-        for link in links:
-            try:
-                value = os.readlink(link)
-            except OSError:
-                continue
+        paths = process.paths()
+        if paths is None:
+            return True, f"live-process:{process.pid}:path-unanswered"
+        for value, descriptor in paths:
             readable = True
-            if entry.name == str(os.getpid()) and link.parent == entry / "fd":
-                try:
-                    fd_number = int(link.name)
-                    descriptor_stat = link.stat()
-                except (OSError, ValueError):
-                    fd_number = -1
-                    descriptor_stat = None
-                exact = owned_fds.get(fd_number)
-                if (exact is not None and descriptor_stat is not None
-                        and (descriptor_stat.st_dev, descriptor_stat.st_ino) == exact):
+            if process.pid == str(os.getpid()) and descriptor is not None:
+                exact = owned_fds.get(descriptor)
+                if exact is not None and process.identity(descriptor) == exact:
                     # Exclude only this thread's exact boundary-owned fd in
                     # this process. A second open of the same lock inode has
                     # another descriptor number and remains genuine use.
                     continue
             if value == real or value.startswith(prefix):
-                return True, f"live-process:{entry.name}"
-            if (link.parent == entry / "fd" and Path(value).parent == candidate.parent.resolve()
-                    and os.path.isdir(link)):
+                return True, f"live-process:{process.pid}"
+            if (descriptor is not None and Path(value).parent == candidate.parent.resolve()
+                    and process.is_directory(descriptor)):
                 release_reference = True
         # A descriptor the process names in its own arguments (dispatch passes
         # `--worktree /proc/self/fd/5`) is one it means to use. Read it again
         # here: if it cannot be read while the process still lives, it keeps
         # the release; only a process that is gone, or a closed descriptor,
         # leaves it (review 2026-11-27: one PermissionError dropped the hold).
-        for number in _named_descriptors(arguments, entry.name):
+        for number in process.named_descriptors(arguments):
             try:
-                value = os.readlink(entry / "fd" / number)
+                value = process.descriptor(number)
             except FileNotFoundError:
                 continue
             except OSError:
-                if entry.exists():
-                    return True, f"live-process:{entry.name}:descriptor-unreadable"
+                if process.alive():
+                    return True, f"live-process:{process.pid}:descriptor-unreadable"
                 continue
             if value == real or value.startswith(prefix):
-                return True, f"live-process:{entry.name}"
+                return True, f"live-process:{process.pid}"
         if not release_reference and candidate.parent.name == "releases":
             # Only actual absolute argv paths, never arbitrary command text.
             # A `/proc/self/...` argument (dispatch passes `--worktree
@@ -4631,14 +4839,25 @@ def _release_held_by_live_process(candidate: Path) -> tuple[bool, str]:
             # boundary its descriptors include lock files inside releases, so
             # it read as a projection into the family. The process's own
             # descriptors are read directly above.
-            projections = [value for value in arguments if value.startswith("/")
-                           and not value.startswith("/proc/")
-                           and os.path.realpath(value) != value
-                           and os.path.realpath(value).startswith(family)]
+            projections = []
+            for value in arguments:
+                if not value.startswith("/") or value.startswith("/proc/"):
+                    continue
+                resolved = _resolved(value)
+                if resolved is None:
+                    # It may lead anywhere, this release included.
+                    return True, f"live-process:{process.pid}:path-unanswered"
+                if resolved != value and resolved.startswith(family):
+                    projections.append(value)
             if projections:
-                targets = _projection_targets(entry, projections, family)
+                started = process.started_at()
+                answered, targets = _answered(
+                    ("pointer", tuple(projections)),
+                    lambda: _projection_targets(started, projections, family))
+                if not answered:
+                    return True, f"live-process:{process.pid}:path-unanswered"
                 if targets is None or real in targets:
-                    return True, f"live-process:{entry.name}:unsealed-projection"
+                    return True, f"live-process:{process.pid}:unsealed-projection"
             # Started through `current` after a known move: it holds only the
             # targets that pointer has named since, not this candidate.
         if not readable:
