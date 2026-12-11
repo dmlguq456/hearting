@@ -45,6 +45,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from typing import Optional
 
@@ -659,26 +660,28 @@ class Batch:
 
     def _supersede(self, index: int, old_id: str, new_id: str, created: bool = False) -> None:
         mem = self.mem
-        con = mem.get_con()
-        try:
-            before = _digest(con, old_id)
-        finally:
-            con.close()
-        op = self.journal.intent(op="supersede", old_id=old_id, new_id=new_id, before=before)
-        ok, text = _quiet(mem.supersede, old_id, new_id)
+        op = None
+
+        def journal_write(con, operation_id):
+            nonlocal op
+            old = _digest(con, old_id)
+            retired = mem._record_state(con, old_id)
+            op = self.journal.intent(
+                op="supersede", old_id=old_id, new_id=new_id, write_op=operation_id,
+                before={**old, "status": "active", "superseded_by": None},
+                after={"old": old, "new": _digest(con, new_id)},
+                applied_sha={old_id: _undo_state_sha(retired), new_id: _undo_state_sha(mem._record_state(con, new_id))},
+                restored_sha=_undo_state_sha({**retired, "status": "active", "superseded_by": None, "canonical_id": old_id}))
+
+        ok, text = _quiet(mem.supersede, old_id, new_id, before_commit=journal_write)
         if not ok:
-            self.journal.drop(op)
             self.result["skipped"].append({"kind": "supersede", "reason": "supersede-refused: " + text[:120],
                                            "index": index})
             if created:
                 # The new record was only made for this supersede; do not leave it in use.
                 self._retire_created(new_id)
             return
-        con = mem.get_con()
-        try:
-            self.journal.done(op, after={"old": _digest(con, old_id), "new": _digest(con, new_id)})
-        finally:
-            con.close()
+        self.journal.done(op)
         if created and new_id in self.result["added"]:
             self.result["added"].remove(new_id)
         self.result["superseded"].append({"old": old_id, "new": new_id})
@@ -690,24 +693,19 @@ class Batch:
 
     def _reinforce(self, index: int, rid: str) -> None:
         mem = self.mem
-        con = mem.get_con()
-        try:
-            row = _row(con, rid)
-        finally:
-            con.close()
-        before = {"strength": row[9] or 1, "last_accessed": row[10]}
-        op = self.journal.intent(op="reinforce", id=rid, before=before)
-        ok, text = _quiet(mem.reinforce, rid)
+        op = None
+
+        def journal_write(con, before, operation_id):
+            nonlocal op
+            op = self.journal.intent(op="reinforce", id=rid, before=before, after=_digest(con, rid),
+                                     write_op=operation_id, applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
+
+        ok, text = _quiet(mem.reinforce, rid, before_commit=journal_write)
         if not ok:
-            self.journal.drop(op)
             self.result["skipped"].append({"kind": "reinforce", "reason": "reinforce-refused: " + text[:120],
                                            "index": index})
             return
-        con = mem.get_con()
-        try:
-            self.journal.done(op, after=_digest(con, rid))
-        finally:
-            con.close()
+        self.journal.done(op)
         self.result["reinforced"].append(rid)
 
 
@@ -885,6 +883,12 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
     landed when its record carries this batch's ``tidy-batch:<id>`` link (only this batch's write adds
     it; a later write keeps it); what it wrote is the ``planned`` state its journal held before the
     write, so a later edit is never taken for this batch's (None: the journal cannot say)."""
+    if "write_op" in op:
+        try:
+            return con.execute("SELECT 1 FROM sync_objects WHERE op_id=?", (op["write_op"],)).fetchone() is not None
+        except sqlite3.Error:
+            op["unsettled"] = "unknown"
+            return False
     keyed = str(op.get("source") or "").startswith("pref:")
     if op["op"] in ("add", "update") and keyed:
         rid, conflicted = mem._preference_address(con, "project", pkey, op.get("source"), op.get("id"))
@@ -990,7 +994,7 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
         # Only a record's last op in this batch must still hold; undoing that one brings the earlier back.
         last = {rid: op["seq"] for op in done for rid in (op.get("id"), op.get("old_id"), op.get("new_id")) if rid}
         for op in done:
-            if _undone_here(con, op):
+            if _undone_here(mem, con, op):
                 continue  # an earlier run of this undo finished it and stopped before its journal said so
             if op["op"] in ("add", "update", "reinforce") and last.get(op.get("id")) != op["seq"]:
                 continue
@@ -1017,35 +1021,71 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                 after = op.get("after") or {}
                 if old is None or new is None:
                     return t("tidy.undo.either_gone", old=op["old_id"], new=op["new_id"])
-                if old != after.get("old") and last.get(op["old_id"]) == op["seq"]:
+                if (last.get(op["old_id"]) == op["seq"]
+                        and not _matches_action(mem, con, op, op["old_id"], after.get("old"))):
                     return t("tidy.undo.changed", record=op["old_id"])
-                if new != after.get("new") and last.get(op["new_id"]) == op["seq"] and not (
-                        marker_hint and new["status"] == "superseded" and new["superseded_by"] == marker_hint):
+                if (last.get(op["new_id"]) == op["seq"]
+                        and not (marker_hint and new["status"] == "superseded" and new["superseded_by"] == marker_hint)
+                        and not _matches_action(mem, con, op, op["new_id"], after.get("new"))):
                     return t("tidy.undo.changed", record=op["new_id"])
             elif op["op"] == "reinforce":
-                now, after = _digest(con, op["id"]), op.get("after")
-                if now is None or now != after:  # its own finished result was recognized above
+                if not _matches_action(mem, con, op, op["id"], op.get("after")):
                     return t("tidy.undo.changed", record=op["id"])
     finally:
         con.close()
     return None
 
 
-def _restore_strength(mem, rid: str, before: dict, expect: Optional[dict] = None) -> bool:
-    """Put back a reinforce's strength and access date while the record still holds the reinforced
-    state ``expect`` (checked inside the write)."""
+def _undo_state_sha(state: dict) -> str:
+    # A later action in the same batch can restore the words on a different day.
+    # last_accessed is a user-visible field that this undo writes, so keep it.
+    fields = {k: v for k, v in state.items() if k != "updated"}
+    return _sha(json.dumps(fields, sort_keys=True, ensure_ascii=False))
+
+
+def _matches_action(mem, con, op: dict, rid: str, expected: dict) -> bool:
+    state = mem._record_state(con, rid)
+    if not state:
+        return False
+    current = _undo_state_sha(state)
+    if "applied_sha" in op:
+        return op["applied_sha"].get(rid) == current
+    # Older journals kept only a digest. The sole current operation can supply
+    # the missing evidence when its recorded state also agrees with the local access date.
+    if _digest(con, rid) != expected:
+        return False
+    try:
+        heads = con.execute("SELECT o.payload_bytes FROM sync_frontier f JOIN sync_objects o USING(op_id) "
+                            "WHERE f.record_id=?", (rid,)).fetchall()
+        if len(heads) != 1:
+            return False
+        payload = mem.protocol_v2.canonical_loads(bytes(heads[0][0]))
+    except (sqlite3.Error, ValueError, TypeError):
+        return False
+    if not isinstance(payload, dict) or (payload.get("provenance") or {}).get("reason") != op["op"]:
+        return False
+    return any(m["record_id"] == rid and _undo_state_sha(m["post_state"]) == current
+               for m in payload["mutations"] if "post_state" in m)
+
+
+def _restore_strength(mem, journal, op: dict) -> bool:
+    """Verify the applied record and save the expected result under the same write lock."""
+    rid, before = op["id"], op["before"]
     con = mem.get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
-        row = con.execute("SELECT tier, scope, type FROM records WHERE id=?", (rid,)).fetchone()
-        if row is None or (expect is not None and _digest(con, rid) != expect):
+        if not _matches_action(mem, con, op, rid, op.get("after")):
             con.rollback()
             return False
+        state = mem._record_state(con, rid)
+        op["restored_sha"] = _undo_state_sha({**state, **before})
+        journal.flush()
         con.execute("UPDATE records SET strength=?, last_accessed=? WHERE id=?",
                     (before["strength"], before["last_accessed"], rid))
         mem._capture_v2_operation(con, "put", post_ids=[rid], reason="tidy-undo-reinforce")
         con.commit()
-        mem._append_write_event("tidy-undo-reinforce", rid, tier=row[0], scope=row[1], rtype=row[2], actor=ACTOR)
+        mem._append_write_event("tidy-undo-reinforce", rid, tier=state["tier"], scope=state["scope"],
+                                rtype=state["type"], actor=ACTOR)
         return True
     finally:
         con.close()
@@ -1083,11 +1123,14 @@ def _full(con, rid: str) -> Optional[dict]:
             "strength": row[6] or 1, "delivery_state": row[7] or "ordinary", "last_accessed": row[8]}
 
 
-def _undone_here(con, op: dict) -> bool:
+def _undone_here(mem, con, op: dict) -> bool:
     """This undo already finished the step: every record holds exactly the ``undo_to`` state the step
     recorded just before it wrote (a supersede's successor also out of use). Anything else — the
     batch's own state still there, or a later write, title, ground, pending state or read since — is
     not done by it."""
+    if op["op"] == "reinforce" and "restored_sha" in op:
+        state = mem._record_state(con, op["id"])
+        return state is not None and _undo_state_sha(state) == op["restored_sha"]
     target = op.get("undo_to") or {}
     if not target:
         return False
@@ -1095,19 +1138,24 @@ def _undone_here(con, op: dict) -> bool:
         new = _digest(con, op["new_id"])
         if new is None or new["status"] == "active":
             return False
+        if "restored_sha" in op:
+            state = mem._record_state(con, op["old_id"])
+            return state is not None and _undo_state_sha(state) == op["restored_sha"]
     return all(_full(con, rid) == state for rid, state in target.items())
 
 
 def _settled(mem, op: dict) -> bool:
     con = mem.get_con()
     try:
-        return _undone_here(con, op)
+        return _undone_here(mem, con, op)
     finally:
         con.close()
 
 
 def _record_undo_to(mem, journal, op: dict, changes: dict) -> None:
     """Write into the journal, before the step writes, the full state each record will hold after it."""
+    if op.get("undo_to"):
+        return
     con = mem.get_con()
     try:
         op["undo_to"] = {rid: {**(_full(con, rid) or {}), **fields} for rid, fields in changes.items()}
@@ -1117,19 +1165,9 @@ def _record_undo_to(mem, journal, op: dict, changes: dict) -> None:
 
 
 def _reactivate(mem, op: dict) -> tuple:
-    """Bring back the record a supersede replaced, only while everything but its status still is what
-    this step recorded in ``undo_to`` (a retired record takes no ordinary write; ``activate`` itself
-    checks its successor is out of use inside its transaction)."""
-    keep = {name: value for name, value in op["undo_to"][op["old_id"]].items() if name not in ("status", "superseded_by")}
-    con = mem.get_con()
-    try:
-        now = {name: value for name, value in (_full(con, op["old_id"]) or {}).items()
-               if name not in ("status", "superseded_by")}
-    finally:
-        con.close()
-    if now != keep:
-        return False, "changed"
-    return _quiet(mem.activate, op["old_id"])
+    """Check the retired record under the lock that will activate it."""
+    rid = op["old_id"]
+    return _quiet(mem.activate, rid, guard=lambda con: not _matches_action(mem, con, op, rid, op["after"]["old"]))
 
 
 def _as_before(state: Optional[dict], before: dict) -> bool:
@@ -1156,8 +1194,8 @@ def _retired_into(mem, rid: str, added: set) -> bool:
     return bool(now) and now["status"] == "superseded" and now["superseded_by"] in added
 
 
-def _takedown(mem, rid: str, marker: str, op: Optional[dict] = None, expect: Optional[dict] = None) -> tuple:
-    """Retire a row once, checking an add's journal evidence (or the ``expect`` digest) inside the write."""
+def _takedown(mem, rid: str, marker: str, op: dict) -> tuple:
+    """Retire a row once, checking the recorded state inside the write."""
     con = mem.get_con()
     try:
         now = _digest(con, rid)
@@ -1165,8 +1203,8 @@ def _takedown(mem, rid: str, marker: str, op: Optional[dict] = None, expect: Opt
         con.close()
     if now and now["status"] == "superseded" and now["superseded_by"] == marker:
         return True, ""
-    guard = ((lambda c: not _matches_journal_write(c, op)) if op is not None
-             else (lambda c: _digest(c, rid) != expect) if expect else None)
+    guard = ((lambda c: not _matches_journal_write(c, op)) if op["op"] == "add"
+             else (lambda c: not _matches_action(mem, c, op, rid, op["after"]["new"])))
     return _quiet(mem.supersede, rid, marker, guard=guard)
 
 
@@ -1218,9 +1256,7 @@ def undo_batch(mem, batch_id: str) -> tuple:
                 deferred.append(op)  # its successor leaves with its own add's undo; the old comes back after
             continue
         if op["op"] == "reinforce":
-            _record_undo_to(mem, journal, op, {op["id"]: {"strength": op["before"]["strength"],
-                                                          "last_accessed": op["before"]["last_accessed"]}})
-            ok = _restore_strength(mem, op["id"], op["before"], op.get("after"))
+            ok = _restore_strength(mem, journal, op)
             fail = "" if ok else t("tidy.undo.changed", record=op["id"])
         elif op["op"] == "update":
             con = mem.get_con()
@@ -1236,9 +1272,8 @@ def undo_batch(mem, batch_id: str) -> tuple:
             ok = _restore_update(mem, op, pkey, cwd)
             fail = "" if ok else t("tidy.undo.changed", record=op["id"])
         elif op["op"] == "supersede":
-            new_after = (op.get("after") or {}).get("new")
             _record_undo_to(mem, journal, op, {op["old_id"]: {"status": "active", "superseded_by": None}})
-            ok, text = _takedown(mem, op["new_id"], marker, expect=new_after)
+            ok, text = _takedown(mem, op["new_id"], marker, op)
             if ok:
                 ok, text = _reactivate(mem, op)
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])

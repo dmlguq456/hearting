@@ -711,7 +711,7 @@ class PreferenceWriteTest(unittest.TestCase):
         (rid,) = self.tidy([self.pref_action(source_key="s1", new_ref="p"),
                             {"kind": "supersede", "old_id": lesson, "new_ref": "p"}], "b1",
                            convo(("user", SAID, T1)))["added"]
-        stop = "mem.activate = lambda rid: os._exit(74)\n"
+        stop = "mem.activate = lambda rid, **kw: os._exit(74)\n"
         self.assertEqual(self.patched(stop, "tidy-undo", "b1").returncode, 74)
         self.assertEqual((self.record(rid)[0], self.record(lesson)[0]), ("superseded", "superseded"))
         self.add("--source", "s1", "--tags", "preference-origin:direct", "--headline", "Written again", scope="project")
@@ -761,7 +761,7 @@ class PreferenceWriteTest(unittest.TestCase):
         self.mem("add", "durable", "decision", "Tables always start with a heading row.", "--scope", "project")
         lesson = self.id_of("Tables always start with a heading row.")
         batch = [self.pref_action(source_key="s1", new_ref="p"), {"kind": "supersede", "old_id": lesson, "new_ref": "p"}]
-        after_activate = "real = mem.activate\ndef wrap(rid):\n    real(rid)\n    os._exit(75)\nmem.activate = wrap\n"
+        after_activate = "real = mem.activate\ndef wrap(rid, **kw):\n    real(rid, **kw)\n    os._exit(75)\nmem.activate = wrap\n"
         (rid,) = self.tidy(batch, "b1", convo(("user", SAID, T1)))["added"]
         self.assertEqual(self.patched(after_activate, "tidy-undo", "b1").returncode, 75)
         self.assertEqual((self.record(lesson)[0], self.record(rid)[0]), ("active", "superseded"))  # already back
@@ -801,12 +801,76 @@ class PreferenceWriteTest(unittest.TestCase):
             ops = con.execute("SELECT COUNT(*) FROM sync_objects").fetchone()[0]
         return row, ops
 
+    def test_reinforcement_undo_preserves_a_read_before_its_restoring_commit(self):
+        for timing in ("before-undo", "before-commit", "during-retry"):
+            with self.subTest(timing=timing):
+                body = f"Keep the {timing} date beside the synthetic chart."
+                self.patched("mem.today=lambda:'2026-12-01'\n", *self.tidy_files(
+                    [{"kind": "add", "type": "lesson", "tier": "durable", "body": body,
+                      "source_key": timing}], "l-" + timing, convo(("user", "음", T1))))
+                rid = self.id_of(body)
+                batch = "r-" + timing
+                self.patched("mem.today=lambda:'2026-12-03'\n", *self.tidy_files(
+                    [{"kind": "reinforce", "target_id": rid}], batch, convo(("user", "음", T1))))
+                if timing != "before-undo":
+                    cut = "tidy_apply._restore_strength=lambda *a, **kw: os._exit(75)\n"
+                    self.assertEqual(self.patched(cut, "tidy-undo", batch).returncode, 75)
+                if timing == "during-retry":
+                    interpose = (
+                        "original=tidy_apply._restore_strength\n"
+                        "def restore(*a, **kw):\n"
+                        "    mem.today=lambda:'2026-12-09'\n"
+                        f"    mem.show_record({rid!r})\n"
+                        "    return original(*a, **kw)\n"
+                        "tidy_apply._restore_strength=restore\n")
+                    old_ops = self.full_row(rid)[1]
+                    self.assertEqual(self.patched(interpose, "tidy-undo", batch).returncode, 1)
+                    self.assertEqual(self.full_row(rid)[1], old_ops)
+                else:
+                    self.assertEqual(self.patched("mem.today=lambda:'2026-12-09'\n", "show", rid).returncode, 0)
+                touched = self.full_row(rid)
+                self.assertEqual(touched[0][-1], "2026-12-09")
+                self.assertEqual(self.mem("tidy-undo", batch, ok=False).returncode, 1)
+                self.assertEqual(self.full_row(rid), touched)
+                self.assertFalse(json.loads(self.journal(batch).read_text())["undone"])
+
+    def test_reactivation_checks_the_retired_record_again_before_committing(self):
+        for timing in ("before-undo", "before-retry", "during-retry"):
+            with self.subTest(timing=timing):
+                body = f"Record the {timing} deadline under the chart."
+                day = "mem.today=lambda:'2026-12-01'\n"
+                self.patched(day, "add", "durable", "lesson", body, "--scope", "project")
+                rid = self.id_of(body)
+                batch = "s-" + timing
+                actions = [self.pref_action(body=f"{RULE} {timing}", source_key=timing, new_ref="x"),
+                           {"kind": "supersede", "old_id": rid, "new_ref": "x"}]
+                self.assertEqual(self.patched(day, *self.tidy_files(actions, batch, convo(("user", SAID, T1)))).returncode, 0)
+                if timing != "before-undo":
+                    self.assertEqual(self.patched("mem.activate=lambda *a, **kw: os._exit(75)\n",
+                                                  "tidy-undo", batch).returncode, 75)
+                if timing == "during-retry":
+                    interpose = ("activate=mem.activate\ndef run(rid, **kw):\n"
+                                 "    mem.today=lambda:'2026-12-09'\n"
+                                 "    mem.show_record(rid, include_superseded=True)\n"
+                                 "    return activate(rid, **kw)\nmem.activate=run\n")
+                    old_ops = self.full_row(rid)[1]
+                    self.assertEqual(self.patched(interpose, "tidy-undo", batch).returncode, 1)
+                    self.assertEqual(self.full_row(rid)[1], old_ops)
+                else:
+                    self.assertEqual(self.patched("mem.today=lambda:'2026-12-09'\n", "show",
+                                                  rid, "--include-superseded").returncode, 0)
+                touched = self.full_row(rid)
+                self.assertEqual((touched[0][0], touched[0][-1]), ("superseded", "2026-12-09"))
+                self.assertEqual(self.mem("tidy-undo", batch, ok=False).returncode, 1)
+                self.assertEqual(self.full_row(rid), touched)
+                self.assertFalse(json.loads(self.journal(batch).read_text())["undone"])
+
     def test_a_retry_tells_its_own_finished_step_from_a_later_change(self):
         day = lambda d: f"mem.today = lambda: '2026-12-{d:02d}'\n"
         stop_strength = ("real = tidy_apply._restore_strength\n"
                          "def wrap(*a, **k):\n    assert real(*a, **k)\n    os._exit(75)\n"
                          "tidy_apply._restore_strength = wrap\n")
-        stop_activate = "real = mem.activate\ndef wrap(rid):\n    assert real(rid)\n    os._exit(75)\nmem.activate = wrap\n"
+        stop_activate = "real = mem.activate\ndef wrap(rid, **kw):\n    assert real(rid, **kw)\n    os._exit(75)\nmem.activate = wrap\n"
         for later in ("none", "touch", "links"):
             body = f"Keep the {later} dataset revision beside every chart."
             self.patched(day(1), *self.tidy_files([{"kind": "add", "type": "lesson", "tier": "durable", "body": body,

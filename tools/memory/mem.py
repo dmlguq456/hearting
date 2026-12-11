@@ -4093,7 +4093,7 @@ def consume(rid):
         con.close()
 
 
-def supersede(rid, by_rid, guard=None):
+def supersede(rid, by_rid, guard=None, *, before_commit=None):
     """Mark one visible active record as superseded by another active record (``guard(con)`` truthy:
     refused inside the same transaction)."""
     if rid == by_rid:
@@ -4140,11 +4140,13 @@ def supersede(rid, by_rid, guard=None):
             (target, target, today(), rid))
         _sync_capsule_row(con, rid)
         namespace = _state_namespace(_record_state(con, rid))
-        _capture_v2_operation(
+        operation = _capture_v2_operation(
             con, "supersede", post_ids=[rid, by_rid],
             edges={rid: {"source": rid, "target": target, "scope": namespace}},
             reason="supersede",
         )
+        if before_commit is not None:
+            before_commit(con, operation["op_id"])
         con.commit()
         print(f"[supersede] {rid} → {target}")
         _append_write_event("supersede", rid, tier=old_meta.get("tier"),
@@ -4155,11 +4157,14 @@ def supersede(rid, by_rid, guard=None):
         con.close()
 
 
-def activate(rid):
+def activate(rid, *, guard=None):
     """Guarded reversal: reactivate only after its current successor is inactive."""
     con = get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
+        if guard is not None and guard(con):
+            print(f"[activate] record changed: {rid}")
+            return False
         row = _visible_record(con, rid, include_superseded=True)
         if row is None:
             print(f"[activate] visible record not found: {rid}")
@@ -4526,7 +4531,7 @@ def _in_current_project(con, rid, pkey=None):
     return False, "other-project"
 
 
-def reinforce(rid):
+def reinforce(rid, *, before_commit=None):
     """Reinforce recurrence by incrementing strength and updating last access."""
     con = get_con()
     try:
@@ -4535,11 +4540,13 @@ def reinforce(rid):
         if not ok:
             print(f"[reinforce] refused ({reason}): {rid}")
             return False
-        row = con.execute("SELECT tier, scope, type FROM records WHERE id=?", (rid,)).fetchone()
+        row = con.execute("SELECT tier,scope,type,strength,last_accessed FROM records WHERE id=?", (rid,)).fetchone()
         con.execute(
             "UPDATE records SET strength=COALESCE(strength,1)+1, last_accessed=? WHERE id=?",
             (today(), rid))
-        _capture_v2_operation(con, "put", post_ids=[rid], reason="reinforce")
+        operation = _capture_v2_operation(con, "put", post_ids=[rid], reason="reinforce")
+        if before_commit is not None:
+            before_commit(con, {"strength": row[3] or 1, "last_accessed": row[4]}, operation["op_id"])
         con.commit()
         n = con.execute("SELECT strength FROM records WHERE id=?", (rid,)).fetchone()[0]
         print(f"[reinforce] {rid} strength→{n}")

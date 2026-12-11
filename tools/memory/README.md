@@ -422,7 +422,11 @@ step writes into its journal, before it writes the record, the full state it wil
 title, tags, links, status, successor, strength, delivery, access date); a retry closes a step
 without writing only when the record holds exactly that state, and after any later change — a
 same-words write, a pending mark, a new title or ground, a read that moved the access date —
-refuses with the journal open and the record as it is. A change to a kept rule does not use the batch's ten new
+refuses with the journal open and the record as it is. For reinforcement and replacement, the
+journal records the applied state inside the applying transaction. Undo checks that state
+under its write lock. A later read that advances the access date is protected even if it
+occurs before the restoring commit. Older journals can use the recorded operation when
+it still accounts for the current row and its access date. A change to a kept rule does not use the batch's ten new
 records. Times compare as UTC: in one session the harness's own clock orders its rows; across
 sessions and servers the order is only as good as their clocks agree. One `route:<id>` link of this
 session's own route fills a missing `field:`/`unit:` even among several routes.
