@@ -218,6 +218,20 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
         if os.geteuid() != 0:
             self.assertEqual(report["att-3"]["prompt"], "prompt-unreadable")
 
+    @unittest.skipIf(os.geteuid() == 0, "root can read a mode-zero directory")
+    def test_inaccessible_log_directory_leaves_other_attempts_visible(self):
+        self.add("A healthy sibling remains visible.", "--topic", "field:code")
+        good = self.prompt("slug.healthy", self.block())
+        private = self.logs / "inaccessible"
+        private.mkdir()
+        private.chmod(0)
+        self.addCleanup(private.chmod, 0o700)
+        rows = [self.row("att-unreadable", private / "slug.claude.jsonl"), self.row("att-healthy", good)]
+        bad, healthy = supervisor._memory_delivery({"route_id": "rt-fixture"}, rows)
+        self.assertIsNone(bad["launched"])
+        self.assertEqual((bad["records"], bad["prompt"]), ([], "prompt-unreadable"))
+        self.assertEqual((healthy["prompt"], len(healthy["records"])), ("kept", 1))
+
     def test_an_attempt_alone_finds_its_route_through_the_command_line(self):
         route = {"route_id": "rt-fixture", "route_hash": "sha256:fixture", "nodes": [{"id": "one-shot"}]}
         self.add("CLI-ONE a record.", "--topic", "field:code")

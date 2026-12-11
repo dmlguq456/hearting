@@ -4764,8 +4764,11 @@ def _memory_delivery(route, rows, attempt=None):
         seen.add(aid)
         log = Path(str(meta.get("log_file") or ""))
         name = _prompt_name_for_log_name(log.name, meta.get("harness")) if log.name else None
-        launched = (False if meta.get("launch_outcome") == "never-launched"
-                    else True if log.name and log.is_file() else None)
+        try:
+            launched = (False if meta.get("launch_outcome") == "never-launched"
+                        else True if log.name and log.is_file() else None)
+        except OSError:
+            launched = None  # The prompt may still be readable when the launch log is not.
         entry = {"attempt_id": aid, "node": meta.get("route_node"), "harness": meta.get("harness"),
                  "unit": meta.get("unit"), "launched": launched, "records": [], "prompt": "prompt-not-kept"}
         if name:
