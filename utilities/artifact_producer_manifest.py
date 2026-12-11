@@ -25,11 +25,11 @@ import artifact_directory_bundle
 import route_lineage
 
 from artifact_producer_store import (
-    _canonical, _digest, _fsync_dir, _read_json, _reference_path, _rfc3339, _stream_file_facts,
-    _walk_cycle_files, _write_exclusive, ALGORITHM_VERSION, BUCKET_TYPES, cycle_dir,
-    journal_path, MEDIA_TYPES, PRIMARY_CANDIDATES, producer_dir, ProducerError, read_campaign,
-    read_cycle_record, RECORD_SEGMENTS, SHARED_KINDS, STATUS_DOCUMENT_NAMES, SUPPORT_SEGMENTS,
-    USER_DOCUMENT_NAMES,
+    _canonical, _digest, _ensure_dir, _fsync_dir, _json_bytes, _read_json, _reference_path, _rfc3339,
+    _stream_file_facts, _walk_cycle_files, _write_atomic, _write_exclusive, ALGORITHM_VERSION,
+    BUCKET_TYPES, cycle_dir, journal_path, MEDIA_TYPES, PRIMARY_CANDIDATES, producer_dir,
+    ProducerError, read_campaign, read_cycle_record, RECORD_SEGMENTS, SHARED_KINDS,
+    STATUS_DOCUMENT_NAMES, SUPPORT_SEGMENTS, USER_DOCUMENT_NAMES,
 )
 
 from artifact_producer_routes import (
@@ -570,13 +570,78 @@ def _with_audience(row: Dict[str, Any], rel: str) -> Dict[str, Any]:
     return row
 
 
+def _placement_ledger(root: Path, cycle_id: str) -> Path:
+    return producer_dir(root) / "bucket-placements" / f"{cycle_id}.json"
+
+
+def _root_output_name(name: str) -> bool:
+    """A file name directly in the cycle folder that `artifacts/<name>` can carry."""
+    return ("/" not in name and name not in {"artifacts", "_internal", "manifest.json"}
+            and artifact_manifest.validate_locator_path("artifacts/" + name).ok
+            and not _outside_inclusion_rule("artifacts/" + name))
+
+
 def _output_placements(root: Path, record: Mapping[str, Any]) -> List[Dict[str, str]]:
-    path = producer_dir(root) / "bucket-placements" / f"{record['cycle_id']}.json"
+    path = _placement_ledger(root, record["cycle_id"])
     rows = (_read_json(path) or {}).get("moves", [])
     return [row for row in rows if isinstance(row, dict) and all(
-        isinstance(row.get(key), str) and row[key].startswith("artifacts/")
+        isinstance(row.get(key), str)
+        and (row[key].startswith("artifacts/")
+             # A file the first close moved in from the cycle folder itself (`_root_output_moves`).
+             or (key == "from" and _root_output_name(row[key])))
         and not any(part in {"", ".", ".."} for part in row[key].split("/"))
         for key in ("from", "to"))]
+
+
+def _root_output_moves(directory: Path, violations: Sequence[str],
+                       moves: Sequence[Mapping[str, str]]) -> List[Tuple[str, str]]:
+    """`(name, artifacts/…)` for a first completed close refused only by files left in the cycle folder.
+
+    Each goes to `artifacts/<name>`, or to `artifacts/<stem>.cycle-root<suffix>` when that name is
+    taken; a move recorded by an earlier, interrupted close is kept.  Any other refusal, a file that
+    is no longer a plain file, or no free destination leaves every file where it is (empty list),
+    and the close refuses on the same names as before."""
+    recorded = {row["from"]: row["to"] for row in moves if "/" not in row["from"]}
+    planned: List[Tuple[str, str]] = []
+    for item in violations:
+        code, _sep, name = item.partition(":")
+        if code != "file-outside-artifacts" or not _root_output_name(name):
+            return []
+        source = directory / name
+        if source.is_symlink() or not source.is_file():
+            return []
+        stem, suffix = Path(name).stem, Path(name).suffix
+        choices = ([recorded[name]] if name in recorded
+                   else ["artifacts/" + name, f"artifacts/{stem}.cycle-root{suffix}"])
+        target = next((rel for rel in choices
+                       if "/" not in rel[len("artifacts/"):]
+                       and _root_output_name(rel[len("artifacts/"):])
+                       and not os.path.lexists(directory / rel)
+                       and rel not in {chosen for _name, chosen in planned}), None)
+        if target is None:
+            return []
+        planned.append((name, target))
+    return planned
+
+
+def _record_output_moves(root: Path, cycle_id: str, moves: Sequence[Tuple[str, str]]) -> bool:
+    """Write the moves before they are made, so a handoff naming the old path follows them.
+
+    False (nothing is moved) when an existing ledger cannot be read: it is never overwritten."""
+    path = _placement_ledger(root, cycle_id)
+    document: Dict[str, Any] = {}
+    if os.path.lexists(path):
+        document = _read_json(path) or {}
+        if not isinstance(document.get("moves"), list):
+            return False
+    rows = list(document.get("moves", []))
+    for source, target in moves:
+        row = {"from": source, "to": target}
+        if row not in rows:
+            rows.append(row)
+    _ensure_dir(path.parent)
+    _write_atomic(path, _json_bytes({**document, "moves": rows}))
+    return True
 
 
 def resolve_placed_output(path: Path) -> Path:
@@ -588,9 +653,9 @@ def resolve_placed_output(path: Path) -> Path:
     migrated = resolve_old_path(path)
     if migrated != path:
         return migrated
-    for output in path.parents:
-        if output.name != "artifacts":
-            continue
+    # A file left directly in the cycle folder is followed from that folder.
+    outputs = [output for output in path.parents if output.name == "artifacts"] + [path.parent / "artifacts"]
+    for output in outputs:
         directory = output.parent
         binding = _read_json(directory / ".cycle.json") or {}
         if not isinstance(binding, dict):
@@ -605,7 +670,9 @@ def resolve_placed_output(path: Path) -> Path:
             if cycle_dir(root, record["campaign_id"], cid, record) != directory:
                 continue
             relative = path.relative_to(directory).as_posix()
-            placed = _placed_locator(relative, _output_placements(root, record))
+            moves = _output_placements(root, record)
+            placed = (_placed_locator(relative, moves) if "/" in relative
+                      else next((row["to"] for row in moves if row["from"] == relative), relative))
             candidate = directory / placed
             if candidate.resolve().is_relative_to(output.resolve()) and candidate.exists():
                 return candidate
