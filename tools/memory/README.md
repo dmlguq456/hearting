@@ -370,6 +370,23 @@ same body again, or a `--source` update) keeps every label it has and gains only
 kind that neither it nor the caller had. Other types and tiers are never labelled. The record is written
 either way; workers and owners never write it.
 
+**Where a preference came from.** `mem add durable preference` and `mem tidy-apply` share one
+write (`write_preference`). `--tags preference-origin:direct` needs `--links evidence:<ref>` (where
+the user said it; a main session's own write adds `evidence:session:<harness>:<id>`), and
+`preference-origin:observed` needs `approval:<ref>` (where the user agreed to keep what was
+observed; it stays an observation). Without its ground the tag is dropped with one stderr line and
+the write is the earlier one. With it, `source` and ID come from scope, project, audience labels
+(`field:`, `unit:`, `audience:`) and subject (`--source`, else the body): a retry finds the same
+record, another audience stays separate, an observation never replaces a direct instruction, and a
+later write of the same or a higher origin replaces the body (`mem history <id>` keeps the old one).
+Session tidy writes one only when the quoted words are in its own input, and never changes one. One
+`route:<id>` link of this session's own route fills a missing `field:`/`unit:` even among several routes.
+
+```bash
+mem add durable preference "Put the date in the first column of every table." \
+  --source table-first-column --tags preference-origin:direct --topic field:docs
+```
+
 ## Curator safety invariant (D-18/D-35/D-40)
 
 There is no automatic distiller (D-78): the main session decides in the moment
