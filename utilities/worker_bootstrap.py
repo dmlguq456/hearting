@@ -3211,20 +3211,32 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
         if not _mem.DB.is_file():
             return states
         ids = list(dict.fromkeys(item["id"] for item in items))
+        project = (_mem.project_key(Path(worktree)) if worktree and Path(str(worktree)).is_dir() else None)
         con = sqlite3.connect(_mem.DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
         try:
+            con.execute("BEGIN")
             placeholders = ",".join("?" * len(ids))
             found = {row[0]: row for row in con.execute(
                 "SELECT id,status,superseded_by,updated,expires,injection_flag,body,topics,scope,cwd_origin,"
-                f"{_mem.settled_preference_sql('r.id')} FROM records r WHERE id IN ({placeholders})", ids)}
+                f"{_mem.settled_preference_sql(con, 'r.id')} FROM records r WHERE id IN ({placeholders})", ids)}
+            conflicts = {}
+            if len(found) < len(ids) and _mem.has_sync_conflicts(con):
+                conflicts = dict(con.execute(
+                    "SELECT record_id,min(json_extract(CAST(variant_bytes AS TEXT),'$.type')='preference') "
+                    "FROM sync_conflicts WHERE resolved_by IS NULL AND project_key IN ('global',?) "
+                    f"AND record_id IN ({placeholders}) GROUP BY record_id", [project, *ids]))
         finally:
             con.close()
         today = datetime.now().date().isoformat()
-        project = (_mem.project_key(Path(worktree)) if worktree and Path(str(worktree)).is_dir() else None)
         for item in items:
             row = found.get(item["id"])
             if row is None:
-                states[item["id"]] = "not found"
+                rid = item["id"]
+                if rid in conflicts:
+                    kind = "preference" if conflicts[rid] else "record"
+                    states[rid] = f"withheld (conflicting {kind}); current text unresolved; no longer qualifies for this recipient"
+                else:
+                    states[rid] = "not found"
                 continue
             _id, status, successor, updated, expires, flagged, body, topics, scope, origin, settled = row
             if status == "superseded" and successor:

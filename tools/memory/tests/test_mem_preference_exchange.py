@@ -46,17 +46,20 @@ class PreferenceExchangeTest(unittest.TestCase):
         (self.root / "runtime-projects").mkdir()
         (self.root / "work").mkdir()
         for name in ("a", "b"):
-            self.mem(name, "index", "--rebuild")
-            sync = load_module("sync_v2")
-            con = sqlite3.connect(self.root / f"store-{name}" / "memory.db")
-            try:
-                con.execute("BEGIN IMMEDIATE")
-                sync.initialize_fresh_v2_epoch(con, "test-fresh-epoch", proof="empty-store-proof")
-                sync.activate_v2_only_fence(con, "test-fresh-epoch", fence_proof="test-suite-v2-only-writer-proof",
-                                            operator_authorized=True)
-                con.commit()
-            finally:
-                con.close()
+            self.init_replica(name)
+
+    def init_replica(self, name):
+        self.mem(name, "index", "--rebuild")
+        sync = load_module("sync_v2")
+        con = sqlite3.connect(self.root / f"store-{name}" / "memory.db")
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            sync.initialize_fresh_v2_epoch(con, "test-fresh-epoch", proof="empty-store-proof")
+            sync.activate_v2_only_fence(con, "test-fresh-epoch", fence_proof="test-suite-v2-only-writer-proof",
+                                        operator_authorized=True)
+            con.commit()
+        finally:
+            con.close()
 
     # -- fixture ------------------------------------------------------------
 
@@ -349,6 +352,44 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
                 self.assertIn("preference-said:" + T4, tags)
                 if first == "a":
                     check_default_reads(name, resolved=True)
+
+    def test_one_address_has_rival_heads_while_another_holds_the_same_key(self):
+        self.init_replica("c")
+        key = "Maße"
+        (shared,) = self.tidy("a", "seed", FIRST, SAID_FIRST, T1, key=key)["added"]
+        self.sync("a", "b")
+        self.tidy("a", "fork-a", OTHER, SAID_OTHER, T2, key=key)
+        self.tidy("b", "fork-b", LAST, SAID_LAST, T3, key=key)
+        sibling = self.driver("c", (
+            "from pathlib import Path\n"
+            "project = mem.project_key(Path.cwd(), seed=True)\n"
+            f"source = mem.preference_source('project', project, [], {key!r})\n"
+            f"print(mem.write_record('durable', 'project', 'preference', {FIRST!r}, "
+            "cwd_origin=project, source=source, record_id='older-address', quiet=True))"))
+        self.sync("a", "b", "c", "a", "b")
+        for name in ("a", "b", "c"):
+            default = self.mem(name, "bootstrap-context", "--cwd", str(self.project), "--query", "date")
+            self.assertNotIn(sibling, default.stdout)
+            self.assertNotIn(shared, default.stdout)
+            group, = [item for item in self.conflicts(name) if item.get("kind") == "split-key"]
+            self.assertEqual(set(group["record_ids"]), {shared, sibling})
+            variants = json.loads(self.mem(name, "show-conflict", sibling, "--json").stdout)["variants"]
+            self.assertEqual({v["state"]["body"] for v in variants}, {FIRST, OTHER, LAST})
+        # The two heads on the shared address have to be settled before retiring either address.
+        heads = [v["op_id"] for v in variants]
+        attempt = self.mem("c", "resolve", sibling, FIRST, "--parents", *heads, ok=False)
+        self.assertNotEqual(attempt.returncode, 0)
+        own = json.loads(self.mem("c", "show-conflict", shared, "--json").stdout)["variants"]
+        self.mem("c", "resolve", shared, OTHER, "--parents", *[v["op_id"] for v in own])
+        split = json.loads(self.mem("c", "show-conflict", sibling, "--json").stdout)["variants"]
+        self.mem("c", "resolve", sibling, FIRST, "--parents", *[v["op_id"] for v in split])
+        self.sync("c", "a", "b", "c")
+        for name in ("a", "b", "c"):
+            self.assertEqual(self.conflicts(name), [])
+            output = self.mem(name, "bootstrap-context", "--query", "date").stdout
+            self.assertIn(FIRST, output)
+            self.assertNotIn(OTHER, output)
+            self.assertNotIn(LAST, output)
 
     def test_resolving_with_a_pending_variant_keeps_it_pending_and_both_stores_exchange(self):
         (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1)["added"]

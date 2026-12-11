@@ -1797,38 +1797,76 @@ def _preference_address(con, scope, cwd_origin, source, fallback):
     return (rows[0][0] if rows else fallback), sum(1 for row in rows if row[1] == "active") > 1
 
 
-_SPLIT_PREFERENCE_ROWS = """
-    WITH keyed AS (
-        SELECT id, source, CASE WHEN scope='global' THEN 'global' ELSE cwd_origin END AS project_key
-        FROM records
-        WHERE tier='durable' AND type='preference' AND status='active' AND source LIKE 'pref:%'
-    )
-    SELECT id, project_key, source FROM keyed JOIN (
-        SELECT project_key, source FROM keyed GROUP BY project_key, source HAVING count(*) > 1
-    ) USING (project_key, source)
-"""
+def has_sync_conflicts(con):
+    """Read-only consumers can also open stores that predate the v2 tables."""
+    return con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_conflicts'"
+    ).fetchone() is not None
 
 
-def settled_preference_sql(id_column):
+def _disputed_preference_rows(con, *, serving):
+    # A concurrent version can outlive its serving row. Count distinct addresses
+    # across both representations within the same project and preference key.
+    variants = ""
+    if has_sync_conflicts(con):
+        variants = """
+            UNION ALL
+            SELECT record_id, project_key, json_extract(CAST(variant_bytes AS TEXT), '$.source'), 1
+            FROM sync_conflicts WHERE resolved_by IS NULL
+            AND json_extract(CAST(variant_bytes AS TEXT), '$.tier')='durable'
+            AND json_extract(CAST(variant_bytes AS TEXT), '$.type')='preference'
+            AND json_extract(CAST(variant_bytes AS TEXT), '$.source') LIKE 'pref:%'
+        """
+    return f"""
+        WITH keyed(id, project_key, source, variant) AS (
+            SELECT id, CASE WHEN scope='global' THEN 'global' ELSE cwd_origin END, source, 0
+            FROM records WHERE tier='durable' AND type='preference'
+            AND status='active' AND source LIKE 'pref:%'
+            {variants}
+        )
+        SELECT DISTINCT id, project_key, source FROM keyed JOIN (
+            SELECT project_key, source FROM keyed GROUP BY project_key, source
+            HAVING count(DISTINCT id)>1 {"OR max(variant)=1" if serving else ""}
+        ) USING (project_key, source)
+        {"WHERE variant=0" if serving else ""}
+    """
+
+
+def settled_preference_sql(con, id_column):
     """Predicate for reads that may present a record as a current instruction."""
-    return f"{id_column} NOT IN (SELECT id FROM ({_SPLIT_PREFERENCE_ROWS}))"
+    return f"{id_column} NOT IN (SELECT id FROM ({_disputed_preference_rows(con, serving=True)}))"
 
 
 def _split_keys(con, visible, rid=None):
     """``[{"project_key", "source", "ids"}]`` of the keyed preferences held by several active records
     in ``visible`` projects (only the key holding ``rid`` when given)."""
     groups = {}
-    for record, project, source in con.execute(_SPLIT_PREFERENCE_ROWS + " ORDER BY id"):
+    for record, project, source in con.execute(_disputed_preference_rows(con, serving=False) + " ORDER BY id"):
         groups.setdefault((project, source), []).append(record)
     return [{"project_key": project, "source": source, "ids": ids}
             for (project, source), ids in sorted(groups.items())
             if project in visible and (rid is None or rid in ids)]
 
 
+def _record_conflict_variants(con, rid, visible):
+    placeholders = ",".join("?" for _ in visible)
+    rows = con.execute(
+        "SELECT project_key,op_id,diagnostic_id,provisional,variant_bytes FROM sync_conflicts "
+        f"WHERE record_id=? AND resolved_by IS NULL AND project_key IN ({placeholders}) ORDER BY op_id",
+        (rid, *visible))
+    return [{"project_key": project, "op_id": op_id, "diagnostic_id": diagnostic,
+             "provisional": bool(provisional), "record_id": rid, "state": protocol_v2.canonical_loads(bytes(raw))}
+            for project, op_id, diagnostic, provisional, raw in rows]
+
+
 def _split_variants(con, split):
-    """One variant per active record of a split key: its frontier head (``record:<id>`` without one)."""
+    """Read each address from the retained variants or from its settled serving row."""
     out = []
     for record in split["ids"]:
+        unresolved = _record_conflict_variants(con, record, [split["project_key"]])
+        if unresolved:
+            out.extend(unresolved)
+            continue
         heads = [row[0] for row in con.execute("SELECT op_id FROM sync_frontier WHERE record_id=? ORDER BY op_id",
                                                (record,))] or ["record:" + record]
         out += [{"project_key": split["project_key"], "op_id": head, "diagnostic_id": "split-key",
@@ -2253,7 +2291,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     "bm25(records_capsule_fts) "
                     "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
                     "WHERE records_capsule_fts MATCH ? AND r.status='active' "
-                    f"AND {settled_preference_sql('r.id')} "
+                    f"AND {settled_preference_sql(con, 'r.id')} "
                     "AND (r.injection_flag=0 OR r.injection_flag IS NULL) "
                     "AND (r.scope='global' OR r.cwd_origin=?) "
                     f"AND {_unexpired_sql('r')} "
@@ -2394,7 +2432,6 @@ _BOOTSTRAP_FENCE_SQL = (
     "AND (r.scope='global' OR r.cwd_origin=?) "
     "AND (r.expires IS NULL OR r.expires='' OR r.expires>=?) "
     f"AND {BOOTSTRAP_TYPE_FENCE} "
-    f"AND {settled_preference_sql('r.id')} "
 )
 
 
@@ -2516,6 +2553,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         ).fetchone():
             return ""
         today_s = datetime.date.today().isoformat()
+        fence = _BOOTSTRAP_FENCE_SQL + f"AND {settled_preference_sql(con, 'r.id')} "
         known = _bootstrap_known(labels, project)  # the project is always known
         seen, uncollected = set(), set()
         if labels:
@@ -2526,7 +2564,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
             for row in con.execute(
                 "SELECT r.id,r.tier,r.type,r.scope,r.body,r.headline,r.tags,r.topics,t.topic "
                 "FROM record_topics t JOIN records r ON r.id=t.record_id "
-                f"WHERE t.topic IN ({marks}) {_BOOTSTRAP_FENCE_SQL}"
+                f"WHERE t.topic IN ({marks}) {fence}"
                 "ORDER BY r.strength DESC,r.updated DESC,r.id",
                 (*labels, project, today_s),
             ).fetchall():
@@ -2551,7 +2589,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
             for row in con.execute(
                 "SELECT r.id,r.tier,r.type,r.scope,r.body,r.headline,r.tags,r.topics "
                 "FROM records_capsule_fts c JOIN records r ON r.id=c.id "
-                f"WHERE records_capsule_fts MATCH ? {_BOOTSTRAP_FENCE_SQL}"
+                f"WHERE records_capsule_fts MATCH ? {fence}"
                 "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC",
                 (expression, project, today_s),
             ):
@@ -2729,6 +2767,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             if topic:
                 topic_clause, topic_params = _topic_filter(con, topic)
 
+            settled = settled_preference_sql(con, "r.id")
+
             def build_where(base_cond=None):
                 conds, p = [], []
                 if base_cond:
@@ -2748,7 +2788,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     p.extend(topic_params)
                 # Exclude injection-flagged records across every retrieval path.
                 conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
-                conds.append(settled_preference_sql("r.id"))
+                conds.append(settled)
                 return (" AND ".join(conds) if conds else "1"), p
 
             has_fts = con.execute(
@@ -2882,7 +2922,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 fence, fence_params = _visibility_clause(
                     "", all_projects=not bool(cwd), include_superseded=include_superseded)
                 full_bodies = dict(con_body.execute(
-                    f"SELECT id, body FROM records WHERE id IN ({ph}) AND {fence} AND {settled_preference_sql('id')}",
+                    f"SELECT id, body FROM records WHERE id IN ({ph}) AND {fence} AND {settled_preference_sql(con_body, 'id')}",
                     [*ids, *fence_params]).fetchall())
             finally:
                 if touch:
@@ -3023,7 +3063,7 @@ def topics(query=None, limit=30, include_superseded=False):
     try:
         pkey = project_key(Path.cwd())
         status = "1" if include_superseded else "r.status='active'"
-        visible = f"(r.scope='global' OR r.cwd_origin=?) AND {settled_preference_sql('r.id')}"
+        visible = f"(r.scope='global' OR r.cwd_origin=?) AND {settled_preference_sql(con, 'r.id')}"
         if query:
             clause, params = _topic_filter(con, query)
             rows = con.execute(
@@ -5352,6 +5392,7 @@ def conflicts(json_output=False):
     try:
         pkey = project_key(Path.cwd())
         visible = _visible_conflict_projects(con, pkey)
+        con.execute("BEGIN")  # The address groups and per-address counts must agree.
         placeholders = ','.join('?' for _ in visible)
         rows = con.execute(
             "SELECT project_key,record_id,COUNT(*),"
@@ -5366,7 +5407,9 @@ def conflicts(json_output=False):
         con.close()
     data = [{"project_key": row[0], "record_id": row[1],
              "variants": row[2], "provisional_variants": row[3]} for row in rows]
-    data += [{"project_key": item["project_key"], "record_id": item["ids"][0], "variants": len(item["ids"]),
+    counts = {(project, rid): count for project, rid, count, _ in rows}
+    data += [{"project_key": item["project_key"], "record_id": item["ids"][0],
+              "variants": sum(counts.get((item["project_key"], rid), 1) for rid in item["ids"]),
               "provisional_variants": 0, "kind": "split-key", "record_ids": item["ids"]} for item in splits]
     if json_output:
         print(json.dumps({"count": len(data), "conflicts": data},
@@ -5386,21 +5429,14 @@ def show_conflict(rid, json_output=False):
     try:
         pkey = project_key(Path.cwd())
         visible = _visible_conflict_projects(con, pkey)
-        placeholders = ','.join('?' for _ in visible)
-        rows = con.execute(
-            "SELECT project_key,op_id,diagnostic_id,provisional,variant_bytes "
-            "FROM sync_conflicts WHERE record_id=? AND resolved_by IS NULL "
-            f"AND project_key IN ({placeholders}) ORDER BY op_id",
-            (rid, *visible),
-        ).fetchall()
-        split = [] if rows else _split_keys(con, visible, rid)
-        variants = _split_variants(con, split[0]) if split else []
+        con.execute("BEGIN")
+        variants = _record_conflict_variants(con, rid, visible)
+        if not variants:
+            splits = _split_keys(con, visible, rid)
+            if splits:
+                variants = _split_variants(con, splits[0])
     finally:
         con.close()
-    variants += [{"project_key": row[0], "op_id": row[1],
-                  "diagnostic_id": row[2], "provisional": bool(row[3]),
-                  "state": protocol_v2.canonical_loads(bytes(row[4]))}
-                 for row in rows]
     if not variants:
         print(f"[conflict] unresolved visible conflict not found: {rid}")
         return False
@@ -5523,6 +5559,10 @@ def _resolve_split(con, rid, split, body, parents, *, headline=None, aliases=Non
     the chosen words and the others are retired into it by one supersede operation that names every
     record's head. Every record stays in the history; a pending one must be consumed first."""
     variants = _split_variants(con, split)
+    for item in variants:
+        if item["diagnostic_id"] != "split-key":
+            print(f"[resolve] settle the concurrent versions of {item['record_id']} before choosing an address")
+            return False
     if sorted(set(parents or [])) != sorted(item["op_id"] for item in variants):
         print(f"[resolve] refused (complete-frontier-required): {rid}")
         return False
@@ -5990,7 +6030,7 @@ def inject_cleanup_candidates(con, encc, max_groups=5, soft_ceiling=80):
 
     # 1. Project-scoped durable near-duplicate groups in one pass.
     dup_where = ("status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
-                 f"AND {settled_preference_sql('id')}")
+                 f"AND {settled_preference_sql(con, 'id')}")
     dup_params = (encc,)
     seen = {}
     excerpts = {}  # ID to first-line excerpt; no re-query.
@@ -6122,7 +6162,7 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
             (encc, today())))
         dur  = list(db_iter_records(
             con, "status='active' AND tier='durable' AND scope='project' AND cwd_origin=? "
-                 f"AND {settled_preference_sql('id')} "
+                 f"AND {settled_preference_sql(con, 'id')} "
                  f"AND {_unexpired_sql('')}"
                  " AND (injection_flag=0 OR injection_flag IS NULL)",
             (encc, today())))

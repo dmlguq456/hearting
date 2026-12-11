@@ -383,7 +383,9 @@ store already gave it, an older build's included, and writing a rule's key again
 brings that ID back (session tidy never brings back a rule a person retired: `preference-retired`).
 Two stores that gave one key different IDs before they met hold it in several active records: `mem
 conflicts` lists that as a `split-key` conflict, `mem show-conflict <id>` shows each record with its
-head, and session tidy reports `preference-conflict`. Worker inputs, session summaries, candidates
+head, and session tidy reports `preference-conflict`. If one address has concurrent versions,
+inspect and resolve those versions at that ID first. The other address stays withheld until
+the remaining address conflict is settled. Worker inputs, session summaries, candidates
 and recall omit the disputed records until resolution. The original prompt remains evidence of
 what an earlier worker was given. `mem resolve <id> [words] --parents
 <every head>` keeps `<id>` and retires the others into it in one operation (D-63: no automatic
