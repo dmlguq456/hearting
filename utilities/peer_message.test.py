@@ -2040,6 +2040,49 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual((row["state"], row["receipt"], row["text"]),
                          ("received", "exact-peer-ref", None))
 
+    def test_claude_prompt_that_cannot_carry_a_pending_row_says_why_on_it(self):
+        # 12-11: a person's prompt did not carry a held answer and nothing said why. The row now
+        # keeps the boundary's reason; the next boundary still carries it once it can.
+        recipient = dict(self.recipient, harness="claude")
+        text, ref = self.legacy_shell_pending(recipient)
+        reserved = peer_message.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
+        self.assertTrue(reserved)  # a courier's inject in flight (this live process)
+        held = io.StringIO()
+        peer_message.emit_peer_context(recipient, "UserPromptSubmit", stream=held, native_delivery=True)
+        self.assertEqual(held.getvalue(), "")
+        row = peer_message._read_pending(ref)
+        self.assertEqual((row["state"], row["prompt_miss"]["reason"]), ("pending", "claimed"))
+        self.assertTrue(peer_message.release_pending_herdr_claim(reserved))
+        with mock.patch.object(peer_message, "_registered_submission_current", return_value=False):
+            peer_message.emit_peer_context(recipient, "UserPromptSubmit", stream=io.StringIO(),
+                                           native_delivery=True)
+        row = peer_message._read_pending(ref)
+        self.assertEqual((row["state"], row["prompt_miss"]["reason"], row["rpc_claim"]),
+                         ("pending", "not-current", None))
+        stream = io.StringIO()
+        peer_message.emit_peer_context(recipient, "UserPromptSubmit", stream=stream, native_delivery=True)
+        self.assertEqual(json.loads(stream.getvalue())["hookSpecificOutput"]["additionalContext"], text)
+        self.assertEqual(peer_message._read_pending(ref)["state"], "received")
+
+    def test_pending_hold_keeps_what_the_refusal_read(self):
+        recipient = dict(self.recipient, harness="claude")
+        _text, ref = self.legacy_shell_pending(recipient)
+        detail = {"step": "inject", "state": "idle", "empty": True, "refused": "paste-mode", "other": "dropped"}
+        self.assertTrue(peer_message.note_pending_hold(ref, "unobserved", detail))
+        held = peer_message._read_pending(ref)["held"]
+        self.assertEqual({key: held[key] for key in ("reason", "step", "state", "empty", "refused")},
+                         {"reason": "unobserved", "step": "inject", "state": "idle", "empty": True,
+                          "refused": "paste-mode"})
+        self.assertNotIn("other", held)
+        at = held["at"]
+        self.assertTrue(peer_message.note_pending_hold(ref, "unobserved", detail))
+        self.assertEqual(peer_message._read_pending(ref)["held"]["at"], at)  # unchanged: not rewritten
+        self.assertTrue(peer_message.note_pending_hold(ref, "form", {"step": "status", "state": "idle", "empty": False}))
+        self.assertEqual(peer_message._read_pending(ref)["held"]["reason"], "form")
+        self.assertNotIn("refused", peer_message._read_pending(ref)["held"])
+        self.assertTrue(peer_message.note_pending_hold(ref, ""))
+        self.assertNotIn("held", peer_message._read_pending(ref))
+
     def test_claude_native_context_rejects_wrong_target_and_corrupt_body(self):
         recipient = dict(self.recipient, harness="claude")
         text, ref = self.legacy_shell_pending(recipient)

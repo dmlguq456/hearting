@@ -6153,12 +6153,14 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         # The sender's record says why the window keeps it: the receiving host's word, or a
         # window outside the shell (taken at the next prompt typed there).
         hold = "no-shell"
+        detail = None
         if attachment is not None:
             result = session_shell.deliver_pending(ref, harness, sid) or {}
             reason = result.get("reason") or "awaiting-exact-receiver-ref"
             hold = "" if result.get("ok") else str(result.get("hold") or "")
+            detail = result.get("held")
         try:
-            peer_message.note_pending_hold(ref, hold)
+            peer_message.note_pending_hold(ref, hold, detail)
         except (OSError, ValueError):
             pass
         if hold:
@@ -9011,6 +9013,13 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
                 **_codex_submission(sid, binding, pane, native_owner))
         elif binding is not None:
             result = session_shell.deliver_pending(ref, harness, sid)
+            if not result.get("ok") and result.get("hold"):
+                # The first refusal says why too, as the courier's retries do (12-11: the reason the
+                # first attempt was turned away was not kept, so its cause could not be told).
+                try:
+                    peer_message.note_pending_hold(ref, str(result["hold"]), result.get("held"))
+                except (OSError, ValueError):
+                    pass
         else:
             # No shell attachment: the session's own next callback receives it.
             result = {"ok": False, "reason": "awaiting-native-callback"}
@@ -9025,7 +9034,15 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
     outcome = "true" if current.get("state") == "received" else (
         "queued" if current.get("state") in {"pending", "queued"} else "unverified")
     reason = result.get("reason") or "awaiting-exact-receiver-ref"
-    if producer_binding is None and outcome != "true":
+    if outcome != "true" and (producer_binding is None or (
+            producer_binding.get("schema") == peer_message._SESSION_NOTICE_PRODUCER_SCHEMA
+            and binding is not None and result.get("hold") and current.get("state") == "pending")):
+        # A session notice (a Fleet answer, a run notice) whose shell window turned it away for
+        # a reason of its own (a popup, a draft, a turn) keeps its message duty from this first
+        # refusal, as an ordinary send does: every runner pass then retries it, and the host's
+        # wake when the window frees reaches it at once. Before, the duty waited for the notice
+        # courier's next turn over this recipient (12-11: two minutes). Any other outcome keeps
+        # the notice checkpoint's own recovery.
         _schedule_message_obligation(current, f"{harness}:{sid}", pane=pane)
     surface = "codex-queue" if harness == "codex" else harness + "-native"
     elapsed_ms = int((time.monotonic() - started) * 1000)

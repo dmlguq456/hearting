@@ -608,6 +608,37 @@ def _old_host_screen_large(binding):
     return len(json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()) + 1 > _OLD_HOST_REQUEST_BYTES
 
 
+def _held_detail(step, answer):
+    """What a refusal of this window read (``held`` beside its hold word): the step that refused
+    (``status`` or ``inject``), the host's ``state`` and ``empty``, and an inject's own refusal."""
+    detail = {"step": step}
+    if isinstance(answer.get("state"), str) and len(answer["state"]) <= 16:
+        detail["state"] = answer["state"]
+    if isinstance(answer.get("empty"), bool):
+        detail["empty"] = answer["empty"]
+    if isinstance(answer.get("refused"), str) and 0 < len(answer["refused"]) <= 32:
+        detail["refused"] = answer["refused"]
+    if not answer.get("ok", True) and isinstance(answer.get("reason"), str) and step == "status":
+        detail["refused"] = answer["reason"][:32]
+    return detail
+
+
+def _wake_courier(harness, sid):
+    """Wake the existing runner for this session's waiting message (a host's ``courier-wake``).
+
+    Only a message still ``pending`` for this exact session wakes it, and only a live runner
+    (the one its duty keeps) is woken: nothing is sent or started here."""
+    try:
+        rows = _peer_message().pending_messages({"harness": harness, "session_id": sid})
+        if not any((row or {}).get("state") == "pending" for row in rows):
+            return False
+        import peer_obligations
+        import shared_readiness
+        return bool(shared_readiness.wake_runner(peer_obligations.ObligationStore().root))
+    except Exception:  # noqa: BLE001 - a wake is an acceleration; the courier still retries
+        return False
+
+
 def deliver_pending(ref: str, harness: str, sid: str) -> dict:
     """Use the existing peer claim once; socket acceptance is not a receipt."""
     if harness not in ("claude", "opencode"):
@@ -623,14 +654,22 @@ def deliver_pending(ref: str, harness: str, sid: str) -> dict:
     binding, reason = exact_binding(harness, sid)
     if binding is None:
         return {"ok": False, "reason": reason, "not_started": True}
-    before = control(binding, "status")
+    # `courier`: this reading is a delivery's; a host that turns it away wakes the courier
+    # again once the window is free (an older host ignores the word).
+    before = control(binding, "status", courier=True)
     if not before.get("ok") or before.get("state") != "idle" or not before.get("empty"):
-        return {"ok": False, "reason": "not-idle-empty", "hold": _hold(binding, before), "not_started": True}
+        return {"ok": False, "reason": "not-idle-empty", "hold": _hold(binding, before), "not_started": True,
+                "held": _held_detail("status", before)}
     recipient = {"harness": harness, "session_id": sid}
     reserved = peer.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
     if reserved is None:
         return {"ok": False, "reason": "peer-delivery-already-claimed", "not_started": True}
     result = control(binding, "inject", ref=ref, claim=reserved["rpc_claim"], epoch=before.get("epoch"))
+    if result.get("not_started") is True and result.get("reason") in ("not-idle-empty", "input-changed"):
+        # The host's own inject check turned it away after a free reading: say so, with its word
+        # (an older host names none), so this refusal is told apart from the reading's.
+        result = {**result, "hold": str(result.get("hold") or "unobserved"),
+                  "held": _held_detail("inject", result)}
     if result.get("not_started") is True:
         if not peer.release_unstarted_pending_write(reserved, receipt="session-shell-not-started"):
             peer.release_pending_herdr_claim(reserved, receipt="session-shell-not-started")
@@ -2564,6 +2603,8 @@ def _backend_operation(request: dict) -> dict:
         return _panel_board(binding, request)
     if op == "readiness":
         return _input_readiness(binding, request)
+    if op == "courier-wake":
+        return {"ok": True, "woke": _wake_courier(harness, sid)}
     if op == "payload":
         readiness = _input_readiness(binding, request)
         if not readiness.get("ready"):
