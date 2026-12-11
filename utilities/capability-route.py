@@ -1094,6 +1094,18 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
             intensity=intensity, field=field, graph=graph, route_plan=route_plan, signals=signals,
             execution_scope=execution_scope)
         capability_source = capability_source or "explicit"
+        if selection_pins and "owner" in selection_pins:
+            # A unit route has no owner: its one leg is a worker, so an owner pin (`--owner H`, the same
+            # statement as `--pin owner=H`) would seal unused and the work would run elsewhere than the
+            # caller believes. Refuse it by name and point at the worker pin instead of converting silently.
+            owner_pin = selection_pins["owner"] or {}
+            target = str(owner_pin.get("harness") or "")
+            if owner_pin.get("model"):
+                target += f":{owner_pin['model']}"
+            if owner_pin.get("effort"):
+                target += f"@{owner_pin['effort']}"
+            raise ValueError(f"compose-unit-conflict:--owner {owner_pin.get('harness') or ''} "
+                             f"(a unit route has no owner; pin the worker instead: --pin worker={target})")
     if route_plan is not None and field is None:
         # A frame proposal's leg may name its field; otherwise the proposed kind's default one.
         leg_field = route_plan["leg"].get("field")
