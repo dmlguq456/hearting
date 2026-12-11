@@ -498,6 +498,91 @@ def _is_user_decision(row: dict, headline: str) -> bool:
     return bool(tags & _USER_DECISION_TAGS) or any(word in text for word in _USER_DECISION_WORDS)
 
 
+def _repo_key(cwd):
+    """The existing repository identity of a cwd (its git common dir), or None."""
+    try:
+        key_of = getattr(_collector(), "_repository_key", None)
+        if callable(key_of):
+            return key_of(cwd) or None
+        tools = _UTILITIES.parent / "tools"
+        if str(tools) not in sys.path:
+            sys.path.insert(0, str(tools))
+        from fleet.collectors.steward import _repository_key
+        return _repository_key(cwd) or None
+    except Exception:  # noqa: BLE001 - an unknown repository never hides work
+        return None
+
+
+def _holder_label(cwd):
+    try:
+        tools = _UTILITIES.parent / "tools"
+        if str(tools) not in sys.path:
+            sys.path.insert(0, str(tools))
+        from fleet.model import project_of
+        return project_of(cwd)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _same_repository(value, holder_key, holder_label, memory):
+    """Whether ``value`` (a cwd, path origin, ``git:`` origin or repository key) is
+    positively the holder's repository (True), positively another one (False), or
+    cannot be told (None). Reuses the collector's git-common-dir identity and the
+    memory collector's origin label; unknown never excludes."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if value.startswith("git:"):
+        label = memory._repo_label(value) if memory is not None else None
+        return (label == holder_label) if label and holder_label else None
+    if value.startswith(("id:", "root:", "-")):
+        return None
+    key = _repo_key(value)
+    if key and holder_key:
+        return key == holder_key
+    label = _holder_label(value)
+    if label and holder_label:
+        return label == holder_label
+    return None
+
+
+def _foreign_named_session(row: dict, holder_key, holder_label, memory) -> bool:
+    """Whether the record names (in its entities) a known session of another
+    repository: a tidy record written from this repository about a foreign
+    session's promise is that session's repository's work, not this steward's
+    (12-11: an SR_CorrNet session's unresolved record paired with a hearting
+    steward's idle target). Unknown or ambiguous names never exclude."""
+    collector = _collector()
+    rows_of = getattr(collector, "_registry_sessions", None)
+    keys_of = getattr(collector, "_session_keys", None)
+    if rows_of is None or keys_of is None:
+        return False
+    entities = [text.strip() for text in row.get("entities") or ()
+                if isinstance(text, str) and len(text.strip()) >= 6]
+    if not entities:
+        return False
+    try:
+        sessions = rows_of() or ()
+    except Exception:  # noqa: BLE001
+        return False
+    for entity in entities:
+        cwds = set()
+        for session_row in sessions:
+            try:
+                keys = keys_of(session_row) or ()
+            except Exception:  # noqa: BLE001
+                continue
+            for key in keys:
+                sid = str(key[1] or "") if isinstance(key, (tuple, list)) and len(key) > 1 else ""
+                if sid and (sid == entity or sid.startswith(entity)):
+                    if getattr(session_row, "cwd", None):
+                        cwds.add(session_row.cwd)
+                    break
+        if len(cwds) == 1 and _same_repository(cwds.pop(), holder_key, holder_label, memory) is False:
+            return True
+    return False
+
+
 def _open_work(harness: str, session_id: str, observation=None,
                launchers=()) -> tuple[list[str], list[str]]:
     """``(open work, awaiting the user)`` headlines for the holder's repository from the
@@ -517,6 +602,11 @@ def _open_work(harness: str, session_id: str, observation=None,
         rows, _watched = observe(cwd)
     except Exception:  # noqa: BLE001 - backlog is optional evidence
         return [], []
+    # Only this repository's records are this steward's to assign: the work
+    # source groups by project name, so a record whose origin/repository (or
+    # the session it names) positively belongs to another repository is not
+    # offered here (12-11). An origin that cannot be told never hides work.
+    holder_key, holder_label = _repo_key(cwd), _holder_label(cwd)
     open_rows = []
     for row in rows or ():
         row = row if isinstance(row, dict) else {}
@@ -527,6 +617,11 @@ def _open_work(harness: str, session_id: str, observation=None,
             if not _is_open_work(memory, row):
                 continue
         except Exception:  # noqa: BLE001
+            continue
+        origin = row.get("cwd_origin") or row.get("repository") or ""
+        if _same_repository(origin, holder_key, holder_label, memory) is False:
+            continue
+        if _foreign_named_session(row, holder_key, holder_label, memory):
             continue
         open_rows.append((row, headline))
     # Work handed to a route whose worker runs now is the route's, not this session's to do:
