@@ -5818,6 +5818,10 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
             any(isinstance(value, str) and value.startswith("delay-notice:")
                 for value in refs)):
         return None
+    if peer_message._is_self_watch_notice(row):
+        # The steward's own watch receipt: a sender notice to itself would be a
+        # second message about the same event. Its delivery duty is untouched.
+        return None
     sender, recipient = row.get("from") or {}, row.get("to") or {}
     if not (peer_message._valid_transfer_endpoint(sender)
             or peer_message._valid_pane_bound_endpoint(sender)):
