@@ -2837,6 +2837,98 @@ try {
         if scenario == "success":
             self.assertNotIn("prompt", result["prompts"][0])
 
+    def test_v2_service_arms_a_resting_root_session_with_an_owed_record_without_a_tool_run(self):
+        # The service (`opencode serve --service`) has no TUI selection and no argv session id, and a
+        # resting session raises no event: the carrier must find the session itself. Measured
+        # 2026-12-11: a completion sat 56 minutes until a tool ran in the window.
+        self.v2_service_rearm_case("root")
+
+    def test_v2_service_rearm_arms_only_this_directory_root_sessions_that_are_owed(self):
+        self.v2_service_rearm_case("mixed")
+
+    def v2_service_rearm_case(self, scenario):
+        owed = {"ses-oc-parent": "delivery-" + "a" * 32}
+        if scenario == "mixed":
+            owed.update({"ses-oc-child": "delivery-" + "c" * 32, "ses-oc-worker": "delivery-" + "d" * 32,
+                         "ses-oc-foreign": "delivery-" + "e" * 32, "ses-oc-hidden-child": "delivery-" + "f" * 32})
+        for sid, delivery_id in owed.items():
+            self._seed(sid, recipient_kind="opencode-turn", delivery_id=delivery_id)
+        plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
+        js = r'''
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+const plugin = (await import(pathToFileURL(PLUGIN))).default;
+const prompts = [], logs = [], contextRows = [];
+const hooks = new Map();
+const here = process.cwd();
+// The service's own argv names no session: it starts with `serve`.
+const argv = carrierFs.readFileSync("/proc/self/cmdline", "utf8").split("\0").slice(0, -1);
+assert.deepEqual(argv.slice(-2), ["serve", "--service"], "the process is shaped as the service");
+const table = {
+  "ses-oc-parent": { title: "Main work" },
+  "ses-oc-sleeper": { title: "No record here" },
+  "ses-oc-child": { title: "child", parentID: "ses-oc-parent" },
+  "ses-oc-worker": { title: "hearting-worker-att-0000000000000000000000000000bbbb" },
+  "ses-oc-foreign": { title: "elsewhere", directory: process.env.HOME },
+  "ses-oc-hidden-child": { title: "child the list does not mark", parentID: "ses-oc-parent" },
+};
+const row = (sid) => ({ id: sid, projectID: "fixture", agent: "build", title: table[sid].title,
+  ...(table[sid].parentID ? { parentID: table[sid].parentID } : {}),
+  time: { created: 1, updated: 1 }, location: { directory: table[sid].directory || here } });
+const ctx = {
+  location: { directory: here, project: { id: "fixture" } },
+  app: { log: async (entry) => { logs.push(entry.body); } },
+  session: {
+    list: async (query) => {
+      assert.equal(query.directory, here);
+      const listed = SCENARIO === "root" ? ["ses-oc-parent", "ses-oc-sleeper"] : Object.keys(table);
+      return { data: listed.map((sid) => { const r = row(sid);
+        if (sid === "ses-oc-hidden-child") delete r.parentID; return r; }), cursor: {} };
+    },
+    get: async ({ sessionID: sid }) => row(sid),
+    wait: async () => {},
+    prompt: async (request) => {
+      prompts.push(request);
+      contextRows.push({ id: "msg_" + prompts.length, time: { created: Date.now() },
+                         type: "user", text: request.text });
+    },
+    context: async () => contextRows,
+    hook: async (name, fn) => hooks.set("session." + name, fn),
+  },
+  tool: { hook: async (name, fn) => hooks.set("tool." + name, fn) },
+  shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
+  event: { subscribe: async function* ({ signal }) {
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  } },
+  permission: { hook: async (name, fn) => hooks.set("permission." + name, fn) },
+};
+const cleanup = await plugin.setup(ctx);
+const carrierLog = (stage, reason) => logs.some((r) =>
+  r?.service === "hearting-completion-carrier" && r.extra?.stage === stage && r.extra?.reason === reason);
+try {
+  // No tool run and no session event: only the carrier's own look can arm the resting session.
+  for (let i = 0; i < 300 && !carrierLog("settle", "native-receipt"); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(carrierLog("settle", "native-receipt"), JSON.stringify(logs));
+  // Give any wrongly armed session a further tick to show itself.
+  await new Promise((resolve) => setTimeout(resolve, 6500));
+  const armed = logs.filter((r) => r?.extra?.stage === "env").map((r) => r.extra.sessionID);
+  console.log(JSON.stringify({ prompts, armed }));
+} finally { await cleanup(); }
+'''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario))
+        js = self.admitted_plugin_script(js, selection=False)
+        run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
+                             env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        result = json.loads(run.stdout.strip().splitlines()[-1])
+        self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+        self.assertEqual(result["armed"], [self.SID])
+        self.assertEqual(PD.read(self.root, self.SID, owed[self.SID])["state"], "acked")
+        for sid, delivery_id in owed.items():
+            if sid != self.SID:
+                self.assertEqual(PD.read(self.root, sid, delivery_id)["state"], "pending", sid)
+
     def test_the_sweep_steps_claim_render_and_settle_one_record(self):
         self.seed_turn()
         roots = self.cli("roots")
