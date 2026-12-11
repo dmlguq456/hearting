@@ -601,7 +601,7 @@ def _projection_sessions():
             native = herdr.pane_session_metadata(harness, pane, cwd)
             sid = native.get("sid") if native else None
         if harness and cwd:
-            rows.append(SimpleNamespace(harness=harness, session_id=sid, cwd=cwd,
+            rows.append(SimpleNamespace(harness=harness, session_id=sid, cwd=cwd, pane=pane,
                                         _herdr_name=agent.get("name"),
                                         session_aliases=herdr.pane_session_aliases(harness, sid, pane, cwd),
                                         _gpu_session_aliases=herdr._clear_gpu_session_aliases(
@@ -715,6 +715,91 @@ def _native_role_sessions(markers, rows, relations=()):
     return out
 
 
+def _pane_identity(target, rows, by_key, lineage=None):
+    """The one session an id-less pane-recorded target names now, else None.
+
+    A `start` written before the launched session's id was known records its
+    pane (and, when the start could anchor it, the exact process it launched).
+    The session that pane holds now joins the entry only when it is a session
+    of the recorded harness — a row carrying that pane, or a native session
+    seated in that window (`Lineage`: proven sitting there, or the anchored
+    process itself) — and exactly one such identity has a row. A pane since
+    taken by another harness, by several sessions, or by a different process
+    than the anchor joins nothing."""
+    harness = str(target.get("harness") or "").lower()
+    pane = target.get("pane")
+    if harness not in ("claude", "codex", "opencode") or target.get("session_id") \
+            or not isinstance(pane, str) or not pane:
+        return None
+    anchor = target.get("start_process")
+    anchored = isinstance(anchor, (list, tuple)) and len(anchor) == 2 \
+        and isinstance(anchor[0], int) and str(anchor[1] or "")
+    found, pids_of, starts_of = {}, {}, {}
+
+    def note(identity, row=None, pid=None):
+        found.setdefault(identity, []).append(row)
+        if pid is not None:
+            pids_of.setdefault(identity, set()).add(pid)
+        if row is not None:
+            if getattr(row, "pid", None) is not None:
+                pids_of.setdefault(identity, set()).add(row.pid)
+            if getattr(row, "proc_start", None):
+                starts_of.setdefault(identity, set()).add(str(row.proc_start))
+
+    for row in rows:
+        if str(getattr(row, "harness", "") or "").lower() != harness \
+                or not getattr(row, "session_id", None) \
+                or (getattr(row, "pane", None) or getattr(row, "pane_id", None)) != pane:
+            continue
+        server = target.get("server")
+        row_server = getattr(row, "server", None) or getattr(row, "_herdr_server", None)
+        if server and row_server and row_server != server:
+            continue
+        namespace = target.get("namespace")
+        row_namespace = getattr(row, "namespace", None) or getattr(row, "socket", None)
+        if namespace and row_namespace and row_namespace != namespace:
+            continue
+        note((harness, row.session_id), row)
+    if lineage is not None and (not found or anchored):
+        try:
+            for window in _windows(pane, target.get("server"), target.get("namespace")):
+                for sid, (_cwd, pid) in lineage.seated(harness).get(window.key, {}).items():
+                    if lineage.sits(harness, sid, pid) == window.key \
+                            or (anchored and pid == anchor[0]):
+                        if (harness, sid) in by_key:
+                            note((harness, sid), pid=pid)
+        except Exception:
+            pass
+    if anchored:
+        from . import procscan
+
+        def same_start(recorded, start):
+            try:
+                return procscan.same_start(str(recorded), str(start))
+            except Exception:
+                return str(recorded) == str(start)
+
+        kept = {}
+        for identity, members in found.items():
+            pids = pids_of.get(identity, set())
+            if pids and anchor[0] not in pids:
+                continue  # the pane's session is not the process the start launched
+            starts = starts_of.get(identity, set())
+            if anchor[0] in pids and starts and not any(
+                    same_start(start, anchor[1]) for start in starts):
+                continue
+            if anchor[0] in pids and not starts:
+                try:
+                    live = procscan.read_proc_start(anchor[0])
+                except Exception:
+                    live = None
+                if live and not same_start(live, anchor[1]):
+                    continue
+            kept[identity] = members
+        found = kept
+    return next(iter(found)) if len(found) == 1 else None
+
+
 def _role_winners(markers, rows, evidence, relations=(), table=None):
     """Newest evidenced same-repo supervisor per canonical target; no marker mutation. ``table`` (a dict) gets each claim
     on a target the screen can draw: ``{target: [(instant, steward, its marker or holder key, ts)]}`` (a panel takeover's)."""
@@ -735,6 +820,30 @@ def _role_winners(markers, rows, evidence, relations=(), table=None):
         if len(identities) != 1 or len(repositories) != 1 or None in repositories:
             return None
         return next(iter(identities)), next(iter(repositories))
+
+    lineage = []
+
+    def _lineage():
+        if not lineage:
+            try:
+                lineage.append(Lineage())
+            except Exception:
+                lineage.append(None)
+        return lineage[0]
+
+    def child_for(target):
+        harness = str(target.get("harness") or "").lower()
+        sid = target.get("session_id")
+        candidates = by_key.get((harness, sid), ()) if sid \
+            else by_name.get((harness, target.get("name")), ())
+        child = one(candidates)
+        if child is None and not sid:
+            # A start recorded before its session's id was known: the session
+            # its pane holds now is the target (`_pane_identity`).
+            identity = _pane_identity(target, rows, by_key, _lineage())
+            if identity is not None:
+                child = one(by_key.get(identity, ()))
+        return child
 
     resolved = []
     try:
@@ -763,10 +872,7 @@ def _role_winners(markers, rows, evidence, relations=(), table=None):
         except Exception:
             continue
         for target in targets:
-            harness = str(target.get("harness") or "").lower()
-            sid = target.get("session_id")
-            candidates = by_key.get((harness, sid), ()) if sid else by_name.get((harness, target.get("name")), ())
-            child = one(candidates)
+            child = child_for(target)
             if child is None or child[1] != parent[1]:
                 continue
             resolved.append((parent[0], child[0], target, parent_key))
@@ -779,10 +885,7 @@ def _role_winners(markers, rows, evidence, relations=(), table=None):
         if parent is None:
             continue
         for target in relation.get("targets") or ():
-            harness = str(target.get("harness") or "").lower()
-            sid = target.get("session_id")
-            candidates = by_key.get((harness, sid), ()) if sid else by_name.get((harness, target.get("name")), ())
-            child = one(candidates)
+            child = child_for(target)
             if child is None or child[1] != parent[1]:
                 continue
             resolved.append((parent[0], child[0], target, parent_key))
@@ -910,7 +1013,20 @@ def unresolved_role_targets(harness, session_id, *, sessions=None):
     """Keep the holder's unjoined evidence visible as uncertainty, never a winning edge."""
     rows = _registry_sessions() if sessions is None else list(sessions)
     keys = {key for row in rows for key in _session_keys(row)}
+    by_key = {}
+    for row in rows:
+        for key in _session_keys(row):
+            by_key.setdefault(key, []).append(row)
     names = {(row.harness, getattr(row, "runtime_name", None)) for row in rows}
+    lineage = []
+
+    def _lineage():
+        if not lineage:
+            try:
+                lineage.append(Lineage())
+            except Exception:
+                lineage.append(None)
+        return lineage[0]
     targets = []
     seen = set()
     for relation in read_relations():
@@ -922,6 +1038,9 @@ def unresolved_role_targets(harness, session_id, *, sessions=None):
             if target.get("source") not in {"start", "watch"}:
                 continue
             if (sid and (h, sid) in keys) or (not sid and name and (h, name) in names):
+                continue
+            # A start recorded with no id joins the session its pane holds now.
+            if not sid and _pane_identity(target, rows, by_key, _lineage()) is not None:
                 continue
             # Known native metadata may put it in a foreign repository: exclude
             # that communication edge rather than labelling it unresolved.

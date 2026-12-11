@@ -1970,6 +1970,67 @@ class StewardCheckClearedTargetTest(_NativeStewardWorld):
         self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]], [(self.HELPER, None)])
 
 
+class StewardCheckStartedNullSidTest(_NativeStewardWorld):
+    """12-11: a `start` entry written before the launched session's id was known
+    (session_id=null, pane recorded, name not the session's runtime name) joins
+    the session now sitting in that pane, so the check reads its state by its
+    real id instead of an unresolved unknown."""
+
+    TARGET = "ddddbbbb-1111-4111-8111-000000000004"
+    PANE = "w9:p9"
+
+    def started_world(self):
+        env, ledger, _log = self.world("started", herdr_answers=False)
+        root = self.tmp / "started"
+        marker = ledger / "peer-steward" / "claude" / f"{self.HOLDER}.json"
+        data = json.loads(marker.read_text())
+        data["targets"] = {"started": {
+            "harness": "claude", "session_id": None, "name": "started-name",
+            "pane": self.PANE, "server": "default", "kind": "start", "source": "start",
+            "ts": "2026-11-13T00:00:00Z"}}
+        marker.write_text(json.dumps(data))
+        for path in (root / "claude" / "sessions").glob("*.json"):
+            path.unlink()
+        for pid, sid, name in ((4194301, self.HOLDER, "steward"),
+                               (4194304, self.TARGET, "runtime-other")):
+            (root / "claude" / "sessions" / f"{pid}.json").write_text(json.dumps(
+                {"pid": pid, "sessionId": sid, "cwd": str(root / "repo"), "name": name}))
+        return env
+
+    def test_a_started_target_without_an_id_joins_its_pane_session(self):
+        from fleet.collectors import steward
+        env = self.started_world()
+        repo = str(self.tmp / "started" / "repo")
+        target_sid, pane = self.TARGET, self.PANE
+
+        class FakeLineage:
+            """The target process sits in the recorded pane now (its fake pid
+            has no real process to prove it from)."""
+
+            def windows(self):
+                return [window.key for window in steward._windows(pane, "default", "")]
+
+            def seated(self, harness):
+                if harness != "claude":
+                    return {}
+                return {key: {target_sid: (repo, 4194304)} for key in self.windows()}
+
+            def sits(self, harness, sid, pid):
+                keys = self.windows()
+                return keys[0] if keys else None
+
+            def summary(self, window):
+                return {}
+
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(steward, "Lineage", FakeLineage):
+            unresolved = steward.unresolved_role_targets(HARNESS, self.HOLDER)
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+        self.assertEqual(unresolved, [])
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]],
+                         [(self.TARGET, None)])
+
+
 class StewardCheckWorkerStartedRunnerTest(_NativeStewardWorld):
     """The shared runner is one service of this user: a registered worker's hook may start
     it, and the steward-check duty it runs still reads the user's own native records.
