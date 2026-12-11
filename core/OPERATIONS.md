@@ -1803,6 +1803,10 @@ record in that session. A resumed input can show that nothing changed only if it
 start of the previous result, request or recovery context. If the archive ends earlier, comparison stops
 there. Later confirmed deliveries still count, and the session continues even without a comparison.
 
+For a later owner request after PASS, when the earlier session ended at or above the 700K work boundary
+(`context_alert.THRESHOLDS[1]`) and its sealed summary is available, start `fresh:context-boundary`
+with that summary; in-flight recovery and unit turns keep their existing session decisions.
+
 ### §5.11. Commit and Push Policy for `<agent-home>`
 
 Fleet's two-hex session numbers have one shared resolver,
