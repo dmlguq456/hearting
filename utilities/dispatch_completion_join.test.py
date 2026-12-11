@@ -38,7 +38,7 @@ sys.modules[SPEC.name] = JOIN
 SPEC.loader.exec_module(JOIN)
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "tools"))
-from fixture_processes import unique_attempt_id  # noqa: E402
+from fixture_processes import NativeSession, unique_attempt_id  # noqa: E402
 import dispatch_contract as D  # noqa: E402
 import dispatch_observation_log as OBS  # noqa: E402
 import dispatch_terminal_commit as TERMINAL  # noqa: E402
@@ -5802,6 +5802,37 @@ class ReconcilePendingDeliveryTest(unittest.TestCase):
             self.assertEqual(record["expiry_reason"], "recipient-session-gone")
             # Expired records are never deleted (§10.2).
             self.assertTrue(record_file.is_file())
+
+    def test_reconcile_keeps_delivery_for_a_resumed_parent_until_it_exits(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            jobs = Path(td) / "jobs.log"
+            attempt = unique_attempt_id("att-reconcile-resumed")
+            sid = f"sess-{attempt}"
+            with mock.patch.dict(os.environ, {"HOME": str(home),
+                                              "CLAUDE_CONFIG_DIR": str(home / ".claude")}):
+                original = NativeSession(self, sid=sid, home=home)
+                jobs.write_text(self._row(attempt, ancestry=(original.pid, original.birth)) + "\n",
+                                encoding="utf-8")
+                original.stop()
+                resumed = NativeSession(self, sid=sid, home=home)
+                try:
+                    self.assertNotEqual(resumed.pid, original.pid)
+                    self.assertTrue(D.close_attempt_row(jobs, attempt, "completed-marker"))
+                    self.assertTrue(JOIN.materialize_after_terminal_close(jobs, attempt))
+                    owner = JOIN.current_attempt_row(jobs, attempt)
+                    delivery = owner.metadata["delivery_id"]
+
+                    result = JOIN.reconcile_pending_delivery(jobs)
+                    record = JOIN.pending_delivery.read(jobs.parent, sid, delivery)
+                    self.assertEqual((record["state"], result["expired"]), ("pending", 0))
+                finally:
+                    resumed.stop()
+
+                result = JOIN.reconcile_pending_delivery(jobs)
+                record = JOIN.pending_delivery.read(jobs.parent, sid, delivery)
+                self.assertEqual((record["state"], record["expiry_reason"], result["expired"]),
+                                 ("expired", "recipient-session-gone", 1))
 
     def test_reconcile_prunes_terminal_records_past_retention_only(self):
         """SD-111 §(7) v66: the reconcile actor prunes acked/expired records
