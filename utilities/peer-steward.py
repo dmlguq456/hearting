@@ -10147,8 +10147,12 @@ def cmd_steward(args):
         return check_module.cmd_check(harness, sid)
     release = peer_message.argparse.Namespace(harness=harness, session_id=sid, holder=None)
     rc = peer_message.cmd_release(release)
-    print(f"steward=handed-over holder={release.holder}" if release.holder
-          else f"steward=off harness={harness} session_id={sid}")
+    if release.holder:
+        print(f"steward=handed-over holder={release.holder}")
+    elif rc == 0:
+        print(f"steward=off harness={harness} session_id={sid}")
+    else:  # the release failed (its reason already went to stderr); the role is still held
+        print(f"steward=unchanged harness={harness} session_id={sid}")
     return rc
 
 
