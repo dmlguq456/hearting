@@ -344,21 +344,23 @@ class PassTest(Base):
 class UnknownTest(Base):
     """Nothing opens; the same call again reads as registered (the same id) or pass."""
 
-    def test_unreadable_storage_refuses_once_and_the_retry_registers(self):
+    def test_broken_storage_is_kept_aside_and_the_call_registers(self):
+        # Since the broken-file quarantine (12-11), this session's own unreadable store is
+        # kept aside on the write intent and the call registers against a fresh store; the
+        # same call again settles as the same registered id.
         for harness in HARNESSES:
             with self.subTest(harness=harness):
                 path = state._questions_path(harness, SID)
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 path.write_text("{broken")
                 path.chmod(0o600)
-                outcome = redirect.decide(harness, payloads()[harness])
-                self.assertEqual(outcome.kind, "unknown")
-                self.assertIn("question storage cannot be read", outcome.reason)
-                for step in ("Make the same call again", "hearting run questions ask"):
-                    self.assertIn(step, outcome.reason)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    first = self.the_id(redirect.decide(harness, payloads()[harness]))
+                self.assertEqual([p.read_text() for p in
+                                  sorted(path.parent.glob(path.name + ".broken-*"))], ["{broken"])
                 self.assertIsNone(interaction.read_wait(SID, harness))            # no native question
-                path.unlink()
-                self.the_id(redirect.decide(harness, payloads()[harness]))
+                self.assertEqual(self.the_id(redirect.decide(harness, payloads()[harness])), first)
+                self.assertEqual(self.open_ids(harness), [first])
                 self.done(harness)
 
     def test_a_write_whose_result_was_lost_reads_back_as_the_same_id(self):

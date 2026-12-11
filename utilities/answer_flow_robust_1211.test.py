@@ -1,0 +1,344 @@
+"""12-11 answer-flow robustness, one defect at a time.
+
+1. A single failed read in the pre-send answer check (`session_notice.notice_is_current`)
+   ended as a definite refusal: the delivery was rejected and the person had to write the
+   same answer again. A read failure only defers (the pre-send record stays `pending`);
+   a proved end (the question closed, the body gone) still refuses.
+2. A broken session question file blocked everything for that session: listing showed
+   `?`, new registrations and native questions were refused, answers in flight ended
+   "no question". Now a write that finds its own session's file unreadable moves it
+   aside (timestamped name, kept, never deleted), says so in one line, and continues
+   with a fresh empty store. Another session's file at this address is never moved.
+3. `session_shell.answer_attachment_current` collapsed every failure to one false, so a
+   window that had really changed and a window that merely could not be read once
+   looked alike: a changed-window panel answer stayed "answer sent" forever, holding
+   its bundle slot. It now answers True (current), False (proved changed) or None
+   (could not read). Changed refuses through the existing keep_claim (the question
+   stands again); unknown only defers.
+"""
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
+import errno
+import io
+import json
+import unittest
+from unittest import mock
+
+ROOT = __import__("pathlib").Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
+import dispatch_notice_state  # noqa: E402
+import dispatch_pending_delivery as pending  # noqa: E402
+import human_wait_state as waits  # noqa: E402
+import session_notice  # noqa: E402
+import session_shell  # noqa: E402
+from fixtures.message_questions import MessageQuestionFixture  # noqa: E402
+
+
+class PreSendReadFailureTest(unittest.TestCase):
+    def setUp(self):
+        self.f = MessageQuestionFixture().__enter__()
+        self.addCleanup(self.f.__exit__, None, None, None)
+        self.signal, self.envelope = self.f.ask()
+        self.assertEqual(self.f.submit(self.envelope)["state"], "submitted")
+        self.record = self.f.record(self.signal)
+        self.assertIsNotNone(self.record)
+        self.binding = self.record["receipt"]["answer_binding"]
+
+    def test_a_read_failure_of_the_answer_record_only_defers(self):
+        # The projection exists but cannot be read this once: not a proved end.
+        self.assertTrue(waits._cache_path().exists())
+        with mock.patch.object(waits, "_read_cache_file", return_value=None):
+            with self.assertRaises(OSError):
+                waits.message_answer_body(self.binding, current=True)
+            self.assertTrue(session_notice.notice_is_current(self.record),
+                            "one failed read defers; it does not refuse the answer")
+        self.assertTrue(session_notice.notice_is_current(self.record))
+
+    def test_a_read_failure_of_the_question_file_only_defers(self):
+        path = waits._questions_path(self.signal["harness"], self.signal["session_id"])
+        kept = path.read_bytes()
+        path.write_text("{broken")
+        try:
+            with self.assertRaises(OSError):
+                waits.message_answer_body(self.binding, current=True)
+            self.assertTrue(session_notice.notice_is_current(self.record))
+        finally:
+            path.write_bytes(kept)
+        self.assertTrue(session_notice.notice_is_current(self.record))
+
+    def test_keep_claim_does_not_reject_on_one_failed_read(self):
+        claim = pending.claim(self.f.root, self.signal["session_id"], self.record["delivery_id"],
+                              claim_owner="robust-owner", lease_seconds=30,
+                              require_generation_proof=False, jobs=self.f.jobs)
+        with mock.patch.object(waits, "_read_cache_file", return_value=None):
+            self.assertTrue(dispatch_notice_state.keep_claim(
+                self.f.root, self.signal["session_id"], self.record["delivery_id"], claim,
+                "robust-owner", jobs=self.f.jobs))
+        held = pending.read(self.f.root, self.signal["session_id"], self.record["delivery_id"])
+        self.assertEqual(held["state"], "claimed", "the pending delivery is preserved, not rejected")
+        self.assertIsNone(held.get("expiry_reason"))
+
+    def test_a_proved_end_still_refuses(self):
+        # The question itself closed (proved, readable): the answer no longer stands.
+        self.assertEqual(waits.close_message(self.signal["harness"], self.signal["session_id"],
+                                             self.signal["seat_key"], self.signal["id"])["state"],
+                         "submitted")  # an answer on its way keeps the question for its receipt
+        # Close the source directly, as a proved end reads: lifecycle no longer open.
+        signal = waits._read(waits._signal_path(self.signal))
+        with __import__("session_tidy").seat_lock(signal["seat_key"]):
+            waits._write_message(dict(signal, lifecycle="cancelled"))
+        with self.assertRaises(ValueError):
+            waits.message_answer_body(self.binding, current=True)
+        self.assertFalse(session_notice.notice_is_current(self.record))
+
+
+class BrokenQuestionFileTest(unittest.TestCase):
+    def setUp(self):
+        self.f = MessageQuestionFixture().__enter__()
+        self.addCleanup(self.f.__exit__, None, None, None)
+        self.signal, self.envelope = self.f.ask()
+        self.path = waits._questions_path(self.signal["harness"], self.signal["session_id"])
+
+    def aside(self):
+        return sorted(self.path.parent.glob(self.path.name + ".broken-*"))
+
+    def no_hard_links(self):
+        # Simulate a state root on a filesystem without hard links (sshfs/FUSE,
+        # FAT, some NAS/CIFS): os.link fails for this file, other links still work.
+        real_link = os.link
+        target = os.fspath(self.path)
+
+        def refuse(src, dst, *args, **kwargs):
+            if os.fspath(src) == target:
+                raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+            return real_link(src, dst, *args, **kwargs)
+
+        return mock.patch.object(os, "link", side_effect=refuse)
+
+    def test_a_broken_file_is_kept_aside_and_registration_continues(self):
+        self.path.write_text("{broken")
+        health = []
+        self.assertEqual(waits.message_questions("claude", self.signal["session_id"]), ({}, "unknown"))
+        self.assertEqual([s for s in waits.read_signals(health=health)
+                          if s["session_id"] == self.signal["session_id"]], [])
+        self.assertIn({"source": "S4", "state": "unknown", "reason": "question-file-unreadable"}, health)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            added, _envelope = self.f.ask(text="Over the broken file?")
+        lines = [line for line in err.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, "the move is told in one line: %r" % err.getvalue())
+        self.assertIn(self.path.name, lines[0])
+        kept = self.aside()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].read_text(), "{broken", "kept aside, never deleted or rewritten")
+        rows = waits._read_questions_file(self.path)
+        self.assertEqual(sorted(rows), [added["id"]], "a fresh store holds only the new question")
+        self.assertNotIn(self.signal["id"], rows)
+        self.assertEqual(waits.message_questions("claude", self.signal["session_id"])[1], "ok")
+
+    def test_close_after_quarantine_says_not_in_this_session(self):
+        self.path.write_text("{broken")
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "question-not-in-this-session"):
+                waits.close_message(self.signal["harness"], self.signal["session_id"],
+                                    self.signal["seat_key"], self.signal["id"])
+        self.assertEqual([p.read_text() for p in self.aside()], ["{broken"])
+
+    def test_another_sessions_file_at_this_address_is_never_moved(self):
+        other, _ = self.f.ask(sid="another-session", text="Theirs?")
+        foreign = waits._questions_path("claude", "another-session").read_bytes()
+        self.path.write_bytes(foreign)
+        with self.assertRaisesRegex(ValueError, "question-storage-unreadable"):
+            self.f.ask(text="Over a foreign file?")
+        self.assertEqual(self.path.read_bytes(), foreign)
+        self.assertEqual(self.aside(), [])
+        self.assertEqual(waits._read(waits._signal_path(other))["lifecycle"], "open")
+
+    def test_quarantine_leaves_a_file_repaired_mid_check_alone(self):
+        # A concurrent writer completes between the quarantine's reads and its move:
+        # the judgement is stale, and the now-valid store must stay at its address.
+        valid = self.path.read_bytes()
+        self.path.write_text("{broken")
+        real_datetime = waits.datetime
+
+        class RepairedDateTime:
+            @staticmethod
+            def now(*args, **kwargs):
+                incoming = self.path.with_name(self.path.name + ".incoming")
+                incoming.write_bytes(valid)
+                os.replace(incoming, self.path)
+                return real_datetime.now(*args, **kwargs)
+
+        with mock.patch.object(waits, "datetime", RepairedDateTime):
+            with waits._cache_write_lock():
+                kept = waits._quarantine_broken_questions_file(self.path)
+        self.assertIsNone(kept)
+        self.assertEqual(self.path.read_bytes(), valid)
+        self.assertEqual(self.aside(), [])
+
+    def test_quarantine_never_overwrites_an_existing_kept_file(self):
+        moment = waits.datetime.now()
+        stamp = moment.strftime("%Y%m%d-%H%M%S")
+        existing = self.path.with_name(self.path.name + ".broken-" + stamp)
+        existing.write_text("first kept")
+        self.path.write_text("{broken again")
+
+        class FixedDateTime:
+            @staticmethod
+            def now(*args, **kwargs):
+                return moment
+
+        with mock.patch.object(waits, "datetime", FixedDateTime):
+            with waits._cache_write_lock():
+                kept = waits._quarantine_broken_questions_file(self.path)
+        self.assertEqual(existing.read_text(), "first kept")
+        self.assertIsNotNone(kept)
+        self.assertNotEqual(kept, existing)
+        self.assertEqual(kept.read_text(), "{broken again")
+
+    def test_without_hard_links_a_broken_file_is_kept_aside_and_registration_continues(self):
+        self.path.write_text("{broken")
+        err = io.StringIO()
+        with self.no_hard_links():
+            with contextlib.redirect_stderr(err):
+                added, _envelope = self.f.ask(text="Over the broken file without hard links?")
+        lines = [line for line in err.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, "the move is told in one line: %r" % err.getvalue())
+        self.assertIn(self.path.name, lines[0])
+        kept = self.aside()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].read_text(), "{broken", "kept aside, never deleted or rewritten")
+        rows = waits._read_questions_file(self.path)
+        self.assertEqual(sorted(rows), [added["id"]], "a fresh store holds only the new question")
+        self.assertEqual(waits.message_questions("claude", self.signal["session_id"])[1], "ok")
+
+    def test_without_hard_links_quarantine_never_overwrites_an_existing_kept_file(self):
+        moment = waits.datetime.now()
+        stamp = moment.strftime("%Y%m%d-%H%M%S")
+        existing = self.path.with_name(self.path.name + ".broken-" + stamp)
+        existing.write_text("first kept")
+        self.path.write_text("{broken again")
+
+        class FixedDateTime:
+            @staticmethod
+            def now(*args, **kwargs):
+                return moment
+
+        with self.no_hard_links():
+            with mock.patch.object(waits, "datetime", FixedDateTime):
+                with waits._cache_write_lock():
+                    kept = waits._quarantine_broken_questions_file(self.path)
+        self.assertEqual(existing.read_text(), "first kept")
+        self.assertIsNotNone(kept)
+        self.assertNotEqual(kept, existing)
+        self.assertEqual(kept.read_text(), "{broken again")
+        self.assertFalse(self.path.exists())
+
+    def test_without_hard_links_quarantine_leaves_a_file_repaired_mid_check_alone(self):
+        # The file is repaired between the claim and the re-proof: the fallback
+        # replace must not overwrite the now-valid store, and no placeholder stays.
+        valid = self.path.read_bytes()
+        self.path.write_text("{broken")
+        real_read = waits._read_questions_file
+        reads = []
+
+        def repairing_read(path):
+            reads.append(path)
+            if len(reads) == 2:  # the re-proof read, after the candidate is claimed
+                incoming = self.path.with_name(self.path.name + ".incoming")
+                incoming.write_bytes(valid)
+                os.replace(incoming, self.path)
+            return real_read(path)
+
+        with self.no_hard_links():
+            with mock.patch.object(waits, "_read_questions_file", side_effect=repairing_read):
+                with waits._cache_write_lock():
+                    kept = waits._quarantine_broken_questions_file(self.path)
+        self.assertIsNone(kept)
+        self.assertEqual(self.path.read_bytes(), valid)
+        self.assertEqual(self.aside(), [])
+
+    def test_a_foreign_file_over_two_mib_is_never_moved(self):
+        other, _ = self.f.ask(sid="another-session", text="Theirs?")
+        foreign_obj = json.loads(waits._questions_path("claude", "another-session").read_text())
+        foreign_obj["pad"] = "x" * (3 * 1024 * 1024)
+        foreign = json.dumps(foreign_obj, ensure_ascii=False, separators=(",", ":")).encode()
+        self.assertGreater(len(foreign), 2 * 1024 * 1024)
+        self.path.write_bytes(foreign)
+        self.path.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "question-storage-unreadable"):
+            self.f.ask(text="Over a large foreign file?")
+        self.assertEqual(self.path.read_bytes(), foreign)
+        self.assertEqual(self.aside(), [])
+        self.assertEqual(waits._read(waits._signal_path(other))["lifecycle"], "open")
+
+    def test_an_oversized_own_broken_file_is_kept_aside(self):
+        own_obj = json.loads(self.path.read_text())
+        own_obj["pad"] = "x" * (3 * 1024 * 1024)
+        raw = json.dumps(own_obj, ensure_ascii=False, separators=(",", ":")).encode()[:-1]
+        self.assertGreater(len(raw), 2 * 1024 * 1024)
+        self.path.write_bytes(raw)
+        self.path.chmod(0o600)
+        with contextlib.redirect_stderr(io.StringIO()):
+            added, _envelope = self.f.ask(text="Over the large broken file?")
+        self.assertEqual([p.read_bytes() for p in self.aside()], [raw])
+        self.assertEqual(sorted(waits._read_questions_file(self.path)), [added["id"]])
+
+    def test_quarantine_helper_leaves_an_unreadable_file_alone(self):
+        # A file that cannot even be read (not proved broken content) is not moved:
+        # one failed read must not discard a session's store.
+        self.path.write_text("{broken")
+        self.path.chmod(0o000)
+        try:
+            with mock.patch.object(waits, "_read_questions_file", return_value=None):
+                self.assertIsNone(waits._quarantine_broken_questions_file(self.path))
+        finally:
+            self.path.chmod(0o600)
+        self.assertEqual(self.path.read_text(), "{broken")
+        self.assertEqual(self.aside(), [])
+
+
+class ChangedWindowTest(unittest.TestCase):
+    """A panel (Codex) answer whose window proof is current / changed / unknown."""
+
+    def setUp(self):
+        self.f = MessageQuestionFixture().__enter__()
+        self.addCleanup(self.f.__exit__, None, None, None)
+        self.signal, self.envelope = self.f.ask(harness="codex", sid="00000000-0000-4000-8000-000000000052")
+        me = session_shell.process(__import__("os").getpid())
+        self.binding = dict(schema=session_shell.SCHEMA, harness="codex",
+                            sid="00000000-0000-4000-8000-000000000052", incarnation="a" * 48,
+                            host_pid=me["pid"], host_start=me["start"],
+                            native_pid=me["pid"], native_start=me["start"],
+                            socket=str(self.f.root / "control.sock"))
+        # native==host pid would fail shape-adjacent checks elsewhere; submission stores
+        # the attachment after its own shape check, which this binding passes.
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=True):
+            result = waits.submit_selected_response(
+                self.envelope, {"answers": {"message-response": ["Owned answer"]}},
+                action_id="window-action", answer_attachment=self.binding)
+        self.assertEqual(result["state"], "submitted", result)
+        self.record = self.f.record(self.signal)
+        self.assertIsNotNone(self.record)
+
+    def test_proved_changed_window_refuses_and_unknown_only_defers(self):
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=True):
+            self.assertTrue(session_notice.notice_is_current(self.record))
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=False):
+            self.assertFalse(session_notice.notice_is_current(self.record),
+                             "a proved-changed window ends the answer through keep_claim")
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=None):
+            self.assertTrue(session_notice.notice_is_current(self.record),
+                            "one unread window only defers; the pending record is preserved")
+
+    def test_submission_permission_is_false_for_both_changed_and_unknown(self):
+        binding = self.record["receipt"]["answer_binding"]
+        for state in (False, None):
+            with mock.patch.object(session_shell, "answer_attachment_current", return_value=state):
+                self.assertFalse(waits.message_answer_submission_current(binding))
+
+
+if __name__ == "__main__":
+    unittest.main()
