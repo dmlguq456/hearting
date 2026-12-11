@@ -4570,6 +4570,54 @@ class NeverStartedReplacementNormalStartTest(unittest.TestCase):
                           attention["completion_evidence"]),
                          ("eval-spec", "revised-unrecorded", evidence))
 
+    def test_review_input_changed_names_producer_revise_with_author_not_a_retry(self):
+        # A review PASS whose input changed afterwards reads
+        # `completion-evidence-unreadable:review-input-content-changed`; the
+        # refusal must name the producer revision (with `--author-attempt-id`)
+        # that reopens the review, not a same-start retry or a bare inspect.
+        import dispatch_contract as D
+        import shlex
+        owner = self._native_blocked_owner()
+        self._store(owner, "continue after the plan edit", "input-review-changed")
+        plan_evidence = str(self.root / "spec dir" / "plan changed.md")
+        directory = self.root / "review-changed-fixture"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "plan.json").write_text(
+            json.dumps({"evidence": {"path": plan_evidence}}), encoding="utf-8")
+        (directory / "plan.evidence-changes.jsonl").write_text(
+            json.dumps({"observed_by": "att-editor-fixture"}) + "\n", encoding="utf-8")
+        marker = {"evidence": {"path": str(self.root / "review.md")},
+                  "source_subject": {"provenance": {"input_producer": {
+                      "route_node": "plan", "attempt_id": "att-plan-original"}}}}
+        marker_path = directory / "plan-check-alternative.json"
+        marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        refusal = self.replacement._completion_unproven(
+            {"route_id": "rt-fixture"},
+            {"id": "plan-check-alternative", "depends_on": ["plan", "plan-alternative"]},
+            marker, D.GateCurrency("completion-evidence-unreadable",
+                                   "review-input-content-changed"),
+            marker_path=marker_path)
+        before = len(self.launches)
+        with mock.patch.object(self.replacement, "_reuse_snapshot", side_effect=refusal):
+            result = self._cli_start()
+        self.assertEqual(result["reason"], "replacement-completion-unproven", result)
+        self.assertEqual(len(self.launches), before)
+        self.assertIn("revise --route rt-fixture --node plan "
+                      f"--evidence {shlex.quote(plan_evidence)}", result["next_step"])
+        self.assertIn("owner-correction", result["next_step"])
+        self.assertIn("--author-attempt-id att-editor-fixture", result["next_step"])
+        self.assertNotIn("Inspect that node's completion marker", result["next_step"])
+        # The start surfaces share `route_state_next_action`: the same detail
+        # shape the start gate raises carries the same one-line revision.
+        action = D.route_state_next_action(
+            "completion-marker-integrity-broken",
+            "plan-check-alternative:completion-evidence-unreadable:review-input-content-changed",
+            "rt-fixture", "execute", producer="plan", evidence=plan_evidence,
+            author_attempt_id="att-editor-fixture")
+        self.assertIn("revise --route rt-fixture --node plan "
+                      f"--evidence {shlex.quote(plan_evidence)}", action)
+        self.assertIn("--author-attempt-id att-editor-fixture", action)
+
     def test_full_blocked_chain_normal_start_carries_late_correction_and_replays_once(self):
         owner_a, owner_b, owner_c, _ = self._build_unstarted_chain()
         late = self._store(owner_b, "late correction after C reservation", "input-late")
