@@ -13,6 +13,7 @@ import json
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -810,7 +811,7 @@ class RefusedRecordFreeComposeCliTest(unittest.TestCase):
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        self.addCleanup(self._remove_tmp, tmp)
         base = Path(tmp.name)
         self.project = base / "project"
         self.project.mkdir()
@@ -832,6 +833,31 @@ class RefusedRecordFreeComposeCliTest(unittest.TestCase):
         self.env = {**F.clean_environment(), "AGENT_HOME": str(R.ROOT), "AGENT_DISPATCH_CHILD": "1",
                     "AGENT_MODEL_GOVERNOR_ROOT": str(base / "elsewhere"),
                     "PATH": f"{fake}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+    def _remove_tmp(self, tmp):
+        # Closing the refused route asks the artifact entrance for a refresh in a detached child nobody
+        # waits on (capability_route_close.request_refresh), so that writer can still be creating files
+        # under scratch/.runtime after the CLI exits (CI: rmtree ENOTEMPTY there). Wait for it (bounded),
+        # then retry the removal (bounded) instead of failing teardown on the first collision.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and self._refresher_alive(tmp.name):
+            time.sleep(0.05)
+        while True:
+            try:
+                tmp.cleanup()
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+
+    @staticmethod
+    def _refresher_alive(path):
+        try:
+            done = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return any(path in line and "_refresh_requested" in line for line in done.stdout.splitlines())
 
     def run_cli(self, argv, brief=None):
         done = subprocess.run(argv, input=brief, text=True, capture_output=True, cwd=str(self.project), env=self.env,
