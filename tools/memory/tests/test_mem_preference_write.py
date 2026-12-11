@@ -52,6 +52,21 @@ def said_tags(row):
     return [t for t in row["tags"] if t.startswith("preference-said:")]
 
 
+FUTURE = "2099-01-01T09:00:00.000Z"   # later than any manual write (said now)
+DRIVER = """
+import os, subprocess, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+mem_path, patch, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+sys.argv = [mem_path, *args]
+import mem, tidy_apply
+def manual(body, source="s1"):
+    subprocess.run([sys.executable, mem_path, "add", "durable", "preference", body, "--scope", "project",
+                    "--source", source, "--tags", "preference-origin:direct"], check=True, stdout=subprocess.DEVNULL)
+exec(patch)
+mem.main()
+"""
+
+
 class PreferenceWriteTest(unittest.TestCase):
     harness = "claude"
 
@@ -85,6 +100,22 @@ class PreferenceWriteTest(unittest.TestCase):
         if ok:
             self.assertEqual(done.returncode, 0, done.stderr)
         return done
+
+    def patched(self, patch, *args):
+        """``mem <args>`` in one process with ``patch`` applied first: it may wrap ``mem`` or ``tidy_apply``
+        functions and call ``manual(body)`` (a separate ordinary ``mem add`` of rule ``s1``) at that point."""
+        return subprocess.run([sys.executable, "-c", DRIVER, str(MEM), patch, *args], cwd=self.root / "project",
+                              env=self.env(), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+
+    def tidy_files(self, actions, batch, text, sid="sess-tidy-1"):
+        text, said = text
+        (self.root / "work" / f"{batch}.json").write_text(json.dumps(
+            {"schema_version": 1, "batch_id": batch, "actions": actions}, ensure_ascii=False))
+        (self.root / "work" / f"{batch}-input.json").write_text(json.dumps(
+            {"schema_version": 1, "sessions": [{"harness": "codex", "sid": sid, "text": text, "said": said}],
+             "user_choices": []}, ensure_ascii=False))
+        return ["tidy-apply", str(self.root / "work" / f"{batch}.json"), "--input",
+                str(self.root / "work" / f"{batch}-input.json"), "--cwd", str(self.root / "project")]
 
     def add(self, *extra, body=RULE, scope="global", **env):
         return self.mem("add", "durable", "preference", body, "--scope", scope, *extra, **env)
@@ -247,8 +278,9 @@ class PreferenceWriteTest(unittest.TestCase):
         (rid,) = result["added"]
         row = self.active()[rid]
         self.assertEqual((row["tags"], row["topics"]), (["preference-origin:direct"], ["field:docs"]))  # no time given
-        self.assertEqual(len(row["links"]), 1)
+        self.assertEqual(len(row["links"]), 2)
         self.assertTrue(row["links"][0].startswith("evidence:codex:sess-tidy-1#"))
+        self.assertEqual(row["links"][1], "tidy-batch:b1")              # which run wrote it
         # The manual write with the same scope, audience and subject is the same rule.
         self.add("--source", "s1", "--tags", "preference-origin:direct", "--topic", "field:docs", scope="project",
                  body="Newest first, date in the first column.")
@@ -276,8 +308,9 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual((later["added"], later["preference_updated"]), ([], [rid]))
         (only, row), = self.active().items()
         self.assertEqual((only, row["body"], said_tags(row)), (rid, LAST, ["preference-said:" + T2]))
-        self.assertEqual(row["links"][0], first["links"][0])   # the earlier ground stays with the rule
-        self.assertEqual(len(row["links"]), 2)
+        self.assertEqual(row["links"][:2], first["links"])     # the earlier ground stays with the rule
+        self.assertEqual(row["links"][3], "tidy-batch:b2")
+        self.assertEqual(len(row["links"]), 4)
         history = self.mem("history", rid).stdout
         self.assertIn(RULE[:30], history)                       # the earlier body is kept in history
         kept = [json.loads(line) for line in (self.root / "store" / "source-history.jsonl").read_text().splitlines()]
@@ -354,6 +387,115 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(self.mem("tidy-undo", "b1", ok=False).returncode, 1)
         self.assertEqual(self.active()[rid]["body"], "Dates go nowhere.")
 
+    def test_a_quote_in_rows_said_at_different_times_has_no_order(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T2)))["added"]
+        text = convo(("user", "Always use blue.", T1), ("user", "Never use blue.", T3))
+        both = self.tidy([self.pref_action(body="Always use blue.", quote="use blue", source_key="s1")], "b2", text)
+        self.assertEqual(both["skipped"][0]["reason"], "preference-order-unknown")
+        self.assertEqual(self.active()[rid]["body"], RULE)
+
+    def test_an_answer_counts_from_when_it_was_given(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T2)))["added"]
+        answer = {"session": "sess-tidy-1", "question": "날짜는 어디에?", "answers": ["표 끝 열에 날짜"], "note": "",
+                  "asked_at": T1}
+        unknown = self.tidy([self.pref_action(body=LAST, quote="표 끝 열에 날짜", source_key="s1")], "b2",
+                            convo(("assistant", "물었습니다", None)), choices=[answer])
+        self.assertEqual(unknown["skipped"][0]["reason"], "preference-order-unknown")   # asked is not answered
+        later = self.tidy([self.pref_action(body=LAST, quote="표 끝 열에 날짜", source_key="s1")], "b3",
+                          convo(("assistant", "물었습니다", None)), choices=[{**answer, "answered_at": T3}])
+        self.assertEqual(later["preference_updated"], [rid])
+
+    def test_a_kept_rule_changes_through_supersede_only_by_later_words_and_keeps_its_id(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T2)))["added"]
+        old = {"kind": "supersede", "old_id": rid, "body": LAST, "origin": "direct",
+               "evidence": {"session": "sess-tidy-1", "quote": SAID_LAST}}
+        stale = self.tidy([old], "b2", convo(("user", SAID_LAST, T1)))
+        self.assertEqual((stale["superseded"], stale["skipped"][0]["reason"]), ([], "preference-stale"))
+        by_ref = self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="other", new_ref="r1"),
+                            {"kind": "supersede", "old_id": rid, "new_ref": "r1"}], "b3", convo(("user", SAID_LAST, T3)))
+        self.assertEqual(by_ref["rejected"][0]["reason"], "preference-keyed")
+        later = self.tidy([old], "b4", convo(("user", SAID_LAST, T3)))
+        self.assertEqual((later["superseded"], later["preference_updated"]), ([], [rid]))
+        self.assertEqual(self.active()[rid]["body"], LAST)
+        self.assertEqual(self.mem("tidy-undo", "b4").returncode, 0)
+        self.assertEqual(self.active()[rid]["body"], RULE)
+        choice = {"session": "sess-tidy-1", "question": "Keep it?", "answers": ["기억해 둬"], "note": "",
+                  "answered_at": T1}
+        observed = dict(self.pref_action(body="Observed first.", origin="observed", quote="기억해 둬", source_key="s3"))
+        (seen,) = self.tidy([observed], "b5", convo(("user", "음", T1)), choices=[choice])["added"]
+        again = self.tidy([{**observed, "body": "Observed later."}], "b6", convo(("user", "음", T3)),
+                          choices=[{**choice, "answered_at": T3}])
+        self.assertEqual([item["reason"] for item in again["skipped"] if item["kind"] == "add"],
+                         ["preference-kept"])   # only later direct words change a rule
+        self.assertEqual(self.active()[seen]["body"], "Observed first.")
+
+    def test_tidy_leaves_a_pending_rule_alone(self):
+        self.add("--source", "s1", "--tags", "preference-origin:direct", "--requires-consume", scope="project")
+        (rid,) = self.active()
+        result = self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")], "b1",
+                           convo(("user", SAID_LAST, FUTURE)))
+        self.assertEqual(result["skipped"][0]["reason"], "pending-protected")
+        self.assertEqual(self.active()[rid]["body"], RULE)
+
+    def test_one_batch_may_name_a_rule_twice_or_touch_it_again(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
+        first = self.active()[rid]
+        mixed = self.tidy([{"kind": "reinforce", "target_id": rid},
+                           self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")], "b2",
+                          convo(("user", SAID_LAST, T2)))
+        self.assertEqual((mixed["reinforced"], mixed["preference_updated"]), ([rid], [rid]))
+        self.assertEqual(self.mem("tidy-undo", "b2").returncode, 0)
+        self.assertEqual(self.active()[rid], first)
+        both = self.tidy([self.pref_action(body="Older words about the table date.", quote=SAID, source_key="s1"),
+                          self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")], "b3",
+                         convo(("user", SAID, T0), ("user", SAID_LAST, T3)))
+        self.assertEqual((both["preference_updated"], both["skipped"][0]["reason"]), ([rid], "preference-stale"))
+        self.assertEqual(self.active()[rid]["body"], LAST)
+        twice = self.tidy([self.pref_action(body="Newest words about the table date.", quote="newest", source_key="s1"),
+                           self.pref_action(body="Newer words about the table date.", quote="newer", source_key="s1")], "b4",
+                          convo(("user", "newer", "2026-12-05T09:00:00.000Z"), ("user", "newest", "2026-12-06T09:00:00.000Z")))
+        self.assertEqual(twice["preference_updated"], [rid])
+        self.assertEqual(self.active()[rid]["body"], "Newest words about the table date.")
+        self.assertEqual(self.mem("tidy-undo", "b4").returncode, 0)
+        self.assertEqual(self.active()[rid]["body"], LAST)
+
+    def test_undo_and_apply_check_the_rule_inside_their_own_write(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
+        later = [self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")]
+        # 1. A manual edit lands after the batch's write and before its journal is done.
+        after_write = ("real = mem.write_preference\n"
+                       "def wrap(*a, **k):\n    out = real(*a, **k)\n    manual('Edited after the write.')\n    return out\n"
+                       "mem.write_preference = wrap\n")
+        self.assertEqual(self.patched(after_write, *self.tidy_files(later, "b2", convo(("user", SAID_LAST, T2)))
+                                      ).returncode, 0)
+        self.assertEqual(self.mem("tidy-undo", "b2", ok=False).returncode, 1)
+        self.assertEqual(self.active()[rid]["body"], "Edited after the write.")
+        # 2. A manual edit lands after undo's check and before its restoring write.
+        self.tidy(later, "b3", convo(("user", SAID_LAST, FUTURE)))
+        after_check = ("real = tidy_apply._preflight\n"
+                       "def wrap(*a, **k):\n    out = real(*a, **k)\n    manual('Edited during undo.')\n    return out\n"
+                       "tidy_apply._preflight = wrap\n")
+        undo = self.patched(after_check, "tidy-undo", "b3")
+        self.assertEqual(undo.returncode, 1, undo.stdout + undo.stderr)
+        self.assertEqual(self.active()[rid]["body"], "Edited during undo.")
+        # 3. A run stops after its journal entry and before writing; another run writes the same words.
+        words = convo(("user", "the very last words", "2099-02-01T09:00:00.000Z"))
+        action = [self.pref_action(body="The very last words.", quote="the very last words", source_key="s1")]
+        crash = self.patched("mem.write_preference = lambda *a, **k: os._exit(73)\n", *self.tidy_files(action, "b4", words))
+        self.assertEqual(crash.returncode, 73)
+        self.assertEqual(self.tidy(action, "b5", words)["preference_updated"], [rid])
+        self.assertEqual(self.mem("tidy-undo", "b4").returncode, 0)
+        self.assertEqual(self.active()[rid]["body"], "The very last words.")   # b5's write is not b4's
+        # 4. The rule appears between the batch's read and its write: nothing is written over it.
+        appear = ("real = mem.write_preference\n"
+                  "def wrap(*a, **k):\n    manual('Written meanwhile.')\n    return real(*a, **k)\n"
+                  "mem.write_preference = wrap\n")
+        fresh = [self.pref_action(body="A new rule about captions under tables.", quote="a new rule", source_key="s9")]
+        self.patched(appear.replace("manual('Written meanwhile.')", "manual('Written meanwhile.', 's9')"), *self.tidy_files(
+            fresh, "b6", convo(("user", "a new rule", T1))))
+        result = json.loads((self.root / "state" / "hearting" / "session-tidy" / "runs" / "b6" / "result.json").read_text())
+        self.assertEqual((result["added"], result["skipped"][0]["reason"]), ([], "preference-raced"))
+
     def test_an_observation_the_user_approved_stays_observed(self):
         choice = {"session": "sess-tidy-1", "question": "Keep it?", "answers": ["기억해 둬"], "note": ""}
         result = self.tidy([self.pref_action(body="Reports open with a one-line answer.", origin="observed",
@@ -363,14 +505,21 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(row["tags"], ["preference-origin:observed"])
         self.assertTrue(row["links"][0].startswith("approval:codex:sess-tidy-1#"))
 
-    def test_undo_retires_a_tidy_rule_and_a_new_write_keeps_the_old_id(self):
+    def test_undo_retires_a_tidy_rule_and_a_new_write_brings_back_its_id(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", f"[user] {SAID}")["added"]
         self.mem("tidy-undo", "b1")
         self.assertEqual(self.rows()[rid]["status"], "superseded")
-        self.add("--source", "s1", "--tags", "preference-origin:direct", scope="project")
-        (again,) = self.active()
-        self.assertEqual(again, rid + "-2")
-        self.assertEqual(self.rows()[rid]["status"], "superseded")
+        self.add("--source", "s1", "--tags", "preference-origin:direct", scope="project", body=LAST)
+        self.assertEqual(list(self.rows()), [rid])   # one key, one id in every store; no "-2"
+        self.assertEqual(self.active()[rid]["body"], LAST)
+        kept = [json.loads(line) for line in (self.root / "store" / "source-history.jsonl").read_text().splitlines()]
+        self.assertEqual([(e["prev_body"], e["prev_status"]) for e in kept if e["id"] == rid], [(RULE, "superseded")])
+
+    def test_one_rule_in_other_letters_is_one_record(self):
+        self.add("--source", "Straße", "--tags", "preference-origin:direct", scope="project")
+        self.add("--source", "STRASSE", "--tags", "preference-origin:direct", scope="project", body=LAST)
+        (row,) = self.active().values()
+        self.assertEqual(row["body"], LAST)
 
 
 if __name__ == "__main__":

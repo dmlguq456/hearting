@@ -297,13 +297,18 @@ class FixtureFormatTest(unittest.TestCase):
             tidy_transcripts.read_chunk("codex", FIXTURES / "codex-choice.jsonl"),
             tidy_transcripts.read_chunk("opencode", self.iso.opencode_db, 0, "ses_fixture0000000000000001"),
         ]
-        keys = {"harness", "call_id", "index", "asked_at", "header", "question", "options",
+        keys = {"harness", "call_id", "index", "asked_at", "answered_at", "header", "question", "options",
                 "multi_select", "answers", "answer_raw", "note"}
         for chunk in chunks:
             self.assertTrue(chunk.choices, chunk.harness)
             for record in chunk.choices:
                 self.assertEqual(set(record), keys)
                 self.assertTrue(record["question"] and record["answers"])
+                # An answer is timed by its own row (Claude, Codex); OpenCode rows give no time of saying.
+                self.assertRegex(record["answered_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$"
+                                 if chunk.harness != "opencode" else r"^$")
+                if chunk.harness != "opencode" and record["asked_at"]:
+                    self.assertGreaterEqual(record["answered_at"], tidy_transcripts._row_time(record["asked_at"]))
 
 
 if __name__ == "__main__":

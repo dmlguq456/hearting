@@ -1055,6 +1055,7 @@ def journal_ids(run_dir: Path) -> list:
            if isinstance(op, dict) and op.get("state") == "done"]
     out = [(op["id"], "새") for op in ops if op.get("op") == "add" and op.get("id")]
     out += [(op["new_id"], "갱신") for op in ops if op.get("op") == "supersede" and op.get("new_id")]
+    out += [(op["id"], "갱신") for op in ops if op.get("op") == "update" and op.get("id")]
     out += [(op["id"], "강화") for op in ops if op.get("op") == "reinforce" and op.get("id")]
     return out
 

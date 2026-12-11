@@ -29,7 +29,7 @@ FIRST, LAST, OTHER = ("Put the date in the first column of every table.",
                       "Put the date in the last column of every table.",
                       "Put the date in a caption under every table.")
 SAID_FIRST, SAID_LAST, SAID_OTHER = "앞으로 표의 첫 열에는 날짜를", "아니, 표의 마지막 열에 날짜를", "날짜는 표 아래 설명에"
-T0, T1, T2, T3, T4 = (f"2026-12-0{day}T09:00:00.000Z" for day in range(1, 6))
+T0, T1, T2, T3, T4, T5 = (f"2026-12-0{day}T09:00:00.000Z" for day in range(1, 7))
 
 
 class PreferenceExchangeTest(unittest.TestCase):
@@ -91,10 +91,10 @@ class PreferenceExchangeTest(unittest.TestCase):
             done = self.mem(name, "sync", "--json", remote=True, ok=False)
             self.assertIn(done.returncode, (0, 1), done.stderr + done.stdout)  # 1: a conflict is kept, not an error
 
-    def tidy(self, name, batch, body, quote, when, sid="sess-1"):
+    def tidy(self, name, batch, body, quote, when, sid="sess-1", key="table-date"):
         line = f"[user] {quote}"
         action = {"kind": "add", "type": "preference", "tier": "durable", "body": body, "origin": "direct",
-                  "evidence": {"session": sid, "quote": quote}, "source_key": "table-date"}
+                  "evidence": {"session": sid, "quote": quote}, "source_key": key}
         (self.root / "work" / f"{batch}.json").write_text(json.dumps(
             {"schema_version": 1, "batch_id": batch, "actions": [action]}, ensure_ascii=False))
         (self.root / "work" / f"{batch}-input.json").write_text(json.dumps(
@@ -105,11 +105,16 @@ class PreferenceExchangeTest(unittest.TestCase):
         return json.loads((self.root / f"state-{name}" / "hearting" / "session-tidy" / "runs" / batch / "result.json")
                           .read_text())
 
-    def rules(self, name):
+    def rules(self, name, like="table-date"):
         """Every preference row of the key: ``{id: (status, body)}``."""
         with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
             return {rid: (status, body) for rid, status, body in con.execute(
-                "SELECT id, status, body FROM records WHERE type='preference' AND id LIKE 'preference_%table-date%'")}
+                "SELECT id, status, body FROM records WHERE type='preference' AND id LIKE ?", (f"preference_%{like}%",))}
+
+    def row(self, name, rid):
+        with sqlite3.connect(self.root / f"store-{name}" / "memory.db") as con:
+            tags, links = con.execute("SELECT tags, links FROM records WHERE id=?", (rid,)).fetchone()
+        return json.loads(tags), json.loads(links)
 
     def conflicts(self, name):
         return json.loads(self.mem(name, "conflicts", "--json").stdout)["conflicts"]
@@ -137,26 +142,70 @@ class PreferenceExchangeTest(unittest.TestCase):
     def test_two_stores_that_change_one_rule_before_exchanging_keep_one_record(self):
         (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1)["added"]
         self.sync("a", "b")
+        for n in range(3):  # the first store's change becomes the provisional variant (a higher counter)
+            self.mem("a", "add", "durable", "decision", f"Unrelated decision number {n} for the counter.",
+                     "--scope", "project")
         self.assertEqual(self.tidy("a", "a2", OTHER, SAID_OTHER, T2)["preference_updated"], [rid])
-        self.assertEqual(self.tidy("b", "b2", LAST, SAID_LAST, T3)["preference_updated"], [rid])
+        self.assertEqual(self.tidy("b", "b2", LAST, SAID_LAST, T4)["preference_updated"], [rid])
         self.sync("a", "b", "a")
         for name in ("a", "b"):
             (conflict,) = self.conflicts(name)
             self.assertEqual((conflict["record_id"], conflict["variants"]), (rid, 2), name)
             shown = self.mem(name, "show-conflict", rid).stdout
             self.assertIn(LAST, shown)                                # the later words are kept, not dropped
-            self.assertIn("preference-said:" + T3, shown)            # with the time that orders them
+            self.assertIn("preference-said:" + T4, shown)            # with the time that orders them
             self.assertEqual(set(self.rules(name)) - {rid}, set(), name)  # never a second record of the key
-        blocked = self.tidy("a", "a3", FIRST, SAID_FIRST, T4)
+        blocked = self.tidy("a", "a3", FIRST, SAID_FIRST, T5)
         self.assertEqual(blocked["skipped"][0]["reason"], "preference-conflict")
         self.assertEqual(set(self.rules("a")) - {rid}, set())
-        # The person settles it with the later words; tidy then orders writes again.
+        # The person settles it with the later words: they keep their own time and grounds.
         shown = json.loads(self.mem("a", "show-conflict", rid, "--json").stdout)
+        self.assertTrue(next(v for v in shown["variants"] if v["provisional"])["state"]["body"] == OTHER)
         heads = sorted(item["op_id"] for item in shown["variants"])
         self.mem("a", "resolve", rid, LAST, "--parents", *heads)
         self.sync("a", "b")
         for name in ("a", "b"):
             self.assertEqual((self.rules(name), self.conflicts(name)), ({rid: ("active", LAST)}, []), name)
+            tags, links = self.row(name, rid)
+            self.assertIn("preference-said:" + T4, tags)
+            self.assertIn("tidy-batch:b2", links)
+            self.assertNotIn("tidy-batch:a2", links)
+        middle = self.tidy("b", "b3", OTHER, SAID_OTHER, T3)       # said between the two variants
+        self.assertEqual(middle["skipped"][0]["reason"], "preference-stale")
+
+    def test_undo_still_finds_its_own_state_after_an_exchange_reorders_it(self):
+        (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1, sid="z-old")["added"]
+        self.sync("a", "b")
+        self.assertEqual(self.tidy("b", "b1", LAST, SAID_LAST, T2, sid="a-new")["preference_updated"], [rid])
+        local = self.row("b", rid)[1]
+        self.sync("b", "a", "b")
+        self.assertEqual(sorted(self.row("b", rid)[1]), sorted(local))
+        undo = self.mem("b", "tidy-undo", "b1", ok=False)
+        self.assertEqual(undo.returncode, 0, undo.stdout + undo.stderr)
+        self.sync("b", "a")
+        for name in ("a", "b"):
+            self.assertEqual(self.rules(name), {rid: ("active", FIRST)}, name)
+            self.assertIn("preference-said:" + T1, self.row(name, rid)[0])
+
+    def test_one_rule_stays_one_id_across_stores(self):
+        # Two stores write one rule in other letters before they exchange: one id, two kept variants.
+        (left,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1, key="Straße")["added"]
+        (right,) = self.tidy("b", "b1", LAST, SAID_LAST, T2, key="STRASSE")["added"]
+        self.assertEqual(left, right)
+        self.sync("a", "b", "a")
+        for name in ("a", "b"):
+            self.assertEqual([c["record_id"] for c in self.conflicts(name)], [left], name)
+            self.assertEqual(set(self.rules(name, "stra")) - {left}, set(), name)
+        # One store takes a batch back and writes the rule again while the other changes it: still one id.
+        (rid,) = self.tidy("a", "a2", FIRST, SAID_FIRST, T1)["added"]
+        self.sync("a", "b")
+        self.mem("a", "tidy-undo", "a2")
+        self.assertEqual(self.tidy("a", "a3", OTHER, SAID_OTHER, T2)["added"], [rid])
+        self.assertEqual(self.tidy("b", "b2", LAST, SAID_LAST, T3)["preference_updated"], [rid])
+        self.sync("a", "b", "a")
+        for name in ("a", "b"):
+            self.assertIn(rid, [c["record_id"] for c in self.conflicts(name)], name)
+            self.assertEqual(set(self.rules(name)) - {rid}, set(), name)
 
 
 if __name__ == "__main__":

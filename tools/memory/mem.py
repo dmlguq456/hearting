@@ -1361,16 +1361,18 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                  journal_insert_only=False, journal_actor=None,
                  journal_cwd=_WRITE_EVENT_CWD_UNSET, headline=None, aliases=None,
                  entities=None, topics=None, artifact_refs=None, auto_topics=None,
-                 record_id=None, dedup_body=True, upsert=None):
+                 record_id=None, dedup_body=True, upsert=None, guard=None):
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
     merged into a record's topics, never replacing its existing or given ones. A given
     ``repo:<project key>`` is stored in its digest form (``canonical_repo_topics``).
-    ``record_id`` names a new record (a taken id gets ``-2``, ``-3``…); ``dedup_body=False``
+    ``record_id`` names a new record (an inactive record of the same ``source`` there is
+    written over and active again; an id taken otherwise gets ``-2``, ``-3``…); ``dedup_body=False``
     never merges into another record with the same body; ``upsert(prev_body, prev_tags,
     prev_links)`` decides, inside the transaction, what a matching ``source`` keeps:
-    ``(body, tags, links)``, or ``None`` to leave that record untouched.
+    ``(body, tags, links)``, or ``None`` to leave that record untouched. ``guard(con)`` runs
+    first inside the same transaction; a truthy result writes nothing and returns None.
     """
     assert tier in TIERS and scope in SCOPES
     topics = canonical_repo_topics(topics)
@@ -1397,6 +1399,9 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     con = get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
+        if guard is not None and guard(con):
+            con.rollback()
+            return None
         def refresh_capsule(rid, *, body_replaced=False):
             current = con.execute(
                 "SELECT headline,aliases,entities,topics,artifact_refs FROM records WHERE id=?",
@@ -1535,9 +1540,22 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
         # Include tier, scope, and cwd_origin in the hash seed to avoid namespace collisions.
         seed = f"{tier}|{scope}|{cwd_origin}|{body}|{today()}"
         sid = record_id or f"{rtype}_{base}_{hashlib.sha256(seed.encode()).hexdigest()[:6]}"
-        taken = 1
-        while record_id and con.execute("SELECT 1 FROM records WHERE id=?", (sid,)).fetchone():
-            taken += 1  # an earlier, retired record of the same key keeps its id and history
+        taken, retired = 1, None
+        while record_id:
+            held = con.execute("SELECT source, status, body, headline, updated, tags, links FROM records "
+                               "WHERE id=?", (sid,)).fetchone()
+            if held is None or (held[0] == source and held[1] != "active"):
+                # The same key written again comes back under its own id, so every store addresses one
+                # record (its retired words go to history); only a foreign id moves on to ``-2``.
+                retired = held and {"v": 1, "id": sid, "tier": tier, "scope": scope, "type": rtype,
+                                    "source": source, "cwd_origin": cwd_origin, "prev_headline": held[3],
+                                    "prev_body": held[2], "prev_updated": held[4],
+                                    "prev_tags": json.loads(held[5] or "[]"),
+                                    "prev_links": json.loads(held[6] or "[]"), "prev_status": held[1],
+                                    "replaced_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                                    "actor": journal_actor if journal_actor in WRITE_ACTORS else _write_actor()}
+                break
+            taken += 1
             sid = f"{record_id}-{taken}"
         meta = {
             "id": sid, "tier": tier, "scope": scope, "type": rtype,
@@ -1576,6 +1594,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             raise ApidCapacityError("apid-exact-write-mismatch")
         _capture_v2_operation(con, "put", post_ids=[sid], reason="record-write")
         con.commit()
+        if retired:
+            _source_history_append(retired)
         if not quiet:
             fl = f"  ({'·'.join(flags)})" if flags else ""
             print(f"[write] {tier}/{scope}/{rtype} → {sid}{fl}")
@@ -1632,16 +1652,18 @@ def _said_of(tags):
 
 def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_topics=None,
                      subject=None, cwd_origin=None, session_evidence=None, said=None, ordered=False,
-                     prior=None, quiet=False, **kwargs):
+                     prior=None, key=None, trace=None, quiet=False, **kwargs):
     """The one write of a durable ``preference`` for ``mem add`` and ``tidy-apply`` → ``(id, outcome)``.
 
     A ``preference-origin:direct|observed`` tag stays only with its ground in ``links``
     (``evidence:``, or ``approval:`` for observed); the record is then keyed: a retry finds it and an
     observation never replaces a direct instruction. ``said`` (``said_time``) is when the user said
-    it, kept as ``preference-said:``. An ``ordered`` write (tidy) changes a kept rule only when it was
-    said later, never while its record is in a sync conflict, and only from the ``prior``
-    ``[body, tags, links]`` its caller read; a manual write is said now. With no origin the write is
-    the earlier one (README "Where a preference came from").
+    it, kept as ``preference-said:``; a manual write is said now. An ``ordered`` write (tidy) never
+    touches a rule with unresolved sync variants or a pending or flagged one, changes a kept rule only
+    with a direct instruction said later, and checks inside the write that the rule is still the
+    ``prior`` ``[body, tags, links]`` its caller read (``False``: still absent). ``key`` is an existing
+    ``(source, id)`` to write; ``trace["written"]`` receives the ``body``/``tags``/``links`` written.
+    With no origin the write is the earlier one (README "Where a preference came from").
     """
     tags = [t for t in tags or [] if isinstance(t, str) and t]
     links = list(dict.fromkeys(item for item in links or [] if isinstance(item, str) and item))
@@ -1663,23 +1685,41 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
         return rid, ("unkeyed" if rid else "quality")
     if cwd_origin is None:
         cwd_origin = project_key(Path.cwd(), seed=True) if scope == "project" else "global"
-    topics = _merge_auto_topics(topics, auto_topics)  # given labels stay; a route fills a missing kind
+    if topics is not None or auto_topics:
+        topics = _merge_auto_topics(topics, auto_topics)  # given labels stay; a route fills a missing kind
     said = (said_time(said) if said else None) if ordered else said_time()
     tags += [ORIGIN_TAG + origin] + ([SAID_TAG + said] if said else [])
-    subject = subject or body
-    source = preference_source(scope, cwd_origin, topics, subject)
-    record_id = f"preference_{slugify('preference ' + subject)}_{source[5:11]}"
+    if key:
+        source, record_id = key
+    else:
+        subject = " ".join(str(subject or body).split()).casefold()
+        source = preference_source(scope, cwd_origin, topics, subject)
+        record_id = f"preference_{slugify('preference ' + subject)}_{source[5:11]}"
     clean, outcome = sanitize(body)[0], ["written"]
-    if ordered and _in_conflict(record_id):
-        return None, "conflict"  # D-63: only an explicit `mem resolve` settles concurrent variants
+    written = {"body": clean, "tags": tags, "links": links}
+
+    def guard(con):
+        if _in_conflict(con, record_id):
+            outcome[0] = "conflict"  # D-63: only an explicit `mem resolve` settles concurrent variants
+        else:
+            held = find_by_source("durable", scope, "preference", source, cwd_origin, con)
+            row = held and con.execute("SELECT delivery_state, injection_flag FROM records WHERE id=?",
+                                       (held,)).fetchone()
+            if (prior is False) != (held is None):
+                outcome[0] = "raced"  # appeared or went since the caller read it
+            elif row and row[0] == "pending":
+                outcome[0] = "pending-protected"
+            elif row and row[1]:
+                outcome[0] = "flagged"
+        return outcome[0] != "written"
 
     def decide(prev_body, prev_tags, prev_links):
-        if prior is not None and [prev_body, list(prev_tags), list(prev_links)] != list(prior):
+        if prior and _same_rule([prev_body, prev_tags, prev_links], prior) is False:
             outcome[0] = "raced"  # changed since the caller read it: the caller's undo record would be wrong
             return None
         merged = list(dict.fromkeys(list(prev_links) + links))
-        if _ORIGIN_RANK.get(_origin_of(prev_tags), 0) > _ORIGIN_RANK[origin]:
-            outcome[0] = "kept"  # a late observation never replaces what the user said
+        if _ORIGIN_RANK.get(_origin_of(prev_tags), 0) > _ORIGIN_RANK[origin] or (ordered and origin != "direct"):
+            outcome[0] = "kept"  # an observation never replaces what the user said; tidy's never changes a rule
             return None if ordered or merged == list(prev_links) else (prev_body, prev_tags, merged)
         order = _said_order(said, _said_of(prev_tags)) if ordered else 1
         if order is None or order <= 0:  # unknown, the same words again, or older words
@@ -1690,15 +1730,24 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
             outcome[0] = "unchanged"
             return None
         outcome[0] = "updated" if prev_body != clean else "refreshed"
+        written.update(tags=rest + tags, links=merged)
         return clean, rest + tags, merged
 
     rid = write_record("durable", scope, "preference", body, cwd_origin=cwd_origin, tags=tags,
                        links=links, source=source, topics=topics, quiet=quiet, upsert=decide,
-                       dedup_body=False, record_id=record_id, **kwargs)
+                       guard=guard if ordered else None, dedup_body=False, record_id=record_id, **kwargs)
+    if rid and outcome[0] in ("written", "updated", "refreshed") and trace is not None:
+        trace["written"] = written
     if rid and outcome[0] in ("kept", "unchanged", "refreshed") and not quiet:
         print(f"[preference] {rid} " + ("keeps the user's direct instruction; this write only adds its evidence"
                                         if outcome[0] == "kept" else "already holds this rule"))
-    return rid, (outcome[0] if rid else "quality")
+    return rid, (outcome[0] if rid or outcome[0] != "written" else "quality")
+
+
+def _same_rule(a, b):
+    """Whether two ``[body, tags, links]`` hold the same words and grounds; an exchange may reorder lists."""
+    return a[0] == b[0] and sorted(set(a[1] or ())) == sorted(set(b[1] or ())) and \
+        sorted(set(a[2] or ())) == sorted(set(b[2] or ()))
 
 
 def _said_order(new, old):
@@ -1706,17 +1755,14 @@ def _said_order(new, old):
     return None if not new or not old else (new > old) - (new < old)
 
 
-def _in_conflict(record_id):
+def _in_conflict(con, record_id):
     """True while ``record_id`` (or a later ``-N`` record of the same key) has unresolved sync variants."""
-    con = get_con()
     try:
         return con.execute("SELECT 1 FROM sync_conflicts WHERE resolved_by IS NULL AND "
                            "(record_id=? OR substr(record_id, 1, ?)=?) LIMIT 1",
                            (record_id, len(record_id) + 1, record_id + "-")).fetchone() is not None
     except sqlite3.Error:
         return False
-    finally:
-        con.close()
 
 
 # ---------- index ----------
@@ -3929,14 +3975,18 @@ def consume(rid):
         con.close()
 
 
-def supersede(rid, by_rid):
-    """Mark one visible active record as superseded by another active record."""
+def supersede(rid, by_rid, guard=None):
+    """Mark one visible active record as superseded by another active record (``guard(con)`` truthy:
+    refused inside the same transaction)."""
     if rid == by_rid:
         print("[supersede] refused self-reference")
         return False
     con = get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
+        if guard is not None and guard(con):
+            print(f"[supersede] refused: {rid} changed")
+            return False
         old = _visible_record(con, rid, include_superseded=True)
         new = _visible_record(con, by_rid, include_superseded=True)
         if old is None or new is None:
@@ -5311,7 +5361,15 @@ def resolve_conflict(rid, body=None, *, parents=None, headline=None, aliases=Non
             print(f"[resolve] refused (complete-frontier-required): {rid}")
             return False
         row = next((item for item in rows if item[2]), rows[-1])
+        chosen = [item for item in rows if body is not None
+                  and protocol_v2.canonical_loads(bytes(item[3])).get("body") == body]
+        row = chosen[0] if chosen else row  # a variant's own words keep its own tags and links
         state = dict(protocol_v2.canonical_loads(bytes(row[3])))
+        if body is not None and not chosen and any(
+                str(tag).startswith(SAID_TAG) for tag in state.get("tags") or ()):
+            # New words written now: their time is now, not the time of the variant they replace.
+            state["tags"] = [tag for tag in state["tags"] if not str(tag).startswith(SAID_TAG)] + [
+                SAID_TAG + said_time()]
         # Before the first successful rename, resolve in the preserved address;
         # the next ordinary sync can then rekey this now-settled record.
         project_addresses = sync_v2.project_aliases(con, pkey)

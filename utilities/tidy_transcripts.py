@@ -704,7 +704,8 @@ def _option_list(question: dict) -> list:
     return out
 
 
-def _choice_record(harness, call_id, asked_at, question, answers, answer_raw, note="", index=0) -> Optional[dict]:
+def _choice_record(harness, call_id, asked_at, question, answers, answer_raw, note="", index=0,
+                   answered_at="") -> Optional[dict]:
     text = str(question.get("question") or "").strip()
     answers = [str(a).strip() for a in answers if str(a).strip()]
     if not text or not answers:
@@ -714,6 +715,7 @@ def _choice_record(harness, call_id, asked_at, question, answers, answer_raw, no
         "call_id": call_id,
         "index": index,
         "asked_at": asked_at,
+        "answered_at": _row_time(answered_at) if answered_at else "",   # the answer row's own time
         "header": str(question.get("header") or ""),
         "question": text,
         "options": _option_list(question),
@@ -766,7 +768,8 @@ def _claude_choices(data, uses: dict) -> list:
                 note = notes.get(key) or {}
                 rec = _choice_record("claude", tid or "", asked, question,
                                      _split_answer(str(raw), labels, bool(question.get("multiSelect"))),
-                                     str(raw), str(note.get("notes") or "") if isinstance(note, dict) else "", index)
+                                     str(raw), str(note.get("notes") or "") if isinstance(note, dict) else "", index,
+                                     answered_at=stamp)
                 if rec:
                     out.append(rec)
     return out
@@ -811,7 +814,7 @@ def _codex_records(data, calls: dict, path: Optional[Path], before: int) -> list
         if not isinstance(value, list):
             continue
         rec = _choice_record("codex", str(call_id), call["asked_at"], question, value,
-                             json.dumps(value, ensure_ascii=False), "", index)
+                             json.dumps(value, ensure_ascii=False), "", index, answered_at=data.get("timestamp"))
         if rec:
             out.append(rec)
     return out
@@ -926,7 +929,7 @@ def _complete_rows(path: Path, cursor: int, limit: int) -> tuple[list, int, bool
 
 
 def _add_line(chunk: Chunk, texts: list, line: str, stamp) -> None:
-    """Append one dialogue line; a ``[user]`` line also keeps the time its row was written."""
+    """Append one dialogue line; a ``[user]`` line also keeps the time its row was written ("" unknown)."""
     if line.startswith("[user] "):
         chunk.said.append([len(texts), _row_time(stamp)])
     texts.append(line)
@@ -943,17 +946,14 @@ def _join_lines(chunk: Chunk, texts: list) -> None:
 
 
 def _row_time(stamp) -> str:
-    """A row's time as UTC ``YYYY-MM-DDTHH:MM:SS.mmmZ`` (ISO text or epoch milliseconds), else ""."""
+    """A row's ISO time with its zone as UTC ``YYYY-MM-DDTHH:MM:SS.mmmZ``, else ""."""
     try:
-        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and stamp > 0:
-            moment = datetime.datetime.fromtimestamp(stamp / 1000, datetime.timezone.utc)
-        else:
-            moment = datetime.datetime.fromisoformat(str(stamp).strip().replace("Z", "+00:00"))
-            if moment.tzinfo is None:
-                return ""
-        return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-    except (ValueError, OverflowError, OSError):
+        moment = datetime.datetime.fromisoformat(str(stamp).strip().replace("Z", "+00:00"))
+    except ValueError:
         return ""
+    if moment.tzinfo is None:
+        return ""
+    return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chunk, peer: bool = False) -> None:
@@ -1075,8 +1075,8 @@ def _digest_opencode(rows, chunk: Chunk, peer: bool = False) -> None:
             if part.get("type") != "text" or part.get("synthetic") or part.get("ignored"):
                 continue
             text = _rt._opencode_text(part).strip()
-            if text:
-                _add_line(chunk, texts, _dialogue_line(role, text, peer), row[1])
+            if text:  # its row time is when the row last changed, not when it was said: no time
+                _add_line(chunk, texts, _dialogue_line(role, text, peer), None)
     _join_lines(chunk, texts)
 
 

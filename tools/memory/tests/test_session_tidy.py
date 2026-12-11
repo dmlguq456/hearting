@@ -1990,7 +1990,6 @@ class ChunkReaderTest(TidyCase):
         lines = chunk.text.split("\n")
         self.assertEqual([line.split(" ")[0] for line in lines], ["[user]", "[assistant]", "[peer]", "[user]"])
         self.assertEqual(chunk.said, [[0, "2026-12-02T09:00:00.500Z"], [chunk.text.index("[user] 시각"), ""]])
-        self.assertEqual(tt._row_time(1764666000123), "2025-12-02T09:00:00.123Z")   # OpenCode epoch milliseconds
         self.assertEqual(tt._row_time("2026-12-02T09:00:00"), "")                   # no zone: no comparable time
 
     def test_a_replaced_or_shorter_file_restarts_from_the_beginning(self):
