@@ -202,10 +202,29 @@ def _rule(state: Optional[dict]) -> Optional[dict]:
             "delivery_state": state.get("delivery_state", "ordinary")}
 
 
-def _holds(con, rid: str, written: dict) -> bool:
-    """The record still holds what a batch wrote (an older journal kept fewer fields: those are compared)."""
-    now = _rule(_state(con, rid))
-    return now is not None and all(now.get(name) == value for name, value in written.items())
+def _matches_journal_write(con, op: dict) -> bool:
+    """Compare the live row with the evidence saved by this journal's writer."""
+    rid = op["id"]
+    after = op.get("after") or {}
+    if "written" in op:
+        written = op["written"]
+        if not written:
+            return False
+        # The first written snapshots kept strength in after and omitted delivery.
+        # Only an ordinary row is safe to restore without evidence of delivery.
+        expected = {"strength": after.get("strength"), "delivery_state": "ordinary", **written}
+        return _rule(_state(con, rid)) == expected
+    if _digest(con, rid) != after:
+        return False
+    if "record_state" not in op:
+        return True  # an ordinary add uses only after
+    state = _state(con, rid)
+    if state is None or state["delivery_state"] != "ordinary":
+        return False
+    # Reproduce the original hash input, including the order of tags and links.
+    fields = ("body", "tags", "links", "headline", "entities", "status", "superseded_by")
+    snapshot = {name: state[name] for name in fields}
+    return _sha(json.dumps(snapshot, sort_keys=True, ensure_ascii=False)) == op["record_state"]
 
 
 def _source_of(mem, rid: str) -> Optional[str]:
@@ -892,20 +911,19 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                     op["op"] == "update" and "written" not in op):
                 return t("tidy.undo.unknown_state", record=op["id"])  # an interrupted or earlier-build entry
             if op["op"] == "add":
-                now, after = _digest(con, op["id"]), op.get("after")
+                now = _digest(con, op["id"])
                 if now is None:
                     return t("tidy.undo.gone", record=op["id"])
                 if now["status"] == "superseded" and marker_hint and now["superseded_by"] == marker_hint:
                     continue
-                if op.get("written") and not _holds(con, op["id"], op["written"]):
-                    return t("tidy.undo.changed", record=op["id"])
-                if not op.get("written") and now != after:
+                if not _matches_journal_write(con, op):
                     return t("tidy.undo.changed", record=op["id"])
             elif op["op"] == "update":
                 # Only the state this batch wrote is put back; a later edit (manual or another batch) stays.
-                if _state(con, op["id"]) is None:
+                current = _state(con, op["id"])
+                if current is None:
                     return t("tidy.undo.gone", record=op["id"])
-                if not _holds(con, op["id"], op["written"]) and not _holds(con, op["id"], _rule(op["before"])):
+                if _rule(current) != _rule(op["before"]) and not _matches_journal_write(con, op):
                     return t("tidy.undo.changed", record=op["id"])
             elif op["op"] == "supersede":
                 old, new = _digest(con, op["old_id"]), _digest(con, op["new_id"])
@@ -959,15 +977,14 @@ def _restore_update(mem, op: dict, pkey: str, cwd: str) -> bool:
         "durable", "project", "preference", before["body"], cwd_origin=pkey, source=op["source"],
         tags=before["tags"], links=before["links"], headline=before["headline"], entities=before["entities"],
         guard=lambda con: mem.find_by_source("durable", "project", "preference", op["source"], pkey, con) != op["id"]
-        or not _holds(con, op["id"], op["written"]),
+        or not _matches_journal_write(con, op),
         upsert=lambda *_: (before["body"], before["tags"], before["links"]), dedup_body=False, quiet=True,
         journal_action="tidy-undo", journal_actor=ACTOR, journal_cwd=cwd)
     return rid == op["id"]
 
 
-def _takedown(mem, rid: str, marker: str, written: Optional[dict] = None) -> tuple:
-    """Take a record out of use (superseded by the marker); idempotent. With ``written`` (a keyed
-    preference) only while it still holds what the batch wrote, checked inside that write."""
+def _takedown(mem, rid: str, marker: str, op: Optional[dict] = None) -> tuple:
+    """Retire a row once, checking an add's journal evidence inside the write."""
     con = mem.get_con()
     try:
         now = _digest(con, rid)
@@ -975,7 +992,7 @@ def _takedown(mem, rid: str, marker: str, written: Optional[dict] = None) -> tup
         con.close()
     if now and now["status"] == "superseded" and now["superseded_by"] == marker:
         return True, ""
-    guard = (lambda c: not _holds(c, rid, written)) if written else None
+    guard = (lambda c: not _matches_journal_write(c, op)) if op is not None else None
     return _quiet(mem.supersede, rid, marker, guard=guard)
 
 
@@ -1026,7 +1043,7 @@ def undo_batch(mem, batch_id: str) -> tuple:
                 ok, text = _quiet(mem.activate, op["old_id"])
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
         else:
-            ok, text = _takedown(mem, op["id"], marker, op.get("written"))
+            ok, text = _takedown(mem, op["id"], marker, op)
             fail = "" if ok else t("tidy.undo.takedown_failed", record=op["id"], error=text[:100])
         if not ok:
             journal.flush()

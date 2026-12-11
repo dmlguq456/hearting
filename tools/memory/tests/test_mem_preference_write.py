@@ -12,6 +12,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -574,6 +575,49 @@ class PreferenceWriteTest(unittest.TestCase):
         self.journal("b3").write_text(json.dumps(doc))
         self.assertEqual(self.mem("tidy-undo", "b3", ok=False).returncode, 1)
         self.assertEqual(self.active()[rid]["body"], "Dates go in a caption under the table.")
+
+    def test_legacy_update_journal_preserves_later_pending_words(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
+        self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")], "b2",
+                  convo(("user", SAID_LAST, T2)))
+        journal = self.journal("b2")
+        doc = json.loads(journal.read_text())
+        op, = doc["ops"]
+        del op["planned"]
+        for snapshot in (op["before"], op["written"]):
+            del snapshot["strength"], snapshot["delivery_state"]
+        journal.write_text(json.dumps(doc))
+        self.mem("add", "durable", "decision", LAST, "--scope", "project", "--requires-consume")
+        before = self.active()[rid]
+        self.assertEqual(self.record(rid)[3], "pending")
+        self.assertEqual(self.mem("tidy-undo", "b2", ok=False).returncode, 1)
+        self.assertEqual(self.active()[rid], before)
+        self.assertEqual(self.record(rid)[3], "pending")
+
+    def test_legacy_add_journal_checks_its_record_hash(self):
+        for batch, edit in (("old-unchanged", False), ("old-edited", True)):
+            with self.subTest(batch=batch):
+                (rid,) = self.tidy([self.pref_action(source_key=batch)], batch, convo(("user", SAID, T1)))["added"]
+                with sqlite3.connect(self.root / "store" / "memory.db") as con:
+                    con.row_factory = sqlite3.Row
+                    state = dict(con.execute(
+                        "SELECT body,tags,links,headline,entities,status,superseded_by FROM records WHERE id=?",
+                        (rid,)).fetchone())
+                for key in ("tags", "links", "entities"):
+                    state[key] = json.loads(state[key] or "[]")
+                journal = self.journal(batch)
+                doc = json.loads(journal.read_text())
+                op, = doc["ops"]
+                del op["written"], op["planned"]
+                serialized = json.dumps(state, sort_keys=True, ensure_ascii=False).encode()
+                op["record_state"] = hashlib.sha256(serialized).hexdigest()
+                journal.write_text(json.dumps(doc))
+                if edit:
+                    self.add("--source", batch, "--tags", "preference-origin:direct", scope="project",
+                             body=RULE)
+                result = self.mem("tidy-undo", batch, ok=False)
+                self.assertEqual(result.returncode, 1 if edit else 0, result.stdout)
+                self.assertEqual(rid in self.active(), edit)
 
     def test_an_older_builds_id_stays_the_rules_address(self):
         old = ("from pathlib import Path\n"
