@@ -1054,14 +1054,35 @@ def message_binding_valid(binding):
                     for key in ("body_id", "body_sha256")))
 
 
+def _signal_file_unreadable(path):
+    """Whether ``path`` is there but cannot be read, as opposed to absent or ended."""
+    if path is None:
+        return True
+    if getattr(path, "question_id", None) is not None:
+        return _read_questions_file(Path(path)) is None
+    return os.path.lexists(path) and _read_signal_file(path) is None
+
+
 def message_answer_body(binding, *, current=False):
-    """Resolve an action-bound private body; no caller-provided path is ever read."""
+    """Resolve an action-bound private body; no caller-provided path is ever read.
+
+    A store that is present but cannot be read raises OSError, never the ValueError a
+    proved-absent or proved-changed body raises: one failed read is not an end."""
     if not message_binding_valid(binding):
         raise ValueError("message-answer-binding-invalid")
-    projection = _read_cache_file() or {}
+    projection = _read_cache_file()
+    if projection is None:
+        try:
+            os.lstat(_cache_path())
+        except FileNotFoundError:
+            projection = {}
+        except OSError:
+            raise OSError("message-answer-storage-unreadable") from None
+        else:
+            raise OSError("message-answer-storage-unreadable")
     overlay = projection.get("selected_responses", {})
     if not _valid_selected_overlay(overlay):
-        raise ValueError("message-answer-storage-invalid")
+        raise OSError("message-answer-storage-unreadable")
     entry = overlay.get(binding["body_id"]) or {}
     identity = entry.get("identity") or {}
     text = _message_body(entry.get("response"), bound_bytes=binding["body_bytes"])
@@ -1073,7 +1094,10 @@ def message_answer_body(binding, *, current=False):
             or len(text.encode("utf-8")) != binding["body_bytes"]):
         raise ValueError("message-answer-body-missing-or-changed")
     if current:
-        signal = _read(_signal_path(binding))
+        signal_path = _signal_path(binding)
+        signal = _read(signal_path)
+        if not signal and _signal_file_unreadable(signal_path):
+            raise OSError("message-answer-storage-unreadable")
         if (not signal or signal.get("id") != binding["request_id"]
                 or signal.get("harness") != binding["harness"]
                 or signal.get("session_id") != binding["session_id"]

@@ -545,7 +545,12 @@ def notice_is_current(record: dict, *, jobs=None, notice_context=None) -> bool:
             import human_wait_state as waits
             waits.message_answer_body(receipt["answer_binding"], current=True)
             return True
-        except (OSError, ValueError, TypeError):
+        except OSError:
+            # One failed read only defers: the pre-send record is still pending, so
+            # retention cannot prune it, and the next pass reads it again. A proved
+            # end (ValueError/TypeError below) is the only refusal.
+            return True
+        except (ValueError, TypeError):
             return False
     if receipt["key"].startswith("steward-check:"):
         try:
