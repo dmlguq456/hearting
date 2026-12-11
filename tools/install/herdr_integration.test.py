@@ -990,6 +990,97 @@ console.log(JSON.stringify({valid: valid.params, mismatched: mismatched.params,
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         self.assertIn('"session_start_source":"clear"', result.stdout)
 
+    def test_opencode_tui_selection_survives_late_herdr_acceptance(self):
+        # Fresh peer-steward pane, 2026-12-10: the pane starts before herdr
+        # accepts its selection report, so the first reports answer with an
+        # error-shaped reply. The old V2 schedule (100/400/1000ms then never)
+        # exhausted itself inside that window and the pane kept
+        # agent_session.value=None forever, stranding peer prompt/watch on
+        # the poll fallback even though state reports (display_agent) landed
+        # later once herdr registered the pane.
+        script = r'''import fs from "node:fs";
+import net from "node:net";
+import { pathToFileURL } from "node:url";
+const base = process.env.HEARTING_TEST_ASSET_ROOT;
+const tuiV2 = await import(pathToFileURL(`${base}/herdr-opencode/tui.js`));
+const sid = "ses_fresh_pane";
+const stat = fs.readFileSync("/proc/self/stat", "utf8");
+const close = stat.lastIndexOf(") ");
+const start = stat.slice(close + 2).trim().split(/\s+/)[19];
+const state = `${base}/state-late`;
+const identityDir = `${state}/hearting/tui-identity`;
+fs.mkdirSync(identityDir, {recursive: true});
+fs.writeFileSync(`${identityDir}/${process.pid}-${start}.json`, JSON.stringify({
+  schema: "hearting-tui-selection-v1", sessionID: sid, pid: process.pid,
+  start, sessionSeq: 1700000000123000, sessionStartSource: "startup",
+}));
+const socketPath = `${base}/herdr-late.sock`;
+process.env.HERDR_ENV = "1";
+process.env.HERDR_SOCKET_PATH = socketPath;
+process.env.HERDR_PANE_ID = "pane-fresh";
+process.env.XDG_STATE_HOME = state;
+process.argv = ["opencode"];
+const api = {
+  ui: { router: { current: () => ({type: "session", sessionID: sid}) } },
+  data: {
+    session: {
+      get: (id) => ({id, parentID: null}), family: () => [], status: () => "idle",
+      permission: {list: () => []}, form: {list: () => []},
+    },
+    listen: () => () => {},
+  },
+};
+// Herdr refuses the first four selection reports (pane not an agent yet),
+// then accepts. Attempts land near 0/100/500/1500ms under the old schedule,
+// so acceptance on the fifth report proves the retry no longer exhausts.
+let selectionAttempts = 0;
+let accepted = null;
+const server = net.createServer((client) => {
+  let buffer = "";
+  client.on("data", (chunk) => {
+    buffer += chunk;
+    const newline = buffer.indexOf("\n");
+    if (newline < 0) return;
+    const request = JSON.parse(buffer.slice(0, newline));
+    if (request.method === "pane.report_agent_session") {
+      selectionAttempts += 1;
+      if (selectionAttempts <= 4) {
+        client.write("{\"error\":{\"code\":\"unknown-pane\"}}\n");
+        return;
+      }
+      accepted = request;
+    }
+    client.write("{\"result\":{}}\n");
+  });
+});
+await new Promise((resolve) => server.listen(socketPath, resolve));
+const dispose = tuiV2.default.setup(api);
+const deadline = Date.now() + 8000;
+while (!accepted && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+dispose();
+await new Promise((resolve) => server.close(resolve));
+if (!accepted) throw Error(`selection never accepted after ${selectionAttempts} attempts`);
+if (accepted.params.agent_session_id !== sid) throw Error("accepted report names another session");
+if (accepted.params.session_start_source !== "startup") throw Error("accepted report lost lifecycle source");
+console.log(JSON.stringify({attempts: selectionAttempts, params: accepted.params}));
+'''
+        with tempfile.TemporaryDirectory(prefix="Herdr late acceptance ") as temporary:
+            asset_root = Path(temporary)
+            (asset_root / "package.json").write_text('{"type":"module"}\n', encoding="utf-8")
+            shutil.copyfile(ROOT / "adapters/opencode/tui/herdr-tui-session.js",
+                            asset_root / "herdr-tui-session.js")
+            v2_entry = asset_root / "herdr-opencode/tui.js"
+            v2_entry.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / "adapters/opencode/tui/herdr-opencode/tui.js", v2_entry)
+            result = subprocess.run(
+                ["node", "--input-type=module", "-e", script], cwd=ROOT,
+                env={**fixture_env.build_environment(asset_root, ROOT),
+                     "HEARTING_TEST_ASSET_ROOT": str(asset_root)},
+                text=True, capture_output=True, timeout=20, check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn('"agent_session_id":"ses_fresh_pane"', result.stdout)
+
 
 class HistoryKeyTests(unittest.TestCase):
     def setUp(self):
