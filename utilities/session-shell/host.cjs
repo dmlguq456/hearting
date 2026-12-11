@@ -2104,12 +2104,13 @@ async function refreshReadiness() {
   // seen empty that cannot have typed into it (`typed` has not moved: a lone
   // Esc, cursor keys, a click, the terminal's own replies) owe no repaint: they
   // change nothing on screen, so waiting for one waited for the next prompt
-  // (11-16, the same window after an Esc). OpenCode's keys wait for the next
+  // (11-16, the same window after an Esc). OpenCode's typed keys still wait for the next
   // submitted turn: its focus can leave the composer while the composer still
-  // reads empty (a dialog over the transcript, its terminal pane).
+  // reads empty (a dialog over the transcript, its terminal pane). Untyped keys
+  // settle there too, once quiet and the readiness reading below rechecks empty.
   const inputSettled=nativeEpoch===0||(submitted>=0&&submitted===nativeEpoch);
   const untyped=typed<=Math.max(submitted,0);
-  const painted=!inputSettled&&(screenRevision>keyRevision||untyped)&&harness!=='opencode'&&performance.now()-keyAt>=KEY_QUIET_MS;
+  const painted=!inputSettled&&(screenRevision>keyRevision||untyped)&&(harness!=='opencode'||untyped)&&performance.now()-keyAt>=KEY_QUIET_MS;
   const loneEscape=keyTail==='\x1b'&&!paste;
   if(relay||paste||(keyTail&&!(loneEscape&&painted))||currentDelivery||!sid||(!inputSettled&&!painted)){
     empty=false;lastHold=currentDelivery?'busy':!sid||relay?'unobserved':'unsettled';return '';}

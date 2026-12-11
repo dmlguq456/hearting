@@ -64,9 +64,9 @@ class _Delivery:
             time.sleep(0.05)
         self.pressed_at = time.monotonic()
 
-    def takes_it(self, rig, body, *, after_quiet=True):
-        ref = self.send("claude", body)
-        results = self.deliver("claude", ref, passes=14)
+    def takes_it(self, rig, body, *, after_quiet=True, harness="claude"):
+        ref = self.send(harness, body)
+        results = self.deliver(harness, ref, passes=14)
         self.assertTrue(results[-1].get("ok"), [result.get("reason") for result in results])
         if after_quiet:
             # Taken at a pass that came once the keys had been quiet; every pass before it waited.
@@ -76,7 +76,7 @@ class _Delivery:
         rig.wait(lambda: self.pending_state(ref) == "received", "the native's own receiver never recorded it")
         # Taken once: a later pass finds it already received and sends nothing.
         count = len(rig.prompts())
-        self.assertFalse(self.deliver("claude", ref, passes=1)[-1].get("ok"))
+        self.assertFalse(self.deliver(harness, ref, passes=1)[-1].get("ok"))
         self.assertEqual(len(rig.prompts()), count)
         return ref
 
@@ -230,12 +230,27 @@ class QuietBytesDeliveryTest(_Delivery, AnswerReachesIdleShellTest):
         rig.wait(lambda: steward._codex_shell_start_gate(rig.current_binding()),
                  "the Codex window's idle, empty composer never opened its start gate")
 
-    def test_opencode_keeps_a_message_for_the_next_prompt_after_a_lone_esc(self):
-        # OpenCode's composer reads empty while a dialog or its terminal pane has the focus, so keys
-        # without a turn wait for the next submitted turn there (unchanged).
+    def test_opencode_takes_a_message_after_a_lone_esc(self):
+        # A lone Esc typed nothing: on OpenCode it settles like the other harnesses once the keys
+        # have been quiet and the readiness reading rechecks an empty composer. Keys that may have
+        # typed (Right, End below) still wait for the next submitted turn there.
         rig = ShellRig(self, ENTRY, "opencode-esc", "opencode").start()
         self.press(rig, "\x1b")
-        self.keeps_it(rig, "PEER-OPENCODE-AFTER-ESC", harness="opencode")
+        self.takes_it(rig, "PEER-OPENCODE-AFTER-ESC", harness="opencode")
+
+    def test_opencode_takes_a_message_after_a_click(self):
+        # Regression (안 A): a click after the last submitted turn typed nothing, so the next
+        # readiness settles the window (empty=true) and the peer message goes in.
+        rig = ShellRig(self, ENTRY, "opencode-click", "opencode", env={"ARI_NATIVE_MOUSE": "1"}).start()
+        self.press(rig, CLICK)
+        self.takes_it(rig, "PEER-OPENCODE-AFTER-CLICK", harness="opencode")
+
+    def test_opencode_keeps_a_message_after_right_and_end(self):
+        # Regression (안 A): Right and End count as typed (they can bring text into the composer),
+        # so an OpenCode window stays unsettled after them until its next submitted turn.
+        rig = ShellRig(self, ENTRY, "opencode-right-end", "opencode").start()
+        self.press(rig, "\x1b[C", "\x1b[F")
+        self.keeps_it(rig, "PEER-OPENCODE-AFTER-RIGHT-END", harness="opencode")
 
 
 class HeldReasonTest(_Delivery, AnswerReachesIdleShellTest):
@@ -362,7 +377,14 @@ const after=async(keys,{harness,paint=false}={})=>{
     const p=await after(keys,{paint:true});a.equal(p.late,true,JSON.stringify(keys)+' a repaint after it and the quiet time');
   }
   const paste=await after(['\x1b[200~half']);a.equal(paste.late,false,'an unfinished paste');a.equal(paste.s.asked,0);
-  const opencode=await after(['\x1b'],{harness:'opencode',paint:true});a.equal(opencode.late,false,'OpenCode waits for its next turn');
+  const ocClick=await after(['\x1b[<0;6;3M\x1b[<0;6;3m'],{harness:'opencode'});
+  a.equal(ocClick.early,false,'OpenCode click within the quiet time');
+  a.equal(ocClick.late,true,'OpenCode click-only settles once quiet, empty at the next readiness');
+  a.equal(ocClick.s.submitted,ocClick.s.nativeEpoch);
+  for(const keys of [['\x1b[C'],['\x1b[F']]){
+    const r=await after(keys,{harness:'opencode'});a.equal(r.late,false,JSON.stringify(keys)+' OpenCode typed stays unsettled');a.equal(r.s.lastHold,'unsettled');
+    const p=await after(keys,{harness:'opencode',paint:true});a.equal(p.late,false,JSON.stringify(keys)+' OpenCode typed stays unsettled even painted');a.equal(p.s.lastHold,'unsettled');
+  }
   const split=make();split.observeInput(Buffer.from('\x1b]11;x\x1b[200~'));a.equal(split.paste,true,'a paste starting inside a reply is a paste');
   const enter=make();enter.observeInput(Buffer.from('\x1b]hello\r'));a.equal(enter.lastEnter,enter.nativeEpoch,'an Enter ends an unfinished reply');
   const focus=make();focus.observeInput(Buffer.from('\x1b[I'));a.equal(focus.keyAt,0,'a focus report restarts no quiet time');
