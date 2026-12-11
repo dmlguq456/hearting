@@ -5336,6 +5336,17 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 continue
             if recipient["harness"] == "claude" and _runtime_completion_copy(row):
                 continue
+            try:
+                sendable = _registered_submission_current(row)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                sendable = False  # Unknown evidence is still pending, as the session sweep reads it.
+            if not sendable:
+                # The write below refuses this row (a runtime notice that went stale),
+                # so it must not hold one of the few claims of this boundary and starve
+                # the rows behind it. It stays pending as it is, untouched; checked
+                # before the trailer is parsed so a skipped row costs only this check,
+                # and begin_pending_write still re-checks the reserved row under the lock.
+                continue
             # The sole no-trailer context is the booked session-tidy continue;
             # ordinary peer bodies still require their exact sealed trailer.
             if row.get("no_trailer"):
