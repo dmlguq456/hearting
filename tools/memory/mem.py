@@ -1834,26 +1834,16 @@ def _merge_rows(con, ids):
     return out
 
 
-def merged_into(con, ids):
-    """``{id: (target, last_state)}`` for records an applied ``merge`` took out of the table: where
-    they went, and their last state from the operation log (the merge names each source's heads),
-    so a reader can still say what became of them. Read-only; unknown ids are left out."""
-    try:
-        return {rid: (target, last) for rid, (target, _op, last) in _merge_rows(con, ids).items()}
-    except (sqlite3.Error, ValueError, TypeError, KeyError):
-        return {}
-
-
-def _state_visible(state, all_projects=False):
+def _state_visible(state, project, all_projects=False):
     """``_visibility_clause`` for a record state that is not a row: never flagged, and the current
     project or global unless ``all_projects`` lifts that fence."""
     if not isinstance(state, dict) or state.get("injection_flag") not in (0, None, False):
         return False
     return bool(all_projects or state.get("scope") == "global"
-                or state.get("cwd_origin") == project_key(Path.cwd()))
+                or (project is not None and state.get("cwd_origin") == project))
 
 
-def merge_trail(con, rid, *, all_projects=False):
+def merge_trail(con, rid, *, project, all_projects=False):
     """What became of a record a ``merge`` took out of the table, read-only, within the reader's fences.
 
     None when ``rid`` is still a row or no effective merge took it. Otherwise ``{"visible": False}`` when
@@ -1878,7 +1868,7 @@ def merge_trail(con, rid, *, all_projects=False):
             prior = causal[0]
     except (sync_v2.SyncInvariantError, sqlite3.Error, ValueError, TypeError, KeyError):
         prior = None
-    if not _state_visible(prior or last, all_projects):
+    if not _state_visible(prior or last, project, all_projects):
         return {"visible": False}
     chain, seen = [], {rid}
     while True:
@@ -1899,7 +1889,7 @@ def merge_trail(con, rid, *, all_projects=False):
                     state = gone[0] if gone else None
                 except (sync_v2.SyncInvariantError, sqlite3.Error, ValueError, TypeError, KeyError):
                     state = None
-        if not _state_visible(state, all_projects):
+        if not _state_visible(state, project, all_projects):
             chain.append((None, "hidden"))
             break
         chain.append((target, status))
@@ -4186,7 +4176,7 @@ def show_record(rid, all_projects=False, include_superseded=False, gate_id=None,
         row = _visible_record(con, rid, all_projects=all_projects,
                               include_superseded=include_superseded)
         if row is None:
-            trail = merge_trail(con, rid, all_projects=all_projects)
+            trail = merge_trail(con, rid, project=project_key(Path.cwd()), all_projects=all_projects)
             if trail and trail["visible"]:
                 return _show_merged(rid, trail, all_projects=all_projects,
                                     include_superseded=include_superseded)

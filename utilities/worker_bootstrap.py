@@ -3226,14 +3226,23 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
                     "SELECT record_id,min(json_extract(CAST(variant_bytes AS TEXT),'$.type')='preference') "
                     "FROM sync_conflicts WHERE resolved_by IS NULL AND project_key IN ('global',?) "
                     f"AND record_id IN ({placeholders}) GROUP BY record_id", [project, *ids]))
-            merged = _mem.merged_into(con, [rid for rid in ids if rid not in found and rid not in conflicts])
+            merged = {rid: _mem.merge_trail(con, rid, project=project)
+                      for rid in ids if rid not in found and rid not in conflicts}
         finally:
             con.close()
         today = datetime.now().date().isoformat()
         for item in items:
             row = found.get(item["id"])
-            if row is None and item["id"] in merged and merged[item["id"]][1]:
-                target, last = merged[item["id"]]  # merged into the kept record; judged by its last state
+            trail = merged.get(item["id"])
+            if trail and trail["visible"]:
+                target = trail["chain"][0][0] or "a record that is not visible here"
+                last = trail["prior"]
+                if last is None:
+                    text = "delivered text not recoverable"
+                    if evidence == "older-format":
+                        text += " (older prompt format: delivery unconfirmed)"
+                    states[item["id"]] = f"merged into {target}; {text}; recipient qualification unknown"
+                    continue
                 row = (item["id"], "merged", target, last.get("updated"), last.get("expires"),
                        last.get("injection_flag"), last.get("body"), json.dumps(last.get("topics") or []),
                        last.get("scope"), last.get("cwd_origin"), 1)

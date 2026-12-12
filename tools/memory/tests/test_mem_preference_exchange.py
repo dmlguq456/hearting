@@ -582,6 +582,12 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
         self.mem("a", "merge", "--canonical", ids["kept"], ids["kept"], ids["flagged"], ids["plain"])
         self.mem("a", "merge", "--canonical", ids["flagged-kept"], ids["flagged-kept"], ids["into-flagged"])
         self.sync("a", "b", "a", "b")
+        def past_input(name, rid, body, project):
+            item = {"id": rid, "form": "body", "body": body}
+            return self.driver(name, (
+                f"sys.path.insert(0, {str(MEMORY_DIR.parents[1] / 'utilities')!r})\nimport worker_bootstrap\n"
+                f"print(worker_bootstrap.memory_record_states([{item!r}], worktree={str(project)!r})[{rid!r}])"))
+
         missing = "[show] visible record not found: {}\n"
         for name in ("a", "b"):
             before = self.stored(name)
@@ -602,6 +608,10 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
                                       if "--include-superseded" not in extra else "status: merged\n", other.stdout)
                     else:
                         self.assertEqual((other.returncode, other.stdout), (1, missing.format(ids["plain"])))
+            self.assertEqual(past_input(name, ids["flagged"], bodies["flagged"], self.project), "not found")
+            self.assertEqual(past_input(name, ids["plain"], bodies["plain"], elsewhere), "not found")
+            hidden_target = past_input(name, ids["into-flagged"], bodies["into-flagged"], self.project)
+            self.assertTrue(hidden_target.startswith("merged into a record that is not visible here;"), hidden_target)
             self.assertEqual(self.stored(name), before, name)
         # A row an older build changed without an operation: the merge's evidence names a state the log
         # cannot reproduce, so only the merge itself is said.
@@ -616,6 +626,9 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
                          (1, f"[show] {drifted} was merged into {ids['kept']}; {unconfirmed}"))
         self.assertEqual(self.mem("a", "show", drifted, "--include-superseded").stdout,
                          f"# {drifted}\nstatus: merged\nmerged_into: {ids['kept']}\n[show] {unconfirmed}")
+        readback = past_input("a", drifted, "Dates in tables are right aligned.", self.project)
+        self.assertEqual(readback, f"merged into {ids['kept']}; delivered text not recoverable; "
+                                   "recipient qualification unknown")
 
     def test_resolving_with_a_pending_variant_keeps_it_pending_and_both_stores_exchange(self):
         (rid,) = self.tidy("a", "a1", FIRST, SAID_FIRST, T1)["added"]
