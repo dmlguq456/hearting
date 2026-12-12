@@ -1,7 +1,7 @@
 """12-08 (the person: "그 resources 부분에 GPU 사용량을 좀 더 상세히 표시하도록 다시 고쳐줘."; of the design's three, "접힌 줄을 GPU마다로").
 
 Folded, a RESOURCES host with GPUs is its name, then one group a GPU in its number's order: the number, the use, the memory (``used/totalG``)
-and, on a busy GPU, the sessions that hold it (``[?]`` where the sample does not know whose it is). ``GPU 2/4``, ``max``, CPU and MEM stand in
+and, on a busy GPU, the sessions that hold it (12-11: nothing where its holder is no session or not known; it was ``[?]``). ``GPU 2/4``, ``max``, CPU and MEM stand in
 the open rows only. One grid for the section: the name column as wide as the longest name, the use and the memory right-aligned, a group in
 the same place on the same cells on every host's row (a group with no session keeps that width blank). A GPU nothing runs on is all dim, the
 use of a busy one in its level's color and the sessions in theirs, as before; a value the sample did not observe is a dim ``?``. Short of
@@ -111,15 +111,14 @@ FIVE_ROWS = {
         "server3  0 100% 22/24G [9c]+1",
         "         1  80% 21/24G [9c]",
         "server4  0 0% 0/48G  1 0% 0/48G",
-        "server5  0    ? 18/24G [a1]",
-        "         1  40%      ? [?]",
+        "server5  0 ? 18/24G [a1]  1 40% ?",
     ],
     52: [
         "server1  0 0% 0/48G  1 63% 9/48G [3b]",
         "server2  0  91% 20/24G [4f]    1   0%  0/24G",
         "server3  0 100% 22/24G [9c]+1  1 80% 21/24G [9c]",
         "server4  0   0%  0/48G         1   0%  0/48G",
-        "server5  0    ? 18/24G [a1]    1  40%      ? [?]",
+        "server5  0    ? 18/24G [a1]    1  40%      ?",
     ],
 }
 
@@ -150,12 +149,18 @@ def resources(hosts, *, numbers=True):
              "brief": [styled(item) for item in r["brief"]]} for r in rows]
 
 
+def summary(hosts):
+    """The one summary row's parts the backend sends with them (12-11, ``resources_summary``)."""
+    from fleet import session_panel
+    return styled(session_panel.resource_summary({"observed_at": 1000.0, "hosts": hosts}, 1000.0))
+
+
 def model(hosts, **kw):
     from fleet import palette
     usage = [{"harness": "claude", "parts": styled([("5h ", "dim"), ("9%", "lvl_g"), (" │ ", "dim"), ("7d ", "dim"), ("72%", "lvl_y")])},
              {"harness": "codex", "parts": styled([("5h ", "dim"), ("24%", "lvl_g")])}]
     return {"styles": {key: palette.style_components(key) for key in ("dim", "loc_repo", "lvl_g", "lvl_y", "lvl_r")}, "colors": 256,
-            "resources": resources(hosts, **kw), "usage": usage}
+            "resources": resources(hosts, **kw), "resources_summary": summary(hosts), "usage": usage}
 
 
 def paint(jobs):
@@ -166,11 +171,12 @@ def paint(jobs):
 
 
 def block(lines):
-    """The RESOURCES head's index and how many rows it and its rows take (up to USAGE)."""
+    """The RESOURCES head's index and how many rows it and its rows take (up to USAGE; 12-11: or up to the last row, where its one
+    summary row outlasted USAGE's head)."""
     at = next((i for i, line in enumerate(lines) if line.startswith("│ RESOURCES")), None)
     if at is None:
         return None, 0
-    end = next((i for i in range(at + 1, len(lines)) if lines[i].startswith("│ USAGE")), len(lines) - 1)
+    end = next((i for i in range(at + 1, len(lines)) if lines[i].startswith("│ USAGE")), len(lines) - 2)
     return at, end - at
 
 
@@ -209,7 +215,7 @@ class ResourcesGpuRowTest(unittest.TestCase):
         self.assertNotIn("held", gpus[0])                                        # nothing runs on it: no holder
         self.assertEqual(gpus[1]["held"], [("[3b]", "loc_repo")])
         self.assertEqual(gpus[4]["held"], [("[9c]", "loc_repo"), ("[e8]", "loc_repo")])  # each once, one part each
-        self.assertEqual(gpus[9]["held"], [("[?]", "dim")])                       # busy, its holder not known
+        self.assertNotIn("held", gpus[9])                                         # busy, its holder not known: nothing (12-11)
         self.assertNotIn("pct", gpus[8])                                          # a use not observed is not made up here
         self.assertNotIn("mem", gpus[9])
         # The open rows' fields and the host's are as they were.
@@ -225,8 +231,8 @@ class ResourcesGpuRowTest(unittest.TestCase):
         self.assertEqual(shown("server4"), [("0", True), ("0%", True), ("0/48G", True), ("1", True), ("0%", True), ("0/48G", True)])
         # server1: the idle group dim; the busy one's use and session in their colors (not dim), its number and memory dim as the open rows.
         self.assertEqual(shown("server1"), [("0", True), ("0%", True), ("0/48G", True), ("1", True), ("63%", False), ("9/48G", True), ("[3b]", False)])
-        # server5: a use and a memory not observed, and a holder not known: `?` and `[?]`, dim.
-        self.assertEqual(shown("server5"), [("0", True), ("?", True), ("18/24G", True), ("[a1]", False), ("1", True), ("40%", False), ("?", True), ("[?]", True)])
+        # server5: a use and a memory not observed: `?`, dim; a holder not known: nothing (12-11).
+        self.assertEqual(shown("server5"), [("0", True), ("?", True), ("18/24G", True), ("[a1]", False), ("1", True), ("40%", False), ("?", True)])
         # server3 (12-09): a GPU two sessions hold shows the first and how many more, dim.
         self.assertEqual(shown("server3"), [("0", True), ("100%", False), ("22/24G", True), ("[9c]", False), ("+1", True),
                                             ("1", True), ("80%", False), ("21/24G", True), ("[9c]", False)])
@@ -255,7 +261,7 @@ class ResourcesGpuRowTest(unittest.TestCase):
         heights = list(range(14, 61))
         # (12-09: at 40 cells, where every host here goes onto further rows; at 48 two of them now stand on one row.)
         base = readme_bases()[40]
-        drawn = paint([{"model": {**base, "resources": resources(hosts)}, "width": 40, "height": h} for h in heights])
+        drawn = paint([{"model": {**base, "resources": resources(hosts), "resources_summary": summary(hosts)}, "width": 40, "height": h} for h in heights])
         full = rows_of(drawn[-1])
         self.assertEqual(len(full), 10)
         firsts = [row for row in full if not row.startswith(" ")]
@@ -268,6 +274,10 @@ class ResourcesGpuRowTest(unittest.TestCase):
         self.assertEqual(seen[-1], 0)
         self.assertGreaterEqual(len({n for n in seen if 0 < n < len(further)}), 4, "the further rows go one at a time")
         self.assertGreaterEqual(len({n for n in seen if n > len(further)}), 3, "then the host rows")
+        # 12-11: with no host row left the head stays, carrying the one summary row (cut with `…` at this width).
+        heads = {d["lines"][block(d["lines"])[0]][2:-1].rstrip() for d in drawn if block(d["lines"])[0] is not None and not rows_of(d)}
+        self.assertTrue(heads)
+        self.assertTrue(all(head.startswith("RESOURCES  GPU 6/10 in use ·") for head in heads), heads)
 
     def test_no_other_row_moves_and_resources_stands_alike_in_every_tab(self):
         """The same panel with the summary rows (a backend that sends no GPU number: the rows as they stood before): every other row reads the
@@ -279,7 +289,8 @@ class ResourcesGpuRowTest(unittest.TestCase):
             for height in range(16, 61):
                 for tab in ("work", "requests", "records"):
                     for numbers in (True, False):
-                        jobs.append({"model": {**base, "resources": resources(hosts, numbers=numbers)}, "width": width, "height": height, "tab": tab})
+                        jobs.append({"model": {**base, "resources": resources(hosts, numbers=numbers), "resources_summary": summary(hosts)},
+                                     "width": width, "height": height, "tab": tab})
                         keys.append((width, height, tab))
         drawn = paint(jobs)
         grew = 0

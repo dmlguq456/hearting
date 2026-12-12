@@ -76,6 +76,11 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   const span=(value,style='dim')=>({text:String(value),...(styles[style]||{dim:style==='dim'})});
   const choices=row=>row.item.answer_kind==='decision'?['approve','reject','defer']:row.question.choices||[];
   const writable=row=>!!row&&row.item.answer_kind!=='decision'&&(row.question.free_text===true||(row.question.free_text===undefined&&!choices(row).length));
+  // 12-11 (the person: "복수선택 옵션도 가능하게", design 가): a question where several may be chosen. Each choice is
+  // turned on and off (`[x]`/`[ ]`), Space the one the cursor stands on and a number its own; Enter sends those on,
+  // and with none on the cursor's one as a question of one does. Only here Space turns one on and off; a note
+  // starts with any other character (and while it is written Space is a blank).
+  const several=row=>!!row&&row.item.answer_kind!=='decision'&&row.question.multi===true&&choices(row).length>0;
   const measure=cellWidth|| (s=>[...s].reduce((n,c)=>n+(/\p{Mark}/u.test(c)?0:c.codePointAt(0)>=0x2e80?2:1),0));
   const value=choice=>typeof choice==='object'?choice.value??choice.label:choice;
   // 11-22: the place inside the typed text is a screen value only (`local.caret[id]`, a count of characters
@@ -119,7 +124,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     const picked=local.answers[id]?.[0],at=choices(row).findIndex(c=>value(c)===picked);
     if(at>=0)return at;
     if(row.item.answer_kind==='decision'||!count)return -1;
-    const recommended=row.question.recommended;
+    const given=row.question.recommended,recommended=Array.isArray(given)?given[0]:given;
     return Number.isInteger(recommended)&&recommended>=0&&recommended<count?recommended:0;
   }
   // ↑↓ choose only while this question takes a choice; otherwise they scroll as before.
@@ -245,11 +250,12 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     const row=current();
     return focused&&!!row&&!busy&&!stale&&['submitted','received','applied'].includes(state(row.item).state);
   }
-  function formValues(row){
+  // `instead` (12-11): a question's value sent in place of none picked, never kept as picked (`{id: value}`).
+  function formValues(row,instead={}){
     const local=state(row.item),result={};
     for(const question of row.item.questions||[]){
       const id=question.id;
-      const selected=local.answers[id]||[],draft=local.drafts[id]||'';
+      const selected=(local.answers[id]||[]).length||!(id in instead)?local.answers[id]||[]:[instead[id]],draft=local.drafts[id]||'';
       const values=[...selected,...(writable({item:row.item,question})&&draft.trim()?[draft]:[])];
       if(values.length)result[id]=values;
     }
@@ -302,7 +308,8 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     // reason (never the machine reason); a send state of its own shows nothing more.
     const options=status!=='open'?(status===unanswerable(row)&&view?.options?view.options:[]):view?.options||(choices(row).length?choices(row).map((c,i)=>[span(`${i+1}  `,'g_blocked'),span(typeof c==='object'?c.label||c.value:c,'loc_repo')]):[[span(text('text','type answer'))]]);
     const selected=choosing(row)||focused&&writable(row)&&cursorOf(row)>=0;
-    const full=status==='open'&&choices(row).length?highlight(options,selected?cursorOf(row):-1,!!selected,writable(row)):options;
+    const on=several(row)?new Set((local.answers[id]||[]).map(v=>choices(row).findIndex(c=>value(c)===v))):null;
+    const full=status==='open'&&choices(row).length?highlight(options,selected?cursorOf(row):-1,!!selected,writable(row),on):options;
     const marked=full.filter(parts=>!parts.some(part=>part.role==='choice-detail'));
     if(marked.length<full.length)pendingWords={options,full,limit:Math.max(2,budget),columns};
     // 11-17 (the person: "질문이랑 선지가 잘 구분되게" / "구분선 위에 여백도 하나 두고"): a question with choices
@@ -344,11 +351,14 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     if(notice)tail.push(notice);
     if(focused){
       const ready=complete(row,formValues(row));
-      const instruction=active(row)?(choosing(row)?text('choose','↑↓ choose · Enter send'):ready?text('send','Enter send'):text('text','type answer')):text(status,status);
+      const count=(local.answers[id]||[]).length;
+      const toggles=!several(row)?'':count?String(text('multi_choose_on','Space/1-9 toggle · Enter send {count} · ↑↓ move · type a note')).replace('{count}',count)
+        :text('multi_choose','Space/1-9 toggle · Enter send · ↑↓ move · type a note');
+      const instruction=active(row)?(choosing(row)?toggles||text('choose','↑↓ choose · Enter send'):ready?text('send','Enter send'):text('text','type answer')):text(status,status);
       const editing=active(row)&&writable(row);
       const navigate=text(editing?'navigate_write':'navigate','Tab next · Esc/Ctrl+] back');
       const close=String(navigate).split(' · ').at(-1);
-      let writeHint=text('choose_write','↑↓ choose · type to write · Enter send');
+      let writeHint=toggles||text('choose_write','↑↓ choose · type to write · Enter send');
       if(local.typing[id]){
         if(row.question.secret)writeHint=choices(row).length
           ?text('secret_writing_choices','Enter send · ↑ choices'):text('send','Enter send');
@@ -361,7 +371,8 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const pieces=row===viewing?[close]:pasting&&stalled?[text('paste_stalled','paste stalled'),text('send','Enter send'),close]
         :pasting?[text('pasting','pasting · Enter sends once it stops')]
         :[...(active(row)?[writable(row)?writeHint:instruction]:[]),navigate];
-      keyLines=keys(pieces,editing?1:Math.max(1,Math.max(2,budget)-2));
+      // 12-11: choosing where several may be chosen, its keys (Space and the numbers, Enter, a note) take up to two rows.
+      keyLines=keys(pieces,toggles&&row!==viewing&&!local.typing[id]?2:editing?1:Math.max(1,Math.max(2,budget)-2));
       tail.push(...keyLines);
     }else if(status==='open'){keyLines=[[span('Ctrl+] · '+text('open','answer needed'))]];tail.push(...keyLines);}
     const limit=Math.max(2,budget),tailLimit=Math.min(tail.length,Math.max(1,limit-2));
@@ -456,7 +467,10 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // 11-27 (design 가): a choice's words under its name (`choice-detail`) read dim on every row, the chosen
   // choice's too (the popup draws them in its floor gray, on the chosen ground there); and a press on any
   // row of a choice, its words' rows too, picks that choice.
-  function highlight(options,at,choosing,canPick){
+  // 12-11: a question where several may be chosen (`on`: the indexes turned on) has a box after the mark column on
+  // each choice's first row, `[x]` on and `[ ]` off (the rows under it keep its four cells blank); a press on it
+  // turns that choice on or off as a press on its row does.
+  function highlight(options,at,choosing,canPick,on=null){
     let n=-1;
     const quiet=part=>part.role==='choice-detail'||part.role==='choice-recommendation';
     const bold=part=>({...part,bold:true});
@@ -470,10 +484,11 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const [head,...rest]=number?[bold(parts[0]),...parts.slice(1)]:[null,...parts];
       const pick=canPick&&n>=0?{choiceIndex:n}:{};
       const first=head?[{...head,...pick}]:[],gap={...span('  ',''),...pick};
-      if(!choosing||at<0)return [gap,...first,...rest];
-      if(n!==at)return [gap,...first,...rest.map(dim)];
+      const box=!on?[]:[{...(number?on.has(n)?{...span('[x] ','harness'),bold:true}:span('[ ] ','dim'):span('    ','')),role:'choice-box',...pick}];
+      if(!choosing||at<0)return [gap,...box,...first,...rest];
+      if(n!==at)return [gap,...box,...first,...rest.map(dim)];
       const words=rest.map(light);
-      return chosenRow(number?[{...span('▶','harness'),bold:true,role:'choice-mark',...pick},span(' ',''),...first,...words]:[gap,...words]);
+      return chosenRow(number?[{...span('▶','harness'),bold:true,role:'choice-mark',...pick},span(' ',''),...box,...first,...words]:[gap,...box,...words]);
     });
   }
   // Use the answer record's `sent` first when another place's claim won (review 1633, follow-up 3).
@@ -504,13 +519,13 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   }
   // The panel's sent lines, each carrying its question (`open`: a press on it opens that question to read).
   function sentLines(){return items.filter(item=>phase(item)==='sent').map(item=>Object.assign(sentLine(item),{open:key(item)}));}
-  async function submit(){
+  async function submit(instead={}){
     const row=current();if(!row)return;
     const local=state(row.item),id=row.question.id;
     if(busy){local.notice=text('busy','action pending · wait for receipt');changed();return;}
     if(!active(row)){const word=terminalState(row)==='open'?unanswerable(row):terminalState(row);
       local.notice=stale?text('changed','question changed · Tab next'):text(word,word);changed();return;}
-    const values=formValues(row);
+    const values=formValues(row,instead);
     if(writable(row)&&!values[id]){local.notice=text('empty','empty answer');changed();return;}
     if(!complete(row,values)){local.notice=text('complete','answer every field · Tab next');changed();return;}
     busy=true;local.sending=true;local.notice='';changed();
@@ -536,7 +551,11 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   function pick(row,at,toggle=false){
     const local=state(row.item),id=row.question.id,choice=choices(row)[at];
     if(!active(row)||choice===undefined)return;
-    if(toggle&&writable(row)&&local.cursor[id]===at&&local.answers[id]?.length){local.answers[id]=[];local.cursor[id]=-1;}
+    // 12-11: several may be chosen: this one turns on or off (a press, its number, Space on it), the others stay.
+    // The last one turned off leaves no choice marked, as a number repeated in a question of one does (cursor -1).
+    if(several(row)){const on=new Set(local.answers[id]||[]),v=value(choice);if(on.has(v))on.delete(v);else on.add(v);
+      local.answers[id]=choices(row).map(value).filter(x=>on.has(x));local.cursor[id]=local.answers[id].length?at:-1;}
+    else if(toggle&&writable(row)&&local.cursor[id]===at&&local.answers[id]?.length){local.answers[id]=[];local.cursor[id]=-1;}
     else{local.answers[id]=[value(choice)];local.cursor[id]=at;delete local.carried[id];}
     local.typing[id]=false;delete local.caret[id];local.notice='';follow=true;
   }
@@ -547,15 +566,17 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // row is entered (the first accepted character, paste too, a click on the row, ↓ past the last choice), and so
   // does a mark the arrows carried past the last choice (`drop`, 12-02): writing never shows or sends a choice the
   // person did not pick. A choice picked by its number or a click, or one an arrow stood on as writing began, stays.
-  function enterRow(local,id,drop=false){
-    if(drop||!Number.isInteger(local.cursor[id])||local.cursor[id]<0){local.cursor[id]=-1;local.answers[id]=[];}
+  // 12-11: in a question where several may be chosen the cursor leaves the choices for the note and those turned on stay.
+  function enterRow(local,id,drop=false,toggles=false){
+    if(toggles)local.cursor[id]=-1;
+    else if(drop||!Number.isInteger(local.cursor[id])||local.cursor[id]<0){local.cursor[id]=-1;local.answers[id]=[];}
     local.typing[id]=true;
   }
   function append(row,c){
     const local=state(row.item),id=row.question.id,chars=[...(local.drafts[id]||'')],at=caretAt(local,id);
     const joined=chars.slice(0,at).join('')+c+chars.slice(at).join('');
     if(Buffer.byteLength(joined)>4096){local.notice=ANSWER_FULL;return;}
-    enterRow(local,id);local.drafts[id]=joined;local.caret[id]=at+[...c].length;
+    enterRow(local,id,false,several(row));local.drafts[id]=joined;local.caret[id]=at+[...c].length;
   }
   // The place moves and deletes only in a row being typed to that has text (11-22).
   function placing(row){return !!row&&active(row)&&writable(row)&&!!state(row.item).typing[row.question.id]&&!!state(row.item).drafts[row.question.id];}
@@ -596,8 +617,16 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const chars=[...(local.drafts[id]||'')],at=caretAt(local,id);
       if(at>0&&chars[at-1]==='\\'){chars[at-1]='\n';local.drafts[id]=chars.join('');local.caret[id]=at;return;}
     }
+    // 12-11: several may be chosen: Enter sends those turned on; with none on, the cursor's one as below, sent only
+    // (a refused answer leaves what is on as it was; with no choice marked nothing is sent, as below).
+    if(active(row)&&several(row)){
+      const instead=!(local.answers[id]||[]).length&&cursorOf(row)>=0?{[id]:value(choices(row)[cursorOf(row)])}:{};
+      local.notice='';
+      if(!complete(row,formValues(row,instead))&&(row.item.questions||[]).length>1){move(1);return;}
+      submit(instead);return;
+    }
     // Enter sends the highlighted choice, the same value its number key picks.
-    if(active(row)&&cursorOf(row)>=0){
+    else if(active(row)&&cursorOf(row)>=0){
       local.answers[id]=[value(choices(row)[cursorOf(row)])];local.notice='';
       if(!complete(row,formValues(row))&&(row.item.questions||[]).length>1){move(1);return;}
     }
@@ -656,6 +685,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     if(/^[1-9]$/.test(c)&&choices(row).length){
       pick(row,Number(c)-1,true);return;
     }
+    if(c===' '&&several(row)){const at=cursorOf(row);if(at>=0)pick(row,at,true);return;}
     if(writable(row)&&c>=' '){append(row,c);return;}
     if('rwfp'.includes(c)){action(c);return;}
   }
@@ -723,8 +753,10 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
             // 12-02: with no choice marked (back from the answer row, or a number repeated) a written answer's place is the
             // row below the choices: ↓ writes again and ↑ comes onto the last choice; a decision's first arrow is as it was.
             else if((up||down)&&choosing(row)){const local=state(row.item),id=row.question.id,n=choices(row).length,at=cursorOf(row);
-              if(down&&(at===n-1||at<0)&&writable(row))enterRow(local,id,!!local.carried[id]);
-              else{local.cursor[id]=at<0?(writable(row)?n-1:0):Math.max(0,Math.min(n-1,at+(up?-1:1)));local.answers[id]=[value(choices(row)[local.cursor[id]])];local.carried[id]=true;}
+              if(down&&(at===n-1||at<0)&&writable(row))enterRow(local,id,!!local.carried[id],several(row));
+              else{local.cursor[id]=at<0?(writable(row)?n-1:0):Math.max(0,Math.min(n-1,at+(up?-1:1)));
+                // 12-11: where several may be chosen an arrow only moves; what is on stays on.
+                if(!several(row)){local.answers[id]=[value(choices(row)[local.cursor[id]])];local.carried[id]=true;}}
               scroll=0;follow=true;}
             else if(up||escape==='\x1b[5~'){scroll-=escape.includes('5')?4:1;follow=false;}else if(down||escape==='\x1b[6~'){scroll+=escape.includes('6')?4:1;follow=false;}
           }
@@ -778,7 +810,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     // text). A choice's words (`choice-detail`) are never the editor, whatever they begin with (review of #1908).
     editPart(part){return this.typing?part.caret===true:part.role!=='question-markdown'&&part.role!=='choice-detail'&&String(part.text).startsWith('› ')&&String(part.text).length>2;},
     choose(at){const row=current();if(focused&&row){pick(row,at);changed();}},
-    write(){const row=current();if(focused&&row&&active(row)&&writable(row)){enterRow(state(row.item),row.question.id);changed();}},
+    write(){const row=current();if(focused&&row&&active(row)&&writable(row)){enterRow(state(row.item),row.question.id,false,several(row));changed();}},
     // The wheel over the popup reads the question on, a row at a time, as ↑↓ and PgUp/PgDn do.
     wheel(delta){if(!focused||!current())return;scroll+=delta;follow=false;changed();}};
 };

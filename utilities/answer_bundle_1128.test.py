@@ -4,9 +4,10 @@ reach it together, in the order the person gave them, and one refused answer doe
 The courier already sends a recipient's ready notices as one body. A person's answers in it now stand in the order
 they were given (each answer's delivery record is created as it is submitted: its ``created_at_ns``), both where the
 courier picks its batch and where the text is written, on the window path and the hook path. Every other notice keeps
-its place. An answer the transport may not write now (its Codex window changed, or one read of its window or answer
-record failed) sits out that pass: it is not claimed, refused or changed, and the others go. It goes as it is on a
-later pass once it may be written; an obsolete answer is still refused as before. A bundle larger than one transfer
+its place. An answer whose Codex window provably changed is refused by the existing keep_claim and its question
+stands again; an answer the transport may not write now for one failed read of its window or answer record sits
+out that pass: it is not claimed, refused or changed, and the others go. It goes as it is on a later pass once it
+may be written; an obsolete answer is still refused as before. A bundle larger than one transfer
 sends its front and keeps the rest, in order, for the next pass. An answer that was handed over (queued, its receipt
 pending) is never sent again; the next answers wait for it as before.
 
@@ -299,8 +300,10 @@ class AnswerBundleTest(unittest.TestCase):
                 mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=self.f.root / "fixture.sock"):
             yield retry
 
-    def test_an_answer_whose_window_changed_sits_out_and_every_other_notice_goes(self):
+    def test_an_answer_whose_window_changed_is_refused_and_every_other_notice_goes(self):
         # The review's scene (Codex): A was answered at a shell panel whose window really changed, B at Fleet.
+        # The attachment check now proves the change (False, not merely unread): A is refused by keep_claim,
+        # its question stands again, and nothing else is held behind it.
         with self.fresh(harness="codex"):
             self.ask("codex", "A")
             attachment = self.attachment()
@@ -309,31 +312,35 @@ class AnswerBundleTest(unittest.TestCase):
                                    lambda value: window["up"] and value == attachment):
                 self.answer("A", answer_attachment=attachment)
                 window["up"] = False
-                before = self.kept("A")
-                self.assertEqual(self.carry()[1], [], "A alone: nothing goes")
-                self.assertEqual(self.kept("A"), before, "and nothing changes")
+                bodies, calls, _row = self.carry()
+                self.assertEqual(calls, [], "A alone: nothing goes")
+                record = self.f.record(self.signals["A"])
+                self.assertEqual((record["state"], record["expiry_reason"]),
+                                 ("rejected", "notice-obligation-resolved"))
+                self.assertEqual((waits._read(waits._signal_path(self.signals["A"])) or {})["lifecycle"], "open",
+                                 "the refused answer's question stands again")
                 self.signals = self.ask_more("B")
                 self.answer("B")
                 bodies, calls, row = self.carry()
                 self.assertEqual((len(calls), self.order(bodies[0])), (1, "B"), "one send, B alone")
-                self.assertEqual(self.kept("A"), before, "A is not claimed, refused or changed")
                 self.consume(calls, row)
                 for seconds in (40, 80):
                     with self.later(seconds):
                         self.assertEqual(self.carry()[1], [])
-                self.assertEqual(self.kept("A"), before)
                 # A later notice is not held behind A.
+                self.signals = self.ask_more("C")
+                self.answer("C")
                 note = session_notice.notify("codex", SID, key="work-done:fixture-1", subject="Work finished",
                                              text="fixture work finished", required_action="report-to-user")
                 bodies, calls, _row = self.carry()
                 self.assertEqual(len(calls), 1)
                 self.assertIn("Work finished", bodies[0])
-                self.assertEqual(self.order(bodies[0]), "")
+                self.assertEqual(self.order(bodies[0]), "C")
                 self.assertEqual(pending.read(self.f.root, SID, note["delivery_id"])["state"], "sent-ambiguous")
-                self.assertEqual(self.kept("A"), before)
-            # A stays an answer on its way, as on main: no signal tells a changed window from one failed read.
-            self.assertEqual(self.states(), {"A": "pending/submitted/open", "B": "acked/applied/answered"})
-            self.assertEqual(self.refused(), [])
+            self.assertEqual(self.refused(), ["A"])
+            self.assertEqual(self.states()["B"], "acked/applied/answered")
+            self.assertEqual(self.states()["A"].split("/")[0], "rejected")
+            self.assertTrue(self.states()["A"].endswith("/open"))
 
     def ask_more(self, labels):
         more = {label: self.f.ask("codex", SID, text="Question %s?" % label, choices=["Dogwood", "Field Guide"])[0]
@@ -407,8 +414,9 @@ class AnswerBundleTest(unittest.TestCase):
                     return False
                 return real_check(message)
 
+            # Window down here is one failed read (None), not a proved change.
             with mock.patch.object(session_shell, "answer_attachment_current",
-                                   lambda value: window["up"] and value == attachment), \
+                                   lambda value: (value == attachment) if window["up"] else None), \
                     mock.patch.object(obligations, "message_answer_submission_current", at_the_queue), \
                     self.codex_hook() as hook:
                 self.answer("A", answer_attachment=attachment)
@@ -464,8 +472,9 @@ class AnswerBundleTest(unittest.TestCase):
                 window["up"] = False
                 return real_check(message)
 
+            # The window check failing at the queue is one failed read (None) here.
             with mock.patch.object(session_shell, "answer_attachment_current",
-                                   lambda value: window["up"] and value == attachment), \
+                                   lambda value: (value == attachment) if window["up"] else None), \
                     self.codex_hook() as hook:
                 self.answer("A", answer_attachment=attachment)
                 self.answer("B")
@@ -498,6 +507,135 @@ class AnswerBundleTest(unittest.TestCase):
                 self.assertEqual((len(calls), self.order(bodies[0])), (1, "B"))
                 self.consume(calls, row)
                 self.assertEqual(set(self.states().values()), {"acked/applied/answered"})
+
+    def prompt_taken(self, harness):
+        """The session takes a prompt of its own (the prompt hook's boundary, ``prompt-seq``)."""
+        import session_tidy as tidy
+        seat = self.f.seat(harness, SID)
+        time.sleep(0.05)
+        with tidy.seat_lock(seat.key):
+            tidy.bump_prompt_seq(seat, harness, SID, time.time())
+        time.sleep(0.05)
+
+    def test_a_handed_over_answer_stops_holding_the_next_once_the_session_took_a_prompt(self):
+        # 12-11: the next answers waited a day behind a pasted answer whose receipt never came. A
+        # prompt the session took after the hand-over ends that wait; the moment is kept, so an
+        # earlier transfer that cannot be read any more is still judged by it on every later pass.
+        for harness in ("claude", "opencode"):
+            with self.fresh(harness=harness):
+                self.ask(harness, "ABCD")
+                self.answer("A")
+                _bodies, calls_a, row_a = self.carry()
+                self.assertEqual((len(calls_a), row_a["state"]), (1, "queued"))
+                self.answer("B")
+                self.assertEqual(self.carry()[1], [], "B waits for A right after the hand-over")
+                self.prompt_taken(harness)
+                bodies, calls, _row = self.carry()
+                self.assertEqual((len(calls), self.order(bodies[0])), (1, "B"))
+                self.f.consume(self.signals["B"], calls[-1])   # what reached the window: B, not A
+                # A's transfer is gone from the store now; the moment kept on its duty still holds.
+                self.f.peer._pending_path(row_a["ref"]).unlink()
+                for label in "CD":
+                    self.answer(label)
+                    bodies, calls, _row = self.carry()
+                    self.assertTrue(bodies, label + " waits again behind the unreadable A")
+                    self.assertEqual((len(calls), self.order(bodies[0])), (1, label))
+                    self.f.consume(self.signals[label], calls[-1])
+                states = self.states()
+                self.assertEqual({states[label] for label in "BCD"}, {"acked/applied/answered"})
+                self.assertTrue(states["A"].startswith("sent-ambiguous/submitted"), states)
+
+    def test_codex_a_queued_answer_is_never_passed_by_a_later_one(self):
+        # Review A of #2297: an answer held in the Codex queue behind an interrupted turn stays
+        # queued while the person's own turns come and go. A later answer must not start ahead of it.
+        from split_module_fixture import patch_split  # noqa: F401
+        import codex_queue_delivery as queue_delivery
+        import codex_queue_dispatch
+        import importlib.util
+        import io
+        import json
+        import peer_address
+        import session_tidy as tidy
+        from types import SimpleNamespace
+        queue, started = [], []
+        native = {"latest": "interrupted",
+                  "screen": {"ok": True, "state": "idle", "empty": False, "focused": False, "epoch": 1}}
+
+        def tag(text):
+            return "A" if "ANSWER-A" in text else "B" if "ANSWER-B" in text else "?"
+
+        def rpc(endpoint, method, params, **kwargs):
+            if method == "thread/queue/list":
+                return {"data": [dict(item) for item in queue]}
+            if method == "thread/turns/list":
+                return {"data": [{"id": "turn-latest", "status": native["latest"]}]}
+            if method == "thread/queue/add":
+                item = {"id": "q%d" % (len(queue) + len(started) + 1),
+                        "clientUserMessageId": params["clientUserMessageId"], "input": params["input"]}
+                queue.append(item)
+                return {"queuedSubmission": {"id": item["id"]}}
+            if method == "thread/queue/start":
+                item = next(entry for entry in queue if entry["id"] == params["queuedSubmissionId"])
+                queue.remove(item)
+                started.append(tag(item["input"][0]["text"]))
+                native["latest"] = "inProgress"
+                return {"turn": {"id": "turn-" + item["id"]}}
+            raise AssertionError("unexpected native RPC " + method)
+
+        def carry():
+            path = Path(tidy.__file__).with_name("peer-steward.py")
+            spec = importlib.util.spec_from_file_location("bundle_codex_courier", path)
+            runner = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = runner
+            try:
+                spec.loader.exec_module(runner)
+                binding = {"harness": "codex", "sid": SID, "native_pid": os.getpid(), "host_pid": os.getpid(),
+                           "incarnation": "bundle"}
+                inventory = {"result": {"agents": [{"agent": "codex", "agent_session": {"value": SID},
+                                                    "pane_id": "fixture:p1"}]}}
+                with contextlib.ExitStack() as patches:
+                    for patch in (
+                        mock.patch.object(runner.subprocess, "run", return_value=SimpleNamespace(
+                            returncode=0, stdout=json.dumps(inventory))),
+                        mock.patch.object(session_shell, "exact_binding", side_effect=lambda h, s: (
+                            (binding, "") if (h, s) == ("codex", SID) else (None, "attachment-unavailable"))),
+                        mock.patch.object(session_shell, "control", side_effect=lambda current, operation, **fields: (
+                            dict(native["screen"]) if operation == "status"
+                            else {"ok": False, "reason": "unsupported-operation", "not_started": True})),
+                        mock.patch.object(runner, "_prompt_codex_native_owner", return_value=None),
+                        mock.patch.object(runner, "_codex_turn_in_progress", return_value=False),
+                        mock.patch.object(peer_address, "presence", return_value="present"),
+                        mock.patch.object(queue_delivery, "_rpc", side_effect=rpc),
+                        mock.patch.object(queue_delivery, "_known_consumed", return_value=None),
+                        mock.patch.object(codex_queue_dispatch, "resolve_queue_socket",
+                                          return_value=self.f.root / "fixture.sock"),
+                    ):
+                        patches.enter_context(patch)
+                    store = obligations.ObligationStore(self.f.root)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        runner._resume_session_notice_obligations(store.list(kinds={"run-notice"}), store)
+            finally:
+                sys.modules.pop(spec.name, None)
+
+        with self.fresh(harness="codex"):
+            self.ask("codex", "AB")
+            self.answer("A", ["ANSWER-A"])
+            carry()   # the latest turn was interrupted with a draft in the composer: A is held in the queue
+            self.assertEqual(([tag(item["input"][0]["text"]) for item in queue], started), (["A"], []))
+            # The person sends their draft and stops that turn too; B is answered; the composer is empty.
+            self.prompt_taken("codex")
+            native["latest"] = "interrupted"
+            self.answer("B", ["ANSWER-B"])
+            native["screen"] = {"ok": True, "state": "idle", "empty": True, "focused": False, "epoch": 2}
+            for _ in range(2):
+                carry()
+                self.assertEqual(started, [], "B was started ahead of the queued A")
+                self.assertEqual([tag(item["input"][0]["text"]) for item in queue], ["A"])
+            # A leaves the queue (a turn takes it): B goes after it.
+            started.append(tag(queue.pop(0)["input"][0]["text"]))
+            native["latest"] = "interrupted"
+            carry()
+            self.assertEqual(started, ["A", "B"])
 
     def test_each_receipt_closes_only_its_own_answer(self):
         for harness in HARNESSES:

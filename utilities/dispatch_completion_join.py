@@ -111,6 +111,7 @@ from dispatch_contract import (  # noqa: E402
     parse_registry_metadata,
     process_identity_disposition,
     launched_attempt_identity,
+    reap_watcher_state,
     reconcile_attempt_terminal,
     residue_live_pids,
     resolve_attempt_cleanup,
@@ -4903,6 +4904,18 @@ def _join_snapshot(
         time.sleep(interval)
 
 
+def _settle_lost_watcher(jobs: Path, row: ChildRow, previous=None) -> dict[str, object]:
+    """Take the last step of an open detached attempt whose post-exit watcher ended before
+    its receipt, as that watcher would: close it, and close a repeated refusal typed.
+    Any other row is left to its live watcher or a recovering join, unwritten."""
+    if row.status not in OPEN_STATES or reap_watcher_state(row.metadata) != "lost":
+        return {"attempt_id": row.attempt_id, "closed": False, "reason": "terminal-commit-pending"}
+    outcome = settle_finished_attempt(jobs, row, previous)
+    if outcome.get("closed") is False and str(outcome.get("reason") or "").startswith("completion-"):
+        outcome = settle_finished_attempt(jobs, row, (False, outcome["reason"]))
+    return outcome
+
+
 def join_selected_attempts(*, jobs: Path, expected_attempts: set[str],
                            timeout: float = 0.0, interval: float = 2.0,
                            recover: bool = True, observation_context=None,
@@ -4918,15 +4931,20 @@ def join_selected_attempts(*, jobs: Path, expected_attempts: set[str],
         return [exact_attempt_row(jobs, attempt, registry_append_only=registry_append_only)
                 for attempt in sorted(attempts)]
 
+    initial = refresh(expected_attempts)
+    # A read-only wait still takes a lost watcher's step: a person's session has no other settler.
+    lost_watcher = not recover and any(
+        row.status in OPEN_STATES and reap_watcher_state(row.metadata) == "lost" for row in initial)
     return _join_snapshot(
         jobs=jobs,
-        initial=refresh(expected_attempts), refresh=refresh,
+        initial=initial, refresh=refresh,
         identity={"selected_attempts": ",".join(sorted(expected_attempts))},
         interval=interval, timeout=timeout, liveness_command=None,
         liveness_probe_timeout=30.0, env=None,
         recovery=(lambda row: recover_receiptless_attempt(jobs, row)) if recover else None,
         observation_jobs=jobs if recover else None,
-        settlement=(lambda row, previous=None: settle_finished_attempt(jobs, row, previous)) if recover else None,
+        settlement=(lambda row, previous=None: settle_finished_attempt(jobs, row, previous)) if recover
+        else (lambda row, previous=None: _settle_lost_watcher(jobs, row, previous)) if lost_watcher else None,
         observation_context=observation_context,
         registry_append_only=registry_append_only,
         stop_when=stop_when,

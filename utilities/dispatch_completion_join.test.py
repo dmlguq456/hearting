@@ -239,7 +239,9 @@ class DispatchCompletionJoinTest(unittest.TestCase):
             [sys.executable, str(HERE / "dispatch_completion_join.py"),
              "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT,
              "--interval", "0.02", "--timeout", "0.08"],
-            text=True, capture_output=True, check=False, timeout=3,
+            # The bound covers the CLI subprocess's interpreter startup and
+            # imports, not the join logic under test (its own --timeout above).
+            text=True, capture_output=True, check=False, timeout=30,
         )
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertEqual(json.loads(result.stdout)["state"], "timeout")
@@ -298,7 +300,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         env["HEARTING_JOIN_CONSUMER_PID"] = str(os.getpid())
         result = subprocess.run(
             [sys.executable, "-c", runner], text=True, capture_output=True,
-            env=env, check=False, timeout=3,
+            env=env, check=False, timeout=30,  # subprocess startup/import bound, as above
         )
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertEqual(json.loads(result.stdout)["state"], "timeout")
@@ -360,7 +362,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
             os.environ.pop("JOIN_ENV_FIXTURE", None)
 
     @staticmethod
-    def _wait_pid_stopped(pid: int, timeout: float = 3.0) -> bool:
+    def _wait_pid_stopped(pid: int, timeout: float = 30.0) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -395,7 +397,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         ) % command
         result = subprocess.run(
             [sys.executable, "-c", parent_script], capture_output=True, text=True,
-            check=False, timeout=3,
+            check=False, timeout=30,  # subprocess startup bound, as above
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self._wait_pid_stopped(int(result.stdout.strip())))
@@ -454,7 +456,9 @@ class DispatchCompletionJoinTest(unittest.TestCase):
                 )
                 child_pid = int(parent.stdout.readline().strip())
                 try:
-                    deadline = time.monotonic() + 4
+                    # Bound covers the join subprocess reaching the window
+                    # (startup and imports under load), not the window itself.
+                    deadline = time.monotonic() + 30
                     while time.monotonic() < deadline and not marker.exists():
                         time.sleep(0.01)
                     self.assertTrue(marker.exists(), f"join never reached {case} window")
@@ -505,11 +509,11 @@ class DispatchCompletionJoinTest(unittest.TestCase):
             "parent=subprocess.Popen([sys.executable,'-c',%r],stdout=subprocess.PIPE,"
             "stderr=subprocess.PIPE,text=True)\n"
             "pid=int(parent.stdout.readline().strip())\n"
-            "deadline=time.monotonic()+5\n"
+            "deadline=time.monotonic()+30\n"
             "while not os.path.exists(os.environ['JOIN_WINDOW_MARKER']) and time.monotonic()<deadline: time.sleep(.01)\n"
             "if not os.path.exists(os.environ['JOIN_WINDOW_MARKER']): raise SystemExit(78)\n"
             "parent.kill(); parent.wait(timeout=3)\n"
-            "deadline=time.monotonic()+3\n"
+            "deadline=time.monotonic()+30\n"
             "while time.monotonic()<deadline:\n"
             "  try: got,status=os.waitpid(pid,os.WNOHANG)\n"
             "  except ChildProcessError: raise SystemExit(79)\n"
@@ -521,7 +525,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         env["PYTHONPATH"] = str(fixture)
         env["JOIN_WINDOW_MARKER"] = str(marker)
         result = subprocess.run([sys.executable, "-c", controller], env=env,
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, timeout=90)
         if result.returncode == 77:
             self.skipTest("PR_SET_CHILD_SUBREAPER is unavailable")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -536,15 +540,35 @@ class DispatchCompletionJoinTest(unittest.TestCase):
             "--jobs", str(self.jobs), "--parent-attempt-id", PARENT_ATTEMPT,
             "--interval", "0.02", "--timeout", "60",
         ]
+        # The consumer exits only after the join child reports its parent
+        # fence installed (the marker below), never after a fixed sleep: a
+        # startup-sized sleep races the child's imports under load, leaving
+        # the child to start with its consumer already gone.
+        fixture = self.root / "consumer-death"
+        fixture.mkdir()
+        marker = fixture / "installed"
+        (fixture / "sitecustomize.py").write_text(
+            "import os,sys\n"
+            "def trace(frame,event,arg):\n"
+            "  if frame.f_code.co_name=='_cli_parent_fence' and event=='return':\n"
+            "    open(os.environ['JOIN_WINDOW_MARKER'],'w').write('ready')\n"
+            "  return trace\n"
+            "sys.setprofile(trace)\n",
+            encoding="utf-8",
+        )
         parent_script = (
-            "import subprocess,sys,time\n"
+            "import os,subprocess,sys,time\n"
             "child=subprocess.Popen(%r,stdin=subprocess.DEVNULL,"
             "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
             "print(child.pid,flush=True)\n"
-            "time.sleep(.4)\n"
+            "deadline=time.monotonic()+30\n"
+            "while not os.path.exists(os.environ['JOIN_WINDOW_MARKER']) and time.monotonic()<deadline: time.sleep(.01)\n"
         ) % join_command
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(fixture)
+        env["JOIN_WINDOW_MARKER"] = str(marker)
         parent = subprocess.Popen(
-            [sys.executable, "-c", parent_script],
+            [sys.executable, "-c", parent_script], env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         child_pid = None
@@ -552,12 +576,13 @@ class DispatchCompletionJoinTest(unittest.TestCase):
             line = parent.stdout.readline()
             self.assertTrue(line.strip(), "parent did not publish the join pid")
             child_pid = int(line.strip())
-            parent_status = parent.wait(timeout=3)
+            parent_status = parent.wait(timeout=90)
+            self.assertTrue(marker.exists(), "join never installed its parent fence")
             self.assertEqual(parent_status, 0, parent.stderr.read())
             parent.stdout.close()
             parent.stderr.close()
 
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
                 try:
                     stat_line = Path(f"/proc/{child_pid}/stat").read_text()
@@ -683,7 +708,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         try:
             start = D.process_start_ticks(worker.pid)
             watcher = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
-            watcher.wait(timeout=3)
+            watcher.wait(timeout=30)
             self.assertIsNone(worker.poll())
             fields = self.missing_watcher_row().strip().split("\t")
             metadata = D.parse_registry_metadata(fields[5])
@@ -691,7 +716,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
                             reap_watch_pid=str(watcher.pid))
             fields[5] = ",".join(f"{key}={value}" for key, value in metadata.items())
             self.jobs.write_text("\t".join(fields) + "\n")
-            worker.communicate(input=b"", timeout=3)
+            worker.communicate(input=b"", timeout=30)
         finally:
             if worker.poll() is None:
                 worker.kill()
@@ -740,6 +765,20 @@ class DispatchCompletionJoinTest(unittest.TestCase):
                 recovery = D.resolve_residue_drain(self.jobs, MISSING_WATCHER_ATTEMPT, apply=True)
                 self.assertFalse(recovery.get("changed"), recovery)
                 self.assertEqual(self.jobs.read_bytes(), original)
+
+    def test_readiness_leaves_a_namespace_local_lost_watcher_to_the_recovering_join(self):
+        # Its drain must be repeated from the recording namespace first; a read-only
+        # wait neither repeats it nor commits anything (the recovering join above does).
+        self.jobs.write_text(self.missing_watcher_row())
+        before = self.jobs.read_bytes()
+        with mock.patch.object(JOIN, "run_route_completion") as complete, \
+                mock.patch.object(JOIN, "resolve_residue_drain") as drain:
+            receipt = JOIN.join_selected_attempts(
+                jobs=self.jobs, expected_attempts={MISSING_WATCHER_ATTEMPT}, recover=False)
+        complete.assert_not_called()
+        drain.assert_not_called()
+        self.assertNotEqual(receipt["state"], "ready", receipt)
+        self.assertEqual(self.jobs.read_bytes(), before)
 
     def test_join_proceeds_after_residue_drain_refresh(self):
         self.jobs.write_text(self.residue_row(with_envelope=True))
@@ -1427,7 +1466,10 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         leader = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
         identity = D.process_launch_identity(leader.pid)
         leader.wait(timeout=10)
-        for _ in range(50):
+        # Wait for the residue subprocess to be observable; the bound covers
+        # its interpreter startup under load, not the scan under test.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
             if D.attempt_tagged_descendants({"attempt_id": attempt, **identity}).state == "populated":
                 break
             time.sleep(0.1)
@@ -4478,6 +4520,67 @@ class RefusedCompletionHandOverTest(FinishedChildClosure):
         # Closed on the second settlement pass, not retried pass after pass.
         self.assertEqual(len(calls), 4, calls)
         notice.assert_not_called()
+
+    def lost_watcher_child(self, harness: str) -> JOIN.ChildRow:
+        """`harness_child`, launched detached, whose post-exit watcher has already ended."""
+        child = self.harness_child(harness)
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        ended.wait(timeout=10)
+        fields = child.raw.split("\t")
+        fields[5] += (f",launch_lifecycle=detached,reap_watch=post-exit,reap_watch_pid={ended.pid}"
+                      f",route_id=rt-readiness,route_hash=sha256:readiness,parent_attempt_id=att-parent"
+                      f",parent_completion_delivery=claude-parent-runtime,parent_sid=sess-{harness}")
+        self.jobs.write_text("\t".join(fields) + "\n", encoding="utf-8")
+        return JOIN.exact_attempt_row(self.jobs, child.attempt_id)
+
+    def test_readiness_closes_a_lost_watchers_refused_pass_typed_in_one_wait(self):
+        # Nothing carries a readiness pass's earlier refusal to the next one (a steward pass
+        # and a hook's process each start fresh), so the wait repeats it at once, as the
+        # watcher does with its second attempt, and the parent is told of the typed close.
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                child = self.lost_watcher_child(harness)
+                calls, stub = self.completion_sequence(child, "completion-rejected")
+                with stub:
+                    receipt = JOIN.join_selected_attempts(
+                        jobs=self.jobs, expected_attempts={child.attempt_id}, recover=False)
+                current = JOIN.exact_attempt_row(self.jobs, child.attempt_id)
+                self.assertEqual((current.status, current.metadata.get("note")),
+                                 ("done", "dead-route-completion-rejected"))
+                self.assertEqual(receipt["children"][0]["status"], "done", receipt)
+                self.assertEqual(len(calls), 4, calls)
+                records = list(JOIN.pending_delivery.record_directory(self.base, f"sess-{harness}")
+                               .glob("delivery-*.json"))
+                self.assertEqual(len(records), 1, records)
+
+    def test_a_codex_parents_settling_join_already_closes_a_lost_watchers_pass(self):
+        # A Codex parent's completion sidecar (`codex-managed-completion.py`) joins its
+        # session's children with settlement; that path takes the same row unchanged.
+        child = self.lost_watcher_child("codex")
+        fields = child.raw.split("\t")
+        fields[5] = (fields[5].replace("dispatch_depth=2", "dispatch_depth=1")
+                     .replace("parent_completion_delivery=claude-parent-runtime",
+                              "parent_completion_delivery=codex-native-queue") + ",launch_claimed=1")
+        self.jobs.write_text("\t".join(fields) + "\n", encoding="utf-8")
+        calls, stub = self.completion_sequence(child, "")
+        with stub:
+            receipt = JOIN.join_session_batch(
+                jobs=self.jobs, parent_session_id="sess-codex", expected_attempts={child.attempt_id},
+                parent_completion_delivery="codex-native-queue", recover_receiptless=True,
+                interval=0.05, timeout=5)
+        self.assertEqual(receipt["children"][0]["status"], "done", receipt)
+        self.assertEqual(len(calls), 1, calls)
+
+    def test_readiness_writes_nothing_for_a_row_without_a_recorded_watcher(self):
+        # A foreground or older row: its own writer closes it; the read-only wait stays read-only.
+        child = self.harness_child("codex")
+        before = self.jobs.read_bytes()
+        with mock.patch.object(JOIN, "run_route_completion") as complete:
+            receipt = JOIN.join_selected_attempts(
+                jobs=self.jobs, expected_attempts={child.attempt_id}, recover=False)
+        complete.assert_not_called()
+        self.assertEqual(receipt["children"][0]["status"], "open", receipt)
+        self.assertEqual(self.jobs.read_bytes(), before)
 
     def test_a_reason_other_than_a_completion_refusal_keeps_the_row_open(self):
         child = self.harness_child("codex")
@@ -7802,13 +7905,15 @@ class RegisteredDeliveryExpiryHelperTest(unittest.TestCase):
                 f"release=Path({str(release)!r}); "
                 "ctx=h.binding_mutexes([binding], wait=None); ctx.__enter__(); "
                 "ready.touch(); "
-                "deadline=time.monotonic()+5; "
+                "deadline=time.monotonic()+30; "
                 "exec('while not release.exists() and time.monotonic()<deadline: time.sleep(0.01)'); "
                 "ctx.__exit__(None,None,None)"
             )
             holder = subprocess.Popen([sys.executable, "-c", helper], cwd=str(Path(__file__).resolve().parents[1]),
                                       env=dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            deadline = time.monotonic() + 3
+            # Bound covers the holder subprocess's startup and imports under
+            # load; the condition waited on is the mutex being held (ready).
+            deadline = time.monotonic() + 30
             while not ready.exists() and time.monotonic() < deadline and holder.poll() is None:
                 time.sleep(0.01)
             self.assertTrue(ready.exists(), "fixture subprocess did not acquire the real binding mutex")
@@ -7818,10 +7923,10 @@ class RegisteredDeliveryExpiryHelperTest(unittest.TestCase):
             finally:
                 release.touch()
                 try:
-                    _output, holder_error = holder.communicate(timeout=3)
+                    _output, holder_error = holder.communicate(timeout=30)
                 except subprocess.TimeoutExpired:
                     holder.kill()
-                    holder.communicate(timeout=2)
+                    holder.communicate(timeout=30)
                     self.fail("binding mutex holder subprocess exceeded its deadline")
             self.assertEqual(holder.returncode, 0, holder_error)
             self.assertEqual(result, "protected")
