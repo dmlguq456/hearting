@@ -530,8 +530,8 @@ class Batch:
 
     def _retire_created(self, rid: str) -> None:
         marker = _marker(self.mem, self.batch_id, self.pkey, self.cwd)
-        if marker:
-            _quiet(self.mem.supersede, rid, marker)
+        if marker:  # a takedown by the undo marker, not a replacement preference
+            _quiet(self.mem.supersede, rid, marker, allow_origin_downgrade=True)
 
     def _reinforce(self, index: int, rid: str) -> None:
         mem = self.mem
@@ -812,7 +812,7 @@ def _takedown(mem, rid: str, marker: str) -> tuple:
         con.close()
     if now and now["status"] == "superseded" and now["superseded_by"] == marker:
         return True, ""
-    return _quiet(mem.supersede, rid, marker)
+    return _quiet(mem.supersede, rid, marker, allow_origin_downgrade=True)
 
 
 def undo_batch(mem, batch_id: str) -> tuple:

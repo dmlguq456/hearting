@@ -250,6 +250,60 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(row["tags"], ["preference-origin:observed"])
         self.assertTrue(row["links"][0].startswith("approval:codex:sess-tidy-1#"))
 
+    # -- tidy supersede cannot downgrade an origin ----------------------------
+
+    def test_tidy_supersede_body_observed_cannot_replace_direct(self):
+        text = f"[user] {SAID}\n[user] 표는 이름 열로 시작해도 된다"
+        (rid,) = self.tidy([self.pref_action(source_key="s1", topics=["field:docs"])], "b1", text)["added"]
+        action = {**self.pref_action(body="Reports start with the name column.", origin="observed",
+                                     quote="표는 이름 열로 시작해도 된다", topics=["field:docs"]),
+                  "kind": "supersede", "old_id": rid}
+        result = self.tidy([action], "b2", text)
+        self.assertEqual(result["superseded"], [])
+        self.assertEqual(list(self.active()), [rid])  # the observed replacement is not left in use
+        row = self.active()[rid]
+        self.assertEqual((row["body"], row["tags"]), (RULE, ["preference-origin:direct"]))
+        reasons = [item["reason"] for item in result["skipped"] + result["rejected"]]
+        self.assertTrue(any("origin downgrade" in reason for reason in reasons), reasons)
+
+    def test_tidy_supersede_new_ref_observed_cannot_replace_direct(self):
+        text = f"[user] {SAID}\n[user] 표는 이름 열로 시작해도 된다"
+        (rid,) = self.tidy([self.pref_action(source_key="s1", topics=["field:docs"])], "b1", text)["added"]
+        add = self.pref_action(body="Reports start with the name column.", origin="observed",
+                               quote="표는 이름 열로 시작해도 된다", new_ref="n1")
+        result = self.tidy([add, {"kind": "supersede", "old_id": rid, "new_ref": "n1"}], "b2", text)
+        self.assertEqual(result["superseded"], [])
+        (new_id,) = result["added"]  # the new_ref record itself stays a separate rule
+        self.assertEqual(self.active()[rid]["tags"], ["preference-origin:direct"])
+        self.assertEqual(self.active()[new_id]["tags"], ["preference-origin:observed"])
+        reasons = [item["reason"] for item in result["skipped"] + result["rejected"]]
+        self.assertTrue(any("origin downgrade" in reason for reason in reasons), reasons)
+
+    def test_tidy_supersede_direct_can_replace_observed(self):
+        text = f"[user] {SAID}\n[user] 보고는 한 줄 답으로 시작해"
+        observed = self.pref_action(body="Reports usually open with a one-line answer.", origin="observed",
+                                    quote="보고는 한 줄 답으로 시작해")
+        (old,) = self.tidy([observed], "b1", text)["added"]
+        action = {**self.pref_action(body="Reports open with a one-line answer.", origin="direct", quote=SAID),
+                  "kind": "supersede", "old_id": old}
+        result = self.tidy([action], "b2", text)
+        self.assertEqual([(item["old"], item["new"]) for item in result["superseded"]],
+                         [(old, list(self.active())[0])])
+        (new_id,) = self.active()
+        self.assertEqual(self.active()[new_id]["tags"], ["preference-origin:direct"])
+        self.assertEqual(self.rows()[old]["status"], "superseded")
+
+    def test_manual_supersede_observed_cannot_replace_direct(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", f"[user] {SAID}")["added"]
+        self.add("--tags", "preference-origin:observed", "--links", "approval:question:q-1",
+                 scope="project", body="Tables usually start with a name column.")
+        (observed_id,) = [one for one, row in self.active().items()
+                          if row["tags"] == ["preference-origin:observed"]]
+        done = self.mem("supersede", rid, "--by", observed_id, ok=False)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("origin downgrade", done.stdout)
+        self.assertEqual(self.rows()[rid]["status"], "active")
+
     def test_undo_retires_a_tidy_rule_and_a_new_write_keeps_the_old_id(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", f"[user] {SAID}")["added"]
         self.mem("tidy-undo", "b1")

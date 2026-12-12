@@ -3692,8 +3692,12 @@ def consume(rid):
         con.close()
 
 
-def supersede(rid, by_rid):
-    """Mark one visible active record as superseded by another active record."""
+def supersede(rid, by_rid, *, allow_origin_downgrade=False):
+    """Mark one visible active record as superseded by another active record.
+
+    ``allow_origin_downgrade`` is only for a takedown that takes a record out of
+    use without a replacement preference (tidy-undo); a replacement preference
+    never passes it."""
     if rid == by_rid:
         print("[supersede] refused self-reference")
         return False
@@ -3730,6 +3734,16 @@ def supersede(rid, by_rid):
                 "SELECT 1 FROM records WHERE id=? AND superseded_by=?", (by_rid, rid)).fetchone():
             print("[supersede] refused cycle")
             return False
+        # A durable preference keeps its origin rank: an observation (or an unkeyed
+        # record) never replaces a direct instruction.
+        if (not allow_origin_downgrade and old_meta.get("tier") == "durable"
+                and old_meta.get("type") == "preference"):
+            old_origin = _origin_of(old_meta.get("tags"))
+            new_origin = _origin_of(new_meta.get("tags"))
+            if _ORIGIN_RANK.get(new_origin, 0) < _ORIGIN_RANK.get(old_origin, 0):
+                print(f"[supersede] refused preference origin downgrade: "
+                      f"{new_origin or 'none'} cannot replace {old_origin}")
+                return False
         con.execute(
             "UPDATE records SET status='superseded',canonical_id=?,superseded_by=?,updated=? WHERE id=?",
             (target, target, today(), rid))
