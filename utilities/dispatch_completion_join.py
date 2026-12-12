@@ -1339,8 +1339,8 @@ def _child_note(jobs: str, child, key: str = "note") -> str | None:
 
 def _is_blocked_owner_row(row) -> bool:
     """The blocked_owner_followup gate, without its corrections sub-gate."""
-    meta = row.metadata
-    return (row.status == "done" and meta.get("worker_type") == "owner"
+    meta = getattr(row, "metadata", None) or {}
+    return (getattr(row, "status", None) == "done" and meta.get("worker_type") == "owner"
             and meta.get("note") == "dead-worker-blocked")
 
 
@@ -1360,12 +1360,15 @@ def _receipt_has_blocked_owner(jobs: str, children) -> bool:
     if not jobs:
         return False
     for child in children or ():
-        try:
-            row = exact_attempt_row(Path(jobs), child["attempt_id"])
-        except (OSError, ValueError, KeyError, JoinContractError):
+        # Only a child that would carry a blocker line can be that owner; an
+        # unreadable row is skipped, never allowed to fail the whole notice.
+        if child.get("required_action") != "inspect-done-failure":
             continue
-        if _is_blocked_owner_row(row):
-            return True
+        try:
+            if _is_blocked_owner_row(exact_attempt_row(Path(jobs), child["attempt_id"])):
+                return True
+        except Exception:  # advisory gate only, like _child_blocker_line
+            continue
     return False
 
 
