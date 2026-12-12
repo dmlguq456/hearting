@@ -382,7 +382,9 @@ stays): `REPO   hearting (main ↑2 ↓5)  wt 12`, one cell in, the dim label `R
 cells; neither bold nor the title role), the repository name in its color with no trailing `/`, then in dim parentheses the Git words as the GIT row
 had them, in their order and colors: the branch and dirty mark cut at 20 cells (32 with 60 cells inside), then `✓` when ahead and behind are both
 known to be 0, else `↑N` in Fleet's green (`lvl_g`) and `↓N` in its red (`lvl_r`) (nothing when unknown: no upstream to compare with), then the
-existing merge warnings and `💀merged`, all else dim; `(no-git)` outside a repository; no parentheses when Git has nothing to say; no folder or branch
+existing merge warnings and `💀merged · 이미 main에 들어감` (the word carries its meaning: this folder's branch is
+already in the default branch — `main` stands for the repo's own default-branch name when the observation carries
+one; short of cells the line gives way from its end by rule 5 below, the `💀merged` first), all else dim; `(no-git)` outside a repository; no parentheses when Git has nothing to say; no folder or branch
 glyph. Then, two cells on, the worktree count `wt 12`, dim (none for zero or an unknown count). Nothing new is read: these are the parts the GIT
 row drew. **Short of cells the row gives way in one order (11-26, fixes 2 and 3 of #1863).** `wt` and the label column's blanks stand again
 where the narrower buttons leave room.
