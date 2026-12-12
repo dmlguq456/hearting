@@ -1,7 +1,10 @@
 """A `start` entry recorded before the launched session's id was known
-(session_id=null, pane recorded) joins that session by pane once a session
-of the target's harness sits in the pane — and never joins a pane now
-holding a different harness, a different process, or two sessions."""
+(session_id=null, pane recorded) is never joined by a reader to the session a
+pane holds now — not even when the entry carries the start anchor that names
+that very process. The anchor completes the entry exactly once, in the
+steward-check pass that writes into the marker (`complete_started_target`);
+readers then take the ordinary session_id path. Until that fill lands the
+entry stays unresolved, whatever occupies its pane."""
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
     os.execv(sys.executable, [sys.executable,
@@ -37,7 +40,7 @@ def start_target(harness, **extra):
             "ts": TS, **extra}
 
 
-class StartNullSidPaneJoinTest(unittest.TestCase):
+class StartNullSidNoPaneJoinTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -54,35 +57,32 @@ class StartNullSidPaneJoinTest(unittest.TestCase):
         with mock.patch.object(steward, "read_relations", return_value=[relation(target)]):
             return steward.unresolved_role_targets("claude", HOLDER, sessions=rows)
 
-    def test_null_sid_start_joins_the_same_pane_session_of_each_harness(self):
-        for harness in ("claude", "codex", "opencode"):
-            with self.subTest(harness=harness):
-                child = row(harness, f"{harness}-sid", self.repo,
-                            name="a-different-runtime-name", pane=PANE, pid=4242,
-                            proc_start="1000")
-                rows = [self.holder, child]
-                self.assertEqual([t["session_id"] for t in self.resolved(rows, start_target(harness))],
-                                 [f"{harness}-sid"])
-                self.assertEqual(self.unresolved(rows, start_target(harness)), [])
-
-    def test_pane_holding_another_harness_does_not_join(self):
-        child = row("claude", "claude-sid", self.repo, name="runtime", pane=PANE)
-        rows = [self.holder, child]
-        self.assertEqual(self.resolved(rows, start_target("codex")), [])
-        left = self.unresolved(rows, start_target("codex"))
-        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in left], [(None, True)])
-
-    def test_pane_holding_a_different_process_than_the_start_anchor_does_not_join(self):
+    def test_an_anchored_id_less_start_never_joins_its_pane_occupant_on_read(self):
+        # Even the anchored process itself, sitting in the recorded pane with
+        # its registry pid/start matching the anchor, joins nothing on read:
+        # the join is the one-time marker fill, not a reader guess.
         child = row("codex", "codex-sid", self.repo, name="runtime", pane=PANE,
-                    pid=2222, proc_start="2000")
+                    pid=1111, proc_start="1000")
         rows = [self.holder, child]
         anchored = start_target("codex", start_process=[1111, "1000"])
         self.assertEqual(self.resolved(rows, anchored), [])
-        self.assertEqual(len(self.unresolved(rows, anchored)), 1)
-        # The anchored process itself, once visible in the pane, joins.
-        same = start_target("codex", start_process=[2222, "2000"])
-        self.assertEqual([t["session_id"] for t in self.resolved(rows, same)], ["codex-sid"])
-        self.assertEqual(self.unresolved(rows, same), [])
+        left = self.unresolved(rows, anchored)
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in left], [(None, True)])
+
+    def test_an_unanchored_id_less_start_stays_unresolved_whoever_holds_the_pane(self):
+        child = row("claude", "claude-sid", self.repo, name="runtime", pane=PANE)
+        rows = [self.holder, child]
+        self.assertEqual(self.resolved(rows, start_target("claude")), [])
+        left = self.unresolved(rows, start_target("claude"))
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in left], [(None, True)])
+
+    def test_once_filled_the_entry_takes_the_ordinary_session_id_path(self):
+        child = row("codex", "codex-sid", self.repo, name="runtime", pane=PANE,
+                    pid=1111, proc_start="1000")
+        rows = [self.holder, child]
+        filled = start_target("codex", session_id="codex-sid", start_process=[1111, "1000"])
+        self.assertEqual([t["session_id"] for t in self.resolved(rows, filled)], ["codex-sid"])
+        self.assertEqual(self.unresolved(rows, filled), [])
 
     def test_two_sessions_in_one_pane_join_neither(self):
         rows = [self.holder,

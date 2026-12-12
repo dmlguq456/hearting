@@ -242,6 +242,90 @@ def _role_rows(collector):
     return rows
 
 
+def _started_anchor_sid(target: dict, rows) -> str | None:
+    """The session id a `start` anchor names now, else None.
+
+    The anchor is exact: the pid must be alive with the recorded start tick
+    (`process_identity_disposition` — a reused pid is a different process)
+    and the registry row for that pid must carry the same start. No anchor,
+    no proof, no fill: the entry stays unresolved."""
+    if target.get("session_id"):
+        return None
+    anchor = target.get("start_process")
+    if not (isinstance(anchor, (list, tuple)) and len(anchor) == 2
+            and isinstance(anchor[0], int) and str(anchor[1] or "")):
+        return None
+    harness = str(target.get("harness") or "").lower()
+    if harness not in ("claude", "codex", "opencode"):
+        return None
+    try:
+        from dispatch_contract_process import process_identity_disposition, same_start
+    except Exception:  # noqa: BLE001 - no proof available, nothing fills
+        return None
+    if process_identity_disposition(anchor[0], str(anchor[1])) != "live":
+        return None
+    sids = {row.session_id for row in rows
+            if str(getattr(row, "harness", "") or "").lower() == harness
+            and getattr(row, "pid", None) == anchor[0]
+            and getattr(row, "session_id", None)
+            and str(getattr(row, "proc_start", None) or "")
+            and same_start(str(row.proc_start), str(anchor[1]))}
+    return next(iter(sids)) if len(sids) == 1 else None
+
+
+def _complete_started_targets(harness: str, session_id: str, rows) -> int:
+    """Complete this holder's anchored id-less `start` targets, once each.
+
+    The one fill path, on a pass that already read this holder's relations and
+    the registry rows: the only new evidence is one /proc stat per anchored
+    entry — never a ledger seat scan. A completed entry carries its id from
+    then on, so later passes and every reader take the ordinary session_id
+    path and this scan finds nothing to prove."""
+    collector = _collector()
+    if collector is None:
+        return 0
+    try:
+        module = collector._peer_message_module()
+        complete = getattr(module, "complete_started_target", None) if module else None
+        relations = _relations()
+    except Exception:  # noqa: BLE001 - an unreadable pass completes nothing
+        return 0
+    if complete is None:
+        return 0
+    filled, seen = 0, set()
+    for relation in relations:
+        if not isinstance(relation, dict) or relation.get("released") is True:
+            continue
+        holder = relation.get("holder") or {}
+        if (str(holder.get("harness") or "").lower(), holder.get("sid")) != \
+                (str(harness).lower(), session_id):
+            continue
+        origin = relation.get("origin") or {}
+        o_harness = str(origin.get("harness") or holder.get("harness") or "").lower()
+        o_sid = origin.get("sid") or holder.get("sid")
+        if not o_harness or not o_sid:
+            continue
+        for target in relation.get("targets") or ():
+            if not isinstance(target, dict):
+                continue
+            sid = _started_anchor_sid(target, rows)
+            if not sid:
+                continue
+            anchor = target.get("start_process") or ()
+            key = (o_harness, o_sid, str(target.get("harness") or "").lower(),
+                   anchor[0], str(anchor[1]), sid)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                if complete(o_harness, o_sid, target_harness=target.get("harness"),
+                            anchor=[anchor[0], str(anchor[1])], target_session_id=sid):
+                    filled += 1
+            except Exception:  # noqa: BLE001 - one entry never stops the pass
+                pass
+    return filled
+
+
 def _role_flagged(harness: str, session_id: str) -> bool:
     """The Fleet steward flag (`role_flag`): explicit self role or a same-repository
     target. Marker evidence alone (a foreign-repository watch) is communication."""
@@ -870,6 +954,7 @@ def _observe_role(harness: str, session_id: str) -> dict:
         # Native registry rows only (as `_holder_cwd` and `grant_steward`): no Herdr agent list. An entry a person's
         # /clear left on the target's old ID is that target's row, its state read by the ID it has now (12-09).
         rows = _role_rows(collector)
+        _complete_started_targets(harness, session_id, rows)
         resolved = collector.role_targets(harness, session_id, sessions=rows, include_native=True) or []
         unresolved_reader = getattr(collector, "unresolved_role_targets", None)
         unresolved = unresolved_reader(harness, session_id, sessions=rows) if callable(unresolved_reader) else []
@@ -1479,6 +1564,12 @@ def _due_pass(duty, store, observation, harness, session_id, now) -> None:
             store.update(duty["id"], observation={**observation, "reason": "human-wait-deferred"})
         return
     _THROTTLE.pop((duty["id"], "deferred"), None)
+    # Complete anchored `start` entries before the flag question: an id-less
+    # entry alone would otherwise read as no-targets and skip this pass.
+    collector = _collector()
+    if collector is not None:
+        with contextlib.suppress(Exception):  # an unreadable pass fills nothing
+            _complete_started_targets(harness, session_id, _role_rows(collector))
     if not _role_flagged(harness, session_id):
         # Evidence without the steward flag (only a foreign-repository target):
         # no notice and no model turn; the duty waits for a role or a release.

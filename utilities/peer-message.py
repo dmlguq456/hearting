@@ -6179,6 +6179,62 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     return result
 
 
+def complete_started_target(harness, session_id, *, target_harness, anchor, target_session_id):
+    """Fill ``session_id`` into the one id-less `start` entry anchored to ``anchor``.
+
+    A `start` written before the launched session's id was known records
+    ``start_process = [pid, tick]`` — the exact process it launched — instead.
+    When that process is proven live now with the same tick and its session id
+    is known (the steward check's one anchor pass), this completes the entry
+    in place under the grant lock: the entry keeps its record (ts, pane,
+    anchor) and is re-keyed under the id, exactly as a later grant with the id
+    would absorb it. No match, an ambiguous anchor, or an entry already
+    carrying an id writes nothing. Returns True when the marker was rewritten.
+    """
+    if not session_id or not target_session_id:
+        return False
+    if not (isinstance(anchor, (list, tuple)) and len(anchor) == 2
+            and isinstance(anchor[0], int) and str(anchor[1] or "")):
+        return False
+    anchor = [anchor[0], str(anchor[1])]
+    path = steward_marker_path(harness, session_id)
+    try:
+        with _steward_grant_lock():
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except Exception:
+                return False
+            if not isinstance(data, dict):
+                return False
+            targets = data.get("targets")
+            if not isinstance(targets, dict) or target_session_id in targets:
+                return False
+            matches = [key for key, entry in targets.items()
+                       if isinstance(entry, dict) and not entry.get("session_id")
+                       and str(entry.get("harness") or "").lower() == str(target_harness or "").lower()
+                       and isinstance(entry.get("start_process"), (list, tuple))
+                       and len(entry["start_process"]) == 2
+                       and entry["start_process"][0] == anchor[0]
+                       and str(entry["start_process"][1]) == anchor[1]]
+            if len(matches) != 1:
+                return False
+            entry = targets.pop(matches[0])
+            entry["session_id"] = target_session_id
+            targets[target_session_id] = entry
+            data["targets"] = targets
+            data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+            # destructive-ok: reason=atomic publish of the completed start entry (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
+            os.replace(tmp, path)
+    except Exception:  # noqa: BLE001 - an unreadable marker completes nothing
+        return False
+    return True
+
+
 def steward_evidence_targets(marker):
     """The target entries of ``marker`` that prove the steward role, oldest first.
 

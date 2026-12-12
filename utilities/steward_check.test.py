@@ -1971,64 +1971,130 @@ class StewardCheckClearedTargetTest(_NativeStewardWorld):
 
 
 class StewardCheckStartedNullSidTest(_NativeStewardWorld):
-    """12-11: a `start` entry written before the launched session's id was known
-    (session_id=null, pane recorded, name not the session's runtime name) joins
-    the session now sitting in that pane, so the check reads its state by its
-    real id instead of an unresolved unknown."""
+    """13-r2: a `start` entry written before the launched session's id was known
+    (session_id=null, pane recorded) keeps that shape on every read. Its start
+    anchor (`start_process = [pid, tick]`, the one process `start` launched)
+    completes it exactly once — in the steward-check pass, when that very
+    process is alive now with the same tick and its registry row names the
+    session id — filling `session_id` into the marker through the grant lock.
+    A reused pid (same pid, different tick), a missing anchor, or a registry
+    row whose start differs fills nothing: the entry stays an unresolved
+    unknown, and after the fill the ordinary session_id path reads it with no
+    further anchor work."""
 
     TARGET = "ddddbbbb-1111-4111-8111-000000000004"
     PANE = "w9:p9"
+    PID = 4194304
+    TICK = "1000"
 
-    def started_world(self):
+    def started_world(self, *, anchor="match", row_tick=None):
         env, ledger, _log = self.world("started", herdr_answers=False)
         root = self.tmp / "started"
         marker = ledger / "peer-steward" / "claude" / f"{self.HOLDER}.json"
         data = json.loads(marker.read_text())
-        data["targets"] = {"started": {
-            "harness": "claude", "session_id": None, "name": "started-name",
-            "pane": self.PANE, "server": "default", "kind": "start", "source": "start",
-            "ts": "2026-11-13T00:00:00Z"}}
+        target = {"harness": "claude", "session_id": None, "name": "started-name",
+                  "pane": self.PANE, "server": "default", "kind": "start", "source": "start",
+                  "ts": "2026-11-13T00:00:00Z"}
+        if anchor == "match":
+            target["start_process"] = [self.PID, self.TICK]
+        elif anchor == "reused":
+            target["start_process"] = [self.PID, "9999"]
+        data["targets"] = {"started": target}
         marker.write_text(json.dumps(data))
         for path in (root / "claude" / "sessions").glob("*.json"):
             path.unlink()
         for pid, sid, name in ((4194301, self.HOLDER, "steward"),
-                               (4194304, self.TARGET, "runtime-other")):
-            (root / "claude" / "sessions" / f"{pid}.json").write_text(json.dumps(
-                {"pid": pid, "sessionId": sid, "cwd": str(root / "repo"), "name": name}))
-        return env
+                               (self.PID, self.TARGET, "runtime-other")):
+            record = {"pid": pid, "sessionId": sid, "cwd": str(root / "repo"), "name": name}
+            if pid == self.PID:
+                record["procStart"] = row_tick or self.TICK
+            (root / "claude" / "sessions" / f"{pid}.json").write_text(json.dumps(record))
+        return env, marker
 
-    def test_a_started_target_without_an_id_joins_its_pane_session(self):
+    def live_disposition(self, pid, tick):
+        """The fake host: PID lives now, launched at TICK (its fake pid has no
+        real process to prove it from). An anchor naming another tick is a
+        different, reused process."""
+        return "live" if (pid, str(tick)) == (self.PID, self.TICK) else "dead"
+
+    def marker_target(self, marker):
+        return json.loads(marker.read_text())["targets"]
+
+    def test_the_anchor_process_match_fills_the_session_id_once(self):
         from fleet.collectors import steward
-        env = self.started_world()
-        repo = str(self.tmp / "started" / "repo")
-        target_sid, pane = self.TARGET, self.PANE
+        import dispatch_contract_process as proc
+        env, marker = self.started_world()
+        before = json.loads(marker.read_text())
+        seated_calls = []
+        real_seated = steward.Lineage.seated
 
-        class FakeLineage:
-            """The target process sits in the recorded pane now (its fake pid
-            has no real process to prove it from)."""
-
-            def windows(self):
-                return [window.key for window in steward._windows(pane, "default", "")]
-
-            def seated(self, harness):
-                if harness != "claude":
-                    return {}
-                return {key: {target_sid: (repo, 4194304)} for key in self.windows()}
-
-            def sits(self, harness, sid, pid):
-                keys = self.windows()
-                return keys[0] if keys else None
-
-            def summary(self, window):
-                return {}
+        def counting_seated(instance, harness):
+            seated_calls.append(harness)
+            return real_seated(instance, harness)
 
         with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(steward, "Lineage", FakeLineage):
-            unresolved = steward.unresolved_role_targets(HARNESS, self.HOLDER)
+                mock.patch.object(proc, "process_identity_disposition",
+                                  side_effect=self.live_disposition) as disposition, \
+                mock.patch.object(steward.Lineage, "seated", counting_seated):
             seen = SC._observe_role(HARNESS, self.HOLDER)
-        self.assertEqual(unresolved, [])
+            filled = marker.read_bytes()
+            # Second pass: the id is in, so no anchor proof and no ledger seat
+            # scan repeat.
+            disposition.reset_mock()
+            seated_calls.clear()
+            again = SC._observe_role(HARNESS, self.HOLDER)
+            unresolved = steward.unresolved_role_targets(HARNESS, self.HOLDER)
+        data = json.loads(filled)
+        self.assertEqual(data["generation"], before["generation"])
+        self.assertEqual(list(data["targets"]), [self.TARGET])
+        entry = data["targets"][self.TARGET]
+        self.assertEqual(entry["session_id"], self.TARGET)
+        self.assertEqual(entry["start_process"], [self.PID, self.TICK])
+        self.assertEqual(entry["ts"], "2026-11-13T00:00:00Z")
         self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]],
                          [(self.TARGET, None)])
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in again["targets"]],
+                         [(self.TARGET, None)])
+        self.assertEqual(unresolved, [])
+        disposition.assert_not_called()
+        self.assertEqual(seated_calls, [])
+
+    def test_a_reused_pid_with_a_different_tick_fills_nothing(self):
+        import dispatch_contract_process as proc
+        env, marker = self.started_world(anchor="reused")
+        before = marker.read_bytes()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(proc, "process_identity_disposition",
+                                  side_effect=self.live_disposition):
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]],
+                         [(None, True)])
+
+    def test_a_registry_row_with_a_different_start_fills_nothing(self):
+        import dispatch_contract_process as proc
+        env, marker = self.started_world(row_tick="7777")
+        before = marker.read_bytes()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(proc, "process_identity_disposition",
+                                  side_effect=self.live_disposition):
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]],
+                         [(None, True)])
+
+    def test_without_an_anchor_nothing_fills_and_no_proof_is_asked(self):
+        import dispatch_contract_process as proc
+        env, marker = self.started_world(anchor="none")
+        before = marker.read_bytes()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(proc, "process_identity_disposition",
+                                  side_effect=self.live_disposition) as disposition:
+            seen = SC._observe_role(HARNESS, self.HOLDER)
+        self.assertEqual(marker.read_bytes(), before)
+        disposition.assert_not_called()
+        self.assertEqual([(t["session_id"], t.get("unresolved")) for t in seen["targets"]],
+                         [(None, True)])
 
 
 class StewardCheckWorkerStartedRunnerTest(_NativeStewardWorld):

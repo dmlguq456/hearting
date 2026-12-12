@@ -1752,9 +1752,10 @@ def _mark_started(args, sid, mode):
     if args.kind == "codex" and not server.startswith("tmux:"):
         target["namespace"] = endpoint["socket"]
     if not sid and (pane := peer_address.started_pane_address(target, endpoint)):
-        # Anchor the launched process itself (any harness): a reader joining
-        # this id-less entry by its pane later can tell that process from a
-        # different session since put in the pane.
+        # Anchor the launched process itself (any harness): when that exact
+        # process is alive later with its session id known, the steward check
+        # completes this id-less entry from the anchor alone — never by
+        # guessing from whoever holds the pane then.
         with contextlib.suppress(OSError, ValueError):
             rows = peer_address.pane_sessions(pane, endpoint)
             if len(rows) == 1 and rows[0]["harness"] == args.kind:
