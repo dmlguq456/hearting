@@ -1337,20 +1337,48 @@ def _child_note(jobs: str, child, key: str = "note") -> str | None:
         return None
 
 
-def _child_blocker_line(jobs: str, child) -> str:
+def _is_blocked_owner_row(row) -> bool:
+    """The blocked_owner_followup gate, without its corrections sub-gate."""
+    meta = row.metadata
+    return (row.status == "done" and meta.get("worker_type") == "owner"
+            and meta.get("note") == "dead-worker-blocked")
+
+
+def _receipt_has_blocked_owner(jobs: str, children) -> bool:
+    """True when the receipt holds a done owner child that ended dead-worker-blocked.
+
+    A BLOCKED owner's notice body predates the blocker line and delivery
+    recovery matches already-sent bytes against completion_match_followups,
+    whose legacy variant omits that body; adding any blocker line would leave
+    no variant equal to what main delivered. The suppression is therefore
+    receipt-wide, not per child: a sibling's line in a mixed receipt (say a
+    BLOCKED frame next to the owner) would push the pre-line body out of the
+    current and ignore_answer variants just the same. Mirror
+    blocked_owner_followup's owner/note gate, without its corrections
+    sub-gate: answered or not, both pre-line bodies (the blocked-owner text
+    and the generic handle) must reproduce."""
+    if not jobs:
+        return False
+    for child in children or ():
+        try:
+            row = exact_attempt_row(Path(jobs), child["attempt_id"])
+        except (OSError, ValueError, KeyError, JoinContractError):
+            continue
+        if _is_blocked_owner_row(row):
+            return True
+    return False
+
+
+def _child_blocker_line(jobs: str, child, *, suppress: bool = False) -> str:
     """`Blocker reported by <attempt>: <why>`, the blocker line of a BLOCKED child's own final handoff, read
-    from its log as the next round's worker reads it and escaped/bounded like a PASS note; "" when none or unreadable."""
+    from its log as the next round's worker reads it and escaped/bounded like a PASS note; "" when none,
+    unreadable, or suppressed for the whole receipt (see _receipt_has_blocked_owner)."""
+    if suppress:
+        return ""
     try:
         row = exact_attempt_row(Path(jobs), child["attempt_id"])
         meta = row.metadata
-        # A BLOCKED owner's notice body predates this line and delivery recovery
-        # matches already-sent bytes against completion_match_followups, whose
-        # legacy variant omits that body; adding the line would leave no variant
-        # equal to what main delivered. Mirror blocked_owner_followup's owner/note
-        # gate, without its corrections sub-gate: answered or not, both pre-line
-        # bodies (the blocked-owner text and the generic handle) must reproduce.
-        if (row.status == "done" and meta.get("worker_type") == "owner"
-                and meta.get("note") == "dead-worker-blocked"):
+        if _is_blocked_owner_row(row):
             return ""
         view = (inspect_terminal_log(meta.get("log_file")) or {}) if readable_result(meta) == "BLOCKED" else {}
         blocker = str(view.get("blocker") or "").strip()
@@ -1597,13 +1625,14 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
         return _completion_work_followup(receipt, jobs=jobs, legacy=True)  # exact shipped body for replay matching
     lines = []
     refused = False
+    suppress_blocker_lines = _receipt_has_blocked_owner(jobs, receipt.get("children"))
     for child in receipt.get("children") or ():
         # The receipt keeps its delivery identity; the closed row holds the kind.
         if child.get("required_action") == "inspect-done-failure" and jobs:
             if kind := provider_failure_kind(_child_note(jobs, child, "provider_failure_kind")):
                 lines.append(f"Provider failure for {child['attempt_id']} was {kind}.")
                 refused = refused or content_refusal(kind)
-            elif blocker := _child_blocker_line(jobs, child):
+            elif blocker := _child_blocker_line(jobs, child, suppress=suppress_blocker_lines):
                 lines.append(blocker)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)

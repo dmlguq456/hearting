@@ -6741,6 +6741,68 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         self.assertIn(answered_current, answered_variants)
         self.assertIn(delivered, answered_variants)
 
+    def test_mixed_blocked_owner_receipt_delivered_body_stays_a_match_variant(self):
+        # The suppression above is per child: a sibling BLOCKED frame in the
+        # same receipt still contributes its blocker line. The legacy variant
+        # omits the blocked-owner body and the current/ignore_answer variants
+        # prepend the sibling's line, so the body main delivered before the
+        # blocker line existed matches no variant (duplicate injection, an
+        # ACKed queue entry never reclaimed). The suppression must therefore
+        # be receipt-wide: one dead-worker-blocked owner suppresses every
+        # child's blocker line in every variant, answered or not.
+        from route_identity import route_hash, route_id_from_hash
+
+        root = self.path.parent
+        reports = root / "reports"
+        reports.mkdir(exist_ok=True)
+        report = reports / "owner-report.md"
+        report.write_text("The person must choose the policy.\n")
+        log = root / "owner.jsonl"
+        log.write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+            "text": f"artifact: {report}\nverdict: BLOCKED\nblocker: Choose the policy."}}) + "\n"
+            + json.dumps({"type": "turn.completed"}) + "\n")
+        owner_receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked",
+                                              artifact_root=str(reports), log_file=str(log))
+        frame_route = {"work_request": {"text": "frame task", "owner_harness": "codex"}}
+        frame_route["route_hash"] = route_hash(frame_route)
+        frame_route["route_id"] = route_id_from_hash(frame_route["route_hash"])
+        frame_path = root / "frame-route.json"
+        frame_path.write_text(json.dumps(frame_route))
+        frame_report = reports / "frame-report.md"
+        frame_report.write_text("The frame policy is missing.\n")
+        frame_log = root / "frame.jsonl"
+        frame_log.write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+            "text": f"artifact: {frame_report}\nverdict: BLOCKED\nblocker: Frame policy missing."}}) + "\n"
+            + json.dumps({"type": "turn.completed"}) + "\n")
+        frame_aid = unique_attempt_id("att-frame")
+        with self.jobs.open("a", encoding="utf-8") as handle:
+            handle.write(row("done", frame_aid, "parent", "task", "dead-worker-blocked",
+                process_metadata={
+                    "dispatch_depth": "1", "worker_type": "frame", "route_file": str(frame_path),
+                    "route_id": frame_route["route_id"], "route_hash": frame_route["route_hash"],
+                    "launch_started": "1", "failure_class": "blocked",
+                    "artifact_root": str(reports), "log_file": str(frame_log),
+                }))
+        receipt = {"job_registry": str(self.jobs), "children": [
+            owner_receipt["children"][0],
+            {"attempt_id": frame_aid, "required_action": "inspect-done-failure"},
+        ]}
+        # The pre-blocker-line body (base 325616be6 rendered no blocker line,
+        # and _completion_work_followup is unchanged since): the blocked-owner
+        # text followed by the frame sibling's generic handle.
+        delivered = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
+        self.assertNotIn("Blocker reported by", delivered)
+        self.assertIn("ended BLOCKED", delivered)
+        variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        self.assertIn(delivered, variants)
+        self.assertNotIn("Blocker reported by", "\n".join(variants))
+        # Answered (a correction is retained): the delivered body must still
+        # match, through the ignore_answer variant, both with and without it.
+        with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
+            answered_variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        self.assertIn(delivered, answered_variants)
+        self.assertNotIn("Blocker reported by", "\n".join(answered_variants))
+
     def test_runtime_exit_and_capacity_notices_keep_the_original_start_text(self):
         from parent_next_directive import resume_command
         expected = (
