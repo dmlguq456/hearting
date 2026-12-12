@@ -1802,36 +1802,112 @@ def _preference_address(con, scope, cwd_origin, source, fallback):
     return (rows[0][0] if rows else fallback), sum(1 for row in rows if row[1] == "active") > 1
 
 
-def merged_into(con, ids):
-    """``{id: (target, last_state)}`` for records an effective ``merge`` took out of the table: where
-    they went, and their last state from the operation log (the merge names each source's heads),
-    so a reader can still say what became of them. Read-only; unknown ids are left out."""
+def _merge_rows(con, ids):
+    """``{id: (target, merge_op, last_state)}`` for the applied, unrestored ``merge`` that took each
+    record out of the table (``last_state``: the merge's single head for it, else None). Applied is
+    ``local`` (this store's own, not yet folded) or ``folded``; a blocked merge took nothing."""
     out = {}
     ids = list(ids)
     if not ids:
         return out
+    rows = con.execute(
+        "SELECT g.record_id, g.destructive_op_id, o.payload_bytes FROM sync_graveyard g JOIN sync_objects o "
+        "ON o.op_id=g.destructive_op_id JOIN sync_applied a ON a.op_id=g.destructive_op_id "
+        "WHERE a.result IN ('local','folded') AND g.restored_by IS NULL "
+        f"AND g.record_id IN ({','.join('?' * len(ids))}) ORDER BY g.recorded_at, g.destructive_op_id",
+        ids).fetchall()
+    latest = {rid: (op_id, raw) for rid, op_id, raw in rows}   # a later deletion, not the merge, is what holds
+    for rid, (op_id, raw) in latest.items():
+        payload = protocol_v2.canonical_loads(bytes(raw))
+        if payload.get("kind") != "merge":
+            continue
+        edge = next((m.get("edge") for m in payload["mutations"] if m.get("record_id") == rid), None)
+        heads = next((f["heads"] for f in payload.get("frontiers") or () if f.get("record_id") == rid), [])
+        last = None
+        if len(heads) == 1:
+            head = con.execute("SELECT payload_bytes FROM sync_objects WHERE op_id=?", heads).fetchone()
+            if head:
+                last = next((m.get("post_state") for m in protocol_v2.canonical_loads(bytes(head[0]))["mutations"]
+                             if m.get("record_id") == rid), None)
+        if edge:
+            out[rid] = (edge["target"], op_id, last)
+    return out
+
+
+def merged_into(con, ids):
+    """``{id: (target, last_state)}`` for records an applied ``merge`` took out of the table: where
+    they went, and their last state from the operation log (the merge names each source's heads),
+    so a reader can still say what became of them. Read-only; unknown ids are left out."""
     try:
-        rows = con.execute(
-            "SELECT g.record_id, o.payload_bytes FROM sync_graveyard g JOIN sync_objects o "
-            f"ON o.op_id=g.destructive_op_id WHERE g.effective=1 AND g.record_id IN ({','.join('?' * len(ids))})",
-            ids).fetchall()
-        for rid, raw in rows:
-            payload = protocol_v2.canonical_loads(bytes(raw))
-            if payload.get("kind") != "merge":
-                continue
-            edge = next((m.get("edge") for m in payload["mutations"] if m.get("record_id") == rid), None)
-            heads = next((f["heads"] for f in payload.get("frontiers") or () if f.get("record_id") == rid), [])
-            last = None
-            if len(heads) == 1:
-                head = con.execute("SELECT payload_bytes FROM sync_objects WHERE op_id=?", heads).fetchone()
-                if head:
-                    last = next((m.get("post_state") for m in protocol_v2.canonical_loads(bytes(head[0]))["mutations"]
-                                 if m.get("record_id") == rid), None)
-            if edge:
-                out[rid] = (edge["target"], last)
+        return {rid: (target, last) for rid, (target, _op, last) in _merge_rows(con, ids).items()}
     except (sqlite3.Error, ValueError, TypeError, KeyError):
         return {}
-    return out
+
+
+def _state_visible(state, all_projects=False):
+    """``_visibility_clause`` for a record state that is not a row: never flagged, and the current
+    project or global unless ``all_projects`` lifts that fence."""
+    if not isinstance(state, dict) or state.get("injection_flag") not in (0, None, False):
+        return False
+    return bool(all_projects or state.get("scope") == "global"
+                or state.get("cwd_origin") == project_key(Path.cwd()))
+
+
+def merge_trail(con, rid, *, all_projects=False):
+    """What became of a record a ``merge`` took out of the table, read-only, within the reader's fences.
+
+    None when ``rid`` is still a row or no effective merge took it. Otherwise ``{"visible": False}`` when
+    its own last state is flagged or outside the fence (nothing more is said), else ``{"visible": True,
+    "chain": [(id, status), ...], "prior": state|None}``: ``chain`` starts at the record it was merged
+    into and follows later merges to where it is now (``status`` is the row's status, ``merged``,
+    ``gone``, or ``hidden`` with no id for a record outside the fence); ``prior`` is its state when it
+    was merged, only when the operation log reproduces exactly what that merge recorded."""
+    try:
+        if con.execute("SELECT 1 FROM records WHERE id=?", (rid,)).fetchone():
+            return None
+        first = _merge_rows(con, [rid]).get(rid)
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
+    if first is None:
+        return None
+    target, op_id, last = first
+    prior = None
+    try:
+        causal = _v2_restore_candidate(con, rid)
+        if causal and causal[0] is not None and causal[1] == op_id:
+            prior = causal[0]
+    except (sync_v2.SyncInvariantError, sqlite3.Error, ValueError, TypeError, KeyError):
+        prior = None
+    if not _state_visible(prior or last, all_projects):
+        return {"visible": False}
+    chain, seen = [], {rid}
+    while True:
+        row = con.execute("SELECT status, injection_flag, scope, cwd_origin FROM records WHERE id=?",
+                          (target,)).fetchone()
+        hop = None
+        if row:
+            status, state = row[0], dict(zip(("injection_flag", "scope", "cwd_origin"), row[1:]))
+        else:
+            try:
+                hop = _merge_rows(con, [target]).get(target)
+            except (sqlite3.Error, ValueError, TypeError, KeyError):
+                hop = None
+            status, state = ("merged", hop[2]) if hop else ("gone", None)
+            if hop is None:
+                try:
+                    gone = _v2_restore_candidate(con, target)
+                    state = gone[0] if gone else None
+                except (sync_v2.SyncInvariantError, sqlite3.Error, ValueError, TypeError, KeyError):
+                    state = None
+        if not _state_visible(state, all_projects):
+            chain.append((None, "hidden"))
+            break
+        chain.append((target, status))
+        if hop is None or hop[0] in seen:
+            break
+        seen.add(target)
+        target = hop[0]
+    return {"visible": True, "chain": chain, "prior": prior}
 
 
 def has_sync_conflicts(con):
@@ -4049,8 +4125,59 @@ def _visible_record(con, rid, all_projects=False, include_superseded=False):
         [rid, *params]).fetchone()
 
 
+_SHOW_FIELDS = ("tier", "scope", "type", "cwd_origin", "created", "updated", "expires",
+                "source", "tags", "links", "strength", "last_accessed", "delivery_state",
+                "headline", "aliases", "entities", "topics", "artifact_refs", "status",
+                "canonical_id", "superseded_by", "capsule_version")
+
+
+def _print_fields(meta, skip=()):
+    for key in _SHOW_FIELDS:
+        value = meta.get(key)
+        if key not in skip and value not in (None, "", []):
+            print(f"{key}: {json.dumps(value, ensure_ascii=False) if isinstance(value, list) else value}")
+
+
+def _show_merged(rid, trail, *, all_projects, include_superseded):
+    """A merged ID's earlier record: by default only where it went and how to read it (historical
+    bodies stay behind ``--include-superseded``); with it, the body the merge took, never the body
+    the kept record has now. Touches, restores, and consumes nothing."""
+    def place(entry):
+        target, status = entry
+        if target is None:
+            return "a record that is not visible here"
+        note = {"active": "", "merged": "", "gone": " (no longer in memory)"}.get(status, f" ({status})")
+        return target + note
+
+    chain, prior = trail["chain"], trail["prior"]
+    if not include_superseded:
+        where = place(chain[0])
+        if len(chain) > 1:
+            where += ", which is now part of " + place(chain[-1])
+        if prior is None:
+            print(f"[show] {rid} was merged into {where}; its body from before the merge cannot be "
+                  "confirmed from the operation log")
+        else:
+            print(f"[show] {rid} was merged into {where}; its body from before the merge: "
+                  f"mem show {rid} --include-superseded{' --all' if all_projects else ''}")
+        return False
+    print(f"# {rid}")
+    print("status: merged")
+    print(f"merged_into: {place(chain[0])}")
+    if len(chain) > 1:
+        print(f"current_id: {place(chain[-1])}")
+    if prior is None:
+        print("[show] its body from before the merge cannot be confirmed from the operation log")
+        return True
+    _print_fields(prior, skip=("status", "canonical_id", "superseded_by"))
+    body = prior.get("body") or ""
+    print("\n" + body, end="" if body.endswith("\n") else "\n")
+    return True
+
+
 def show_record(rid, all_projects=False, include_superseded=False, gate_id=None, *, touch=True):
-    """Print one visible record in full. Reading never consumes a pending delivery."""
+    """Print one visible record in full. Reading never consumes a pending delivery. An ID a merge took
+    out of the table is described by ``_show_merged`` under the same fences."""
     if not DB.exists():
         print(f"[show] visible record not found: {rid}")
         return False
@@ -4059,6 +4186,10 @@ def show_record(rid, all_projects=False, include_superseded=False, gate_id=None,
         row = _visible_record(con, rid, all_projects=all_projects,
                               include_superseded=include_superseded)
         if row is None:
+            trail = merge_trail(con, rid, all_projects=all_projects)
+            if trail and trail["visible"]:
+                return _show_merged(rid, trail, all_projects=all_projects,
+                                    include_superseded=include_superseded)
             print(f"[show] visible record not found: {rid}")
             return False
         meta, body = _row_to_meta(row)
@@ -4069,13 +4200,7 @@ def show_record(rid, all_projects=False, include_superseded=False, gate_id=None,
     finally:
         con.close()
     print(f"# {meta['id']}")
-    for key in ("tier", "scope", "type", "cwd_origin", "created", "updated", "expires",
-                "source", "tags", "links", "strength", "last_accessed", "delivery_state",
-                "headline", "aliases", "entities", "topics", "artifact_refs", "status",
-                "canonical_id", "superseded_by", "capsule_version"):
-        value = meta.get(key)
-        if value not in (None, "", []):
-            print(f"{key}: {json.dumps(value, ensure_ascii=False) if isinstance(value, list) else value}")
+    _print_fields(meta)
     print("\n" + body, end="" if body.endswith("\n") else "\n")
     if touch:
         _append_recall_event({

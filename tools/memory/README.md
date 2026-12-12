@@ -69,7 +69,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `recall-gate --decision recall\|skip --reason … [--query …]` | Record the work-start opportunity decision without raw prompts; recall executes immediately. Applied outcomes require `--gate-id` and at least one `--record-id`; miss has no record ID. |
 | `recall "<query>" [--topic] [--include-superseded] …` | Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. |
 | `topics [topic] [--include-superseded]` | List normalized topics or visible records for one exact topic. |
-| `show <id> [--all] [--include-superseded]` | Show one visible record with capsule, temporal metadata, and full body. |
+| `show <id> [--all] [--include-superseded]` | Show one visible record with capsule, temporal metadata, and full body. An ID a merge took out of the table prints where it went and the command for its earlier body; `--include-superseded` prints that body as merged, with `merged_into` (and `current_id` after a later merge). |
 | `consume <id>` | Move a pending handoff/thread to consumed. Retrieval and injection never consume records implicitly. |
 | `restore <id>` | Restore one record from the graveyard while preserving action/canonical metadata. |
 | `history <id> [--show N \| --restore N]` | A `--source` write with a different body replaces the record's body in place (same ID); the replaced body, headline, tags and metadata are kept in the local, append-only `<STORE>/source-history.jsonl` (mode 0600, not part of the dump or the exchange; rotated to `source-history.<timestamp>.jsonl` past 1 MiB, never trimmed). `history <id>` lists them newest first, `--show N` prints one, `--restore N` writes it back — that write keeps the body it displaces, so the change can be undone the same way. A repeated identical body keeps nothing. Only global records and the current project's own are visible. |
@@ -393,7 +393,13 @@ what an earlier worker was given. `mem resolve <id> [words] --parents
 operation log. Every replica applies it whole or not at all: a concurrent change to any of the
 addresses elsewhere (a pending write, say) holds back both the retirements and the new words as
 D-63 `blocked-concurrency`, and the split stays listed until it is settled again. A pending record
-must be consumed first. `preference-said:<UTC time>` records when the user said the kept words. A
+must be consumed first. A merged address an earlier task named stays readable without coming back:
+`mem show <old id>` says which ID it was merged into (and, after a later merge, which ID holds it
+now) and how to read its body, and `mem show <old id> --include-superseded` prints the body and
+fields it had when merged, never the kept record's later words, under the same fences as any
+record (a flagged record, or one outside the project without `--all`, is not found, and a hidden
+record's ID is not named). A body the operation log cannot reproduce exactly as the merge recorded
+it is not shown; only the merge is. Reading writes, restores and consumes nothing. `preference-said:<UTC time>` records when the user said the kept words. A
 manual write is said now and replaces the body (`mem history <id>` keeps the old body, tags and
 links in the store that replaced it). Session tidy writes only words quoted from its own input,
 timed by the transcript row that holds them (the input's `said` list; an answer's `answered_at`;
