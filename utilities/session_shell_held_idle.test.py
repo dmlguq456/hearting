@@ -5,7 +5,9 @@ that cannot put a character into an empty composer (a lone Esc, Left, Home and p
 a focus report, the terminal's own replies) leave no repaint behind them, so a reading that waited for one
 waited for the next prompt. Once they have been quiet for two seconds (host.cjs ``KEY_QUIET_MS``),
 an idle reading of the screen with an empty composer settles them and a waiting message goes in,
-once. A Claude window whose turn ended while a background shell still runs (its session record says
+once. On OpenCode a mouse report taken after the last submitted turn is the exception: a click can
+take its focus to a dialog or terminal pane the empty composer cannot show, so it waits for the next
+submitted turn, while terminal replies still settle. A Claude window whose turn ended while a background shell still runs (its session record says
 ``shell``) is idle for delivery as well. Nothing the person is doing is typed into: a draft (also
 one Up brought back), an unfinished paste, an open menu and a key that may have typed something the
 native has not painted yet keep the message waiting; so do Up, Down, Right and End, which can bring
@@ -64,9 +66,9 @@ class _Delivery:
             time.sleep(0.05)
         self.pressed_at = time.monotonic()
 
-    def takes_it(self, rig, body, *, after_quiet=True):
-        ref = self.send("claude", body)
-        results = self.deliver("claude", ref, passes=14)
+    def takes_it(self, rig, body, *, after_quiet=True, harness="claude"):
+        ref = self.send(harness, body)
+        results = self.deliver(harness, ref, passes=14)
         self.assertTrue(results[-1].get("ok"), [result.get("reason") for result in results])
         if after_quiet:
             # Taken at a pass that came once the keys had been quiet; every pass before it waited.
@@ -76,7 +78,7 @@ class _Delivery:
         rig.wait(lambda: self.pending_state(ref) == "received", "the native's own receiver never recorded it")
         # Taken once: a later pass finds it already received and sends nothing.
         count = len(rig.prompts())
-        self.assertFalse(self.deliver("claude", ref, passes=1)[-1].get("ok"))
+        self.assertFalse(self.deliver(harness, ref, passes=1)[-1].get("ok"))
         self.assertEqual(len(rig.prompts()), count)
         return ref
 
@@ -230,12 +232,55 @@ class QuietBytesDeliveryTest(_Delivery, AnswerReachesIdleShellTest):
         rig.wait(lambda: steward._codex_shell_start_gate(rig.current_binding()),
                  "the Codex window's idle, empty composer never opened its start gate")
 
-    def test_opencode_keeps_a_message_for_the_next_prompt_after_a_lone_esc(self):
-        # OpenCode's composer reads empty while a dialog or its terminal pane has the focus, so keys
-        # without a turn wait for the next submitted turn there (unchanged).
+    def test_opencode_takes_a_message_after_a_lone_esc(self):
+        # A lone Esc typed nothing: on OpenCode it settles like the other harnesses once the keys
+        # have been quiet and the readiness reading rechecks an empty composer. Keys that may have
+        # typed (Right, End below) still wait for the next submitted turn there.
         rig = ShellRig(self, ENTRY, "opencode-esc", "opencode").start()
         self.press(rig, "\x1b")
-        self.keeps_it(rig, "PEER-OPENCODE-AFTER-ESC", harness="opencode")
+        self.takes_it(rig, "PEER-OPENCODE-AFTER-ESC", harness="opencode")
+
+    def test_opencode_keeps_a_message_after_a_click(self):
+        # Regression (안 A, corrected): a click after the last submitted turn typed nothing, but it
+        # can move OpenCode's focus to a dialog or terminal pane its empty composer cannot show, so
+        # the window stays unsettled until the next submitted turn and no peer text goes in.
+        rig = ShellRig(self, ENTRY, "opencode-click", "opencode", env={"ARI_NATIVE_MOUSE": "1"}).start()
+        self.press(rig, CLICK)
+        self.keeps_it(rig, "PEER-OPENCODE-AFTER-CLICK", harness="opencode")
+        self.assertEqual(rig.status().get("hold"), "unsettled")
+        self.assertEqual(rig.prompts(), [])
+
+    def test_opencode_keeps_a_message_after_a_click_into_the_model_dialog(self):
+        # The click opens the real OpenCode 2.0.32 model dialog (fixtures/opencode-2.0.32-dialogs,
+        # models-120x50.txt): its composer below still reads empty, so the screen alone would read
+        # ready, yet the peer text must not go in while the dialog has the focus.
+        rig = ShellRig(self, ENTRY, "opencode-click-dialog", "opencode",
+                       env={"ARI_NATIVE_MOUSE": "1", "ARI_NATIVE_CLICK_DIALOG": "1",
+                            "ARI_DIALOG_SCREEN": "models-120x50.txt"},
+                       size=(56, 150)).start()
+        self.press(rig, CLICK)
+        rig.wait(lambda: "Select model" in rig.screen() and "Search" in rig.screen(),
+                 "the real dialog never painted")
+        ref = self.keeps_it(rig, "PEER-OPENCODE-AFTER-DIALOG-CLICK", harness="opencode")
+        self.assertEqual(rig.prompts(), [])
+        self.assertEqual(rig.local_commands(), [])
+        self.assertEqual(rig.status().get("hold"), "unsettled")
+        self.assertIn("Select model", rig.screen())
+        self.assertEqual(self.pending_state(ref), "pending")
+
+    def test_opencode_takes_a_message_after_terminal_replies(self):
+        # Terminal replies (a cursor report, a DA reply, an OSC reply) cannot move OpenCode's
+        # focus, so after them alone the window still settles once quiet.
+        rig = ShellRig(self, ENTRY, "opencode-replies", "opencode").start()
+        self.press(rig, REPLIES)
+        self.takes_it(rig, "PEER-OPENCODE-AFTER-REPLIES", harness="opencode")
+
+    def test_opencode_keeps_a_message_after_right_and_end(self):
+        # Regression (안 A): Right and End count as typed (they can bring text into the composer),
+        # so an OpenCode window stays unsettled after them until its next submitted turn.
+        rig = ShellRig(self, ENTRY, "opencode-right-end", "opencode").start()
+        self.press(rig, "\x1b[C", "\x1b[F")
+        self.keeps_it(rig, "PEER-OPENCODE-AFTER-RIGHT-END", harness="opencode")
 
 
 class HeldReasonTest(_Delivery, AnswerReachesIdleShellTest):
@@ -328,9 +373,9 @@ class QuietKeyReadingTest(unittest.TestCase):
 const fs=require('node:fs'),vm=require('node:vm'),a=require('node:assert/strict');
 const text=fs.readFileSync(process.argv[1],'utf8');
 const piece=name=>{const begin=text.search(new RegExp('^(?:async )?function '+name+'\\(','m'));return text.slice(begin,text.indexOf('\n}',begin)+2);};
-const code=text.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+piece('refreshReadiness')+'\n'+piece('observeInput');
+const code=text.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(text.match(/^const MOUSE_KEY=.*;$/m)||[''])[0]+'\n'+piece('refreshReadiness')+'\n'+piece('observeInput');
 function make(harness='claude'){
-  const s={Buffer,now:0,epoch:0,nativeEpoch:0,lastEnter:-1,submitted:-1,typed:0,empty:true,keyTail:'',paste:false,relay:false,
+  const s={Buffer,now:0,epoch:0,nativeEpoch:0,lastEnter:-1,submitted:-1,typed:0,moused:0,empty:true,keyTail:'',paste:false,relay:false,
     currentDelivery:null,sid:'sid',sequence:0,selection:0,screenRevision:0,keyRevision:-1,keyAt:0,state:'idle',harness,
     KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},asked:0,screenSnapshot:()=>[],queueDisplay:()=>{},queueProjection:()=>{}};
   s.performance={now:()=>s.now};s.source=async()=>{s.asked++;return {ok:true,ready:true};};
@@ -362,7 +407,24 @@ const after=async(keys,{harness,paint=false}={})=>{
     const p=await after(keys,{paint:true});a.equal(p.late,true,JSON.stringify(keys)+' a repaint after it and the quiet time');
   }
   const paste=await after(['\x1b[200~half']);a.equal(paste.late,false,'an unfinished paste');a.equal(paste.s.asked,0);
-  const opencode=await after(['\x1b'],{harness:'opencode',paint:true});a.equal(opencode.late,false,'OpenCode waits for its next turn');
+  const ocClick=await after(['\x1b[<0;6;3M\x1b[<0;6;3m'],{harness:'opencode'});
+  a.equal(ocClick.early,false,'OpenCode click within the quiet time');
+  a.equal(ocClick.late,false,'OpenCode click-only stays unsettled once quiet');
+  a.equal(ocClick.s.lastHold,'unsettled');
+  a.equal(ocClick.s.submitted!==ocClick.s.nativeEpoch,true,'OpenCode click does not settle the frontier');
+  const ocClickPaint=await after(['\x1b[<0;6;3M\x1b[<0;6;3m'],{harness:'opencode',paint:true});
+  a.equal(ocClickPaint.late,false,'OpenCode click stays unsettled even painted');
+  a.equal(ocClickPaint.s.lastHold,'unsettled');
+  ocClick.s.submitted=ocClick.s.nativeEpoch;await ocClick.s.refreshReadiness();
+  a.equal(ocClick.s.empty,true,'the next submitted frontier clears the click exclusion');
+  const ocReplies=await after(['\x1b[24;80R\x1b[?62;22c\x1b]11;rgb:0000/0000/0000\x1b\\'],{harness:'opencode'});
+  a.equal(ocReplies.early,false,'OpenCode terminal replies within the quiet time');
+  a.equal(ocReplies.late,true,'OpenCode terminal replies only settle once quiet');
+  a.equal(ocReplies.s.submitted,ocReplies.s.nativeEpoch);
+  for(const keys of [['\x1b[C'],['\x1b[F']]){
+    const r=await after(keys,{harness:'opencode'});a.equal(r.late,false,JSON.stringify(keys)+' OpenCode typed stays unsettled');a.equal(r.s.lastHold,'unsettled');
+    const p=await after(keys,{harness:'opencode',paint:true});a.equal(p.late,false,JSON.stringify(keys)+' OpenCode typed stays unsettled even painted');a.equal(p.s.lastHold,'unsettled');
+  }
   const split=make();split.observeInput(Buffer.from('\x1b]11;x\x1b[200~'));a.equal(split.paste,true,'a paste starting inside a reply is a paste');
   const enter=make();enter.observeInput(Buffer.from('\x1b]hello\r'));a.equal(enter.lastEnter,enter.nativeEpoch,'an Enter ends an unfinished reply');
   const focus=make();focus.observeInput(Buffer.from('\x1b[I'));a.equal(focus.keyAt,0,'a focus report restarts no quiet time');

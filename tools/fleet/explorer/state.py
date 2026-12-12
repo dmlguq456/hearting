@@ -551,7 +551,15 @@ def question_free_text_supported(detail, question_id):
 
 def question_multiple_select(detail, question_id):
     question = next((item for item in question_items(detail) if item["id"] == question_id), None)
-    if question is None or detail.get("harness") != "opencode":
+    if question is None:
+        return False
+    # 12-11 (the person: "복수선택 옵션도 가능하게"): a registered question where several may be chosen toggles its
+    # choices (●/○) as an OpenCode multiselect does, with no bound on how many; a note may go beside them.
+    native = detail.get("native_ref")
+    if (isinstance(native, Mapping) and native.get("transport") == "hearting-message-answer"
+            and question.get("multi") is True and question.get("choices")):
+        return True
+    if detail.get("harness") != "opencode":
         return False
     if question.get("field_type") != "multiselect":
         return False
@@ -975,7 +983,8 @@ def _question_text_draft(overlay, question_id=None):
         if question and (question_multiple_select(overlay.get("detail"), question_id)
                          or _question_uses_workflow_transport(overlay.get("detail"))):
             allowed = {_question_choice_value(c) for c in question.get("choices", ())} | set(question.get("option_values", ()))
-            if _question_uses_workflow_transport(overlay.get("detail")) and len(values) > 1:
+            if (_question_uses_workflow_transport(overlay.get("detail")) and len(values) > 1
+                    and not question_multiple_select(overlay.get("detail"), question_id)):
                 return str(values[-1])
             return str(next((value for value in values if value not in allowed), ""))
     return str(values[0]) if values else ""
@@ -1035,7 +1044,7 @@ def _question_set_answer(state, question_id, answer):
         choices = question.get("choices", question.get("options")) or ()
         allowed = {_question_choice_value(choice) for choice in choices} | set(question.get("option_values", ()))
         values = [] if mark == (-1, False) else [value for value in existing if value in allowed]
-        if _question_uses_workflow_transport(detail):
+        if _question_uses_workflow_transport(detail) and not question_multiple_select(detail, question_id):
             values = values[:1]
         maximum = question.get("max_items")
         if answer and type(maximum) is int and len(values) >= maximum:

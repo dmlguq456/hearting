@@ -4873,6 +4873,10 @@ def cmd_status(args):
               f"next={payload['next_stage'] or '-'}")
         for line in payload["next_steps"].values():
             print(f"next step  {line}")
+        if (owner.get("liveness") == "live"
+                and owner.get("registry_status") in {"open", "running"}
+                and owner.get("current_stage") in payload["next_steps"]):
+            print("note       owner is live — the owner closes its own stage")
         print(f"terminal   {terminal_nodes} gates="
               f"{ {k: v['passed'] for k, v in gates.items()} }")
         for child in payload["resource_children"]:

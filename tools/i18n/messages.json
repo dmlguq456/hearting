@@ -1762,6 +1762,22 @@
    "en": "more · focus and PgUp/PgDn to read",
    "ko": "더 있음 · 포커스 후 PgUp/PgDn 읽기"
   },
+  "fleet.session_block.multi": {
+   "en": "several",
+   "ko": "여러 개"
+  },
+  "fleet.session_block.multi_brief": {
+   "en": "several · of {count}",
+   "ko": "여러 개 · {count}개 중"
+  },
+  "fleet.session_block.multi_choose": {
+   "en": "Space/1-9 toggle · Enter send · ↑↓ move · type a note",
+   "ko": "Space·숫자 켜고 끄기 · Enter 보내기 · ↑↓ 옮기기 · 글자로 메모"
+  },
+  "fleet.session_block.multi_choose_on": {
+   "en": "Space/1-9 toggle · Enter send {count} · ↑↓ move · type a note",
+   "ko": "Space·숫자 켜고 끄기 · Enter {count}개 보내기 · ↑↓ 옮기기 · 글자로 메모"
+  },
   "fleet.session_block.narrow_navigate_write": {
    "en": "Tab next · Esc back",
    "ko": "Tab 다음 · Esc 뒤로"
@@ -2414,6 +2430,22 @@
    "en": "answer {state}",
    "ko": "답 {state}"
   },
+  "fleet.session_panel.resources_in_use": {
+   "en": "in use",
+   "ko": "쓰는 중"
+  },
+  "fleet.session_panel.resources_unreachable": {
+   "en": "unreachable",
+   "ko": "연결 못 함"
+  },
+  "fleet.session_panel.resources_unread": {
+   "en": "unreadable",
+   "ko": "읽기 못 함"
+  },
+  "fleet.session_panel.resources_unread_driver": {
+   "en": "unreadable (driver)",
+   "ko": "읽기 못 함(드라이버)"
+  },
   "fleet.session_panel.results": {
    "en": "Results & connected work",
    "ko": "결과 · 연결된 일"
@@ -3062,41 +3094,69 @@
    "en": "awaiting delivery",
    "ko": "전달 대기"
   },
+  "peer.steward_panel.count": {
+   "en": "{count} session(s)",
+   "ko": "세션 {count}개"
+  },
+  "peer.steward_panel.held": {
+   "en": "The sessions this session supervises now: {targets}.",
+   "ko": "지금 이 세션이 감독하는 세션: {targets}."
+  },
+  "peer.steward_panel.held_none": {
+   "en": "This session supervises no session now.",
+   "ko": "지금 이 세션이 감독하는 세션은 없습니다."
+  },
   "peer.steward_panel.let_go": {
-   "en": "let go of {targets}",
-   "ko": "내려놓음 {targets}"
+   "en": "This session no longer supervises {targets}.",
+   "ko": "이 세션은 이제 감독하지 않습니다: {targets}."
+  },
+  "peer.steward_panel.more": {
+   "en": "{shown} and {count} more",
+   "ko": "{shown} 외 {count}개"
+  },
+  "peer.steward_panel.next": {
+   "en": "Next: run `peer-steward steward check` once now, read the state of the sessions this session supervises, and send each the instruction it needs.",
+   "ko": "다음: 지금 `peer-steward steward check`를 한 번 돌려 맡은 세션의 상태를 보고, 세션마다 필요한 지시를 보내세요."
   },
   "peer.steward_panel.off": {
-   "en": "supervision off",
-   "ko": "감독 끔"
+   "en": "This session is no longer a steward.",
+   "ko": "이 세션은 이제 감독이 아닙니다."
   },
   "peer.steward_panel.on": {
-   "en": "supervision on",
-   "ko": "감독 켬"
+   "en": "This session is a steward now.",
+   "ko": "이 세션은 이제 감독입니다."
   },
   "peer.steward_panel.steward": {
-   "en": "[Supervision] Changed in the panel: {changes}.",
-   "ko": "[감독 지정] 패널에서 감독을 바꿨습니다: {changes}."
+   "en": "The person changed, in the panel, which sessions this session ({me}) supervises. {changes}",
+   "ko": "사람이 패널에서 이 세션({me})이 감독하는 세션을 바꿨습니다. {changes}"
+  },
+  "peer.steward_panel.subject": {
+   "en": "Supervision",
+   "ko": "감독 지정"
   },
   "peer.steward_panel.taken_over": {
-   "en": "[Supervision] Session {steward} took over {targets} in the panel: {steward} supervises {targets} now.",
-   "ko": "[감독 지정] {steward} 세션이 패널에서 {targets}을(를) 넘겨받았습니다. 이제 {targets}은(는) {steward} 세션이 맡습니다."
+   "en": "The person moved {targets} from this session's supervision to session {steward} in the panel. This session no longer instructs the sessions moved.",
+   "ko": "사람이 패널에서 이 세션이 감독하던 세션의 감독을 {steward} 세션으로 옮겼습니다: {targets}. 이 세션은 이제 옮겨 간 세션에 지시하지 않습니다."
   },
   "peer.steward_panel.target_let_go": {
-   "en": "[Supervision] Session {steward} no longer supervises this session (let go in the panel).",
-   "ko": "[감독 지정] {steward} 세션이 이 세션을 내려놓았습니다(패널에서 해제)."
+   "en": "[Supervision] The person, in the panel, removed session {steward} as the steward of this session. That session no longer instructs this session.",
+   "ko": "[감독 지정] 사람이 패널에서 {steward} 세션에게 맡겼던 이 세션의 감독을 거두었습니다. 이제 그 세션은 이 세션에 지시하지 않습니다."
   },
   "peer.steward_panel.target_took": {
-   "en": "[Supervision] Session {steward} now supervises this session (set in the panel).",
-   "ko": "[감독 지정] {steward} 세션이 이 세션을 맡았습니다(패널에서 지정)."
+   "en": "[Supervision] The person, in the panel, made session {steward} the steward of this session. That session sends this session its instructions now.",
+   "ko": "[감독 지정] 사람이 패널에서 이 세션의 감독을 {steward} 세션에게 맡겼습니다. 이제 그 세션이 이 세션에 지시를 보냅니다."
   },
   "peer.steward_panel.took": {
-   "en": "now supervising {targets}",
-   "ko": "맡음 {targets}"
+   "en": "This session now supervises {targets}.",
+   "ko": "이제 이 세션이 감독합니다: {targets}."
   },
   "questions.no_choices_hint": {
    "en": "Registered without choices. From the next question, when the answer can be picked, give two or more with --choice (mark the recommended one with --recommend).",
    "ko": "선지 없이 등록했습니다. 다음 질문부터, 고를 수 있는 답이면 --choice 둘 이상(권장은 --recommend)으로 등록하세요."
+  },
+  "questions.picked": {
+   "en": "Chosen",
+   "ko": "고른 것"
   },
   "questions.registered": {
    "en": "Waiting for your answer. Reply in Fleet or in this session.",

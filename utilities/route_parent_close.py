@@ -574,19 +574,28 @@ def request(route, path, *, jobs=None, stop_resources=False, summary=None, commi
             if succeeded:
                 return None
             roots = [owner] if owner else []
-            if not roots and stop_resources:
-                # Frame and unit routes have no owner yet (or at all). A full
-                # stop claims their legs in the same journal before any signal.
+            if not roots:
+                # Frame and unit routes have no owner yet (or at all). An OPEN
+                # unit leg finishes its route on its own, so a default close
+                # claims it in the same journal before any signal; run and
+                # stopped legs of a full stop keep the --stop-resources gate.
                 identity = route["route_id"], route["route_hash"]
                 worktree = Path(route["cwd"]).resolve()
                 for aid, (fields, meta) in rows.items():
-                    is_leg = meta.get("worker_type") == "frame" or (
-                        route.get("capability") == "unit" and DC.finishes_route(meta)
-                        and meta.get("worker_type") != "owner")
-                    if (is_leg and (fields[1] in OPEN or _user_stopped(meta))
-                            and meta.get("dispatch_depth") == "1"
-                            and (meta.get("route_id"), meta.get("route_hash")) == identity
-                            and Path(fields[3]).resolve() == worktree):
+                    is_frame_leg = meta.get("worker_type") == "frame"
+                    is_unit_leg = (route.get("capability") == "unit" and DC.finishes_route(meta)
+                                   and meta.get("worker_type") != "owner")
+                    if not (is_frame_leg or is_unit_leg):
+                        continue
+                    if (meta.get("dispatch_depth") != "1"
+                            or (meta.get("route_id"), meta.get("route_hash")) != identity
+                            or Path(fields[3]).resolve() != worktree):
+                        continue
+                    if fields[1] in OPEN:
+                        if is_unit_leg or stop_resources:
+                            _require_stopper(rows, aid, jobs)
+                            roots.append(aid)
+                    elif stop_resources and _user_stopped(meta):
                         # A full stop also ends what a stopped leg left (its summary owner,
                         # linked resources), so every leg needs its parent. Without the flag,
                         # `stop_route_legs` closes stopped legs from any session.
