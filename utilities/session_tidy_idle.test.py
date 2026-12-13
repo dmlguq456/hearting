@@ -313,10 +313,13 @@ class IdleObserverTests(unittest.TestCase):
         # again; a skip for any other reason keeps the old rule.
         cases = (("draft", False, "booking=scheduled"), ("form-open", False, "booking=scheduled"),
                  ("draft", True, "booking=scheduled"),
-                 ("not-idle-working", False, "booking=skipped reason=not-rearmed"),
-                 ("draft-unknown", False, "booking=skipped reason=not-rearmed"),
-                 ("shell-editor-open", False, "booking=skipped reason=not-rearmed"),
-                 ("screen-unknown", False, "booking=skipped reason=not-rearmed"))
+                 ("not-idle-working", False, "booking=scheduled"),
+                 ("draft-unknown", False, "booking=scheduled"),
+                 ("shell-editor-open", False, "booking=scheduled"),
+                 ("shell-no-answer", False, "booking=scheduled"),
+                 ("screen-unknown", False, "booking=scheduled"),
+                 ("shell-screen-large", False, "booking=skipped reason=not-rearmed"),
+                 ("pane-in-mode", False, "booking=skipped reason=not-rearmed"))
         for reason, released_claim, expected in cases:
             clock = [1000.0]
             with self.subTest(reason=reason, released_claim=released_claim), \
