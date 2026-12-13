@@ -898,6 +898,20 @@ class OldIdAfterClearTest(f.GrantFixture):
         self.assertEqual(self.marker_path.read_bytes(), before)
         self.assertEqual((self.receipts(), self.settled('a1')), ([], []))
 
+    def test_same_window_resumed_old_id_off_releases_its_own_role(self):
+        # A1 handed its role to A2, then the same window resumes A1 (same
+        # seat, same native session) and A1 watches z there — its own new
+        # role. `steward off` from that same window must release A1's own
+        # role, not fail relation-unresolved over the handed-over generation.
+        self.hand_over()
+        self.watch('z', self.seat)
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2', 'z': 'a1'})
+        self.assertEqual(self.off('a1'), (0, ['released', 'steward=off harness=claude session_id=a1']))
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
+
+
+
     def test_old_id_unwatch_changes_nothing_and_revives_no_holder(self):
         self.hand_over()
         before = self.marker_path.read_bytes()

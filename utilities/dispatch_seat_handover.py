@@ -1164,15 +1164,37 @@ def _role_states(seat_key: Optional[str] = None, *, rows=None, marker_relations=
                 and row.get("seat_key", key) == key):
             # Old release rows have no full payload. Bind them to the unique
             # actor-compatible relation at this point in their canonical ledger.
+            actor = {"harness": row.get("harness"), "sid": row.get("sid")}
+
+            def _actor_candidates(basis):
+                return {identity: relation
+                        for identity, relation in _current_roles(basis).items()
+                        if _role_actor(relation, row.get("harness"), row.get("sid"))}
+
+            def _held(cands):
+                return {identity: relation for identity, relation in cands.items()
+                        if relation.get("holder") == actor}
+
             history = {identity: relation for identity, relation in canonical.get(key, {}).items()
                        if identity[1] != "marker"
                        and str(relation.get("generation")) == str(row["generation"])}
-            basis = history or {identity: relation for identity, relation in canonical.get(key, {}).items()
-                                if str(relation.get("generation")) == str(row["generation"])}
-            candidates = {identity: relation for identity, relation in _current_roles(basis).items()
-                          if _role_actor(relation, row.get("harness"), row.get("sid"))}
-            if len(candidates) == 1:
-                released.update(candidates)
+            whole = {identity: relation for identity, relation in canonical.get(key, {}).items()
+                     if str(relation.get("generation")) == str(row["generation"])}
+            basis = history or whole
+            candidates = _actor_candidates(basis)
+            held = _held(candidates)
+            if len(held) == 1:
+                released.update(held)
+            elif history and not held:
+                # Same seat, same generation: the canonical predecessor
+                # (actor only as origin, handed to its successor) beside the
+                # actor's own resumed role, which may live only on its marker.
+                # Bind the held role when exactly one exists (marker may
+                # already be gone, in which case nothing binds and the
+                # predecessor stays open for its holder).
+                held_whole = _held(_actor_candidates(whole))
+                if len(held_whole) == 1:
+                    released.update(held_whole)
     return _current_roles(states), released
 
 
@@ -1791,12 +1813,21 @@ def record_steward_release(seat, harness: str, sid: str, generation: str, now=No
     current = [row for row in resolved_steward_relations(seat_key=seat.key, include_released=True)
                if str(row.get("generation")) == str(generation) and _role_actor(row, harness, sid)]
     if relation is not None:
-        if (len(current) != 1 or not (
-                _role_identity(current[0]) == _role_identity(relation)
-                or _role_follows(relation, current[0]))):
+        matched = [row for row in current
+                   if _role_identity(row) == _role_identity(relation)
+                   or _role_follows(relation, row)]
+        if len(matched) != 1:
             return False
+        current = matched
     elif len(current) > 1:
-        return False
+        # Same generation, same seat: the handed-over predecessor (actor only
+        # as origin) beside the actor's own resumed role (actor as holder).
+        # The releasable relation is the held one; still ambiguous otherwise.
+        held = [row for row in current
+                if row.get("holder") == {"harness": harness, "sid": sid}]
+        if len(held) != 1:
+            return False
+        current = held
     if current and current[0].get("released"):
         return True
     # Preserve the legacy physical-only writer. A bare old release is not
