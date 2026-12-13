@@ -20,8 +20,9 @@ on its home route, a new Codex before its first message, Claude until its start
 hook) is published at once as session `-`, which no session lookup can match; the
 start hook replaces it, and when OpenCode returns to its home route the seat is `-`
 again. A Codex or Claude `-` seat claims no session: the native's own record still
-names one, and a new Codex's first input joins this seat (its native must be the
-thread's owner, its own screen is read).
+names one, window readers (handoff, watch, retire) read it as with no seat, only a
+footer that names a thread decides for it, and a new Codex's first input joins this
+seat (its native must be the thread's owner, its own screen is read).
 Protections stay: an empty composer and idle turn before any input, Codex input
 only to the thread the TUI currently selects, Claude's own record naming the
 attachment's session, and no seat for a service or registered worker.

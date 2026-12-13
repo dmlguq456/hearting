@@ -518,6 +518,7 @@ BIRTHS = {BROKER: "200001", HOST: "200002"}
 REAL_NATIVE_OWNER = steward._prompt_codex_native_owner
 REAL_OWNER_CONFLICT = steward._prompt_codex_owner_conflict
 REAL_READ_SCREEN = steward._read_screen
+REAL_CURRENT_ROOT = session_shell._codex_current_root
 
 
 class WrappedNewWindowTest(Fixture):
@@ -609,6 +610,29 @@ class WrappedNewWindowTest(Fixture):
         self.retry_duty(ref)
         self.assert_adds()
         self.assertEqual(pm._read_pending(ref)["state"], "pending")
+
+    def test_the_first_input_asks_the_seats_footer_through_the_real_current_root(self):
+        # Joins this path to session_shell_selection: check_first asks the real current-root
+        # reader about the '-' seat; only the host's footer answer for that seat is given.
+        self.patch(session_shell, "_codex_current_root", side_effect=REAL_CURRENT_ROOT)
+        cases = (("footer names the thread", "thread", False, True),
+                 ("unjudged frame, native proves", None, True, True),
+                 ("unjudged frame, nothing proves", None, False, False),
+                 ("footer names another thread", OTHER_SID, False, False))
+        refs = []
+        for n, (label, footer, proves, adds) in enumerate(cases):
+            with self.subTest(case=label):
+                self.sid = f"01000013-0000-7000-8000-00000000007{n}"
+                self.native_sid = self.sid if proves else None
+                selected = {"selected_sid": self.sid if footer == "thread" else footer}
+                with mock.patch.object(session_shell, "_codex_selected_root", return_value=selected) as asked:
+                    _request_id, ref = self.request(f"first work through the seat footer, case {n}")
+                self.assertTrue(asked.call_args_list)
+                self.assertEqual({call.args[0]["sid"] for call in asked.call_args_list}, {"-"})
+                if adds:
+                    refs.append(ref)
+                self.assert_adds(*(() if COMPARE_MAIN else refs))
+                self.assertEqual(pm._read_pending(ref)["state"], "queued" if adds and not COMPARE_MAIN else "pending")
 
     def test_the_seat_screen_is_the_native_composer_not_the_framed_pane(self):
         # The host's `screen` answer for the seat: the native cells, faint placeholder included.

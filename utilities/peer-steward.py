@@ -315,7 +315,7 @@ def _prompt_process_session(pane, harness, info):
             # The optional attachment/Fleet reader is absent in partial
             # runtimes. Keep independent native process proof available.
             attachment = None
-        if attachment is not None:
+        if attachment is not None and not _seat_claims_no_session(attachment):
             claims.add(attachment["sid"])
         if harness == "codex":
             from pane_ownership import current_codex_thread
@@ -902,7 +902,7 @@ def _observe_target(payload, target, *, server=None):
         return observed
     if conflict:
         return "unknown", ident, 4, conflict
-    if binding is None:
+    if binding is None or _seat_claims_no_session(binding):
         return observed
     if sid and sid != binding["sid"]:
         return "unknown", ident, 4, "target-identity-changed"
@@ -2473,7 +2473,9 @@ def _wrapped_foreground(pane, harness, info):
         # shell host has no session for it) has no session another could be confused
         # with: its births are its identity, on every adapter. Its first start hook
         # selects a session and so changes the attachment, which every later look
-        # compares. A native that proves a session of its own was refused above.
+        # compares. A native that proves a session of its own never reaches here: the
+        # join leaves a Codex or Claude one to its own record, as with no seat, and
+        # refuses an OpenCode one.
         unselected = binding["sid"] == _UNSELECTED_SEAT
         # Protection, not re-proof: a shared Codex daemon can retain several roots,
         # so input goes only to the thread the TUI currently selects.
@@ -8972,8 +8974,22 @@ def _pane_shell_binding_result(pane, harness, sid=None, *, expected=None, info=N
         native = process_identity(binding["native_pid"], binding["harness"])
         if (native.confidence == PROVEN and native.session_id
                 and native.session_id != binding["sid"]):
+            if _seat_claims_no_session(binding):
+                # The host has not been told the session its native already proves: the
+                # native's own record names it, as with no seat (peer_address.native_sessions).
+                return None, None
             return None, "target-identity-changed"
     return binding, None
+
+
+def _seat_claims_no_session(binding):
+    """Whether a joined seat is a Codex or Claude seat published as '-' before its start hook.
+
+    The host publishes a seat that starts with no session as '-' at once (host.cjs). For
+    Codex (no thread before its first message) and Claude (until its start hook reaches
+    the host) that seat claims no session: the native's own record still names one, read
+    as with no seat. OpenCode's '-' is its home route, which has none; it stays as it is."""
+    return binding.get("sid") == _UNSELECTED_SEAT and binding.get("harness") != "opencode"
 
 
 def _prompt_codex_native_owner(sid):
