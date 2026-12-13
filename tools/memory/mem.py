@@ -2713,18 +2713,177 @@ def topics(query=None, limit=30, include_superseded=False):
 
 
 def _recall_sessions(query, cwd):
+    """Raw historical transcripts across every harness's session records.
+
+    Claude's per-project JSONL, Codex rollouts and OpenCode's session DB, one
+    labeled line per hit, round-robin across tools under the old 30-line cap.
+    `cwd` scoping narrows Codex/OpenCode by the cwd each record itself carries
+    (rollout session_meta, session directory); a record without one is out of
+    scope. Compressed Codex records (.jsonl.zst) have no reader here yet: they
+    are counted and skipped, never read."""
+    has_rg = subprocess.run(["bash", "-c", "command -v rg"], capture_output=True).returncode == 0
+    claude_base = PROJECTS / encode_project_dir(Path.cwd()) if cwd else PROJECTS
+    per_tool = [
+        _recall_claude_sessions(query, cwd, has_rg),
+        _recall_codex_sessions(query, cwd, has_rg),
+        _recall_opencode_sessions(query, cwd),
+    ]
+    lines = []
+    index = 0
+    while len(lines) < 30 and any(index < len(tool) for tool in per_tool):
+        for tool_lines in per_tool:
+            if index < len(tool_lines) and len(lines) < 30:
+                lines.append(tool_lines[index])
+        index += 1
+    if lines:
+        print("\n".join(lines))
+    elif not claude_base.exists():
+        print(f"(no session records: {claude_base})")
+    else:
+        print("(no session matches)")
+    skipped = per_tool[1].skipped_zst if hasattr(per_tool[1], "skipped_zst") else 0
+    if skipped:
+        print(f"(skipped {skipped} compressed codex session records (.jsonl.zst))")
+
+
+def _rg_or_grep_lines(query, base, has_rg, cap=300):
+    targets = [str(base)] if isinstance(base, (str, Path)) else [str(p) for p in base]
+    if has_rg:
+        cmd = ["rg", "-i", "-oP", "-n", "--no-heading", "-g", "*.jsonl",
+               r".{0,40}\Q" + query + r"\E.{0,140}", *targets]
+    else:
+        recursive = ["-r"] if len(targets) == 1 and Path(targets[0]).is_dir() else []
+        cmd = ["grep", "-i", "-n", *recursive, "--include=*.jsonl", query, *targets]
+    return subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()[:cap]
+
+
+def _recall_claude_sessions(query, cwd, has_rg):
     base = PROJECTS / encode_project_dir(Path.cwd()) if cwd else PROJECTS
     if not base.exists():
-        print(f"(no session records: {base})")
-        return
-    rg = subprocess.run(["bash", "-c", "command -v rg"], capture_output=True).returncode == 0
-    if rg:
-        cmd = ["rg", "-i", "-oP", "-n", "--no-heading", "-g", "*.jsonl",
-               r".{0,40}\Q" + query + r"\E.{0,140}", str(base)]
+        return []
+    return [f"claude: {line}" for line in _rg_or_grep_lines(query, base, has_rg)[:30]]
+
+
+def _codex_rollout_cwd(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            first = json.loads(fh.readline())
+    except (OSError, ValueError):
+        return None
+    if isinstance(first, dict) and first.get("type") == "session_meta":
+        cwd = (first.get("payload") or {}).get("cwd")
+        return str(Path(cwd).resolve()) if isinstance(cwd, str) and cwd else None
+    return None
+
+
+class _CodexSessionLines(list):
+    skipped_zst = 0
+
+
+def _recall_codex_sessions(query, cwd, has_rg):
+    base = Path(os.environ.get("CODEX_SESSIONS", CODEX_SESSIONS))
+    lines = _CodexSessionLines()
+    if not base.exists():
+        return lines
+    lines.skipped_zst = sum(1 for _ in base.rglob("*.jsonl.zst"))
+    if cwd:
+        # Pick this project's rollouts by their session_meta cwd first, then search
+        # only those files: a whole-tree search capped before the cwd filter let
+        # other projects' hits crowd this project's out.
+        want = str(Path.cwd().resolve())
+        files = [str(p) for p in sorted(base.rglob("rollout-*.jsonl"))
+                 if _codex_rollout_cwd(p) == want]
+        raw = _rg_or_grep_lines(query, files, has_rg) if files else []
     else:
-        cmd = ["grep", "-i", "-rn", "--include=*.jsonl", query, str(base)]
-    out = subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()[:30]
-    print("\n".join(out) if out else "(no session matches)")
+        raw = _rg_or_grep_lines(query, base, has_rg)
+    lines.extend(f"codex: {line}" for line in raw[:30])
+    return lines
+
+
+def _opencode_db_for_recall():
+    # Mirrors utilities/opencode_runtime.opencode_db_path (env resolution only).
+    override = str(os.environ.get("OPENCODE_DB") or "").strip()
+    home = Path(os.environ.get("HOME") or Path.home())
+    data_dir = Path(os.environ.get("OPENCODE_DATA_DIR") or os.environ.get("OPENCODE_DATA_HOME")
+                    or Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share") / "opencode").expanduser()
+    if override:
+        path = Path(override).expanduser()
+        return path if path.is_absolute() else data_dir / path
+    return data_dir / "opencode.db"
+
+
+def _recall_opencode_sessions(query, cwd):
+    """Text hits from OpenCode's session DB, legacy and v2 tables alike.
+
+    Current windows write session_v2/session_message (user rows carry data.text,
+    assistant rows data.content[] with text items); older ones wrote
+    session/part. Both pairs are searched when present, with the readable-type
+    filter in SQL so tool rows cannot eat the LIMIT."""
+    db = _opencode_db_for_recall()
+    if not db.exists():
+        return []
+    like = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    scope = [str(Path.cwd().resolve())] if cwd else []
+    needle = query.casefold()
+    lines = []
+
+    def offer(session_id, text):
+        at = str(text).casefold().find(needle)
+        if at < 0:
+            return
+        snippet = " ".join(str(text)[max(0, at - 40):at + len(query) + 140].split())
+        line = f"opencode: {session_id}: {snippet}"
+        if line not in lines:
+            lines.append(line)
+
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            tables = {row[0] for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if {"session", "part"} <= tables:
+                where = "json_extract(p.data, '$.type') = 'text' AND p.data LIKE ? ESCAPE '\\'"
+                params = [*scope, like]
+                sql = ("SELECT s.id, p.data FROM part p JOIN session s ON s.id = p.session_id "
+                       f"WHERE {'s.directory = ? AND ' if scope else ''}{where} "
+                       "ORDER BY p.time_created DESC LIMIT 200")
+                try:
+                    rows = con.execute(sql, params).fetchall()
+                except sqlite3.Error:  # no JSON1: filter the type in Python instead
+                    sql = ("SELECT s.id, p.data FROM part p JOIN session s ON s.id = p.session_id "
+                           f"WHERE {'s.directory = ? AND ' if scope else ''}p.data LIKE ? ESCAPE '\\' "
+                           "ORDER BY p.time_created DESC LIMIT 200")
+                    rows = con.execute(sql, params).fetchall()
+                for session_id, data in rows:
+                    try:
+                        part = json.loads(data)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        offer(session_id, part.get("text") or "")
+            if {"session_v2", "session_message"} <= tables:
+                sql = ("SELECT s.id, m.data FROM session_message m "
+                       "JOIN session_v2 s ON s.id = m.session_id "
+                       f"WHERE {'s.directory = ? AND ' if scope else ''}"
+                       "m.type IN ('user', 'assistant') AND m.data LIKE ? ESCAPE '\\' "
+                       "ORDER BY m.time_created DESC LIMIT 200")
+                for session_id, data in con.execute(sql, [*scope, like]):
+                    try:
+                        message = json.loads(data)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(message, dict):
+                        continue
+                    if isinstance(message.get("text"), str):
+                        offer(session_id, message["text"])
+                    for item in message.get("content") or ():
+                        if isinstance(item, dict) and item.get("type") == "text":
+                            offer(session_id, item.get("text") or "")
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error):
+        return lines
+    return lines[:30]
 
 
 # ---------- session distill (Cluster C, D-11~13) ----------
