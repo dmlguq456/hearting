@@ -212,8 +212,9 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                     (self.TWO, None, "split", "w1:p1", "down"),
                     (self.THREE, None, "split", "w1:p0", "down"),
                     (self.FOUR, "w1:p3", "reuse", "w1:p3", None),
-                    # A tab of four takes no fifth pane: a new tab (no other tab here).
-                    (self.FOUR, None, "tab", "w1", None)):
+                    # A tab of four: an explicit --beside still splits its own reference
+                    # pane instead of leaking into a new tab (12-13, core/OPERATIONS.md).
+                    (self.FOUR, None, "split", "w1:p0", "right")):
                 with self.subTest(kind=kind, action=action, target=target):
                     calls = []
                     def run(argv, **kwargs):
@@ -296,9 +297,10 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
             self.assertEqual(capture.read_text().splitlines(), first)
             capture.unlink()
 
-    def test_beside_a_full_reference_tab_opens_a_new_tab_and_never_splits_another_tabs_pane(self):
-        """A tab of four takes no fifth pane, and the newer tab with room is not split either: it holds
-        a pane that may be someone else's, so the start opens a new tab and no tidy runs."""
+    def test_beside_a_full_reference_tab_splits_its_own_pane_and_never_another_tabs_pane(self):
+        """An explicit --beside keeps the start in the named pane's tab however full it is: the
+        reference pane itself is split. The newer tab with room is not split: it holds a pane that
+        may be someone else's, and no new tab is opened (12-13, core/OPERATIONS.md)."""
         reference = self.layout(self.FOUR)
         reference["tab_id"] = "w1:t1"
         newer = self.layout(self.TWO)
@@ -358,15 +360,16 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
             rc = peer_steward.main(["start", "grid", "--kind", "codex",
                                     "--beside", "w1:p0", "--cwd", str(self.tmp_root)])
         self.assertEqual(rc, 0, printed.call_args_list)
-        # The reference tab was not touched, so it is not arranged; the receipt says nothing of it.
+        splits = [a for a in calls if a[1:3] == ["pane", "split"]]
+        self.assertEqual(len(splits), 1, calls)
+        self.assertEqual(splits[0][splits[0].index("--pane") + 1], "w1:p0")
+        self.assertIn("--no-focus", splits[0])
+        self.assertEqual([a for a in calls if a[1:3] == ["tab", "create"]], [], calls)
+        start = next(a for a in calls if a[1:3] == ["agent", "start"])
+        self.assertEqual(start[start.index("--pane") + 1], "w1:pNew")
+        # The opener does not re-arrange the tab around the new pane; the receipt says nothing of it.
         tidied.assert_not_called()
         self.assertNotIn(" layout=", printed.call_args[0][0])
-        self.assertEqual([a for a in calls if a[1:3] == ["pane", "split"]], [], calls)
-        created = [a for a in calls if a[1:3] == ["tab", "create"]]
-        self.assertEqual(len(created), 1, calls)
-        self.assertIn("--no-focus", created[0])
-        start = next(a for a in calls if a[1:3] == ["agent", "start"])
-        self.assertEqual(start[start.index("--pane") + 1], "w1:pTab")
 
 
 class ProjectStartTest(_TmpRootMixin, unittest.TestCase):
@@ -1868,6 +1871,73 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(rc, 0, line)
         self.assertEqual(world.actions(), [])
         self.assertIn("reason=bound-registered-work-pending", line)
+
+    def host_retire(self, world, answer):
+        """Retire with a shell seat whose host answers `retire-keys` with `answer`."""
+        import session_shell
+        calls = []
+
+        def control(binding, operation, **fields):
+            calls.append((operation, fields))
+            if operation == "status":
+                return {"ok": True, "state": "idle", "empty": True, "focused": False, "epoch": 7}
+            if operation == "retire-keys":
+                if answer.get("ok"):
+                    world.sent = True
+                return dict(answer)
+            return {"ok": False, "reason": "unknown-operation", "not_started": True}
+
+        def screen_reason(binding, seen=None):
+            if seen is not None:
+                seen["epoch"] = 7
+            return (peer_steward._screen_lines(world.screen), "")
+
+        seat = {"socket": "/nonexistent.sock", "harness": world.harness, "sid": world.sid}
+        with mock.patch.object(peer_steward, "_retire_seat", return_value=seat), \
+             mock.patch.object(session_shell, "native_screen_reason", side_effect=screen_reason), \
+             mock.patch.object(session_shell, "control", side_effect=control):
+            rc, line = self.retire(world)
+        return rc, line, calls
+
+    def test_retire_first_key_goes_through_the_hosts_atomic_check_and_send(self):
+        world = _RetireWorld()
+        rc, line, calls = self.host_retire(world, {"ok": True, "sent": 1})
+        self.assertEqual(rc, 0, line)
+        self.assertIn("reason=normal-exit", line)
+        self.assertEqual([a for a in world.actions() if a[2] in ("send-text", "send-keys")], [])
+        sent = [fields for operation, fields in calls if operation == "retire-keys"]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["keys"], [{"op": "send-keys", "value": "ctrl+d"}])
+        self.assertEqual(sent[0]["epoch"], 7)
+        self.assertTrue(sent[0]["ref"].startswith("retire:"))
+
+    def test_retire_first_key_host_refusal_sends_nothing_and_stays_pending(self):
+        # Input arrived at the host after the last backend look: the host's own
+        # check refuses, no key leaves through the pane either.
+        world = _RetireWorld()
+        answer = {"ok": False, "reason": "not-idle-empty", "refused": "not-empty", "not_started": True}
+        rc, line, _calls = self.host_retire(world, answer)
+        self.assertEqual(rc, 0, line)
+        self.assertIn("reason=draft-unknown", line)
+        self.assertIn("pending=true", line)
+        self.assertEqual(world.actions(), [])
+
+    def test_retire_first_key_unknown_send_does_not_fall_back(self):
+        world = _RetireWorld()
+        rc, line, _calls = self.host_retire(world, {"ok": False, "reason": "control-unavailable", "not_started": False})
+        self.assertEqual(rc, 0, line)
+        self.assertIn("reason=exit-send-unknown", line)
+        self.assertIn("pending=true", line)
+        self.assertEqual(world.actions(), [])
+
+    def test_retire_first_key_falls_back_when_the_host_has_no_such_op(self):
+        # An older host answers unsupported-operation: the pane send carries the key.
+        world = _RetireWorld()
+        answer = {"ok": False, "reason": "unsupported-operation", "not_started": True}
+        rc, line, _calls = self.host_retire(world, answer)
+        self.assertEqual(rc, 0, line)
+        self.assertIn("reason=normal-exit", line)
+        self.assertEqual(world.actions()[0], ["herdr", "pane", "send-keys", "w1:pOld", "ctrl+d"])
 
     def test_retire_uses_bounded_agent_wait_and_one_final_process_observation(self):
         world = _RetireWorld(harness="opencode", status="idle", exits=False)

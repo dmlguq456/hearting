@@ -336,8 +336,8 @@ const rename=async title=>{const cache=JSON.parse(fs.readFileSync(cfg.cache,'utf
 // 12-01: STATUS, BACKLOG and MEM live in the records tab, MESSAGES in the requests tab: a press on the tab's name, on the tab row under NOW.
 // 12-02: the names follow the screen language (`Work │ Requests │ Records` on an English one): the press finds the name in either.
 const TAB_EN={'작업':'Work','요청':'Requests','기록':'Records'};
-const tab=async name=>{await until(has(/(작업|Work)( \d+)? │ (요청|Requests).*│ (기록|Records)/),'the tab row');const spot=name==='작업'?await at(/(작업|Work)( \d+)? │/):await at(new RegExp('│ ('+name+'|'+TAB_EN[name]+')'));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
-const opened=async()=>{const spot=await at('STATUS');await press(spot.x+2,spot.y,0);};
+const tab=async name=>{await until(has(/(작업|Work)( \d+)? │ (요청|Requests).*│ (기록|Records)/),'the tab row');const spot=name==='작업'?await stillAt(/(작업|Work)( \d+)? │/):await stillAt(new RegExp('│ ('+name+'|'+TAB_EN[name]+')'));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
+const opened=async()=>{const spot=await stillAt('STATUS');await press(spot.x+2,spot.y,0);};
 // (closed: the popup's top line is gone; a box whose bottom line went first is not closed yet)
 const close=async()=>{await key('\x1b',300);await until(s=>!s.some(l=>l.includes('╭─')&&l.includes('✕ ─╮')),'closed');};
 const edit=(from,to)=>fs.writeFileSync(cfg.doc,fs.readFileSync(cfg.doc,'utf8').replace(from,to));
@@ -520,24 +520,30 @@ const checks={};
   }
   if(cfg.scenario==='mem'){
     // 11-20: the MEM section's records are one row each (12-02: up to two); a press on a record opens the MEM popup (the MESSAGES popup's frame and keys) on it.
-    await tab('기록');await until(has(/│ MEM +› │/),'the MEM section');
-    const panel=await screen();
+    // STATUS, BOARD and BACKLOG arrive together from askStatus and move MEM down
+    // three rows. Two identical scans before that read finishes can both be stale.
+    const records=async()=> (await until(s=>!box(s)&&hasButton(s)&&has(/│ MEM +› │/)(s)
+      &&has('MEMREC_ONE')(s)&&has('MEMREC_TWO')(s),'the records tab with STATUS and both memories')).s;
+    // Every popup lists MEM in its footer. Only the title identifies the open section.
+    const memOpen=s=>box(s)?.rows[0].includes('MEM')&&popupHas('MEMREC_ONE_END')(s);
+    await tab('기록');
+    const panel=await records();
     checks.rows=panel.filter(l=>l.includes('MEMREC')).length;
     // (12-02: a record on up to two rows: the long one's second row ends in `…`, its end not there.)
     {const i=panel.findIndex(l=>l.includes('MEMREC_ONE'));checks.row_cut=i>=0&&(panel[i+1]||'').includes('…')&&!panel.some(l=>l.includes('MEMREC_ONE_END'));}
     const spot=await at('MEMREC_TWO');await press(spot.x,spot.y,0);
-    let r=await until(popupHas('MEM'),'the MEM popup');
+    let r=await until(memOpen,'the MEM popup from the record',3000);
     const b=box(r.s);checks.title=b.rows[0];checks.foot=b.rows.at(-1);
     checks.whole=popupHas('MEMREC_ONE_END')(r.s);checks.second=popupHas('MEMREC_TWO second record')(r.s);
     // (Both records fit the popup, so it stands at its top: the first row is the newest record's head.)
     checks.first_row=body(r.s)[0];
     await close();
-    // The head opens it too; ←→ walk the sections (MEM is the last). The panel is still settling
-    // from the close above, so the press waits for the head's row to stand twice (stillAt).
-    const head=await stillAt(/MEM +› │/);await press(head.x+2,head.y,0);
-    r=await until(popupHas('MEMREC_ONE_END'),'the MEM popup from its head');checks.head_first=body(r.s)[0];
-    await key('\x1b[D',300);r=await until(s=>{const b=box(s);return !!b&&b.rows[0].includes('MESSAGES')||!!b&&!b.rows[0].includes('MEM');},'a section before MEM');
-    await key('\x1b[C',300);r=await until(popupHas('MEMREC_ONE_END'),'MEM again by →');checks.walk=true;
+    // The head opens it too; ←→ walk the sections (MEM is the last).
+    await records();
+    const head=await at(/│ MEM +› │/);await press(head.x+2,head.y,0);
+    r=await until(memOpen,'the MEM popup from its head');checks.head_first=body(r.s)[0];
+    await step('\x1b[D',s=>{const b=box(s);return !!b&&!b.rows[0].includes('MEM');},'a section before MEM');
+    await step('\x1b[C',memOpen,'MEM again by →');checks.walk=true;
     await close();
   }
   fs.writeFileSync(cfg.result,JSON.stringify({checks}));

@@ -417,6 +417,30 @@ function existing(file){return new Promise((resolve,reject)=>{
    console.log(JSON.stringify({sample,expired,switched,bytes:Number(bytes),equal:equality==='1'}));
    return;
  }
+ if(cfg.scenario==='retire-keys'){
+   // The atomic check-and-send: an untouched empty composer takes the key in
+   // the same turn it is checked; a draft typed since the last look refuses
+   // it and nothing reaches the native.
+   const assert=require('node:assert/strict');
+   const pin=JSON.parse(fs.readFileSync(file,'utf8'));
+   const status=async()=>(await rpc(pin.socket,{...pin,op:'status'}));
+   const sendKeys=async(epoch,ref)=>(await rpc(pin.socket,{...pin,op:'retire-keys',ref,epoch,keys:[{op:'send-keys',value:'ctrl+d'}]}));
+   const first=await status();
+   assert.equal(first.empty,true);
+   assert.equal((await sendKeys(first.epoch,'retire-test-1')).ok,true);
+   assert.equal((await sendKeys(first.epoch,'retire-test-1')).duplicate,true);
+   child.write('\r');
+   await waitFor(/DONE_/);
+   child.write('x');
+   const drafted=await status();
+   const refused=await sendKeys(drafted.epoch,'retire-test-2');
+   assert.equal(refused.ok,false);
+   child.write('\r');
+   await waitFor(/DONE_x/);
+   assert.ok(!raw.includes('DONE_x\x04'),'refused key reached the native');
+   console.log(JSON.stringify({sent:true,duplicate:true,refused:refused.refused||refused.reason}));
+   return;
+ }
  const startup={};
  if(cfg.scenario==='startup-state'){
    // No key, no status request (which would run the readiness observation): the
@@ -1048,6 +1072,12 @@ class SessionShellPTYTest(unittest.TestCase):
     def peer_rows(self,result):
         rows=[row for row in result['peer'] if 'label' in row]
         return {row['label']:row for row in rows},result['peer'][-1]['herdr_calls']
+
+    def test_retire_keys_are_checked_and_sent_in_one_host_turn(self):
+        result = self.run_loop('retire-keys')
+        self.assertEqual(result, {'sent': True, 'duplicate': True,
+                                  'refused': result['refused']})
+        self.assertIn(result['refused'], ('not-empty', 'state', 'keys', 'unsettled'))
 
     def test_input_latency_preserves_native_pty_bytes_and_observes_existing_frames(self):
         runs = {case: self.run_loop('latency-'+case, input_latency=case)
