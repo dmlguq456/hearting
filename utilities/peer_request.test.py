@@ -901,6 +901,104 @@ class LockOrderTest(Fixture):
         self.assertEqual(nested, [])
 
 
+    # --- age contract (2026-12-14): re-ask once at 3d, expire after 2 more ---
+
+    def _age_record(self, request_id, **fields):
+        path = pr._record_path(request_id)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record.update(fields)
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return record
+
+    def test_three_days_quiet_reasks_once_then_expires_with_sender_notice(self):
+        request_id, _ = self.new_request()
+        record = pr.load(request_id)
+        base = record["updated"]
+        self._age_record(request_id, updated=base - 4 * 86400)
+        counts = pr.maintain(now=base)
+        self.assertEqual(counts["reasked"], 1, counts)
+        after = pr.load(request_id)
+        self.assertEqual(after["state"], "open")
+        self.assertIn("reask", after)
+        notice_ref = after["reask"]["ref"]
+        row = peer_message._read_pending(notice_ref)
+        self.assertIsNotNone(row)
+        self.assertEqual((row["to"] or {}).get("session_id"), B[1])
+        # A second pass right away does not re-ask again.
+        self.assertEqual(pr.maintain(now=base)["reasked"], 0)
+        # Two more quiet days: expiry through the cancel path + sender notice.
+        counts = pr.maintain(now=base + 2 * 86400 + 1)
+        self.assertEqual(counts["expired"], 1, counts)
+        expired = pr.load(request_id)
+        self.assertEqual(expired["state"], "cancelled")
+        self.assertTrue((expired.get("cancel") or {}).get("deadline"))
+        self.assertIn("만료", expired["cancel"]["reason"])
+        notice = expired["cancel"].get("notice_ref")
+        self.assertTrue(notice)
+        notice_row = peer_message._read_pending(notice)
+        self.assertEqual((notice_row["to"] or {}).get("session_id"), A[1])
+        # The re-ask row (still pending) is withdrawn for every writer.
+        self.assertTrue(peer_request_withdrawn(
+            peer_message._read_pending(notice_ref)))
+
+    def test_reply_resets_reask_without_moving_the_activity_time(self):
+        request_id, _ = self.new_request()
+        base = pr.load(request_id)["updated"]
+        self._age_record(request_id, updated=base - 3 * 86400)
+        self.assertEqual(pr.maintain(now=base)["reasked"], 1)
+        rc, out = self.report(B, request_id, result="half done", partial=True)
+        self.assertEqual(rc, 0, out)
+        replied = pr.load(request_id)["updated"]
+        self.assertEqual(pr.maintain(now=replied + 2 * 86400)["expired"], 0)
+        fresh = pr.load(request_id)
+        self.assertEqual((fresh["state"], fresh["updated"]), ("partial", replied))
+        self.assertNotIn("reask", fresh)
+        self.assertEqual(pr.maintain(now=replied + 3 * 86400)["reasked"], 1)
+
+    def test_delayed_maintenance_reasks_from_the_revision_time(self):
+        request_id, _ = self.new_request()
+        base = pr.load(request_id)["updated"]
+        self.assertEqual(pr.maintain(now=base + 3 * 86400)["reasked"], 1)
+        rc, out = self.request(A, request_id, "revised", rev="v2")
+        self.assertEqual(rc, 0, out)
+        revised = pr.load(request_id)["updated"]
+        self.assertEqual(pr.maintain(now=revised + 4 * 86400)["reasked"], 1)
+        self.assertEqual(pr.load(request_id)["reask"]["revisions"], 2)
+
+    def test_ended_recipient_uses_the_same_clock(self):
+        request_id, _ = self.new_request()
+        base = pr.load(request_id)["updated"]
+        with mock.patch("peer_steward_native.native_lifetime", return_value="ended") as lifetime:
+            self.assertEqual(pr.maintain(now=base + 1)["expired"], 0)
+            lifetime.assert_not_called()
+            self.successors[B] = (B2[1], B2[0])
+            self.assertEqual(pr.maintain(now=base + 3 * 86400)["reasked"], 1)
+        ref = pr.load(request_id)["reask"]["ref"]
+        self.assertEqual(peer_message._read_pending(ref)["to"]["session_id"], B2[1])
+
+    def test_claim_survives_crash_and_is_never_sent_again(self):
+        request_id, _ = self.new_request()
+        base = pr.load(request_id)["updated"]
+        record = self._age_record(request_id, updated=base - 4 * 86400)
+        with mock.patch.object(pr, "_age_send", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                pr._age_pass(record, base)
+        self.assertNotIn("ref", pr.load(request_id)["reask"])
+        with mock.patch.object(pr, "_age_send") as send:
+            self.assertIsNone(pr._age_pass(record, base + 1))
+            send.assert_not_called()
+
+    def test_expiry_skips_notice_to_ended_requester(self):
+        request_id, _ = self.new_request()
+        base = pr.load(request_id)["updated"]
+        self.assertEqual(pr.maintain(now=base + 3 * 86400)["reasked"], 1)
+        with mock.patch("peer_request_cmd._recipient_ended", return_value=True), \
+             mock.patch.object(pr, "_age_send") as send:
+            self.assertEqual(pr.maintain(now=base + 5 * 86400)["expired"], 1)
+            send.assert_not_called()
+        self.assertEqual(pr.load(request_id)["cancel"]["notice_skipped"], "no-receiver")
+
+
 class RealLineageTest(Fixture):
     """The confirmed-successor rule against Hearting's own lineage rows, not a replaced reader."""
 

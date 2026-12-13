@@ -3885,10 +3885,13 @@ Refusals end with `hint=` when there is advice to show. When the route moved but
 could not be sent, the line ends
 `note=undelivered` (send the text again with a plain `request`) or `note=queued ref=<ref>`
 (the request is still on its way).
-The line that reaches a conversation names the request; the body stays sealed and the model opens
-it with `show`. Delivery and work are separate: a receipt does not change a request's state;
-only a final or reject report, or the requester's cancel, closes it, and a partial report
-keeps it open. A report belongs to the revision it answers; for a superseded one it is
+The request line names the work. Open its sealed body with `show`. A delivery receipt
+leaves the work state unchanged. A final or reject report closes the request, as does
+the requester's cancellation. After three quiet days the runner attempts one reminder
+to the current recipient. After two more quiet days it cancels the request and notifies
+the requester unless that session has ended without a successor. A partial report or
+new revision restarts the clock. The same timing applies after the recipient exits.
+A report belongs to the revision it answers. For a superseded revision the report is
 kept there as late and closes nothing. The guidance and `show` print each report command
 with its revision (`--rev N`); a report without `--rev` is taken for the newest revision
 received (else delivered), so when reporting an older revision's work use the `--rev` given. A revision superseded or cancelled before delivery
