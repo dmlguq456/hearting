@@ -294,6 +294,16 @@ class NextLineTest(unittest.TestCase):
              'next: Inspect delivery receipts.'),
             ({'state': 'preparing', 'resume_command': 'py start --route rt-x'},
              'next: state preparing; to continue, run: py start --route rt-x'),
+            # A refused frame/unit replacement is rechecked, never started again by the runtime.
+            ({'state': 'waiting-capacity', 'reason': 'replacement-launch-not-started', 'parent_next': 'end-turn',
+              'auto_resume': {'cause': 'launch-not-started', 'resume_at': '2026-12-14T03:01:00Z'}},
+             'next: end this turn; nothing to run - the runtime rechecks this route at 2026-12-14T03:01:00Z '
+             'and leaves one notice; the refused replacement does not start again by itself - read that '
+             'notice, then inspect the result or compose again'),
+            ({'state': 'waiting-capacity', 'reason': 'capacity-exhausted', 'parent_next': 'end-turn',
+              'auto_resume': {'cause': 'capacity', 'resume_at': '2026-12-14T03:01:00Z'}},
+             'next: end this turn; nothing to run - the runtime starts this route again at '
+             '2026-12-14T03:01:00Z and leaves one notice'),
         ]
         for value, expected in cases:
             with self.subTest(value=value):
