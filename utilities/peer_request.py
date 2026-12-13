@@ -1182,11 +1182,143 @@ def prune(now=None, *, examine=64):
     return removed
 
 
+# Age contract (user decision 2026-12-14, DESIGN-REQUEST-CONTRACT-AGE-1214):
+# an open request with no activity for 3 days is re-asked once; after 2 more
+# days without a reply it expires through the existing cancel path. A recipient
+# proven ended (and no successor) expires at once, without the re-ask.
+REASK_AFTER_SECONDS = 3 * 86400
+EXPIRE_AFTER_REASK_SECONDS = 2 * 86400
+
+
+def _recipient_ended(record, cache):
+    recipient = current_recipient(record)
+    if not _same(recipient, record["recipient"]):
+        return False    # a confirmed successor stands there now
+    key = (recipient["harness"], recipient["session_id"])
+    if key not in cache:
+        try:
+            from peer_steward_native import native_lifetime
+            cache[key] = native_lifetime(*key) == "ended"
+        except Exception:  # noqa: BLE001 - unproven stays on the ordinary clock
+            cache[key] = False
+    return cache[key]
+
+
+def _peer_message_module():
+    """Load the hyphen-named courier the same way the harness does."""
+    import importlib.util
+    path = Path(__file__).resolve().parent / "peer-message.py"
+    existing = sys.modules.get("peer_message")
+    if existing is not None and Path(getattr(existing, "__file__", "")).resolve() == path.resolve():
+        return existing
+    spec = importlib.util.spec_from_file_location("peer_message", str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError("peer-message-unavailable")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _age_send(body, sender, recipient, refs=()):
+    """Send one plain peer message through the existing courier; return its ref or ""."""
+    peer_message = _peer_message_module()
+    import peer_obligations
+    _text, ref = peer_message.prepare_peer_message(
+        body, sender, recipient, defer=True, refs=list(refs))
+    row = peer_message._read_pending(ref)
+    if row is not None:
+        identity = {"server": row.get("server") or "default",
+                    "pane": (recipient or {}).get("pane_id") or "",
+                    "harness": (recipient or {}).get("harness") or "",
+                    "session_id": (recipient or {}).get("session_id") or ""}
+        target = ("%s:%s" % (identity["harness"], identity["session_id"])
+                  if identity["session_id"] else str(recipient.get("name") or ""))
+        peer_obligations.ObligationStore().create(
+            "message-" + ref, "message", identity,
+            {"ref": ref, "body_digest": row.get("body_sha256"), "target": target,
+             "from": row.get("from") or {}, "to": row.get("to") or {},
+             "refs": list(row.get("refs") or [])})
+        with contextlib.suppress(OSError, ValueError):
+            peer_obligations.ensure_normal_runner()
+    return ref
+
+
+def _expire_age(record, reason, now):
+    """End one aged request through the cancel path and tell the sender once."""
+    request_id = record["id"]
+    with request_lock(request_id):
+        fresh = _load_for_update(request_id)
+        if fresh["state"] not in _OPEN_STATES:
+            return None
+        _cancel_locked(fresh, reason, now, deadline=True)
+        _store(fresh)
+        record = fresh
+    sender = current_requester(record)
+    body = "요청 %s 만료: %s (%s)" % (request_id, clean(record.get("title"), _TITLE_LIMIT), reason)
+    try:
+        ref = _age_send(body, record["recipient"], sender)
+    except (OSError, ValueError):
+        ref = ""
+    if ref:
+        set_cancel_notice(request_id, ref)
+    else:
+        set_cancel_notice(request_id, "", failed="send-failed")
+    return record
+
+
+def _age_pass(record, now, ended_cache):
+    """One record's age rule: ``"reasked"``, ``"expired"`` or None."""
+    if record is None or record.get("state") not in _OPEN_STATES:
+        return None
+    reask = record.get("reask") if isinstance(record.get("reask"), dict) else None
+    updated = float(record.get("updated") or record.get("created") or now)
+    if reask and (len(record.get("reports") or ()) > int(reask.get("reports") or 0)
+                  or len(record.get("revisions") or ()) > int(reask.get("revisions") or 0)):
+        # A report or revision landed after the re-ask: the clock restarts.
+        record.pop("reask", None)
+        _store(record)
+        reask = None
+    if _recipient_ended(record, ended_cache):
+        _expire_age(record, "만료: 받는 세션 종료", now)
+        return "expired"
+    if reask:
+        if now - float(reask.get("at") or now) >= EXPIRE_AFTER_REASK_SECONDS:
+            _expire_age(record, "만료: 되묻기 뒤에도 답 없음", now)
+            return "expired"
+        return None
+    if now - updated < REASK_AFTER_SECONDS:
+        return None
+    revision = current_revision(record)
+    line = render_line(record, "followup", revision=revision["n"] if revision else 1)
+    body = line + "\n\n3일 동안 답이 없어 한 번 되묻습니다. 계속 진행해 주세요."
+    refs = [ref_for(record["id"], revision["n"], "followup")] if revision else []
+    try:
+        ref = _age_send(body, current_requester(record), current_recipient(record), refs)
+    except (OSError, ValueError):
+        return None
+    if not ref:
+        return None
+    with request_lock(record["id"]):
+        fresh = _load_for_update(record["id"])
+        if fresh["state"] not in _OPEN_STATES or isinstance(fresh.get("reask"), dict):
+            return None
+        fresh["reask"] = {"at": now, "ref": ref,
+                         "reports": len(fresh.get("reports") or ()),
+                         "revisions": len(fresh.get("revisions") or ())}
+        _event(fresh, "reasked", ref=ref)
+        _store(fresh)
+    return "reasked"
+
+
 def maintain(now=None):
     """The runner's due pass: settle confirmations and discussion deadlines, then prune.
     Also returns waiting route request ids to repair the runner's discovery hints."""
     now = time.time() if now is None else now
     settled = 0
+    reasked = 0
+    expired = 0
+    ended_cache = {}
     reserved = []
     for request_id in sorted(_record_ids()):
         record = load(request_id)
@@ -1199,9 +1331,18 @@ def maintain(now=None):
         if (pair := (record or {}).get("discussion_pair")) and "summary" not in pair:
             with contextlib.suppress(OSError, ValueError), discussion_lock(record):
                 settle_discussion(record, now=now)
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            outcome = _age_pass(record, now, ended_cache)
+            if outcome == "reasked":
+                reasked += 1
+                record = load(request_id) or record
+            elif outcome == "expired":
+                expired += 1
+                record = load(request_id) or record
         if reserved_route(record, include_assigned=True):
             reserved.append(request_id)
-    return {"settled": settled, "pruned": len(prune(now)), "reserved": reserved}
+    return {"settled": settled, "pruned": len(prune(now)), "reserved": reserved,
+            "reasked": reasked, "expired": expired}
 
 
 def load_any(request_id):

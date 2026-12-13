@@ -854,6 +854,70 @@ class LockOrderTest(Fixture):
         self.assertEqual(nested, [])
 
 
+    # --- age contract (2026-12-14): re-ask once at 3d, expire after 2 more ---
+
+    def _age_record(self, request_id, **fields):
+        path = pr._record_path(request_id)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record.update(fields)
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return record
+
+    def test_three_days_quiet_reasks_once_then_expires_with_sender_notice(self):
+        request_id, _ = self.new_request()
+        record = pr.load(request_id)
+        base = record["updated"]
+        self._age_record(request_id, updated=base - 4 * 86400)
+        counts = pr.maintain(now=base)
+        self.assertEqual(counts["reasked"], 1, counts)
+        after = pr.load(request_id)
+        self.assertEqual(after["state"], "open")
+        self.assertIn("reask", after)
+        notice_ref = after["reask"]["ref"]
+        row = peer_message._read_pending(notice_ref)
+        self.assertIsNotNone(row)
+        self.assertEqual((row["to"] or {}).get("session_id"), B[1])
+        # A second pass right away does not re-ask again.
+        self.assertEqual(pr.maintain(now=base)["reasked"], 0)
+        # Two more quiet days: expiry through the cancel path + sender notice.
+        counts = pr.maintain(now=base + 2 * 86400 + 1)
+        self.assertEqual(counts["expired"], 1, counts)
+        expired = pr.load(request_id)
+        self.assertEqual(expired["state"], "cancelled")
+        self.assertTrue((expired.get("cancel") or {}).get("deadline"))
+        self.assertIn("만료", expired["cancel"]["reason"])
+        notice = expired["cancel"].get("notice_ref")
+        self.assertTrue(notice)
+        notice_row = peer_message._read_pending(notice)
+        self.assertEqual((notice_row["to"] or {}).get("session_id"), A[1])
+        # The re-ask row (still pending) is withdrawn for every writer.
+        self.assertTrue(peer_request_withdrawn(
+            peer_message._read_pending(notice_ref)))
+
+    def test_reply_after_reask_restarts_the_clock(self):
+        request_id, _ = self.new_request()
+        base = pr.load(request_id)["updated"]
+        self._age_record(request_id, updated=base - 4 * 86400)
+        self.assertEqual(pr.maintain(now=base)["reasked"], 1)
+        rc, out = self.report(B, request_id, result="half done", partial=True)
+        self.assertEqual(rc, 0, out)
+        counts = pr.maintain(now=base + 2 * 86400 + 3600)
+        self.assertEqual(counts["expired"], 0, counts)
+        self.assertEqual(pr.load(request_id)["state"], "partial")
+
+    def test_ended_recipient_expires_without_reask(self):
+        import peer_steward_native
+        request_id, _ = self.new_request()
+        base = pr.load(request_id)["updated"]
+        self._age_record(request_id, updated=base - 1 * 86400)
+        self.patch(peer_steward_native, "native_lifetime", lambda *a, **k: "ended")
+        counts = pr.maintain(now=base)
+        self.assertEqual((counts["reasked"], counts["expired"]), (0, 1), counts)
+        expired = pr.load(request_id)
+        self.assertEqual(expired["state"], "cancelled")
+        self.assertIn("받는 세션 종료", expired["cancel"]["reason"])
+
+
 class RealLineageTest(Fixture):
     """The confirmed-successor rule against Hearting's own lineage rows, not a replaced reader."""
 
