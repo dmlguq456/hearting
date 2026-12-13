@@ -736,6 +736,13 @@ def _role_winners(markers, rows, evidence, relations=(), table=None):
             return None
         return next(iter(identities)), next(iter(repositories))
 
+    def child_for(target):
+        harness = str(target.get("harness") or "").lower()
+        sid = target.get("session_id")
+        candidates = by_key.get((harness, sid), ()) if sid \
+            else by_name.get((harness, target.get("name")), ())
+        return one(candidates)
+
     resolved = []
     try:
         import sys
@@ -763,10 +770,7 @@ def _role_winners(markers, rows, evidence, relations=(), table=None):
         except Exception:
             continue
         for target in targets:
-            harness = str(target.get("harness") or "").lower()
-            sid = target.get("session_id")
-            candidates = by_key.get((harness, sid), ()) if sid else by_name.get((harness, target.get("name")), ())
-            child = one(candidates)
+            child = child_for(target)
             if child is None or child[1] != parent[1]:
                 continue
             resolved.append((parent[0], child[0], target, parent_key))
@@ -779,10 +783,7 @@ def _role_winners(markers, rows, evidence, relations=(), table=None):
         if parent is None:
             continue
         for target in relation.get("targets") or ():
-            harness = str(target.get("harness") or "").lower()
-            sid = target.get("session_id")
-            candidates = by_key.get((harness, sid), ()) if sid else by_name.get((harness, target.get("name")), ())
-            child = one(candidates)
+            child = child_for(target)
             if child is None or child[1] != parent[1]:
                 continue
             resolved.append((parent[0], child[0], target, parent_key))
