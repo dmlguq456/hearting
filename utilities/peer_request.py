@@ -216,6 +216,39 @@ def _endpoint(value):
             and isinstance(value.get("session_id"), str) and bool(_SAFE.fullmatch(value["session_id"])))
 
 
+# A request to a window with no session yet (OpenCode's home route) names its recipient session
+# as this until the session its first input makes has received it (``_first_receiver``). No
+# send path takes it as a session (``peer_message.usable_session_id``).
+UNBOUND = "-"
+
+
+def unbound(record):
+    """True while a window request's recipient session is not known yet."""
+    return record["recipient"].get("session_id") == UNBOUND
+
+
+def _first_receiver(record):
+    """The session that received a window request's first revision, as a recipient endpoint.
+
+    Its sealed row was bound to that window and its native; the native's own receipt bound
+    it to the session it made (``peer-message`` receive). None until then."""
+    first = revision_of(record, 1)
+    if first is None:
+        return None
+    try:
+        peer_message = _peer_message_module()
+        row = peer_message._read_pending(first["transfer_ref"])
+        bound = peer_message.pending_delivery_recipient(row) if (row or {}).get("state") == "received" else None
+        if (not bound or bound.get("harness") != record["recipient"]["harness"]
+                or not _SAFE.fullmatch(str(bound.get("session_id") or "")) or bound["session_id"] == UNBOUND):
+            return None
+        alias = peer_message.peer_alias(bound["harness"], bound["session_id"])
+    except Exception:  # noqa: BLE001 - an unread row keeps the request on its window
+        return None
+    return {"harness": bound["harness"], "session_id": bound["session_id"],
+            "name": "" if alias == "[?]" else alias.strip("[]")}
+
+
 def load(request_id):
     """The validated record (also one whose first revision is not confirmed), or None.
 
@@ -299,7 +332,8 @@ def _index():
 
     The record files are read for any id the index lacks, and ids whose record is
     gone are dropped; the corrected index is written back. A request's two sessions
-    never change after it is created, so a cached pair stays right."""
+    never change after it is created, so a cached pair stays right; the one exception,
+    a window request taking its receiving session (``settle``), rewrites its entry."""
     parties, ids = _index_load(), _record_ids()
     if ids == set(parties):
         return parties
@@ -544,15 +578,24 @@ def _settle_locked(record, *, known=None, transfer_ref=None, now=None):
     if _discussion_due(record, now):
         _cancel_locked(record, _DISCUSSION_DEADLINE, now, deadline=True)
         changed = True
+    if unbound(record) and (receiver := _first_receiver(record)):
+        record["recipient"] = _identity(receiver)
+        _event(record, "received-by", session_id=receiver["session_id"])
+        changed = True
+        # The index is never taken before a request lock, so it may be taken under one.
+        with contextlib.suppress(OSError, ValueError):
+            _index_record(record)
     return changed, result
 
 
 def _needs_settlement(record, now):
-    return _sending(record) or _discussion_due(record, now)
+    return _sending(record) or _discussion_due(record, now) or (unbound(record) and record["revisions"])
 
 
 def settle(request_id, *, now=None):
-    """Finish interrupted confirmations, then apply the discussion deadline."""
+    """Finish interrupted confirmations, then apply the discussion deadline.
+
+    A window request whose first revision has been received takes its receiving session here."""
     record = load(request_id)
     if record is None or not _needs_settlement(record, time.time() if now is None else now):
         return record
@@ -1246,8 +1289,11 @@ def _age_notice(record, reason):
 
 
 def _age_pass(record, now):
-    """Settle sealed replies before claiming a reminder or cancelling under the same lock."""
-    if record is None or record["state"] not in _OPEN_STATES:
+    """Settle sealed replies before claiming a reminder or cancelling under the same lock.
+
+    A window request no session has received yet is not aged: its message's own delivery
+    duty says it is undelivered."""
+    if record is None or record["state"] not in _OPEN_STATES or unbound(record):
         return None
     request_id = record["id"]
     with request_lock(request_id):
@@ -1342,7 +1388,7 @@ def recipient_load(harness, sid):
     read failure, an unknown lifetime, or a sid-less pane target yields ""
     -- the send line simply carries no token (DESIGN-SESSION-LOAD-AWARE-1214).
     """
-    if not harness or not sid:
+    if not harness or not sid or sid == UNBOUND:
         return ""
     try:
         from peer_steward_native import native_lifetime

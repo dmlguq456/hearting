@@ -17,6 +17,9 @@ from what Hearting already holds, never from a Herdr or tmux answer:
   Herdr configuration. Another server's window with the same number never matches.
   A session a native service process hosts (Claude's background daemon) carries the
   value that service inherited, not one a window gave it, so it never matches.
+  A window whose one seat is OpenCode's home route (``-``: no session yet) resolves, for a
+  caller that delivers a first input (``unselected=True``), to the window itself: no
+  session id, the window and the seat's native birth. That first input makes the session.
 
 What cannot be resolved is refused with a named reason; nothing is guessed.
 """
@@ -320,14 +323,73 @@ def window_seat(target, endpoint, sessions=None):
     return (*next(iter(seats)), matches), None
 
 
-def _resolve_pane(target, endpoint):
+def unselected_seat(seat):
+    """``[native_pid, native_start]`` when a ``window_seat`` answer is one OpenCode home seat, else None.
+
+    The host publishes OpenCode's home route as ``-`` (host.cjs): a native with no session yet,
+    whose first submitted input makes one. Only that shell seat is window-bound; a census row
+    with no seat (no host to take a first input) and Codex or Claude ``-`` seats (skipped in
+    ``native_sessions``: their native record names the session) never are."""
+    if seat is None or seat[0] != "opencode" or seat[1] or len(seat[2]) != 1:
+        return None
+    binding = seat[2][0].get("binding") or {}
+    if binding.get("sid") != "-" or binding.get("native_pid") != seat[2][0].get("pid"):
+        return None
+    return [binding["native_pid"], binding.get("native_start")]
+
+
+def _resolve_pane(target, endpoint, *, unselected=False):
     seat, reason = window_seat(target, endpoint)
+    if seat is not None and not seat[1] and unselected and (birth := unselected_seat(seat)):
+        return _identity(seat[0], None, pane=target, seat=birth), None
     if seat is None or not seat[1]:
         return None, reason or "target-session-unresolved"
     return _identity(seat[0], seat[1], pane=target), None
 
 
-def _resolve_name(target):
+def _named_by_registry(harness):
+    """Whether this harness's sessions carry a registry name (``session_registry.WRITER_SUPPORT``)."""
+    _tools_path()
+    try:
+        from fleet.session_registry import WRITER_SUPPORT
+    except Exception:
+        return True
+    return WRITER_SUPPORT.get(harness) != "not-implemented"
+
+
+def _started_window(target, started, endpoint, sessions, unselected):
+    """The window a caller's own start of ``target`` opened, while the same native holds it.
+
+    Only for a harness whose sessions get no registry name (OpenCode): its start name is
+    otherwise never found. The start record's process (``start_process``) must be the
+    window's live seat now (same pid and birth), so a reused window id never matches."""
+    found = {}
+    for entry in started or ():
+        if (not isinstance(entry, dict) or entry.get("source") != "start" or entry.get("name") != target
+                or entry.get("harness") not in HARNESSES or _named_by_registry(entry["harness"])):
+            continue
+        process = entry.get("start_process")
+        pane = started_pane_address(entry, endpoint)
+        if not pane or not isinstance(process, list) or len(process) != 2:
+            continue
+        seat, _reason = window_seat(pane, endpoint, sessions)
+        if seat is None or seat[0] != entry["harness"] or len(seat[2]) != 1:
+            continue
+        row = seat[2][0]
+        binding = row.get("binding") or {}
+        birth = binding.get("native_start") if binding.get("native_pid") == row["pid"] else None
+        if birth is None:
+            import process_row
+            birth = (process_row.row(row["pid"]) or {}).get("start")
+        if [row["pid"], str(birth or "")] == [process[0], str(process[1])]:
+            found[pane] = seat
+    if len(found) != 1:
+        return (None, "target-name-ambiguous") if found else (None, "target-name-not-found")
+    pane = next(iter(found))
+    return _resolve_pane(pane, endpoint, unselected=unselected)
+
+
+def _resolve_name(target, *, started=None, endpoint=None, unselected=False):
     try:
         sessions = native_sessions()
     except Exception:
@@ -339,6 +401,11 @@ def _resolve_name(target):
     if len(seats) > 1:
         return None, "target-name-ambiguous"
     if not seats:
+        if started and endpoint is not None:
+            try:
+                return _started_window(target, started, endpoint, sessions, unselected)
+            except Exception:
+                return None, "target-observation-unavailable"
         return None, "target-name-not-found"
     return _follow_parked(_identity(*next(iter(seats)))), None
 
@@ -355,10 +422,15 @@ def is_herdr_pane_address(target):
     return is_pane_address(target) and _TMUX_PANE.fullmatch(target) is None
 
 
-def resolve(target, *, server=None, environ=None, namespace=None):
+def resolve(target, *, server=None, environ=None, namespace=None, unselected=False, started=None):
     """``(identity, reason)``: identity is ``{harness, session_id[, pane]}`` or None.
 
-    ``namespace`` is a retained message's recorded Herdr socket (``caller_endpoint``)."""
+    ``namespace`` is a retained message's recorded Herdr socket (``caller_endpoint``).
+    ``unselected`` takes a window whose one seat is OpenCode's home route as
+    ``{harness, session_id: None, pane, seat: [native_pid, native_start]}`` (a first input
+    makes its session); without it that window stays ``target-session-unresolved``.
+    ``started`` is the caller's own steward entries: a name found nowhere else may name the
+    window the caller started under it (``_started_window``)."""
     if not isinstance(target, str) or not target:
         return None, "target-not-found"
     if ":" in target and target.split(":", 1)[0] in HARNESSES:
@@ -370,8 +442,11 @@ def resolve(target, *, server=None, environ=None, namespace=None):
     if tag:
         return _resolve_tag(tag.group(1))
     if is_pane_address(target):
-        return _resolve_pane(target, caller_endpoint(environ, server=server, namespace=namespace))
-    found, reason = _resolve_name(target)
+        return _resolve_pane(target, caller_endpoint(environ, server=server, namespace=namespace),
+                             unselected=unselected)
+    found, reason = _resolve_name(
+        target, started=started, unselected=unselected,
+        endpoint=caller_endpoint(environ, server=server, namespace=namespace) if started else None)
     if found is None and reason == "target-name-not-found" and _BARE_TAG.fullmatch(target):
         return _resolve_tag(target)
     return found, reason

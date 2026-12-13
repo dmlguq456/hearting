@@ -1864,6 +1864,48 @@ def claim_pending_first_input(ref, recipient, process_proof):
     return writing
 
 
+def window_first_input_rows(proof):
+    """Every readable row sealed for one window's first input: the same admission proof.
+
+    Only rows whose stored proof names this process are read in full (their transfer
+    records checked); every other row is passed over on its raw bytes."""
+    rows = []
+    for path in sorted(_pending_dir().glob("*.json")):
+        raw_row, _raw = _raw_pending_row(path)
+        if not isinstance(raw_row, dict) or not first_input_process_matches(
+                raw_row.get("first_input_process"), proof):
+            continue
+        try:
+            row = _read_pending(path.stem)
+        except (OSError, ValueError):
+            continue
+        expected = pending_first_input_process(row)
+        if expected is not None and first_input_process_matches(expected, proof):
+            rows.append(row)
+    return rows
+
+
+def bind_window_rows(proof, recipient, rows=None):
+    """Bind a window's waiting first-input rows to the session its first input made.
+
+    ``recipient`` is ``{harness, session_id}``: the session the same native process (``proof``'s)
+    holds now. Only once one of these rows was received by that session (the native's own receipt
+    bound it there) is it the session the first input made, not one a person opened before it:
+    then every row not yet sent is bound to it and leaves as that session's rows do. A row the host
+    already submitted is bound only by that receipt, never here: it is never sent again.
+    Returns the refs bound now."""
+    rows = window_first_input_rows(proof) if rows is None else rows
+    target = {"harness": recipient["harness"], "session_id": recipient["session_id"],
+              "pane_id": proof["pane_id"]}
+    if not any(row.get("state") == "received"
+               and _same_transfer_session(pending_delivery_recipient(row), target) for row in rows):
+        return []
+    return [row["ref"] for row in rows
+            if row.get("state") == "pending" and not row.get("rpc_claim")
+            and pending_delivery_recipient(row) is None
+            and bind_pending_recipient(row["ref"], target, process_proof=proof)]
+
+
 def _rpc_claim_recipient(recipient):
     return {key: recipient.get(key) for key in ("harness", "session_id", "pane_id")}
 
@@ -5149,9 +5191,38 @@ def _note_received_peer(text, recipient):
         pass
 
 
+def _settle_window_receipt(text, recipient):
+    """After a window's first input was received: its other rows and its request follow.
+
+    The session that received it is the one that input made (its native's receipt bound the
+    row). The window's rows still waiting are bound to it (``bind_window_rows``), and a request
+    sealed for the window takes it as its recipient (``peer_request.settle``). Never costs the
+    receipt; the courier and the request's next ordinary read repeat both."""
+    try:
+        match = list(_PEER_TRAILER_RE.finditer(expand_display_text(text, recipient) or ""))[-1:]
+        _name, separator, ref = ((match[0].group("name") or "") if match else "").rpartition("; ref=")
+        if not separator or not re.fullmatch(r"[0-9a-f]{32}", ref) or not _valid_transfer_endpoint(recipient):
+            return
+        row = _read_pending(ref)
+        proof = pending_first_input_process(row)
+        if (proof is None or row.get("state") != "received"
+                or not _same_transfer_session(pending_delivery_recipient(row), recipient)):
+            return
+        bind_window_rows(proof, recipient)
+        seal = row.get("request")
+        if isinstance(seal, dict) and seal.get("id"):
+            import peer_request
+            peer_request.settle(seal["id"])
+    except Exception:  # noqa: BLE001 - the receipt already stands
+        pass
+
+
 def receive_peer_message(text, recipient, project="", *, summary_text=""):
     try:
-        return _receive_peer_message(text, recipient, project, summary_text=summary_text)
+        rc = _receive_peer_message(text, recipient, project, summary_text=summary_text)
+        if rc == 0:
+            _settle_window_receipt(text, recipient)
+        return rc
     finally:
         # Decision queue writes are outside the exact receiver's pending lock.
         try:

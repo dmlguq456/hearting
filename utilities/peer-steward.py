@@ -272,18 +272,19 @@ def _slug_name_target(target):
     return slug if slug != target else None
 
 
-def _resolve_address_name(target, server=None):
+def _resolve_address_name(target, server=None, **options):
     """`peer_address.resolve`, with one slug retry for a display name.
 
     A session started under a Korean or spaced display name is registered in
     herdr under its slug; the registry may carry either spelling, so a miss
-    on the display name retries the slug the same way herdr lookups do."""
+    on the display name retries the slug the same way herdr lookups do.
+    ``options`` are `peer_address.resolve`'s (``unselected``, ``started``)."""
     import peer_address
-    identity, reason = peer_address.resolve(target, server=server)
+    identity, reason = peer_address.resolve(target, server=server, **options)
     if identity is None:
         slug = _slug_name_target(target)
         if slug:
-            retried, retry_reason = peer_address.resolve(slug, server=server)
+            retried, retry_reason = peer_address.resolve(slug, server=server, **options)
             if retried is not None:
                 return retried, None
             reason = retry_reason or reason
@@ -6270,6 +6271,23 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             "ref": ref, "reason": "received-binding-unverified"})
         return
     native_recipient = peer_message.pending_delivery_recipient(row)
+    if (not native_recipient and (row.get("to") or {}).get("harness") == "opencode"
+            and peer_message.pending_first_input_process(row) is not None):
+        # An OpenCode window with no session yet (its home route), sealed with the native that
+        # held it: that native's host takes its first input, or binds it once the session the
+        # first input made exists. A Codex or Claude window row keeps the rule below.
+        import session_shell
+        result = session_shell.deliver_pending(ref, row["to"]["harness"], None) or {}
+        if row.get("state") == "pending":
+            try:
+                peer_message.note_pending_hold(ref, "" if result.get("ok") else str(result.get("hold") or ""),
+                                               result.get("held"))
+            except (OSError, ValueError):
+                pass
+        _ensure_sender_delay_notice_if_due(row, store)
+        checkpoint(state="pending", observation={"ref": ref, "state": row.get("state"),
+                                                 "reason": result.get("reason") or "awaiting-exact-receiver-ref"})
+        return
     if not native_recipient:
         # A window-bound row without a session id (first input to a fresh window)
         # has no Hearting record to deliver through. It is never typed.
@@ -9285,15 +9303,47 @@ def _codex_submission(sid, binding, pane, native_owner=None):
     return options
 
 
+def _own_start_entries(harness, sid):
+    """The caller's own steward entries (its starts among them), for a start name; else None."""
+    if not peer_message.usable_session_id(sid):
+        return None
+    try:
+        return peer_message.steward_evidence_targets(peer_message._steward_marker(harness, sid)) or None
+    except Exception:  # noqa: BLE001 - an unread marker keeps the plain name lookup
+        return None
+
+
+def _window_first_input(identity):
+    """The admission proof (``peer-first-input-process-v1``) of a window-bound identity, else None.
+
+    ``peer_address`` gives a window whose one seat is OpenCode's home route as
+    ``{harness, session_id: None, pane, seat: [native_pid, native_start]}``. The row sealed for
+    it carries that native's birth: only the same process may take its first input
+    (``session_shell.deliver_pending``) and bind the session it makes (receive)."""
+    seat, pane = identity.get("seat"), identity.get("pane")
+    if identity.get("session_id") is not None or not isinstance(seat, list) or len(seat) != 2:
+        return None
+    try:
+        namespace = os.readlink(f"/proc/{int(seat[0])}/ns/pid")
+    except (OSError, ValueError, TypeError):
+        return None
+    proof = {"schema": "peer-first-input-process-v1", "harness": identity.get("harness"),
+             "pid": seat[0], "start": str(seat[1] or ""), "pid_namespace": namespace, "pane_id": pane}
+    return proof if peer_message._valid_first_input_process(proof) else None
+
+
 def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
                        expected_recipient=None, on_prepared=None, producer_binding=None, handoff=None,
                        binding=None, pane=None, native_owner=None, sender_row=None, request=None,
-                       display_line=None, private_body=False):
+                       display_line=None, private_body=False, first_input=None):
     """Native-session address using the existing sealed message and carrier.
 
     Delivery never types into a window: a shell attachment takes it through its host
     (``status`` -> ``inject``), Codex through its exact native queue, and any other
-    session keeps the row pending for its next native callback (hook context, plugin)."""
+    session keeps the row pending for its next native callback (hook context, plugin).
+    ``first_input`` is the admission proof of a window with no session yet (``sid`` None):
+    the row is bound to that window and that native, and its host's first input makes the
+    session (``session_shell.deliver_pending``)."""
     import peer_address
     import session_shell
     if expected_recipient is not None and (harness, sid) != expected_recipient:
@@ -9302,6 +9352,9 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
     sender_sid, sender_harness, _project = from_identity
     sender = sender_row or {"harness": sender_harness, "session_id": sender_sid, "name": from_name}
     recipient = {"harness": harness, "session_id": sid, "name": args.target}
+    duty_target = f"{harness}:{sid}"
+    if first_input is not None:
+        recipient["pane_id"] = duty_target = first_input["pane_id"]
     started = time.monotonic()
     reference_evidence = None
     if (not args.no_trailer
@@ -9317,14 +9370,14 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             original_target=args.target, server=_HERDR_SESSION or "default",
             prepared=prepared,
             namespace=_PEER_NAMESPACE, request=request, display_line=display_line,
-            private_body=private_body)
+            private_body=private_body, first_input_process=first_input)
         if on_prepared is not None:
             on_prepared(ref)
     except (OSError, ValueError):
         if not prepared:
             print("prompted=unverified reason=peer-pending-unavailable")
             return 5
-        return _prompt_sealed_unread(args, prepared[-1], producer_binding, f"{harness}:{sid}")
+        return _prompt_sealed_unread(args, prepared[-1], producer_binding, duty_target)
     try:
         row = peer_message._read_pending(ref)
     except (OSError, ValueError):
@@ -9333,7 +9386,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         row = prepared[-1]  # Retention can prune an already-verified receipt during preparation.
     if row is None:
         return _prompt_sealed_unread(args, prepared[-1] if prepared else None,
-                                     producer_binding, f"{harness}:{sid}", ref=ref)
+                                     producer_binding, duty_target, ref=ref)
     pinned = peer_message.pending_delivery_recipient(row)
     if pinned is not None and not peer_message._same_transfer_session(pinned, recipient):
         # The same retained request may outlive its original name association. Keep
@@ -9355,6 +9408,14 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             result = {"ok": False, "reason": "awaiting-native-receiver"}
         elif binding is not None and _current_shell_binding(harness, sid)[0] != binding:
             result = {"ok": False, "reason": "target-process-changed"}
+        elif first_input is not None:
+            # A window with no session yet: its host's first input makes one (same native only).
+            result = session_shell.deliver_pending(ref, harness, None)
+            if not result.get("ok") and result.get("hold"):
+                try:
+                    peer_message.note_pending_hold(ref, str(result["hold"]), result.get("held"))
+                except (OSError, ValueError):
+                    pass
         elif harness == "codex":
             # Same exact native queue; shell display grants no start permission
             # beyond the host's own idle/empty/unfocused input observation.
@@ -9393,13 +9454,15 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         # wake when the window frees reaches it at once. Before, the duty waited for the notice
         # courier's next turn over this recipient (12-11: two minutes). Any other outcome keeps
         # the notice checkpoint's own recovery.
-        _schedule_message_obligation(current, f"{harness}:{sid}", pane=pane)
+        _schedule_message_obligation(current, duty_target, pane=pane)
     surface = "codex-queue" if harness == "codex" else harness + "-native"
     # The receipt/via names name the path actually taken, not the attachment
     # that exists: an OpenCode peer-text row with a shell attachment still leaves by the
     # native callback (`session_shell.deliver_pending` refuses the screen
     # inject), so it is not stamped session-shell; a runtime row (answer, notice) is.
-    shell_path = binding is not None and not (harness == "opencode" and session_shell.peer_text_row(row))
+    # A window's first input (no session yet) is the one OpenCode row its host takes.
+    shell_path = first_input is not None or (
+        binding is not None and not (harness == "opencode" and session_shell.peer_text_row(row)))
     elapsed_ms = int((time.monotonic() - started) * 1000)
     _record(to_harness=harness, to_name=args.target, kind=_prompt_message_kind(body, request),
             summary_text=text, to_session_id=sid, to_pane=None, ref=row.get("refs", args.ref),
@@ -9415,8 +9478,9 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         load_token = _pr.recipient_load(harness, sid)
     except Exception:  # noqa: BLE001 - a display token never costs the send
         load_token = ""
+    alias = first_input["pane_id"] if first_input is not None else peer_message.peer_alias(harness, sid)
     print(f"prompted={outcome} target={args.target} to_harness={harness} "
-          f"to_alias={peer_message.peer_alias(harness, sid)} kind={_prompt_message_kind(body, request)} "
+          f"to_alias={alias} kind={_prompt_message_kind(body, request)} "
           f"ref={ref} via={'session-shell' if shell_path else surface} "
           f"ms={elapsed_ms} reason={reason}" + (f" {load_token}" if load_token else ""))
     _prompt_carrier_note(ref, args.target, outcome)
@@ -9535,17 +9599,35 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
             print(f"prompted=false reason={why}")
             return 5
 
+    # A person's or supervisor's own send (no expected recipient, no runtime producer, no relay)
+    # may reach a window whose session its first input will make (`peer_address` ``unselected``).
+    first_input_send = expected_recipient is None and producer_binding is None and sender is None
+    first_input = None
     if resolved_recipient is not None:
         identity = {"harness": resolved_recipient.get("harness"),
                     "session_id": peer_message.usable_session_id(resolved_recipient.get("session_id"))}
-        reason = None if identity["harness"] in _PROMPT_HARNESSES and identity["session_id"] else (
+        if (first_input_send and not identity["session_id"]
+                and (first_input := _window_first_input(resolved_recipient))):
+            identity.update(pane=resolved_recipient.get("pane"), seat=resolved_recipient.get("seat"))
+        reason = None if identity["harness"] in _PROMPT_HARNESSES and (identity["session_id"] or first_input) else (
             "target-session-unresolved")
     else:
-        identity, reason = _resolve_address_name(args.target, server=_HERDR_SESSION)
+        identity, reason = _resolve_address_name(
+            args.target, server=_HERDR_SESSION,
+            **({"unselected": True, "started": _own_start_entries(from_harness, from_sid)}
+               if first_input_send else {}))
+        if identity is not None and not reason and identity.get("session_id") is None:
+            first_input = _window_first_input(identity)
+            reason = None if first_input else "target-session-unresolved"
     if identity is None or reason:
         return unresolved_reply(args, body, reason or "target-observation-unavailable",
                                   **unresolved)
     t_harness, t_sid = identity["harness"], identity["session_id"]
+    if first_input is not None:
+        return _cmd_prompt_native(args, body, t_harness, None, pane=first_input["pane_id"],
+            first_input=first_input, from_identity=from_identity, from_name=from_name,
+            on_prepared=on_prepared, handoff=handoff, sender_row=sender_row, request=request,
+            display_line=display_line, private_body=private_body)
     if expected_recipient is not None and (t_harness, t_sid) != expected_recipient:
         _prompt_failure_ledger(args.target, "target-identity-changed", [],
                                kind=_prompt_message_kind(body), ref=args.ref,

@@ -714,8 +714,64 @@ def peer_text_row(row) -> bool:
     return not (isinstance(row, dict) and row.get("producer_binding") is not None)
 
 
-def deliver_pending(ref: str, harness: str, sid: str) -> dict:
-    """Use the existing peer claim once; socket acceptance is not a receipt."""
+FIRST_INPUT_WAIT = "awaiting-first-input-receipt"
+
+
+def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
+    """A row bound to a window with no session yet (OpenCode's home route): its first input.
+
+    Only the native process that held the window when the row was sealed takes it (the row's
+    ``first_input_process``: same pid and birth). While that native's seat is still ``-`` its host
+    submits this one row through the ordinary ``inject`` (idle, empty composer, no other first
+    input of the window in flight); the submission makes the session, and the native's own
+    receipt binds the row to it (``peer-message`` receive). Once the same native holds a session,
+    the window's rows are bound to it (``bind_window_rows``) and leave as any row of that session
+    does (OpenCode: its plugin callback). A draft, a form or a turn holds it; another process in
+    the window never takes it."""
+    proof = peer.pending_first_input_process(row) if row else None
+    if harness != "opencode" or proof is None or proof["harness"] != harness:
+        return {"ok": False, "reason": "target-session-unresolved", "not_started": True}
+    seats = [binding for binding in bindings(harness=harness)
+             if (binding["native_pid"], binding["native_start"]) == (proof["pid"], proof["start"])]
+    if len(seats) != 1:
+        return {"ok": False, "reason": "target-process-changed", "not_started": True}
+    seat = seats[0]
+    rows = peer.window_first_input_rows(proof)
+    if seat["sid"] != "-":
+        peer.bind_window_rows(proof, {"harness": harness, "session_id": seat["sid"]}, rows)
+        current = peer._read_pending(ref)
+        bound = peer.pending_delivery_recipient(current)
+        if bound is not None and (current or {}).get("state") == "pending":
+            return deliver_pending(ref, harness, bound["session_id"])
+        return {"ok": False, "reason": FIRST_INPUT_WAIT, "hold": FIRST_INPUT_WAIT, "not_started": True}
+    if row.get("state") != "pending" or any(
+            other["ref"] != ref and (other.get("rpc_claim") or other.get("state") in ("unverified", "queued"))
+            for other in rows):
+        # One first input per window: the next waits for the session the first one makes.
+        return {"ok": False, "reason": FIRST_INPUT_WAIT, "hold": FIRST_INPUT_WAIT, "not_started": True}
+    before = control(seat, "status", courier=True)
+    if not before.get("ok") or before.get("state") != "idle" or not before.get("empty"):
+        return {"ok": False, "reason": "not-idle-empty", "hold": _hold(seat, before), "not_started": True,
+                "held": _held_detail("status", before)}
+    reserved = peer.reserve_pending_first_input(ref, {"harness": harness, "pane_id": proof["pane_id"]}, proof)
+    if reserved is None:
+        return {"ok": False, "reason": "peer-delivery-already-claimed", "not_started": True}
+    result = control(seat, "inject", ref=ref, claim=reserved["rpc_claim"], epoch=before.get("epoch"))
+    if result.get("not_started") is True and result.get("reason") in ("not-idle-empty", "input-changed"):
+        result = {**result, "hold": str(result.get("hold") or "unobserved"),
+                  "held": _held_detail("inject", result)}
+    if result.get("not_started") is True:
+        if not peer.release_unstarted_pending_write(reserved, receipt="session-shell-not-started"):
+            peer.release_pending_herdr_claim(reserved, receipt="session-shell-not-started")
+    elif result.get("ok"):
+        peer.mark_pending_prompt_queued(ref, reserved["rpc_claim"], receipt="native-first-input-submitted")
+    return result
+
+
+def deliver_pending(ref: str, harness: str, sid: str | None) -> dict:
+    """Use the existing peer claim once; socket acceptance is not a receipt.
+
+    ``sid`` None is a row bound to a window with no session yet (``_deliver_first_input``)."""
     if harness not in ("claude", "opencode"):
         return {"ok": False, "reason": "native-queue-required", "not_started": True}
     # A request revision superseded or cancelled before delivery is not sent (peer_request).
@@ -726,6 +782,14 @@ def deliver_pending(ref: str, harness: str, sid: str) -> dict:
         row = None
     if row and peer._request_withdrawn(row):
         return {"ok": False, "reason": "request-withdrawn", "not_started": True}
+    if sid is None:
+        bound = peer.pending_delivery_recipient(row) if row else None
+        if bound is None:
+            try:
+                return _deliver_first_input(peer, ref, harness, row)
+            except (OSError, ValueError):
+                return {"ok": False, "reason": "peer-pending-unavailable", "not_started": True}
+        sid = bound["session_id"]
     if harness == "opencode" and peer_text_row(row):
         # OpenCode peer rows reach the session through its plugin callback
         # (`pendingPeerDelivery`: promptAsync plus exact-history ACK), not by
@@ -2943,9 +3007,18 @@ def _backend_operation(request: dict) -> dict:
         peer = _peer_message()
         row = peer._read_pending(request.get("ref"))
         claim = request.get("claim")
+        # A window's first input (`_deliver_first_input`): this seat is still the home route, and
+        # its native is the process the row was sealed for (same pid and birth).
+        proof = peer.pending_first_input_process(row) if row else None
+        first_input = bool(
+            isinstance(claim, dict) and claim.get("first_input") is True and sid == "-"
+            and proof is not None and proof["harness"] == harness
+            and (proof["pid"], proof["start"]) == (binding["native_pid"], binding["native_start"])
+            and claim.get("recipient") == {"harness": harness, "session_id": None,
+                                           "pane_id": proof["pane_id"]})
         if (not row or row.get("state") != "pending" or row.get("no_trailer")
                 or not isinstance(claim, dict) or row.get("rpc_claim") != claim
-                or not peer._pending_target_matches(row, {"harness": harness, "session_id": sid})):
+                or not (first_input or peer._pending_target_matches(row, {"harness": harness, "session_id": sid}))):
             return {"ok": False, "reason": "peer-claim-changed"}
         owner = process(claim.get("pid"))
         if not owner or owner["start"] != claim.get("start"):
@@ -2969,7 +3042,8 @@ def _backend_operation(request: dict) -> dict:
         # The source's existing first-write predicate belongs here, after the
         # final native observation, while the reservation is still pending.
         # The live sender owns this claim; the private parent owns this PTY.
-        begun = peer.begin_pending_write(row, recipient={"harness": harness, "session_id": sid},
+        begun = peer.begin_pending_write(
+            row, recipient=claim["recipient"] if first_input else {"harness": harness, "session_id": sid},
             receipt="session-shell-inflight", claimant={"pid": owner["pid"], "start": owner["start"]})
         if begun is None:
             return {"ok": False, "reason": "peer-claim-changed"}

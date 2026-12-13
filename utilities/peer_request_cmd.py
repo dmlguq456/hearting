@@ -176,13 +176,13 @@ def _started_pane(steward, me, name):
     panes = set()
     try:
         for entry in steward.peer_message.steward_evidence_targets(marker):
-            if (entry.get("source"), entry.get("harness"), entry.get("name")) != ("start", "codex", name):
+            if (entry.get("source"), entry.get("name")) != ("start", name) or entry.get("harness") not in pr._HARNESSES:
                 continue
             pane = peer_address.started_pane_address(entry, endpoint)
             if not pane:
                 continue
             rows = peer_address.pane_sessions(pane, endpoint)
-            if len(rows) != 1 or rows[0]["harness"] != "codex":
+            if len(rows) != 1 or rows[0]["harness"] != entry["harness"]:
                 continue
             sid, pid = rows[0]["sid"], rows[0]["pid"]
             start = steward._proc_start_ticks(pid) if not sid else None
@@ -197,10 +197,23 @@ def _started_pane(steward, me, name):
 
 # --- request ---------------------------------------------------------------
 
-def _resolve(steward, target):
+def _resolve(steward, target, me=None):
+    """``(identity, reason)`` for a request's recipient.
+
+    A window whose session its first input will make (OpenCode's home route) is
+    ``{harness, session_id: None, pane, seat}`` for a plain request (``me`` given): it is sealed
+    for that window and native, and the record takes the receiving session at first receipt
+    (``peer_request.UNBOUND``). A start name the caller opened that window under finds it too."""
     import peer_address
-    identity, reason = peer_address.resolve(target, server=steward._HERDR_SESSION)
+    options = {}
+    if me is not None:
+        options = {"unselected": True, "started": steward._own_start_entries(me["harness"], me["session_id"])}
+    identity, reason = peer_address.resolve(target, server=steward._HERDR_SESSION, **options)
     sid = steward.peer_message.usable_session_id((identity or {}).get("session_id"))
+    if (identity is not None and not reason and me is not None and identity.get("session_id") is None
+            and identity.get("harness") in steward._PROMPT_HARNESSES
+            and steward._window_first_input(identity) is not None):
+        return identity, None
     if identity is None or reason or identity.get("harness") not in steward._PROMPT_HARNESSES or not sid:
         return None, reason or "target-session-unresolved"
     return {**identity, "session_id": sid}, None
@@ -241,7 +254,10 @@ def request(args, steward):
     body = _read_body(args).rstrip("\n")
     if not body.strip():
         return _refuse("request=-", "empty-body")
-    identity, reason = _resolve(steward, args.target)
+    routes = list(dict.fromkeys(getattr(args, "route", None) or ()))
+    # A plain request may reach a window whose session its first input makes; a route hand-off
+    # or a discussion names sessions from the start.
+    identity, reason = _resolve(steward, args.target, None if routes or discussion else me)
     if identity is None:
         # A request is bound to one exact session. An address Hearting cannot
         # resolve is refused, never kept pending under a guessed recipient.
@@ -249,11 +265,11 @@ def request(args, steward):
             return _refuse("request=-", reason, 5, pane=pane,
                            hint="use-pane-address-instead-of-name")
         return _refuse("request=-", reason, 5)
-    sid = identity["session_id"]
+    window = identity if identity["session_id"] is None else None
+    sid = identity["session_id"] or pr.UNBOUND
     recipient = {"harness": identity["harness"], "session_id": sid}
     if recipient == me:
         return _refuse("request=-", "request-to-self")
-    routes = list(dict.fromkeys(getattr(args, "route", None) or ()))
     alias = lambda: steward.peer_message.peer_alias(recipient["harness"], sid)  # noqa: E731
     if routes:
         # The whole stream is checked here and again under the assignment locks.
@@ -271,14 +287,15 @@ def request(args, steward):
             return _refuse("request=-", reason or "discussion-peers-not-distinct", 5 if reason else 1)
         pair = dict(recipient=pr._identity(_endpoint(steward, peer)), address=pr.clean(other, 200),
                     digest=hashlib.sha256(body.encode()).hexdigest())
-    record, reserved = pr.open_request(_endpoint(steward, me), _endpoint(steward, recipient),
+    record, reserved = pr.open_request(_endpoint(steward, me),
+                                       {**recipient, "name": args.target} if window else _endpoint(steward, recipient),
                                        title=title, address=args.target, label=label,
                                        discussion=discussion, deadline=deadline, pair=pair)
     if pair:
         return _paired_request(args, steward, me, record, body=body)
-    pane = identity.get("pane") if recipient["harness"] == "codex" else None
+    pane = identity.get("pane") if recipient["harness"] == "codex" or window else None
     return _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, pane=pane,
-                                discussion=discussion)
+                                discussion=discussion, window=window)
 
 
 def _open_pair(steward, me, records, body):
@@ -348,9 +365,13 @@ def _paired_request(args, steward, me, record, *, body=None):
 
 
 def _send_handed_request(steward, me, recipient, record, reserved, body, label, routes, *, pane=None, assigned=False,
-                         discussion=False, **sender):
+                         discussion=False, window=None, **sender):
+    """``window`` is the window-bound identity of a request to a window with no session yet
+    (``_resolve``): its message is sealed for that window, and ``recipient`` is the record's
+    (``peer_request.UNBOUND`` until the first receipt)."""
     sid = recipient["session_id"]
-    alias = lambda: steward.peer_message.peer_alias(recipient["harness"], sid)  # noqa: E731
+    alias = ((lambda: window["pane"]) if window else  # noqa: E731
+             (lambda: steward.peer_message.peer_alias(recipient["harness"], sid)))
     request_id = record["id"]
     line = pr.render_line(record, "request", revision=1, label=label,
                           body_lines=len(body.splitlines()))
@@ -379,7 +400,7 @@ def _send_handed_request(steward, me, recipient, record, reserved, body, label, 
         except (OSError, ValueError) as exc:
             pr.abort(request_id, reserved["ref"])
             return _route_refused(exc, routes)
-    rc, outcome, ref, via, why = _send(steward, pane or _label(steward, recipient), body, recipient, seal,
+    rc, outcome, ref, via, why = _send(steward, pane or _label(steward, recipient), body, window or recipient, seal,
                                        line, refs, commit, ref=reserved["ref"],
                                        retry=(record["title"], reserved["label"]) if not (routes or discussion) else None,
                                        **sender)

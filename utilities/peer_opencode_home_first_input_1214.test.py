@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""A window OpenCode opened on its home route takes a supervisor's first request or prompt (12-14).
+
+`peer-steward start --kind opencode` opens OpenCode on its home route: no session until a first
+input makes one, and its seat is published as '-'. Before, that window's address was refused
+(`request` -> `target-session-unresolved`) or kept as an unknown row a later pass bound to
+whichever session the window held then (`prompt` -> `unverified`), and its start name was never
+found (`target-name-not-found`). Now the window resolves to itself and its native's birth; the
+row sealed for it is submitted once by that native's host, and the native's own receipt binds it
+(and the window's other rows, and a request's record) to the session it made.
+
+Real live children and birth-bound attachments (the wrapped-pane fixture); only the window value,
+the host socket answers and the native's receipt proof are synthetic. No user terminal, model or
+queue is touched.
+"""
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import contextlib
+import importlib.util
+import io
+import re
+from pathlib import Path
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
+import peer_address
+import session_shell
+
+spec = importlib.util.spec_from_file_location("opencode_home_fixture", ROOT / "utilities/peer_shell_resolution.test.py")
+fixture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
+peer = fixture.peer
+sys.modules.setdefault(peer.__name__, peer)  # `cmd_request` hands itself on by module name
+pm = peer.peer_message
+_FIXTURE = vars(fixture.WrappedPaneResolutionTest)  # its setUp and helpers, not its tests
+REF = re.compile(r"(?<!\S)ref=([0-9a-f]{32})")
+REQUEST = re.compile(r"^request=(rq-[0-9a-f]{6})\b")
+MADE = "ses_0a1b2c3d4e5f6a7b8c9d0e1f2a"  # the session the first input makes
+
+
+class _Home(unittest.TestCase):
+    """The wrapped-pane fixture with an OpenCode native on its home route ('-' seat)."""
+    close_children, publish = _FIXTURE["close_children"], _FIXTURE["publish"]
+
+    def setUp(self):
+        _FIXTURE["setUp"](self)
+        self.server = peer._HERDR_SESSION or peer_address._server_name(os.environ)
+        # The native's own window value, as procfs gives it; the Herdr namespace is the caller's.
+        self.env = {"HERDR_PANE_ID": self.pane, "HERDR_SESSION": self.server,
+                    **{key: os.environ[key] for key in ("HOME", "XDG_CONFIG_HOME", "HERDR_CONFIG_PATH",
+                                                        "HERDR_SOCKET_PATH") if key in os.environ}}
+        mock.patch.object(peer_address, "_environ",
+                          side_effect=lambda pid: dict(self.env) if pid in (
+                              self.native["pid"], self.host["pid"]) else None).start()
+        # The account's own processes are no part of this window: no census beyond the attachments.
+        mock.patch("pane_ownership._runtime", return_value=(None, None)).start()
+        mock.patch("pane_ownership._registered_worker", return_value=False).start()
+        self.ops, self.payloads = [], []
+        self.window = {"state": "idle", "empty": True}
+        mock.patch.object(session_shell, "control", side_effect=self.control).start()
+        self.publish("opencode", sid="-")
+
+    def control(self, binding, op, **fields):
+        """The window's host: its status reading, and an inject that asks its backend for the payload."""
+        self.ops.append((op, binding["sid"], binding["native_pid"]))
+        if op == "status":
+            return {"ok": True, "epoch": 1, "hold": "" if self.window["empty"] else "draft", **self.window}
+        if op == "inject":
+            with mock.patch.object(session_shell.os, "getppid", return_value=binding["host_pid"]), \
+                 mock.patch.object(session_shell, "_input_readiness", return_value={"ok": True, "ready": True}):
+                data = session_shell._backend_operation({
+                    "op": "payload", "binding": binding, "ref": fields["ref"], "claim": fields["claim"],
+                    "screen": [], "state": "idle"})
+            self.payloads.append(data)
+            return ({"ok": True, "state": "transport-accepted"} if data.get("ok")
+                    else {"ok": False, "reason": data.get("reason"), "not_started": True})
+        return {"ok": False, "reason": "unsupported-operation", "not_started": True}
+
+    def injects(self):
+        return [op for op in self.ops if op[0] == "inject"]
+
+    def prompt(self, body, target=None):
+        args = peer.build_parser().parse_args(["prompt", target or self.pane, body])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = peer.cmd_prompt(args)
+        return code, out.getvalue().strip()
+
+    def request(self, body, target=None):
+        args = peer.build_parser().parse_args(["request", target or self.pane, body])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = peer.cmd_request(args)
+        return code, out.getvalue().strip()
+
+    def rows(self):
+        return [pm._read_pending(path.stem) for path in sorted(pm._pending_dir().glob("*.json"))]
+
+    def proof(self):
+        return {"schema": "peer-first-input-process-v1", "harness": "opencode",
+                "pid": self.native["pid"], "start": self.native["start"],
+                "pid_namespace": os.readlink(f"/proc/{self.native['pid']}/ns/pid"), "pane_id": self.pane}
+
+    def made(self):
+        """The first input made a session: the native's selection republishes its seat."""
+        self.publish("opencode", sid=MADE)
+
+    def receive(self, text):
+        """The native's own receipt of the submitted text (its plugin's `chat.message` → receive)."""
+        with mock.patch.object(pm, "_first_input_process_is_current",
+                               side_effect=lambda proof, sid: proof["pid"] == self.native["pid"] and sid == MADE):
+            return pm.receive_peer_message(text, {"harness": "opencode", "session_id": MADE})
+
+    def start_entry(self, **changes):
+        return {"source": "start", "harness": "opencode", "name": "fresh", "pane": self.pane,
+                "server": self.server, "session_id": None, "ts": "2026-12-14T00:00:00Z",
+                "start_process": [self.native["pid"], self.native["start"]], **changes}
+
+
+class WindowAddressTest(_Home):
+    """(a) The window address of an OpenCode home seat is the window itself, with the seat's birth."""
+
+    def test_an_opencode_home_seat_resolves_to_its_window_for_a_first_input(self):
+        found, reason = peer_address.resolve(self.pane, server=self.server, unselected=True)
+        self.assertIsNone(reason)
+        self.assertEqual(found, {"harness": "opencode", "session_id": None, "pane": self.pane,
+                                 "seat": [self.native["pid"], self.native["start"]]})
+        # Every other reader keeps the window refused, as before.
+        self.assertEqual(peer_address.resolve(self.pane, server=self.server),
+                         (None, "target-session-unresolved"))
+
+    def test_codex_claude_and_selected_opencode_seats_resolve_as_before(self):
+        for harness in ("codex", "claude"):
+            with self.subTest(harness=harness):
+                session_shell.binding_path("opencode", self.host["pid"]).unlink(missing_ok=True)
+                self.publish(harness, sid="-")
+                self.assertEqual(peer_address.resolve(self.pane, server=self.server, unselected=True),
+                                 peer_address.resolve(self.pane, server=self.server))
+                session_shell.binding_path(harness, self.host["pid"]).unlink()
+        self.made()
+        self.assertEqual(peer_address.resolve(self.pane, server=self.server, unselected=True),
+                         ({"harness": "opencode", "session_id": MADE, "pane": self.pane}, None))
+
+    def test_a_window_with_no_shell_seat_has_no_host_to_take_a_first_input(self):
+        row = {"harness": "opencode", "sid": "", "pid": self.native["pid"], "env": dict(self.env), "binding": None}
+        with mock.patch.object(peer_address, "native_sessions", return_value=[row]):
+            self.assertEqual(peer_address.resolve(self.pane, server=self.server, unselected=True),
+                             (None, "target-session-unresolved"))
+
+
+class AdmissionTest(_Home):
+    """(b) A request or a prompt to the home window leaves one row bound to the window and its native."""
+
+    def test_a_prompt_seals_one_window_row_with_the_seats_birth(self):
+        self.window["empty"] = False  # a draft holds it: this is the admission alone
+        code, line = self.prompt("first look")
+        self.assertEqual(code, 0, line)
+        self.assertIn("prompted=queued", line)
+        self.assertIn(f"to_alias={self.pane}", line)
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["to"], {"harness": "opencode", "session_id": None, "name": self.pane,
+                                         "pane_id": self.pane})
+        self.assertEqual(rows[0]["first_input_process"], self.proof())
+        self.assertEqual((rows[0]["state"], rows[0]["held"]["reason"]), ("pending", "draft"))
+        self.assertFalse(self.injects())
+
+    def test_a_request_is_recorded_for_the_window_until_its_first_receipt(self):
+        self.window["empty"] = False
+        code, line = self.request("please look")
+        self.assertEqual(code, 0, line)
+        self.assertIn(f"to={self.pane} harness=opencode", line)
+        import peer_request as pr
+        record = pr.load(REQUEST.match(line)[1])
+        self.assertEqual(record["recipient"], {"harness": "opencode", "session_id": pr.UNBOUND, "name": self.pane})
+        self.assertEqual(record["state"], "open")
+        (row,) = self.rows()
+        self.assertEqual(row["request"]["id"], record["id"])
+        self.assertEqual(row["to"]["pane_id"], self.pane)
+        self.assertEqual(row["first_input_process"], self.proof())
+
+    def test_a_route_hand_off_to_the_home_window_is_still_refused(self):
+        args = peer.build_parser().parse_args(["request", self.pane, "take it", "--route", "rt-0000000000000000"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = peer.cmd_request(args)
+        self.assertEqual(code, 5)
+        self.assertIn("reason=target-session-unresolved", out.getvalue())
+        self.assertEqual(self.rows(), [])
+
+
+class FirstInputDeliveryTest(_Home):
+    """(c) The host submits the window's first row once, only into the same native, only when free."""
+
+    def test_the_same_native_on_its_home_route_takes_one_first_input(self):
+        code, line = self.prompt("first look")
+        self.assertEqual(code, 0, line)
+        self.assertEqual(len(self.injects()), 1)
+        self.assertTrue(self.payloads[0]["ok"])
+        (row,) = self.rows()
+        self.assertEqual((row["state"], row["receipt"]), ("queued", "native-first-input-submitted"))
+        self.assertIsNone(row.get("rpc_claim"))
+        self.assertIsNone(row.get("bound_to"))
+        # Submitted is not received: the plugin lists nothing for any session yet.
+        self.assertEqual(pm.pending_messages({"harness": "opencode", "session_id": MADE}), [])
+
+    def test_a_draft_holds_it_and_the_next_pass_after_the_draft_takes_it(self):
+        self.window["empty"] = False
+        _code, line = self.prompt("first look")
+        ref = REF.search(line)[1]
+        self.assertFalse(self.injects())
+        store = peer.peer_obligations.ObligationStore()
+        duty = store.create("message-" + ref, "message",
+                            {"server": "default", "pane": self.pane, "harness": "opencode", "session_id": ""},
+                            {"ref": ref, "target": self.pane, "to": self.rows()[0]["to"], "from": self.rows()[0]["from"]})
+        peer._resume_message_obligation(duty, store)
+        self.assertFalse(self.injects())
+        self.assertEqual(pm._read_pending(ref)["held"]["reason"], "draft")
+        self.window["empty"] = True  # the person erased the draft
+        peer._resume_message_obligation(store.get(duty["id"]), store)
+        self.assertEqual(len(self.injects()), 1)
+        self.assertEqual(pm._read_pending(ref)["state"], "queued")
+        peer._resume_message_obligation(store.get(duty["id"]), store)
+        self.assertEqual(len(self.injects()), 1)  # a submitted first input is never typed again
+
+    def test_another_native_in_the_window_never_takes_it(self):
+        self.window["empty"] = False
+        _code, line = self.prompt("first look")
+        ref = REF.search(line)[1]
+        # The window now holds another process (a reused window id): its own '-' seat.
+        session_shell.binding_path("opencode", self.host["pid"]).unlink()
+        self.publish("opencode", sid="-", host_pid=self.native["pid"], host_start=self.native["start"],
+                     native_pid=self.host["pid"], native_start=self.host["start"])
+        self.window["empty"] = True
+        self.ops.clear()
+        result = session_shell.deliver_pending(ref, "opencode", None)
+        self.assertEqual(result["reason"], "target-process-changed")
+        self.assertFalse([op for op in self.ops if op[0] in ("status", "inject")])
+        self.assertEqual(pm._read_pending(ref)["state"], "pending")
+
+    def test_a_session_the_first_input_did_not_make_is_not_taken(self):
+        self.window["empty"] = False
+        _code, line = self.prompt("first look")
+        ref = REF.search(line)[1]
+        # The person typed first (or picked a session): the same native holds one now.
+        self.made()
+        self.window["empty"] = True
+        result = session_shell.deliver_pending(ref, "opencode", None)
+        self.assertEqual(result["reason"], session_shell.FIRST_INPUT_WAIT)
+        self.assertFalse(self.injects())
+        row = pm._read_pending(ref)
+        self.assertEqual((row["state"], row.get("bound_to")), ("pending", None))
+
+    def test_one_first_input_per_window(self):
+        self.prompt("first look")
+        _code, line = self.prompt("second look")
+        self.assertEqual(len(self.injects()), 1)
+        self.assertIn(f"reason={session_shell.FIRST_INPUT_WAIT}", line)
+
+
+class FirstReceiptTest(_Home):
+    """(d) The native's receipt binds the row to the session it made; the next row goes once by plugin."""
+
+    def test_the_receipt_binds_the_window_and_the_next_row_leaves_by_the_plugin_once(self):
+        _code, first = self.prompt("first look")
+        _code, second = self.prompt("second look")
+        first_ref, second_ref = REF.search(first)[1], REF.search(second)[1]
+        self.made()
+        self.assertEqual(self.receive(self.payloads[0]["text"]), 0)
+        received = pm._read_pending(first_ref)
+        self.assertEqual(received["state"], "received")
+        self.assertEqual(received["bound_to"], {"harness": "opencode", "session_id": MADE, "pane_id": self.pane})
+        # The second row is now that session's: its plugin lists it, once; the first is not again.
+        listed = pm.pending_messages({"harness": "opencode", "session_id": MADE})
+        self.assertEqual([(row["ref"], row["state"]) for row in listed], [(second_ref, "pending")])
+        result = session_shell.deliver_pending(second_ref, "opencode", None)
+        self.assertEqual(result["reason"], "awaiting-native-callback")
+        self.assertEqual(len(self.injects()), 1)
+
+    def test_a_request_takes_the_receiving_session_at_its_first_receipt(self):
+        import peer_request as pr
+        _code, line = self.request("please look")
+        request_id = REQUEST.match(line)[1]
+        self.assertEqual(pr.session_requests("opencode", MADE)["in"], [])
+        self.made()
+        self.assertEqual(self.receive(self.payloads[0]["text"]), 0)
+        record = pr.load(request_id)
+        self.assertEqual((record["recipient"]["harness"], record["recipient"]["session_id"]), ("opencode", MADE))
+        self.assertEqual([item["id"] for item in pr.session_requests("opencode", MADE)["in"]], [request_id])
+
+    def test_a_submitted_row_is_bound_only_by_the_natives_receipt(self):
+        # Until the native's own receipt binds it, the submitted row is no session's: the plugin
+        # never lists it (it would resume a persisted message), and no pass binds it in its place.
+        _code, line = self.prompt("first look")
+        ref = REF.search(line)[1]
+        self.made()
+        result = session_shell.deliver_pending(ref, "opencode", None)
+        self.assertEqual(result["reason"], session_shell.FIRST_INPUT_WAIT)
+        row = pm._read_pending(ref)
+        self.assertEqual((row["state"], row.get("bound_to")), ("queued", None))
+        self.assertEqual(pm.pending_messages({"harness": "opencode", "session_id": MADE}), [])
+        self.assertEqual(len(self.injects()), 1)
+
+    def test_a_request_takes_its_session_at_the_next_read_after_the_receipt(self):
+        # The receipt stands even if its own follow-up was cut short: the request's next ordinary
+        # read (show, report, the runner's pass) takes the session from the received row.
+        import peer_request as pr
+        _code, line = self.request("please look")
+        request_id = REQUEST.match(line)[1]
+        self.made()
+        with mock.patch.object(pm, "_settle_window_receipt"):
+            self.assertEqual(self.receive(self.payloads[0]["text"]), 0)
+        self.assertEqual(pr.load(request_id)["recipient"]["session_id"], pr.UNBOUND)
+        self.assertEqual(pr.load_settled(request_id)["recipient"]["session_id"], MADE)
+        self.assertEqual([item["id"] for item in pr.session_requests("opencode", MADE)["in"]], [request_id])
+
+
+class StartNameTest(_Home):
+    """(e) The name a supervisor started the window under finds that window while its native holds it."""
+
+    def test_the_start_name_resolves_to_the_window_with_the_same_native(self):
+        self.assertEqual(peer_address.resolve("fresh", server=self.server),
+                         (None, "target-name-not-found"))
+        found, reason = peer_address.resolve("fresh", server=self.server, unselected=True,
+                                             started=[self.start_entry()])
+        self.assertIsNone(reason)
+        self.assertEqual((found["session_id"], found["pane"]), (None, self.pane))
+        self.made()
+        self.assertEqual(peer_address.resolve("fresh", server=self.server, started=[self.start_entry()]),
+                         ({"harness": "opencode", "session_id": MADE, "pane": self.pane}, None))
+
+    def test_another_birth_or_a_named_harness_keeps_the_name_unfound(self):
+        for entry in (self.start_entry(start_process=[self.native["pid"], "1"]),
+                      self.start_entry(harness="codex")):
+            with self.subTest(entry=entry["harness"]):
+                self.assertEqual(peer_address.resolve("fresh", server=self.server, unselected=True,
+                                                      started=[entry]),
+                                 (None, "target-name-not-found"))
+
+    def test_a_request_by_start_name_reaches_the_window_and_the_hint_names_any_harness(self):
+        import peer_request_cmd
+        self.window["empty"] = False
+        with mock.patch.object(peer, "_own_start_entries", return_value=[self.start_entry()]):
+            code, line = self.request("please look", target="fresh")
+        self.assertEqual(code, 0, line)
+        (row,) = self.rows()
+        self.assertEqual((row["to"]["pane_id"], row["original_target"]), (self.pane, self.pane))
+        marker = {"harness": "codex", "session_id": "sender", "targets": {"fresh": self.start_entry()}}
+        with mock.patch.object(pm, "_steward_marker", return_value=marker):
+            self.assertEqual(peer_request_cmd._started_pane(peer, {"harness": "codex", "session_id": "sender"},
+                                                            "fresh"), self.pane)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
