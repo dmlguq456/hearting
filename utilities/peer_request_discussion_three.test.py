@@ -444,7 +444,9 @@ class ThreeSessionDiscussion(requests.Fixture):
                 ref = self.cross(right, C, "respect the draft", received=False)
                 self.assertEqual(pm._read_pending(ref)["state"], "pending")
                 self.assertEqual(self.cross(right, C, "respect the draft", received=False), ref)
-                self.assertEqual(operations, ["status"])
+                # C is an OpenCode window: its row waits for the plugin callback, so the shell host is not
+                # asked at all (nothing could be typed into the busy window, and none is even read).
+                self.assertEqual(operations, [])
                 self.assertNotEqual(self.report(C, right, rev=1, result="not yet received")[0], 0)
                 self.assertFalse(pm._codex_steer_eligible(pm._read_pending(
                     self.cross(left, B, "Codex also uses its queue", received=False))))

@@ -620,9 +620,10 @@ class Notices(RealPrompt, Folder):
         answer, ends = self.step({"op": "add", "anchor": self.item("마감", "A"), "part": self.part("마감"), "text": "새 줄"})
         self.assertEqual((answer["ok"], answer["stewards"], answer["lost"], answer["note"]), (True, 3, False, "넣음 · 마감 · 감독 3에게 알림"))
         self.assertEqual(self.told(), sorted((h, s, body + "더함 · 마감 · 새 줄") for h, s in STEWARDS))
-        # Each harness's own carrier: Claude idle and empty takes it at once, OpenCode with a draft holds it, Codex's thread queue.
+        # Each harness's own carrier: Claude idle and empty takes it at once, OpenCode waits for its
+        # plugin (no window status, screen or input), Codex's thread queue.
         self.assertEqual([asked[1] for asked in ends.asked if asked[0] == A], ["status", "inject"])
-        self.assertEqual([asked[1] for asked in ends.asked if asked[0] == B], ["status"])
+        self.assertEqual([asked[1] for asked in ends.asked if asked[0] == B], [])
         self.assertEqual(len(ends.queued), 1)
         # A change, a line taken out and an undo: one notice each to each steward, what was done and the line's words in it.
         changed, _ends = self.step({"op": "change", "anchor": self.item("마감", "B"), "text": "B 고침"})

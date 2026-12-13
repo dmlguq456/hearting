@@ -3863,7 +3863,11 @@ the detail in a file and give its path.
 
 **Peer requests.** A request for work is `peer-steward.py request <address> --body-file
 <file>` (a new `--rev` label supersedes the revision; `request <rq-id> --cancel` withdraws
-it); its answer is `report [<rq-id>] [--partial | --reject <why>] --result <line>`, and
+it). When part of the work is done and the rest moves on in a handover note, put that
+note's path in the cancel's `--reason`: the reason is recorded verbatim and shown in the
+cancel notice, the panel request line and `show`, so where the remaining work lives stays
+findable — there is no separate handover state or flag. Its answer is
+`report [<rq-id>] [--partial | --reject <why>] --result <line>`, and
 `show [<rq-id>]` prints the sealed body (no id: this session's open requests).
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes
 the sender holds to that session: their completions, attention notices and

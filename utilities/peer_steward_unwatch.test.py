@@ -888,6 +888,93 @@ class OldIdAfterClearTest(f.GrantFixture):
     def settled(self, sid):
         return [c for c in self.check.calls if c[0] == 'settle_session' and c[1][1] == sid]
 
+    def test_resumed_old_id_new_grant_does_not_reclaim_handed_targets(self):
+        # A1 handed (x, y) to A2, then resumed in another window and granted
+        # again (watch z, then steward on): the handed targets stay A2's.
+        self.resumed()
+        self.run_as('a1', self.ps.cmd_steward, SimpleNamespace(state='on'))
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2', 'z': 'a1'})
+        roles = sorted((r['holder']['sid'],
+                        tuple(sorted(t['session_id'] for t in r['targets']
+                                     if t['session_id'])))
+                       for r in self.ho.resolved_steward_relations())
+        self.assertEqual(roles, [('a1', ('z',)), ('a2', ('x', 'y'))])
+
+    def test_same_window_resumed_old_id_new_grant_does_not_reclaim_handed_targets(self):
+        self.hand_over()
+        self.watch('z', self.seat)
+        self.run_as('a1', self.ps.cmd_steward, SimpleNamespace(state='on'))
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2', 'z': 'a1'})
+        roles = sorted((r['holder']['sid'],
+                        tuple(sorted(t['session_id'] for t in r['targets']
+                                     if t['session_id'])))
+                       for r in self.ho.resolved_steward_relations())
+        self.assertEqual(roles, [('a1', ('z',)), ('a2', ('x', 'y'))])
+
+    def test_resumed_old_id_explicit_new_watch_reclaims_that_target(self):
+        # The one way back: a new action by the old ID naming the target
+        # again (entry written after the handover) reclaims just that target.
+        self.resumed()
+        agent = {'harness': 'codex', 'session_id': 'x', 'name': 'x', 'pane': '%x'}
+        result = f.peer_message.grant_steward(
+            'claude', 'a1', agent, 'watch', '2027-01-01T00:00:00Z',
+            source='watch', steward_seat=self.seat2)
+        self.assertTrue(result['written'], result)
+        self.assertEqual(self.winners(), {'x': 'a1', 'y': 'a2', 'z': 'a1'})
+
+    def test_resumed_old_id_watch_in_other_window_alone_does_not_reclaim(self):
+        # 🔴1 (round-2 review): grant in another window rewrites the marker's
+        # seat_key, and no `steward on` restore runs to rewrite it back — the
+        # handed targets must still not resurrect in resolved relations.
+        self.hand_over()
+        seat2 = self.tidy.Seat('pane', 'c2' * 8)
+        self.watch('z', seat2)
+        roles = sorted((r['holder']['sid'],
+                        tuple(sorted(t['session_id'] for t in r['targets'] if t['session_id'])))
+                       for r in self.ho.resolved_steward_relations())
+        self.assertEqual(roles, [('a1', ('z',)), ('a2', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2', 'z': 'a1'})
+
+    def test_multi_handover_trim_and_release_payload_agree(self):
+        # 🔴2 (round-2 review): A->B->A->C in one generation; x was re-watched
+        # by A between the first and last handovers. The fold's trim (which
+        # sees only the last successor) and the release-row fold (which sees
+        # the whole canonical ledger) must compute the same handed time, or
+        # the payload identity written at record time binds nothing.
+        import datetime as _dt
+        def iso(epoch):
+            return _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        me = {'harness': 'claude', 'sid': 'a1'}
+        def target(sid, epoch):
+            return {'harness': 'codex', 'session_id': sid, 'name': sid, 'kind': 'watch',
+                    'source': 'watch', 'ts': iso(epoch)}
+        t0, t1, t2, t_mid, t3, t4 = 1700000000, 1700000010, 1700000020, 1700000025, 1700000030, 1700000040
+        x0, y0, x2, z4 = target('x', t0), target('y', t0), target('x', t2), target('z', t4)
+        edge = lambda frm, to, snap: {'from': frm, 'to': to, 'snapshot_id': snap}
+        rel_b = {'generation': 'g1', 'marker_digest': 'd1', 'origin': me,
+                 'holder': {'harness': 'claude', 'sid': 'a2'}, 'seat_key': 'seat',
+                 'targets': [x0, y0], 'lineage': [edge('a1', 'a2', 's1')]}
+        rel_a = {**rel_b, 'holder': me, 'targets': [x2, y0],
+                 'lineage': [edge('a1', 'a2', 's1'), edge('a2', 'a1', 's2')]}
+        rel_c = {**rel_b, 'holder': {'harness': 'claude', 'sid': 'a3'}, 'targets': [x2, y0],
+                 'lineage': [edge('a1', 'a2', 's1'), edge('a2', 'a1', 's2'), edge('a1', 'a3', 's3')]}
+        marker = {'generation': 'g2', 'marker_digest': 'd2', 'origin': me, 'holder': me,
+                  'seat_key': 'seat', 'targets': [x2, y0, z4], 'lineage': [], 'released': False}
+        payload = self.ho._role_identity({**marker, 'targets': [z4]})
+        def row(ts, frm, sid, snap, roles):
+            return {'event': 'handover', 'ts': ts, 'seat_key': 'seat', 'harness': 'claude',
+                    'from': frm, 'sid': sid, 'snapshot_id': snap, 'source': 'clear',
+                    'steward': {'roles': roles}}
+        rows = [('seat', r) for r in (
+            row(t1, 'a1', 'a2', 's1', [rel_b]), row(t_mid, 'a2', 'a1', 's2', [rel_a]),
+            row(t3, 'a1', 'a3', 's3', [rel_c]),
+            {'event': 'steward-release', 'ts': t4 + 10, 'seat_key': 'seat', 'harness': 'claude',
+             'sid': 'a1', 'generation': 'g2', 'role_identity': payload})]
+        current, released = self.ho._role_states(rows=rows, marker_relations=[marker])
+        marker_identity = (self.ho._role_identity(marker), 'marker')
+        self.assertIn(marker_identity, released)
+        self.assertEqual([t['session_id'] for t in current[marker_identity]['targets']], ['z'])
+
     def test_old_id_off_leaves_the_holders_role_and_targets(self):
         self.hand_over()
         before = self.marker_path.read_bytes()

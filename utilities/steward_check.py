@@ -706,6 +706,58 @@ def _foreign_named_session(row: dict, holder_key, holder_label, memory, holder_g
     return False
 
 
+def _obligation_maker(row: dict):
+    """``(harness, session_id, cwd)`` the obligation record names in its entities, or None.
+
+    A session writing an obligation record puts its own id among the record's
+    entities (the 12-08 records name e.g. `e675a253`). An entity matching no
+    known session, or several, names nobody reliably."""
+    collector = _collector()
+    rows_of = getattr(collector, "_registry_sessions", None)
+    keys_of = getattr(collector, "_session_keys", None)
+    if rows_of is None or keys_of is None:
+        return None
+    entities = [text.strip() for text in row.get("entities") or ()
+                if isinstance(text, str) and len(text.strip()) >= 6]
+    if not entities:
+        return None
+    try:
+        sessions = rows_of() or ()
+    except Exception:  # noqa: BLE001
+        return None
+    makers = set()
+    for session_row in sessions:
+        try:
+            keys = keys_of(session_row) or ()
+        except Exception:  # noqa: BLE001
+            continue
+        for key in keys:
+            if isinstance(key, (tuple, list)) and len(key) > 1:
+                sid = str(key[1] or "")
+                if sid and any(sid == entity or sid.startswith(entity) for entity in entities):
+                    makers.add((str(key[0] or ""), sid, getattr(session_row, "cwd", None)))
+    return makers.pop() if len(makers) == 1 else None
+
+
+def _other_stewards_obligation(row: dict, harness: str, session_id: str, observation=None,
+                               holder_key=None, holder_label=None, memory=None, holder_git=None) -> bool:
+    """Whether this obligation is a living other steward's, so this check leaves it alone.
+
+    Shown only when the maker is this session itself, or the maker's end is proven
+    by the existing liveness judgment; a maker still live, or whose end is merely
+    unknown, keeps the record theirs. A record naming no maker, or a maker not
+    positively of this repository, is never filtered here."""
+    maker = _obligation_maker(row)
+    if maker is None:
+        return False
+    maker_harness, maker_sid, maker_cwd = maker
+    if maker_sid == session_id:
+        return False
+    if _same_repository(maker_cwd, holder_key, holder_label, memory, holder_git) is not True:
+        return False
+    return _session_liveness(maker_harness, maker_sid, observation=observation) != "ended"
+
+
 def _open_work(harness: str, session_id: str, observation=None,
                launchers=()) -> tuple[list[str], list[str]]:
     """``(open work, awaiting the user)`` headlines for the holder's repository from the
@@ -746,6 +798,12 @@ def _open_work(harness: str, session_id: str, observation=None,
         if _same_repository(origin, holder_key, holder_label, memory, holder_git) is False:
             continue
         if _foreign_named_session(row, holder_key, holder_label, memory, holder_git):
+            continue
+        # Another living steward's own obligation is theirs to assign, not this
+        # check's: offering it here lets two stewards take the same promise.
+        if str(row.get("type") or "").casefold() in ("unresolved-obligation", "obligation") \
+                and _other_stewards_obligation(row, harness, session_id, observation,
+                                               holder_key, holder_label, memory, holder_git):
             continue
         open_rows.append((row, headline))
     # Work handed to a route whose worker runs now is the route's, not this session's to do:
@@ -945,6 +1003,49 @@ def _lab_summary(observation: dict, notified) -> tuple[str, str, dict]:
     return line, names, {**dict.fromkeys(ids, 1), **overflow}
 
 
+def _preboot_unfinished(session_id):
+    """``(interrupted, unknown)`` among this session's own open attempts.
+
+    Only attempts parented by this session count (the same parent rule
+    `open_route_count` uses): another steward's interrupted work is not offered
+    here, and its mere presence must not keep every check awake. Interrupted
+    means the retained governor identity proves a previous kernel boot
+    (`previous_boot_evidence`, the same proof quiescence settles on). An open
+    attempt with no retained identity counts as unknown — its boot is never
+    invented. Reads the cached registry generation (`_registry_view`), never a
+    fresh whole-registry parse; an unreadable view reads as ([], 0)."""
+    try:
+        view = _registry_view()
+        if view is None or view.completeness_reason or not view.record_count:
+            return [], 0
+        from resource_run_registry import previous_boot_evidence, recorded_governor_identity
+    except Exception:  # noqa: BLE001 - an unknown registry invents no bundle
+        return [], 0
+    interrupted, unknown, seen = [], 0, set()
+    for record in view.completion_parent_records(session_id):
+        meta = record.completion_metadata()
+        aid = meta.get("attempt_id")
+        if not aid or aid in seen:
+            continue
+        seen.add(aid)
+        last = view.handover_attempt(aid)
+        if last and last[0] == "done":
+            continue
+        try:
+            identity = recorded_governor_identity(meta)
+            proven = previous_boot_evidence(identity) if identity else None
+        except Exception:  # noqa: BLE001 - unreadable evidence counts as unknown, not interrupted
+            identity, proven = None, None
+        if identity is None:
+            unknown += 1
+        elif proven:
+            interrupted.append({"attempt_id": aid,
+                                "route_id": meta.get("owner_route_id") or meta.get("route_id") or "",
+                                "route_file": meta.get("owner_route_file") or meta.get("route_file") or ""})
+    interrupted.sort(key=lambda item: item["attempt_id"])
+    return interrupted, unknown
+
+
 def _observe_role(harness: str, session_id: str) -> dict:
     """``{"targets": [{name, harness, session_id, state, liveness, owed}],
     "pending_messages": n, "open_work": [headline, ...], "user_decisions": [headline, ...],
@@ -1017,9 +1118,12 @@ def _observe_role(harness: str, session_id: str) -> dict:
     work, decisions = _open_work(harness, session_id, observation, [
         t["session_id"] for t in targets if t.get("session_id") and not t.get("unresolved")])
     lab = _observe_lab(cwds)
+    interrupted, unknown = _preboot_unfinished(session_id)
+    bundle = {"attempts": interrupted, "unknown": unknown} if interrupted else None
     return {"targets": targets, "pending_messages": pending,
             "open_work": work, "user_decisions": decisions, "lab": lab,
-            "flagged": flagged, "parented_routes": count(view, session_id)}
+            "flagged": flagged, "parented_routes": count(view, session_id),
+            "preboot_unfinished": bundle}
 
 
 def _registry_view():
@@ -1083,6 +1187,7 @@ def _remaining(observation: dict) -> bool:
     A peer request queued for a target is the runtime's delivery, not a next action
     the steward can take; it no longer keeps the check awake."""
     return bool(observation.get("open_work")) or bool(observation.get("user_decisions")) \
+        or bool(observation.get("preboot_unfinished")) \
         or observation.get("pending_messages", 0) > 0
 
 
@@ -1172,6 +1277,18 @@ def next_actions(observation: dict, waiting_since=None, now: float | None = None
     pending = int(observation.get("pending_messages") or 0)
     if pending:
         actions.insert(0, f"{pending} peer request(s) queued for you → handle them as they arrive")
+    bundle = observation.get("preboot_unfinished") or {}
+    attempts = bundle.get("attempts") or ()
+    if attempts:
+        shown = ", ".join(f"{a.get('route_id') or '-'} {a.get('attempt_id')}" for a in attempts[:3])
+        more = f" +{len(attempts) - 3} more" if len(attempts) > 3 else ""
+        unknown = int(bundle.get("unknown") or 0)
+        extra = f" · unknown boot {unknown}" if unknown else ""
+        route_file = next((a.get("route_file") for a in attempts if a.get("route_file")), "")
+        resume = (f" → resume: capability-route.py start --route {route_file}"
+                  f" · close instead: capability-route.py close --route {route_file}"
+                  if route_file else " → resume or close from its route")
+        actions.insert(0, f"interrupted by reboot ({len(attempts)}): {shown}{more}{extra}{resume}")
     return actions
 
 
@@ -1179,9 +1296,12 @@ def _signature(action: str, observation: dict) -> str:
     rows = sorted((t["name"], t["harness"], str(t["session_id"]), t["state"], t["liveness"],
                    int(t.get("owed") or 0))
                   for t in observation["targets"])
+    bundle = observation.get("preboot_unfinished") or {}
     raw = repr((action, rows, observation["pending_messages"],
                 tuple(observation.get("open_work") or ()),
-                tuple(observation.get("user_decisions") or ())))
+                tuple(observation.get("user_decisions") or ()),
+                tuple(a.get("attempt_id") for a in bundle.get("attempts") or ()),
+                int(bundle.get("unknown") or 0)))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
