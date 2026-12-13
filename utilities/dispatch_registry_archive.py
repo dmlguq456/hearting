@@ -536,6 +536,51 @@ def sweep_best_effort(jobs):
         return None
 
 
+class ArchiveReadUnknown(OSError):
+    """A complete, stable registry and archive could not be observed."""
+
+
+def evidence_rows(jobs):
+    """Read live and archived rows together, or raise when evidence is uncertain.
+
+    Archive writers take the archive lock before the registry lock. Taking both
+    without waiting prevents observing the gap between archive and live rewrite.
+    Unlike historical lookup, malformed or unreadable archive data is not absence.
+    """
+    jobs = Path(jobs).expanduser().resolve(strict=False)
+    root = jobs.parent
+    try:
+        with open(root / LOCK_NAME, "a") as archive_lock:
+            fcntl.flock(archive_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with open(f"{jobs}.lock", "a") as registry_lock:
+                fcntl.flock(registry_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                live = _read_lines(jobs)
+                if live is None:
+                    raise ArchiveReadUnknown("registry-not-whole")
+                archive = root / "archive"
+                archived = []
+                try:
+                    with os.scandir(archive) as entries:
+                        segments = sorted(Path(entry.path) for entry in entries
+                                          if entry.name.startswith(SEGMENT_PREFIX))
+                except FileNotFoundError:
+                    segments = []
+                for segment in segments:
+                    path = segment / "rows.jsonl"
+                    data = path.read_bytes()
+                    if data and not data.endswith(b"\n"):
+                        raise ArchiveReadUnknown("archive-torn")
+                    for line in data.splitlines():
+                        item = json.loads(line)
+                        raw = item.get("raw") if isinstance(item, dict) else None
+                        if not isinstance(raw, str) or len(raw.split("\t")) != 6:
+                            raise ArchiveReadUnknown("archive-invalid-row")
+                        archived.append(raw)
+                return live, archived
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ArchiveReadUnknown("evidence-unavailable") from exc
+
+
 def archived_rows(jobs, needle: str = "", *, needles=()):
     """Raw registry lines moved to the archive, oldest first (a segment keeps its appends in
     order), each once; with `needle` or `needles` (route or attempt ids, or any text) only those

@@ -455,5 +455,26 @@ class ReaderCompatibilityTest(Fixture):
         self.assertEqual(os.stat(self.jobs).st_mode & 0o777, 0o600)
 
 
+class EvidenceRowsTest(unittest.TestCase):
+    def test_live_and_archived_are_read_without_losing_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); jobs = root / "jobs.log"
+            live = row("att-live"); old = row("att-old")
+            jobs.write_text(live + "\n")
+            A._archive(root, jobs, [old], NOW)
+            self.assertEqual(A.evidence_rows(jobs), ([live], [old]))
+
+    def test_invalid_archive_or_busy_lock_is_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); jobs = root / "jobs.log"; jobs.write_text(row("att-live") + "\n")
+            segment = root / "archive" / "registry-2020-01"; segment.mkdir(parents=True)
+            (segment / "rows.jsonl").write_text('{broken}\n')
+            with self.assertRaises(A.ArchiveReadUnknown): A.evidence_rows(jobs)
+            (segment / "rows.jsonl").write_text('')
+            with (root / A.LOCK_NAME).open('a') as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(A.ArchiveReadUnknown): A.evidence_rows(jobs)
+
+
 if __name__ == "__main__":
     unittest.main()
