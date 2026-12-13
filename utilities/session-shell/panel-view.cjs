@@ -2697,7 +2697,23 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>anyWorkers&&keepWorkers&&!keepNow,()=>{keepWorkers=false;},()=>{keepWorkers=true;},'route');
     give(()=>keepPlace,()=>{keepPlace=false;},()=>{keepPlace=true;},'route');
     give(()=>twoRows,()=>{twoRows=false;},()=>{twoRows=true;},'route');
-    give(()=>routeLimit>1,()=>{routeLimit--;},()=>{routeLimit++;});
+    // routeLimit in one calculation, not one give() per route: each step's need() re-ran
+    // routeWindows over every route, so fitting grew with the square of the route count.
+    // need() only shrinks as routeLimit falls (window sums slide), so the limit the loop
+    // reached is the largest fitting one; find it by binary search and record the same
+    // give-back entries. In the tabs frame pass routeLimit is a middle step whose give()
+    // restored on its first try, so it is skipped here too.
+    if(routeLimit>1&&!(view.tabs&&!middlePhase)){
+      const startLimit=routeLimit,fits=limit=>{routeLimit=limit;return need()<=budget;};
+      if(!fits(startLimit)){
+        let finalLimit=1;
+        if(fits(1)){let lo=1,hi=startLimit;
+          while(hi-lo>1){const mid=(lo+hi)>>1;if(fits(mid))lo=mid;else hi=mid;}
+          finalLimit=lo;}
+        for(let i=startLimit-finalLimit;i>0;i--)gave.push({undo:()=>{routeLimit++;},family:null});
+        routeLimit=finalLimit;
+      }
+    }
     give(()=>kept.ROUTE&&routeRule(),()=>{keepRouteRule=false;},()=>{keepRouteRule=true;});
     give(()=>keepGit,()=>{keepGit=false;},()=>{keepGit=true;});
     // 11-20 (the person: "NOW·QUESTIONS·ROUTE가 MESSAGES·MEM보다 먼저 자리를 받게"): MESSAGES and MEM give their last rows (their

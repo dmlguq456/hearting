@@ -951,6 +951,59 @@ class BatchObligationTest(unittest.TestCase):
         self.assertTrue(any(item[:3] == (str(self.jobs), "owner-settlement", "att-owner")
                             for item in signatures))
 
+    def test_absent_marker_in_missing_route_dir_is_not_held_by_the_shared_directory(self):
+        # 2026-12-13: a settled proof that waited on `completion/<route>/<node>.json`, with the
+        # route's directory gone, depended on the shared `completion` directory, which changes
+        # whenever any route starts: 958 of 1,319 saved proofs dropped at once, again and again,
+        # so the owner scan never finished. Only its own marker appearing may drop it.
+        shared = self.base / "completion"
+        (shared / "rt-other").mkdir(parents=True)
+        evidence = self.base / "evidence.json"
+        evidence.write_text("sealed", encoding="utf-8")
+        marker = shared / "rt-gone" / "node.json"     # route directory missing too
+        near = shared / "rt-other" / "node.json"      # directory present: its parent, as before
+        self.jobs.write_text(self._runtime_owner_row() + "\n", encoding="utf-8")
+        registry_cache.clear_cache()
+        paths = obligations._observed_dependencies((evidence, marker, near), precise=(marker, near))
+        self.assertIn(marker, paths, "a marker whose route directory is missing is kept itself")
+        self.assertNotIn(shared, paths, "the shared directory is not its dependency")
+        self.assertIn(shared / "rt-other", paths, "a one-level miss still depends on its parent")
+        self.assertEqual(paths.absent, frozenset({str(marker)}))
+        plain = obligations._observed_dependencies((evidence, marker))
+        self.assertIn(shared, plain, "without ``precise`` the nearest existing parent stays")
+
+        context = obligations.OwnerSettlementReadContext()
+        with mock.patch.object(context, "_register_dependency_watch"):
+            self.assertTrue(context.remember_settled_owner(
+                self.jobs, "done", "row", {"attempt_id": "att-owner"}, (), paths,
+                observed=context.observe_dependencies(paths)))
+        self.assertTrue(context.settled_owner_current(
+            self.jobs, "done", "row", {"attempt_id": "att-owner"}, ()))
+
+        (shared / "rt-new-route").mkdir()             # another route starts: the shared directory changes
+        context.begin_dependency_pass()
+        self.assertTrue(context.settled_owner_current(
+            self.jobs, "done", "row", {"attempt_id": "att-owner"}, ()),
+            "a sibling route starting must not drop the proof")
+
+        proof = self.base / "settled-owners.json"
+        self.assertTrue(context.save_settled_proofs(proof))
+        restored = obligations.OwnerSettlementReadContext()
+        with mock.patch.object(restored, "_register_dependency_watch"):
+            self.assertEqual(restored.load_settled_proofs(proof), 1)
+        self.assertTrue(restored.settled_owner_current(
+            self.jobs, "done", "row", {"attempt_id": "att-owner"}, ()),
+            "the absent generation survives a restart")
+
+        marker.parent.mkdir()
+        marker.write_text("{}", encoding="utf-8")     # its own marker appears
+        context.begin_dependency_pass()
+        self.assertFalse(context.settled_owner_current(
+            self.jobs, "done", "row", {"attempt_id": "att-owner"}, ()))
+        restored.begin_dependency_pass()
+        self.assertFalse(restored.settled_owner_current(
+            self.jobs, "done", "row", {"attempt_id": "att-owner"}, ()))
+
     def test_initial_registration_snapshot_error_reaches_settlement(self):
         self.jobs.write_text(self._runtime_owner_row() + "\n", encoding="utf-8")
         registry_cache.clear_cache()

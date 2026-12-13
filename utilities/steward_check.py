@@ -327,8 +327,9 @@ def _complete_started_targets(harness: str, session_id: str, rows) -> int:
 
 
 def _role_flagged(harness: str, session_id: str) -> bool:
-    """The Fleet steward flag (`role_flag`): explicit self role or a same-repository
-    target. Marker evidence alone (a foreign-repository watch) is communication."""
+    """The Fleet steward flag (`role_flag`): explicit self role or a shown target (same
+    repository, or a launched/watched exact session in a folder with no repository).
+    Other evidence is communication."""
     collector = _collector()
     function = getattr(collector, "role_flag", None)
     if function is None:
@@ -1571,7 +1572,7 @@ def _due_pass(duty, store, observation, harness, session_id, now) -> None:
         with contextlib.suppress(Exception):  # an unreadable pass fills nothing
             _complete_started_targets(harness, session_id, _role_rows(collector))
     if not _role_flagged(harness, session_id):
-        # Evidence without the steward flag (only a foreign-repository target):
+        # Evidence without the steward flag (no target Fleet shows):
         # no notice and no model turn; the duty waits for a role or a release.
         store.update(duty["id"], observation={
             **observation, "anchor": now, "skipped": int(observation.get("skipped") or 0) + 1,

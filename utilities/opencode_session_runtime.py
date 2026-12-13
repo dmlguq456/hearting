@@ -306,6 +306,7 @@ def run_turn(args, prompt: str, *, emit, idle_reset: bool = False,
             activity = owner_turn_activity(
                 args, process, harness="opencode", window_seconds=args.turn_timeout,
             )
+        last_payload_progress = time.monotonic()
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
@@ -336,6 +337,15 @@ def run_turn(args, prompt: str, *, emit, idle_reset: bool = False,
                             payload_progress = event(line) or payload_progress
                         if len(buffer) > MAX_EVENT_BYTES:
                             buffer, oversized = b"", True
+                    if payload_progress:
+                        last_payload_progress = time.monotonic()
+                    if (activity is not None and getattr(activity, "last_uncertain", False)
+                            and args.turn_timeout
+                            and time.monotonic() - last_payload_progress >= args.turn_timeout):
+                        # The observer cannot confirm quiet (typically no event ever
+                        # bound a session), so its window never opens; bound the turn
+                        # by payload silence instead, as the activity=None path does.
+                        raise OpenCodeTransportError("opencode-turn-timeout")
                     if activity is not None and activity.expired(payload_progress=payload_progress):
                         raise OpenCodeTransportError("opencode-turn-timeout")
                 if buffer and not oversized:

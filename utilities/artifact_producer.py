@@ -1206,7 +1206,16 @@ def _root_identity_for_begin(root):
     return identity, inode
 
 
-def _begin_cycle_record(
+class _PrepareBeginIndex(Exception):
+    """Carry the selected campaign out of the admission lock for its scan."""
+
+    def __init__(self, campaign, index, reopen_event):
+        self.campaign = campaign
+        self.index = index
+        self.reopen_event = reopen_event
+
+
+def _begin_cycle_record_once(
     root: Path,
     *,
     route_file: Path,
@@ -1229,6 +1238,7 @@ def _begin_cycle_record(
     resume_only: bool = False,
     journal_target: bool = False,
     fresh_cycle: Optional[str] = None,
+    _prepared_begin_index=None,
 ) -> Dict[str, Any]:
     """`fresh_cycle`: the attempt id of a unit route's next turn. It begins a new cycle, a child of the
     route's sealed one, instead of binding the sealed cycle again (§45 D-123): each turn has its own
@@ -1542,11 +1552,17 @@ def _begin_cycle_record(
                    if campaign_reopen_event_id else {}),
                 **_campaign_degradation(bound_campaign),
             }
-        # The precheck refuses a duplicate copy before the first write; its
-        # scan of this campaign is handed to this begin's own index update below.
+        # Prepare outside the global lock. On re-entry all route, campaign and
+        # group decisions above are made again. A changed campaign is
+        # prepared again outside the lock; an unrelated index publication is
+        # handled by update_indexes' existing locked rescan fallback.
         prepared_index = None
         if campaign is not None:
-            prepared_index = artifact_locator.prepare_index_update(root, [campaign["campaign_id"]], hand_over=True)
+            if (_prepared_begin_index is None
+                    or _prepared_begin_index[0] != campaign):
+                raise _PrepareBeginIndex(campaign, artifact_locator._published_index(root),
+                                         campaign_reopen_event_id)
+            prepared_index = _prepared_begin_index[2]
         head = artifact_admission.load_index_head(root)
         index = artifact_admission.load_index(root) if head is None else None
         if campaign is None and campaign_key is None:
@@ -1681,6 +1697,40 @@ def _begin_cycle_record(
         }
     finally:
         artifact_admission._release_lock(root, lock_fd)
+
+
+def _begin_cycle_record(root: Path, **kwargs: Any) -> Dict[str, Any]:
+    """Repeat admission decisions if another writer published during the scan."""
+    prepared = None
+    reopen_event = None
+    root = Path(root).resolve()
+    while True:
+        try:
+            result = _begin_cycle_record_once(root, _prepared_begin_index=prepared, **kwargs)
+            if (reopen_event and result.get("campaign_id") == reopen_event[0]
+                    and not result.get("campaign_reopened")):
+                result.update(campaign_reopened=True, campaign_reopen_event_id=reopen_event[1])
+            return result
+        except _PrepareBeginIndex as needed:
+            if needed.reopen_event:
+                reopen_event = (needed.campaign["campaign_id"], needed.reopen_event)
+            try:
+                update = artifact_locator.prepare_index_update(
+                    root, [needed.campaign["campaign_id"]], hand_over=True)
+            except (OSError, artifact_locator.LocatorError):
+                # A concurrent writer may have been between its record and
+                # publication while the unlocked scan was reading. Wait for
+                # it to finish before deciding whether this is a real error.
+                fd = artifact_admission._acquire_lock(root, artifact_admission.LOCK_TIMEOUT_DEFAULT)
+                try:
+                    changed = artifact_locator._published_index(root) != needed.index
+                finally:
+                    artifact_admission._release_lock(root, fd)
+                if changed:
+                    prepared = None
+                    continue
+                raise
+            prepared = (needed.campaign, needed.index, update)
 
 
 def _observe_after_begin(root: Path, result: Mapping[str, Any]) -> None:

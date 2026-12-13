@@ -8450,6 +8450,16 @@ def _runner_maintenance_pass(store):
     return result
 
 
+def _observation_process_scope():
+    """One ``/proc`` walk shared by every read of an observe-only publish pass, taken
+    only if a read needs it (an idle pass walks nothing)."""
+    try:
+        from dispatch_contract import process_table_scan_scope
+        return process_table_scan_scope(lazy=True)
+    except Exception:  # noqa: BLE001 - without it each read walks /proc itself, as before
+        return contextlib.nullcontext()
+
+
 def _release_freed_memory(*, min_interval=5.0):
     peer_obligations.release_freed_memory(min_interval=min_interval)
 
@@ -8719,7 +8729,10 @@ def cmd_obligation_runner(args):
                 from dispatch_registry_cache import registry_read_scope
                 # One lineage observation serves every pane of this publish
                 # pass (each pane otherwise re-stats every seat ledger).
-                with registry_read_scope(), readiness_context.pinned_lineage():
+                # ... and one /proc walk for the liveness of every pane's bound work
+                # (publishing is observe-only; a walk per pane read ~1,400 pids each).
+                with registry_read_scope(), readiness_context.pinned_lineage(), \
+                        _observation_process_scope():
                     _publish_watch_readiness(
                         store, external_snapshot, read_context=readiness_context,
                         incarnation=runner_incarnation)
