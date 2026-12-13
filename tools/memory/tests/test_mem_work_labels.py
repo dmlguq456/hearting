@@ -164,6 +164,27 @@ class WorkLabelsTest(unittest.TestCase):
         self.assertFalse(self.found("field:code"))
         self.assertFalse(self.found("unit:qa/code-review"))
 
+    def test_direct_origin_precedes_a_stronger_observed_default_of_the_same_label(self):
+        # Handed to a worker, what the user stated comes before an observed
+        # default of the same label even when the default is stronger.
+        observed_body = "Observed default keeps two spaces after a period."
+        direct_body = "Directly stated rule keeps one space everywhere."
+        observed, _ = self.add("--tags", "preference-origin:observed", "--links",
+                               "approval:question:q-1", "--topic", "field:docs",
+                               "--source", "origin-order-observed", body=observed_body)
+        direct, _ = self.add("--tags", "preference-origin:direct", "--links",
+                             f"evidence:session:{self.harness}:{SESSION}",
+                             "--topic", "field:docs", "--source", "origin-order-direct",
+                             body=direct_body)
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            con.execute("UPDATE records SET strength=9 WHERE id=?", (observed,))
+            con.execute("UPDATE records SET strength=1 WHERE id=?", (direct,))
+        out = self.mem("bootstrap-context", "--cwd", str(self.root / "project"),
+                       "--topic", "field:docs").stdout
+        self.assertIn(observed_body, out)
+        self.assertIn(direct_body, out)
+        self.assertLess(out.index(direct_body), out.index(observed_body))
+
     def test_several_routes_or_none_name_nothing(self):
         self.assertEqual(self.add()[1], [])
         self.route("code")
