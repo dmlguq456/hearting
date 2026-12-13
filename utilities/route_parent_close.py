@@ -1194,12 +1194,19 @@ def reap_terminal_descendants(jobs, fields, *, grace=0.3, kill_wait=0.5):
         current = _rows(jobs, {meta["attempt_id"]}).get(meta["attempt_id"])
         if current is None or current[0] != fields:
             return  # A successor/result writer changed the selected row.
-        if fields[1] not in {"done", "killed", "cancelled"} and not terminal_envelope_observed(meta.get("log_file")):
-            return
+        # A recorded leader that is provably gone (absent, a different birth
+        # after pid reuse, or a zombie) cannot write more: its tagged
+        # survivors are residue even on a still-open row with no terminal
+        # envelope, which is exactly the hung-supervisor aftermath. A leader
+        # that is present-alive or unreadable still blocks every signal.
+        leader_gone = False
         if identity is not None:
             visible, birth, state = DC.process_observation(identity.pid)
             if visible == "inaccessible" or (visible == "present" and birth == identity.expected_start and state != "Z"):
                 return
+            leader_gone = True
+        if fields[1] not in {"done", "killed", "cancelled"} and not leader_gone and not terminal_envelope_observed(meta.get("log_file")):
+            return
         tagged = DC.attempt_tagged_descendants(meta)
         if tagged.state != "populated":
             return
