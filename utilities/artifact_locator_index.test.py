@@ -1129,6 +1129,58 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
         self.assertEqual(self.scans, [self._campaign_rel(first)])   # was 2 on main
         self.assertEqual(self.update_scans, [[]])
 
+    def test_competing_begin_reprepares_outside_lock_and_keeps_names_unique(self):
+        first = self._begin(campaign_key="optimistic-competing")[2]
+        route_a, file_a = self.route(slug="same-name", gate_source="optimistic-a")
+        _route_b, file_b = self.route(slug="same-name", gate_source="optimistic-b")
+        real_prepare = loc.prepare_index_update
+        lock_states = []
+        other = []
+
+        def prepare(root, ids, **kwargs):
+            lock_states.append(adm.holds_lock(root))
+            result = real_prepare(root, ids, **kwargs)
+            if not other:
+                other.append(None)  # prevent recursion when B prepares
+                other[0] = P.begin(root, route_file=file_b, capability="autopilot-code",
+                                   intensity="direct", campaign_id=first["campaign_id"], _reconcile=False)
+            return result
+
+        with mock.patch.object(loc, "prepare_index_update", side_effect=prepare):
+            a = P.begin(self.root, route_file=file_a, capability="autopilot-code",
+                        intensity="direct", campaign_id=first["campaign_id"], _reconcile=False)
+            again = P.begin(self.root, route_file=file_a, capability="autopilot-code",
+                            intensity="direct", campaign_id=first["campaign_id"], _reconcile=False)
+        b = other[0]
+        self.assertGreaterEqual(len(lock_states), 3)  # A, B, then A's fresh scan
+        self.assertEqual(lock_states, [False] * len(lock_states))
+        self.assertNotEqual(a["cycle_id"], b["cycle_id"])
+        self.assertNotEqual(a["cycle_dir"], b["cycle_dir"])
+        self.assertEqual(again["cycle_id"], a["cycle_id"])
+        self.assertEqual(again["status"], "resumed")
+        self.assert_index_matches_full_rebuild("competing begins")
+
+    def test_scan_error_after_concurrent_publication_is_retried(self):
+        first = self._begin(campaign_key="optimistic-error")[2]
+        _route_a, file_a = self.route(slug="error-a", gate_source="error-a")
+        _route_b, file_b = self.route(slug="error-b", gate_source="error-b")
+        real_prepare = loc.prepare_index_update
+        injected = []
+
+        def prepare(root, ids, **kwargs):
+            if not injected:
+                injected.append(True)
+                P.begin(root, route_file=file_b, capability="autopilot-code", intensity="direct",
+                        campaign_id=first["campaign_id"], _reconcile=False)
+                raise loc.LocatorError("transient-scan-error")
+            return real_prepare(root, ids, **kwargs)
+
+        with mock.patch.object(loc, "prepare_index_update", side_effect=prepare):
+            result = P.begin(self.root, route_file=file_a, capability="autopilot-code", intensity="direct",
+                             campaign_id=first["campaign_id"], _reconcile=False)
+        self.assertEqual(result["status"], "begun")
+        self.assert_index_matches_full_rebuild("scan error after publication")
+
     def test_new_campaign_still_scans_once(self):
         result = self._counted_begin(campaign_key="once-new-stream")
         self.assertEqual((result["status"], result["campaign_created"]), ("begun", True))
@@ -1884,7 +1936,7 @@ def _writer_census():
 # here; this table is the enumeration half of the guard -- LE §5).
 _EXPECTED_WRITER_CENSUS = {
     ("artifact_cross_root_move.py", "move"): "incremental",
-    ("artifact_producer.py", "_begin_cycle_record"): "incremental",
+    ("artifact_producer.py", "_begin_cycle_record_once"): "incremental",
     ("artifact_producer.py", "_create_campaign_locked"): "incremental",  # begin and cross-root _ensure_campaign update the indexes
     ("artifact_producer_interim.py", "_remove_empty_cycle"): "incremental",
     ("artifact_producer_refresh.py", "_commit_sealed"): "incremental",
