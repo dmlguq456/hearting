@@ -23,7 +23,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "utilities"), str(ROOT)]
 
-from fleet.collectors import scheduled  # noqa: E402
+from fleet.collectors import scheduled, shell_jobs  # noqa: E402
 from fleet import session_panel  # noqa: E402
 
 NOW0 = time.mktime((2026, 12, 14, 6, 0, 0, 0, 0, -1))   # a Monday, 06:00 local
@@ -33,8 +33,11 @@ def stamp(epoch):
     return time.strftime("%a %Y-%m-%d %H:%M:%S KST", time.localtime(epoch))
 
 
-def show_block(unit, description="", service=None, last=None, nxt=None, result=None, status=None):
+def show_block(unit, description="", service=None, last=None, nxt=None, result=None, status=None,
+               fragment=None):
     lines = [f"Id={unit}"]
+    if fragment is not None:
+        lines.append(f"FragmentPath={fragment}")
     if description:
         lines.append(f"Description={description}")
     if service:
@@ -319,6 +322,136 @@ process.stdout.write(view.scheduledBody({model, columns:48}).map(plain).join('\n
         tiny = self.render(8).split("===BODY===")[0]
         self.assertIn("SCHEDULED", tiny)                 # its head still stands
         self.assertNotIn("d7 작업 재개 확인", tiny)        # its rows yielded first
+
+
+def _iso(epoch):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(epoch)) + ".000Z"
+
+
+def _claude_row(kind, epoch, sid, content):
+    return {"type": kind, "timestamp": _iso(epoch), "sessionId": sid, "session_id": sid,
+            "message": {"role": kind, "content": content}}
+
+
+class TranscriptAttributionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        scheduled._reset_for_tests()
+
+    def write_transcript(self, name, rows):
+        path = Path(self.temp.name) / name
+        path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n")
+        return str(path)
+
+    def bash_row(self, command, sid="sid-b3", epoch=NOW0):
+        return _claude_row("assistant", epoch, sid,
+                           [{"type": "tool_use", "id": "t1", "name": "Bash",
+                             "input": {"command": command}}])
+
+    def demo_runner(self, description="D7 재개 확인", fragment=None):
+        return fake_runner(
+            timers=timers_line("demo.timer", "demo.service") + "\n",
+            shows={"demo.timer": show_block("demo.timer", description, "demo.service",
+                                            nxt=NOW0 + 7200, fragment=fragment)})
+
+    def collect(self, runner):
+        return scheduled.collect(
+            now=NOW0, runner=runner,
+            watch_root=str(Path(self.temp.name) / "no-watches"),
+            at_dir=str(Path(self.temp.name) / "no-at"))
+
+    def test_named_systemd_run_attributes_to_its_session_panel(self):
+        path = self.write_transcript("b3.jsonl", [self.bash_row(
+            "systemd-run --user --unit=demo --on-calendar='2026-12-15 04:00' /bin/true")])
+        shell_jobs.read_claude_jobs(path, session_id="sid-b3")
+        owners, _cron = shell_jobs.transcript_reservations(NOW0)
+        self.assertEqual(owners.get("demo.timer"), {("claude", "sid-b3")})
+        rows = self.collect(self.demo_runner())
+        mine = [r for r in rows if r["id"] == "demo.timer"]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["owner"], ("claude", "sid-b3"))
+        self.assertIn("transcript systemd-run", mine[0]["evidence"])
+        # ...and the producer puts it on that session's panel rows.
+        import human_wait_state
+        snapshot = SimpleNamespace(sessions=[
+            SimpleNamespace(harness="claude", session_id="sid-b3", session_aliases=[])])
+        with mock.patch("tools.fleet.collectors.scheduled.collect", return_value=rows):
+            out = human_wait_state.session_scheduled(snapshot, {"claude\0sid-b3"})
+        self.assertEqual({r["id"] for r in out["claude\0sid-b3"]}, {"demo.timer"})
+
+    def test_same_unit_in_two_sessions_stays_unattributed(self):
+        for sid in ("sid-b3", "sid-c9"):
+            path = self.write_transcript(sid + ".jsonl", [self.bash_row(
+                "systemd-run --user --unit=demo --on-calendar='2026-12-15 04:00' /bin/true",
+                sid=sid)])
+            shell_jobs.read_claude_jobs(path, session_id=sid)
+        rows = self.collect(self.demo_runner())
+        mine = [r for r in rows if r["id"] == "demo.timer"]
+        self.assertEqual(len(mine), 1)
+        self.assertIsNone(mine[0]["owner"])
+
+    def test_unnamed_transient_is_not_recorded(self):
+        path = self.write_transcript("b3.jsonl", [self.bash_row(
+            "systemd-run --user --on-calendar='2026-12-15 04:00' /bin/true")])
+        shell_jobs.read_claude_jobs(path, session_id="sid-b3")
+        owners, _cron = shell_jobs.transcript_reservations(NOW0)
+        self.assertEqual(owners, {})
+
+    def test_cron_create_wakeup_and_delete(self):
+        at = NOW0
+        rows_in = [
+            _claude_row("assistant", at, "sid-b3", [
+                {"type": "tool_use", "id": "c1", "name": "CronCreate",
+                 "input": {"cron": "0 4 * * *", "prompt": "야간 점검 token=supersecretvalue"}}]),
+            _claude_row("user", at, "sid-b3", [
+                {"type": "tool_result", "tool_use_id": "c1",
+                 "content": "Scheduled job a1b2c3d4 created"}]),
+            _claude_row("assistant", at, "sid-b3", [
+                {"type": "tool_use", "id": "c2", "name": "CronCreate",
+                 "input": {"cron": "0 5 * * *", "prompt": "지울 일"}}]),
+            _claude_row("user", at, "sid-b3", [
+                {"type": "tool_result", "tool_use_id": "c2",
+                 "content": "Scheduled job b2c3d4e5 created"}]),
+            _claude_row("assistant", at, "sid-b3", [
+                {"type": "tool_use", "id": "d1", "name": "CronDelete",
+                 "input": {"id": "b2c3d4e5"}}]),
+            _claude_row("assistant", at, "sid-b3", [
+                {"type": "tool_use", "id": "w1", "name": "ScheduleWakeup",
+                 "input": {"delaySeconds": 3600, "reason": "재개 확인"}}]),
+            _claude_row("user", at, "sid-b3", [
+                {"type": "tool_result", "tool_use_id": "w1", "content": "Wakeup scheduled"}]),
+        ]
+        path = self.write_transcript("cron.jsonl", rows_in)
+        shell_jobs.read_claude_jobs(path, session_id="sid-b3")
+        _owners, cron_rows = shell_jobs.transcript_reservations(NOW0)
+        self.assertEqual({r["key"] for r in cron_rows}, {"a1b2c3d4", "call:w1"})
+        rows = self.collect(fake_runner())
+        by_id = {r["id"]: r for r in rows}
+        cron = by_id["cron:a1b2c3d4"]
+        self.assertEqual(cron["owner"], ("claude", "sid-b3"))
+        self.assertEqual(cron["at"], time.mktime((2026, 12, 15, 4, 0, 0, 0, 0, -1)))
+        self.assertIn("야간 점검", cron["name"])
+        self.assertNotIn("supersecretvalue", json.dumps(cron, ensure_ascii=False))
+        self.assertEqual(by_id["cron:call:w1"]["at"], NOW0 + 3600)
+        self.assertEqual(by_id["cron:call:w1"]["state"], "scheduled")
+
+    def test_package_timer_excluded_transient_kept(self):
+        runner = fake_runner(
+            timers=(timers_line("pkg.timer", "pkg.service") + "\n"
+                    + timers_line("tran.timer", "tran.service") + "\n"),
+            shows={
+                "pkg.timer": show_block("pkg.timer", "패키지 점검", "pkg.service",
+                                        nxt=NOW0 + 7200,
+                                        fragment="/usr/lib/systemd/user/pkg.timer"),
+                "tran.timer": show_block("tran.timer", "일회성 확인", "tran.service",
+                                         nxt=NOW0 + 7200,
+                                         fragment="/run/user/1000/systemd/transient/tran.timer"),
+            })
+        rows = self.collect(runner)
+        ids = {r["id"] for r in rows}
+        self.assertNotIn("pkg.timer", ids)
+        self.assertIn("tran.timer", ids)
 
 
 if __name__ == "__main__":

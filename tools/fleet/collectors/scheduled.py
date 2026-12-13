@@ -20,7 +20,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .shell_jobs import command_summary
+from .shell_jobs import command_summary, transcript_reservations
 
 RETENTION_S = 24 * 3600
 CACHE_S = 20.0
@@ -41,6 +41,11 @@ _CACHE = {"at": 0.0, "rows": []}
 def _reset_for_tests():
     _SNAPSHOT.clear()
     _CACHE.update(at=0.0, rows=[])
+    try:
+        from .shell_jobs import _reset_transcript_reservations
+        _reset_transcript_reservations()
+    except Exception:
+        pass
 
 
 def _run(argv, runner=None):
@@ -130,13 +135,21 @@ def _systemd_rows(now, runner):
         # monotonic timers carry no wall-clock NextElapseUSec, so this is their elapse.
         if prefix and prefix[0] != "-":
             line_next[match.group(1)] = _stamp(" ".join(prefix[:4]))
-    props = _show(units, ("Id", "Description", "Unit", "LastTriggerUSec", "NextElapseUSec"), runner)
+    props = _show(units, ("Id", "Description", "Unit", "LastTriggerUSec", "NextElapseUSec",
+                          "FragmentPath"), runner)
     fired_services = [p["Unit"] for u, p in props.items()
                       if p.get("Unit") and _stamp(p.get("LastTriggerUSec"))]
     svc_props = _show(sorted(set(fired_services)), ("Id", "Result", "ExecMainStatus"), runner)
     rows = []
     for unit in units:
         found = props.get(unit) or {}
+        # A package/system unit (its fragment lives under /usr, /etc or /lib) is no
+        # session's reservation: it shows nowhere. User units and transient units
+        # (no fragment, or under the runtime dir) are the only ones handled.
+        fragment = found.get("FragmentPath") or ""
+        if fragment.startswith(("/usr/", "/etc/", "/lib/")):
+            _SNAPSHOT.pop(unit, None)
+            continue
         service = found.get("Unit") or (unit[:-len(".timer")] + ".service")
         description = found.get("Description") or ""
         base = unit[:-len(".timer")] if unit.endswith(".timer") else unit
@@ -182,6 +195,20 @@ def _row(rid, name, state, at, tag, source, evidence, owner=None):
     return {"id": rid, "name": name, "state": state, "at": at, "tag": tag,
             "owner": owner, "source": source, "evidence": evidence,
             "failed": state == "failed"}
+
+
+def _cron_row(observed, now):
+    """A transcript-observed Claude cron/wakeup reservation as a panel row."""
+    if observed.get("kind") == "cron":
+        at = _cron_next(observed.get("spec") or "", now)
+        evidence = "Claude CronCreate (transcript)"
+        state = "scheduled"
+    else:
+        at = observed.get("at")
+        state = "scheduled" if at is None or at > now else "ran"
+        evidence = "Claude ScheduleWakeup (transcript)"
+    return _row(f"cron:{observed.get('key')}", observed.get("name") or "CronCreate",
+                state, at, None, "cron", evidence, owner=observed.get("owner"))
 
 
 def _cron_field(spec, lo, hi, names=None):
@@ -381,6 +408,22 @@ def collect(now=None, runner=None, watch_root=None, crontab=False, at_dir=None):
         rows += _watch_rows(watch_root, now)
     except Exception:
         pass
+    # Transcript evidence (12-14 R2): a markerless systemd timer whose creating
+    # `systemd-run` command sits in exactly one session's transcript belongs to
+    # that session; two sessions naming the same unit leave it unattributed.
+    # CronCreate/ScheduleWakeup rows observed in transcripts join directly.
+    try:
+        unit_owners, cron_rows = transcript_reservations(now)
+    except Exception:
+        unit_owners, cron_rows = {}, []
+    for row in rows:
+        if row["source"] == "systemd" and not row.get("owner") and not row.get("tag"):
+            owners = unit_owners.get(row["id"]) or ()
+            if len(owners) == 1:
+                row["owner"] = next(iter(owners))
+                row["evidence"] = row["evidence"] + " · transcript systemd-run"
+    for observed in cron_rows:
+        rows.append(_cron_row(observed, now))
     # Upcoming first by elapse, then what already fired or failed, newest first.
     rank = {"scheduled": 0, "cancelled": 1, "ran": 2, "failed": 2, "unknown": 3}
     rows.sort(key=lambda r: (rank.get(r["state"], 3),
