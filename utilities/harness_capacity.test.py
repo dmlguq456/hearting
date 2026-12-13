@@ -271,6 +271,20 @@ class SharedCacheFallbackTests(unittest.TestCase):
         self._cache().record("codex", {"windows": [["7d", 76, now + 10800]]}, now=now - 1)
         self.assertEqual(C._cached_score("codex", now, 3600), (24.0, "cache:1s"))
 
+    def test_cached_reading_past_the_cutoff_is_used_until_its_windows_reset(self):
+        # ①: past stale_after the last-good reading still answers, marked
+        # stale, while every window's reset is ahead; a reset that passed
+        # (or none recorded) ends the extension.
+        cache = self._cache()
+        cache.record("codex", {"windows": [["5h", 90, 20000], ["7d", 50, 50000]]}, now=1000.0)
+        score, source = C._cached_score("codex", 8200.0, 3600)
+        self.assertEqual(score, 10.0)
+        self.assertEqual(source, "cache-stale:7200s")
+        cache.record("codex", {"windows": [["5h", 90, 7000]]}, now=1000.0)
+        self.assertEqual(C._cached_score("codex", 8200.0, 3600), (None, None))
+        cache.record("codex", {"windows": [["7d", 50, None]]}, now=1000.0)
+        self.assertEqual(C._cached_score("codex", 8200.0, 3600), (None, None))
+
     def test_probe_failure_reuses_cached_reading_with_age_and_reason(self):
         cache = self._cache()
         cache.record("codex", {"rl_5h": None, "rl_7d": 100, "windows": [["7d", 100, None]]}, now=700.0)
@@ -1354,6 +1368,21 @@ class ClaudeAccountCacheTest(unittest.TestCase):
         self.assertEqual(report["freshness"]["claude"]["raw_headroom"], self.FIXTURE["taps_score"])
         self.write_cache(age=3600)
         self.assertEqual(self.report()["sources"]["claude"], "cache:3600s")
+
+    def test_stale_account_cache_answers_when_no_fresh_taps_remain(self):
+        # ①: with no fresh taps, the account cache past its freshness cut
+        # still answers (marked stale) while its windows have not reset;
+        # fresh taps still win over it (test_a_stale_cache_falls_back_to_the_taps).
+        self.credential()
+        (self.home / ".statusline").mkdir(parents=True, exist_ok=True)
+        self.write_cache(age=7200)
+        report = self.report()
+        self.assertEqual(report["sources"]["claude"], "cache-stale:7200s")
+        self.assertIsNotNone(report["scores"]["claude"])
+        self.write_cache(self.payload(rs_7d=self.now - 10), age=7200)
+        report = self.report()
+        self.assertIsNone(report["scores"]["claude"])
+        self.assertEqual(report["sources"]["claude"], "unknown:no-fresh-taps")
 
     def test_a_cache_of_another_credential_is_not_this_accounts_reading(self):
         self.taps()

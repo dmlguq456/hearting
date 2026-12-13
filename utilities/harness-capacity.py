@@ -275,23 +275,47 @@ def _codex_api_score(now=None) -> float | None:
     return _fleet_windows_headroom(payload, time.time() if now is None else now)
 
 
+def _cache_resets_future(rows, now) -> bool:
+    """True when every window row still describes the current window (its
+    reset is finite and ahead). The stale-extension guard: a last-good
+    reading may be used past `stale_after` only while none of its windows
+    has rolled over."""
+    if not isinstance(rows, list) or not rows:
+        return False
+    return all(isinstance(row, (list, tuple)) and len(row) >= 3
+               and _finite_number(row[2]) and float(row[2]) > now for row in rows)
+
+
 def _cached_score(harness: str, now: float, stale_after: int) -> tuple[float | None, str | None]:
-    """Last-good reading from the shared cache, if younger than `stale_after`."""
+    """Last-good reading from the shared cache.
+
+    Younger than `stale_after` it is fresh (`cache:<age>s`). Older, it is
+    still used -- marked `cache-stale:<age>s` -- while every window's reset
+    is still ahead, so placement sees the last true reading instead of
+    neutral-unknown (DESIGN-2 remainder ①). Read-path only: nothing new is
+    written, so a late rejection cannot overwrite a fresh success here.
+    """
     cache = _usage_cache()
     if cache is None:
         return None, None
-    snapshot = cache.read(harness, now=now, stale_max=stale_after)
+    snapshot = cache.read(harness, now=now, stale_max=max(stale_after, 32 * 86400))
     payload = snapshot.get("payload")
     if not isinstance(payload, dict) or not payload:
         return None, None
     score = _fleet_windows_headroom(payload, now, opencode=harness == "opencode")
     if score is None:
         return None, None
-    age = int(max(0.0, now - float(snapshot.get("observed_at") or now)))
+    observed_at = snapshot.get("observed_at")
+    age = int(max(0.0, now - float(observed_at))) if _finite_number(observed_at) else 0
+    if age > stale_after:
+        rows = payload.get("rl_windows" if harness == "opencode" else "windows")
+        if not _cache_resets_future(rows, now):
+            return None, None
+        return score, f"cache-stale:{age}s"
     return score, f"cache:{age}s"
 
 
-def _claude_cache_score(now: float, stale_after: int) -> tuple[float | None, str | None]:
+def _claude_cache_score(now: float, stale_after: int, *, allow_stale: bool = False) -> tuple[float | None, str | None]:
     """Fleet's credential-bound account reading (`usage_cache.read("claude")`), if younger
     than `stale_after`; None when absent, stale, or bound to another credential.
 
@@ -305,7 +329,8 @@ def _claude_cache_score(now: float, stale_after: int) -> tuple[float | None, str
     if cache is None:
         return None, None
     try:
-        snapshot = cache.read("claude", now=now, stale_max=stale_after)
+        snapshot = cache.read("claude", now=now,
+                              stale_max=max(stale_after, 32 * 86400) if allow_stale else stale_after)
     except Exception:
         return None, None
     payload = snapshot.get("payload")
@@ -317,11 +342,22 @@ def _claude_cache_score(now: float, stale_after: int) -> tuple[float | None, str
     resets = resets if isinstance(resets, dict) else {}
     windows += [(row[1], resets.get(row[0]), ONE_WEEK) for row in (payload.get("rl_ms") or [])
                 if isinstance(row, (list, tuple)) and len(row) >= 2 and isinstance(row[0], str)]
-    score = _headroom(((used, reset, duration) for used, reset, duration in windows
-                       if _finite_number(used) and 0 <= used <= 100), now)
+    used_windows = [(used, reset, duration) for used, reset, duration in windows
+                    if _finite_number(used) and 0 <= used <= 100]
+    score = _headroom(used_windows, now)
     if score is None:
         return None, None
-    age = int(max(0.0, now - float(snapshot.get("observed_at") or now)))
+    observed_at = snapshot.get("observed_at")
+    age = int(max(0.0, now - float(observed_at))) if _finite_number(observed_at) else 0
+    if age > stale_after:
+        # Same last-good rule as _cached_score, but only when the caller
+        # asked for the stale tier (after fresher taps): every window the
+        # score used must still have its reset ahead (remainder ①).
+        if not allow_stale or not used_windows or not all(
+                _finite_number(reset) and float(reset) > now
+                for _used, reset, _duration in used_windows):
+            return None, None
+        return score, f"cache-stale:{age}s"
     return score, f"cache:{age}s"
 
 
@@ -532,9 +568,18 @@ def capacity_report(*, stale_after: int = 3600, now: float | None = None,
             scores["claude"], sources["claude"] = claude, claude_source
         else:
             claude, claude_freshness = _claude_capacity_reading(now, stale_after)
-            scores["claude"], sources["claude"] = claude, ("taps" if claude is not None else "unknown:no-fresh-taps")
-            if claude is not None and claude_freshness is not None:
-                freshness["claude"] = claude_freshness
+            if claude is None:
+                # Last-good tier: the account cache past its freshness cut,
+                # only while every window in it still has its reset ahead.
+                claude, claude_source = _claude_cache_score(now, stale_after, allow_stale=True)
+                if claude is not None:
+                    scores["claude"], sources["claude"] = claude, claude_source
+                else:
+                    scores["claude"], sources["claude"] = None, "unknown:no-fresh-taps"
+            else:
+                scores["claude"], sources["claude"] = claude, "taps"
+                if claude_freshness is not None:
+                    freshness["claude"] = claude_freshness
     settle("opencode")
 
     from dispatch_capacity_evidence import active_limits
