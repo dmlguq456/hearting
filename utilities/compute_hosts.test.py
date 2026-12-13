@@ -3597,6 +3597,31 @@ class CompletionWatchTest(unittest.TestCase):
                               "recipient_kind": carrier}
                     self.assertEqual(sweep._compute_run_notice(record)["exit"], code)
 
+    def test_run_end_text_comes_from_the_catalog_in_both_languages(self):
+        # English stays byte-identical to the pre-catalog assembly (an older reader parses the
+        # words); Korean carries the same fields, and both are judged by those fields.
+        import dispatch_session_sweep as sweep
+        import session_notice
+        module = load_module()
+        for code in (0, 6):
+            with self.subTest(lang="en", code=code), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+                stored = self._end_of_a_worker_run("codex", "codex-native-queue", token=f"catalog-{code}",
+                                                   code=code, attempt_status="done", receipt=True)
+                run_id = f"here-catalog-{code}"
+                expected = (f"run {run_id} on here ended with exit {code}"
+                            + f"; started by attempt att-worker-codex-catalog-{code} in route rt-0123456789abcdef"
+                            + module._compute_observation_summary(None)
+                            + f"; read it with: compute-hosts tail {run_id}")
+                self.assertEqual(stored["text"], " ".join(expected.split()))
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+            stored = self._end_of_a_worker_run("codex", "codex-native-queue", token="catalog-ko",
+                                               code=6, attempt_status="done", receipt=True)
+        self.assertIn("종료 코드 6", stored["text"])
+        self.assertEqual(session_notice.compute_run_exit(stored), 6)
+        record = {"receipt": dict(stored, key="compute-run:here-20260101-000000"),
+                  "recipient_kind": "codex-native-queue"}
+        self.assertEqual(sweep._compute_run_notice(record)["exit"], 6)
+
     def test_a_quiet_normal_end_waits_for_the_supervisor_only_while_the_worker_is_open(self):
         carriers = (("claude", "claude-parent-runtime"), ("codex", "codex-native-queue"),
                     ("opencode", "opencode-turn"))
@@ -3846,8 +3871,11 @@ class CatalogNameTest(unittest.TestCase):
 
     def test_the_ended_notice_leads_with_the_name_and_an_unnamed_run_keeps_its_text(self):
         import dispatch_session_sweep as sweep
-        named = self.watch(self.RUN)[0]["text"]
-        stray = self.watch("here-20261110-101011-stray")[0]["text"]
+        # The ended notice now speaks the declared language; this one's literal
+        # English wording is pinned here (Korean is covered in CompletionWatchTest).
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+            named = self.watch(self.RUN)[0]["text"]
+            stray = self.watch("here-20261110-101011-stray")[0]["text"]
         self.assertTrue(named.startswith("잔향 줄임: run " + self.RUN + " on here ended with exit 0; "), named)
         self.assertTrue(stray.startswith("run here-20261110-101011-stray on here ended with exit 0; "), stray)
         self.assertEqual(named[len("잔향 줄임: "):].replace(self.RUN, "X"), stray.replace("here-20261110-101011-stray", "X"))

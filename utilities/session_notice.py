@@ -361,6 +361,7 @@ EXPERIMENT_CHECKPOINT_KEY = re.compile(r"^experiment:[^:]+:checkpoint:")
 # may hold the same words, so every token after that phrase of this run is collected, number or not
 # (a token runs to the next space, `;`, `,`, `:` or the end), and `compute_run_exit` accepts only
 # the one case where all of them are whole integers of one value.
+# Field-less receipts only: a receipt carrying exit_code/host is judged by its fields, in any language.
 COMPUTE_RUN_EXIT = r"run {run_id} on [^\s;]+ ended with exit (?P<token>[^\s;,:]*)"
 WHOLE_INTEGER = re.compile(r"-?[0-9]+")
 
