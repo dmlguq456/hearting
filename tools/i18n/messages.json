@@ -4397,6 +4397,18 @@
   "wait.title": {
    "en": "◑ answer needed",
    "ko": "◑답 필요"
+  },
+  "work_start.replacement_wait.admission_busy": {
+   "en": "The replacement did not start: the artifact admission lock stayed busy; nothing ran and nothing failed. Run resume_command again later (after about a minute) and it starts the replacement.",
+   "ko": "대체가 시작되지 않았습니다: 산출물 등록 잠금이 계속 점유되어 있습니다. 아무것도 실행되지 않았고 실패도 아닙니다. 약 1분 뒤 resume_command를 다시 실행하면 대체가 시작됩니다."
+  },
+  "work_start.replacement_wait.handover_unreadable": {
+   "en": "The replacement did not start: the seat lineage could not be read, so nothing was changed. Run the same command again when it can be read.",
+   "ko": "대체가 시작되지 않았습니다: 좌석 계보를 읽을 수 없어 아무것도 변경되지 않았습니다. 읽을 수 있게 되면 같은 명령을 다시 실행하세요."
+  },
+  "work_start.replacement_wait.uncommitted": {
+   "en": "The worktree it inherits has {count} uncommitted change(s).",
+   "ko": "이어받을 작업 폴더에 커밋되지 않은 변경이 {count}건 있습니다."
   }
  }
 }
