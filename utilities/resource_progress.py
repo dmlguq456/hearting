@@ -2282,11 +2282,22 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             optional_rules=run.get("rules", declared.get("rules")),
             last_checkpoint_at=previous.get("last_checkpoint_at"))
         if carried_progress:
-            # A carried (stale) value shows, but it raises no ETA attention: a
-            # boundary crossed only because time passed over an unread value is
-            # judged at the next real read, not from the carry.
-            observation["attention"] = [item for item in observation["attention"]
-                                        if not str(item.get("kind", "")).startswith("eta-")]
+            # A carried (stale) value shows, but it neither raises nor drops ETA
+            # attention: the previous real read's eta-* items stand verbatim, so
+            # the public record and the notice digest do not flicker on a round
+            # that read nothing, and a boundary crossed only because time passed
+            # over an unread value is judged at the next real read.
+            previous_eta = [item for item in (previous.get("observation") or {}).get("attention") or []
+                            if isinstance(item, dict) and str(item.get("kind", "")).startswith("eta-")]
+            kept = [item for item in observation["attention"]
+                    if not str(item.get("kind", "")).startswith("eta-")]
+            at = next((i for i, item in enumerate(kept) if item.get("kind") == "declared-rule"),
+                      len(kept))
+            observation["attention"] = kept[:at] + previous_eta + kept[at:]
+            observation["early_eta_attention"] = bool(
+                observation.get("rate_per_second") is not None
+                and isinstance(observation.get("elapsed_seconds"), (int, float))
+                and observation["elapsed_seconds"] <= 600 and previous_eta)
         eta_episode = eta_attention_episode(observation, previous.get("eta_attention"), now)
         stagnation = tracker_result.get("stagnation")
         if stagnation is None and isinstance(progress_tracker, dict) and not progress_lost:

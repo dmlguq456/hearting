@@ -1784,11 +1784,41 @@ class ExperimentObservationTest(unittest.TestCase):
             self.assertEqual(observation["reached"], 7)
             self.assertEqual(observation["total"], 1000)
             self.assertEqual(observation["source_updated_at"], 1120)
+            # The six-hour attention already standing at the last real read is
+            # kept verbatim on the carried round, not dropped or re-raised.
             self.assertEqual([row["kind"] for row in observation["attention"]
-                              if row["kind"].startswith("eta-")], [])
+                              if row["kind"].startswith("eta-")], ["eta-over-six-hours"])
             saved = progress._read_observation_state(state)
             self.assertEqual(saved["progress_sample"]["completed"], 7)
             self.assertEqual(saved["progress_tracker"]["last_sample_at"], 1120)
+
+    def test_a_carried_round_keeps_a_standing_eta_attention(self):
+        # A real read raised eta-over-plan; the carried round after it keeps
+        # that item in the observation and the public record (no flicker), and
+        # the next real read still shows it.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            artifact = base / "artifacts"
+            artifact.mkdir()
+            state = base / "state.json"
+            run = {"run_id": "eta-carry-run", "started_at": 0, "artifact_root": str(artifact)}
+            with mock.patch.object(progress, "_observation_state_path", return_value=state):
+                def look(now, completed, status):
+                    kwargs = {"row_key": "run", "started_at": 0, "status": status,
+                              "notify_events": False, "planned_seconds": 3600}
+                    if completed is not None:
+                        kwargs["progress"] = {"completed": completed, "total": 1000,
+                                              "unit": "epoch", "updated_at": now}
+                    return progress.observe_experiment(run, base / "registry.json", now, **kwargs)
+                look(1000, 5, "running")
+                real = look(1060, 6, "running")
+                self.assertIn("eta-over-plan", [item["kind"] for item in real["observation"]["attention"]])
+                carried = look(1080, None, "working")
+                self.assertIn("eta-over-plan", [item["kind"] for item in carried["observation"]["attention"]])
+                public = progress.read_public_run_record(artifact, "eta-carry-run")
+                self.assertIn("eta-over-plan", [item["kind"] for item in public["last_checkpoint"]["rule_fired"]])
+                again = look(1120, 7, "working")
+                self.assertIn("eta-over-plan", [item["kind"] for item in again["observation"]["attention"]])
 
     def test_nan_rules_final_summary_and_atomic_public_record(self):
         samples = [{"epoch": 1, "split": "valid", "metrics": {"loss": float("nan")}},
@@ -3427,6 +3457,27 @@ class HiddenSixHourNoticeKeyTest(unittest.TestCase):
                 run["rules"].append({"metric": "loss", "op": "gt", "threshold": 1})
                 self.look(run, 1339)
                 self.assertEqual(self.told()[told:], [1339.0], self.registered)
+
+    def test_a_carried_round_after_a_combined_first_notice_tells_nothing_new(self):
+        # The declared rule and eta-over-plan stand together by the 379 read;
+        # a carried round (status changed, nothing read) and the next real
+        # read after it must not send the same attention again under a
+        # changed digest.
+        self.RISES = (60, 360)
+        self.losses(1.0)
+        run = {**self.run_spec(), "planned_seconds": 2900}
+        for now in range(19, 320, 60):
+            self.look(run, now)
+        self.losses(1.0, 3.0)
+        self.look(run, 379)
+        told_at_combined = self.told()
+        self.assertIn(379.0, told_at_combined, self.registered)
+        self.now = 399.0
+        progress.observe_experiment(run, self.root / "registry.json", 399,
+                                    root=str(self.output), row_key="run", started_at=0,
+                                    status="working")
+        self.look(run, 439)
+        self.assertEqual(self.told(), told_at_combined, self.registered)
 
     def test_the_six_hour_attention_told_before_v4_85_is_not_told_again(self):
         # v4.84.7 told the rule at 19 and the rule with the six-hour ETA at 439, and kept no
