@@ -1271,9 +1271,43 @@ class LaunchNoteFromRunnerStartTest(unittest.TestCase):
 
 
 class PayloadSessionEnvironmentTest(unittest.TestCase):
-    def test_gpu_payload_uses_lease_owner_and_explicit_cpu_keeps_environment(self):
+    def setUp(self):
         from session_identity import session_env
-        declared = session_env()
+        self.declared = session_env()
+        self.session_keys = {key for names in self.declared.values() for key in names}
+        self.temp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def _registered_worker(self, parent_harness, parent_sid):
+        """A depth-1 owner attempt in jobs.log whose route parent is one exact session."""
+        attempt = unique_attempt_id("att-payload-owner")
+        root = Path(tempfile.mkdtemp(prefix=parent_harness + "-", dir=self.root))
+        jobs = root / "dispatch" / "jobs.log"
+        jobs.parent.mkdir(parents=True, exist_ok=True)
+        metadata = ",".join((f"attempt_id={attempt}", "worker_type=owner", "dispatch_depth=1",
+                             "owner_route_id=rt-payload", "owner_route_hash=sha256:payload",
+                             f"parent_sid={parent_sid}"))
+        jobs.write_text("\t".join(("2099-01-01T00:00:00Z", "done", "/work", "/work", "owner",
+                                   metadata)) + "\n", encoding="utf-8")
+        route_state = root / "route-chains"
+        ledger = route_state / parent_harness / (parent_sid + ".jsonl")
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text(json.dumps({"event": "compose", "sid": parent_sid}) + "\n",
+                          encoding="utf-8")
+        # A headless worker's tool shell names its own session and leaves the other
+        # harnesses' aliases present but empty (observed on the Claude worker).
+        environ = {key: "" for key in self.session_keys}
+        environ.update({"AGENT_DISPATCH_ATTEMPT_ID": attempt, "AGENT_DISPATCH_DEPTH": "1",
+                        "AGENT_DISPATCH_JOBS": str(jobs), "AGENT_DISPATCH_CALLER_HARNESS": "claude",
+                        self.declared["claude"][0]: "worker-own-session",
+                        "HEARTING_RESOURCE_RUN_ID": "payload-run", "KEEP_ME": "preserved"})
+        lookup = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(root / "state-home"),
+                                              "FLEET_ROUTE_CHAIN_DIR": str(route_state)})
+        return environ, jobs, lookup
+
+    def test_gpu_payload_uses_lease_owner(self):
+        declared = self.declared
         source = {key: "stale-" + key for names in declared.values() for key in names}
         source["KEEP_ME"] = "preserved"
         lease = {"owner": {"kind": "session", "harness": "claude", "id": "route-parent"}}
@@ -1281,9 +1315,46 @@ class PayloadSessionEnvironmentTest(unittest.TestCase):
         self.assertEqual(source[declared["claude"][0]], "stale-" + declared["claude"][0])
         self.assertEqual(updated[declared["claude"][0]], "route-parent")
         self.assertEqual(updated["KEEP_ME"], "preserved")
-        session_keys = {key for names in declared.values() for key in names}
-        self.assertFalse((session_keys - {declared["claude"][0]}) & updated.keys())
-        self.assertIs(R.gpu_payload_environment(source, None), source)
+        self.assertFalse((self.session_keys - {declared["claude"][0]}) & updated.keys())
+
+    def test_lease_free_payload_of_a_registered_attempt_carries_only_its_route_parent(self):
+        for parent_harness in ("claude", "codex", "opencode"):
+            with self.subTest(parent_harness=parent_harness):
+                environ, jobs, lookup = self._registered_worker(parent_harness, "parent-7f-session")
+                with lookup:
+                    updated = R.gpu_payload_environment(environ, None, jobs=jobs)
+                canonical = self.declared[parent_harness][0]
+                self.assertEqual({key: updated[key] for key in self.session_keys & updated.keys()},
+                                 {canonical: "parent-7f-session"})
+                self.assertEqual((updated["AGENT_DISPATCH_ATTEMPT_ID"], updated["HEARTING_RESOURCE_RUN_ID"],
+                                  updated["KEEP_ME"]),
+                                 (environ["AGENT_DISPATCH_ATTEMPT_ID"], "payload-run", "preserved"))
+                self.assertEqual(environ[self.declared["claude"][0]], "worker-own-session")
+
+    def test_lease_free_payload_with_an_unproved_lineage_drops_every_session_alias(self):
+        environ, jobs, lookup = self._registered_worker("claude", "parent-7f-session")
+        missing = self.root / "missing" / "jobs.log"
+        with lookup:
+            for broken, jobs_path in (({}, missing),
+                                      ({"AGENT_DISPATCH_DEPTH": "7"}, jobs),
+                                      ({"AGENT_DISPATCH_ATTEMPT_ID": "att-not-in-ledger"}, jobs)):
+                with self.subTest(broken=broken, jobs=str(jobs_path)):
+                    source = {**environ, **broken}
+                    updated = R.gpu_payload_environment(source, None, jobs=jobs_path)
+                    self.assertFalse(self.session_keys & updated.keys())
+                    self.assertEqual((updated["AGENT_DISPATCH_ATTEMPT_ID"],
+                                      updated["HEARTING_RESOURCE_RUN_ID"], updated["KEEP_ME"]),
+                                     (source["AGENT_DISPATCH_ATTEMPT_ID"], "payload-run", "preserved"))
+
+    def test_lease_free_payload_of_an_unregistered_or_depth_zero_launcher_is_untouched(self):
+        own = {self.declared["claude"][0]: "person-session", self.declared["codex"][0]: "",
+               "KEEP_ME": "preserved"}
+        for extra in ({}, {"AGENT_DISPATCH_ATTEMPT_ID": "att-person", "AGENT_DISPATCH_DEPTH": "0"}):
+            with self.subTest(extra=extra):
+                source = {**own, **extra}
+                self.assertIs(R.gpu_payload_environment(source, None), source)
+                self.assertIs(R.gpu_payload_environment(source, None,
+                                                        jobs=self.root / "jobs.log"), source)
 
 
 class TestRunner(unittest.TestCase):
@@ -1986,6 +2057,222 @@ class TestRunner(unittest.TestCase):
                     self.assertNotEqual(session_owner["id"], result["outer_claim"]["owner"]["id"])
                 self.assertEqual(result["process"]["owner"]["kind"], "job")
                 self.assertEqual(result["process"]["owner"]["id"], unique_attempt_id("att-route-owner"))
+
+    def test_lease_free_payload_lineage_names_the_route_parent_for_local_and_ssh_rows(self):
+        """A payload that picks its own GPUs runs without a lease (12-01 RESOURCES report).
+
+        Its GPU child and an ssh client it starts must both name the session that launched
+        the registered owner, not the owner's own headless session; the remote row then
+        reaches that session through the live ssh connection.
+        """
+        harness = textwrap.dedent(r"""
+            import contextlib, hashlib, importlib.util, io, json, os, signal, socket, subprocess, sys, time
+            from pathlib import Path
+            from types import SimpleNamespace
+            from unittest import mock
+
+            mode, base_arg, root_arg, node_id, keys_arg = sys.argv[1:]
+            base, root = Path(base_arg), Path(root_arg)
+            utilities = root / "utilities"
+            sys.path.insert(0, str(utilities))
+            import gpu_leases as G
+
+            def load(path, name):
+                spec = importlib.util.spec_from_file_location(name, path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+
+            def probe_namespace(compute):
+                source = compute.PROBE_SCRIPT.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+                namespace = {}
+                exec(compile(source.split("\npayload = {", 1)[0], "<probe-helpers>", "exec"), namespace)
+                return namespace
+
+            def endpoint(address, port):
+                return "%08X:%04X" % (int.from_bytes(socket.inet_aton(address), "little"), port)
+
+            runner = load(utilities / "resource-runner.py", "lease_free_runner")
+            compute = load(utilities / "compute-hosts.py", "lease_free_compute_hosts")
+            jobs = base / "dispatch" / "jobs.log"
+            route_file = base / "route.json"
+            registry = base / "resource-runs.json"
+            log = base / "run.log"
+            report = base / "payload.json"
+            run_id = "lease-free-" + mode
+            route = json.loads(route_file.read_text())
+            # The payload starts its own GPU child and an `ssh` client (argv0 `ssh`)
+            # holding a TCP socket, then reports what its lineage inherited.
+            payload = (
+                "import json,os,shutil,socket,subprocess,sys,time; from pathlib import Path\n"
+                "keys = json.loads(sys.argv[2])\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                "sock = socket.socket()\n"
+                "ssh = subprocess.Popen(['ssh', '30'], executable=shutil.which('sleep'), pass_fds=(sock.fileno(),))\n"
+                "seen = {key: os.environ[key] for key in keys if key in os.environ}\n"
+                "out = {'env': seen, 'run_id': os.environ.get('HEARTING_RESOURCE_RUN_ID'),\n"
+                "       'attempt': os.environ.get('AGENT_DISPATCH_ATTEMPT_ID'), 'child': child.pid,\n"
+                "       'ssh': ssh.pid, 'ssh_socket_inode': os.fstat(sock.fileno()).st_ino}\n"
+                "Path(sys.argv[1] + '.partial').write_text(json.dumps(out))\n"
+                "os.replace(sys.argv[1] + '.partial', sys.argv[1])\n"
+                "child.wait()\n")
+            command = [sys.executable, "-c", payload, str(report), keys_arg]
+            output = io.StringIO()
+            process_group = None
+            try:
+                with mock.patch.object(G, "local_observation",
+                                       side_effect=AssertionError("no GPU probe without a lease")), \
+                     contextlib.redirect_stdout(output):
+                    if mode == "main":
+                        smoke = load(root / "tools" / "smoke-attestation.py", "lease_free_smoke")
+                        attestation = smoke.payload([route_file], command, base)
+                        attestation.update(status="passed", exit_code=0)
+                        attestation["attestation_hash"] = "sha256:" + hashlib.sha256(json.dumps(
+                            attestation, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                        smoke.verify(attestation)
+                        smoke_path = base / "smoke.json"
+                        smoke_path.write_text(json.dumps(attestation))
+                        with mock.patch.object(runner, "verify_launch_input"), \
+                             mock.patch.object(runner, "register_registry"):
+                            runner.main(["--registry", str(registry), "start", "--run-id", run_id,
+                                "--cwd", str(base), "--log", str(log), "--route", str(route_file),
+                                "--node", node_id, "--jobs", str(jobs),
+                                "--smoke-attestation", str(smoke_path), "--", *command])
+                    else:
+                        import artifact_producer
+                        args = SimpleNamespace(jobs=str(jobs), run_id=run_id, node=node_id, share=False)
+                        placeholder = {"run_id": run_id, "cwd": str(base), "log": str(log),
+                            "command": command, "route": str(route_file), "node": node_id,
+                            "status": "launching", "workflow_state": "READY",
+                            "sentinel": str(log) + ".exit", "progress_file": str(log) + ".progress.json",
+                            "started_at": time.time()}
+                        fake_watch = SimpleNamespace(pid=os.getpid(), poll=lambda: None,
+                                                     terminate=lambda: None)
+                        supervision = runner.proc_identity(os.getpid())
+                        with mock.patch.object(runner, "register_registry"), \
+                             mock.patch.object(artifact_producer, "prepare_route_artifact_env",
+                                return_value={"AGENT_ARTIFACT_OUTPUT_DIR": str(base)}), \
+                             mock.patch.object(runner, "start_watch",
+                                return_value=(fake_watch, supervision)), \
+                             mock.patch.object(runner.subprocess, "run"):
+                            runner.start_verified(registry, args, route, route_file, placeholder)
+                row = json.loads(output.getvalue())
+                process_group = int(row["process_group"])
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and not report.is_file():
+                    time.sleep(.01)
+                if not report.is_file():
+                    raise RuntimeError("resource payload did not report its lineage")
+                seen = json.loads(report.read_text())
+
+                probe = probe_namespace(compute)
+                child_start = probe["proc_stat"](seen["child"])["start"]
+                owner, reason, session_owner = probe["process_owner"](seen["child"], child_start)
+
+                # Only the payload's ssh client is visible to the bridge scan; its
+                # connection row is the one a real direct ssh transport would have.
+                proc_root = base / "proc"
+                (proc_root / "net").mkdir(parents=True)
+                client, server = ("192.0.2.10", 41000), ("198.51.100.20", 22)
+                (proc_root / "net" / "tcp").write_text(
+                    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
+                    "   uid  timeout inode\n"
+                    "   0: %s %s 01 00000000:00000000 00:00000000 00000000  %d        0 %d\n"
+                    % (endpoint(*client), endpoint(*server), os.geteuid(), seen["ssh_socket_inode"]),
+                    encoding="ascii")
+                (proc_root / "net" / "unix").write_text(
+                    "Num       RefCount Protocol Flags    Type St Inode Path\n", encoding="ascii")
+                (proc_root / str(seen["ssh"])).symlink_to(Path("/proc") / str(seen["ssh"]))
+                bridges = compute.collect_ssh_session_bridges(proc_root)
+
+                remote = probe_namespace(compute)
+                remote["SSH_SESSION_BRIDGES"] = remote["load_ssh_session_bridges"](bridges)
+                remote["proc_stat"] = lambda pid: {"ppid": 0, "pgid": pid, "start": 99, "state": "S"}
+                remote["same_euid"] = lambda pid: True
+                remote["harness_process"] = lambda pid: None
+                remote["identity_env"] = lambda pid: {
+                    "SSH_CONNECTION": "%s %d %s %d" % (*client, *server)}
+                remote_owner, remote_reason, remote_session = remote["process_owner"](4242, 99)
+                print(json.dumps({"row": row, "payload": seen,
+                    "local": {"owner": owner, "reason": reason, "session_owner": session_owner},
+                    "bridges": bridges,
+                    "remote": {"owner": remote_owner, "reason": remote_reason,
+                               "session_owner": remote_session}}, sort_keys=True))
+            finally:
+                if process_group:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process_group, signal.SIGTERM)
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        try:
+                            os.killpg(process_group, 0)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(.02)
+        """)
+        from session_identity import session_env
+        declared = session_env()
+        session_keys = sorted({key for names in declared.values() for key in names})
+        base_env = {key: value for key, value in CLEAN_ENV.items()
+                    if key not in {*session_keys, "SSH_CONNECTION"}}
+        # Worker shell shapes: its own alias set, the other harnesses' aliases empty.
+        # Each harness is both a worker and a route parent once.
+        pairs = (("claude", "opencode"), ("codex", "claude"), ("opencode", "codex"))
+        for worker_harness, parent_harness in pairs:
+            for launch_path in ("main", "verified"):
+                with self.subTest(worker=worker_harness, parent=parent_harness, launch=launch_path):
+                    base = self.base / ("lease-free-%s-%s" % (worker_harness, launch_path))
+                    dispatch = base / "dispatch"
+                    route_state = base / "route-chains"
+                    dispatch.mkdir(parents=True)
+                    jobs = dispatch / "jobs.log"
+                    attempt = unique_attempt_id("att-lease-free-owner")
+                    metadata = ",".join((f"attempt_id={attempt}", "worker_type=owner",
+                        "dispatch_depth=1", "owner_route_id=rt-lease-free",
+                        "owner_route_hash=sha256:lease-free", "parent_sid=parent-7f-session"))
+                    jobs.write_text("\t".join(("2099-01-01T00:00:00Z", "done", "/work", "/work",
+                        "owner", metadata)) + "\n", encoding="utf-8")
+                    parent_ledger = route_state / parent_harness / "parent-7f-session.jsonl"
+                    parent_ledger.parent.mkdir(parents=True)
+                    parent_ledger.write_text('{"event":"compose","sid":"parent-7f-session"}\n',
+                                             encoding="utf-8")
+                    route_file = base / "route.json"
+                    route_file.write_text(json.dumps({"capability": "autopilot-lab",
+                        "artifact_root": str(base), "route_id": "rt-lease-free",
+                        "route_hash": "sha256:lease-free", "nodes": [{"id": "full-run",
+                        "kind": "resource-runner", "resource_class": "long-running",
+                        "outputs": ["run.json"], "write_scope": ["run.json"],
+                        "resource_transport": "detached-process"}]}), encoding="utf-8")
+                    env = {**base_env, "AGENT_HOME": str(ROOT),
+                        **{key: "" for key in session_keys},
+                        "AGENT_DISPATCH_ATTEMPT_ID": attempt, "AGENT_DISPATCH_DEPTH": "1",
+                        "AGENT_DISPATCH_JOBS": str(jobs),
+                        "AGENT_DISPATCH_CALLER_HARNESS": worker_harness,
+                        **{key: "worker-own-" + worker_harness for key in declared[worker_harness]},
+                        "XDG_STATE_HOME": str(base / "state-home"),
+                        "FLEET_ROUTE_CHAIN_DIR": str(route_state), "CUDA_VISIBLE_DEVICES": ""}
+                    outcome = subprocess.run([sys.executable, "-c", harness, launch_path,
+                        str(base), str(ROOT), "full-run", json.dumps(session_keys)],
+                        text=True, capture_output=True, env=env, timeout=30)
+                    self.assertEqual(outcome.returncode, 0, outcome.stderr)
+                    result = json.loads(outcome.stdout)
+                    self.assertIsNone(result["row"].get("gpu_lease"))
+                    seen = result["payload"]
+                    self.assertEqual(seen["env"], {declared[parent_harness][0]: "parent-7f-session"})
+                    self.assertEqual((seen["run_id"], seen["attempt"]), ("lease-free-" + launch_path, attempt))
+                    local = result["local"]
+                    self.assertEqual((local["owner"]["kind"], local["owner"]["id"]), ("job", attempt))
+                    self.assertEqual((local["session_owner"]["harness"], local["session_owner"]["id"]),
+                                     (parent_harness, "parent-7f-session"))
+                    self.assertEqual([(row["owner"]["harness"], row["owner"]["id"])
+                                      for row in result["bridges"]],
+                                     [(parent_harness, "parent-7f-session")])
+                    remote = result["remote"]
+                    self.assertIsNone(remote["reason"])
+                    self.assertEqual((remote["owner"]["source"], remote["owner"]["id"]),
+                                     ("ssh-connection+ancestry", "parent-7f-session"))
+                    self.assertEqual((remote["session_owner"]["harness"], remote["session_owner"]["id"]),
+                                     (parent_harness, "parent-7f-session"))
 
     def test_verified_publication_cas_preserves_changed_or_missing_reservation(self):
         expected = {"run_id":"resume", "status":"launching", "command":["approved"], "token":"one"}

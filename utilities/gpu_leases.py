@@ -274,6 +274,19 @@ def launcher_session_environment(environ=None, *, owner=_OWNER_UNSET):
     return values
 
 
+def registered_session_environment(environ, *, jobs=None):
+    """Pin a registered attempt's environment to its route parent's one session alias.
+
+    A registered attempt's own session is a headless worker no board shows, so what it
+    launches carries the parent its jobs.log row names, or no alias when that lineage
+    cannot be proved. An interactive or depth-0 launcher keeps its environment as is.
+    """
+    registered, owner = _registered_parent(environ, jobs)
+    if not registered:
+        return environ
+    return launcher_session_environment(environ, owner=owner)
+
+
 def session_environment_keys():
     from session_identity import session_env
     return tuple(key for names in session_env().values() for key in names)

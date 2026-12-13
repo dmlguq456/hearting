@@ -592,9 +592,11 @@ def _unique_session_owner(values):
     candidates = set()
     for key, harness in SESSION_ENV_KEYS:
         session_id = values.get(key)
-        if not isinstance(session_id, str):
+        # An empty alias is absent, as the probe's `process_owner` reads it; headless
+        # workers export the other harnesses' aliases with empty values.
+        if not isinstance(session_id, str) or not session_id:
             continue
-        if (not session_id or len(session_id) > 256 or session_id != session_id.strip()
+        if (len(session_id) > 256 or session_id != session_id.strip()
                 or any(ord(char) < 32 or ord(char) == 127 for char in session_id)):
             return None
         candidates.add((harness, session_id))

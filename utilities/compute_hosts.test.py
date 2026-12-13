@@ -1324,6 +1324,85 @@ class ComputeHostsTest(unittest.TestCase):
                                   return_value=[candidate]):
             self.assertEqual(module.collect_ssh_session_bridges(proc_root), [])
 
+    def test_empty_session_aliases_read_as_absent_for_the_ssh_bridge(self):
+        """A headless worker's lineage carries the other harnesses' aliases as empty values.
+
+        `process_owner` reads an empty alias as absent; the bridge does the same, so one
+        exact remaining alias still bridges a live ssh client and its remote row.
+        """
+        module = load_module()
+        empty = {key: "" for key, _harness in module.SESSION_ENV_KEYS}
+        self.assertIsNone(module._unique_session_owner(empty))
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                values = {**empty, module.CANONICAL_SESSION_KEY[harness]: "parent-7f-session"}
+                self.assertEqual(module._unique_session_owner(values),
+                                 {"kind": "session", "harness": harness, "id": "parent-7f-session"})
+        self.assertIsNone(module._unique_session_owner({**empty, "CLAUDE_CODE_SESSION_ID": " padded"}))
+        self.assertIsNone(module._unique_session_owner(
+            {**empty, "CLAUDE_CODE_SESSION_ID": "sid-one", "CODEX_THREAD_ID": "sid-two"}))
+
+        client, server = ("192.0.2.10", 41000), ("198.51.100.20", 22)
+
+        def endpoint(address, port):
+            import socket
+            return "%08X:%04X" % (int.from_bytes(socket.inet_aton(address), "little"), port)
+
+        def ssh_client(proc_root, environ, pid=4321, inode=9101):
+            entry = proc_root / str(pid)
+            (entry / "fd").mkdir(parents=True)
+            (proc_root / "net").mkdir(exist_ok=True)
+            fields = ["S", "1", str(pid), str(pid), "0", "-1"] + ["0"] * 13 + ["777"]
+            (entry / "stat").write_text("%d (ssh) %s\n" % (pid, " ".join(fields)), encoding="ascii")
+            uid = os.geteuid()
+            (entry / "status").write_text("Name:\tssh\nUid:\t%d\t%d\t%d\t%d\n" % ((uid,) * 4),
+                                          encoding="ascii")
+            (entry / "comm").write_text("ssh\n", encoding="ascii")
+            (entry / "cmdline").write_bytes(b"ssh\0gpu-host\0")
+            (entry / "environ").write_bytes(b"\0".join(
+                ("%s=%s" % item).encode() for item in environ.items()) + b"\0")
+            (entry / "fd" / "3").symlink_to("socket:[%d]" % inode)
+            (proc_root / "net" / "tcp").write_text(
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
+                "   uid  timeout inode\n"
+                "   0: %s %s 01 00000000:00000000 00:00000000 00000000  %d        0 %d\n"
+                % (endpoint(*client), endpoint(*server), uid, inode), encoding="ascii")
+            (proc_root / "net" / "unix").write_text(
+                "Num       RefCount Protocol Flags    Type St Inode Path\n", encoding="ascii")
+
+        shapes = {
+            # What a lease-free payload inherits once resource-runner pins its route parent.
+            "pinned-parent": {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "parent-7f-session"},
+            # An ssh a worker starts itself: one exact alias, the others present but empty.
+            "empty-foreign": {**empty, "PATH": "/usr/bin",
+                              "CLAUDE_CODE_SESSION_ID": "parent-7f-session"},
+        }
+        for shape, environ in shapes.items():
+            with self.subTest(shape=shape):
+                proc_root = self.root / ("proc-" + shape)
+                ssh_client(proc_root, environ)
+                bridges = module.collect_ssh_session_bridges(proc_root)
+                self.assertEqual(bridges, [{
+                    "client_address": client[0], "client_port": client[1],
+                    "server_address": server[0], "server_port": server[1],
+                    "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"},
+                }])
+                remote = probe_namespace()
+                remote["SSH_SESSION_BRIDGES"] = remote["load_ssh_session_bridges"](bridges)
+                remote["OWNER_CLAIMS"] = []
+                remote["proc_stat"] = mock.Mock(return_value={"ppid": 0, "pgid": 7, "start": 99,
+                                                              "state": "S"})
+                remote["same_euid"] = mock.Mock(return_value=True)
+                remote["harness_process"] = mock.Mock(return_value=None)
+                remote["identity_env"] = mock.Mock(return_value={
+                    "SSH_CONNECTION": "%s %d %s %d" % (*client, *server)})
+                owner, reason, session_owner = remote["process_owner"](7, 99)
+                self.assertIsNone(reason)
+                self.assertEqual((owner["source"], owner["harness"], owner["id"]),
+                                 ("ssh-connection+ancestry", "claude", "parent-7f-session"))
+                self.assertEqual((session_owner["harness"], session_owner["id"]),
+                                 ("claude", "parent-7f-session"))
+
     def test_conflicting_local_owners_for_one_connection_fail_closed(self):
         module = load_module()
         base = {
