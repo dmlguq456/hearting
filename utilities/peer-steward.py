@@ -244,6 +244,52 @@ def _verified_caller_pane(harness, sid):
     return verified_pane(tmux_pane, harness, sid, tmux=socket) if tmux_pane else ""
 
 
+_SESSION_ID_ADDRESS_RE = re.compile(
+    r"^(?:(?:claude|codex|opencode):)?"
+    r"(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|ses_[A-Za-z0-9]+)$"
+)
+
+
+def _slug_name_target(target):
+    """The herdr slug for a plain display-name target, else None.
+
+    Only a name address earns the slug retry: pane addresses, session ids and
+    Fleet tags already say exactly what they mean in herdr, and retrying them
+    slugged would query a name nobody has."""
+    if not isinstance(target, str) or not target.strip():
+        return None
+    if terminal_surface.is_tmux_pane(target):
+        return None
+    try:
+        import peer_address
+        if peer_address.is_pane_address(target):
+            return None
+    except Exception:  # noqa: BLE001 - an unreadable address table keeps the plain retry off
+        return None
+    if _PROMPT_TAG_ADDRESS.fullmatch(target) or _SESSION_ID_ADDRESS_RE.fullmatch(target):
+        return None
+    slug = _herdr_agent_name(target)
+    return slug if slug != target else None
+
+
+def _resolve_address_name(target, server=None):
+    """`peer_address.resolve`, with one slug retry for a display name.
+
+    A session started under a Korean or spaced display name is registered in
+    herdr under its slug; the registry may carry either spelling, so a miss
+    on the display name retries the slug the same way herdr lookups do."""
+    import peer_address
+    identity, reason = peer_address.resolve(target, server=server)
+    if identity is None:
+        slug = _slug_name_target(target)
+        if slug:
+            retried, retry_reason = peer_address.resolve(slug, server=server)
+            if retried is not None:
+                return retried, None
+            reason = retry_reason or reason
+    return identity, reason
+
+
 def _resolve_target(target):
     """`herdr agent get <target>` → (harness, session_id, name); every miss is None.
     herdr reports an id for Claude (UUID) and Codex (thread id), none for OpenCode
@@ -252,16 +298,25 @@ def _resolve_target(target):
     tmux = _tmux_surface(target)
     if tmux is not None:
         payload = tmux.agent(target)
+        agent = (payload.get("result") or {}).get("agent") if isinstance(payload, dict) else None
     elif _surface_missing(target):
         return None, None, None
     else:
-        try:
-            proc = subprocess.run(_herdr_argv("agent", "get", target), capture_output=True,
-                                  text=True, timeout=5)
-            payload = json.loads(proc.stdout or "")
-        except Exception:
-            return None, None, None
-    agent = (payload.get("result") or {}).get("agent") if isinstance(payload, dict) else None
+        def herdr_agent(name):
+            try:
+                proc = subprocess.run(_herdr_argv("agent", "get", name), capture_output=True,
+                                      text=True, timeout=5)
+                found = json.loads(proc.stdout or "")
+            except Exception:
+                return None
+            return (found.get("result") or {}).get("agent") if isinstance(found, dict) else None
+
+        agent = herdr_agent(target)
+        if not isinstance(agent, dict):
+            # A display name herdr holds only under its slug (see
+            # `_herdr_agent_name`): one retry, name addresses only.
+            slug = _slug_name_target(target)
+            agent = herdr_agent(slug) if slug else None
     if not isinstance(agent, dict):
         return None, None, None
     harness = (agent.get("agent") or None)
@@ -504,6 +559,11 @@ def _prompt_candidate_snapshot(target, *, wanted_tag=None):
 
         if target == pane:
             names.add(pane)
+        # A display name herdr registered under its slug matches by the slug;
+        # record the display spelling too so downstream matching sees it.
+        slug = _slug_name_target(target)
+        if slug and slug in names:
+            names.add(target)
         name_match = target in names
         name_unresolved = not names and not sid_hints
         tag_match, tag_unresolved = False, False
@@ -553,6 +613,8 @@ def _prompt_candidate_snapshot(target, *, wanted_tag=None):
             registry_name = None
         if isinstance(registry_name, str) and registry_name and registry_name != "-":
             names.add(registry_name)
+        if slug and slug in names:
+            names.add(target)
         name_match = name_match or target in names
         if not names:
             unknown_panes.add(pane)
@@ -1750,12 +1812,14 @@ def _observed_start_agent(args, deadline=None, wait=False):
                 args.observed_miss = "cwd-mismatch" if agent.get("cwd") else "cwd-empty"
                 return None
             name = agent.get("name")
-            if name and name != args.name:
+            # Herdr only ever carries the sanitized form of the display name.
+            herdr_name = _herdr_agent_name(args.name)
+            if name and name != herdr_name:
                 return None
             if not name:
                 # Metadata API only: no Enter, bootstrap, or prompt input in a live agent.
                 try:
-                    renamed = subprocess.run(_herdr_argv("agent", "rename", args.pane, args.name),
+                    renamed = subprocess.run(_herdr_argv("agent", "rename", args.pane, herdr_name),
                                              capture_output=True, text=True,
                                              timeout=max(.01, min(5, deadline - time.monotonic())))
                     answer = json.loads(renamed.stdout or "")
@@ -1951,11 +2015,35 @@ def cmd_start(args, *, retain_failure=True):
     return code
 
 
+def _herdr_agent_name(name):
+    """The name herdr accepts for `agent start`: [A-Za-z0-9._-], at most 32 chars.
+
+    The caller's name stays the display name everywhere else; when sanitizing
+    changes it, a short hash suffix keeps distinct names distinct. Korean or
+    spaced names reached herdr verbatim before and died `invalid_agent_name`
+    after the pane was already created (12-13, note3 (1)). An empty or
+    whitespace-only name passes through unchanged, exactly as before: herdr
+    refuses it, and inventing an agent name for it would start a session the
+    caller never named."""
+    text = str(name or "")
+    if not text.strip():
+        return text
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-._") or "agent"
+    if slug == text and len(slug) <= 32:
+        return slug
+    suffix = hashlib.sha256(text.encode("utf-8")).hexdigest()[:6]
+    base = slug[:25].rstrip("-._") or "agent"
+    return f"{base}-{suffix}"
+
+
 def _start_request(args):
     if len(args.name) > 32:
         print(f"started=false reason=agent-name-too-long agent={args.kind} name={args.name} "
               "max_length=32 detail=이름은 최대 32자까지 사용할 수 있습니다")
         return 1
+    # Only an explicit --beside may take a fifth pane in its tab; a start that
+    # merely borrows the caller's pane keeps the 2x2 rule (core/OPERATIONS.md).
+    args.beside_explicit = bool(getattr(args, "beside", None))
     if not args.pane and not args.beside:
         args.beside = _caller_pane() or None
         if not args.beside:
@@ -2077,7 +2165,9 @@ def _start_in_tmux(args, surface):
             return _tmux_started(args, surface, existing, "observed-pane", cwd_note)
     else:
         opened = terminal_surface.open_pane(
-            near=terminal_surface.Near(surface, pane=args.beside, same_tab=True), cwd=pane_cwd)
+            near=terminal_surface.Near(surface, pane=args.beside, same_tab=True,
+                                       explicit_beside=getattr(args, "beside_explicit", False)),
+            cwd=pane_cwd)
         if opened.pane is None:
             return refuse(opened.notes[0] if opened.notes else "pane-layout-unavailable",
                           f" beside={args.beside}")
@@ -2222,7 +2312,9 @@ def _start_in_pane(args):
         # still runs inside the workspace claim cmd_start holds.
         opened = terminal_surface.open_pane(
             near=terminal_surface.Near(_herdr_surface(), pane=None if workspace else args.beside,
-                                       workspace=workspace, same_tab=not workspace),
+                                       workspace=workspace, same_tab=not workspace,
+                                       explicit_beside=bool(getattr(args, "beside_explicit", False))
+                                       and not workspace),
             cwd=pane_cwd)
         if opened.pane is None:
             reason = opened.notes[0] if opened.notes else "pane-layout-unavailable"
@@ -2269,7 +2361,7 @@ def _start_in_pane(args):
     # herdr `agent start <NAME> --kind --pane` — the display name is a required
     # positional (herdr 0.8+ prints `unknown option: <kind>` and starts nothing when
     # it is missing; measured 2026-09-03, F-100 comms test).
-    cmd = _herdr_argv("agent", "start", args.name, "--kind", args.kind, "--pane", args.pane)
+    cmd = _herdr_argv("agent", "start", _herdr_agent_name(args.name), "--kind", args.kind, "--pane", args.pane)
     if full_agent_args:
         cmd += ["--"] + full_agent_args
 
@@ -3919,6 +4011,10 @@ def _run_herdr_get(target, *, server=None):
         except (json.JSONDecodeError, TypeError):
             continue
         if isinstance(payload, dict):
+            if _interpret_payload(payload, target)[0] == "agent-not-found":
+                slug = _slug_name_target(target)
+                if slug:
+                    return _run_herdr_get(slug, server=server)
             return _shell_seat_turn(payload, target) if server is None else payload
     return None
 
@@ -4003,8 +4099,7 @@ def cmd_watch(args):
     # Resolve names and pane aliases from Hearting's native session records.
     # The resolved SID is the immutable target; display names remain labels only.
     try:
-        import peer_address
-        resolved, resolve_reason = peer_address.resolve(target, server=server)
+        resolved, resolve_reason = _resolve_address_name(target, server=server)
         payload = (native_agent(
             resolved.get("harness"), resolved.get("session_id"),
             pane=resolved.get("pane"), server=server) if isinstance(resolved, dict) else None)
@@ -4067,7 +4162,7 @@ def cmd_watch(args):
             os.close(seat_fd)
         return _unavailable("watch-endpoint-changed")
     try:
-        current_identity, current_reason = peer_address.resolve(target, server=server)
+        current_identity, current_reason = _resolve_address_name(target, server=server)
         current_payload = (native_agent(
             current_identity.get("harness"), current_identity.get("session_id"),
             pane=current_identity.get("pane"), server=server)
@@ -9285,10 +9380,16 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
                       "codex-queue:" if harness == "codex" else "native-callback:") + reason),
             from_identity=from_identity, from_name=from_name, transfer_ref=ref,
             surface=surface, producer_binding=producer_binding)
+    load_token = ""
+    try:
+        import peer_request as _pr
+        load_token = _pr.recipient_load(harness, sid)
+    except Exception:  # noqa: BLE001 - a display token never costs the send
+        load_token = ""
     print(f"prompted={outcome} target={args.target} to_harness={harness} "
           f"to_alias={peer_message.peer_alias(harness, sid)} kind={_prompt_message_kind(body, request)} "
           f"ref={ref} via={'session-shell' if shell_path else surface} "
-          f"ms={elapsed_ms} reason={reason}")
+          f"ms={elapsed_ms} reason={reason}" + (f" {load_token}" if load_token else ""))
     _prompt_carrier_note(ref, args.target, outcome)
     return _PROMPT_EXIT[outcome]
 
@@ -9411,7 +9512,7 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
         reason = None if identity["harness"] in _PROMPT_HARNESSES and identity["session_id"] else (
             "target-session-unresolved")
     else:
-        identity, reason = peer_address.resolve(args.target, server=_HERDR_SESSION)
+        identity, reason = _resolve_address_name(args.target, server=_HERDR_SESSION)
     if identity is None or reason:
         return unresolved_reply(args, body, reason or "target-observation-unavailable",
                                   **unresolved)
@@ -10397,8 +10498,8 @@ def cmd_unwatch(args):
         print("steward-target=unchanged reason=no-session-identity")
         return 1
     try:
-        import peer_address
-        target, reason = peer_address.resolve(args.target, server=_HERDR_SESSION or "default")
+        target, reason = _resolve_address_name(
+            args.target, server=_HERDR_SESSION or "default")
     except Exception:
         target, reason = None, "target-observation-unavailable"
     if not isinstance(target, dict):

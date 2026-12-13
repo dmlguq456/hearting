@@ -592,6 +592,20 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
             self.assertIsNone(current)
             self.assertEqual(error, "target-identity-changed")
 
+    def test_korean_display_name_resolves_by_registered_slug(self):
+        # The receipt names the session "새 세션" but herdr registered it under
+        # its slug; prompt by the display name must still find it.
+        slug = peer_steward._herdr_agent_name("새 세션")
+        row = self._inventory_row(sid="sid-child", name=slug)
+        self._set_inventory([row])
+        with mock.patch.object(peer_steward, "_prompt_agent_inventory",
+                               return_value=([row], None)), \
+             mock.patch.object(peer_steward, "_retire_target", side_effect=self._target_for), \
+             mock.patch.object(peer_steward, "_retire_pane_info", side_effect=self._pane_info_for):
+            current, error, _panes = peer_steward._resolve_prompt_target("새 세션")
+        self.assertIsNone(error)
+        self.assertEqual((current["session_id"], current["pane"]), ("sid-child", "w1:pX"))
+
     def test_native_process_wins_over_stale_label_but_other_native_sid_is_protected(self):
         ident = {"harness": "claude", "session_id": "stale-label", "pane": "w1:pX", "name": "peer"}
         info = self._pane_info_for("w1:pX")
@@ -2788,7 +2802,9 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
             self.assertNotIn(obsolete, prompt)
         # Every address resolves from Hearting records and goes to the native carrier.
         # Only the guarded first-input queue add may read the composer.
-        self.assertIn("peer_address.resolve(", prompt)
+        # The display-name slug retry wraps the same resolver (_resolve_address_name).
+        self.assertIn("_resolve_address_name(", prompt)
+        self.assertIn("peer_address.resolve(", segments["_resolve_address_name"])
         self.assertIn("_cmd_prompt_native(", prompt)
         for path in ("cmd_prompt", "_cmd_prompt_native", "_prompt_unresolved"):
             for window_io in ("_herdr_prompt", "send-text", "send-keys", "_pane_send"):

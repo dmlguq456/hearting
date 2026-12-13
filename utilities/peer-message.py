@@ -1344,7 +1344,9 @@ _PENDING_BYTES = 16 * 1024
 # `rebuild_recipient_index`; a pending write keeps an existing session entry
 # current, and the Stop and context hooks read it instead of opening every
 # sibling row.
-_RECIPIENT_INDEX_SCHEMA = 1
+# 2: the harvest scan also reads peer-request rows (lineage successors), so an
+# index published by schema 1 may be missing rows it claims complete.
+_RECIPIENT_INDEX_SCHEMA = 2
 _RECIPIENT_INDEX_DIRECTORY = "peer-messages/index"
 _RECIPIENT_INDEX_LOCK_SUFFIX = ".lock"
 _RECIPIENT_HARNESSES = ("claude", "codex", "opencode")
@@ -2687,8 +2689,12 @@ def _scan_markers(recipient, sender):
     A row names its sender in ``from`` and its recipient in ``to`` or
     ``bound_to``; only a steward-watch notice can reach a confirmed successor
     whose id it does not carry, and such a row always carries a
-    ``peer-watch:`` ref. ``None`` (scan every row in full) when an endpoint has
-    no plain session id to look for.
+    ``peer-watch:`` ref. A peer-request row reaches its recipient the same
+    way — through the request lineage's confirmed successor — and always
+    carries a ``peer-request:`` ref, so both markers make a recipient scan
+    read those rows in full and let the lineage follow decide. ``None``
+    (scan every row in full) when an endpoint has no plain session id to
+    look for.
     """
     markers = []
     for endpoint in (recipient, sender):
@@ -2702,6 +2708,7 @@ def _scan_markers(recipient, sender):
         return None
     if recipient is not None:
         markers.append(b"peer-watch:")
+        markers.append(b"peer-request:")
     return tuple(markers)
 
 

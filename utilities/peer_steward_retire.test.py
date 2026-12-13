@@ -212,8 +212,9 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                     (self.TWO, None, "split", "w1:p1", "down"),
                     (self.THREE, None, "split", "w1:p0", "down"),
                     (self.FOUR, "w1:p3", "reuse", "w1:p3", None),
-                    # A tab of four takes no fifth pane: a new tab (no other tab here).
-                    (self.FOUR, None, "tab", "w1", None)):
+                    # A tab of four: an explicit --beside still splits its own reference
+                    # pane instead of leaking into a new tab (12-13, core/OPERATIONS.md).
+                    (self.FOUR, None, "split", "w1:p0", "right")):
                 with self.subTest(kind=kind, action=action, target=target):
                     calls = []
                     def run(argv, **kwargs):
@@ -296,9 +297,10 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
             self.assertEqual(capture.read_text().splitlines(), first)
             capture.unlink()
 
-    def test_beside_a_full_reference_tab_opens_a_new_tab_and_never_splits_another_tabs_pane(self):
-        """A tab of four takes no fifth pane, and the newer tab with room is not split either: it holds
-        a pane that may be someone else's, so the start opens a new tab and no tidy runs."""
+    def test_beside_a_full_reference_tab_splits_its_own_pane_and_never_another_tabs_pane(self):
+        """An explicit --beside keeps the start in the named pane's tab however full it is: the
+        reference pane itself is split. The newer tab with room is not split: it holds a pane that
+        may be someone else's, and no new tab is opened (12-13, core/OPERATIONS.md)."""
         reference = self.layout(self.FOUR)
         reference["tab_id"] = "w1:t1"
         newer = self.layout(self.TWO)
@@ -358,15 +360,16 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
             rc = peer_steward.main(["start", "grid", "--kind", "codex",
                                     "--beside", "w1:p0", "--cwd", str(self.tmp_root)])
         self.assertEqual(rc, 0, printed.call_args_list)
-        # The reference tab was not touched, so it is not arranged; the receipt says nothing of it.
+        splits = [a for a in calls if a[1:3] == ["pane", "split"]]
+        self.assertEqual(len(splits), 1, calls)
+        self.assertEqual(splits[0][splits[0].index("--pane") + 1], "w1:p0")
+        self.assertIn("--no-focus", splits[0])
+        self.assertEqual([a for a in calls if a[1:3] == ["tab", "create"]], [], calls)
+        start = next(a for a in calls if a[1:3] == ["agent", "start"])
+        self.assertEqual(start[start.index("--pane") + 1], "w1:pNew")
+        # The opener does not re-arrange the tab around the new pane; the receipt says nothing of it.
         tidied.assert_not_called()
         self.assertNotIn(" layout=", printed.call_args[0][0])
-        self.assertEqual([a for a in calls if a[1:3] == ["pane", "split"]], [], calls)
-        created = [a for a in calls if a[1:3] == ["tab", "create"]]
-        self.assertEqual(len(created), 1, calls)
-        self.assertIn("--no-focus", created[0])
-        start = next(a for a in calls if a[1:3] == ["agent", "start"])
-        self.assertEqual(start[start.index("--pane") + 1], "w1:pTab")
 
 
 class ProjectStartTest(_TmpRootMixin, unittest.TestCase):

@@ -520,34 +520,30 @@ const checks={};
   }
   if(cfg.scenario==='mem'){
     // 11-20: the MEM section's records are one row each (12-02: up to two); a press on a record opens the MEM popup (the MESSAGES popup's frame and keys) on it.
-    await tab('기록');await until(has(/│ MEM +› │/),'the MEM section');
-    const panel=await screen();
+    // STATUS, BOARD and BACKLOG arrive together from askStatus and move MEM down
+    // three rows. Two identical scans before that read finishes can both be stale.
+    const records=async()=> (await until(s=>!box(s)&&hasButton(s)&&has(/│ MEM +› │/)(s)
+      &&has('MEMREC_ONE')(s)&&has('MEMREC_TWO')(s),'the records tab with STATUS and both memories')).s;
+    // Every popup lists MEM in its footer. Only the title identifies the open section.
+    const memOpen=s=>box(s)?.rows[0].includes('MEM')&&popupHas('MEMREC_ONE_END')(s);
+    await tab('기록');
+    const panel=await records();
     checks.rows=panel.filter(l=>l.includes('MEMREC')).length;
     // (12-02: a record on up to two rows: the long one's second row ends in `…`, its end not there.)
     {const i=panel.findIndex(l=>l.includes('MEMREC_ONE'));checks.row_cut=i>=0&&(panel[i+1]||'').includes('…')&&!panel.some(l=>l.includes('MEMREC_ONE_END'));}
-    // The records tab is still settling when its MEM head first stands (the
-    // sections above it are still arriving), so a press aimed at one scan can
-    // land on the STATUS head a few rows up after the next repaint — the CI
-    // flake that opened STATUS instead of MEM. Aim at a spot two scans agree
-    // on, and if a wrong popup still opened, close it and aim again (bounded:
-    // a deterministic misroute still fails).
-    let r=null;
-    for(let attempt=0;attempt<3&&!r;attempt++){
-      const spot=await stillAt('MEMREC_TWO');await press(spot.x,spot.y,0);
-      try{r=await until(popupHas('MEM'),'the MEM popup',3000);}catch{if(attempt<2)await close();}
-    }
-    if(!r)throw Error('never the MEM popup\n'+(await screen()).join('\n'));
+    const spot=await at('MEMREC_TWO');await press(spot.x,spot.y,0);
+    let r=await until(memOpen,'the MEM popup from the record',3000);
     const b=box(r.s);checks.title=b.rows[0];checks.foot=b.rows.at(-1);
     checks.whole=popupHas('MEMREC_ONE_END')(r.s);checks.second=popupHas('MEMREC_TWO second record')(r.s);
     // (Both records fit the popup, so it stands at its top: the first row is the newest record's head.)
     checks.first_row=body(r.s)[0];
     await close();
-    // The head opens it too; ←→ walk the sections (MEM is the last). The panel is still settling
-    // from the close above, so the press waits for the head's row to stand twice (stillAt).
-    const head=await stillAt(/MEM +› │/);await press(head.x+2,head.y,0);
-    r=await until(popupHas('MEMREC_ONE_END'),'the MEM popup from its head');checks.head_first=body(r.s)[0];
-    await key('\x1b[D',300);r=await until(s=>{const b=box(s);return !!b&&b.rows[0].includes('MESSAGES')||!!b&&!b.rows[0].includes('MEM');},'a section before MEM');
-    await key('\x1b[C',300);r=await until(popupHas('MEMREC_ONE_END'),'MEM again by →');checks.walk=true;
+    // The head opens it too; ←→ walk the sections (MEM is the last).
+    await records();
+    const head=await at(/│ MEM +› │/);await press(head.x+2,head.y,0);
+    r=await until(memOpen,'the MEM popup from its head');checks.head_first=body(r.s)[0];
+    await step('\x1b[D',s=>{const b=box(s);return !!b&&!b.rows[0].includes('MEM');},'a section before MEM');
+    await step('\x1b[C',memOpen,'MEM again by →');checks.walk=true;
     await close();
   }
   fs.writeFileSync(cfg.result,JSON.stringify({checks}));

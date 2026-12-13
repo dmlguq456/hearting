@@ -3114,11 +3114,14 @@ try {
             return
         if scenario.startswith("lineage"):
             # The look arms the resting successor B (the exact recipient the helper binding names), and
-            # A, the sealed original, is never prompted, archived or not. The row stays owed until the
-            # helper pass hands it to B; nothing else is armed.
+            # A, the sealed original, is never prompted, archived or not. B's scan reads the
+            # peer-request row through the request lineage, so the helper pass hands it to B within
+            # the timer: B alone is prompted and the row is claimed for B, never for A.
             self.assertIn(self.SID, result["armed"])
-            self.assertNotIn("ses-oc-before", [item["sessionID"] for item in result["prompts"]])
-            self.assertEqual(PM._read_pending(lineage_ref)["state"], "pending")
+            self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+            row = PM._read_pending(lineage_ref)
+            self.assertIn(row["state"], {"queued", "received"}, row)
+            self.assertEqual(row["rpc_claim"]["recipient"]["session_id"], self.SID, row)
             return
         if scenario == "peer":
             self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])

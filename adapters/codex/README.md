@@ -116,7 +116,7 @@ adapter row unverified/unsupported.
 The exact-batch sidecar checks consumed and pending messages before sending;
 ambiguous sends may repeat. Only an exact Hearting item may restart an interrupted
 parent. The TUI owns questions and approvals; headless owners keep their separate
-supervisor. A question to the person is a Hearting question (`hearting run questions ask`); if the model calls `request_user_input` anyway, `PreToolUse` registers it the same way and refuses the call (`pretooluse-question-redirect.py`), and a registration failure lets the native tool run: it submits empty at 120 s (countdown from 60 s; typing cancels), and empty is no decision: restate at turn end (Fleet keeps `answer needed`).
+supervisor. A question to the person is a Hearting question (`hearting run questions ask`); if the model calls `request_user_input` anyway, `PreToolUse` registers it the same way and refuses the call (`pretooluse-question-redirect.py`), and a registration failure lets the native tool run: it submits empty at 120 s (countdown from 60 s; typing cancels), and empty is no decision: restate at turn end (Fleet keeps `answer needed`). `request_user_input_async` is not refused: it runs on the host path outside `PreToolUse` (openai/codex#43821; measured on Codex 0.177.4, and no setting disables it), so ask through `questions ask` alone and do not also call the async tool.
 Arbitrary detached shell output still does not auto-resume. For non-dispatch
 long-running work, obey `preflight.sh loop-info runtime-watch` and its explicit automatic-follow-up-impossible fallback
 instead of ending with a detached completion promise. The native queue never
@@ -186,9 +186,13 @@ read-only unless the user explicitly opts into a separately validated feature.
 | subagent delegation | A person's session's `spawn_agent` call (multi-agent v1) is taken as a `general/explore` unit route by the `PreToolUse` hook (`adapters/codex/hooks/pretooluse-subagent-redirect.py`, `utilities/native_subagent_redirect.py`) when that is certain (`capabilities/unit.md`, A native subagent call); otherwise, a multi-agent v2 call and a registered worker's call run natively. Run `adapters/codex/bin/preflight.sh subagent-info --check` to verify the `multi_agent` runtime feature and projected custom agents that native path uses. Do not treat UI/status state as an automatic delegation trigger |
 
 A question to the person goes to the Hearting question board: `PreToolUse` on
-`request_user_input` and `request_user_input_async` registers it and refuses the native call
-(`utilities/native_question_redirect.py`, the same behavior as Claude and OpenCode). The
-native tool below is only the fall-through when registration fails or the caller is a worker.
+`request_user_input` registers it and refuses the native call
+(`utilities/native_question_redirect.py`, the same behavior as Claude and OpenCode).
+`request_user_input_async` is not intercepted: it completes on the host path outside
+`PreToolUse` (openai/codex#43821; measured on Codex 0.177.4, and no setting disables
+it), so a question goes through `questions ask` alone — calling the async tool as
+well can put the same question to the person twice. The
+native sync tool below is only the fall-through when registration fails or the caller is a worker.
 The old `PostToolUse(request_user_input)` frame-answer bridge stays in `hooks.json` as a no-op
 so the other entries keep their place and their current-hash hook trust.
 Native Codex owns the timing of the native question box. Runtime activation enables

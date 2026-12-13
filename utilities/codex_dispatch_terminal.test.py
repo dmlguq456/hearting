@@ -1080,6 +1080,19 @@ class OpencodeTerminalRecognitionTest(unittest.TestCase):
         self.assertIn("valid", record)
         self.assertIn("PASS", record)
 
+    def test_opencode_runtime_terminal_maps_to_dead_runtime_error(self):
+        # A provider error that cut the turn before any envelope is a runtime
+        # death, not a malformed handoff (parity with Claude's 503 path).
+        from route_authority import decide_continuation
+        terminal = {"state": "invalid", "source": "exact-opencode-result",
+                    "failure_class": "runtime", "failure_note": "dead-runtime-error",
+                    "reason": "opencode-result-runtime-error",
+                    "provider_failure_kind": "provider.internal"}
+        decision = decide_continuation(action="terminal-evidence", metadata={},
+                                       facts={"terminal": terminal})
+        self.assertEqual((decision.next_action, decision.detail),
+                         ("typed-close", "dead-runtime-error"))
+
     def test_broken_stream_fixture_has_no_terminal_event(self):
         parsed = inspect_terminal_log(str(FIXTURES / "broken-stream.jsonl"))
         self.assertIsNone(parsed)

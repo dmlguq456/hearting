@@ -393,9 +393,11 @@ def _send_handed_request(steward, me, recipient, record, reserved, body, label, 
             print("request=- delivery=refused reason=%s%s note=%s" % (why or "seal-failed", moved, note))
             return rc or 5
         return _refuse("request=-", why or "seal-failed", rc or 5)
-    print("%s delivery=%s to=%s harness=%s via=%s reason=%s next=%s%s" % (
+    load_token = pr.recipient_load(recipient["harness"], recipient.get("session_id"))
+    print("%s delivery=%s to=%s harness=%s via=%s reason=%s next=%s%s%s" % (
         "request=" + committed[0], _delivery(outcome), alias(),
-        recipient["harness"], via or "-", why or "-", _next_hint(via, why), moved))
+        recipient["harness"], via or "-", why or "-", _next_hint(via, why), moved,
+        (" " + load_token) if load_token else ""))
     return 0 if outcome in ("true", "queued") else rc
 
 
@@ -732,10 +734,12 @@ def _revise(args, steward, me):
              else " followup=%d" % reserved["n"])
     if pr.discussion_revision(record, number):
         extra += " ref=" + reserved["ref"]
-    print("%s delivery=%s%s to=%s harness=%s via=%s reason=%s next=%s" % (
+    load_token = pr.recipient_load(recipient["harness"], recipient.get("session_id"))
+    print("%s delivery=%s%s to=%s harness=%s via=%s reason=%s next=%s%s" % (
         head, _delivery(outcome), extra,
         steward.peer_message.peer_alias(recipient["harness"], recipient["session_id"]),
-        recipient["harness"], via or "-", why or "-", _next_hint(via, why)))
+        recipient["harness"], via or "-", why or "-", _next_hint(via, why),
+        (" " + load_token) if load_token else ""))
     return 0 if outcome in ("true", "queued") else rc
 
 
