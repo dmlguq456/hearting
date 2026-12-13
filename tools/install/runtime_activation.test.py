@@ -575,9 +575,11 @@ class OpenCodeGuardDiscoveryTest(unittest.TestCase):
         self.remove(self.js)
         self.assertEqual(activation.duplicate_sources("opencode"), [])
 
-    def test_packaged_uninstall_leaves_no_broken_installer_link(self):
-        # An older installer's link into an earlier packaged bundle, with no activation record (review
-        # R2 🔴1): refresh leaves it; uninstall removes it with the bundles it deletes.
+    def test_packaged_uninstall_leaves_an_unrecorded_link_named_not_removed(self):
+        # An older installer's link into an earlier packaged bundle, with no activation record:
+        # refresh names it and leaves it; uninstall still leaves it (stale-leftovers
+        # review 🔴4) — deletion authority is the exact record match only, even
+        # though the bundles directory itself is retired with the activation.
         report = self.run_activation("packaged")
         older = Path(report["active_root"]).parent.parent / "older" / "source"
         target = older / "adapters/opencode/agents/handmade/handmade.md"
@@ -588,9 +590,9 @@ class OpenCodeGuardDiscoveryTest(unittest.TestCase):
         left.symlink_to(target)
         self.assertIn("unmanaged-extra:agents/handmade.md", activation.refresh("opencode")["duplicate_sources"])
         self.assertTrue(left.is_symlink() and left.exists())
-        self.assertIn(str(left), activation.deactivate("opencode")["removed"])
+        self.assertNotIn(str(left), activation.deactivate("opencode")["removed"])
         self.assertFalse(older.exists())
-        self.assertFalse(left.exists() or left.is_symlink(), left)
+        self.assertTrue(left.is_symlink(), left)
 
 
 class ManagedCopyProjectionHealthTest(unittest.TestCase):
@@ -3900,10 +3902,12 @@ class NativeAgentRenderTest(unittest.TestCase):
                                  sorted(f"{name}{self.EXT[runtime]}" for name in self.CATALOG))
                 activation.deactivate(runtime)
 
-    def test_a_link_no_activation_recorded_stays_on_refresh_and_leaves_with_uninstall(self):
-        # An older installer's links (review R2 🔴1): refresh names them and leaves them; uninstall
-        # removes them as main does, also the one into an earlier packaged bundle it deletes, so no
-        # broken link stays. A recorded link the user pointed at another shipped file stays theirs.
+    def test_a_link_no_activation_recorded_stays_on_refresh_and_uninstall(self):
+        # An older installer's links (review R2 🔴1, stale-leftovers review 🔴4):
+        # refresh and uninstall both name them and leave them — installer-made
+        # and user-made links to the same target cannot be told apart, so only
+        # a recorded link whose readlink still matches its record is removed.
+        # A recorded link the user pointed at another shipped file stays theirs.
         old_source = self.root / "older-release"
         old_source.mkdir()
         (old_source / "harness-manifest.json").write_text("{}\n", encoding="utf-8")
@@ -3931,25 +3935,32 @@ class NativeAgentRenderTest(unittest.TestCase):
                 self.assertEqual(status["freshness"], "duplicate")
                 for name in ("handmade", "bundled"):
                     self.assertIn(f"unmanaged-extra:agents/{links[name].name}", status["duplicate_sources"])
+                shaped = self.home(runtime) / "skills" / f"mine-{runtime}"
+                shaped.symlink_to(f"/my-app/adapters/{runtime}/skills/gone")
                 report = activation.refresh(runtime)
                 self.assertTrue(all(link.is_symlink() and link.exists() for link in links.values()), links)
+                self.assertTrue(shaped.is_symlink(), shaped)
                 self.assertEqual(report["preserved"], [str(links["relinked"])])
                 result = activation.deactivate(runtime)
                 for name in ("handmade", "bundled"):
-                    self.assertFalse(links[name].exists() or links[name].is_symlink(), links[name])
-                    self.assertIn(str(links[name]), result["removed"])
+                    self.assertTrue(links[name].is_symlink(), links[name])
+                    self.assertNotIn(str(links[name]), result["removed"])
+                self.assertTrue(shaped.is_symlink(), shaped)
+                self.assertNotIn(str(shaped), result["removed"])
                 self.assertFalse(bundle.exists())
                 self.assertEqual(result["preserved"], [str(links["relinked"])])
                 self.assertTrue(links["relinked"].is_symlink() and links["relinked"].exists())
-                # destructive-ok: reason=the user removes the kept link before the next runtime; boundary=one agent leaf this test created in its private runtime home
+                # destructive-ok: reason=the user removes the kept links before the next runtime; boundary=the agent leaves this test created in its private runtime home
                 links["relinked"].unlink()
+                shaped.unlink()
 
     def test_stale_opencode_links_in_singular_trees_are_named_and_recorded_ones_removed(self):
         # An older installer's OpenCode links sit in the singular agent/ and
         # command/ trees the discovery patterns used to miss, so status read
         # fresh over them. They are named now; the recorded one is removed by
-        # refresh even after its root is gone, unrecorded ones stay (named)
-        # until uninstall, and the user's own link is never touched.
+        # refresh even after its root is gone, unrecorded ones stay (named,
+        # on refresh and uninstall alike), and the user's own link is never
+        # touched.
         activation.activate("opencode", "linked", str(REPO_ROOT))
         home = self.home("opencode")
         old_source = self.root / "older-release"

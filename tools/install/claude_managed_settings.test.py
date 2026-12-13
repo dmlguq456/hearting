@@ -351,17 +351,23 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
 
     def test_stale_shaped_hooks_with_gone_files_are_dropped_with_backup(self):
         # A fresh install over old settings has no recorded previous state, so
-        # the previous-release retirement cannot see these registrations.
+        # the previous-release retirement cannot see these registrations. The
+        # old checkout root carries the harness manifest (that is what makes
+        # it an owned root); its run-hook.sh is gone.
         with tempfile.TemporaryDirectory() as tmp:
             active_root, claude_home = self._fixture(tmp)
+            old_root = Path(tmp) / "hearting-old"
+            (old_root / "hooks").mkdir(parents=True)
+            (old_root / "harness-manifest.json").write_text("{}\n", encoding="utf-8")
+            dispatch = f'sh "{old_root}/hooks/run-hook.sh"'
             user_hooks = {
                 "Stop": [{"matcher": "startup", "hooks": [{
                     "type": "command",
-                    "command": 'sh "/old/hearting/hooks/run-hook.sh" exec retired-thing.py --harness claude',
+                    "command": f'{dispatch} exec retired-thing.py --harness claude',
                 }]}],
                 "PreToolUse": [{"matcher": "*", "hooks": [{
                     "type": "command",
-                    "command": 'sh "/old/hearting/hooks/run-hook.sh" python3 retired-script.py',
+                    "command": f'{dispatch} python3 retired-script.py',
                 }, {
                     "type": "command",
                     "command": 'sh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/run-hook.sh" python3 retired-script.py',
@@ -392,12 +398,68 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
                              ["PreToolUse", "Stop"])
             self.assertTrue(any("stale hearting hook registrations" in line
                                 for line in result["report_lines"]), result["report_lines"])
-            backup = claude_home / "settings.json.pre-hearting-stale-hooks"
-            self.assertEqual(backup.read_bytes(), original_bytes)
+            backups = sorted(claude_home.glob("settings.json.pre-hearting-stale-hooks-*"))
+            self.assertEqual(len(backups), 1, backups)
+            self.assertEqual(backups[0].read_bytes(), original_bytes)
+
+    def test_another_tools_run_hook_outside_owned_roots_is_preserved(self):
+        # Review repro (1): a same-named dispatcher under a root Hearting does
+        # not own is another tool's hook, however missing its file is.
+        with tempfile.TemporaryDirectory() as tmp:
+            active_root, claude_home = self._fixture(tmp)
+            foreign = {"type": "command",
+                       "command": 'sh "/my-custom/hooks/run-hook.sh" custom'}
+            self._write_user_settings(claude_home, {
+                "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [foreign]}]},
+                "statusLine": STATUS_LINE, "autoMemoryEnabled": False})
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}):
+                runtime_activation._merge_claude_settings(active_root, None)
+            merged = self._read_user_settings(claude_home)
+            commands = [hook["command"] for group in merged["hooks"]["SessionStart"]
+                        for hook in group["hooks"]]
+            self.assertIn(foreign["command"], commands)
+            self.assertFalse(list(claude_home.glob("settings.json.pre-hearting-stale-hooks-*")))
+            statusline = claude_home / "statusline.sh"
+            statusline.write_text("#!/bin/sh\n", encoding="utf-8")
+            statusline.chmod(0o755)
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}):
+                _missing, conflicts = runtime_activation._claude_settings_health(active_root)
+            self.assertNotIn("hooks.SessionStart", conflicts)
+
+    def test_backup_failure_aborts_the_merge_with_settings_untouched(self):
+        # Review repro (2): no backup, no cleanup — the round leaves the
+        # settings byte-identical instead of deleting without a copy.
+        with tempfile.TemporaryDirectory() as tmp:
+            active_root, claude_home = self._fixture(tmp)
+            old_root = Path(tmp) / "hearting-old"
+            (old_root / "hooks").mkdir(parents=True)
+            (old_root / "harness-manifest.json").write_text("{}\n", encoding="utf-8")
+            self._write_user_settings(claude_home, {
+                "hooks": {"Stop": [{"matcher": "startup", "hooks": [{
+                    "type": "command",
+                    "command": f'sh "{old_root}/hooks/run-hook.sh" exec retired-thing.py',
+                }]}]},
+                "statusLine": STATUS_LINE, "autoMemoryEnabled": False})
+            before = (claude_home / "settings.json").read_bytes()
+            real_open = Path.open
+
+            def refusing_open(self_path, *args, **kwargs):
+                if ".pre-hearting-stale-hooks-" in self_path.name:
+                    raise PermissionError("backup denied")
+                return real_open(self_path, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}), \
+                 mock.patch.object(Path, "open", refusing_open):
+                with self.assertRaises(runtime_activation.ActivationError):
+                    runtime_activation._merge_claude_settings(active_root, None)
+            self.assertEqual((claude_home / "settings.json").read_bytes(), before)
 
     def test_an_old_root_spelling_of_a_current_hook_is_respelled_not_duplicated(self):
         with tempfile.TemporaryDirectory() as tmp:
             active_root, claude_home = self._fixture(tmp)
+            old_root = Path(tmp) / "hearting-old"
+            (old_root / "hooks").mkdir(parents=True)
+            (old_root / "harness-manifest.json").write_text("{}\n", encoding="utf-8")
             source_path = active_root / "adapters/claude/settings.json"
             source_command = 'python3 "$HOME/.claude/hooks/projection.py"'
             source_path.write_text(json.dumps({
@@ -409,7 +471,7 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
             self._write_user_settings(claude_home, {
                 "hooks": {"UserPromptSubmit": [{"matcher": "*", "hooks": [{
                     "type": "command",
-                    "command": 'python3 "/old/hearting/hooks/projection.py"',
+                    "command": f'python3 "{old_root}/hooks/projection.py"',
                     "timeout": 123,
                 }]}]},
                 "statusLine": STATUS_LINE, "autoMemoryEnabled": False})
@@ -418,6 +480,17 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
             groups = self._read_user_settings(claude_home)["hooks"]["UserPromptSubmit"]
             self.assertEqual(groups, [{"matcher": "*", "hooks": [{
                 "type": "command", "command": source_command, "timeout": 123}]}])
+
+    def test_respell_never_rewrites_an_outside_root_hook_with_the_same_tail(self):
+        # Review repro (3): an identical tail under a foreign root is that
+        # tool's own script, not a spelling of Hearting's hook.
+        entries = [{"matcher": "*", "hooks": [
+            {"type": "command", "command": "/other-tool/hooks/check.sh --same"}]}]
+        source = [{"matcher": "*", "hooks": [
+            {"type": "command", "command": "/hearting/hooks/check.sh --same"}]}]
+        updated, changed = runtime_activation._respell_claude_managed_hooks(entries, source)
+        self.assertFalse(changed)
+        self.assertEqual(updated, entries)
 
     def test_health_names_a_stale_shaped_hook_under_another_root(self):
         with tempfile.TemporaryDirectory() as tmp:

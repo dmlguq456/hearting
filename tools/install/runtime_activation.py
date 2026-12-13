@@ -1784,20 +1784,72 @@ def _hook_command_tail(command: str) -> str:
     return command[index + len("/hooks/"):] if index >= 0 else command
 
 
-def _hook_identity_command(command: str) -> str:
-    """A hook command's identity across root spellings.
+def _hearting_owned_roots(active_root, previous, scope: str = "global") -> List[Path]:
+    """Roots whose hook paths Hearting may judge its own: the roots the
+    install record knows (current and previous release/source), the harness
+    home and its state bundles, the Claude hooks home, and the XDG data
+    hearting directory. A path outside every one of these is never treated
+    as a stale Hearting registration, whatever its basename."""
+    roots: List[Path] = []
+
+    def add(value):
+        if value:
+            resolved = Path(value).resolve(strict=False)
+            if resolved not in roots:
+                roots.append(resolved)
+
+    add(active_root)
+    add(paths.agent_home())
+    add(paths.runtime_home("claude", scope))
+    add(paths.harness_state_dir("claude", scope))
+    xdg = os.environ.get("XDG_DATA_HOME")
+    add((Path(xdg) if xdg else Path.home() / ".local" / "share") / "hearting")
+    if isinstance(previous, dict):
+        for key in ("active_root", "source_root"):
+            add(previous.get(key))
+    return roots
+
+
+def _hook_candidate_owned(candidate, via: str, owned_roots, scope: str = "global") -> bool:
+    """Whether a resolved hook script path sits inside a Hearting-owned root.
+
+    The config-root and $AGENT_HOME spellings name owned directories by
+    construction; a $HOME spelling is owned only at the standard `.claude`
+    home; an absolute path is owned only under a known root above or under a
+    root carrying `harness-manifest.json` (a Hearting checkout or bundle)."""
+    if candidate is None:
+        return False
+    if via in ("config", "agent"):
+        return True
+    if via == "home":
+        claude_home = paths.runtime_home("claude", scope)
+        return (candidate.is_relative_to(claude_home)
+                or candidate.is_relative_to(Path.home() / ".claude"))
+    resolved = Path(os.path.abspath(candidate))
+    if any(resolved.is_relative_to(root) for root in owned_roots):
+        return True
+    return any((ancestor / "harness-manifest.json").is_file()
+               for ancestor in (resolved, *resolved.parents))
+
+
+def _hook_identity_command(command: str, *, owned_roots=(), scope: str = "global") -> str:
+    """A hook command's identity across owned root spellings.
 
     An older install registered the same hook through a checkout path
     (`<old-root>/hooks/run-hook.sh ...`); the two managed spellings were the
     only ones respelled before, so the old-root copy and the current copy ran
-    side by side. The tail from hooks/ on is what the hook *is*; the root is
-    spelling."""
+    side by side. The tail from hooks/ on is what the hook *is* — but only
+    inside owned roots: an outside-root command keeps its exact identity, so
+    a foreign tool's same-tail script is never merged into Hearting's."""
     if isinstance(command, str) and "/hooks/" in command:
-        return _hook_command_tail(command)
+        if any(_hook_candidate_owned(candidate, via, owned_roots, scope)
+               for candidate, via in _hook_script_candidates(command, scope)):
+            return _hook_command_tail(command)
     return _normalize_claude_hook_command(command)
 
 
-def _respell_claude_managed_hooks(entries: list, source_entries: list) -> tuple[list, bool]:
+def _respell_claude_managed_hooks(entries: list, source_entries: list, *,
+                                  owned_roots=(), scope: str = "global") -> tuple[list, bool]:
     """Update commands only for source-owned event/matcher/command identities."""
     source_commands = {}
     for source_group in source_entries:
@@ -1814,7 +1866,7 @@ def _respell_claude_managed_hooks(entries: list, source_entries: list) -> tuple[
             if not isinstance(command, str):
                 continue
             identity = json.dumps([
-                matcher, _hook_identity_command(command)
+                matcher, _hook_identity_command(command, owned_roots=owned_roots, scope=scope)
             ])
             source_commands[identity] = command
 
@@ -1833,7 +1885,7 @@ def _respell_claude_managed_hooks(entries: list, source_entries: list) -> tuple[
                 continue
             command = hook["command"]
             identity = json.dumps([
-                matcher, _hook_identity_command(command)
+                matcher, _hook_identity_command(command, owned_roots=owned_roots, scope=scope)
             ])
             source_command = source_commands.get(identity)
             if source_command is not None and command != source_command:
@@ -1910,8 +1962,8 @@ _HEARTING_HOOK_ROOT_RE = re.compile(
 )
 
 
-def _hook_script_candidate(command: str, scope: str) -> tuple[Optional[Path], str]:
-    """The first script path a hook command names, resolved, and how it was spelled.
+def _hook_script_candidates(command: str, scope: str) -> List[tuple[Path, str]]:
+    """Every script path a hook command names, in order, with its spelling.
 
     The spelling matters for retirement: a config-root or $HOME spelling names
     the current hooks directory, whose contents the projection owns — a hook
@@ -1921,6 +1973,7 @@ def _hook_script_candidate(command: str, scope: str) -> tuple[Optional[Path], st
     home = os.environ.get("HOME") or str(Path.home())
     claude_home = str(paths.runtime_home("claude", scope))
     agent_home = str(paths.agent_home())
+    found = []
     for match in _HOOK_SCRIPT_RE.finditer(command):
         config_tail, home_tail, agent_tail_a, agent_tail_b, absolute = match.groups()
         if config_tail is not None:
@@ -1934,8 +1987,20 @@ def _hook_script_candidate(command: str, scope: str) -> tuple[Optional[Path], st
         else:
             candidate, via = Path(absolute), "absolute"
         if candidate.suffix:
+            found.append((candidate, via))
+    return found
+
+
+def _hook_script_candidate(command: str, scope: str, owned_roots=()) -> tuple[Optional[Path], str]:
+    """The candidate ownership and existence should judge: the first owned
+    one, else the first named. A wrapper path ahead of the real script (the
+    review's 🟡) cannot become the judged file when an owned candidate
+    follows it in the same command."""
+    found = _hook_script_candidates(command, scope)
+    for candidate, via in found:
+        if _hook_candidate_owned(candidate, via, owned_roots, scope):
             return candidate, via
-    return None, ""
+    return found[0] if found else (None, "")
 
 
 def _hearting_hook_shaped(command) -> bool:
@@ -1949,7 +2014,7 @@ def _hearting_hook_shaped(command) -> bool:
             or bool(_HEARTING_HOOK_ROOT_RE.search(command)))
 
 
-def _source_hook_identities(source_hooks: dict) -> set:
+def _source_hook_identities(source_hooks: dict, *, owned_roots=(), scope: str = "global") -> set:
     identities = set()
     if not isinstance(source_hooks, dict):
         return identities
@@ -1962,22 +2027,28 @@ def _source_hook_identities(source_hooks: dict) -> set:
             for hook in group["hooks"]:
                 if isinstance(hook, dict) and isinstance(hook.get("command"), str):
                     identities.add((event, group.get("matcher"),
-                                    _hook_identity_command(hook["command"])))
+                                    _hook_identity_command(
+                                        hook["command"], owned_roots=owned_roots, scope=scope)))
     return identities
 
 
-def _retire_stale_claude_hooks(hooks: dict, source_hooks: dict, scope: str) -> List[str]:
+def _retire_stale_claude_hooks(hooks: dict, source_hooks: dict, scope: str,
+                               owned_roots=()) -> List[str]:
     """Drop registrations an older install left pointing at files now gone.
 
     The previous-release retirement above only reaches hooks the recorded
     state still names; a fresh install over old settings has no such record,
     so its stale hooks survived every refresh while health kept reporting
-    them missing. A hook goes only when it is Hearting-shaped, the current
-    source ships no hook with the same identity, the script it names no
-    longer exists, and the spelling reaches it through a checkout root
-    (absolute or $AGENT_HOME) rather than the current hooks directory.
+    them missing. A hook goes only when it is Hearting-shaped, sits inside a
+    Hearting-owned root, the current source ships no hook with the same
+    identity, the script it names no longer exists, and the spelling reaches
+    it through a checkout root (absolute or $AGENT_HOME) rather than the
+    current hooks directory. Outside every owned root a same-named
+    dispatcher is another tool's hook and is left alone (health naming
+    covers owned-but-undecidable leftovers).
     Returns the event names that lost a hook."""
-    source_identities = _source_hook_identities(source_hooks)
+    source_identities = _source_hook_identities(
+        source_hooks, owned_roots=owned_roots, scope=scope)
     touched: List[str] = []
     for event, entries in list(hooks.items()):
         if not isinstance(entries, list):
@@ -1992,12 +2063,14 @@ def _retire_stale_claude_hooks(hooks: dict, source_hooks: dict, scope: str) -> L
             for hook in group["hooks"]:
                 command = hook.get("command") if isinstance(hook, dict) else None
                 identity = (event, group.get("matcher"),
-                            _hook_identity_command(command) if isinstance(command, str) else None)
-                candidate, via = _hook_script_candidate(command, scope) \
+                            _hook_identity_command(command, owned_roots=owned_roots, scope=scope)
+                            if isinstance(command, str) else None)
+                candidate, via = _hook_script_candidate(command, scope, owned_roots) \
                     if isinstance(command, str) else (None, "")
                 if (_hearting_hook_shaped(command)
                         and identity not in source_identities
                         and via in ("agent", "absolute")
+                        and _hook_candidate_owned(candidate, via, owned_roots, scope)
                         and candidate is not None and not candidate.exists()):
                     event_touched = True
                     continue
@@ -2025,7 +2098,9 @@ def _stale_claude_hook_events(active_root: Path, actual_hooks: dict, scope: str)
         source = _read_json_object(_claude_hook_source(active_root), "Claude hook source")
     except ActivationError:
         return []
-    source_identities = _source_hook_identities(source.get("hooks"))
+    owned_roots = _hearting_owned_roots(active_root, None, scope)
+    source_identities = _source_hook_identities(
+        source.get("hooks"), owned_roots=owned_roots, scope=scope)
     active = active_root.resolve(strict=False)
     events: List[str] = []
     if not isinstance(actual_hooks, dict):
@@ -2042,11 +2117,13 @@ def _stale_claude_hook_events(active_root: Path, actual_hooks: dict, scope: str)
                 command = hook.get("command")
                 if not _hearting_hook_shaped(command):
                     continue
-                identity = (event, group.get("matcher"), _hook_identity_command(command))
+                identity = (event, group.get("matcher"),
+                          _hook_identity_command(command, owned_roots=owned_roots, scope=scope))
                 if identity in source_identities:
                     continue
-                candidate, _via = _hook_script_candidate(command, scope)
-                if candidate is None:
+                candidate, via = _hook_script_candidate(command, scope, owned_roots)
+                if candidate is None or not _hook_candidate_owned(
+                        candidate, via, owned_roots, scope):
                     continue
                 if not candidate.exists():
                     events.append(event)
@@ -2158,26 +2235,36 @@ def _merge_claude_settings_once(
                 hooks[event] = kept
                 changed = True
     # Registrations no recorded state names any more (a fresh install over old
-    # settings): Hearting-shaped hooks whose files are gone go, with the
-    # pre-cleanup settings kept beside the file for the user to inspect.
-    stale_hook_events = _retire_stale_claude_hooks(hooks, source_hooks, scope)
+    # settings): Hearting-shaped hooks inside owned roots whose files are
+    # gone go, with the pre-cleanup settings kept beside the file for the
+    # user to inspect. The backup is written before the merge is allowed to
+    # persist anything: if it cannot be created, this round aborts with the
+    # settings untouched (health names the leftovers instead).
+    owned_roots = _hearting_owned_roots(active_root, previous, scope)
+    stale_hook_events = _retire_stale_claude_hooks(hooks, source_hooks, scope, owned_roots)
     stale_hook_backup = None
     if stale_hook_events:
         changed = True
         if original is not None:
-            stale_hook_backup = config.with_name(config.name + ".pre-hearting-stale-hooks")
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-%fZ")
+            stale_hook_backup = config.with_name(
+                f"{config.name}.pre-hearting-stale-hooks-{stamp}")
             try:
                 with stale_hook_backup.open("xb") as handle:
                     handle.write(original)
-            except (FileExistsError, OSError):
-                stale_hook_backup = None
+            except OSError as exc:
+                raise ActivationError(
+                    f"stale hook cleanup aborted: cannot back up {config} before "
+                    f"removing {', '.join('hooks.' + e for e in stale_hook_events)} ({exc})"
+                ) from exc
     for event, entries in source_hooks.items():
         if not isinstance(entries, list):
             raise ActivationError(f"Claude hook source event is not a list: {event}")
         current = hooks.setdefault(event, [])
         if not isinstance(current, list):
             raise ActivationError(f"Claude settings hook event is not a list: {event}")
-        current, respelled = _respell_claude_managed_hooks(current, entries)
+        current, respelled = _respell_claude_managed_hooks(
+            current, entries, owned_roots=owned_roots, scope=scope)
         if respelled:
             hooks[event] = current
             changed = True
@@ -3853,15 +3940,18 @@ def _trusted_owned(
 ) -> tuple[set, dict]:
     """Treat activation.json as untrusted input before using deletion paths."""
     # Profile activation adopts only links that resolve to a canonical harness
-    # manifest, and only where it projects (to replace them); uninstall takes
-    # every such link an older installer left. A path activation no longer
-    # wants is Hearting's only on its exact record below: a link with no
-    # record, or one repointed elsewhere in an earlier root, stays the user's.
+    # manifest, and only where it projects (to replace them). Discovered links
+    # with no record are notification-only (status names them): an installer-
+    # made link and a user-made link to the same target cannot be told apart,
+    # so neither refresh nor uninstall deletes them. Deletion authority comes
+    # only from the exact record loop below — a path activation no longer
+    # wants is Hearting's only when its recorded source still matches the
+    # link's readlink exactly; a repointed link stays the user's.
     home = paths.runtime_home(runtime, scope)
     wanted = {item["dest"] for item in desired}
     trusted = {
         str(path) for path in _discovered_harness_links(runtime, scope)
-        if (uninstall or str(path) in wanted)
+        if str(path) in wanted
         and (runtime != "opencode" or not projector.opencode_guard_leaf(path, home))
     }
     if runtime == "opencode":
