@@ -2771,7 +2771,7 @@ def _release_unsubmitted_selected_action(envelope, action_id, result):
                 or entry.get("source_terminal") or entry.get("transport_settled")):
             return False
         entry = dict(entry, state="open", result=result, updated_at=time.time())
-        for name in ("action_id", "answer_attachment"):
+        for name in ("action_id", "answer_attachment", "message_binding"):
             entry.pop(name, None)
         overlay[key] = entry
         projection["selected_responses"] = overlay
@@ -2797,8 +2797,18 @@ def _codex_action_unreceived(envelope, entry):
             or not _same_request_id(request.get("request_id"), saved_ref.get("request_id"))
             or request.get("turn_id") != saved_ref.get("turn_id")):
         return False
+    # The gateway's open envelope carries no epoch keys at all: it answers
+    # `open` only for the exact pending ref at its own current epoch (a stale
+    # ref epoch gets the expired envelope), so the epoch to compare is the
+    # one saved in the ref/native_ref at claim time. An epoch the response
+    # does carry must still match — the older contract at the read path
+    # above treats a present-but-different epoch as not current.
+    if saved_ref.get("epoch") != epoch:
+        return False
     request_epoch = request.get("connection_epoch", request.get("gateway_epoch", request.get("epoch")))
-    return request.get("state") == "open" and request_epoch == epoch
+    if request_epoch is not None and request_epoch != epoch:
+        return False
+    return request.get("state") == "open"
 
 
 def _pending_action_rejected(envelope, entry):
@@ -2830,7 +2840,14 @@ def _release_proved_changed_claim(envelope):
     """Atomically release a still-`submitted` claim whose answer window has
     provably changed and whose delivery provably never arrived, so the
     question can be answered again. Unknown (one failed read), a received or
-    applied answer, and any delivery that may still arrive keep the claim."""
+    applied answer, and any delivery that may still arrive keep the claim.
+
+    The proof is read outside the cache lock; the release re-checks the exact
+    action under it. On the Codex path an old in-flight reply can still land
+    between proof and claim and win the gateway's single-consume race: the
+    new reply is then refused (never applied twice) and the entry surfaces
+    with that transport result instead of the old claim — the request itself
+    is settled by the old reply, so nothing is left stuck answerable."""
     entry = _selected_entry(envelope)
     if not entry or entry.get("state") != "submitted":
         return False
