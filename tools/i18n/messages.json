@@ -3806,6 +3806,142 @@
    "en": "Switched without scrollback",
    "ko": "스크롤백 없이 전환됨"
   },
+  "show.browser.none": {
+   "en": "Browser: no request from the person yet",
+   "ko": "브라우저: 사용자 요청 아직 없음"
+  },
+  "show.browser.seen": {
+   "en": "Browser: request from the person confirmed ({when}, {platform})",
+   "ko": "브라우저: 사용자 요청 확인됨 ({when}, {platform})"
+  },
+  "show.bundle": {
+   "en": "{name} [{id}]: {files} files, {size}",
+   "ko": "{name} [{id}]: 파일 {files}개, {size}"
+  },
+  "show.check": {
+   "en": "Server self-check: {ok}/{total} files served (the command's own requests, not the person's)",
+   "ko": "서버 자체 확인: 파일 {ok}/{total}개 받아짐 (명령 자신의 요청, 사용자 요청 아님)"
+  },
+  "show.check.failed": {
+   "en": "not served: {file}",
+   "ko": "받아지지 않음: {file}"
+  },
+  "show.laptop.arrived": {
+   "en": "Laptop: arrival confirmed ({files} files, {size} match)",
+   "ko": "노트북: 도착 확인됨 (파일 {files}개, {size} 일치)"
+  },
+  "show.laptop.mismatch": {
+   "en": "Laptop: copy incomplete ({matched}/{total} files match); run the same command again",
+   "ko": "노트북: 복사 불완전 (파일 {matched}/{total}개 일치) — 같은 명령을 다시 실행하세요"
+  },
+  "show.laptop.missing": {
+   "en": "Laptop: not delivered ({reason})",
+   "ko": "노트북: 미도착 ({reason})"
+  },
+  "show.link.laptop": {
+   "en": "Link (laptop file): {url}",
+   "ko": "링크(노트북 파일): {url}"
+  },
+  "show.link.server": {
+   "en": "Link (office PC through VS Code, server screen): {url}",
+   "ko": "링크(사무실 PC · 서버 화면): {url}"
+  },
+  "show.next": {
+   "en": "Give the person the links above as they are. `hearting show --status {id}` later says whether their browser opened the page.",
+   "ko": "위 링크를 그대로 사용자에게 건네세요. 나중에 `hearting show --status {id}`가 사용자 브라우저가 열었는지 답합니다."
+  },
+  "show.none": {
+   "en": "No page has been handed over yet.",
+   "ko": "아직 건넨 페이지가 없습니다."
+  },
+  "show.port_moved": {
+   "en": "Port {old} is held by another account or program; the server now uses {new}, recorded in {config} and kept from now on.",
+   "ko": "{old}번을 다른 계정이나 프로그램이 쓰고 있어 {new}번으로 옮겼습니다. {config}에 남겨 이후로 이 번호를 씁니다."
+  },
+  "show.problem.absolute": {
+   "en": "{file}: \"{ref}\" is an absolute path; it breaks on the laptop and under the server address. Use a path relative to the page.",
+   "ko": "{file}: \"{ref}\"는 절대 경로라 노트북과 서버 주소에서 깨집니다. 페이지 기준 상대 경로로 바꾸세요."
+  },
+  "show.problem.collision": {
+   "en": "\"{a}\" and \"{b}\" become the same name on the laptop (case or Unicode form)",
+   "ko": "\"{a}\"와 \"{b}\"는 노트북에서 같은 이름이 됩니다(대소문자 · 유니코드 형태)"
+  },
+  "show.problem.missing": {
+   "en": "{file}: \"{ref}\" is not in the folder",
+   "ko": "{file}: \"{ref}\" 파일이 폴더에 없습니다"
+  },
+  "show.problem.name": {
+   "en": "{file}: the file name is not UTF-8 text or holds a control character; rename it",
+   "ko": "{file}: 파일 이름이 UTF-8 글자가 아니거나 제어 문자가 있습니다. 이름을 바꾸세요"
+  },
+  "show.problem.outside": {
+   "en": "{file}: \"{ref}\" points outside the folder; hand over the folder that holds both, or copy the file in",
+   "ko": "{file}: \"{ref}\"는 폴더 밖을 가리킵니다. 둘 다 담은 폴더를 건네거나 파일을 안으로 복사하세요"
+  },
+  "show.problem.unicode": {
+   "en": "{file}: \"{ref}\" differs from the file's name only in Unicode form; rename one to match",
+   "ko": "{file}: \"{ref}\"와 실제 파일 이름이 유니코드 형태만 다릅니다. 한쪽 이름을 맞추세요"
+  },
+  "show.reason.copy-failed": {
+   "en": "the copy stopped",
+   "ko": "복사가 중간에 멈춤"
+  },
+  "show.reason.name-taken": {
+   "en": "the laptop folder name is used by other files; pass another --name",
+   "ko": "노트북에 같은 이름의 다른 폴더가 있음 — 다른 --name을 주세요"
+  },
+  "show.reason.pending": {
+   "en": "this hand-over's copy has not been compared yet",
+   "ko": "이번 건네기의 복사가 아직 대조되지 않음"
+  },
+  "show.reason.timeout": {
+   "en": "the copy timed out",
+   "ko": "복사 시간 초과"
+  },
+  "show.reason.too-large": {
+   "en": "over 1 GB, not copied",
+   "ko": "1 GB가 넘어 복사하지 않음"
+  },
+  "show.reason.unreachable": {
+   "en": "no connection to the laptop",
+   "ko": "노트북 연결 없음"
+  },
+  "show.refused": {
+   "en": "Not handed over: fix these {count} problems in {folder}, then run the same command again.",
+   "ko": "건네지 않았습니다. {folder}에서 아래 {count}가지를 고친 뒤 같은 명령을 다시 실행하세요."
+  },
+  "show.server": {
+   "en": "Preview server: 127.0.0.1:{port} (one per user, pid {pid})",
+   "ko": "미리보기 서버: 127.0.0.1:{port} (사용자당 하나, pid {pid})"
+  },
+  "show.server_started": {
+   "en": "The server was not running; it was started again on the same port.",
+   "ko": "서버가 꺼져 있어 같은 포트로 다시 띄웠습니다."
+  },
+  "show.source_gone": {
+   "en": "The source folder is gone: {source}",
+   "ko": "원본 폴더가 없습니다: {source}"
+  },
+  "show.state": {
+   "en": "State: {state}",
+   "ko": "상태: {state}"
+  },
+  "show.state.arrived": {
+   "en": "arrival on the laptop confirmed",
+   "ko": "노트북 도착 확인됨"
+  },
+  "show.state.opened": {
+   "en": "request from the person confirmed",
+   "ko": "사용자 요청 확인됨"
+  },
+  "show.state.pending": {
+   "en": "handed over, not yet confirmed",
+   "ko": "건넸고 아직 미확인"
+  },
+  "show.warning": {
+   "en": "note: {text}",
+   "ko": "참고: {text}"
+  },
   "tidy.ago.day": {
    "en": "{count} day ago",
    "ko": "{count}일 전"

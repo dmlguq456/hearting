@@ -79,6 +79,10 @@ the latest results; `hearting open <number or words>` opens one.
 Optional: `hearting view` starts a local viewer (Ctrl-C to stop); `hearting open` shows its URL while it runs.
 It uses port 8765; if that port is occupied, `hearting view --port 0` picks a
 free one, or `--port 8766` chooses one.
+An HTML page an agent made (a mockup, an analysis page) comes from
+`hearting show`: one fixed `http://localhost:<port>/` address from your own
+preview server, plus a copy on your laptop when `~/.config/hearting/show.json`
+names one. `hearting show --status` says whether your browser opened it.
 
 Planned work uses one cycle folder,
 `campaigns/<campaign>/<cycle>/artifacts/`, holding `plans/` (plan, checklist,
