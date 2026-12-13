@@ -3398,6 +3398,174 @@ class OpenCodeV2EndpointIdentityTest(unittest.TestCase):
 
 
 
+class OpenCodeServiceEndpointTest(unittest.TestCase):
+    """Shared `opencode serve --service` fallback: parent and child sessions."""
+
+    def setUp(self):
+        self.parent_sid = "ses_parent001"
+        self.child_sid = "ses_child0001"
+        self.frontend_pid = 4242
+        self.server_pid = 5252
+        self.url = "http://127.0.0.1:4096"
+        self.password = "fixture-password-value"
+        self.proc_starts = {self.frontend_pid: "420", self.server_pid: "520"}
+        self.proc_uids = {self.frontend_pid: os.getuid(), self.server_pid: os.getuid()}
+        self.argv = {self.frontend_pid: ["opencode"],
+                     self.server_pid: ["opencode", "serve", "--service"]}
+        self.listeners = {self.server_pid: (4096, "127.0.0.1", ("7001",))}
+        self.connected = {self.frontend_pid: True}
+        self.selection = {self.frontend_pid: (self.parent_sid, "opencode-tui-selection")}
+        self.parents = {self.child_sid: self.parent_sid}
+        self.record = {"id": "svc-fixture-1", "version": "2.0.32", "url": self.url,
+                       "pid": self.server_pid, "password": self.password}
+        self.http_calls = []
+        self.real_http = state._opencode_http
+        project_root = str(Path(__file__).resolve().parents[1])
+        if project_root not in sys.path:
+            sys.path.insert(0, project_root)
+        from tools.fleet.collectors import opencode as collector
+        proc_path = Path("/proc")
+        real_iterdir = Path.iterdir
+
+        def fake_iterdir(path):
+            if path == proc_path:
+                return iter([Path(f"/proc/{self.frontend_pid}"),
+                             Path(f"/proc/{self.server_pid}")])
+            return real_iterdir(path)
+
+        patches = [
+            mock.patch.object(Path, "iterdir", fake_iterdir),
+            mock.patch.object(state, "_proc_uid", side_effect=self._proc_uid),
+            mock.patch.object(state, "_proc_start_ticks", side_effect=self._proc_start),
+            mock.patch.object(state, "_proc_argv", side_effect=self._proc_argv),
+            mock.patch.object(state, "_proc_listening_sockets", side_effect=self._listener),
+            mock.patch.object(state, "_proc_connected_to_port", side_effect=self._connected),
+            mock.patch.object(state, "_service_record", side_effect=self._record),
+            mock.patch.object(state, "_opencode_http", side_effect=self._http),
+            mock.patch.object(collector, "session_of_process", side_effect=self._selection),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _proc_uid(self, pid):
+        return self.proc_uids.get(int(pid))
+
+    def _proc_start(self, pid):
+        return self.proc_starts.get(int(pid))
+
+    def _proc_argv(self, pid):
+        return list(self.argv.get(int(pid), []))
+
+    def _listener(self, pid):
+        return self.listeners.get(int(pid))
+
+    def _connected(self, pid, port):
+        return port == 4096 and self.connected.get(int(pid), False)
+
+    def _record(self):
+        if self.record is None:
+            return None, None
+        return self.record, lambda: ("fixture-generation", 1)
+
+    def _selection(self, pid):
+        return self.selection.get(int(pid), (None, ""))
+
+    def _http(self, endpoint, method, path, payload=None):
+        self.http_calls.append((method, path))
+        if method == "GET" and path == "/api/info":
+            return {"status": 200, "body": {
+                "version": "2.0.32", "pid": self.server_pid, "urls": [self.url],
+                "paths": {"tmp": "/tmp/opencode-fixture"}}}
+        if method == "GET" and path.startswith("/api/session/"):
+            sid = path[len("/api/session/"):]
+            if sid in self.parents or sid == self.parent_sid:
+                return {"status": 200, "body": {"data": {
+                    "id": sid, "parentID": self.parents.get(sid)}}}
+        return {"status": 404, "reason": "fixture-not-found"}
+
+    def test_service_parent_session_gets_endpoint(self):
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertTrue(endpoint["service"])
+        self.assertEqual(endpoint["frontend_pid"], self.frontend_pid)
+        self.assertEqual(endpoint["server_pid"], self.server_pid)
+        self.assertEqual(endpoint["url"], self.url)
+
+    def test_service_child_session_follows_parent_id(self):
+        endpoint = state._opencode_endpoint(self.child_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertEqual(endpoint["frontend_pid"], self.frontend_pid)
+        self.assertIn(("GET", f"/api/session/{self.child_sid}"), self.http_calls)
+
+    def test_service_candidate_rejects_wrong_pid_no_connection_no_password_foreign_uid(self):
+        with self.subTest("record pid is not the serving pid"):
+            self.record = {**self.record, "pid": 9999}
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.record = {"id": "svc-fixture-1", "version": "2.0.32", "url": self.url,
+                       "pid": self.server_pid, "password": self.password}
+        with self.subTest("TUI has no established connection to the service port"):
+            self.connected[self.frontend_pid] = False
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+            self.assertIsNone(state._opencode_endpoint(self.child_sid))
+        self.connected[self.frontend_pid] = True
+        with self.subTest("service record carries no password"):
+            self.record = {k: v for k, v in self.record.items() if k != "password"}
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.record = {"id": "svc-fixture-1", "version": "2.0.32", "url": self.url,
+                       "pid": self.server_pid, "password": self.password}
+        with self.subTest("server pid runs under a foreign uid"):
+            self.proc_uids[self.server_pid] = os.getuid() + 999
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.proc_uids[self.server_pid] = os.getuid()
+        with self.subTest("server argv is not serve --service"):
+            self.argv[self.server_pid] = ["opencode", "serve"]
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+
+    def test_password_stays_out_of_endpoint_and_ride_only_on_the_wire_header(self):
+        import base64
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertNotIn("password", endpoint)
+        self.assertNotIn(self.password, json.dumps(endpoint))
+        self.assertNotIn(self.password, endpoint["generation"])
+        # A different service id is a different server instance (generation moves).
+        self.record = {**self.record, "id": "svc-fixture-2"}
+        replaced = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(replaced)
+        self.assertNotEqual(replaced["generation"], endpoint["generation"])
+        # The wire call reads the password fresh and keeps it out of the URL.
+        captured = {}
+
+        class FakeResponse:
+            status = 200
+
+            def read(self, _limit):
+                return b"{}"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class FakeOpener:
+            def open(self, request, timeout=None):
+                captured["url"] = request.full_url
+                captured["auth"] = request.get_header("Authorization")
+                return FakeResponse()
+
+        with mock.patch.object(state.urllib.request, "build_opener",
+                               return_value=FakeOpener()):
+            result = self.real_http({"url": self.url, "service": True},
+                                    "GET", f"/api/session/{self.parent_sid}")
+        self.assertEqual(result["status"], 200)
+        expected = "Basic " + base64.b64encode(
+            ("opencode:" + self.password).encode()).decode("ascii")
+        self.assertEqual(captured["auth"], expected)
+        self.assertNotIn(self.password, captured["url"])
+
+
 class WorkflowOwnerPersonContextTest(unittest.TestCase):
     """RV-OWNS-TRI: an unreadable lineage is unknown (None), never "another parent"."""
 

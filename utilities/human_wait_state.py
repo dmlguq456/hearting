@@ -1,6 +1,7 @@
 """Private S4 question sources and the shared exact selected-response boundary."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -2990,6 +2991,74 @@ def _proc_listening_sockets(pid):
     return port, host, tuple(sorted(listener["inodes"]))
 
 
+def _proc_connected_to_port(pid, port):
+    """True when this PID holds an ESTABLISHED TCP socket to a loopback `port`."""
+    fd_root = Path("/proc") / str(pid) / "fd"
+    try:
+        inodes = set()
+        for fd in fd_root.iterdir():
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            match = re.fullmatch(r"socket:\[(\d+)\]", target)
+            if match:
+                inodes.add(match.group(1))
+    except OSError:
+        return False
+    if not inodes:
+        return False
+    for table, ipv6 in ((Path("/proc/net/tcp"), False), (Path("/proc/net/tcp6"), True)):
+        try:
+            lines = table.read_text(encoding="ascii", errors="replace").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 10 or fields[3] != "01" or fields[9] not in inodes:
+                continue
+            try:
+                address_hex, port_hex = fields[2].split(":", 1)
+                if int(port_hex, 16) != port:
+                    continue
+                raw = bytes.fromhex(address_hex)
+                if ipv6:
+                    raw = b"".join(raw[pos:pos + 4][::-1] for pos in range(0, 16, 4))
+                else:
+                    raw = raw[::-1]
+                if ipaddress.ip_address(raw).is_loopback:
+                    return True
+            except (ValueError, OverflowError):
+                continue
+    return False
+
+
+def _service_record():
+    """(record, generation) from `opencode_runtime.read_service_record`, else (None, None)."""
+    try:
+        import opencode_runtime
+    except ImportError:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        try:
+            import opencode_runtime
+        except Exception:
+            return None, None
+    try:
+        return opencode_runtime.read_service_record()
+    except Exception:
+        return None, None
+
+
+def _opencode_service_password():
+    record, _generation = _service_record()
+    if not isinstance(record, dict):
+        return None
+    password = record.get("password")
+    return password if isinstance(password, str) and password else None
+
+
 def _opencode_loopback_url(value):
     """Parse an HTTP loopback URL without resolving names or following proxies."""
     if not isinstance(value, str):
@@ -3037,12 +3106,19 @@ def _opencode_info_matches_listener(url, advertised_urls, listener_port, listene
     return sorted(set(matching))
 
 
-def _opencode_server_endpoint(base_url, session_id, frontend_pid, frontend_start,
-                              opencode_collector):
-    """Bind a selected TUI to the V2 server PID and its physical loopback socket."""
+def _opencode_info_listener(base_url, *, service=False):
+    """Bind `base_url` to its V2 server PID and physical loopback listener.
+
+    Returns the server pid/start, matching advertised urls and listener socket
+    inodes, or None when any check fails. With `service`, the request carries
+    the shared-service Basic auth (read fresh from service.json per call).
+    """
     if _opencode_loopback_url(base_url) is None:
         return None
-    info_result = _opencode_http({"url": base_url}, "GET", "/api/info")
+    probe = {"url": base_url}
+    if service:
+        probe["service"] = True
+    info_result = _opencode_http(probe, "GET", "/api/info")
     info = info_result.get("body") if isinstance(info_result, dict) else None
     if (not isinstance(info_result, dict) or info_result.get("status") != 200
             or not isinstance(info, dict)
@@ -3072,8 +3148,23 @@ def _opencode_server_endpoint(base_url, session_id, frontend_pid, frontend_start
     server_urls = _opencode_info_matches_listener(
         base_url, info["urls"], listener[0], listener[1])
     if (not server_urls or _proc_start_ticks(server_pid) != server_start
-            or _proc_uid(server_pid) != os.getuid()
-            or _proc_uid(frontend_pid) != os.getuid()
+            or _proc_uid(server_pid) != os.getuid()):
+        return None
+    return {"server_pid": server_pid, "server_start": server_start,
+            "server_urls": server_urls,
+            "socket_ids": sorted(set(listener[2]))}
+
+
+def _opencode_server_endpoint(base_url, session_id, frontend_pid, frontend_start,
+                              opencode_collector):
+    """Bind a selected TUI to the V2 server PID and its physical loopback socket."""
+    facts = _opencode_info_listener(base_url)
+    if facts is None:
+        return None
+    server_pid = facts["server_pid"]
+    server_start = facts["server_start"]
+    server_urls = facts["server_urls"]
+    if (_proc_uid(frontend_pid) != os.getuid()
             or str(_proc_start_ticks(frontend_pid)) != str(frontend_start)):
         return None
     try:
@@ -3085,7 +3176,7 @@ def _opencode_server_endpoint(base_url, session_id, frontend_pid, frontend_start
             or _proc_start_ticks(server_pid) != server_start):
         return None
 
-    socket_ids = sorted(set(listener[2]))
+    socket_ids = facts["socket_ids"]
     identity_parts = [str(frontend_pid), str(frontend_start), str(server_pid),
                       str(server_start), base_url, *server_urls, *socket_ids]
     generation = hashlib.sha256("\0".join(identity_parts).encode("utf-8")).hexdigest()
@@ -3097,10 +3188,8 @@ def _opencode_server_endpoint(base_url, session_id, frontend_pid, frontend_start
             "frontend_proc_start": str(frontend_start)}
 
 
-def _opencode_endpoint(session_id):
-    """Resolve one current OpenCode TUI selection to its V2 server instance."""
-    if not sys.platform.startswith("linux") or not _safe_native_ref(session_id):
-        return None
+def _opencode_tui_processes():
+    """Same-uid OpenCode TUI processes as (pid, start_ticks, argv), plus the collector."""
     try:
         project_root = str(Path(__file__).resolve().parents[1])
         if project_root not in sys.path:
@@ -3109,8 +3198,8 @@ def _opencode_endpoint(session_id):
         pids = sorted(int(path.name) for path in Path("/proc").iterdir()
                       if path.name.isdigit())
     except (OSError, ImportError, ValueError):
-        return None
-    found = []
+        return None, None
+    tuis = []
     for pid in pids:
         if _proc_uid(pid) != os.getuid():
             continue
@@ -3118,6 +3207,19 @@ def _opencode_endpoint(session_id):
         argv = _proc_argv(pid)
         if not start or not argv or os.path.basename(argv[0]) != "opencode":
             continue
+        tuis.append((pid, start, argv))
+    return tuis, opencode_collector
+
+
+def _opencode_endpoint(session_id):
+    """Resolve one current OpenCode TUI selection to its V2 server instance."""
+    if not sys.platform.startswith("linux") or not _safe_native_ref(session_id):
+        return None
+    tuis, opencode_collector = _opencode_tui_processes()
+    if tuis is None:
+        return None
+    found = []
+    for pid, start, argv in tuis:
         try:
             observed, source = opencode_collector.session_of_process(pid)
         except Exception:
@@ -3140,7 +3242,127 @@ def _opencode_endpoint(session_id):
             base_url, session_id, pid, start, opencode_collector)
         if endpoint is not None:
             found.append(endpoint)
-    return found[0] if len(found) == 1 else None
+    if len(found) == 1:
+        return found[0]
+    if found:
+        return None
+    return _opencode_service_session_endpoint(session_id, tuis, opencode_collector)
+
+
+def _opencode_service_candidate():
+    """The checked shared `opencode serve --service` server from service.json, or None."""
+    record, generation = _service_record()
+    if not isinstance(record, dict) or generation is None:
+        return None
+    try:
+        before = generation()
+    except Exception:
+        return None
+    url = record.get("url")
+    server_pid = record.get("pid")
+    service_id = record.get("id")
+    password = record.get("password")
+    parsed = _opencode_loopback_url(url)
+    if (parsed is None or not isinstance(server_pid, int) or isinstance(server_pid, bool)
+            or server_pid <= 0 or not isinstance(service_id, str) or not service_id
+            or not isinstance(password, str) or not password):
+        return None
+    _hosts, port = parsed
+    if _proc_uid(server_pid) != os.getuid():
+        return None
+    server_start = _proc_start_ticks(server_pid)
+    if not server_start:
+        return None
+    argv = _proc_argv(server_pid)
+    if (len(argv) < 3 or os.path.basename(argv[0]) != "opencode"
+            or argv[1] != "serve" or argv[2] != "--service"):
+        return None
+    listener = _proc_listening_sockets(server_pid)
+    if (not isinstance(listener, tuple) or len(listener) != 3
+            or listener[0] != port):
+        return None
+    facts = _opencode_info_listener(url, service=True)
+    if (facts is None or facts["server_pid"] != server_pid
+            or facts["server_start"] != server_start
+            or _proc_start_ticks(server_pid) != server_start
+            or _proc_uid(server_pid) != os.getuid()):
+        return None
+    try:
+        if generation() != before:
+            return None
+    except Exception:
+        return None
+    return {"url": url, "port": port, "pid": server_pid,
+            "server_start": server_start, "service_id": service_id,
+            "server_urls": facts["server_urls"], "socket_ids": facts["socket_ids"]}
+
+
+def _opencode_service_endpoint(candidate, frontend_pid, frontend_start):
+    """Bind one connected TUI to the checked shared-service server."""
+    server_pid = candidate["pid"]
+    if (_proc_uid(frontend_pid) != os.getuid()
+            or str(_proc_start_ticks(frontend_pid)) != str(frontend_start)
+            or _proc_start_ticks(server_pid) != candidate["server_start"]
+            or not _proc_connected_to_port(frontend_pid, candidate["port"])):
+        return None
+    identity_parts = [str(frontend_pid), str(frontend_start), str(server_pid),
+                      str(candidate["server_start"]), candidate["url"],
+                      *candidate["server_urls"], *candidate["socket_ids"],
+                      "service\0" + candidate["service_id"]]
+    generation = hashlib.sha256("\0".join(identity_parts).encode("utf-8")).hexdigest()
+    return {"url": candidate["url"], "generation": generation,
+            "pid": server_pid, "proc_start": str(candidate["server_start"]),
+            "socket_inodes": candidate["socket_ids"], "server_pid": server_pid,
+            "server_proc_start": str(candidate["server_start"]),
+            "server_urls": candidate["server_urls"],
+            "frontend_pid": frontend_pid,
+            "frontend_proc_start": str(frontend_start), "service": True}
+
+
+def _opencode_service_session_endpoint(session_id, tuis, opencode_collector):
+    """Shared-service fallback: a TUI connected to the service server, selected
+    for this session or for an ancestor reached by following `parentID` (8 hops)."""
+    candidate = _opencode_service_candidate()
+    if candidate is None:
+        return None
+    bound = {}
+    for pid, start, _argv in tuis:
+        if _proc_start_ticks(pid) != start:
+            continue
+        if not _proc_connected_to_port(pid, candidate["port"]):
+            continue
+        try:
+            selected, source = opencode_collector.session_of_process(pid)
+        except Exception:
+            continue
+        if (source != "opencode-tui-selection" or not isinstance(selected, str)
+                or not selected or _proc_start_ticks(pid) != start):
+            continue
+        bound.setdefault(selected, []).append((pid, start))
+    if not bound:
+        return None
+    probe = {"url": candidate["url"], "service": True}
+    target = session_id
+    for hop in range(9):
+        if target in bound:
+            built = []
+            for pid, start in bound[target]:
+                endpoint = _opencode_service_endpoint(candidate, pid, start)
+                if endpoint is not None:
+                    built.append(endpoint)
+            return built[0] if len(built) == 1 else None
+        if hop == 8:
+            break
+        result = _opencode_http(
+            probe, "GET", f"/api/session/{urllib.parse.quote(target, safe='')}")
+        if not isinstance(result, dict) or result.get("status") != 200:
+            return None
+        data = _opencode_data(result)
+        parent = data.get("parentID") if isinstance(data, dict) else None
+        if not isinstance(parent, str) or not parent or parent == target:
+            return None
+        target = parent
+    return None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -3158,6 +3380,13 @@ def _opencode_http(endpoint, method, path, payload=None):
     headers = {"Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/json"
+    if endpoint.get("service"):
+        # The shared-service password is read fresh on every call and never
+        # stored on the endpoint, a native_ref, a cache or a log line.
+        password = _opencode_service_password()
+        if password:
+            headers["Authorization"] = "Basic " + base64.b64encode(
+                ("opencode:" + password).encode("utf-8")).decode("ascii")
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
