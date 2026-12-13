@@ -315,16 +315,6 @@ case "$cmd" in
   doctor)
     doctor
     ;;
-  material-route|worktree-path)
-    # Retired with the write gates. `check` used to report route participation;
-    # answering exit 0 now would claim a check that never ran, so it fails and
-    # names the real command. The other subcommands stay harmless no-ops.
-    if [ "$cmd" = material-route ] && [ "${2:-}" = check ]; then
-      echo "opencode preflight: material-route check is retired and checks nothing; inspect a route with 'capability-route.py verify --route <file> --cwd <dir>' or 'capability-route.py status --artifact-root <root>'" >&2
-      exit 64
-    fi
-    echo "opencode preflight: $cmd is retired; nothing to do" >&2
-    ;;
   read)
     [ "$#" -ge 2 ] || { echo "opencode preflight: read requires a file path" >&2; exit 64; }
     file=$2
