@@ -1716,12 +1716,14 @@ def _observed_start_agent(args, deadline=None, wait=False):
                 args.observed_miss = "cwd-mismatch" if agent.get("cwd") else "cwd-empty"
                 return None
             name = agent.get("name")
-            if name and name != args.name:
+            # Herdr only ever carries the sanitized form of the display name.
+            herdr_name = _herdr_agent_name(args.name)
+            if name and name != herdr_name:
                 return None
             if not name:
                 # Metadata API only: no Enter, bootstrap, or prompt input in a live agent.
                 try:
-                    renamed = subprocess.run(_herdr_argv("agent", "rename", args.pane, args.name),
+                    renamed = subprocess.run(_herdr_argv("agent", "rename", args.pane, herdr_name),
                                              capture_output=True, text=True,
                                              timeout=max(.01, min(5, deadline - time.monotonic())))
                     answer = json.loads(renamed.stdout or "")
@@ -1915,6 +1917,22 @@ def cmd_start(args, *, retain_failure=True):
         except (OSError, ValueError, KeyError, TypeError):
             pass  # Preserve the actual start failure when no native carrier is available.
     return code
+
+
+def _herdr_agent_name(name):
+    """The name herdr accepts for `agent start`: [A-Za-z0-9._-], at most 32 chars.
+
+    The caller's name stays the display name everywhere else; when sanitizing
+    changes it, a short hash suffix keeps distinct names distinct. Korean or
+    spaced names reached herdr verbatim before and died `invalid_agent_name`
+    after the pane was already created (12-13, note3 (1))."""
+    text = str(name or "")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-._") or "agent"
+    if slug == text and len(slug) <= 32:
+        return slug
+    suffix = hashlib.sha256(text.encode("utf-8")).hexdigest()[:6]
+    base = slug[:25].rstrip("-._") or "agent"
+    return f"{base}-{suffix}"
 
 
 def _start_request(args):
@@ -2235,7 +2253,7 @@ def _start_in_pane(args):
     # herdr `agent start <NAME> --kind --pane` — the display name is a required
     # positional (herdr 0.8+ prints `unknown option: <kind>` and starts nothing when
     # it is missing; measured 2026-09-03, F-100 comms test).
-    cmd = _herdr_argv("agent", "start", args.name, "--kind", args.kind, "--pane", args.pane)
+    cmd = _herdr_argv("agent", "start", _herdr_agent_name(args.name), "--kind", args.kind, "--pane", args.pane)
     if full_agent_args:
         cmd += ["--"] + full_agent_args
 

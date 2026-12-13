@@ -1288,9 +1288,10 @@ def place(surface, pane=None, workspace=None, *, same_tab=False):
 
     Fill the reference tab, then the newest other tab of its workspace, then add a tab.
     With only a workspace, reuse an empty shell or add a tab; nobody's pane is split.
-    ``same_tab`` keeps placement inside the reference tab while it holds fewer than four
-    panes: with no grid cell or empty shell left, split the reference pane itself. A tab
-    of four or more never gets a fifth: it falls through to another tab, then a new one.
+    ``same_tab`` (an explicit beside) keeps placement inside the reference tab however
+    full it already is: with no grid cell or empty shell left, split the reference pane
+    itself rather than leak into another tab (12-13: a beside start landing in a fresh
+    tab broke the same-place rule and cost a manual pane move).
     """
     if pane is None:
         panes = surface.panes(workspace)
@@ -1303,7 +1304,7 @@ def place(surface, pane=None, workspace=None, *, same_tab=False):
     found = _tab_cell(surface, layout)
     if found:
         return found
-    if same_tab and len(layout["panes"]) < 4:
+    if same_tab:
         rect = next((p.get("rect") for p in layout["panes"] if p.get("pane_id") == pane), None)
         keys = ("x", "y", "width", "height")
         if not isinstance(rect, dict) or any(type(rect.get(k)) is not int for k in keys):

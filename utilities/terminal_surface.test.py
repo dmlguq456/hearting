@@ -457,7 +457,7 @@ class PlacementTest(_IsolatedMixin, unittest.TestCase):
             with self.subTest(payload=payload):
                 self.assertIsNone(ts.place(ts.HerdrSurface(layout_of(payload)), "w1:p0"))
 
-    def test_same_tab_splits_inside_a_tab_of_fewer_than_four_and_never_a_fifth(self):
+    def test_same_tab_splits_inside_its_tab_however_full_it_is(self):
         same = lambda fake: ts.place(ts.HerdrSurface(fake), "w1:p0", same_tab=True)  # noqa: E731
         for rects, expected in ((FULL, ("split", "w1:p0", "right")), (TWO, ("split", "w1:p1", "down")),
                                 (THREE, ("split", "w1:p0", "down"))):
@@ -466,29 +466,31 @@ class PlacementTest(_IsolatedMixin, unittest.TestCase):
         # Three side by side fit no grid cell, yet a fourth still joins the tab.
         row = [(10, 2, 60, 100), (70, 2, 60, 100), (130, 2, 80, 100)]
         self.assertEqual(same(FakeHerdr([row])), ("split", "w1:p0", "down"))
-        # Four or more: an empty shell here or in another tab, else a new tab. Never a fifth
-        # in this tab, and never a split of another tab's pane (it may be someone else's).
+        # Four or more (12-13): an explicit beside still splits inside its own tab —
+        # the reference pane itself — instead of leaking into a fresh tab. An empty
+        # shell in the reference tab is still reused first.
         five = FOUR + [(10, 102, 200, 20)]
-        self.assertEqual(same(FakeHerdr([FOUR])), ("tab", "w1", None))
-        self.assertEqual(same(FakeHerdr([five])), ("tab", "w1", None))
-        self.assertEqual(same(FakeHerdr([FOUR, FOUR])), ("tab", "w1", None))
+        self.assertEqual(same(FakeHerdr([FOUR])), ("split", "w1:p0", "right"))
+        self.assertEqual(same(FakeHerdr([five])), ("split", "w1:p0", "right"))
+        self.assertEqual(same(FakeHerdr([FOUR, FOUR])), ("split", "w1:p0", "right"))
         self.assertEqual(same(FakeHerdr([five], free={"w1:p4"})), ("reuse", "w1:p4", None))
         # Without same_tab the answer for a full tab was and stays the same.
         self.assertEqual(self.place(FakeHerdr([FOUR, TWO])), ("split", "w1:p2-1", "down"))
         self.assertEqual(self.place(FakeHerdr([FOUR, FULL])), ("split", "w1:p2-0", "right"))
 
     def test_a_full_tab_never_splits_another_tabs_pane_for_a_fifth(self):
-        """Another tab holds an editor, a user's shell or another project's pane: none is split."""
+        """Another tab holds an editor, a user's shell or another project's pane: none is split.
+        The fifth pane joins the reference tab by splitting the reference pane itself."""
         same = lambda fake: ts.place(ts.HerdrSurface(fake), "w1:p0", same_tab=True)  # noqa: E731
         for name, others in (("a lone editor", [FULL]), ("two panes", [TWO]), ("three panes", [THREE]),
                              ("an editor and a user shell", [FULL, TWO])):
             with self.subTest(name=name):
                 fake = FakeHerdr([FOUR, *others])
-                self.assertEqual(same(fake), ("tab", "w1", None))
+                self.assertEqual(same(fake), ("split", "w1:p0", "right"))
                 self.assertEqual([a for a in fake.calls if a[:2] == ["pane", "split"]], [])
-        # A confirmed empty shell of the newest other tab is reused, as before.
+        # An empty shell here is still reused before any split; other tabs are not reached.
         self.assertEqual(same(FakeHerdr([FOUR, FULL, TWO], free={"w1:p2-1", "w1:p3-0"})),
-                         ("reuse", "w1:p3-0", None))
+                         ("split", "w1:p0", "right"))
         # The shell of the reference tab comes first.
         self.assertEqual(same(FakeHerdr([FOUR, TWO], free={"w1:p3", "w1:p2-0"})), ("reuse", "w1:p3", None))
 
@@ -545,8 +547,8 @@ class OpenPaneHerdrTest(_IsolatedMixin, unittest.TestCase):
         fake = FakeHerdr([FOUR, other])
         editor = fake.panes["w1:p2-0"]["rect"]
         result = self.open(fake, "true", near=ts.Near(ts.HerdrSurface(fake), pane="w1:p0", same_tab=True))
-        self.assertEqual((result.placement, editor["width"], len(fake.tabs)), ("tab", 200, 3), result)
-        self.assertEqual([a for a in fake.calls if a[:2] == ["pane", "split"]], [])
+        self.assertEqual((result.placement, editor["width"], len(fake.tabs)), ("split", 200, 2), result)
+        self.assertEqual([a for a in fake.calls if a[:2] == ["pane", "split"] and "w1:p2-0" in a], [])
         fake = FakeHerdr([FOUR, other])
         result = self.open(fake, "true")  # the default: without same_tab the newest other tab is filled
         self.assertEqual((result.placement, fake.panes["w1:p2-0"]["rect"]["width"]), ("split", 100))
@@ -1240,7 +1242,8 @@ class OpenPaneTmuxTest(_IsolatedMixin, unittest.TestCase):
             self.assertEqual(split.returncode, 0, split.stderr)
             ids.append(split.stdout.strip())
         workspace = near.surface.workspace_of(ids[0])
-        self.assertEqual(ts.place(near.surface, ids[0], same_tab=True), ("tab", workspace, None))
+        placed = ts.place(near.surface, ids[0], same_tab=True)
+        self.assertEqual((placed[0], placed[1]), ("split", ids[0]))
         self.tmux("kill-pane", "-t", ids[3])
         self.assertEqual(ts.place(near.surface, ids[0], same_tab=True)[0], "split")
 
@@ -1383,7 +1386,7 @@ class TidyTmuxTest(_IsolatedMixin, unittest.TestCase):
                 self.assertEqual([a for a in calls if changes & set(a)], [])
                 self.assertEqual(ts._HELD, set())
 
-    def test_an_older_release_holding_the_claim_by_its_own_key_keeps_the_window_at_four(self):
+    def test_an_older_release_holding_the_claim_by_its_own_key_still_fences_the_start(self):
         near, ids = self.make_panes(3)
         alias = self.root / "alias.sock"  # the same server through another path
         alias.symlink_to(self.socket)
@@ -1407,7 +1410,9 @@ class TidyTmuxTest(_IsolatedMixin, unittest.TestCase):
             self.assertEqual(self.windows(), [3])
             self.assertEqual(self.tmux("split-window", "-d", "-t", ids[0], "sleep 600").returncode, 0)
         start.join(10)
-        self.assertEqual((box[0].placement, self.windows()), ("tab", [4, 1]), box)
+        # Released into a tab the manual split just filled to four: an explicit beside
+        # still splits inside that tab (12-13) rather than leaking into a new one.
+        self.assertEqual((box[0].placement, self.windows()), ("split", [5]), box)
 
     def test_the_default_server_never_takes_another_servers_address(self):
         near, ids = self.make_panes(3)  # server B, its own socket
