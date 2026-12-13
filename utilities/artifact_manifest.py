@@ -645,7 +645,11 @@ def iter_top_stream(stream: Any, array_names: Iterable[str] = (),
                 return
 
     def parse() -> Any:
-        """One JSON value at the cursor (filling until it decodes or the stream ends)."""
+        """One JSON value at the cursor (filling until it decodes or the stream ends).
+
+        A number is the one token `raw_decode` can return cut short at the
+        buffer end (`12` of `12345`, `1` of `1e5`): refill and decode again
+        while it may still continue, instead of settling for the prefix."""
         while True:
             try:
                 value, end = decoder.raw_decode(buf, pos_cell[0])
@@ -656,6 +660,10 @@ def iter_top_stream(stream: Any, array_names: Iterable[str] = (),
                 continue
             except RecursionError as exc:
                 raise ValueError("manifest value unreadable") from exc
+            if type(value) in (int, float) and not eof and (
+                    end >= len(buf) or buf[end] in ".eE"):
+                fill()
+                continue
             pos_cell[0] = end
             return value
 
@@ -702,9 +710,16 @@ def iter_top_stream(stream: Any, array_names: Iterable[str] = (),
             return True
         return False
 
+    def finish() -> None:
+        """After the top-level object only blanks may follow, up to EOF."""
+        skip_blank2()
+        if pos_cell[0] < len(buf):
+            raise ValueError("manifest trailing data")
+
     if not take("{"):
         raise ValueError("manifest is not an object")
     if take("}"):
+        finish()
         return
     while True:
         skip_blank2()
@@ -733,27 +748,10 @@ def iter_top_stream(stream: Any, array_names: Iterable[str] = (),
         else:
             skip_value()
         if take("}"):
+            finish()
             return
         if not take(","):
             raise ValueError("manifest separator missing")
-
-
-def load_top_stream(stream: Any) -> Dict[str, Any]:
-    """The whole top-level object on `stream`, built one field at a time.
-
-    The same dict `json.load` would give for a canonical document, without ever
-    holding the raw bytes: array fields are assembled element by element."""
-    document: Dict[str, Any] = {}
-    arrays: set = set()
-    for key, value, is_element in iter_top_stream(stream, capture_all=True):
-        if is_element:
-            if key not in arrays:
-                arrays.add(key)
-                document[key] = []
-            document[key].append(value)
-        else:
-            document[key] = value
-    return document
 
 
 # ---------------------------------------------------------------------------

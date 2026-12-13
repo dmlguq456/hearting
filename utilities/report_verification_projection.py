@@ -99,13 +99,13 @@ class ReadSnapshot:
             raise ProjectionProblem("input-malformed") from exc
 
     def json_stream(self, path: Path, limit: int = artifact_manifest.MAX_MANIFEST_BYTES) -> Any:
-        """A JSON document streamed from `path` without holding its raw bytes.
+        """A JSON document read whole from `path` under the writer's manifest bound.
 
         Stat identity is checked like `read` (before/after must match, and the
-        stat is registered for `unchanged`), but the document is built field by
-        field from the stream, so a manifest past `MAX_JSON_BYTES` verifies
-        instead of being turned away unread. The bound that remains is the
-        writer's own manifest bound."""
+        stat is registered for `unchanged`). The document is parsed with the
+        standard parser: a manifest past `MAX_JSON_BYTES` verifies instead of
+        being turned away unread, and the remaining bound is the writer's own
+        manifest bound, checked on the size before reading."""
         path = Path(path)
         try:
             before = path.lstat()
@@ -123,7 +123,7 @@ class ReadSnapshot:
                 if _stat_key(opened) != _stat_key(before):
                     raise ProjectionProblem("input-changed-during-read")
                 try:
-                    document = artifact_manifest.load_top_stream(stream)
+                    document = json.load(stream)
                 except (ValueError, UnicodeError, RecursionError) as exc:
                     raise ProjectionProblem("input-malformed") from exc
                 after = os.fstat(stream.fileno())

@@ -36,6 +36,7 @@ REAL_GATE = dispatch_contract.gate_currency
 REAL_READINESS = dispatch_contract.completion_attempt_readiness
 REAL_LINEAGE = route_lineage.verified_route_lineage
 REAL_ROUTE_HASH = route_identity.route_hash
+REAL_VALIDATE = artifact_manifest.validate
 
 
 ROOT_ID = "root_" + "a" * 32
@@ -118,6 +119,77 @@ class ProjectionFixture(unittest.TestCase):
                     actual = projection.project_route(self.root, ROUTE_ID, ROUTE_HASH)
                     self.assertEqual(actual["verification"]["reason"], reason)
                     manifest_path.write_bytes(encoded(base))
+
+    def _full_valid_document(self):
+        # The fixture rows, completed to a document the real validator accepts,
+        # with the shared-reference arrays empty as a sealed manifest writes them.
+        provenance = {
+            "source_manifest_id": "man_" + "0" * 32,
+            "source_revision_id": "mrev_" + "f" * 32,
+            "producer_route_id": ROUTE_ID, "algorithm_version": "v1",
+            "schema_version": 1, "source_digest": "sha256:" + "2" * 64,
+        }
+        media = {"REPORT.md": "text/markdown", "index.html": "text/html"}
+        revisions = []
+        artifacts = []
+        events = []
+        for i, row in enumerate(self.document["artifact_revisions"]):
+            path = row["locator"]["path"]
+            revisions.append({
+                "artifact_revision_id": row["artifact_revision_id"],
+                "artifact_id": row["artifact_id"], "revision_sequence": 1,
+                "content_digest": row["content_digest"], "byte_size": row["byte_size"],
+                "media_type": media.get(path.rsplit("/", 1)[-1], "application/json"),
+                "locator": {"kind": "cycle-relative", "path": path},
+                "provenance": provenance,
+            })
+            artifacts.append({
+                "artifact_id": row["artifact_id"], "cycle_id": CYCLE_ID, "role": "primary",
+                "type": "doc", "capability": "autopilot-code", "title": path})
+            events.append({
+                "event_id": "evt_" + str(i + 1) * 32, "stream_id": "strm_" + "0" * 32,
+                "stream_sequence": i + 1, "event_type": "artifact.revision.recorded",
+                "target_id": row["artifact_id"], "actor": {"kind": "producer", "id": "p"},
+                "recorded_at": "2026-08-11T00:0%d:00Z" % i, "provenance": provenance,
+                "evidence_ids": [] if i == 0 else ["evt_" + "1" * 32], "payload": {}})
+        return {
+            "schema_version": 2, "manifest_kind": "artifact.cycle",
+            "manifest_id": "man_" + "0" * 32, "manifest_revision_id": "mrev_" + "f" * 32,
+            "repository_id": "repo_" + "9" * 32, "artifact_root_id": ROOT_ID,
+            "campaign": {"campaign_id": CAMP_ID, "goal": "g",
+                         "completion_criterion": {"statement": "s"},
+                         "title": "t", "state": "active"},
+            "cycle": {"cycle_id": CYCLE_ID, "campaign_id": CAMP_ID, "parent_cycle_id": None,
+                      "started_on": "2026-08-11T00:00:00Z",
+                      "input_digest": "sha256:" + "0" * 64,
+                      "outcome_criterion": {"required_artifact_roles": ["primary"],
+                                            "decision_required": False},
+                      "state": "active"},
+            "artifacts": artifacts, "artifact_revisions": revisions,
+            "shared_references": [], "shared_reference_revisions": [],
+            "routes": [{"artifact_root_id": ROOT_ID, "route_id": ROUTE_ID,
+                        "route_hash": ROUTE_HASH, "terminal_marker": "m",
+                        "terminal_evidence_id": "evt_" + "1" * 32}],
+            "events": events,
+            "producer": {"producer_id": "prod_" + "0" * 32,
+                         "contract_version": "artifact-cycle-manifest/v2",
+                         "source_revision": "abc"},
+        }
+
+    def test_the_real_validator_accepts_the_manifest_with_empty_shared_references(self):
+        # No validate mock here: the manifest read whole must pass the real
+        # validator, empty shared_references included (a streamed reader dropped
+        # that key once, and the fixture's mock hid it).
+        with patch_split(artifact_producer, "route_cycle_for",
+                               return_value={"cycle_id": CYCLE_ID}):
+            before = projection.project_route(self.root, ROUTE_ID, ROUTE_HASH)
+            document = self._full_valid_document()
+            self.assertTrue(REAL_VALIDATE(document).ok)
+            (self.cycle / "manifest.json").write_bytes(encoded(document))
+            with mock.patch.object(artifact_manifest, "validate", REAL_VALIDATE):
+                actual = projection.project_route(self.root, ROUTE_ID, ROUTE_HASH)
+            self.assertEqual(actual["verification"]["reason"], before["verification"]["reason"])
+            self.assertNotEqual(actual["verification"]["reason"], "cycle-manifest-invalid")
 
     def test_route_keeps_other_unresolved_reasons_and_checks_bound_subject_hash(self):
         with patch_split(artifact_producer, "route_cycle_for",
