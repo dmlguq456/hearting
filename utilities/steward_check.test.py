@@ -867,6 +867,36 @@ class StewardCheckOpenWorkSourceTest(unittest.TestCase):
             self.assertEqual(SC._open_work("claude", SID), (["#1425 review"], []))
         observed.assert_called_once_with("/repo/wt")
 
+    def test_another_living_stewards_obligation_is_not_offered_here(self):
+        # An obligation record names its maker session in its entities. While that
+        # steward lives (or its end is unproven), this check does not offer the
+        # record; the maker's own, an ended maker's, and makerless records stay,
+        # and a non-obligation record is never filtered this way.
+        holder = SimpleNamespace(harness="claude", session_id=SID, cwd="/repo/wt")
+        other = SimpleNamespace(harness="claude", session_id="sid-steward-B", cwd="/repo/wt")
+        ended = SimpleNamespace(harness="codex", session_id="sid-steward-C", cwd="/repo/wt")
+        unknown = SimpleNamespace(harness="codex", session_id="sid-steward-D", cwd="/repo/wt")
+        collector = SimpleNamespace(
+            _registry_sessions=lambda: [holder, other, ended, unknown],
+            _session_keys=lambda row: {(row.harness, row.session_id)},
+            _repository_key=lambda cwd: "/repo/.git" if cwd == "/repo/wt" else None)
+        from fleet import session_work
+        rows = [
+            {"type": "unresolved-obligation", "headline": "other live", "entities": ["sid-steward-B"]},
+            {"type": "unresolved-obligation", "headline": "own", "entities": [SID]},
+            {"type": "unresolved-obligation", "headline": "ended maker", "entities": ["sid-steward-C"]},
+            {"type": "unresolved-obligation", "headline": "unknown maker", "entities": ["sid-steward-D"]},
+            {"type": "unresolved-obligation", "headline": "no maker", "entities": []},
+            {"type": "backlog", "headline": "backlog by other", "entities": ["sid-steward-B"]},
+        ]
+        liveness = {"sid-steward-B": "live", "sid-steward-C": "ended", "sid-steward-D": "unknown"}
+        with mock.patch.object(SC, "_collector", return_value=collector), \
+                mock.patch.object(session_work, "observe", return_value=(rows, [])), \
+                mock.patch.object(SC, "_session_liveness",
+                                  side_effect=lambda h, s, agents=None, observation=None: liveness.get(s, "unknown")):
+            work, decisions = SC._open_work("claude", SID)
+        self.assertEqual(work, ["own", "ended maker", "no maker", "backlog by other"])
+
     def test_unknown_or_ambiguous_cwd_reads_no_backlog(self):
         rows = [SimpleNamespace(harness="claude", session_id=SID, cwd="/a"),
                 SimpleNamespace(harness="claude", session_id=SID, cwd="/b")]

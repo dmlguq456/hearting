@@ -706,6 +706,58 @@ def _foreign_named_session(row: dict, holder_key, holder_label, memory, holder_g
     return False
 
 
+def _obligation_maker(row: dict):
+    """``(harness, session_id, cwd)`` the obligation record names in its entities, or None.
+
+    A session writing an obligation record puts its own id among the record's
+    entities (the 12-08 records name e.g. `e675a253`). An entity matching no
+    known session, or several, names nobody reliably."""
+    collector = _collector()
+    rows_of = getattr(collector, "_registry_sessions", None)
+    keys_of = getattr(collector, "_session_keys", None)
+    if rows_of is None or keys_of is None:
+        return None
+    entities = [text.strip() for text in row.get("entities") or ()
+                if isinstance(text, str) and len(text.strip()) >= 6]
+    if not entities:
+        return None
+    try:
+        sessions = rows_of() or ()
+    except Exception:  # noqa: BLE001
+        return None
+    makers = set()
+    for session_row in sessions:
+        try:
+            keys = keys_of(session_row) or ()
+        except Exception:  # noqa: BLE001
+            continue
+        for key in keys:
+            if isinstance(key, (tuple, list)) and len(key) > 1:
+                sid = str(key[1] or "")
+                if sid and any(sid == entity or sid.startswith(entity) for entity in entities):
+                    makers.add((str(key[0] or ""), sid, getattr(session_row, "cwd", None)))
+    return makers.pop() if len(makers) == 1 else None
+
+
+def _other_stewards_obligation(row: dict, harness: str, session_id: str, observation=None,
+                               holder_key=None, holder_label=None, memory=None, holder_git=None) -> bool:
+    """Whether this obligation is a living other steward's, so this check leaves it alone.
+
+    Shown only when the maker is this session itself, or the maker's end is proven
+    by the existing liveness judgment; a maker still live, or whose end is merely
+    unknown, keeps the record theirs. A record naming no maker, or a maker not
+    positively of this repository, is never filtered here."""
+    maker = _obligation_maker(row)
+    if maker is None:
+        return False
+    maker_harness, maker_sid, maker_cwd = maker
+    if maker_sid == session_id:
+        return False
+    if _same_repository(maker_cwd, holder_key, holder_label, memory, holder_git) is not True:
+        return False
+    return _session_liveness(maker_harness, maker_sid, observation=observation) != "ended"
+
+
 def _open_work(harness: str, session_id: str, observation=None,
                launchers=()) -> tuple[list[str], list[str]]:
     """``(open work, awaiting the user)`` headlines for the holder's repository from the
@@ -746,6 +798,12 @@ def _open_work(harness: str, session_id: str, observation=None,
         if _same_repository(origin, holder_key, holder_label, memory, holder_git) is False:
             continue
         if _foreign_named_session(row, holder_key, holder_label, memory, holder_git):
+            continue
+        # Another living steward's own obligation is theirs to assign, not this
+        # check's: offering it here lets two stewards take the same promise.
+        if str(row.get("type") or "").casefold() in ("unresolved-obligation", "obligation") \
+                and _other_stewards_obligation(row, harness, session_id, observation,
+                                               holder_key, holder_label, memory, holder_git):
             continue
         open_rows.append((row, headline))
     # Work handed to a route whose worker runs now is the route's, not this session's to do:
