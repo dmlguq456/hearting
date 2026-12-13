@@ -1612,7 +1612,10 @@ def blocked_owner_followup(row: ChildRow | None, *, jobs, agent_home=ROOT, ignor
 
 
 # Current body first. The remaining variants are only for exact delivery matching.
-COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_answer": True})
+# ``legacy_refusal_tail`` reproduces the body main delivered before the refused-review tail
+# changed: the provider line is present, but the tail is the pre-refusal wording.
+COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_answer": True},
+                             {"legacy_refusal_tail": True})
 
 
 def completion_match_followups(receipt: dict, *, jobs: str, current: str | None = None) -> tuple[str, ...]:
@@ -1624,7 +1627,7 @@ def completion_match_followups(receipt: dict, *, jobs: str, current: str | None 
 
 
 def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failure: bool = True,
-                             ignore_answer: bool = False) -> str:
+                             ignore_answer: bool = False, legacy_refusal_tail: bool = False) -> str:
     if not include_provider_failure:
         return _completion_work_followup(receipt, jobs=jobs, legacy=True)  # exact shipped body for replay matching
     lines = []
@@ -1640,11 +1643,12 @@ def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failu
                 lines.append(blocker)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)
-    lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer))
+    lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer, refused=refused,
+                                           legacy_refusal_tail=legacy_refusal_tail))
     return "\n".join(lines)
 
 
-def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False, ignore_answer: bool = False) -> str:
+def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False, ignore_answer: bool = False, refused: bool = False, legacy_refusal_tail: bool = False) -> str:
     if settled_parent_close(receipt.get("children")):
         return ("Parent-requested close has settled. No harvest, next-stage launch, "
                 "route restart, or manual finalization is required.")
@@ -1717,7 +1721,8 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
         remaining = [child for child in receipt["children"]
                      if work_commands.get(child["attempt_id"]) not in blocked_notes]
         return "\n".join(blocked_notes.values()) + ("\n" + _completion_work_followup(
-            {**receipt, "children": remaining}, jobs=jobs, ignore_answer=ignore_answer) if remaining else "")
+            {**receipt, "children": remaining}, jobs=jobs, ignore_answer=ignore_answer, refused=refused,
+            legacy_refusal_tail=legacy_refusal_tail) if remaining else "")
     gap_starts = _group_gap_starts(receipt, jobs)
     commands = list(dict.fromkeys(work_commands.get(child["attempt_id"]) or gap_starts.get(child["attempt_id"]) or
                 completion_harvest_command(child["attempt_id"], child["required_action"],
@@ -1739,7 +1744,11 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
                 + "Continue the existing work with its exact handle:\n"
                 + "\n".join(dict.fromkeys(command for command in commands if command))
                 + "\nThis reuses registered attempts and the shared outcome/cleanup controller. "
-                  "No replacement launch or manual workflow/cycle finalization is implied.")
+                + ("The handle runs this review once more on this route without the refused harness and model, "
+                   "or its receipt says why not and what to run (for a route pinned to that harness, how to move "
+                   "the pin). No manual workflow/cycle finalization is implied."
+                   if refused and not legacy_refusal_tail else
+                   "No replacement launch or manual workflow/cycle finalization is implied."))
     if work_commands:
         text = "\n".join(dict.fromkeys(command for command in commands if command))
         return ("\n".join(parked_notes) + ("\n" if parked_notes else "")
