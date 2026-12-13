@@ -138,7 +138,7 @@ class PeerReadContext:
                 # re-reading the whole registry for the snapshot's sake.
                 # Writer-protocol assertion (R2): append or atomic replace only;
                 # a same-inode rewrite of the prefix is outside that contract.
-                from dispatch_registry_cache import RegistrySnapshot, _stat_signature
+                import dispatch_registry_cache as registry_cache
 
                 try:
                     candidate = self.registry_view(jobs, append_only=True)
@@ -147,18 +147,21 @@ class PeerReadContext:
                 if candidate is not None:
                     # Re-verify the generation just before promoting the view:
                     # an atomic replace or shrink since the view was built
-                    # must re-observe, never serve the old generation. The
-                    # eligibility mirror matches _observe_generation's own
+                    # must re-observe, never serve the old generation. Only a
+                    # view whose descriptor is still open can vouch for it: the
+                    # open descriptor pins the inode, so an equal path/fd stat
+                    # cannot be a reused inode with coarse timestamps (R2
+                    # review); a view the cache already closed re-observes.
+                    # The eligibility mirror matches _observe_generation's own
                     # condition for trusting view.lines as the exact text.
-                    try:
-                        same_generation = _stat_signature(jobs.stat()) == tuple(candidate.signature)
-                    except OSError:
-                        same_generation = False
+                    with registry_cache._LOCK:
+                        same_generation = candidate._fd >= 0 and registry_cache._path_matches_fd(
+                            jobs, candidate.resolved_path, tuple(candidate.signature), candidate._fd)
                     if (same_generation and candidate._prefix_reuse_eligible
                             and not candidate.has_invalid_utf8):
                         view = candidate
             if view is not None:
-                self._registry_snapshots[key] = RegistrySnapshot(
+                self._registry_snapshots[key] = registry_cache.RegistrySnapshot(
                     path_identity=str(jobs.absolute()), resolved_path=view.resolved_path,
                     signature=tuple(view.signature), view=view, _pinned=[view, None],
                     complete=not view.completeness_reason,

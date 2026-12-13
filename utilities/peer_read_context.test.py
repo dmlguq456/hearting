@@ -87,6 +87,22 @@ class PeerReadContextTest(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(record.status, "done")
 
+    def test_append_only_snapshot_reobserves_when_view_fd_was_closed(self):
+        # R2 re-review: once the cache closed the pass's view descriptor, an
+        # atomic replace may reuse its inode and coarse timestamps may repeat
+        # size/mtime/ctime; that view must not become the complete snapshot.
+        self.jobs.write_text(row("att-a", "open", slug="old") + "\n")
+        context = PeerReadContext(registry_append_only=True)
+        view = context.registry_view(self.jobs, append_only=True)
+        self.assertEqual(view.record_count, 1)
+        stale_signature = tuple(view.signature)
+        CACHE._close_view_fd(view)
+        self.jobs.write_text(row("att-a", "open", slug="new") + "\n")
+        with mock.patch.object(CACHE, "_stat_signature", return_value=stale_signature):
+            snap = context.registry_snapshot(self.jobs)
+        self.assertIsNot(snap.view, view)
+        self.assertEqual(snap.lines, tuple(self.jobs.read_text().splitlines()))
+
     def test_append_only_snapshot_falls_back_for_noncanonical_line_separators(self):
         # R2 review: with CR/FF line boundaries the full snapshot keeps the
         # plain splitlines() text; the append-only view path must not serve
