@@ -1227,6 +1227,37 @@ class WorkStartTest(unittest.TestCase):
         self.assertNotIn('retry_when',result)
         self.assertEqual(len(self.calls),launches)
 
+    def test_replacement_wait_line_says_the_reason_and_counts_uncommitted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture",
+                            "-c", "user.email=f@example.invalid", "commit", "-q",
+                            "--allow-empty", "-m", "fixture"], check=True)
+            route_file = Path(directory) / "route.json"
+            route_file.write_text(json.dumps({"cwd": str(repo)}))
+            admission = {"reason": "owner-launch-not-started", "launch_reason": "admission-busy",
+                         "record": {"route_file": str(route_file)}}
+            line = W._replacement_wait_line(admission, route_file)
+            self.assertIn("admission lock stayed busy", line)
+            self.assertIn("0 uncommitted", line)
+            (repo / "dirty.txt").write_text("x")
+            (repo / "staged.txt").write_text("y")
+            subprocess.run(["git", "-C", str(repo), "add", "staged.txt"], check=True)
+            line = W._replacement_wait_line(admission, route_file)
+            self.assertIn("2 uncommitted", line)
+            handover = {"reason": "handover-unreadable", "record": {"route_file": str(route_file)}}
+            line = W._replacement_wait_line(handover, route_file)
+            self.assertIn("seat lineage could not be read", line)
+            self.assertIn("2 uncommitted", line)
+            missing = {"reason": "handover-unreadable",
+                       "record": {"route_file": str(Path(directory) / "missing-route.json")}}
+            line = W._replacement_wait_line(missing, Path(directory) / "missing-route.json")
+            self.assertIn("seat lineage could not be read", line)
+            self.assertNotIn("uncommitted", line)
+            self.assertIsNone(W._replacement_wait_line(
+                {"reason": "replacement-process-live"}, route_file))
+
     # -- an owner its launcher closed before spawning: nothing ran, so say "start again later" ----
     def _never_started_meta(self, aid):
         return {"attempt_id": aid, "parent_sid": "parent", "worker_type": "owner", "dispatch_depth": "1",
