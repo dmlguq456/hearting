@@ -1869,6 +1869,73 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(world.actions(), [])
         self.assertIn("reason=bound-registered-work-pending", line)
 
+    def host_retire(self, world, answer):
+        """Retire with a shell seat whose host answers `retire-keys` with `answer`."""
+        import session_shell
+        calls = []
+
+        def control(binding, operation, **fields):
+            calls.append((operation, fields))
+            if operation == "status":
+                return {"ok": True, "state": "idle", "empty": True, "focused": False, "epoch": 7}
+            if operation == "retire-keys":
+                if answer.get("ok"):
+                    world.sent = True
+                return dict(answer)
+            return {"ok": False, "reason": "unknown-operation", "not_started": True}
+
+        def screen_reason(binding, seen=None):
+            if seen is not None:
+                seen["epoch"] = 7
+            return (peer_steward._screen_lines(world.screen), "")
+
+        seat = {"socket": "/nonexistent.sock", "harness": world.harness, "sid": world.sid}
+        with mock.patch.object(peer_steward, "_retire_seat", return_value=seat), \
+             mock.patch.object(session_shell, "native_screen_reason", side_effect=screen_reason), \
+             mock.patch.object(session_shell, "control", side_effect=control):
+            rc, line = self.retire(world)
+        return rc, line, calls
+
+    def test_retire_first_key_goes_through_the_hosts_atomic_check_and_send(self):
+        world = _RetireWorld()
+        rc, line, calls = self.host_retire(world, {"ok": True, "sent": 1})
+        self.assertEqual(rc, 0, line)
+        self.assertIn("reason=normal-exit", line)
+        self.assertEqual([a for a in world.actions() if a[2] in ("send-text", "send-keys")], [])
+        sent = [fields for operation, fields in calls if operation == "retire-keys"]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["keys"], [{"op": "send-keys", "value": "ctrl+d"}])
+        self.assertEqual(sent[0]["epoch"], 7)
+        self.assertTrue(sent[0]["ref"].startswith("retire:"))
+
+    def test_retire_first_key_host_refusal_sends_nothing_and_stays_pending(self):
+        # Input arrived at the host after the last backend look: the host's own
+        # check refuses, no key leaves through the pane either.
+        world = _RetireWorld()
+        answer = {"ok": False, "reason": "not-idle-empty", "refused": "not-empty", "not_started": True}
+        rc, line, _calls = self.host_retire(world, answer)
+        self.assertEqual(rc, 0, line)
+        self.assertIn("reason=draft-unknown", line)
+        self.assertIn("pending=true", line)
+        self.assertEqual(world.actions(), [])
+
+    def test_retire_first_key_unknown_send_does_not_fall_back(self):
+        world = _RetireWorld()
+        rc, line, _calls = self.host_retire(world, {"ok": False, "reason": "control-unavailable", "not_started": False})
+        self.assertEqual(rc, 0, line)
+        self.assertIn("reason=exit-send-unknown", line)
+        self.assertIn("pending=true", line)
+        self.assertEqual(world.actions(), [])
+
+    def test_retire_first_key_falls_back_when_the_host_has_no_such_op(self):
+        # An older host answers unsupported-operation: the pane send carries the key.
+        world = _RetireWorld()
+        answer = {"ok": False, "reason": "unsupported-operation", "not_started": True}
+        rc, line, _calls = self.host_retire(world, answer)
+        self.assertEqual(rc, 0, line)
+        self.assertIn("reason=normal-exit", line)
+        self.assertEqual(world.actions()[0], ["herdr", "pane", "send-keys", "w1:pOld", "ctrl+d"])
+
     def test_retire_uses_bounded_agent_wait_and_one_final_process_observation(self):
         world = _RetireWorld(harness="opencode", status="idle", exits=False)
         with mock.patch.object(peer_steward, "_OPENCODE_RETIRE_SECONDS", 0.01):
