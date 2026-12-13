@@ -30,6 +30,7 @@ for _path in (str(ROOT / "tools"), str(ROOT / "utilities")):
 
 from fleet import session_panel  # noqa: E402
 from fleet.collectors import herdr, steward as collector  # noqa: E402
+import session_notice  # noqa: E402
 import session_shell  # noqa: E402
 
 HOST = ROOT / "utilities/session-shell/host.cjs"
@@ -93,7 +94,7 @@ class Relation:
 
     def __init__(self, steward, held, open_, refuse=(), fail=(), role=True, off=True):
         self.steward, self.held, self.open, self.refuse, self.calls = steward, set(held), list(open_), set(refuse), []
-        self.fail, self.role, self.off, self.notices = set(fail), role, off, []
+        self.fail, self.role, self.off, self.notices, self.told, self.keys = set(fail), role, off, [], [], set()
         harnesses = {A: "claude", B: "opencode", C: "codex", D: "claude"}
         self.key = {sid: (harnesses[sid], sid) for sid in harnesses}
         relation = self
@@ -148,8 +149,17 @@ class Relation:
         keys = [self.key[s] for s in dict.fromkeys([*self.open, *sorted(self.held)])]
         return {"steward": self.steward, "rows": [{"harness": h, "sid": s, "tag": s[-2:], "held": s in self.held} for h, s in keys]}
 
+    def notify(self, harness, sid, *, key, subject, text, required_action="read-notice", **_rest):
+        """`session_notice.notify` (a steward's Hearting notice, 12-11), recorded: ``told`` gets ``(harness:sid, text, action,
+        subject)``, each under its own key."""
+        assert key.startswith("steward-panel:%s:%s:" % (harness, sid)) and key not in self.keys, key
+        self.keys.add(key)
+        self.told.append(("%s:%s" % (harness, sid), text, required_action, subject))
+        return {"delivery_id": "delivery-" + "0" * 64}
+
     def save(self, request, harness="claude"):
         with mock.patch.dict(sys.modules, {"hearting_shell_peer_steward": self.module}), \
+                mock.patch.object(session_notice, "notify", self.notify), \
                 mock.patch.object(session_panel, "steward_choices", self.choices):
             answer = session_shell._panel_steward({"harness": harness, "sid": ME}, request)
         return answer
@@ -533,7 +543,10 @@ run(async()=>{
             self.assertEqual([(r["sid"], r["ok"], r["reason"], r.get("why"), r.get("from")) for r in answer["results"]], [
                 (B, True, "", "took-over", [{"harness": "claude", "sid": D, "tag": D[-2:]}]),
                 (C, False, "newer", "newer", [{"harness": "claude", "sid": A, "tag": A[-2:]}])], kept)
-            told = {target: body for target, body, *_rest in relation.notices}
+            # (12-11: the stewards, this one and D, by a Hearting notice; [B] by its steward)
+            told = {target: body for target, body, *_rest in relation.notices + relation.told}
+            self.assertEqual(([target for target, *_rest in relation.notices], sorted(target for target, *_rest in relation.told)),
+                             (["opencode:" + B], sorted(["claude:" + ME, "claude:" + D])), kept)
             self.assertEqual(sorted(told), sorted(["claude:" + ME, "opencode:" + B, "claude:" + D]), kept)   # nothing to [C]
             self.assertIn(B, told["claude:" + ME])
             self.assertNotIn(C, told["claude:" + ME])

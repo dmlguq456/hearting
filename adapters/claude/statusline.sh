@@ -127,7 +127,7 @@ print("S_CTX=" + shlex.quote(str(cpct)))
 
 # Shared local observation: no Git, cwd resolution or legacy census in render.
 git_repo=unknown; git_branch=unknown; git_operation=unknown
-git_merged=unknown; git_branch_done=unknown; git_extra_worktrees=unknown
+git_merged=unknown; git_branch_done=unknown; git_default_branch=unknown; git_extra_worktrees=unknown
 git_project_auto_compact_disabled=unknown; git_observation=unknown; git_observed_label='?'; git_jobs=''
 git_helper="$AGENT_HOME/tools/fleet/gitinfo.py"
 [ -f "$git_helper" ] || git_helper="$(dirname "${BASH_SOURCE[0]}")/../../tools/fleet/gitinfo.py"
@@ -140,7 +140,12 @@ case "$git_operation" in
   unknown) gflag='⚠️?' ;;
 esac
 if [ "$git_operation" = none ]; then
-  if [ "$git_merged" = 1 ] || [ "$git_branch_done" = 1 ]; then gflag='💀merged'; fi
+  if [ "$git_merged" = 1 ] || [ "$git_branch_done" = 1 ]; then
+    # The word carries its meaning in one line, as the shared line writes it
+    # (session_line._merged_flag): this folder's branch is already in the default branch.
+    mbranch="$git_default_branch"; case "$mbranch" in ''|unknown) mbranch=main ;; esac
+    gflag="💀merged · 이미 ${mbranch}에 들어감"
+  fi
 fi
 
 # F-87/F-99 shared session handle projection; unavailable helpers are deliberately silent.
@@ -426,7 +431,7 @@ dir=$(basename "$S_CWD")
 # shell blanks it only while its visible panel paints the fields) and the display facts kept.
 line_helper="$AGENT_HOME/tools/fleet/session_line.py"
 [ -f "$line_helper" ] || line_helper="$(dirname "${BASH_SOURCE[0]}")/../../tools/fleet/session_line.py"
-export S_SESSION_DISPLAY git_repo git_branch git_operation git_merged git_branch_done
+export S_SESSION_DISPLAY git_repo git_branch git_operation git_merged git_branch_done git_default_branch
 export git_extra_worktrees git_ahead git_behind git_dirty git_observation git_observed_label git_jobs
 common_line=""
 if [ -f "$line_helper" ] && [ -n "${HEARTING_SHELL_SOCKET:-}" ]; then

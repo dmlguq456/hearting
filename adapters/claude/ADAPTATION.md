@@ -341,7 +341,8 @@ Registered: each question of the call (text, choices, a label ending `(권장)`/
 the recommendation, secrecy) becomes this session's Hearting question, or is the same question
 already open, whatever else the session waits on; the new ones are written at once and the
 native call is refused with one short line (the ids in the call's order, "end your turn"). A
-`multiSelect` or `preview` question is written as a text question listing its options. Pass:
+`multiSelect` question keeps its choices as one where several may be chosen (`multi`, 12-11); a
+`preview` question is written as a text question listing its options. Pass:
 registration failed before any write (a question it cannot carry, no seat, a failed write, the
 5 s budget inside the hook's 10 s) and no same question was read for any of them; the whole
 native call runs with the decision marker above (a marker that cannot be written does not hold

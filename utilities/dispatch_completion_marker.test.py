@@ -3804,6 +3804,164 @@ class CompletionMarkerTest(unittest.TestCase):
             # Registered and started, the set keeps its id: asking again changes nothing.
             self.assertEqual(SUBDIV.current_slice_chain_id(*args, self.jobs), second_chain)
 
+    # A detached worker whose post-exit watcher ended before its receipt ---------
+    # (11-27: a PASS that never got its marker sat open for hours under a person's
+    # Claude session; its readiness wait only read the row. The `complete` call is the
+    # watcher's own, so a stage row here stands for a unit route's leg as well.)
+    LOST_WATCHER_SID = "sess-lost-watcher"
+
+    def lost_watcher_attempt(self, attempt_id, *, watcher=None):
+        """One open detached `plan` attempt that ended with a PASS naming its report.
+
+        Its leader has exited. ``watcher`` is the recorded post-exit watcher's pid; by
+        default a process that has already ended, as the 11-27 one had."""
+        route = self.compile_route()
+        route_path = self.write_route(route)
+        report = self.artifact / f"{attempt_id}-report.md"
+        report.write_text("plan body\n", encoding="utf-8")
+        log = self.base / f"{attempt_id}.claude.jsonl"
+        log.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                   "result": f"artifact: {report}\nverdict: PASS\nblocker: none"}) + "\n",
+                       encoding="utf-8")
+        leader = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                  stdin=subprocess.PIPE, start_new_session=True)
+        identity = D.process_launch_identity(leader.pid)
+        leader.communicate(input=b"", timeout=10)
+        if watcher is None:
+            ended = subprocess.Popen([sys.executable, "-c", "pass"])
+            ended.wait(timeout=10)
+            watcher = ended.pid
+        fields = {**identity, "launch_lifecycle": "detached", "reap_watch": "post-exit",
+                  "reap_watch_pid": str(watcher), "route_file": str(route_path),
+                  "log_file": str(log), "artifact_root": str(self.artifact), "harness": "claude",
+                  "worker_type": "stage", "parent_completion_delivery": "claude-parent-runtime",
+                  "parent_sid": self.LOST_WATCHER_SID, "parent_attempt_id": "att-lost-watcher-parent"}
+        self.write_row("open", "plan-worker", attempt_id, ",".join(f"{k}={v}" for k, v in fields.items()))
+        return route
+
+    def readiness(self):
+        spec = importlib.util.spec_from_file_location(
+            "dispatch_attempt_ready_lost_watcher", ROOT / "utilities/dispatch-attempt-ready.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def deliveries(self):
+        import dispatch_pending_delivery as P
+        return sorted(P.record_directory(self.base, self.LOST_WATCHER_SID).glob("delivery-*.json"))
+
+    def test_readiness_takes_the_step_of_a_lost_reap_watcher(self):
+        route = self.lost_watcher_attempt("att-lost-watcher")
+        ready = self.readiness()
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            receipt = ready.classify_selection(
+                self.jobs, ready.selected_rows(self.jobs, attempt_id="att-lost-watcher"))
+        status, meta = self.read_row("att-lost-watcher")
+        self.assertEqual((status, meta.get("note")), ("done", "completed-marker"), receipt)
+        self.assertEqual(receipt["state"], "ready", receipt)
+        directory = self.stable_dispatch / "completion" / route["route_id"]
+        self.assertEqual(json.loads((directory / "plan.json").read_text())["attempt_id"], "att-lost-watcher")
+        self.assertEqual(len(self.deliveries()), 1)
+
+    def test_readiness_leaves_a_row_whose_watcher_still_runs_unwritten(self):
+        watcher = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(watcher.wait, 5)
+        self.addCleanup(watcher.kill)
+        route = self.lost_watcher_attempt("att-live-watcher", watcher=watcher.pid)
+        before = self.jobs.read_bytes()
+        ready = self.readiness()
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            receipt = ready.classify_selection(
+                self.jobs, ready.selected_rows(self.jobs, attempt_id="att-live-watcher"))
+        self.assertEqual(receipt["state"], "pending", receipt)
+        self.assertEqual(self.jobs.read_bytes(), before)
+        self.assertFalse((self.stable_dispatch / "completion" / route["route_id"]).exists())
+        self.assertEqual(self.deliveries(), [])
+
+    def test_readiness_callers_at_once_publish_one_marker_and_one_delivery(self):
+        """Two sessions' wake hooks and the steward ask about the same finished row at once.
+
+        Both in-process callers are held at the completion command until each has reached
+        it, so two `complete` runs really overlap; a third caller is the hook's own process.
+        The node completion lock and the registry lock serialize them, the pending-delivery
+        record is created exclusively, and only one close edge exists."""
+        import threading
+        from peer_read_context import PeerReadContext
+        from runtime_observation import ObservationContext
+        route = self.lost_watcher_attempt("att-lost-watcher-race")
+        ready = self.readiness()
+        join = ready.JOIN
+        real_run = join.run_route_completion
+        meeting = threading.Barrier(2, timeout=60)
+        entered = []
+
+        def held_run(command, **kwargs):
+            entered.append(threading.current_thread().name)
+            meeting.wait()
+            return real_run(command, **kwargs)
+
+        receipts = {}
+
+        def hook():   # the hook's in-process read, as `dispatch-attempt-ready.py` makes it
+            receipts["hook"] = ready.classify_selection(
+                self.jobs, ready.selected_rows(self.jobs, attempt_id="att-lost-watcher-race"))
+
+        def steward():   # `peer-steward.py` `_reconcile_readiness_observations`
+            rows = ready.selected_rows(self.jobs, attempt_id="att-lost-watcher-race",
+                                       read_context=PeerReadContext(registry_append_only=True),
+                                       append_only=True)
+            receipts["steward"] = ready.classify_selection(
+                self.jobs, rows, settle=False, observation_context=ObservationContext(),
+                registry_append_only=True)
+
+        environment = self.base_env()
+        with mock.patch.dict(os.environ, environment, clear=True), \
+                mock.patch.object(join, "run_route_completion", side_effect=held_run):
+            other_session = subprocess.Popen(
+                [sys.executable, str(ROOT / "utilities/dispatch-attempt-ready.py"), "--jobs", str(self.jobs),
+                 "--attempt-id", "att-lost-watcher-race"],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment)
+            threads = [threading.Thread(target=target, name=target.__name__) for target in (hook, steward)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=120)
+            out, err = other_session.communicate(timeout=120)
+        self.assertEqual(sorted(entered[:2]), ["hook", "steward"], entered)
+        self.assertEqual({name: receipt["state"] for name, receipt in receipts.items()},
+                         {"hook": "ready", "steward": "ready"}, receipts)
+        self.assertEqual(other_session.returncode, 0, out + err)
+        rows = [line for line in self.jobs.read_text(encoding="utf-8").splitlines()
+                if "attempt_id=att-lost-watcher-race," in line]
+        self.assertEqual(len(rows), 1, rows)
+        status, meta = self.read_row("att-lost-watcher-race")
+        self.assertEqual((status, meta.get("note")), ("done", "completed-marker"))
+        directory = self.stable_dispatch / "completion" / route["route_id"]
+        self.assertTrue((directory / "plan.1.json").is_file())
+        self.assertFalse((directory / "plan.2.json").exists())
+        self.assertEqual(json.loads((directory / "plan.json").read_text())["attempt_id"], "att-lost-watcher-race")
+        self.assertEqual(len(self.deliveries()), 1)
+
+    def test_the_claude_wake_hook_wakes_its_session_for_a_lost_watchers_pass(self):
+        """The hook's command-line readiness wait (the steward-projected wait reads the same
+        `classify_selection` answer) ends `ready` instead of waiting out its six hours."""
+        self.lost_watcher_attempt("att-lost-watcher-wake")
+        spec = importlib.util.spec_from_file_location("dispatch_owner_rewake_lost_watcher",
+                                                      ROOT / "hooks/dispatch-owner-rewake.py")
+        rewake = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = rewake
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(rewake)
+        launch = rewake.Launch(attempt_id="att-lost-watcher-wake", jobs=self.jobs,
+                               session_id=self.LOST_WATCHER_SID)
+        environment = {**self.base_env(), "AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS": "1"}
+        with mock.patch.dict(os.environ, environment, clear=True):
+            outcome = rewake.wait_for_attempt(launch, ROOT / "utilities/dispatch-attempt-ready.py",
+                                              deadline=time.monotonic() + 30)
+        self.assertEqual(outcome, ("ready", "terminal-quiescent"))
+        self.assertEqual(self.read_row("att-lost-watcher-wake")[1].get("note"), "completed-marker")
+        self.assertEqual(len(self.deliveries()), 1)
+
 
 class RevisionConsumerProofTest(unittest.TestCase):
     def setUp(self):

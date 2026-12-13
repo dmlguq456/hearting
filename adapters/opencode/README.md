@@ -390,7 +390,7 @@ The portable policy assigns `balanced-deep` to quick one-shot conduction and `de
 every standard+ owner. OpenCode preserves those sealed labels, but its current
 runtime realization maps both to the configured balanced-deep tier and reports that
 reduced granularity explicitly. A route can choose another OpenCode model once with
-`compose --pin <owner|frame|worker>=opencode:<provider/model>[@<variant>]`; the
+`compose --pin <owner|frame|worker|review>=opencode:<provider/model>[@<variant>]`; the
 wrapper then reports `model_source=pin`.
 
 Non-route role compatibility overrides remain explicit and config-derived:

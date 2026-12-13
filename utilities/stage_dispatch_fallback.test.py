@@ -914,24 +914,25 @@ class FallbackTest(unittest.TestCase):
    self.assertEqual(saved["last_direct_failure"],"predecessor-process-draining:exit-78")
 
  def test_actual_git_guard_refusal_reaches_receipt_and_ledger_without_inline(self):
-  path=self.route(same_status='supported')
-  (self.repo/'.git/CHERRY_PICK_HEAD').write_text('0'*40+'\n')
-  result=self.run_chain(path)
-  self.assertEqual(result.returncode,65,result.stdout+result.stderr)
-  self.assertIn('reason=unsafe-git-operation\n',result.stdout)
-  self.assertIn('detail=cherry-pick\n',result.stdout)
-  self.assertIn('child_spawned=0\n',result.stdout)
-  self.assertNotIn('selected_hop=inline',result.stdout)
-  self.assertIn('"attempted":true',result.stdout)
-  self.assertIn('"reason":"unsafe-git-operation"',result.stdout)
-  ledger=self.art.parent/'degradations'/json.loads(path.read_text())['route_id']
-  rows=[json.loads(line) for line in Path(str(ledger)+'.jsonl').read_text().splitlines()]
-  failure=next(row for row in rows if row.get('writer')=='stage-dispatch-fallback.py'
-               and row.get('reason')=='unsafe-git-operation')
-  self.assertEqual(failure['kind'],'leg-failure')
-  self.assertEqual(failure['detail'],'cherry-pick')
-  self.assertEqual(failure['candidate_outcomes'][0]['reason'],'unsafe-git-operation')
-  self.assertEqual(failure['candidate_outcomes'][0]['attempted'],True)
+  with self.dispatch_env():
+   path=self.route(same_status='supported')
+   (self.repo/'.git/CHERRY_PICK_HEAD').write_text('0'*40+'\n')
+   result=self.run_chain(path)
+   self.assertEqual(result.returncode,65,result.stdout+result.stderr)
+   self.assertIn('reason=unsafe-git-operation\n',result.stdout)
+   self.assertIn('detail=cherry-pick\n',result.stdout)
+   self.assertIn('child_spawned=0\n',result.stdout)
+   self.assertNotIn('selected_hop=inline',result.stdout)
+   self.assertIn('"attempted":true',result.stdout)
+   self.assertIn('"reason":"unsafe-git-operation"',result.stdout)
+   ledger=self.art.parent/'degradations'/json.loads(path.read_text())['route_id']
+   rows=[json.loads(line) for line in Path(str(ledger)+'.jsonl').read_text().splitlines()]
+   failure=next(row for row in rows if row.get('writer')=='stage-dispatch-fallback.py'
+                and row.get('reason')=='unsafe-git-operation')
+   self.assertEqual(failure['kind'],'leg-failure')
+   self.assertEqual(failure['detail'],'cherry-pick')
+   self.assertEqual(failure['candidate_outcomes'][0]['reason'],'unsafe-git-operation')
+   self.assertEqual(failure['candidate_outcomes'][0]['attempted'],True)
 
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory(); base=Path(self.tmp.name); self.repo=base/"repo"; self.repo.mkdir()
@@ -5304,6 +5305,14 @@ class D5FallbackSelectionTest(unittest.TestCase):
      else:self.assertFalse(codex.get("_allocation_skip"))
      self.assertEqual(next(r["child_harness"] for r in rows if not r.get("_allocation_skip")),"codex" if pinned else "claude")
      if context and not disabled:self.assertEqual(context["capacity"]["codex"],0.0)
+
+ def test_review_pin_bounds_only_review_fallback(self):
+  route={"selection_pins":{"worker":{"harness":"claude"},"review":{"harness":"codex"}}}
+  hops=[{"fallback_hop":"cross-harness-headless","candidates":[{"child_harness":"claude"},{"child_harness":"codex"}]}]
+  for kind,expected in (("review-worker","codex"),("pipeline-stage","claude")):
+   result=F.apply_worker_pin(route,hops,None,{"kind":kind})
+   rows=result[0]["candidates"]
+   self.assertEqual([row["child_harness"] for row in rows if not row.get("_worker_pin_skip")],[expected])
 
  def test_disabled_admitted_pin_survives_ordering_and_wrapper_recheck(self):
   parent={"parent_harness":"claude","parent_transport":"headless","parent_sandbox":"adapter-default","launch_authority":"conductor"}

@@ -455,6 +455,22 @@ class RuntimeDisplayForms(DisplayFixture):
                            and r.get("delivery", {}).get("status") == "received"]
                 self.assertEqual(len(notices), 1)
 
+    def test_a_late_runtime_line_carries_no_delay_header_and_still_receives(self):
+        # A runtime display row delivered 20 minutes late keeps its bare `↳` line:
+        # a header in front would break the receiver gates, and nothing is fixed on it.
+        recipient = {"harness": "claude", "session_id": "runtime-late"}
+        line = "↳ 작업 끝: 설계 — 완료"
+        text, ref, _producer, shown = self.runtime_prompt(recipient, line)
+        self.assertEqual(shown, line)
+        with pm.pending_lock(ref):
+            pm._save_pending(dict(pm._read_pending(ref), created=time.time() - 20 * 60))
+        row = pm._read_pending(ref)
+        self.assertEqual(pm.pasted_text(row), line)
+        self.assertNotIn("delay_header", pm._fix_delay_header(row))
+        self.assertEqual(pm.expand_display_text(line, recipient), text)
+        self.assertEqual(pm.receive_peer_message(line, recipient), 0)
+        self.assertEqual(pm._read_pending(ref)["state"], "received")
+
     def test_two_unreceived_runtime_records_with_the_same_line_the_second_is_the_full_text(self):
         recipient = {"harness": "claude", "session_id": "runtime-same-line"}
         line = "↳ 질문에 답함: 네"
@@ -1033,6 +1049,21 @@ class SameVisibleText(DisplayFixture):
         self.assertIsNone((pm.parse_peer_trailer(stray, self.recipient) or {}).get("session_id"))
         self.assertEqual(pm._read_pending(ref2)["state"], "pending")
 
+    def test_a_produced_late_header_binds_the_display_record_it_names(self):
+        _text1, ref1, _row1, shown1 = self.seal(self.S1)
+        self.assertEqual(pm.pasted_text(pm._read_pending(ref1)), shown1)  # fresh: unchanged
+        with pm.pending_lock(ref1):
+            pm._save_pending(dict(pm._read_pending(ref1), created=time.time() - 20 * 60))
+        rendered = pm.pasted_text(pm._read_pending(ref1))
+        head, sep, body = rendered.partition("\n")
+        self.assertTrue(sep)
+        self.assertEqual(body, shown1)
+        self.assertTrue(head.startswith("[지연 전달 — 원래 보낸 시각 "), head)
+        self.assertIn("약 20분 지연", head)
+        self.assertTrue(head.endswith("(ref %s)" % ref1[:8]), head)
+        self.assertEqual(pm.expand_display_text(rendered, self.recipient), _text1)
+        self.arrive(rendered, ref1, self.S1)
+
     def test_crlf_and_collapsed_blank_lines_are_not_bound_as_the_old_form_does_not(self):
         body = "첫 줄\n\n셋째 줄"
         text, ref, row, shown = self.seal(self.S1, body=body)
@@ -1090,6 +1121,41 @@ class CodexQueueResend(DisplayFixture):
                 mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value="unused"):
             pm._deliver_pending_codex_row(ref, timeout=1, start_interrupted=False)
         self.assertEqual(send.call_args.kwargs["message"], visible)
+
+    def test_a_retry_after_the_minute_boundary_resends_the_fixed_header_text(self):
+        # The header is fixed on the row at the first send: a retry after the minute
+        # boundary (when a recomputed "약 N분" would differ) sends the same text, so
+        # the Codex queue's pending/history comparisons keep matching.
+        import codex_queue_delivery
+        import codex_queue_dispatch
+        recipient = {"harness": "codex", "session_id": "queue-late-retry"}
+        pm.note_display_ready(recipient)
+        sender = {"harness": "claude", "session_id": "0100000a-0000-7000-8000-0000000000b2"}
+        _text, ref = pm.prepare_peer_message("큐 늦은 재시도", sender, recipient, defer=True)
+        with pm.pending_lock(ref):
+            pm._save_pending(dict(pm._read_pending(ref), created=time.time() - 9600))
+        self.assertNotIn("delay_header", pm._read_pending(ref))
+        with mock.patch.object(codex_queue_delivery, "send_at_least_once",
+                               side_effect=OSError("queue down")) as send, \
+                mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value="unused"):
+            outcome = pm._deliver_pending_codex_row(ref, timeout=1, start_interrupted=False)
+        self.assertEqual(outcome["status"], "unverified")
+        first = send.call_args.kwargs["message"]
+        head, sep, _body = first.partition("\n")
+        self.assertTrue(sep and head.startswith("[지연 전달 — 원래 보낸 시각 "))
+        self.assertIn("약 2시간 40분 지연", head)
+        fixed_row = pm._read_pending(ref)
+        self.assertEqual(fixed_row["delay_header"], head + "\n")
+        self.assertEqual(fixed_row["state"], "pending")
+        # A minute later a recomputation would read differently; the stored header wins.
+        junk = "[지연 전달 — 원래 보낸 시각 2026-01-01 00:00, 약 2시간 41분 지연] (ref %s)\n" % ref[:8]
+        with mock.patch.object(pm, "_late_delivery_prefix", return_value=junk), \
+                mock.patch.object(codex_queue_delivery, "send_at_least_once",
+                                  return_value={"status": "queued", "queued_submission_id": "q1"}) as send, \
+                mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value="unused"):
+            outcome = pm._deliver_pending_codex_row(ref, timeout=1, start_interrupted=False)
+        self.assertEqual(outcome["status"], "queued")
+        self.assertEqual(send.call_args.kwargs["message"], first)
 
 
 class OldFormsStillWork(DisplayFixture):

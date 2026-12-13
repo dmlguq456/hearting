@@ -167,6 +167,13 @@ class PinParserTest(unittest.TestCase):
         self.assertEqual(pins["worker"], {"harness": "opencode", "model": None, "effort": None})
         self.assertEqual(pins["frame"], {"harness": "claude", "model": "fable", "effort": None})
 
+    def test_review_and_worker_pin_parse_separately(self):
+        pins = self.parse(["worker=claude", "review=codex"])
+        self.assertEqual(pins["worker"]["harness"], "claude")
+        self.assertEqual(pins["review"]["harness"], "codex")
+        with self.assertRaisesRegex(ValueError, "compose-pin-invalid"):
+            self.parse(["unknown=codex"])
+
     def test_model_may_contain_a_colon_and_the_effort_is_the_last_at(self):
         pin = self.parse(["worker=opencode:provider/model:tag@max"])["worker"]
         self.assertEqual((pin["model"], pin["effort"]), ("provider/model:tag", "max"))
@@ -220,6 +227,16 @@ def reseal(route):
 
 
 class ComposeSealTest(IsolatedCase):
+    def test_review_and_worker_pins_select_their_own_nodes(self):
+        self.config(ALL_ENABLED)
+        pins = R._parse_selection_pins(["worker=claude", "review=codex"])
+        route = self.compose(pins=pins, graph="execute,impl-review,test,report")
+        nodes = {node["id"]: node for node in route["nodes"]}
+        self.assertEqual(nodes["execute"]["harness_affinity"], "claude")
+        self.assertEqual(nodes["impl-review"]["harness_affinity"], "codex")
+        self.assertEqual(nodes["test"]["harness_affinity"], "claude")
+        self.assertEqual(route["selection_pins"]["review"]["harness"], "codex")
+
     def test_pinned_owner_is_probed_as_conductor_for_new_and_frame_inherited_routes(self):
         self.config(ALL_ENABLED)
         for harness in ("claude", "codex", "opencode"):
@@ -475,9 +492,20 @@ class RouteSelectionPinHelperTest(unittest.TestCase):
         with self.assertRaises(MP.ModelProfileError):
             MP.route_selection_pin("/nonexistent/route.json", worker_type="owner", adapter="claude")
 
+    def test_review_model_pin_precedes_worker_and_falls_back(self):
+        pins = {"worker": {"harness": "claude", "model": "worker-model"},
+                "review": {"harness": "codex", "model": "review-model"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write(tmp, pins)
+            self.assertEqual(MP.route_selection_pin(path, worker_type="review", adapter="codex")["model"], "review-model")
+            self.assertEqual(MP.route_selection_pin(path, worker_type="stage", adapter="claude")["model"], "worker-model")
+            del pins["review"]
+            path = self.write(tmp, pins)
+            self.assertEqual(MP.route_selection_pin(path, worker_type="review", adapter="claude")["model"], "worker-model")
+
     def test_targets(self):
         self.assertEqual([MP.pin_target(t) for t in ("frame", "owner", "stage", "review", None)],
-                         ["frame", "owner", "worker", "worker", "worker"])
+                         ["frame", "owner", "worker", "review", "worker"])
 
 
 def _wrapper(adapter):

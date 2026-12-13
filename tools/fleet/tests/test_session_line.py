@@ -339,7 +339,7 @@ class CommonSessionLineTest(unittest.TestCase):
 
     def test_the_git_ahead_and_behind_words_take_fleets_green_and_red(self):
         # Spec E9 rule 50: `↑N` (ahead) in Fleet's `lvl_g`, `↓N` (behind) in its `lvl_r`; the
-        # branch, `✓`, a warning, `💀merged` and the worktree count stay dim, on the side panel's
+        # branch, `✓`, a warning, `💀merged · 이미 main에 들어감` and the worktree count stay dim, on the side panel's
         # GIT row, the bottom layout's head and Claude's statusline alike. Only the color changes:
         # the words, their order and their cells stay.
         import re
@@ -358,8 +358,9 @@ class CommonSessionLineTest(unittest.TestCase):
                 ({"ahead": 1, "behind": 3, "operation": "merge"},
                  [("main", "dim"), (" ↑1", "lvl_g"), (" ↓3", "lvl_r"), (" ⚠️merge", "dim")],
                  [("(main ⚠️merge", "dim"), (" ↑1", "lvl_g"), (" ↓3", "lvl_r"), (" 🚧 12)", "dim")]),
-                ({"ahead": 0, "behind": 4, "merged": 1}, [("main", "dim"), (" ↓4", "lvl_r"), (" 💀merged", "dim")],
-                 [("(main 💀merged", "dim"), (" ↓4", "lvl_r"), (" 🚧 12)", "dim")]),
+                ({"ahead": 0, "behind": 4, "merged": 1},
+                 [("main", "dim"), (" ↓4", "lvl_r"), (" 💀merged · 이미 main에 들어감", "dim")],
+                 [("(main 💀merged · 이미 main에 들어감", "dim"), (" ↓4", "lvl_r"), (" 🚧 12)", "dim")]),
                 ({"ahead": 2, "behind": 0, "extra_worktrees": 0}, [("main", "dim"), (" ↑2", "lvl_g")],
                  [("(main", "dim"), (" ↑2", "lvl_g"), (")", "dim")])):
             other = {**values, "git": {**values["git"], **git}}
@@ -392,6 +393,45 @@ class CommonSessionLineTest(unittest.TestCase):
         self.assertIn("\x1b[0;2m ↑2", eight); self.assertIn("\x1b[0;2m ↓5", eight)
         for plain in (uncolored, eight):
             self.assertEqual(re.sub(r"\x1b\[[0-9;]*m", "", plain), re.sub(r"\x1b\[[0-9;]*m", "", painted))
+
+    def test_the_merged_word_says_it_is_already_in_the_default_branch(self):
+        # The person's ask (11-16 "git에 계속 merged 뜨는건 왜그런거야?" and 12-13, decided
+        # "권장대로"): the word itself carries its meaning in one line — the branch is
+        # already in the default branch — beside `💀merged`, on every surface that draws
+        # the Git words (the side panel's REPO row, the bottom layout's head and the
+        # common line), for `merged` and for `branch_done` alike. The judgement is
+        # unchanged; only the words grow. The shown default-branch name is the repo's
+        # own when the observation carries one, `main` otherwise.
+        from tools.fleet import session_panel
+        from tools.fleet.session_line import status_lines
+        base = {**self.sample(), "branch": "feature-x",
+                "git": {"repo": 1, "operation": "none", "extra_worktrees": 12, "ahead": 0, "behind": 0}}
+        for git in ({"merged": 1}, {"branch_done": 1}):
+            values = {**base, "git": {**base["git"], **git}}
+            words = "💀merged · 이미 main에 들어감"
+            self.assertEqual("".join(t for t, _k in session_panel.session_git_side(values)),
+                             "feature-x ✓ " + words)
+            self.assertEqual("".join(t for t, _k in session_panel.session_git(values)),
+                             "(feature-x " + words + " ✓ 🚧 12)")
+            self.assertIn("(feature-x " + words + " ✓ 🚧 12)",
+                          "".join(t for t, _k in line_segments(values, 240)))
+        # Not merged and not done: neither the skull nor the line stands.
+        plain = {**base, "git": {**base["git"], "merged": 0, "branch_done": 0}}
+        self.assertNotIn("💀", "".join(t for t, _k in session_panel.session_git(plain)))
+        self.assertNotIn("들어감", "".join(t for t, _k in line_segments(plain, 240)))
+        # The repo's own default branch names the line; an unusable one falls back to `main`.
+        named = {**base, "git": {**base["git"], "merged": 1, "default_branch": "develop"}}
+        self.assertIn("💀merged · 이미 develop에 들어감",
+                      "".join(t for t, _k in session_panel.session_git(named)))
+        for bad in ("", "bad name", 123):
+            other = {**base, "git": {**base["git"], "merged": 1, "default_branch": bad}}
+            self.assertIn("💀merged · 이미 main에 들어감",
+                          "".join(t for t, _k in session_panel.session_git(other)))
+        # Narrow: wrapped rows still fit their cells (the panel view cuts the same
+        # words from their end, so the skull keeps its place and the line gives way).
+        merged = {**base, "git": {**base["git"], "merged": 1}}
+        for row in status_lines(merged, 30, wrap_long=True):
+            self.assertLessEqual(sum(cell_width(t) for t, _k in row), 30)
 
     def test_fleets_own_git_suffix_keeps_its_bytes(self):
         # Spec E9 rule 50 (c): Fleet already paints `↑N` in `lvl_g` and `↓N` in `lvl_r`; its row stays as it was.
@@ -540,6 +580,9 @@ class CommonSessionLineTest(unittest.TestCase):
                 return re.sub(r"\x1b\[[0-9;]*m", "", done.stdout.splitlines()[0])
             base = {"repo": 1, "operation": "none", "extra_worktrees": 3}
             self.assertIn("demo/ (main ✓ 🚧 3)", line(branch="main", ahead=0, behind=0, **base))
+            # The merged flag carries its meaning in the same words as the shared line.
+            self.assertIn("demo/ (main 💀merged · 이미 main에 들어감 ✓ 🚧 3)",
+                          line(branch="main", ahead=0, behind=0, merged=1, **base))
             self.assertIn("demo/ (main ↑2 ↓1 🚧 3)", line(branch="main", ahead=2, behind=1, **base))
             self.assertIn("demo/ (main 🚧 3)", line(branch="main", **base))
             long = "fix/fleet-opencode-dup-sid-and-more-words"

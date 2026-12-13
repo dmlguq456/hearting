@@ -882,6 +882,62 @@ class F100cSenderAndStewardTest(unittest.TestCase):
         self.assertEqual(json.loads(peer_message.steward_marker_path("claude", "sid-b").read_text())
                          ["schema_version"], 2)
 
+    def _anchored_start_marker(self):
+        ts = "2026-09-06T00:00:00Z"
+        path = peer_message.steward_marker_path("claude", "sid-a")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schema_version": 2, "harness": "claude", "session_id": "sid-a",
+            "since": ts, "updated": ts, "generation": "gen-1",
+            "targets": {
+                "started-name": {"harness": "codex", "session_id": None, "name": "started-name",
+                                 "kind": "start", "source": "start", "pane": "w1:p1",
+                                 "server": "default", "start_process": [4242, "1000"], "ts": ts},
+                "other": {"harness": "claude", "session_id": "other", "name": "other",
+                          "kind": "watch", "source": "watch", "ts": ts}}}))
+        return path
+
+    def test_complete_started_target_fills_only_the_exactly_anchored_entry(self):
+        path = self._anchored_start_marker()
+        before = path.read_bytes()
+        anchor = [4242, "1000"]
+        # A reused pid (same pid, another start tick) and another pid fill nothing.
+        self.assertFalse(peer_message.complete_started_target(
+            "claude", "sid-a", target_harness="codex", anchor=[4242, "9999"],
+            target_session_id="sid-child"))
+        self.assertFalse(peer_message.complete_started_target(
+            "claude", "sid-a", target_harness="codex", anchor=[777, "1000"],
+            target_session_id="sid-child"))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(peer_message.complete_started_target(
+            "claude", "sid-a", target_harness="codex", anchor=anchor,
+            target_session_id="sid-child"))
+        data = json.loads(path.read_text())
+        self.assertEqual(data["generation"], "gen-1")
+        self.assertEqual(set(data["targets"]), {"sid-child", "other"})
+        entry = data["targets"]["sid-child"]
+        self.assertEqual(entry["session_id"], "sid-child")
+        self.assertEqual(entry["start_process"], anchor)
+        self.assertEqual(entry["pane"], "w1:p1")
+        self.assertEqual(entry["ts"], "2026-09-06T00:00:00Z")
+        # Once filled, the same completion is a no-op: nothing is written again.
+        filled = path.read_bytes()
+        self.assertFalse(peer_message.complete_started_target(
+            "claude", "sid-a", target_harness="codex", anchor=anchor,
+            target_session_id="sid-child"))
+        self.assertEqual(path.read_bytes(), filled)
+
+    def test_complete_started_target_refuses_an_ambiguous_anchor(self):
+        path = self._anchored_start_marker()
+        data = json.loads(path.read_text())
+        data["targets"]["second"] = {**data["targets"]["started-name"], "name": "second"}
+        path.write_text(json.dumps(data))
+        before = path.read_bytes()
+        self.assertFalse(peer_message.complete_started_target(
+            "claude", "sid-a", target_harness="codex", anchor=[4242, "1000"],
+            target_session_id="sid-child"))
+        self.assertEqual(path.read_bytes(), before)
+
     def _write_marker(self, harness, sid, targets, updated="2026-09-06T00:00:00Z"):
         path = peer_message.steward_marker_path(harness, sid)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2040,6 +2096,72 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual((row["state"], row["receipt"], row["text"]),
                          ("received", "exact-peer-ref", None))
 
+    def test_claude_prompt_that_cannot_carry_a_pending_row_says_why_on_it(self):
+        # 12-11: a person's prompt did not carry a held answer and nothing said why. The row now
+        # keeps the boundary's reason; the next boundary still carries it once it can.
+        recipient = dict(self.recipient, harness="claude")
+        text, ref = self.legacy_shell_pending(recipient)
+        reserved = peer_message.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
+        self.assertTrue(reserved)  # a courier's inject in flight (this live process)
+        held = io.StringIO()
+        peer_message.emit_peer_context(recipient, "UserPromptSubmit", stream=held, native_delivery=True)
+        self.assertEqual(held.getvalue(), "")
+        row = peer_message._read_pending(ref)
+        self.assertEqual((row["state"], row["prompt_miss"]["reason"]), ("pending", "claimed"))
+        self.assertTrue(peer_message.release_pending_herdr_claim(reserved))
+        with mock.patch.object(peer_message, "_registered_submission_current", return_value=False):
+            peer_message.emit_peer_context(recipient, "UserPromptSubmit", stream=io.StringIO(),
+                                           native_delivery=True)
+        row = peer_message._read_pending(ref)
+        self.assertEqual((row["state"], row["prompt_miss"]["reason"], row["rpc_claim"]),
+                         ("pending", "not-current", None))
+        stream = io.StringIO()
+        peer_message.emit_peer_context(recipient, "UserPromptSubmit", stream=stream, native_delivery=True)
+        self.assertEqual(json.loads(stream.getvalue())["hookSpecificOutput"]["additionalContext"], text)
+        self.assertEqual(peer_message._read_pending(ref)["state"], "received")
+
+    def test_a_row_keeps_the_moment_it_was_handed_over(self):
+        # Review A of #2297: "a prompt since the hand-over" is judged from the hand-over itself, not
+        # from when the row was made; every writer goes through `_save_pending`.
+        recipient = dict(self.recipient, harness="claude")
+        _text, ref = peer_message.prepare_peer_message("hand-over moment", self.sender, recipient, defer=True)
+        self.assertEqual(peer_message._read_pending(ref)["state"], "pending")
+        self.assertNotIn("handed_over_at", peer_message._read_pending(ref))
+        reserved = peer_message.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
+        self.assertNotIn("handed_over_at", peer_message._read_pending(ref))   # a reservation is no hand-over
+        before = time.time()
+        writing = peer_message.begin_pending_write(reserved, recipient=recipient, receipt="session-shell-inflight")
+        stamped = peer_message._read_pending(ref)["handed_over_at"]
+        self.assertTrue(writing and before <= stamped <= time.time())
+        self.assertTrue(peer_message.release_unstarted_pending_write(writing, receipt="session-shell-not-started"))
+        self.assertNotIn("handed_over_at", peer_message._read_pending(ref))   # nothing was written after all
+        again = peer_message.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
+        writing = peer_message.begin_pending_write(again, recipient=recipient, receipt="session-shell-inflight")
+        first = peer_message._read_pending(ref)["handed_over_at"]
+        time.sleep(0.01)
+        self.assertTrue(peer_message.mark_pending_prompt_queued(ref, writing["rpc_claim"]))
+        row = peer_message._read_pending(ref)
+        self.assertEqual((row["state"], row["handed_over_at"]), ("queued", first))   # later writes keep it
+
+    def test_pending_hold_keeps_what_the_refusal_read(self):
+        recipient = dict(self.recipient, harness="claude")
+        _text, ref = self.legacy_shell_pending(recipient)
+        detail = {"step": "inject", "state": "idle", "empty": True, "refused": "paste-mode", "other": "dropped"}
+        self.assertTrue(peer_message.note_pending_hold(ref, "unobserved", detail))
+        held = peer_message._read_pending(ref)["held"]
+        self.assertEqual({key: held[key] for key in ("reason", "step", "state", "empty", "refused")},
+                         {"reason": "unobserved", "step": "inject", "state": "idle", "empty": True,
+                          "refused": "paste-mode"})
+        self.assertNotIn("other", held)
+        at = held["at"]
+        self.assertTrue(peer_message.note_pending_hold(ref, "unobserved", detail))
+        self.assertEqual(peer_message._read_pending(ref)["held"]["at"], at)  # unchanged: not rewritten
+        self.assertTrue(peer_message.note_pending_hold(ref, "form", {"step": "status", "state": "idle", "empty": False}))
+        self.assertEqual(peer_message._read_pending(ref)["held"]["reason"], "form")
+        self.assertNotIn("refused", peer_message._read_pending(ref)["held"])
+        self.assertTrue(peer_message.note_pending_hold(ref, ""))
+        self.assertNotIn("held", peer_message._read_pending(ref))
+
     def test_claude_native_context_rejects_wrong_target_and_corrupt_body(self):
         recipient = dict(self.recipient, harness="claude")
         text, ref = self.legacy_shell_pending(recipient)
@@ -2672,7 +2794,9 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
                                 defer=True, original_target="[3e]", server="selected"), (text, ref))
                         publish.assert_not_called()
                 latest = peer_message._read_pending(ref)
-                self.assertEqual({k: v for k, v in latest.items() if k != "verified_addresses"}, current)
+                # (`handed_over_at`: the store keeps when a row first left `pending`.)
+                self.assertEqual({k: v for k, v in latest.items()
+                                  if k not in ("verified_addresses", "handed_over_at")}, current)
 
     def test_concurrent_alias_recording_and_outage_preparation_keep_every_association(self):
         exact = dict(self.recipient, name="child", pane_id="w1:pX")

@@ -1341,8 +1341,9 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
         node_id = getattr(args, "route_node", None)
         current = next(node for node in nodes if node.get("id") == node_id)
         pins = route_authority.selection_pin_rows(route)
-        target_pin = pins.get("frame" if current.get("worker_type") == "frame"
-                              or current.get("kind") == "frame" else "worker")
+        target_pin = (pins.get("frame") if current.get("worker_type") == "frame" or current.get("kind") == "frame"
+                      else route_authority.selection_pin_from_rows(
+                          pins, worker_type=route_authority.node_pin_worker_type(current)))
         if isinstance(target_pin, dict) and target_pin.get("model"):
             context["status"] = "explicit-model"
             args.pair_model_context = context

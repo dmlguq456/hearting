@@ -2993,7 +2993,7 @@ def _capacity_hold(jobs, source, model=None, *, allow_frame_peer=False):
     from dispatch_allocation import allocation_for_profile, attempt_counts, effective_harness_weights
     from dispatch_capacity_evidence import harness_hold, usage_states
     _, route = _route(jobs, source.get('attempt_id'), source)
-    pinned = route_authority.selection_pin_rows(route).get(route_authority.pin_target(source.get('worker_type'))) or {}
+    pinned = route_authority.selection_pin(route, worker_type=source.get('worker_type')) or {}
     pin = pinned.get('harness') or None
     harness = source.get('harness') or source.get('owner_harness')
     profile = source.get('model_profile')

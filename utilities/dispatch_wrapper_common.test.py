@@ -89,6 +89,24 @@ class WrapperCommonTest(unittest.TestCase):
             capacity_retry=0,
         )
 
+    def test_review_pin_model_is_explicit_only_for_review_legs(self):
+        with tempfile.TemporaryDirectory() as base:
+            args = self._pair_args(base)
+            route_path = Path(args.route_file)
+            route = json.loads(route_path.read_text())
+            route["selection_pins"] = {"contract_version": 1, "review": {
+                "harness": "claude", "model": "vendor/review-model", "effort": None}}
+            route["nodes"][1]["kind"] = "review-worker"
+            route_path.write_text(json.dumps(route))
+            context = C.prepare_pair_model_rotation(args, harness="claude")
+            self.assertEqual(context["status"], "explicit-model")
+            route["nodes"][1]["kind"] = "pipeline-stage"
+            route_path.write_text(json.dumps(route))
+            args = self._pair_args(base)
+            route_path.write_text(json.dumps(route))
+            context = C.prepare_pair_model_rotation(args, harness="claude")
+            self.assertNotEqual(context["status"], "explicit-model")
+
     def test_pair_hint_is_rederived_from_batch_reservation_and_shared_models(self):
         manifest = {"members": [
             {"route_node": "plan-a", "model_profile": "deep", "harness": "claude"},
