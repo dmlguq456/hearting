@@ -154,7 +154,7 @@ _HINTS = {
     "route-node-unknown": "--route-node must name an id present in the sealed route's nodes list",
     "route-node-worker-type-forbidden": "--route-node selects a route leg's own profile and role; only --worker-type frame, review, support or a unit route's stage may use it",
     "forbidden-flag": "model, reasoning, effort, variant and completion-delivery are sealed by the profile and route; remove the flag. "
-                      "To choose a tool or model, seal it once at compose time: capability-route.py compose --pin <owner|frame|worker>=<harness>[:<model>[@<effort>]]",
+                      "To choose a tool or model, seal it once at compose time: capability-route.py compose --pin <owner|frame|worker|review>=<harness>[:<model>[@<effort>]]",
     "explicit-jobs-outside-parent-registry": "drop --jobs: an interactive Claude parent's completion hook trusts only the inherited "
                                              "AGENT_DISPATCH_JOBS (or the installed canonical registry), so an owner started into another "
                                              "registry could never wake this session",
@@ -1018,10 +1018,10 @@ def main(argv):
         if values.get("--automatic-retry-of"):
             from dispatch_replacement import (PROVIDER_REFUSAL_NO_ALTERNATIVE, SAME_PROVIDER_REFUSAL,
                                               refused_profile_harness, replacement_source)
-            from route_authority import pin_target
+            from route_authority import selection_pin
             predecessor = timed_start_call("retry-registry", replacement_source, jobs,
                                            values["--automatic-retry-of"], values.get("--attempt-id"))
-            pin = ((pin_doc or {}).get("selection_pins") or {}).get(pin_target(values["--worker-type"]))
+            pin = selection_pin(pin_doc, worker_type=values["--worker-type"])
             refused_harness = timed_start_call("retry-model-profile", refused_profile_harness,
                                                predecessor, profile, pin=pin, source_root=ROOT)
             if refused_harness:

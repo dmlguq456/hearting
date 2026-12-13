@@ -1927,7 +1927,7 @@ def main():
     cp.add_argument("--owner",choices=("claude","codex","opencode"),help="explicit owner runtime; otherwise use normal selection (same as --pin owner=<harness>)")
     cp.add_argument("--pin",action="append",default=[],metavar="TARGET=HARNESS[:MODEL[@EFFORT]]",
                     help="choose the tool (and optionally model and effort) once; the route seals it for the owner, "
-                         "frame legs or depth-2 workers and every resume/replacement reuses it. TARGET is owner|frame|worker, "
+                         "frame legs or depth-2 workers and every resume/replacement reuses it. TARGET is owner|frame|worker|review, "
                          "e.g. --pin owner=opencode:<provider/model>@<effort> --pin worker=opencode. "
                          "Top models are accepted for frame only (owner/worker keep the tool and drop the model with a warning)")
     cp.add_argument("--campaign-key", help="the work stream this route joins, creates, or reopens. "
