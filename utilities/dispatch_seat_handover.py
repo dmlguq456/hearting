@@ -1154,9 +1154,19 @@ def _release_selection(candidates, harness: str, sid: str):
     if not held and len(candidates) == 1:
         candidate = candidates[0]
         lineage = candidate.get("lineage") or []
+        # A confirmed multi-hop successor: a continuous chain from the actor
+        # to the candidate's holder, every edge carrying its snapshot.
         if (len(lineage) >= 2 and candidate.get("origin") == actor
-                and isinstance(lineage[0], dict) and lineage[0].get("from") == sid):
-            return candidate
+                and (candidate.get("holder") or {}).get("harness") == harness):
+            sid_now, continuous = sid, True
+            for edge in lineage:
+                if (not isinstance(edge, dict) or edge.get("from") != sid_now
+                        or not edge.get("to") or not edge.get("snapshot_id")):
+                    continuous = False
+                    break
+                sid_now = edge["to"]
+            if continuous and sid_now == (candidate.get("holder") or {}).get("sid"):
+                return candidate
     return None
 
 
@@ -1186,6 +1196,18 @@ def _role_states(seat_key: Optional[str] = None, *, rows=None, marker_relations=
                 canonical.setdefault(key, {})[identity] = item
         if (row.get("event") == "steward-release" and row.get("generation")
                 and row.get("seat_key", key) == key):
+            # A release row written with the matched role identity binds
+            # exactly that relation, wherever it lives in the ledger (marker
+            # included); if it is nowhere to be found, nothing binds. Rows
+            # without the payload keep the selection rule below.
+            payload_identity = row.get("role_identity") if isinstance(row.get("role_identity"), str) else ""
+            if payload_identity:
+                whole = {identity: relation for identity, relation in canonical.get(key, {}).items()
+                         if str(relation.get("generation")) == str(row["generation"])}
+                released.update(identity for identity, relation in whole.items()
+                                if _role_identity(relation) == payload_identity
+                                and _role_actor(relation, row.get("harness"), row.get("sid")))
+                continue
             # Old release rows have no full payload. Bind them with the same
             # selection rule record_steward_release writes by.
             history = {identity: relation for identity, relation in canonical.get(key, {}).items()
@@ -1867,6 +1889,9 @@ def record_steward_release(seat, harness: str, sid: str, generation: str, now=No
         "ts": _st().now_epoch() if now is None else now,
         "harness": harness, "sid": sid, "event": "steward-release",
         "seat_key": seat.key, "generation": generation,
+        # The relation this release matched, so the fold binds exactly it
+        # (readers that do not know the field ignore it).
+        **({"role_identity": _role_identity(current[0])} if current else {}),
     })
     return True
 

@@ -910,6 +910,19 @@ class OldIdAfterClearTest(f.GrantFixture):
         self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
         self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
 
+    def test_two_hop_resumed_old_id_off_releases_only_its_own_role(self):
+        # A1 -> A2 -> A3, then A1 resumed in the same window watches z and
+        # turns steward off: only A1's own z role may release; A3's role
+        # (x, y) must stay open (round-2 review symptom C).
+        self.hand_over()
+        self.snapshot('a2', 'a3')
+        self.commit(new='a3')
+        self.watch('z', self.seat)
+        self.assertEqual(self.winners(), {'x': 'a3', 'y': 'a3', 'z': 'a1'})
+        self.assertEqual(self.off('a1'), (0, ['released', 'steward=off harness=claude session_id=a1']))
+        self.assertEqual(self.open_roles(), [('a3', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'x': 'a3', 'y': 'a3'})
+
     def test_release_without_relation_picks_the_held_role_only_when_unique(self):
         # Direct record_steward_release without a relation: the shared
         # selection rule picks the actor's held role when it is unique, and
@@ -928,11 +941,16 @@ class OldIdAfterClearTest(f.GrantFixture):
         held2 = {'holder': me, 'origin': me, 'lineage': [], 'targets': ['other']}
         predecessor = {'holder': other, 'origin': me, 'lineage': [{'from': 'a1', 'to': 'a2'}]}
         multi_hop = {'holder': {'harness': 'claude', 'sid': 'a3'}, 'origin': me,
-                     'lineage': [{'from': 'a1', 'to': 'a2'}, {'from': 'a2', 'to': 'a3'}]}
+                     'lineage': [{'from': 'a1', 'to': 'a2', 'snapshot_id': 's1'},
+                                 {'from': 'a2', 'to': 'a3', 'snapshot_id': 's2'}]}
+        broken_hop = {'holder': {'harness': 'claude', 'sid': 'a3'}, 'origin': me,
+                      'lineage': [{'from': 'a1', 'to': 'a2', 'snapshot_id': 's1'},
+                                  {'from': 'a9', 'to': 'a3', 'snapshot_id': 's2'}]}
         self.assertIs(self.ho._release_selection([held, predecessor], 'claude', 'a1'), held)
         self.assertIsNone(self.ho._release_selection([held, held2], 'claude', 'a1'))
         self.assertIsNone(self.ho._release_selection([predecessor], 'claude', 'a1'))
         self.assertIs(self.ho._release_selection([multi_hop], 'claude', 'a1'), multi_hop)
+        self.assertIsNone(self.ho._release_selection([broken_hop], 'claude', 'a1'))
 
     def test_old_id_unwatch_changes_nothing_and_revives_no_holder(self):
         self.hand_over()
