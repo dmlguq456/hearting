@@ -282,6 +282,25 @@ def _work_labels(tier, rtype, links=()):
         return []
 
 
+def _route_link_labels(links):
+    """Labels of the one ``route:`` link the caller named, from this session's own ledger.
+
+    Only an explicit route link fills an audience kind in a preference key; the ambient
+    labels of the session's current route never identify a rule (a retry from another
+    session on another route must find the same record)."""
+    routes = [item[len("route:"):] for item in links or [] if isinstance(item, str) and item.startswith("route:")]
+    if len(routes) != 1:
+        return []
+    labels = _labels_module()
+    if labels is None:
+        return []
+    try:
+        found = labels.labels_for_route(routes[0])
+    except Exception:
+        return []
+    return [label for label in found if isinstance(label, str)]
+
+
 def _labels_module():
     for base in (MEM_MODULE_DIR.parents[1] / "utilities", AGENT_HOME / "utilities"):
         if (base / "memory_work_labels.py").is_file():
@@ -1627,7 +1646,7 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
         "evidence:" + session_evidence]
     if origin and not any(item.startswith("evidence:" if origin == "direct" else "approval:") for item in links + own):
         origin = None
-    links += own if origin else []
+    links += own if origin == "direct" else []
     if origin is None:
         if stated != len(tags) and not quiet:
             sys.stderr.write("[preference] origin not kept: give one preference-origin:direct|observed tag "
@@ -1638,10 +1657,14 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
         return rid, ("unkeyed" if rid else "quality")
     if cwd_origin is None:
         cwd_origin = project_key(Path.cwd(), seed=True) if scope == "project" else "global"
-    topics = _merge_auto_topics(topics, auto_topics)  # given labels stay; a route fills a missing kind
+    # Given labels stay; an explicit route: link fills a missing kind. The ambient
+    # labels of this session's current route are stored with the record but never
+    # enter its key, so the same command retried from another session/route finds it.
+    key_topics = _merge_auto_topics(topics, _route_link_labels(links))
+    topics = _merge_auto_topics(topics, auto_topics)
     tags.append(ORIGIN_TAG + origin)
     subject = subject or body
-    source = preference_source(scope, cwd_origin, topics, subject)
+    source = preference_source(scope, cwd_origin, key_topics, subject)
     clean, outcome = sanitize(body)[0], ["written"]
 
     def decide(prev_body, prev_tags, prev_links):
@@ -9071,6 +9094,13 @@ def _cli_main():
     if args.cmd == "add":
         tags = [t for t in args.tags.split(",") if t]
         links = [l for l in args.links.split(",") if l]
+        labels = _labels_module()
+        main_evidence = labels.main_session() if labels is not None else None
+        if main_evidence is None:
+            # A worker has no session of its own to vouch with: a caller-carried
+            # evidence:/approval: link is not ground from here (the origin tag then
+            # drops in write_preference and the write stays unkeyed).
+            links = [item for item in links if not item.startswith(("evidence:", "approval:"))]
         common = dict(cwd_origin=args.cwd_origin, tags=tags, links=links, topics=args.topic,
                       auto_topics=_work_labels(args.tier, args.type, links),
                       requires_consume=args.requires_consume, journal_action="add",
@@ -9078,7 +9108,7 @@ def _cli_main():
                       artifact_refs=args.artifact_ref)
         if args.tier == "durable" and args.type == "preference":
             write_preference(args.scope, args.body, subject=args.source,
-                             session_evidence=getattr(_labels_module(), "main_session", lambda: None)(),
+                             session_evidence=main_evidence,
                              **common)
         else:
             write_record(args.tier, args.scope, args.type, args.body, source=args.source, **common)

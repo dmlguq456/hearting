@@ -184,6 +184,44 @@ class PreferenceWriteTest(unittest.TestCase):
             self.assertEqual((row["tags"], row["source"]), ([], None))
             self.assertFalse(any(link.startswith("evidence:session:") for link in row["links"]))
 
+    def test_a_worker_cannot_forge_ground_with_a_caller_link(self):
+        # A worker (depth 2) has no session of its own to vouch with: a caller-supplied
+        # evidence:/approval: link is not ground from a worker, so the origin tag drops
+        # and the write stays unkeyed instead of minting a direct/observed key record.
+        direct = self.add("--tags", "preference-origin:direct", "--links", "evidence:session:claude:fake-session",
+                          body="A worker forged this ground.", AGENT_DISPATCH_DEPTH="2")
+        self.assertIn("origin not kept", direct.stderr)
+        observed = self.add("--tags", "preference-origin:observed", "--links", "approval:question:fake",
+                            body="A worker forged this approval.", AGENT_DISPATCH_DEPTH="2")
+        self.assertIn("origin not kept", observed.stderr)
+        for row in self.active().values():
+            self.assertEqual((row["tags"], row["source"]), ([], None))
+            self.assertFalse(any(link.startswith(("evidence:", "approval:")) for link in row["links"]))
+
+    def test_a_manual_observed_write_carries_no_session_evidence_link(self):
+        # The session evidence link is the ground of a rule the user said (direct);
+        # an approved observation carries only its approval link.
+        self.add("--tags", "preference-origin:observed", "--links", "approval:question:q-1",
+                 body="Observed with approval only.")
+        (row,) = self.active().values()
+        self.assertEqual(row["tags"], ["preference-origin:observed"])
+        self.assertEqual(row["links"], ["approval:question:q-1"])
+
+    def test_the_same_command_from_sessions_on_other_routes_finds_one_record(self):
+        # The key is made of what the caller stated (topics, an explicit route link);
+        # the ambient label of the session's current route is stored with the record
+        # but never enters the key, so a retry from another route/session finds it.
+        self.route("docs")
+        self.add("--source", "amb1", "--tags", "preference-origin:direct", scope="project")
+        other_env = {session_env()[self.harness][0]: "sess-other"}
+        self.route("code", session="sess-other")
+        self.add("--source", "amb1", "--tags", "preference-origin:direct", scope="project", **other_env)
+        (rid, row), = self.active().items()
+        self.assertTrue(row["source"].startswith("pref:"), row)
+        self.assertEqual(row["topics"], ["field:docs"])
+        replay = self.tidy([self.pref_action(source_key="amb1")], "b-amb", f"[user] {SAID}")
+        self.assertEqual((replay["added"], replay["skipped"][0]["reason"]), ([], "source-exists"))
+
     def test_a_route_link_fills_a_missing_kind_only_from_this_sessions_route(self):
         code = self.route("code")
         docs = self.route("docs")
