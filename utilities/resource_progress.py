@@ -308,8 +308,11 @@ def evaluate_observation(*, now, started_at, planned_seconds=None, progress=None
         if planned_seconds and predicted_total is not None \
                 and predicted_total >= ETA_ATTENTION_RATIO * float(planned_seconds):
             attention.append({"kind": "eta-over-plan", "predicted_total_seconds": predicted_total})
-        elif not planned_seconds and predicted_total is not None \
+        elif not planned_seconds and predicted_total is not None and step is not None \
                 and predicted_total > ETA_ATTENTION_UNPLANNED_SECONDS:
+            # Only a learned step (two increases) may raise this: before it, the
+            # look-to-look fallback estimate swings with poll/step alignment and
+            # double-counts a normal run (11-30 review). The estimate still shows.
             attention.append({"kind": "eta-over-six-hours", "predicted_total_seconds": predicted_total})
     elif planned_seconds and elapsed >= ETA_ATTENTION_RATIO * float(planned_seconds):
         attention.append({"kind": "elapsed-over-plan", "elapsed_seconds": elapsed})
@@ -2242,8 +2245,19 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             progress_tracker["active_episode_id"] = None
             tracker_result["stagnation"] = None
         evaluation_progress = dict(progress_signal) if progress_signal else None
+        carried_progress = False
+        if evaluation_progress is None and progress is None and not should_read_sources:
+            carried = previous.get("progress_sample")
+            if isinstance(carried, dict) and type(carried.get("completed")) is int:
+                # Display only: this look read no metrics, so it shows the last
+                # read progress and when it was read. The tracker above already
+                # judged without a signal; feeding the carried value to it as a
+                # new sample was the reverted carry that moved the increase time.
+                evaluation_progress = {**carried, "updated_at": previous.get("progress_at")}
+                carried_progress = True
         if evaluation_progress is not None:
-            evaluation_progress["_comparison_valid"] = tracker_result["comparison_valid"]
+            evaluation_progress["_comparison_valid"] = (False if carried_progress
+                                                        else tracker_result["comparison_valid"])
         progress_identity_matches = bool(progress_signal and isinstance(old_tracker, dict)
             and old_tracker.get("stream_id") == progress_signal.get("stream_id")
             and old_tracker.get("generation") == progress_signal.get("generation")
@@ -2267,6 +2281,12 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             baseline=run.get("baseline_value", declared.get("baseline_value")), final=final,
             optional_rules=run.get("rules", declared.get("rules")),
             last_checkpoint_at=previous.get("last_checkpoint_at"))
+        if carried_progress:
+            # A carried (stale) value shows, but it raises no ETA attention: a
+            # boundary crossed only because time passed over an unread value is
+            # judged at the next real read, not from the carry.
+            observation["attention"] = [item for item in observation["attention"]
+                                        if not str(item.get("kind", "")).startswith("eta-")]
         eta_episode = eta_attention_episode(observation, previous.get("eta_attention"), now)
         stagnation = tracker_result.get("stagnation")
         if stagnation is None and isinstance(progress_tracker, dict) and not progress_lost:
@@ -2312,7 +2332,8 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             observation["predicted_total_seconds"] = None
             observation["eta_seconds"] = None
             observation["eta_vs_plan"] = None
-        observation["source_updated_at"] = _latest_source_update(samples, progress, now)
+        observation["source_updated_at"] = _latest_source_update(
+            samples, evaluation_progress if carried_progress else progress, now)
         # Why there is nothing to read, when there is no folder and no progress value was ever read
         # (the public record's reason). A progress file read at any age is a declaration, and so
         # is one named but not there or not readable yet (the launch note's own judgment).
