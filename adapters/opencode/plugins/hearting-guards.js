@@ -2162,8 +2162,8 @@ function ownedRecordWaiting(roots, sid) {
 // The session a pending peer row is bound to, by the same binding the helper applies
 // (`peer-message.pending_delivery_recipient`): a valid `bound_to` replaces an unresolved or
 // pane-bound original only when the pane agrees; a valid original stands otherwise. Rows the
-// helper rebinds through a watch/request lineage are confirmed by the helper on an armed pass,
-// never guessed here. "" when the row names no OpenCode session.
+// helper rebinds through a watch/request lineage are armed by `peerRowLineage` below and confirmed
+// by the helper on the armed pass, never guessed here. "" when the row names no OpenCode session.
 const PEER_OWED_STATES = new Set(["pending", "queued", "unverified"])
 const rearmPeerSeen = new Map()   // peer row path -> {mtime, recipient, state} as last read
 function peerRowRecipient(row) {
@@ -2189,6 +2189,17 @@ function peerRowRecipient(row) {
   return valid(original) && original.harness === "opencode" ? original.session_id : ""
 }
 
+// A row whose refs carry a watch/request lineage is delivered to whoever that lineage confirms now
+// (`pending_delivery_binding`: the successor B of the session A the row names), which this file never
+// guesses. Such an OpenCode-addressed row is owed to *some* root in the list, so every candidate root
+// is armed and the helper pass filters to the exact recipient (A, the original, is simply not it).
+function peerRowLineage(row) {
+  if (!Array.isArray(row?.refs)
+      || !row.refs.some(ref => typeof ref === "string" && (ref.startsWith("peer-watch:") || ref.startsWith("peer-request:")))) return false
+  const endpoint = row?.bound_to && typeof row.bound_to === "object" ? row.bound_to : row?.to
+  return !!endpoint && typeof endpoint === "object" && endpoint.harness === "opencode"
+}
+
 // Is a pending peer row addressed to this session? Peer rows live at
 // `<peer ledger root>/peer-messages/pending/<ref>.json` — the stable state root is already one of
 // `roots`; the ledger override the helper honors (`AGENT_PEER_LEDGER_ROOT`) is the one other base.
@@ -2210,15 +2221,16 @@ function pendingPeerRowWaiting(roots, sid) {
       try { mtime = statSync(file).mtimeMs } catch { continue }
       let seen = rearmPeerSeen.get(file)
       if (!seen || seen.mtime !== mtime) {
-        seen = { mtime, recipient: "", state: "" }
+        seen = { mtime, recipient: "", lineage: false, state: "" }
         try {
           const row = JSON.parse(readFileSync(file, "utf8"))
           seen.recipient = peerRowRecipient(row)
+          seen.lineage = peerRowLineage(row)
           seen.state = typeof row?.state === "string" ? row.state : ""
         } catch { continue }
         rearmPeerSeen.set(file, seen)
       }
-      if (seen.recipient === sid && PEER_OWED_STATES.has(seen.state)) return true
+      if ((seen.recipient === sid || seen.lineage) && PEER_OWED_STATES.has(seen.state)) return true
     }
   }
   return false

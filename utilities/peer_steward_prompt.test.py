@@ -1847,6 +1847,27 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
                          "native-callback:awaiting-native-callback")
         schedule.assert_called_once()
 
+    def test_opencode_runner_pass_without_attachment_holds_for_the_native_callback(self):
+        # An OpenCode row with no shell attachment is also taken by the plugin's own callback, not by a
+        # window: the courier's pass must say that, never "outside the shell, type once in that window".
+        import session_shell
+        sender = {"harness": "claude", "session_id": "sid-steward", "name": "steward"}
+        recipient = {"harness": "opencode", "session_id": "sid-oc", "name": None}
+        _text, ref = peer_steward.peer_message.prepare_peer_message(
+            "runner pass for an OpenCode row", sender, recipient, defer=True)
+        row = peer_steward.peer_message._read_pending(ref)
+        duty = peer_steward._schedule_message_obligation(row, "child")
+        self.assertIsNotNone(duty)
+        store = peer_steward.peer_obligations.ObligationStore()
+        with mock.patch.object(session_shell, "exact_binding", return_value=(None, "attachment-unavailable")), \
+             mock.patch.object(session_shell, "control", side_effect=AssertionError("no shell control")), \
+             mock.patch("peer_steward_native.native_lifetime", return_value="live"):
+            peer_steward._resume_message_obligation(store.get(duty["id"]), store)
+        held = peer_steward.peer_message._read_pending(ref)
+        self.assertEqual(held["state"], "pending")
+        self.assertEqual((held.get("held") or {}).get("reason"), "awaiting-native-callback")
+        self.assertEqual(store.get(duty["id"])["observation"].get("reason"), "awaiting-native-callback")
+
     def test_prompt_foreground_proof_requires_sid_pid_birth_and_namespace(self):
         pid = 424242
         group = pid
@@ -2730,7 +2751,8 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
         identity = resumed["intent"]["identity"]
         self.assertEqual((resumed["state"], identity["server"], identity["session_id"]),
                          ("pending", "selected", "oc-original"))
-        self.assertEqual(resumed["observation"]["reason"], "awaiting-native-receiver")
+        # OpenCode waits for its plugin callback: that is the courier's recorded reason for it.
+        self.assertEqual(resumed["observation"]["reason"], "awaiting-native-callback")
         pending = peer_steward.peer_message._read_pending(ref)
         self.assertEqual((pending["state"], pending["to"]["session_id"]), ("pending", "oc-original"))
 

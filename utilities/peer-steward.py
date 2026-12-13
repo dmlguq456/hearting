@@ -6163,10 +6163,13 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
     notice_row = None
     if row.get("state") == "pending" and harness in {"claude", "opencode"}:
         # The sender's record says why the window keeps it: the receiving host's word, or a
-        # window outside the shell (taken at the next prompt typed there).
+        # window outside the shell (taken at the next prompt typed there). An OpenCode row never
+        # waits on a window: its plugin callback takes it, attached or not.
         hold = "no-shell"
         detail = None
-        if attachment is not None:
+        if harness == "opencode":
+            reason = hold = "awaiting-native-callback"
+        elif attachment is not None:
             result = session_shell.deliver_pending(ref, harness, sid) or {}
             reason = result.get("reason") or "awaiting-exact-receiver-ref"
             hold = "" if result.get("ok") else str(result.get("hold") or "")
@@ -9186,8 +9189,7 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
                     pass
         else:
             # No shell attachment: the session's own next callback receives it.
-            result = {"ok": False, "reason": "awaiting-native-callback",
-                      "hold": "awaiting-native-callback"}
+            result = {"ok": False, "reason": "awaiting-native-callback"}
         current = peer_message._read_pending(ref) or row
     except (OSError, ValueError) as exc:
         # The sealed row exists: it keeps its courier and ledger row like any other send.

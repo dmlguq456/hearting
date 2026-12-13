@@ -234,13 +234,14 @@ class QuietBytesDeliveryTest(_Delivery, AnswerReachesIdleShellTest):
         rig.wait(lambda: steward._codex_shell_start_gate(rig.current_binding()),
                  "the Codex window's idle, empty composer never opened its start gate")
 
-    def test_opencode_takes_a_message_after_a_lone_esc(self):
-        # A lone Esc typed nothing: on OpenCode it settles like the other harnesses once the keys
-        # have been quiet and the readiness reading rechecks an empty composer. Keys that may have
-        # typed (Right, End below) still wait for the next submitted turn there.
+    def test_opencode_keeps_a_message_for_the_plugin_after_a_lone_esc(self):
+        # A lone Esc typed nothing, so the window settles once the keys are quiet. OpenCode peer
+        # rows no longer enter by screen inject though (the plugin path takes them): after the
+        # settle the row stays pending, no prompt reaches the window, and the plugin path owns it.
         rig = ShellRig(self, ENTRY, "opencode-esc", "opencode").start()
         self.press(rig, "\x1b")
-        self.takes_it(rig, "PEER-OPENCODE-AFTER-ESC", harness="opencode")
+        self.keeps_it(rig, "PEER-OPENCODE-AFTER-ESC", harness="opencode")
+        self.assertEqual(rig.prompts(), [])
 
     def test_opencode_keeps_a_message_after_a_click(self):
         # Regression (안 A, corrected): a click after the last submitted turn typed nothing, but it
@@ -270,12 +271,14 @@ class QuietBytesDeliveryTest(_Delivery, AnswerReachesIdleShellTest):
         self.assertIn("Select model", rig.screen())
         self.assertEqual(self.pending_state(ref), "pending")
 
-    def test_opencode_takes_a_message_after_terminal_replies(self):
+    def test_opencode_keeps_a_message_for_the_plugin_after_terminal_replies(self):
         # Terminal replies (a cursor report, a DA reply, an OSC reply) cannot move OpenCode's
-        # focus, so after them alone the window still settles once quiet.
+        # focus, so the window settles once quiet. The row still is not typed in: it stays pending
+        # for the plugin path and no prompt reaches the window.
         rig = ShellRig(self, ENTRY, "opencode-replies", "opencode").start()
         self.press(rig, REPLIES)
-        self.takes_it(rig, "PEER-OPENCODE-AFTER-REPLIES", harness="opencode")
+        self.keeps_it(rig, "PEER-OPENCODE-AFTER-REPLIES", harness="opencode")
+        self.assertEqual(rig.prompts(), [])
 
     def test_opencode_keeps_a_message_after_right_and_end(self):
         # Regression (안 A): Right and End count as typed (they can bring text into the composer),
