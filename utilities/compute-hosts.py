@@ -592,8 +592,9 @@ def _unique_session_owner(values):
     candidates = set()
     for key, harness in SESSION_ENV_KEYS:
         session_id = values.get(key)
-        # An empty alias is absent, as the probe's `process_owner` reads it; headless
-        # workers export the other harnesses' aliases with empty values.
+        # Every declared alias counts, the legacy `CLAUDE_SESSION_ID` included, and an
+        # empty one is absent: the probe's `process_owner` reads the same list the same
+        # way. Headless workers export the other harnesses' aliases with empty values.
         if not isinstance(session_id, str) or not session_id:
             continue
         if (len(session_id) > 256 or session_id != session_id.strip()
@@ -2099,13 +2100,18 @@ def host_uptime_s():
         return None
 
 
+# Every adapter-declared session alias (harness-capabilities.json `session_identity.env`),
+# the legacy names included: the same list the local ssh bridge reads.
+PROBE_SESSION_ENV_KEYS = (
+    ("CLAUDE_CODE_SESSION_ID", "claude"), ("CLAUDE_SESSION_ID", "claude"),
+    ("CODEX_THREAD_ID", "codex"), ("CODEX_SESSION_ID", "codex"),
+    ("OPENCODE_SESSION_ID", "opencode"),
+)
 ENV_KEYS = {
     "AGENT_DISPATCH_ATTEMPT_ID", "AGENT_DISPATCH_SELF_SLUG",
     "HEARTING_COMPUTE_RUN_ID", "HEARTING_RESOURCE_RUN_ID", "HEARTING_COMPUTE_HOST",
-    "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
-    "OPENCODE_SESSION_ID", "SSH_CONNECTION",
-    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
-}
+    "SSH_CONNECTION", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
+} | {key for key, _harness in PROBE_SESSION_ENV_KEYS}
 
 
 def identity_env(pid):
@@ -2150,6 +2156,7 @@ def safe_label(value, fallback):
 def process_owner(pid, expected_start):
     candidates = {"job": [], "run": [], "session": [], "harness": []}
     claimed_sessions = []
+    bridge_sessions = []
     seen = set()
     current = pid
     depth = 0
@@ -2188,10 +2195,7 @@ def process_owner(pid, expected_start):
             })
         if not run_boundary:
             sessions = []
-            for key, harness in (("CLAUDE_CODE_SESSION_ID", "claude"),
-                                 ("CODEX_THREAD_ID", "codex"),
-                                 ("CODEX_SESSION_ID", "codex"),
-                                 ("OPENCODE_SESSION_ID", "opencode")):
+            for key, harness in PROBE_SESSION_ENV_KEYS:
                 sid = env.get(key)
                 if sid:
                     sessions.append((harness, sid))
@@ -2206,7 +2210,7 @@ def process_owner(pid, expected_start):
             for bridge_owner in ssh_connection_owners(env.get("SSH_CONNECTION")):
                 harness = bridge_owner["harness"]
                 sid = bridge_owner["id"]
-                candidates["session"].append({
+                bridge_sessions.append({
                     "kind": "session", "id": sid,
                     "label": "%s:%s" % (harness, safe_label(sid[:8], "session")),
                     "harness": harness, "evidence_pid": current,
@@ -2258,6 +2262,11 @@ def process_owner(pid, expected_start):
     final_stat = proc_stat(pid)
     if final_stat is None or final_stat["start"] != expected_start:
         return None, "pid-reused-or-gone", None
+    # A session the process lineage names itself comes first; a live ssh bridge
+    # only fills the gap where no ancestor names one (a remote process inherits
+    # the transport's SSH_CONNECTION, not the local session that opened it).
+    if not candidates["session"]:
+        candidates["session"] = bridge_sessions
     # A claim binds an exact live root process to its current session.  Its
     # inherited launch environment may still name the previous session after
     # a handoff; only matching claims supersede that ambient evidence.  Keep

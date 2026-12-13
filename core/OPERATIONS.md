@@ -2653,10 +2653,12 @@ data; quota freshness remains tied to its successful observation.
 A live direct SSH launch may cross the process boundary without forwarding its
 Claude Code, Codex, or OpenCode session variable. In that case the probe may
 form a transient exact bridge only by joining a stable same-EUID local `ssh`
-process's allowlisted unique session identity (an empty session variable counts
-as absent, as in the process probe) and established socket four-tuple
+process's allowlisted unique session identity (every declared session variable,
+legacy names included, with an empty one counted as absent, as in the process
+probe) and established socket four-tuple
 to the remote GPU ancestry's exact OpenSSH `SSH_CONNECTION` four-tuple. Both
-sides are bounded and PID/start-stable. Distinct owners for one tuple,
+sides are bounded and PID/start-stable. A session variable the remote process's
+own ancestry names comes first; the bridge is used only where none does. Distinct owners for one tuple,
 unreadable procfs, an SSH process that owns a Unix listener (including a
 detected ControlMaster), proxy/NAT rewriting, or a disconnected transport
 fails closed. Connection addresses are correlation evidence only and never
@@ -2665,9 +2667,11 @@ model. This bridge exists only while the direct SSH connection is live; it does
 not replace the detached-process claim below. A `resource-runner` payload starts
 with one session variable whether or not it holds a GPU lease: the lease owner,
 or for a registered attempt the route parent its jobs row names (none when that
-lineage is not proved); an unregistered or depth-0 launcher's environment is
-unchanged. Its GPU children and the `ssh` clients it starts therefore name the
-session that launched the work, not the attempt's own headless session.
+lineage is not proved). Sub-session root variables are cleared with the session
+variables, and a harness marker the payload carries names that session's harness;
+an unregistered or depth-0 launcher's environment is unchanged. Its GPU
+children and the `ssh` clients it starts therefore name the session that
+launched the work, not the attempt's own headless session.
 
 An optional host `path_namespace` block mapping declares `target: source`
 absolute paths, for example `/mnt/shared: /mnt/shared_alt`. For configured runs,

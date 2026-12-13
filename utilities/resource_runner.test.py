@@ -1331,6 +1331,39 @@ class PayloadSessionEnvironmentTest(unittest.TestCase):
                                  (environ["AGENT_DISPATCH_ATTEMPT_ID"], "payload-run", "preserved"))
                 self.assertEqual(environ[self.declared["claude"][0]], "worker-own-session")
 
+    def test_payload_session_identity_reads_only_the_route_parent_for_every_harness_pair(self):
+        """Review A of #2426 (🟡2): the payload's own `session_identity` names P alone.
+
+        A worker shell also names its harness (`AGENT_DISPATCH_CURRENT_HARNESS`) and, on
+        OpenCode, its root session (`OPENCODE_ROOT_SESSION_ID`); neither may pull the
+        payload back to the worker or leave a parent alias unread under another harness.
+        """
+        from harness_capabilities import sub_session_roots
+        from session_identity import identity, session_label
+        root_keys = {how[4:] for how in sub_session_roots().values() if how.startswith("env:")}
+        self.assertTrue(root_keys)
+        for worker in ("claude", "codex", "opencode"):
+            for parent in ("claude", "codex", "opencode"):
+                environ, jobs, lookup = self._registered_worker(parent, "parent-7f-session")
+                environ.update({key: "" for key in self.declared["claude"]})
+                environ.update({key: "worker-own-session" for key in self.declared[worker]})
+                environ.update({"AGENT_DISPATCH_CALLER_HARNESS": "",
+                                "AGENT_DISPATCH_CURRENT_HARNESS": worker,
+                                "CODEX_HOME": str(self.root / "no-codex-home")})
+                if worker == "opencode":
+                    environ.update({key: "worker-own-session" for key in root_keys})
+                lease = {"owner": {"kind": "session", "harness": parent, "id": "parent-7f-session"}}
+                for path, owner_lease in (("lease-free", None), ("lease", lease)):
+                    with self.subTest(worker=worker, parent=parent, path=path), lookup:
+                        payload = R.gpu_payload_environment(environ, owner_lease, jobs=jobs)
+                        found = identity(payload)
+                        self.assertEqual((found.harness, found.session_id, found.native_session_id),
+                                         (parent, "parent-7f-session", ""))
+                        self.assertTrue(found.known)
+                        self.assertEqual(session_label(payload), "parent-7f-session")
+                        self.assertFalse(root_keys & payload.keys())
+                        self.assertEqual(environ["AGENT_DISPATCH_CURRENT_HARNESS"], worker)
+
     def test_lease_free_payload_with_an_unproved_lineage_drops_every_session_alias(self):
         environ, jobs, lookup = self._registered_worker("claude", "parent-7f-session")
         missing = self.root / "missing" / "jobs.log"
@@ -2105,18 +2138,20 @@ class TestRunner(unittest.TestCase):
             # holding a TCP socket, then reports what its lineage inherited.
             payload = (
                 "import json,os,shutil,socket,subprocess,sys,time; from pathlib import Path\n"
-                "keys = json.loads(sys.argv[2])\n"
+                "keys = json.loads(sys.argv[2]); sys.path.insert(0, sys.argv[3])\n"
+                "from session_identity import identity; found = identity()\n"
                 "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
                 "sock = socket.socket()\n"
                 "ssh = subprocess.Popen(['ssh', '30'], executable=shutil.which('sleep'), pass_fds=(sock.fileno(),))\n"
                 "seen = {key: os.environ[key] for key in keys if key in os.environ}\n"
                 "out = {'env': seen, 'run_id': os.environ.get('HEARTING_RESOURCE_RUN_ID'),\n"
                 "       'attempt': os.environ.get('AGENT_DISPATCH_ATTEMPT_ID'), 'child': child.pid,\n"
-                "       'ssh': ssh.pid, 'ssh_socket_inode': os.fstat(sock.fileno()).st_ino}\n"
+                "       'ssh': ssh.pid, 'ssh_socket_inode': os.fstat(sock.fileno()).st_ino,\n"
+                "       'identity': [found.harness, found.session_id, found.native_session_id, found.confidence]}\n"
                 "Path(sys.argv[1] + '.partial').write_text(json.dumps(out))\n"
                 "os.replace(sys.argv[1] + '.partial', sys.argv[1])\n"
                 "child.wait()\n")
-            command = [sys.executable, "-c", payload, str(report), keys_arg]
+            command = [sys.executable, "-c", payload, str(report), keys_arg, str(utilities)]
             output = io.StringIO()
             process_group = None
             try:
@@ -2212,9 +2247,12 @@ class TestRunner(unittest.TestCase):
         """)
         from session_identity import session_env
         declared = session_env()
-        session_keys = sorted({key for names in declared.values() for key in names})
+        from harness_capabilities import sub_session_roots
+        root_keys = sorted(how[4:] for how in sub_session_roots().values() if how.startswith("env:"))
+        session_keys = sorted({key for names in declared.values() for key in names} | set(root_keys))
         base_env = {key: value for key, value in CLEAN_ENV.items()
-                    if key not in {*session_keys, "SSH_CONNECTION"}}
+                    if key not in {*session_keys, "SSH_CONNECTION", "AGENT_DISPATCH_CALLER_HARNESS",
+                                   "AGENT_DISPATCH_CURRENT_HARNESS"}}
         # Worker shell shapes: its own alias set, the other harnesses' aliases empty.
         # Each harness is both a worker and a route parent once.
         pairs = (("claude", "opencode"), ("codex", "claude"), ("opencode", "codex"))
@@ -2247,8 +2285,13 @@ class TestRunner(unittest.TestCase):
                         **{key: "" for key in session_keys},
                         "AGENT_DISPATCH_ATTEMPT_ID": attempt, "AGENT_DISPATCH_DEPTH": "1",
                         "AGENT_DISPATCH_JOBS": str(jobs),
-                        "AGENT_DISPATCH_CALLER_HARNESS": worker_harness,
+                        # The observed worker shell: an empty caller and its own current harness.
+                        "AGENT_DISPATCH_CALLER_HARNESS": "",
+                        "AGENT_DISPATCH_CURRENT_HARNESS": worker_harness,
+                        "CODEX_HOME": str(base / "no-codex-home"),
                         **{key: "worker-own-" + worker_harness for key in declared[worker_harness]},
+                        **({key: "worker-own-opencode" for key in root_keys}
+                           if worker_harness == "opencode" else {}),
                         "XDG_STATE_HOME": str(base / "state-home"),
                         "FLEET_ROUTE_CHAIN_DIR": str(route_state), "CUDA_VISIBLE_DEVICES": ""}
                     outcome = subprocess.run([sys.executable, "-c", harness, launch_path,
@@ -2260,6 +2303,7 @@ class TestRunner(unittest.TestCase):
                     seen = result["payload"]
                     self.assertEqual(seen["env"], {declared[parent_harness][0]: "parent-7f-session"})
                     self.assertEqual((seen["run_id"], seen["attempt"]), ("lease-free-" + launch_path, attempt))
+                    self.assertEqual(seen["identity"], [parent_harness, "parent-7f-session", "", "named"])
                     local = result["local"]
                     self.assertEqual((local["owner"]["kind"], local["owner"]["id"]), ("job", attempt))
                     self.assertEqual((local["session_owner"]["harness"], local["session_owner"]["id"]),

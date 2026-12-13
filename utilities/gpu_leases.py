@@ -255,13 +255,29 @@ def launcher_owner(environ=None, jobs=None):
     return _session_owner(found.harness, found.session_id)
 
 
+def _sub_session_root_keys():
+    """Variables a harness exports with its sub-session's root id (`sub_session_root: env:<NAME>`)."""
+    try:
+        from harness_capabilities import sub_session_roots
+        roots = sub_session_roots()
+    except Exception:  # noqa: BLE001 - no readable declaration leaves nothing extra to clear
+        return ()
+    return tuple(how[4:] for how in roots.values()
+                 if isinstance(how, str) and how.startswith("env:") and how[4:])
+
+
 def launcher_session_environment(environ=None, *, owner=_OWNER_UNSET):
-    """Copy an environment with every harness session alias replaced by one exact owner."""
+    """Copy an environment with every harness session alias replaced by one exact owner.
+
+    Sub-session root variables go with the aliases, and a harness marker the copy
+    already carries names the owner's harness, so `session_identity` in the copy
+    reads that one owner, never a mix of it and the launcher's own session.
+    """
     values = dict(os.environ if environ is None else environ)
-    from session_identity import session_env
+    from session_identity import HARNESS_ENV, session_env
     declared = session_env()
     keys = tuple(key for names in declared.values() for key in names)
-    for key in keys:
+    for key in (*keys, *_sub_session_root_keys()):
         values.pop(key, None)
     if owner is _OWNER_UNSET:
         owner = launcher_owner(environ)
@@ -271,6 +287,9 @@ def launcher_session_environment(environ=None, *, owner=_OWNER_UNSET):
     names = declared.get(owner["harness"]) or ()
     if names:
         values[names[0]] = owner["id"]
+    for key in HARNESS_ENV:
+        if values.get(key):
+            values[key] = owner["harness"]
     return values
 
 
