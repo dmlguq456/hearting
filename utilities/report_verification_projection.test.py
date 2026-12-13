@@ -87,6 +87,38 @@ class ProjectionFixture(unittest.TestCase):
             self.assertEqual(payload["verification"]["reason"], "report-source-kind-invalid")
             self.assertIs(projection.report_detail_payload(payload), payload)
 
+    def test_a_manifest_past_the_json_read_bound_still_verifies(self):
+        # The manifest read streams instead of stopping at MAX_JSON_BYTES: at the old
+        # bound, one byte past it, and far past it, the same projection comes back.
+        with patch_split(artifact_producer, "route_cycle_for",
+                               return_value={"cycle_id": CYCLE_ID}):
+            before = projection.project_route(self.root, ROUTE_ID, ROUTE_HASH)
+            reason = before["verification"]["reason"]
+            manifest_path = self.cycle / "manifest.json"
+            base = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for target in (16 * 1024 * 1024, 16 * 1024 * 1024 + 1, 48 * 1024 * 1024):
+                with self.subTest(size=target):
+                    document = json.loads(json.dumps(base))
+                    dummy = {"artifact_id": "art_" + "0" * 32,
+                             "artifact_revision_id": "arev_" + "0" * 32,
+                             "locator": {"path": "artifacts/pad/0.md"},
+                             "content_digest": "sha256:" + "0" * 64, "byte_size": 0,
+                             "provenance": {"producer_route_id": ROUTE_ID}}
+                    per = len(json.dumps(dummy, separators=(",", ":"))) + 1
+                    size = len(json.dumps(document, separators=(",", ":")).encode("utf-8"))
+                    count = max(0, (target - size) // per)
+                    document["artifact_revisions"] = [
+                        dict(dummy, artifact_id=f"art_{i:032x}",
+                             artifact_revision_id=f"arev_{i:032x}",
+                             locator={"path": f"artifacts/pad/{i}.md"})
+                        for i in range(count)] + document["artifact_revisions"]
+                    data = json.dumps(document, separators=(",", ":")).encode("utf-8")
+                    manifest_path.write_bytes(data + b" " * max(0, target - len(data)))
+                    self.assertEqual(manifest_path.stat().st_size >= target, True)
+                    actual = projection.project_route(self.root, ROUTE_ID, ROUTE_HASH)
+                    self.assertEqual(actual["verification"]["reason"], reason)
+                    manifest_path.write_bytes(encoded(base))
+
     def test_route_keeps_other_unresolved_reasons_and_checks_bound_subject_hash(self):
         with patch_split(artifact_producer, "route_cycle_for",
                                return_value={"cycle_id": CYCLE_ID}):

@@ -83,7 +83,6 @@ SPEC_HTML = "all-spec.html"
 RECORDS_MD = "recent-route-reports.md"
 RECORDS_HTML = "recent-route-reports.html"
 MAX_MANIFESTS = 300
-MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 HEAD_BYTES = 16 * 1024
 SUMMARY_CHARS = 120
 MARKER = "<!-- hearting:artifact-entrance v1 -->"
@@ -416,8 +415,12 @@ def _document_rows(manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
         artifact_id = row.get("artifact_id")
         if isinstance(path, str) and isinstance(artifact_id, str):
             revisions.setdefault(artifact_id, path)
+    return _join_document_rows(revisions, manifest.get("artifacts") or [])
+
+
+def _join_document_rows(revisions: Dict[str, str], artifacts: Iterable[Any]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
-    for row in manifest.get("artifacts") or []:
+    for row in artifacts:
         if not isinstance(row, dict):
             continue
         artifact_id = row.get("artifact_id")
@@ -437,6 +440,39 @@ def _document_rows(manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
             "role": row.get("role"),
         })
     return rows
+
+
+def _streamed_manifest(manifest_path: Path) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
+    """``(cycle, document rows)`` streamed from a manifest of any size, or None when unreadable.
+
+    Only the cycle fields and the artifacts/revisions join the recent list needs are kept;
+    the rest of the document is scanned past, so a manifest over any byte bound still
+    reaches `recent` without loading the whole file into memory."""
+    try:
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return None
+        import artifact_manifest
+        revisions: Dict[str, str] = {}
+        artifacts: List[Dict[str, Any]] = []
+        cycle: Dict[str, Any] = {}
+        with open(manifest_path, "rb") as stream:
+            for key, value, is_element in artifact_manifest.iter_top_stream(
+                    stream, array_names=("artifact_revisions", "artifacts"), scalar_names=("cycle",)):
+                if is_element and key == "artifact_revisions":
+                    if isinstance(value, dict):
+                        locator = value.get("locator") if isinstance(value.get("locator"), dict) else {}
+                        path, artifact_id = locator.get("path"), value.get("artifact_id")
+                        if isinstance(path, str) and isinstance(artifact_id, str):
+                            revisions.setdefault(artifact_id, path)
+                elif is_element and key == "artifacts":
+                    if isinstance(value, dict):
+                        artifacts.append({field: value[field] for field in ("artifact_id", "audience", "role")
+                                          if field in value})
+                elif key == "cycle" and isinstance(value, dict):
+                    cycle = value
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return cycle, _join_document_rows(revisions, artifacts)
 
 
 def _rank(path: str) -> Tuple[int, str]:
@@ -530,17 +566,11 @@ def scan(root: Path, *, recent_limit: int = RECENT_LIMIT,
         if date_key:
             active_date = date_key
         manifest_path = cycle_path / "manifest.json"
-        try:
-            size = manifest_path.stat().st_size
-        except OSError:
-            continue
-        if size > MAX_MANIFEST_BYTES:
-            continue
-        manifest = store._read_json(manifest_path)
-        if not isinstance(manifest, dict):
+        streamed = _streamed_manifest(manifest_path)
+        if streamed is None:
             continue
         manifests_read += 1
-        cycle = manifest.get("cycle") if isinstance(manifest.get("cycle"), dict) else {}
+        cycle, rows = streamed
         cycle_id = cycle.get("cycle_id")
         if not isinstance(cycle_id, str):
             try:
@@ -550,7 +580,6 @@ def scan(root: Path, *, recent_limit: int = RECENT_LIMIT,
             cycle_id = (binding or {}).get("cycle_id")
         cycle_id = cycle_id if isinstance(cycle_id, str) else ""
         record = artifact_locator.read_cycle_record(root, cycle_id) if cycle_id else None
-        rows = _document_rows(manifest)
         chosen = _representative(rows)
         if chosen is None:
             continue

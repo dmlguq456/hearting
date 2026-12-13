@@ -706,18 +706,32 @@ class LimitTests(EntranceFixture):
         self.assertEqual(E.CAMPAIGN_LIMIT, 10)
         self.assertEqual(len(E.campaign_groups(self.root)), 10)
 
-    def test_an_oversized_manifest_is_skipped(self):
-        self.cycle("2026-01-02_big", "2026-01-02_big",
-                   [("artifacts/final_report.md", "# Big\n\nBody.\n")], extra_bytes=4096)
-        self.cycle("2026-01-03_ok", "2026-01-03_ok",
-                   [("artifacts/final_report.md", "# Ok\n\nBody.\n")])
-        original = E.MAX_MANIFEST_BYTES
-        E.MAX_MANIFEST_BYTES = 1024
-        try:
-            rows = E.recent_rows(self.root)
-        finally:
-            E.MAX_MANIFEST_BYTES = original
-        self.assertEqual([row["title"] for row in rows], ["Ok"])
+    def test_a_manifest_past_the_old_bound_still_reaches_recent(self):
+        # A manifest grows with its file count and the writer has no cap: at exactly
+        # the old 16 MiB read bound, one byte past it, and far past it, the cycle is
+        # still read (streamed) and reaches recent.
+        for target in (16 * 1024 * 1024, 16 * 1024 * 1024 + 1, 48 * 1024 * 1024):
+            with self.subTest(size=target):
+                self.cycle("2026-01-02_big", "2026-01-02_big",
+                           [("artifacts/final_report.md", "# Big\n\nBody.\n")])
+                manifest_path = self.root / "campaigns" / "2026-01-02_big" / "2026-01-02_big" / "manifest.json"
+                document = json.loads(manifest_path.read_text(encoding="utf-8"))
+                dummy = {"artifact_id": "art_" + "0" * 32, "role": "support",
+                         "title": "pad", "type": "output", "cycle_id": document["cycle"]["cycle_id"]}
+                per = len(json.dumps(dummy, separators=(",", ":"))) + 1
+                base = len(json.dumps(document, separators=(",", ":")).encode("utf-8"))
+                count = max(0, (target - base) // per)
+                document["artifacts"] = [dict(dummy, artifact_id=f"art_{i:032x}") for i in range(count)] \
+                    + document["artifacts"]
+                data = json.dumps(document, separators=(",", ":")).encode("utf-8")
+                data += b" " * (target - len(data))
+                self.assertEqual(len(data), target)
+                manifest_path.write_bytes(data)
+                try:
+                    rows = E.recent_rows(self.root)
+                finally:
+                    manifest_path.unlink(missing_ok=True)
+                self.assertIn("Big", [row["title"] for row in rows])
 
     def test_all_campaigns_page_lists_every_campaign(self):
         for index in range(12):
