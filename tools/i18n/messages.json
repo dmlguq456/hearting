@@ -266,6 +266,26 @@
    "en": "Verdict: {verdict}",
    "ko": "판정: {verdict}"
   },
+  "compute-run.ended": {
+   "en": "run {run_id} on {host} ended with exit {code}",
+   "ko": "실행 {run_id} · 호스트 {host} · 종료 코드 {code}"
+  },
+  "compute-run.named": {
+   "en": "{name}: ",
+   "ko": "{name}: "
+  },
+  "compute-run.read_with": {
+   "en": "; read it with: compute-hosts tail {run_id}",
+   "ko": "; 확인은 compute-hosts tail {run_id}"
+  },
+  "compute-run.started_by": {
+   "en": "; started by attempt {attempt_id} in route {route_id}",
+   "ko": "; 시도 {attempt_id} · 경로 {route_id}에서 시작"
+  },
+  "compute-run.stopped": {
+   "en": " ({stop})",
+   "ko": " (사유: {stop})"
+  },
   "compute.device_access": {
    "en": "device access observed",
    "ko": "장치 접근 확인"
