@@ -2747,11 +2747,13 @@ def _recall_sessions(query, cwd):
 
 
 def _rg_or_grep_lines(query, base, has_rg, cap=300):
+    targets = [str(base)] if isinstance(base, (str, Path)) else [str(p) for p in base]
     if has_rg:
         cmd = ["rg", "-i", "-oP", "-n", "--no-heading", "-g", "*.jsonl",
-               r".{0,40}\Q" + query + r"\E.{0,140}", str(base)]
+               r".{0,40}\Q" + query + r"\E.{0,140}", *targets]
     else:
-        cmd = ["grep", "-i", "-rn", "--include=*.jsonl", query, str(base)]
+        recursive = ["-r"] if len(targets) == 1 and Path(targets[0]).is_dir() else []
+        cmd = ["grep", "-i", "-n", *recursive, "--include=*.jsonl", query, *targets]
     return subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()[:cap]
 
 
@@ -2784,18 +2786,16 @@ def _recall_codex_sessions(query, cwd, has_rg):
     if not base.exists():
         return lines
     lines.skipped_zst = sum(1 for _ in base.rglob("*.jsonl.zst"))
-    raw = _rg_or_grep_lines(query, base, has_rg)
     if cwd:
+        # Pick this project's rollouts by their session_meta cwd first, then search
+        # only those files: a whole-tree search capped before the cwd filter let
+        # other projects' hits crowd this project's out.
         want = str(Path.cwd().resolve())
-        keep = {}
-        scoped = []
-        for line in raw:
-            path = line.split(":", 1)[0]
-            if path not in keep:
-                keep[path] = _codex_rollout_cwd(path) == want
-            if keep[path]:
-                scoped.append(line)
-        raw = scoped
+        files = [str(p) for p in sorted(base.rglob("rollout-*.jsonl"))
+                 if _codex_rollout_cwd(p) == want]
+        raw = _rg_or_grep_lines(query, files, has_rg) if files else []
+    else:
+        raw = _rg_or_grep_lines(query, base, has_rg)
     lines.extend(f"codex: {line}" for line in raw[:30])
     return lines
 
@@ -2813,42 +2813,77 @@ def _opencode_db_for_recall():
 
 
 def _recall_opencode_sessions(query, cwd):
+    """Text hits from OpenCode's session DB, legacy and v2 tables alike.
+
+    Current windows write session_v2/session_message (user rows carry data.text,
+    assistant rows data.content[] with text items); older ones wrote
+    session/part. Both pairs are searched when present, with the readable-type
+    filter in SQL so tool rows cannot eat the LIMIT."""
     db = _opencode_db_for_recall()
     if not db.exists():
         return []
     like = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-    sql = ("SELECT s.id, p.data FROM part p JOIN session s ON s.id = p.session_id "
-           "WHERE p.data LIKE ? ESCAPE '\\' ORDER BY p.time_created DESC LIMIT 200")
-    params = [like]
-    if cwd:
-        sql = sql.replace("WHERE p.data LIKE ?", "WHERE s.directory = ? AND p.data LIKE ?")
-        params = [str(Path.cwd().resolve()), like]
+    scope = [str(Path.cwd().resolve())] if cwd else []
+    needle = query.casefold()
+    lines = []
+
+    def offer(session_id, text):
+        at = str(text).casefold().find(needle)
+        if at < 0:
+            return
+        snippet = " ".join(str(text)[max(0, at - 40):at + len(query) + 140].split())
+        line = f"opencode: {session_id}: {snippet}"
+        if line not in lines:
+            lines.append(line)
+
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         try:
-            rows = con.execute(sql, params).fetchall()
+            tables = {row[0] for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if {"session", "part"} <= tables:
+                where = "json_extract(p.data, '$.type') = 'text' AND p.data LIKE ? ESCAPE '\\'"
+                params = [*scope, like]
+                sql = ("SELECT s.id, p.data FROM part p JOIN session s ON s.id = p.session_id "
+                       f"WHERE {'s.directory = ? AND ' if scope else ''}{where} "
+                       "ORDER BY p.time_created DESC LIMIT 200")
+                try:
+                    rows = con.execute(sql, params).fetchall()
+                except sqlite3.Error:  # no JSON1: filter the type in Python instead
+                    sql = ("SELECT s.id, p.data FROM part p JOIN session s ON s.id = p.session_id "
+                           f"WHERE {'s.directory = ? AND ' if scope else ''}p.data LIKE ? ESCAPE '\\' "
+                           "ORDER BY p.time_created DESC LIMIT 200")
+                    rows = con.execute(sql, params).fetchall()
+                for session_id, data in rows:
+                    try:
+                        part = json.loads(data)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        offer(session_id, part.get("text") or "")
+            if {"session_v2", "session_message"} <= tables:
+                sql = ("SELECT s.id, m.data FROM session_message m "
+                       "JOIN session_v2 s ON s.id = m.session_id "
+                       f"WHERE {'s.directory = ? AND ' if scope else ''}"
+                       "m.type IN ('user', 'assistant') AND m.data LIKE ? ESCAPE '\\' "
+                       "ORDER BY m.time_created DESC LIMIT 200")
+                for session_id, data in con.execute(sql, [*scope, like]):
+                    try:
+                        message = json.loads(data)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(message, dict):
+                        continue
+                    if isinstance(message.get("text"), str):
+                        offer(session_id, message["text"])
+                    for item in message.get("content") or ():
+                        if isinstance(item, dict) and item.get("type") == "text":
+                            offer(session_id, item.get("text") or "")
         finally:
             con.close()
     except (OSError, sqlite3.Error):
-        return []
-    lines = []
-    needle = query.casefold()
-    for session_id, data in rows:
-        try:
-            part = json.loads(data)
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(part, dict) or part.get("type") != "text":
-            continue
-        text = part.get("text") or ""
-        at = text.casefold().find(needle)
-        if at < 0:
-            continue
-        snippet = " ".join(str(text)[max(0, at - 40):at + len(query) + 140].split())
-        lines.append(f"opencode: {session_id}: {snippet}")
-        if len(lines) >= 30:
-            break
-    return lines
+        return lines
+    return lines[:30]
 
 
 # ---------- session distill (Cluster C, D-11~13) ----------

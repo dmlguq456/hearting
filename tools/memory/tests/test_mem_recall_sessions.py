@@ -87,8 +87,9 @@ class RecallSessionsCliTest(unittest.TestCase):
         env.update(extra)
         return env
 
-    def run_mem(self, *args):
-        return subprocess.run([sys.executable, str(MEM), *args], cwd=self.project, env=self.env,
+    def run_mem(self, *args, env=None):
+        merged = {**self.env, **(env or {})}
+        return subprocess.run([sys.executable, str(MEM), *args], cwd=self.project, env=merged,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
 
     def labeled(self, out):
@@ -109,6 +110,50 @@ class RecallSessionsCliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = self.labeled(result.stdout)
         self.assertEqual(len(lines), 5)
+
+    def test_the_v2_opencode_tables_are_searched_when_they_are_all_there_is(self):
+        # Current windows write session_v2/session_message only: a DB with just the
+        # new tables (no session/part) still hits, scoped by session_v2.directory.
+        db = self.root / "opencode-v2.db"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE session_v2(id TEXT, directory TEXT)")
+        con.execute("CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, seq INTEGER,"
+                    " time_created INTEGER, time_updated INTEGER, data TEXT)")
+        for sid, directory in (("ses_v2here", str(self.project)), ("ses_v2there", str(self.elsewhere))):
+            con.execute("INSERT INTO session_v2 VALUES(?, ?)", (sid, directory))
+        con.execute("INSERT INTO session_message VALUES('m1', 'ses_v2here', 'user', 1, 1, 1, ?)",
+                    (json.dumps({"text": f"before {TOKEN} after", "time": {"created": 1}}),))
+        con.execute("INSERT INTO session_message VALUES('m2', 'ses_v2here', 'assistant', 2, 2, 2, ?)",
+                    (json.dumps({"content": [{"type": "tool", "text": TOKEN},
+                                              {"type": "text", "text": f"assistant {TOKEN} here"}]}),))
+        con.execute("INSERT INTO session_message VALUES('m3', 'ses_v2there', 'user', 1, 1, 1, ?)",
+                    (json.dumps({"text": f"before {TOKEN} after", "time": {"created": 1}}),))
+        con.commit()
+        con.close()
+        result = self.run_mem("recall", TOKEN, "--sessions", env={"OPENCODE_DB": str(db)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = [line for line in self.labeled(result.stdout) if line.startswith("opencode: ")]
+        self.assertTrue(any("ses_v2here" in line for line in lines), result.stdout)
+        self.assertFalse(any("ses_v2there" in line for line in lines), result.stdout)
+
+    def test_a_project_rollout_survives_a_flood_of_other_projects_hits(self):
+        # 400 hit lines in another project's rollout (written first, so a whole-tree
+        # search capped before the cwd filter meets them first) must not crowd this
+        # project's single Codex hit out.
+        other = self.codex_dir / "rollout-2026-01-01T00-00-00-00000000-0000-0000-0000-000000000000.jsonl"
+        own = self.codex_dir / "rollout-2026-01-01T00-00-00-01234567-89ab-cdef-0123-456789abcdef.jsonl"
+        own.unlink()
+        other.write_text("\n".join(
+            [json.dumps({"type": "session_meta", "payload": {"cwd": str(self.elsewhere)}})]
+            + [json.dumps({"message": f"hit {i} {TOKEN}"}) for i in range(400)]) + "\n",
+            encoding="utf-8")
+        self._rollout(own.name, self.project)
+        result = self.run_mem("recall", TOKEN, "--sessions")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = self.labeled(result.stdout)
+        codex = [line for line in lines if line.startswith("codex: ")]
+        self.assertEqual(len(codex), 1, result.stdout)
+        self.assertIn(f"before {TOKEN} after", codex[0])
 
     def test_the_thirty_line_cap_holds_across_tools(self):
         self.claude_file.write_text(
