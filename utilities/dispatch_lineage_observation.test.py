@@ -312,8 +312,16 @@ class ObservationTest(peer._TmpRootMixin, unittest.TestCase):
         for bad in malformed:
             context = PeerReadContext()
             handover._LINEAGE_GRAPH_CACHE.clear()
+            # Pad the compact row to the observed size: the lineage reader
+            # only takes the stat-observed prefix, and a longer mock would
+            # truncate mid-line (a torn tail, not the schema fault tested here).
+            compact = json.dumps(bad, separators=(",", ":"))
+            size = len(before[0])
+            if len(compact) + 1 < size:
+                compact += " " * (size - 1 - len(compact))
+            mocked = (compact + "\n").encode()
             with self.subTest(row=bad), mock.patch.object(tidy, "read_bytes", side_effect=lambda candidate:
-                    (json.dumps(bad) + "\n").encode() if candidate == path else real_read(candidate)):
+                    mocked if candidate == path else real_read(candidate)):
                 self.assertIsNone(handover.record_recipient(record, "legacy-malformed-A", harness="claude",
                                                             read_context=context))
                 self.assertEqual(handover.effective_parent(meta, self.jobs_path, read_context=context), "")
@@ -488,17 +496,24 @@ class ObservationTest(peer._TmpRootMixin, unittest.TestCase):
                                 raw = before[0][:-1] + (b"{" if fault == "corrupt" else b"")
                                 stack.enter_context(mock.patch.object(tidy, "read_bytes",
                                     side_effect=lambda candidate: raw if candidate == path else real_read(candidate)))
-                            for _ in range(2):
-                                self.assertIsNone(resolve())
-                            self.assertEqual(handover._LINEAGE_GRAPH_CACHE, {})
-                            if context is not None:
-                                self.assertEqual(context._lineage_graphs, {})
-                            if meta is not None:
-                                self.assertEqual(handover.effective_parent(meta, self.jobs_path,
-                                    read_context=context), "")
-                                for actor in (tag + "-A", tag + "-B", tag + "-Z"):
-                                    self.assertFalse(handover.owns(meta, actor, self.jobs_path,
-                                        read_context=context))
+                            if fault == "corrupt":
+                                # The corrupted final line has no terminating
+                                # newline: a torn append, left unread. The
+                                # completed lines still prove the resolution.
+                                for _ in range(2):
+                                    self.assertEqual(resolve(), expected)
+                            else:
+                                for _ in range(2):
+                                    self.assertIsNone(resolve())
+                                self.assertEqual(handover._LINEAGE_GRAPH_CACHE, {})
+                                if context is not None:
+                                    self.assertEqual(context._lineage_graphs, {})
+                                if meta is not None:
+                                    self.assertEqual(handover.effective_parent(meta, self.jobs_path,
+                                        read_context=context), "")
+                                    for actor in (tag + "-A", tag + "-B", tag + "-Z"):
+                                        self.assertFalse(handover.owns(meta, actor, self.jobs_path,
+                                            read_context=context))
                         with mock.patch.object(tidy, "_read_ledger_lines", wraps=tidy._read_ledger_lines) as reads:
                             self.assertEqual(resolve(), expected)
                             parsed = reads.call_count
@@ -1499,9 +1514,15 @@ class BindingScopeDiscoveryTest(peer._TmpRootMixin, unittest.TestCase):
                     stack.enter_context(mock.patch.object(tidy.os, "open", side_effect=open_file))
                 handover._LINEAGE_GRAPH_CACHE.clear()
                 self.assertTrue(local)
-                with self.assertRaises(handover.RegistryUnreadable):
-                    self.candidates(jobs, holder)
-                self.assertEqual(handover.effective_parent(metas[0], jobs), "")
+                if failure == "partial":
+                    # An unterminated torn tail is unread, not corruption: the
+                    # completed ledger still proves the same authority.
+                    self.assertEqual(len(self.candidates(jobs, holder)), 13)
+                    self.assertEqual(handover.effective_parent(metas[0], jobs), holder)
+                else:
+                    with self.assertRaises(handover.RegistryUnreadable):
+                        self.candidates(jobs, holder)
+                    self.assertEqual(handover.effective_parent(metas[0], jobs), "")
             path.write_bytes(original)
         self.assertEqual(len(self.candidates(jobs, holder)), 13)
 

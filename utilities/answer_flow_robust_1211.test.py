@@ -96,6 +96,33 @@ class PreSendReadFailureTest(unittest.TestCase):
         self.assertTrue(session_notice.notice_is_current(self.record),
                         "an unreadable lineage defers; it does not end the answer")
 
+    def test_an_unterminated_torn_tail_elsewhere_does_not_block_this_answer(self):
+        # The same torn line WITHOUT its terminating newline is a writer that
+        # died mid-append: that record was never completed, so the ledger
+        # reads as its completed lines and this answer proceeds (no defer).
+        self.assertTrue(waits._message_incarnation_current(self.signal))
+        other = self.f.seat("claude", "other-session")
+        path = __import__("session_tidy")._native_ledger_path(other)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{broken", encoding="utf-8")  # no trailing newline
+        self.assertTrue(waits._message_incarnation_current(self.signal),
+                        "an unterminated torn tail is not a completed record")
+        waits.message_answer_body(self.binding, current=True)  # must not raise
+        self.assertTrue(session_notice.notice_is_current(self.record))
+
+    def test_a_broken_line_in_the_middle_still_defers_this_answer(self):
+        # A broken line with completed lines after it was never a torn tail:
+        # the ledger stays unreadable and the answer defers, as before.
+        other = self.f.seat("claude", "other-session")
+        path = __import__("session_tidy")._native_ledger_path(other)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        good = '{"event": "start", "harness": "claude", "sid": "other-session", "ts": 1}'
+        path.write_text(good + "\n{broken\n" + good + "\n", encoding="utf-8")
+        self.assertFalse(waits._message_incarnation_current(self.signal))
+        with self.assertRaises(OSError):
+            waits.message_answer_body(self.binding, current=True)
+        self.assertTrue(session_notice.notice_is_current(self.record))
+
     def test_a_proved_end_still_refuses(self):
         # The question itself closed (proved, readable): the answer no longer stands.
         self.assertEqual(waits.close_message(self.signal["harness"], self.signal["session_id"],
@@ -108,6 +135,24 @@ class PreSendReadFailureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             waits.message_answer_body(self.binding, current=True)
         self.assertFalse(session_notice.notice_is_current(self.record))
+
+
+class TornTailParseTest(unittest.TestCase):
+    """_parse_ledger_lines: only an unterminated, unreadable final line is torn."""
+
+    def parse(self, raw):
+        return __import__("session_tidy")._parse_ledger_lines(raw)
+
+    def test_shapes(self):
+        good = b'{"event": "start", "harness": "claude", "sid": "s1", "ts": 1}\n'
+        self.assertTrue(self.parse(good + b"{broken").usable)
+        self.assertFalse(self.parse(good + b"{broken\n").usable)
+        self.assertFalse(self.parse(good + b"{broken\n" + good).usable)
+        kept = self.parse(good + b'{"event": "start", "harness": "claude", "sid": "s2", "ts": 2}')
+        self.assertTrue(kept.usable)
+        self.assertEqual(len(kept), 2)
+        torn_utf8 = '{"event": "x", "sid": "\ud55c'.encode("utf-8")[:-1]
+        self.assertTrue(self.parse(good + torn_utf8).usable)
 
 
 class BrokenQuestionFileTest(unittest.TestCase):

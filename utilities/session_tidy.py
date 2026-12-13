@@ -1053,24 +1053,41 @@ def _handover_origin(row) -> Optional[tuple[str, str]]:
 
 
 def _parse_ledger_lines(raw: Optional[bytes], *, strict: bool = False) -> list[dict]:
-    """Preserve observation health while parsing one ledger incarnation."""
+    """Preserve observation health while parsing one ledger incarnation.
+
+    One exception: a final line with no terminating newline that does not
+    read as a record is a torn append (the writer died mid-write; that record
+    was never completed), so it is left unread without marking the ledger
+    unusable. A broken line anywhere else, including a newline-terminated
+    broken final line, keeps the ledger unusable exactly as before.
+    """
     entries = _LedgerLines()
     entries.usable = raw is not None
+    raw_bytes = raw or b""
+    unterminated_tail = bool(raw_bytes) and not raw_bytes.endswith(b"\n")
     if raw is not None:
         try:
             raw.decode("utf-8")
-        except UnicodeDecodeError:
-            entries.usable = False
-    for line in (raw or b"").decode("utf-8", "replace").splitlines():
+        except UnicodeDecodeError as exc:
+            # A decode failure inside the unterminated tail is the same torn
+            # append, not corruption of the completed lines before it.
+            tail_start = raw_bytes.rfind(b"\n") + 1 if unterminated_tail else None
+            if tail_start is None or exc.start < tail_start:
+                entries.usable = False
+    lines = raw_bytes.decode("utf-8", "replace").splitlines()
+    last_index = len(lines) - 1
+    for index, line in enumerate(lines):
         if not line.strip():
             continue
         try:
             item = json.loads(line)
         except ValueError:
-            entries.usable = False
+            if not (unterminated_tail and index == last_index):
+                entries.usable = False
             continue
         if not isinstance(item, dict):
-            entries.usable = False
+            if not (unterminated_tail and index == last_index):
+                entries.usable = False
             continue
         if strict and not item.get("sid"):
             entries.usable = False
