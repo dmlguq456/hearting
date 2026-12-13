@@ -275,6 +275,12 @@ let moused = 0;
 let lastHold = 'unsettled';
 const HOLD_OF={'form-open':'form','native-trust-wait':'form','draft':'draft','draft-unknown':'draft','screen-large':'screen-large'};
 const QUIET_KEY=/^(?:\x1b|\x1b\[[\d;]*[DEGHPQRSZ]|\x1b\[(?:[1-3567]|1\d|2[0-689]|3[0-4])(?:;\d+)*~|\x1bO[DHP-S]|\x1b\[<[\d;]*[Mm]|\x1b\[[?>=][\d;:$ ]*[@-~]|\x1b\[[\d;]*[nt]|\x1b[\]P_][^\x07\x1b]*(?:\x07|\x1b\\))$/;
+// Cursor-only keys (2026-12-14 R2): Left/Right/Home/End in CSI, SS3 and
+// xterm ~ forms, plus Ctrl-A/E/B/F bytes below. They move the caret without
+// changing composer text in all three harnesses, so they must not set the
+// typed frontier. Up/Down are history recall (they can put text back) and
+// stay typed keys.
+const CURSOR_KEY=/^(?:\x1b\[[\d;]*[CDFH]|\x1bO[CDFH]|\x1b\[[1478]~)$/;
 const MOUSE_KEY=/^\x1b\[<[\d;]*[Mm]$/;
 // How long the keys must have been quiet before a screen read after them may stand for them: right
 // after a person's Enter the composer is empty before that turn's prompt callback comes, and a slow
@@ -2390,11 +2396,12 @@ function observeInput(data) {
       else if(keyTail==='\x1b[200~'){paste=true;keyTail='';}else if(keyTail==='\x1b[201~'){paste=false;keyTail='';typed=nativeEpoch;eraseStreak=false;}
       else if(keyTail==='\x1b[3~'){eraseStreak=true;keyTail='';}
       // Escape then one letter that opens no CSI, SS3 or string (`[`, `O`, `]`, `P`, `_`) is a whole key (Alt+letter).
-      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;else if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;keyTail='';}
-      else if(keyTail.length>(string?512:64)){typed=nativeEpoch;keyTail='';}
+      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;else if(keyTail==='\x1b\x7f')eraseStreak=true;else if(CURSOR_KEY.test(keyTail)){}else if(!QUIET_KEY.test(keyTail)){typed=nativeEpoch;eraseStreak=false;}keyTail='';}
+      else if(keyTail.length>(string?512:64)){typed=nativeEpoch;eraseStreak=false;keyTail='';}
     }
     else if(c==='\x1b')keyTail=c;
-    else {typed=nativeEpoch;if(c==='\x7f'||c==='\x08'||c==='\x15')eraseStreak=true;else eraseStreak=false;if(!paste&&(c==='\r'||c==='\n'))lastEnter=nativeEpoch;}
+    else if(c==='\x01'||c==='\x05'||c==='\x02'||c==='\x06'){} // Ctrl-A/E/B/F: caret only, never a draft edit
+    else {typed=nativeEpoch;if(c==='\x7f'||c==='\x08'||c==='\x15'||c==='\x17')eraseStreak=true;else eraseStreak=false;if(!paste&&(c==='\r'||c==='\n'))lastEnter=nativeEpoch;}
     if(paste){typed=nativeEpoch;eraseStreak=false;}
   }
   // A focus report alone is no key: it neither restarts the quiet time nor owes a repaint.
