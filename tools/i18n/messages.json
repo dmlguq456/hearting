@@ -3867,8 +3867,8 @@
    "ko": "{file}: \"{ref}\" 파일이 폴더에 없습니다"
   },
   "show.problem.name": {
-   "en": "{file}: a control character in the file name",
-   "ko": "{file}: 파일 이름에 제어 문자가 있습니다"
+   "en": "{file}: the file name is not UTF-8 text or holds a control character; rename it",
+   "ko": "{file}: 파일 이름이 UTF-8 글자가 아니거나 제어 문자가 있습니다. 이름을 바꾸세요"
   },
   "show.problem.outside": {
    "en": "{file}: \"{ref}\" points outside the folder; hand over the folder that holds both, or copy the file in",
@@ -3885,6 +3885,10 @@
   "show.reason.name-taken": {
    "en": "the laptop folder name is used by other files; pass another --name",
    "ko": "노트북에 같은 이름의 다른 폴더가 있음 — 다른 --name을 주세요"
+  },
+  "show.reason.pending": {
+   "en": "this hand-over's copy has not been compared yet",
+   "ko": "이번 건네기의 복사가 아직 대조되지 않음"
   },
   "show.reason.timeout": {
    "en": "the copy timed out",

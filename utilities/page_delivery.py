@@ -149,7 +149,7 @@ def read_config(path: Path | None = None) -> dict:
             raise ShowError(f'{path}: "laptop.ssh_user" must be a plain user name')
         if lport is not None and (not isinstance(lport, int) or isinstance(lport, bool) or not 1 <= lport <= 65535):
             raise ShowError(f'{path}: "laptop.ssh_port" must be a port number')
-        if not isinstance(folder, str) or not (folder.startswith('~/') or folder.startswith('/')) \
+        if not isinstance(folder, str) or not (folder in ('~', '~/') or folder.startswith(('~/', '/'))) \
                 or '..' in folder.split('/') or any(c in folder for c in '\n\r\0'):
             raise ShowError(f'{path}: "laptop.dir" must be an absolute or ~/ folder on the laptop')
     return data
@@ -184,7 +184,9 @@ def _record_port(port: int) -> None:
 class _Refs(html.parser.HTMLParser):
     """Relative references a page needs (resources) or links to (navigation)."""
     RESOURCE = {'src', 'poster', 'data', 'srcset', 'imagesrcset'}
-    LINK_RESOURCE = {'stylesheet', 'icon', 'preload', 'modulepreload', 'manifest', 'prefetch', 'apple-touch-icon'}
+    # Among <link>s only a style sheet is needed for the page to open; a
+    # missing icon, manifest or preload/prefetch hint is reported, not refused.
+    LINK_RESOURCE = {'stylesheet'}
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -338,6 +340,15 @@ def _refs_in(root: Path, rel: str, size: int) -> list[tuple[str, str]]:
     return found
 
 
+def _printable_name(rel: str) -> bool:
+    """UTF-8 without control characters: a name the address, the log and the laptop can carry."""
+    try:
+        rel.encode('utf-8')
+    except UnicodeEncodeError:      # bytes that are not UTF-8 arrive as surrogates
+        return False
+    return not any(ord(c) < 32 or ord(c) == 127 for c in rel)
+
+
 def check_bundle(root: Path, entry: str, *, from_page: bool = False
                  ) -> tuple[list[str], list[str], dict[str, int]]:
     """Problems that break the page (errors), broken links (warnings), and the bundle's files.
@@ -350,6 +361,8 @@ def check_bundle(root: Path, entry: str, *, from_page: bool = False
     files = _Files(root, listed=not from_page)
     errors: list[str] = []
     warnings: list[str] = []
+    if not _printable_name(entry):
+        return [t('show.problem.name', file=ascii(entry))], [], {}
     if not files.has(entry):
         errors.append(t('show.problem.missing', file=entry, ref=entry))
     queue = [entry] if from_page else list(files.sizes)
@@ -370,8 +383,8 @@ def check_bundle(root: Path, entry: str, *, from_page: bool = False
     bundle = {rel: files.sizes[rel] for rel in sorted(reached)}
     folded: dict[str, str] = {}
     for rel in bundle:
-        if any(ord(c) < 32 or ord(c) == 127 for c in rel):
-            errors.append(t('show.problem.name', file=repr(rel)))
+        if not _printable_name(rel):
+            errors.append(t('show.problem.name', file=ascii(rel)))
             continue
         key = unicodedata.normalize('NFC', rel).casefold()
         if key in folded:
@@ -456,7 +469,7 @@ def _bundle_id(token: str) -> str:
 
 
 def register(state: Path, root: Path, entry: str, name: str | None, files: dict[str, int],
-             from_page: bool) -> dict:
+             from_page: bool, laptop: bool = False) -> dict:
     """Add or refresh a bundle; handing the same folder (or page) again keeps its address and name."""
     bundles = _registry(state)
     now = time.time()
@@ -468,6 +481,12 @@ def register(state: Path, root: Path, entry: str, name: str | None, files: dict[
     record.update({'id': _bundle_id(token), 'name': name, 'source': str(root), 'entry': entry, 'page': page,
                    'updated': now, 'files': len(files), 'bytes': sum(files.values())})
     record.pop('only', None)
+    # The last copy was of earlier content: until this hand-over's copy is
+    # compared, the laptop has not been confirmed (an interrupted or removed
+    # copy must not keep reading "arrived").
+    record.pop('laptop', None)
+    if laptop:
+        record['laptop'] = {'state': 'missing', 'reason': 'pending', 't': now}
     if from_page:
         record['only'] = sorted(files)      # the server serves exactly these
     bundles[token] = record
@@ -559,6 +578,9 @@ class ShowHandler(viewer.ViewerHandler):
             return fd
         if not trailing:
             os.close(fd)
+            only = self.bundle.get('only')
+            if only is not None and '/'.join(rest + ['index.html']) not in only:
+                self._error(404); return None       # not a folder this page uses
             self.send_response(301); self.send_header('Location', viewer._encoded(parts) + '/')
             self.send_header('Content-Length', '0'); self.end_headers(); return None
         try:
@@ -621,7 +643,7 @@ class ShowServer(ThreadingHTTPServer):
         headers = getattr(handler, 'headers', None)
         agent = (headers.get('User-Agent', '') if headers else '')[:300]
         kind = 'check' if headers is not None and headers.get(CHECK_HEADER) == '1' else \
-            'browser' if agent.startswith('Mozilla/') else 'other'
+            'browser' if agent.startswith('Mozilla/') and 'headless' not in agent.lower() else 'other'
         bundle = getattr(handler, 'bundle', None)
         row = {'t': round(time.time(), 3), 'id': bundle['id'] if bundle else None,
                'm': getattr(handler, 'command', None), 'p': getattr(handler, 'rel', ''),
@@ -758,12 +780,27 @@ def _stop(pid: int) -> None:
     time.sleep(0.1)
 
 
+# Environment tags by which dispatch and verification cleanup find a worker's
+# leftovers (`dispatch_contract_base.ATTEMPT_DESCENDANT_ENV`, CLEANUP_OWNER_ENV,
+# the verification lease's scope). The user's server outlives the worker that
+# happened to start it, so it carries none of them (as `dispatch-owner.py` does
+# for a route started from inside a worker).
+WORKER_TAGS = ('AGENT_DISPATCH_ATTEMPT_ID', 'AGENT_DISPATCH_PARENT_ATTEMPT_ID', 'AGENT_CLEANUP_OWNER_ATTEMPT_ID',
+               'HEARTING_VERIFICATION_SCOPE')
+
+
+def server_environment(environ=None) -> dict[str, str]:
+    environ = os.environ if environ is None else environ
+    return {key: value for key, value in environ.items()
+            if key not in WORKER_TAGS and not key.startswith('AGENT_DISPATCH_')}
+
+
 def _spawn(sock: socket.socket, state: Path) -> int:
     log = os.open(state / 'server.log', os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         process = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), '--serve', str(sock.fileno()), '--state', str(state)],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(state),
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(state), env=server_environment(),
             start_new_session=True, pass_fds=(sock.fileno(),))
     finally:
         os.close(log)
@@ -822,7 +859,10 @@ def _ssh(laptop: dict) -> list[str]:
 
 
 def _remote_base(laptop: dict) -> str:
+    """The laptop folder as a shell word; `~`, `~/` and `~/x` start at the laptop's $HOME."""
     folder = laptop['dir'].rstrip('/') or '/'
+    if folder == '~':
+        return '"$HOME"'
     return '"$HOME"/' + shlex.quote(folder[2:]) if folder.startswith('~/') else shlex.quote(folder)
 
 
@@ -921,6 +961,9 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None) -> dic
     """One bundle's links and states, the same for `show` and `--status`."""
     browser = browser_seen(rows, bundle)
     laptop = bundle.get('laptop')
+    if laptop and laptop.get('t', 0) < bundle.get('updated', 0):
+        # A copy of earlier content (an older record): this hand-over's copy is unconfirmed.
+        laptop = {'state': 'missing', 'reason': 'pending', 't': bundle.get('updated', 0)}
     states = []
     if browser:
         states.append('opened')
@@ -993,12 +1036,13 @@ def cmd_show(target: str, name: str | None, as_json: bool) -> int:
         return 3
     state = state_dir()
     with _locked(state):
-        bundle = register(state, root, entry, name, files, from_page)
+        bundle = register(state, root, entry, name, files, from_page, laptop=bool(config.get('laptop')))
         server = ensure_server(state)
     check = self_check(server['port'], bundle, root, files)
     laptop = config.get('laptop')
     if laptop:
         result = copy_to_laptop(laptop, bundle, root, files)
+        result.setdefault('t', time.time())
         with _locked(state):
             bundles = _registry(state)
             if bundle['token'] in bundles:

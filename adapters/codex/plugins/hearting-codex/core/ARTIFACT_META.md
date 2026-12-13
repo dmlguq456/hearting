@@ -579,14 +579,17 @@ served. Pages are served as they are, without the viewer's sandbox, so
 `fetch()` and module scripts work; `Referrer-Policy: no-referrer` keeps the
 address away from outside resources. Requests are logged with their
 User-Agent in `~/.local/state/hearting/show/access.log`; the command's own
-checks are marked there and never count as the person's.
+checks and headless browsers are logged apart and never count as the
+person's. The server drops the dispatch and verification cleanup tags of the
+session that started it, so it outlives that session or worker.
 
 **Checks before handing over.** A reference the page needs (image, video,
-style, script, frame) that points outside the folder, uses an absolute path,
-is missing, or differs from the file's name only in Unicode form, and two
-names that become one on the laptop (case or Unicode form), stop the
-hand-over with the list to fix. Links to other pages and guessed module
-imports are only reported. A folder hands over every file in it; a single page
+style sheet, script, frame) that points outside the folder, uses an absolute
+path, is missing, or differs from the file's name only in Unicode form, two
+names that become one on the laptop (case or Unicode form), and a file name
+that is not UTF-8 text stop the hand-over with the list to fix. Links to other
+pages, icons, manifests, preload or prefetch hints and guessed module imports
+are only reported. A folder hands over every file in it; a single page
 hands over itself and what it reaches through its references (linked pages
 included), so a page saved beside unrelated work does not carry that work
 along. Hand over the folder when the page loads files by script (`fetch()`).
@@ -597,9 +600,11 @@ or page again keeps its address.
 ..., "dir": "~/<folder>"}` in the same file, the folder is copied to
 `<dir>/<name>/` over ssh and its file count and sizes are compared there. Files
 only: nothing is opened on the laptop. A folder of that name that the command
-did not create is left alone and `<name>-<id>` is used. When the laptop cannot
-be reached the output says the page has not arrived; folders over 1 GB are not
-copied.
+did not create is left alone and `<name>-<id>` is used; `"dir": "~"` is the
+laptop's home folder. When the laptop cannot be reached the output says the
+page has not arrived; folders over 1 GB are not copied. Handing a page over
+again clears the earlier arrival: until this hand-over's copy is compared,
+`--status` says it has not arrived, also when that copy was cut off.
 
 **After a reboot** the server starts again at the next `hearting show` or
 `--status`, at the same address. No boot unit is installed: that would add an

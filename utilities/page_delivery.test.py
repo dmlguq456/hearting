@@ -23,16 +23,26 @@ import page_delivery as D  # noqa: E402
 
 TOOL = HERE / 'page_delivery.py'
 CHROME_WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
+HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36'
+# Runs the remote command locally with the laptop's HOME. FAKE_SSH_MODE: down (no
+# tunnel), hang (the copy never finishes), partial (one file lost on the way).
 FAKE_SSH = r'''#!/usr/bin/env python3
-import os, sys
-if os.environ.get('FAKE_SSH_MODE') == 'down':
+import os, sys, time
+mode = os.environ.get('FAKE_SSH_MODE')
+if mode == 'down':
     sys.stderr.write('ssh: connect to host localhost port 2222: Connection refused\n')
     sys.exit(255)
 args, i = sys.argv[1:], 0
 while i < len(args) and args[i].startswith('-'):
     i += 2 if args[i] in ('-o', '-p') else 1
+command = ' '.join(args[i + 1:])
+if 'tar -xf' in command and mode == 'hang':
+    time.sleep(60)
+    sys.exit(255)
+if mode == 'partial':
+    command = command.replace('tar -xf -;', 'tar -xf -; rm -f style.css;')
 os.environ['HOME'] = os.environ['FAKE_LAPTOP_HOME']
-os.execvp('sh', ['sh', '-c', ' '.join(args[i + 1:])])
+os.execvp('sh', ['sh', '-c', command])
 '''
 
 
@@ -170,7 +180,9 @@ class ShowTests(unittest.TestCase):
         for path in ('/', f'/{segment}/', f'/{segment}/img/', f'/{segment}/.secret',
                      '/analysis-0000000000000000/', '/' + D.PROBE + '/'):
             self.assertEqual(self.request(port, path)[0], 404, path)
-        self.assertEqual(self.request(port, f'/{segment}')[0], 301)
+        # A page hands over no folder: without an index.html it uses, no redirect either.
+        self.assertEqual(self.request(port, f'/{segment}')[0], 404)
+        self.assertEqual(self.request(port, f'/{segment}/img')[0], 404)
 
     def test_a_page_carries_what_it_references_and_a_folder_carries_everything(self):
         self.set_config(port=free_port())
@@ -184,6 +196,42 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(self.request(port, prefix(page) + '/notes.txt')[0], 404)
         self.assertEqual(self.request(port, prefix(folder) + '/notes.txt')[0], 200)
         self.assertEqual(self.request(port, prefix(page) + '/style.css')[0], 200)
+        # Folder mode: hidden names stay hidden although they sit in the folder,
+        # and a sub-folder redirects to its slash form (page mode: 404 above).
+        self.assertEqual(self.request(port, prefix(folder) + '/.secret')[0], 404)
+        self.assertEqual(self.request(port, prefix(folder) + '/img')[0], 301)
+        self.assertEqual(self.request(port, prefix(page) + '/img')[0], 404)
+
+    def test_an_unrelated_pid_in_server_json_is_left_alone_and_the_port_moves(self):
+        holder_code = ('import socket, sys, time; s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1); '
+                       'print(s.getsockname()[1], flush=True); time.sleep(600)')
+        holder = subprocess.Popen([sys.executable, '-c', holder_code], env=self.env, stdout=subprocess.PIPE,
+                                  text=True, start_new_session=True)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(lambda: holder.poll() is None and holder.kill())
+        held = int(holder.stdout.readline())
+        self.set_config(port=held)
+        show_state = self.state / 'hearting' / 'show'
+        show_state.mkdir(parents=True)
+        (show_state / 'server.json').write_text(json.dumps({'pid': holder.pid, 'port': held}))
+        report = self.show_json(str(self.page))
+        self.assertNotEqual(report['server']['port'], held)
+        self.assertIsNone(holder.poll())              # someone else's listener is never stopped
+        self.assertEqual(self.read_config()['port'], report['server']['port'])
+
+    def test_the_server_carries_no_worker_cleanup_tags(self):
+        self.set_config(port=free_port())
+        tags = {'AGENT_DISPATCH_ATTEMPT_ID': 'att-show-test', 'AGENT_DISPATCH_PARENT_ATTEMPT_ID': 'att-parent',
+                'AGENT_CLEANUP_OWNER_ATTEMPT_ID': 'att-show-test', 'HEARTING_VERIFICATION_SCOPE': 'scope-show-test',
+                'AGENT_DISPATCH_JOBS': '/nonexistent/jobs.log'}
+        done = self.run_show(str(self.page), extra=tags)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        environ = Path(f"/proc/{self.server()['pid']}/environ").read_bytes().split(b'\0')
+        keys = {item.partition(b'=')[0].decode() for item in environ}
+        self.assertIn('HS_TEST_MARKER', keys)
+        self.assertFalse(keys & set(tags), keys & set(tags))
+        self.assertEqual(D.server_environment({**tags, 'HOME': '/h'}), {'HOME': '/h'})
 
     def test_status_before_any_hand_over_starts_nothing(self):
         done = self.run_show('--status')
@@ -221,6 +269,7 @@ class ShowTests(unittest.TestCase):
         port = report['server']['port']
         path = bundle['url'].split(str(port), 1)[1]
         self.request(port, path, agent='curl/8.5.0')
+        self.request(port, path, agent=HEADLESS)        # an agent's own browser screenshot
         status = self.show_json('--status', bundle['id'])['bundles'][0]
         self.assertEqual(status['states'], ['pending'])     # a tool's request is not the person's
         self.request(port, path, agent=CHROME_WINDOWS)
@@ -233,6 +282,7 @@ class ShowTests(unittest.TestCase):
         kinds = {row['kind'] for row in rows}
         self.assertEqual(kinds, {'check', 'other', 'browser'})
         self.assertTrue(all(row['ua'] == D.CHECK_AGENT for row in rows if row['kind'] == 'check'))
+        self.assertEqual({row['kind'] for row in rows if 'HeadlessChrome' in row['ua']}, {'other'})
         self.assertNotIn(path.split('/')[1], json.dumps(rows))      # the address token is not logged
 
     def test_a_stopped_server_comes_back_at_the_same_address(self):
@@ -308,11 +358,30 @@ class ShowTests(unittest.TestCase):
         show = self.state / 'hearting' / 'show'
         self.assertFalse((show / 'bundles.json').exists())
         self.assertFalse((show / 'server.json').exists())
-        (broken / 'index.html').write_text('<a href="../elsewhere.html">nav</a>', encoding='utf-8')
+        (broken / 'index.html').write_text(
+            '<link rel="icon" href="favicon.ico"><link rel="manifest" href="app.webmanifest">'
+            '<link rel="prefetch" href="next.html"><a href="../elsewhere.html">nav</a>', encoding='utf-8')
         (broken / 'a.png').unlink()
         done = self.run_show(str(broken))
-        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.returncode, 0, done.stderr)       # the page opens without these
         self.assertIn('note: index.html: "../elsewhere.html" points outside the folder', done.stdout)
+        for missing in ('favicon.ico', 'app.webmanifest', 'next.html'):
+            self.assertIn(f'note: index.html: "{missing}" is not in the folder', done.stdout)
+
+    def test_a_name_that_is_not_utf8_is_refused_before_anything_starts(self):
+        self.set_config(port=free_port())
+        folder = self.base / 'work' / 'legacy'
+        folder.mkdir(parents=True)
+        (folder / 'index.html').write_text('<p>page</p>', encoding='utf-8')
+        fd = os.open(os.path.join(os.fsencode(folder), b'\xb1\xd7\xb8\xb2.png'), os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(fd)                                    # a CP949 name
+        done = self.run_show(str(folder))
+        self.assertEqual(done.returncode, 3, done.stderr)
+        self.assertNotIn('Traceback', done.stderr)
+        self.assertIn('not UTF-8', done.stderr)
+        show = self.state / 'hearting' / 'show'
+        self.assertFalse((show / 'bundles.json').exists())
+        self.assertFalse((show / 'server.json').exists())
 
     def test_no_tunnel_says_the_laptop_has_not_received_it(self):
         self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'ssh_port': 2222, 'dir': '~/agent_delivery'})
@@ -340,6 +409,69 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(laptop['url'], 'file://' + str(target) + '/%EB%B6%84%EC%84%9D%20%EA%B2%B0%EA%B3%BC.html')
         again = self.show_json(str(self.page))['bundle']['laptop']
         self.assertEqual(again['dir'], laptop['dir'])             # the same hand-over reuses its folder
+
+    def test_a_new_hand_over_forgets_the_last_laptop_arrival(self):
+        laptop = {'ssh_host': 'localhost', 'ssh_port': 2222, 'dir': '~/agent_delivery'}
+        self.set_config(port=free_port(), laptop=laptop)
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        self.assertEqual(first['states'], ['arrived'])
+
+        def status():
+            return self.show_json('--status', first['id'])['bundles'][0]
+
+        # Changed content, tunnel down: not arrived, here and in --status.
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        report = self.show_json(str(self.page), extra={'FAKE_SSH_MODE': 'down'})['bundle']
+        self.assertEqual((report['states'], report['laptop']['reason']), (['pending'], 'unreachable'))
+        self.assertEqual(status()['states'], ['pending'])
+
+        # A copy cut off while it runs (a tool time limit): another session's
+        # --status during the copy, and after the cut, says not arrived.
+        self.assertEqual(self.show_json(str(self.page))['bundle']['states'], ['arrived'])
+        (self.page / 'notes.txt').write_text('changed again', encoding='utf-8')
+        before = json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())
+        updated = next(iter(before['bundles'].values()))['updated']
+        copying = subprocess.Popen([sys.executable, str(TOOL), str(self.page)], cwd=self.base,
+                                   env={**self.env, 'FAKE_SSH_MODE': 'hang'}, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(copying.wait)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            record = next(iter(json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles'].values()))
+            if record['updated'] > updated:
+                break
+            time.sleep(0.05)
+        during = status()
+        self.assertEqual((during['states'], during['laptop']['reason']), (['pending'], 'pending'))
+        self.assertNotIn('url', during['laptop'])
+        os.killpg(copying.pid, signal.SIGKILL)
+        copying.wait()
+        self.assertEqual(status()['states'], ['pending'])
+
+        # The laptop entry removed: the next hand-over drops the old arrival.
+        self.set_config(port=self.read_config()['port'])
+        done = self.run_show(str(self.page))
+        self.assertIn('State: handed over, not yet confirmed', done.stdout)
+        self.assertNotIn('Laptop', done.stdout)
+        self.assertEqual(status()['states'], ['pending'])
+
+    def test_a_partial_copy_is_reported_as_incomplete(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'partial'})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('Laptop: copy incomplete (5/6 files match)', done.stdout)
+        self.assertIn('State: handed over, not yet confirmed', done.stdout)
+        report = self.show_json('--status')['bundles'][0]
+        self.assertEqual((report['laptop']['state'], report['states']), ('mismatch', ['pending']))
+
+    def test_a_laptop_dir_of_tilde_means_the_laptop_home(self):
+        for folder, name in (('~/', 'slash'), ('~', 'bare')):
+            self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': folder})
+            report = self.show_json(str(self.page), '--name', name)
+            self.assertEqual(report['bundle']['laptop']['state'], 'arrived', folder)
+            self.assertEqual(Path(report['bundle']['laptop']['dir']), (self.laptop_home / name).resolve())
+            self.kill_server()
+        self.assertFalse((self.laptop_home / '~').exists())
 
     def test_user_config_is_validated_and_reported(self):
         with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}):
