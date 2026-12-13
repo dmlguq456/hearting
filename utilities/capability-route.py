@@ -2375,7 +2375,8 @@ def main():
                     'Dirty edits remain in the original worktree. Read the evidence for original/prepared paths; '
                     'reapply only task-scoped changes when a new worktree was prepared, preserving user data.')
             started={**started, **compose_observations(route)}
-            print(json.dumps(started,ensure_ascii=False),flush=True)
+            from start_receipt import stdout_result
+            print(json.dumps(stdout_result(started),ensure_ascii=False),flush=True)
         # Bookkeeping runs after the work has started: the start does not depend on it (the sweep
         # never closes this route, and a cycle it seals is never the one this route begins or continues).
         _route_autoclose(artifact_root,"compose",route)
@@ -2535,7 +2536,8 @@ def main():
         if access_change is not None:
             result={**result,"access_change":access_change}
         result={**result, **compose_observations(route)}
-        print(json.dumps(result,ensure_ascii=False))
+        from start_receipt import stdout_result
+        print(json.dumps(stdout_result(result),ensure_ascii=False))
         from start_receipt import print_next_line
         print_next_line(result, jobs=jobs)
         return 0
