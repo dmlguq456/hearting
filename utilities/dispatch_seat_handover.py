@@ -1136,6 +1136,30 @@ def _role_actor(relation: dict, harness: str, sid: str) -> bool:
                for field in ("origin", "holder"))
 
 
+def _release_selection(candidates, harness: str, sid: str):
+    """The one relation a release by ``(harness, sid)`` can mean, or None.
+
+    One rule shared by recording a release and by folding release rows back:
+    a uniquely held relation (holder is the actor) wins; otherwise a sole
+    actor candidate that is a confirmed multi-hop successor of the actor
+    (lineage of at least two edges starting at the actor). A direct
+    successor the actor merely originated is not selectable: binding it
+    would release the successor's role, and a resumed actor's own held role
+    beside it is the marker relation this rule must not lose.
+    """
+    actor = {"harness": harness, "sid": sid}
+    held = [relation for relation in candidates if relation.get("holder") == actor]
+    if len(held) == 1:
+        return held[0]
+    if not held and len(candidates) == 1:
+        candidate = candidates[0]
+        lineage = candidate.get("lineage") or []
+        if (len(lineage) >= 2 and candidate.get("origin") == actor
+                and isinstance(lineage[0], dict) and lineage[0].get("from") == sid):
+            return candidate
+    return None
+
+
 def _role_states(seat_key: Optional[str] = None, *, rows=None, marker_relations=()) -> tuple[dict, set]:
     states, released = {}, set()
     canonical = {}
@@ -1162,39 +1186,36 @@ def _role_states(seat_key: Optional[str] = None, *, rows=None, marker_relations=
                 canonical.setdefault(key, {})[identity] = item
         if (row.get("event") == "steward-release" and row.get("generation")
                 and row.get("seat_key", key) == key):
-            # Old release rows have no full payload. Bind them to the unique
-            # actor-compatible relation at this point in their canonical ledger.
-            actor = {"harness": row.get("harness"), "sid": row.get("sid")}
-
-            def _actor_candidates(basis):
-                return {identity: relation
-                        for identity, relation in _current_roles(basis).items()
-                        if _role_actor(relation, row.get("harness"), row.get("sid"))}
-
-            def _held(cands):
-                return {identity: relation for identity, relation in cands.items()
-                        if relation.get("holder") == actor}
-
+            # Old release rows have no full payload. Bind them with the same
+            # selection rule record_steward_release writes by.
             history = {identity: relation for identity, relation in canonical.get(key, {}).items()
                        if identity[1] != "marker"
                        and str(relation.get("generation")) == str(row["generation"])}
-            whole = {identity: relation for identity, relation in canonical.get(key, {}).items()
-                     if str(relation.get("generation")) == str(row["generation"])}
-            basis = history or whole
-            candidates = _actor_candidates(basis)
-            held = _held(candidates)
-            if len(held) == 1:
-                released.update(held)
-            elif history and not held:
-                # Same seat, same generation: the canonical predecessor
-                # (actor only as origin, handed to its successor) beside the
-                # actor's own resumed role, which may live only on its marker.
-                # Bind the held role when exactly one exists (marker may
-                # already be gone, in which case nothing binds and the
-                # predecessor stays open for its holder).
-                held_whole = _held(_actor_candidates(whole))
-                if len(held_whole) == 1:
-                    released.update(held_whole)
+            basis = history or {identity: relation for identity, relation in canonical.get(key, {}).items()
+                                if str(relation.get("generation")) == str(row["generation"])}
+            candidates = {identity: relation
+                          for identity, relation in _current_roles(basis).items()
+                          if _role_actor(relation, row.get("harness"), row.get("sid"))}
+            selected = _release_selection(list(candidates.values()), row.get("harness"), row.get("sid"))
+            if selected is not None:
+                released.update(identity for identity, relation in candidates.items()
+                                if relation is selected)
+            elif history:
+                # The held role may live only on its marker, which the history
+                # basis excludes; bind it when it is the unique held candidate
+                # there (its marker may already be gone, then nothing binds
+                # and the predecessor stays open for its holder).
+                whole = {identity: relation for identity, relation in canonical.get(key, {}).items()
+                         if str(relation.get("generation")) == str(row["generation"])}
+                whole_candidates = {identity: relation
+                                    for identity, relation in _current_roles(whole).items()
+                                    if _role_actor(relation, row.get("harness"), row.get("sid"))}
+                selected_whole = _release_selection(list(whole_candidates.values()),
+                                                    row.get("harness"), row.get("sid"))
+                if selected_whole is not None and selected_whole.get("holder") == {
+                        "harness": row.get("harness"), "sid": row.get("sid")}:
+                    released.update(identity for identity, relation in whole_candidates.items()
+                                    if relation is selected_whole)
     return _current_roles(states), released
 
 
@@ -1812,22 +1833,24 @@ def record_steward_release(seat, harness: str, sid: str, generation: str, now=No
         return False
     current = [row for row in resolved_steward_relations(seat_key=seat.key, include_released=True)
                if str(row.get("generation")) == str(generation) and _role_actor(row, harness, sid)]
+    selected = _release_selection(current, harness, sid)
     if relation is not None:
         matched = [row for row in current
                    if _role_identity(row) == _role_identity(relation)
                    or _role_follows(relation, row)]
-        if len(matched) != 1:
+        # Write the row only when the relation this call matched is the very
+        # relation the shared selection rule picks; otherwise the fold would
+        # bind a different role (or none) while answering True.
+        if len(matched) != 1 or selected is None or _role_identity(selected) != _role_identity(matched[0]):
             return False
         current = matched
-    elif len(current) > 1:
-        # Same generation, same seat: the handed-over predecessor (actor only
-        # as origin) beside the actor's own resumed role (actor as holder).
-        # The releasable relation is the held one; still ambiguous otherwise.
-        held = [row for row in current
-                if row.get("holder") == {"harness": harness, "sid": sid}]
-        if len(held) != 1:
+    elif selected is None:
+        if current:
             return False
-        current = held
+        # No candidate at all: the legacy bare-row check below may still
+        # prove an already-recorded physical-only release.
+    else:
+        current = [selected]
     if current and current[0].get("released"):
         return True
     # Preserve the legacy physical-only writer. A bare old release is not

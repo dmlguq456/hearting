@@ -910,7 +910,29 @@ class OldIdAfterClearTest(f.GrantFixture):
         self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
         self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
 
-
+    def test_release_without_relation_picks_the_held_role_only_when_unique(self):
+        # Direct record_steward_release without a relation: the shared
+        # selection rule picks the actor's held role when it is unique, and
+        # refuses when held candidates are ambiguous.
+        self.hand_over()
+        self.watch('z', self.seat)
+        generation = self.ho.steward_marker_generation(
+            __import__('json').loads(self.marker_path.read_text()))
+        with self.tidy.seat_lock(self.seat.key):
+            self.assertTrue(self.ho.record_steward_release(
+                self.seat, 'claude', 'a1', generation))
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        me = {'harness': 'claude', 'sid': 'a1'}
+        other = {'harness': 'claude', 'sid': 'a2'}
+        held = {'holder': me, 'origin': me, 'lineage': []}
+        held2 = {'holder': me, 'origin': me, 'lineage': [], 'targets': ['other']}
+        predecessor = {'holder': other, 'origin': me, 'lineage': [{'from': 'a1', 'to': 'a2'}]}
+        multi_hop = {'holder': {'harness': 'claude', 'sid': 'a3'}, 'origin': me,
+                     'lineage': [{'from': 'a1', 'to': 'a2'}, {'from': 'a2', 'to': 'a3'}]}
+        self.assertIs(self.ho._release_selection([held, predecessor], 'claude', 'a1'), held)
+        self.assertIsNone(self.ho._release_selection([held, held2], 'claude', 'a1'))
+        self.assertIsNone(self.ho._release_selection([predecessor], 'claude', 'a1'))
+        self.assertIs(self.ho._release_selection([multi_hop], 'claude', 'a1'), multi_hop)
 
     def test_old_id_unwatch_changes_nothing_and_revives_no_holder(self):
         self.hand_over()
