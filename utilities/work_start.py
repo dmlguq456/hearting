@@ -2873,7 +2873,7 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     return _capacity_pause(result, attention[0], resume)
                 return {**result, "state": "needs-attention", "reason": attention[0]["reason"],
                         "node": attention[0].get("node", ""),
-                        **{key: attention[0][key] for key in ("next_action", "retry_when", "detail") if attention[0].get(key)}}
+                        **{key: attention[0][key] for key in ("next_action", "retry_when", "detail", "required_action", "launch_reason") if attention[0].get(key)}}
         if joined["state"] != "ready":
             if wait:
                 return _wait_expired(result)
@@ -3303,6 +3303,7 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
                     f"`--pin {pin_target}=<harness>`.")
                 return {**result, "state": "needs-attention", "reason": step["reason"],
                         "result": outcome, "replacement_attention": [step],
+                        **{key: step[key] for key in ("required_action", "launch_reason", "detail") if step.get(key)},
                         "parent_next": "inspect-receipt", "parent_next_command": "",
                         "next_step": f"The unit worker {_unit_stop(source, True)}; its recovery reported "
                             f"{step['reason']}. " + (elsewhere or step.get("retry_when") or step.get("next_step")
@@ -3958,7 +3959,21 @@ def _arm_capacity_resume(result, path, jobs):
     except (OSError, ValueError):
         armed = None
     if not armed:
+        if result.get("reason") == "replacement-launch-not-started":
+            return {**result, "required_action": "inspect-preparation",
+                    "parent_next": "inspect-receipt", "parent_next_command": "",
+                    "next_step": "No automatic recheck was armed. Inspect the receipt; the refused "
+                                 "frame or unit replacement will not restart automatically, and a new compose may be needed."}
         return result
+    if (armed.get("cause") == "launch-not-started"
+            and result.get("reason") == "replacement-launch-not-started"):
+        return {**result, "state": "waiting-capacity", "retry_at": armed["resume_at"],
+                "auto_resume": armed, "required_action": "wait-for-auto-resume",
+                "parent_next": "end-turn", "parent_next_reason": "launch-auto-resume",
+                "next_step": ("The frame or unit replacement did not start. The runtime rechecks the route "
+                    f"at {armed['resume_at']} and reports the result; this does not automatically restart "
+                    "the refused replacement and a new compose may be needed. End this turn and wait for "
+                    "the notice.")}
     if armed.get("cause") == "launch-not-started":
         # A pause like a full start budget, not a refusal: the runtime starts the same owner
         # itself. Parallel starts that met a busy admission lock read as refused and were

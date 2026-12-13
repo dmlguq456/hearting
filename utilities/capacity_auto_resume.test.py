@@ -679,6 +679,31 @@ class ReceiptAndNoticeTest(unittest.TestCase):
         with mock.patch.object(C, "arm", return_value=None):
             self.assertEqual(work_start._arm_capacity_resume(dict(pause), "/r", "/j"), pause)   # unarmed: unchanged
 
+    def test_unarmed_frame_replacement_requires_receipt_inspection(self):
+        import work_start
+        pause = {"state": "needs-attention", "reason": "replacement-launch-not-started",
+                 "required_action": "resume-later", "parent_next": "bounded-wait"}
+        with mock.patch.object(C, "arm", return_value=None):
+            result = work_start._arm_capacity_resume(pause, "/r", "/j")
+        self.assertEqual((result["required_action"], result["parent_next"], result["parent_next_command"]),
+                         ("inspect-preparation", "inspect-receipt", ""))
+        self.assertIn("will not restart automatically", result["next_step"])
+
+    def test_frame_and_unit_recheck_notice_does_not_claim_restart(self):
+        record = {"route_id": "rt-probe", "jobs": "/tmp/jobs", "route_file": "/tmp/route",
+                  "retry_at": "2026-10-07T12:00:00Z", "cause": "launch-not-started"}
+        with mock.patch("session_identity.identity", return_value=SimpleNamespace(
+                known=True, harness="codex", session_id="sid-test")), \
+             mock.patch("session_notice.notify") as notify:
+            for reason in ("frame-outcome-needs-inspection", "unit-outcome-needs-inspection"):
+                C._notify(record, {"state": "needs-attention", "reason": reason,
+                    "parent_next": "compose", "parent_next_command": "compose-fixture"})
+                text = notify.call_args.kwargs["text"]
+                self.assertIn("replacement did not restart", text)
+                self.assertNotIn("started again", text)
+                if reason.startswith("unit-"):
+                    self.assertIn("compose-fixture", text)
+
     def test_a_start_budget_resume_receipt_ends_the_turn_instead_of_asking_for_a_report(self):
         import work_start
         pause = {"state": "waiting-capacity", "reason": "launch-capacity-wait",
