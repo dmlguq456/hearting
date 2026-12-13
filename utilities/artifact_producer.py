@@ -480,9 +480,11 @@ def same_flow_source_cycle(root: Path, campaign_id: str, *, capability: str,
                            route_chain_identity=None) -> Optional[str]:
     """The most recent cycle of the same flow, or None; never another flow's cycle.
 
-    Order: the composing session's own route cycle in this campaign, then the
-    latest cycle whose route capability is ``capability``. Records are read newest
-    first and only until the answer is known.
+    Order: the composing session's own route cycle in this campaign within the
+    same capability, then the latest cycle whose route capability is
+    ``capability``. A session cycle of another capability is never chosen: a
+    session composing unrelated work in one campaign does not chain its flows.
+    Records are read newest first and only until the answer is known.
     """
     campaign = read_campaign(root, campaign_id)
     cycles = (campaign or {}).get("cycles")
@@ -509,11 +511,7 @@ def same_flow_source_cycle(root: Path, campaign_id: str, *, capability: str,
                 lineages[route_id] = None
         return lineages[route_id]
 
-    composed = _session_route_ids(root, campaign, route_chain_identity) if route_chain_identity else set()
-    session_cycle = _newest_session_cycle(cycles, unique, composed, record, lineage) if composed else None
-    if session_cycle is not None:
-        return session_cycle
-    for cycle_id in reversed(cycles):
+    def capability_of(cycle_id):
         rec = record(cycle_id)
         route_capability = rec.get("route_capability") if rec else None
         if not route_capability and rec and rec.get("route_file"):
@@ -523,7 +521,29 @@ def same_flow_source_cycle(root: Path, campaign_id: str, *, capability: str,
                     route_capability = (_read_json(route_file) or {}).get("capability")
             except Exception:
                 pass
-        if route_capability == capability:
+        return route_capability
+
+    composed = _session_route_ids(root, campaign, route_chain_identity) if route_chain_identity else set()
+    session_cycle = _newest_session_cycle(cycles, unique, composed, record, lineage) if composed else None
+    if session_cycle is not None and capability_of(session_cycle) == capability:
+        return session_cycle
+    if session_cycle is not None:
+        # The session's newest cycle belongs to another capability. An older one of
+        # this capability may still be the session's own, so map the session's
+        # cycles whole (the records above are cached) before the capability rule.
+        begin_cycle = {}
+        for cycle_id in unique:
+            rec = record(cycle_id)
+            if rec and rec.get("route_id"):
+                begin_cycle[rec["route_id"]] = cycle_id
+        session_cycles = _session_cycle_ids(composed, begin_cycle, lineage)
+        session_cycle = next((cycle_id for cycle_id in reversed(cycles)
+                              if cycle_id in session_cycles
+                              and capability_of(cycle_id) == capability), None)
+        if session_cycle is not None:
+            return session_cycle
+    for cycle_id in reversed(cycles):
+        if capability_of(cycle_id) == capability:
             return cycle_id
     return None
 
