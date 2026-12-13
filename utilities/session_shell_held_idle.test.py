@@ -382,9 +382,9 @@ class QuietKeyReadingTest(unittest.TestCase):
 const fs=require('node:fs'),vm=require('node:vm'),a=require('node:assert/strict');
 const text=fs.readFileSync(process.argv[1],'utf8');
 const piece=name=>{const begin=text.search(new RegExp('^(?:async )?function '+name+'\\(','m'));return text.slice(begin,text.indexOf('\n}',begin)+2);};
-const code=text.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(text.match(/^const MOUSE_KEY=.*;$/m)||[''])[0]+'\n'+piece('refreshReadiness')+'\n'+piece('observeInput');
+const code=text.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(text.match(/^const CURSOR_KEY=.*;$/m)||[''])[0]+'\n'+(text.match(/^const MOUSE_KEY=.*;$/m)||[''])[0]+'\n'+piece('refreshReadiness')+'\n'+piece('observeInput');
 function make(harness='claude'){
-  const s={Buffer,now:0,epoch:0,nativeEpoch:0,lastEnter:-1,submitted:-1,typed:0,moused:0,empty:true,keyTail:'',paste:false,relay:false,
+  const s={Buffer,now:0,epoch:0,nativeEpoch:0,lastEnter:-1,submitted:-1,typed:0,edited:0,moused:0,empty:true,keyTail:'',paste:false,relay:false,
     currentDelivery:null,sid:'sid',sequence:0,selection:0,screenRevision:0,keyRevision:-1,keyAt:0,state:'idle',harness,
     KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},asked:0,screenSnapshot:()=>[],queueDisplay:()=>{},queueProjection:()=>{}};
   s.performance={now:()=>s.now};s.source=async()=>{s.asked++;return {ok:true,ready:true};};
