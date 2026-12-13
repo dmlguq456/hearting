@@ -42,6 +42,35 @@ class PeerReadContextTest(unittest.TestCase):
         self.assertEqual(metrics["content_reads"], 1)
         self.assertEqual(metrics["full_metadata_parses"], 1)
 
+    def test_append_only_snapshot_matches_full_snapshot_and_tail_reads_on_append(self):
+        # The runner's append-only contexts serve their registry snapshot from
+        # the tail-read view: same generation bytes as a full stable snapshot,
+        # but an append costs a suffix read, not a whole-registry re-read.
+        self.jobs.write_text(row("att-a") + "\n" + row("att-b", "running") + "\n")
+        CACHE.reset_metrics()
+        append_only = PeerReadContext(registry_append_only=True)
+        snap = append_only.registry_snapshot(self.jobs)
+        full = CACHE.registry_snapshot(self.jobs)
+        self.assertEqual(snap.complete, full.complete)
+        self.assertEqual(snap.reason, full.reason)
+        self.assertEqual(snap.view.record_count, full.view.record_count)
+        self.assertEqual(snap.lines, full.lines)
+        self.assertEqual(snap.lines, tuple(self.jobs.read_text().splitlines()))
+        with self.jobs.open("a", encoding="utf-8") as handle:
+            handle.write(row("att-c", "done") + "\n")
+        CACHE.reset_metrics()
+        refreshed = PeerReadContext(registry_append_only=True).registry_snapshot(self.jobs)
+        metrics = CACHE.metrics_snapshot()
+        # Only the appended suffix was read, never the whole registry again.
+        self.assertGreaterEqual(metrics["delta_reads"], 1)
+        self.assertEqual(metrics["bytes_read"], metrics["delta_bytes_read"])
+        self.assertEqual(refreshed.view.record_count, 3)
+        self.assertEqual(refreshed.lines, tuple(self.jobs.read_text().splitlines()))
+        self.assertEqual(
+            JOIN.current_attempt_row(self.jobs, "att-c", registry_append_only=True).status, "done")
+        self.assertEqual(
+            JOIN.current_attempt_row(self.jobs, "att-c").status, "done")
+
     def test_unrelated_invalid_schema_is_ignored_and_exact_invalid_schema_fails(self):
         self.jobs.write_text(row("att-good") + "\n" + row("att-bad", schema="1") + "\n")
         context = PeerReadContext()

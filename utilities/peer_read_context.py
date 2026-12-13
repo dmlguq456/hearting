@@ -127,15 +127,34 @@ class PeerReadContext:
         projection read. A claim creates a new context, so the handed-over
         group never inherits the discovery generation.
         """
-        from dispatch_registry_cache import registry_snapshot
-
         jobs = Path(jobs)
         key = self.jobs_key(jobs)
         if key not in self._registry_snapshots:
-            try:
-                self._registry_snapshots[key] = registry_snapshot(jobs)
-            except FileNotFoundError:
-                self._registry_snapshots[key] = None
+            if self.registry_append_only:
+                # The runner's append-only contexts already assert the writer
+                # protocol for their views; serving the snapshot from that
+                # same tail-read view keeps one generation per pass without
+                # re-reading the whole registry for the snapshot's sake. The
+                # view, its lines and its completeness are the same bytes a
+                # full stable read would return for this generation.
+                from dispatch_registry_cache import RegistrySnapshot
+
+                try:
+                    view = self.registry_view(jobs, append_only=True)
+                except FileNotFoundError:
+                    view = None
+                self._registry_snapshots[key] = None if view is None else RegistrySnapshot(
+                    path_identity=str(jobs.absolute()), resolved_path=view.resolved_path,
+                    signature=tuple(view.signature), view=view, _pinned=[view, None],
+                    complete=not view.completeness_reason,
+                    reason=view.completeness_reason)
+            else:
+                from dispatch_registry_cache import registry_snapshot
+
+                try:
+                    self._registry_snapshots[key] = registry_snapshot(jobs)
+                except FileNotFoundError:
+                    self._registry_snapshots[key] = None
         return self._registry_snapshots[key]
 
     def jobs_key(self, jobs) -> str:

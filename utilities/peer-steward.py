@@ -1755,7 +1755,7 @@ def _retire_handover(duty, *, wait=None):
                 if not jobs or not Path(jobs).is_file():
                     return "skipped:successor-unverified"
                 from dispatch_registry_cache import registry_view
-                registry_view(Path(jobs))
+                registry_view(Path(jobs), append_only=True)
                 if handover._handover_candidates(
                         identity.get("harness", ""), identity.get("session_id", ""), jobs):
                     return "skipped:successor-unverified"
@@ -6472,7 +6472,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None,
                        "owner_route_id", "owner_route_hash", "owner_route_node")
 
     def fresh_recipient_row():
-        fresh = current_attempt_row(jobs, identity["attempt_id"])
+        fresh = current_attempt_row(jobs, identity["attempt_id"], registry_append_only=True)
         fresh_pair = _effective(fresh.metadata, jobs) if fresh is not None else ("", "")
         fresh_pair = (fresh_pair[0], fresh_pair[1] or harness)
         if (fresh is None or fresh.status != row.status
@@ -6549,7 +6549,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None,
                         owner_meta.get("owner_route_id") or owner_meta.get("route_id", ""),
                         owner_meta.get("owner_route_hash") or owner_meta.get("route_hash", ""))
                     def refresh_owner_observation():
-                        fresh = current_attempt_row(jobs, row.attempt_id)
+                        fresh = current_attempt_row(jobs, row.attempt_id, registry_append_only=True)
                         if fresh is None:
                             return None
                         fresh_view = registry_view(jobs, append_only=True)
@@ -6624,7 +6624,7 @@ def _resume_registered_obligation(duty, store, *, read_context=None,
             if (presence == "absent" and (recipient_harness, recipient_sid) == (harness, original_sid)
                     and row.status == "done"):
                 with lineage_effect_lock(row.metadata, jobs, recipient_sid) as current_owner:
-                    final_row = current_attempt_row(jobs, identity["attempt_id"])
+                    final_row = current_attempt_row(jobs, identity["attempt_id"], registry_append_only=True)
                     if (not current_owner or final_row is None or final_row.status != "done"
                             or any(final_row.metadata.get(key) != row.metadata.get(key)
                                    for key in identity_fields)):
