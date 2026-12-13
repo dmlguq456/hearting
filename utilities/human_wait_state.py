@@ -5953,6 +5953,23 @@ def _bounded(value):
     return dict(list(value.items())[:_SESSION_DOERS]) if isinstance(value, dict) else {}
 
 
+def _answer_waits(jobs_paths):
+    """One answer-wait observation for the panel refresh.
+
+    A lineage generation that changed mid-observation (another session's ledger
+    landed during the read) fails the whole pass with
+    `lineage-observation-changed`; observe once more, in place, so registered
+    questions do not vanish for a pass. A second such failure, and every other
+    failure, propagates exactly as before."""
+    import human_gate_observation
+    try:
+        return human_gate_observation.read_answer_waits(jobs_paths=jobs_paths)
+    except OSError as exc:
+        if str(exc) != "lineage-observation-changed":
+            raise
+        return human_gate_observation.read_answer_waits(jobs_paths=jobs_paths)
+
+
 def _refresh_cache() -> bool:
     """Run one observational refresh. Caller owns the single-flight lock."""
     try:
@@ -5960,9 +5977,7 @@ def _refresh_cache() -> bool:
         if project_root not in sys.path:
             sys.path.insert(0, project_root)
         from tools.fleet.collectors import dispatch
-        import human_gate_observation
-        result = human_gate_observation.read_answer_waits(
-            jobs_paths=dispatch.human_gate_registry_paths())
+        result = _answer_waits(dispatch.human_gate_registry_paths())
         demands = _route_demands()
         result["route_sessions"] = demands
         result["route_status"] = {}
