@@ -76,6 +76,26 @@ def save(result, jobs):
         return result
 
 
+def stdout_result(result):
+    """The start result as printed on stdout: launches without their receipt text.
+
+    Each launch's wrapper receipt is several KB and is already stored verbatim
+    in the receipt file (and jobs.log). Nobody parses it back out of stdout:
+    consumers read the top-level directive fields (state, parent_next,
+    resume_command, correction_command, receipt_file, ...) and stop there.
+    In-process callers keep the full result; only this printed copy is slimmed,
+    so the session transcript does not carry the receipt twice."""
+    if not isinstance(result, dict):
+        return result
+    launches = result.get("launches")
+    if not isinstance(launches, list):
+        return result
+    slim = dict(result)
+    slim["launches"] = [{key: value for key, value in launch.items() if key != "receipt"}
+                        if isinstance(launch, dict) else launch for launch in launches]
+    return slim
+
+
 _ANSWER_ACTIONS = {"answer-blocked-owner", "answer-failed-owner"}
 _STEP_COMMANDS = ("recovery_command", "correction_command", "resume_command", "parent_next_command", "close_command")
 

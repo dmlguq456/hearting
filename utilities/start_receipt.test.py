@@ -50,6 +50,25 @@ class StartReceiptTest(unittest.TestCase):
         self.save()
         self.assertIn('parent_next=end-turn', receipt.context('codex', 'own', self.jobs))
 
+    def test_stdout_result_carries_no_receipt_text_but_keeps_the_directive_fields(self):
+        result = {**self.result, 'receipt_file': '/tmp/start-receipts/x.json',
+                  'resume_command': 'hearting run capability-route start --route rt-test',
+                  'correction_command': 'hearting run capability-route correct --attempt-id att-1',
+                  'launches': [{'attempt_id': 'att-1', 'exit_code': 0, 'diagnostic': '',
+                                'receipt': 'status=start\n' + 'x=' + 'y' * 6000 + '\nregistered=1\n'}]}
+        printed = receipt.stdout_result(result)
+        payload = json.dumps(printed, ensure_ascii=False)
+        self.assertNotIn('receipt', printed['launches'][0])
+        self.assertNotIn('y' * 100, payload)
+        for key in ('parent_next', 'parent_next_command', 'resume_command',
+                    'correction_command', 'receipt_file', 'state'):
+            self.assertEqual(printed[key], result[key], key)
+        self.assertEqual(printed['launches'][0]['attempt_id'], 'att-1')
+        self.assertEqual(printed['launches'][0]['exit_code'], 0)
+        # The in-process result keeps its full receipt for its own readers.
+        self.assertIn('registered=1', result['launches'][0]['receipt'])
+        self.assertEqual(receipt.stdout_result({'state': 'running'}), {'state': 'running'})
+
     def test_foreign_stale_and_malformed_receipts_never_republish(self):
         path = Path(self.save()['receipt_file'])
         self.assertEqual(receipt.context('claude', 'own', self.jobs), '')
