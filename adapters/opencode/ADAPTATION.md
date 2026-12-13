@@ -50,7 +50,7 @@ runtime feature is undocumented or missing.
 
 ## Investigated OpenCode Native Surfaces
 
-V1 surfaces were previously checked against the 1.17.x runtime. V2 contracts
+V2 contracts
 are compared against official V2 CLI, config, permissions, providers, API,
 Promise plugin, and CLI plugin documentation plus the pinned
 `anomalyco/opencode@v2.0.32` implementation. This source inspection is not

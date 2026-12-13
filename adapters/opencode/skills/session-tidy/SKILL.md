@@ -105,6 +105,12 @@ user which format to use. Before real work, reread the complete card, any full
 source it references in card-history, and the PRD current-requirements section.
 Preserve the original goal and dated user wording across generations; append
 new wording without re-summarizing and remove only what the user replaces.
+Two write modes: rewrite the whole card when it is first written or largely
+changed; when the same work continues and the goal and dated user wording
+sections stand unchanged, pass only the changed sections with `--edit` and
+they replace their counterparts in the previous card (untouched sections
+keep their previous bytes; with no previous card `--edit` writes as new).
+The stored card is the complete merged card either way.
 
 ### Card Format
 
