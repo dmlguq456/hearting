@@ -731,15 +731,6 @@ def _row_parts(text: str) -> list:
     return [(peer, text[lo:hi].strip()) for peer, lo, hi in parts] or [(False, text)]
 
 
-def _dialogue_line(role: str, text: str, peer: bool = False) -> str:
-    """The tidy-input line(s) of one row.  ``peer`` (the tidy input only; Fleet's views keep ``[user]``) tags
-    another session's words in a user row ``[peer]`` and keeps the person's own ``[user]``, in their order."""
-    if peer and role == "user":
-        parts = [(True, text)] if _peer_row(text) else _row_parts(text)
-        return "\n".join(f"[{'peer' if mine else 'user'}] {piece}" for mine, piece in parts)
-    return f"[{role}] {text}" if role else text
-
-
 def _split_answer(answer: str, labels: list, multi: bool) -> list:
     """Chosen labels out of the joined answer text; a free-text answer stays whole."""
     answer = (answer or "").strip()
@@ -993,11 +984,19 @@ def _complete_rows(path: Path, cursor: int, limit: int) -> tuple[list, int, bool
         return rows, new_cursor, new_cursor >= size, skipped
 
 
-def _add_line(chunk: Chunk, texts: list, line: str, stamp) -> None:
-    """Append one dialogue line; a ``[user]`` line also keeps the time its row was written ("" unknown)."""
-    if line.startswith("[user] "):
-        chunk.said.append([len(texts), _row_time(stamp)])
-    texts.append(line)
+def _add_dialogue(chunk: Chunk, texts: list, role: str, text: str, stamp, peer: bool) -> None:
+    """Record the time of every user part before rendering. Fleet keeps the original row."""
+    if role != "user":
+        texts.append(f"[{role}] {text}" if role else text)
+        return
+    when = _row_time(stamp)
+    parts = [(False, text)]
+    if peer:
+        parts = [(True, text)] if _peer_row(text) else _row_parts(text)
+    for is_peer, piece in parts:
+        if not is_peer:
+            chunk.said.append([len(texts), when])
+        texts.append(f"[{'peer' if is_peer else 'user'}] {piece}")
 
 
 def _join_lines(chunk: Chunk, texts: list) -> None:
@@ -1038,7 +1037,7 @@ def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chun
         chunk.rows += 1
         role, text = _text_of_jsonl_row(data, harness, peer)
         if text:
-            _add_line(chunk, texts, _dialogue_line(role, text, peer), data.get("timestamp"))
+            _add_dialogue(chunk, texts, role, text, data.get("timestamp"), peer)
         if harness == "claude":
             chunk.choices.extend(_claude_choices(data, uses))
         else:
@@ -1146,7 +1145,7 @@ def _digest_opencode(rows, chunk: Chunk, peer: bool = False) -> None:
                 continue
             text = _rt._opencode_text(part).strip()
             if text:  # when its message was made (``time_created``), never when the row last changed
-                _add_line(chunk, texts, _dialogue_line(role, text, peer), row[6] if len(row) > 6 else None)
+                _add_dialogue(chunk, texts, role, text, row[6] if len(row) > 6 else None, peer)
     _join_lines(chunk, texts)
 
 

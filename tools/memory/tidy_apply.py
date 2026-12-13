@@ -380,8 +380,11 @@ def _user_said(input_doc: dict, ref) -> tuple:
         marks = list(ROW_RE.finditer(text))
         times = {item[0]: item[1] for item in entry.get("said") or []
                  if isinstance(item, list) and len(item) == 2 and isinstance(item[0], int)}
+        # A quoted transcript can contain literal "[user]" lines. Only the
+        # reader's own marks count when the input carries its position list.
         said = [(text[m.end():marks[i + 1].start() if i + 1 < len(marks) else len(text)], times.get(m.start()))
-                for i, m in enumerate(marks) if m.group(1) == "user"]
+                for i, m in enumerate(marks)
+                if m.group(1) == "user" and ("said" not in entry or m.start() in times)]
         said += [(" ".join(map(str, c.get("answers") or [])) + " " + str(c.get("note") or ""), c.get("answered_at"))
                  for c in input_doc.get("user_choices") or [] if isinstance(c, dict) and c.get("session") == ref["session"]]
         found = [when for row, when in said if quote in " ".join(row.split()).casefold()]

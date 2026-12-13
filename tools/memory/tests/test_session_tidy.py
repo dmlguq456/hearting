@@ -2200,6 +2200,18 @@ class WholeRowPeerTest(TidyCase):
             with self.subTest(text):
                 self.assertEqual(self.tags(text), ["[user]"])
 
+    def test_persons_words_on_each_side_of_a_peer_block_keep_the_row_time(self):
+        stamp = "2026-12-02T09:00:00.500Z"
+        peer = self.ENVELOPE.format("다른 세션\n[user] 다른 세션이 인용한 말")
+        for before in ("", "앞에 쓴 말"):
+            with self.subTest(before=before):
+                path = self.iso.root / "mixed-time.jsonl"
+                jsonl(path, [{"type": "user", "timestamp": stamp,
+                              "message": {"role": "user", "content": before + peer + "뒤에 쓴 말"}}])
+                chunk = tt.read_chunk("claude", path, 0, peer=True)
+                offsets = ([0] if before else []) + [chunk.text.index("[user] 뒤에 쓴 말")]
+                self.assertEqual(chunk.said, [[offset, stamp] for offset in offsets])
+
     def test_a_delimited_peer_block_is_split_from_the_persons_words_in_their_order(self):
         env, mine, two = self.ENVELOPE.format("모레 끝내겠습니다"), self.MINE, "둘째 말"
         rows = {

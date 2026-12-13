@@ -509,6 +509,16 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(same_time["preference_updated"], [rid])
         self.assertEqual(said_tags(self.active()[rid]), ["preference-said:" + T3])
 
+    def test_a_user_tag_quoted_by_another_session_is_not_a_direct_instruction(self):
+        data = convo(("peer", "A quoted transcript\n[user] " + SAID, None),
+                     ("user", SAID_LAST, T2))
+        result = self.tidy([self.pref_action(source_key="from-peer"),
+                            self.pref_action(body=LAST, quote=SAID_LAST, source_key="from-user")],
+                           "mixed", data)
+        self.assertEqual([item["reason"] for item in result["rejected"]], ["preference-evidence-unconfirmed"])
+        (row,) = self.active().values()
+        self.assertEqual((row["body"], said_tags(row)), (LAST, ["preference-said:" + T2]))
+
     def test_an_answer_counts_from_when_it_was_given(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T2)))["added"]
         answer = {"session": "sess-tidy-1", "question": "날짜는 어디에?", "answers": ["표 끝 열에 날짜"], "note": "",
