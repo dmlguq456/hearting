@@ -807,6 +807,40 @@ paced('step_finish', part={'reason':'stop'})
                 self.turn(ordinary_owner_turn=True)
         self.assertGreater(time.monotonic() - started, self.WINDOW)
 
+    def test_zero_output_turn_times_out_even_when_activity_is_uncertain(self):
+        # No event ever binds a session, so the real monitor stays uncertain and
+        # its quiet window never opens; the turn must still end at turn_timeout.
+        from foreground_activity import ActivityObservation, ActivityWindow
+        self.program("from pathlib import Path\nimport os\nPath('pid').write_text(str(os.getpid()))\ntime.sleep(10)\n")
+        activity = ActivityWindow(
+            lambda: ActivityObservation(True, True, ("opencode-session-unobserved",)),
+            window_seconds=self.WINDOW, sample_seconds=0.05)
+        with mock.patch("foreground_activity.owner_turn_activity", return_value=activity):
+            started = time.monotonic()
+            with self.assertRaisesRegex(self.supervisor.SupervisorError, "opencode-turn-timeout"):
+                self.turn(ordinary_owner_turn=True)
+        self.assertLess(time.monotonic() - started, 5)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / "pid").read_text()), 0)
+
+    def test_periodic_payload_progress_survives_past_the_window_when_uncertain(self):
+        from foreground_activity import ActivityObservation, ActivityWindow
+        self.program(
+            "event('step_start', part={})\n"
+            "time.sleep(.3)\n"
+            "event('text', part={'text':'done'})\n"
+            "time.sleep(.3)\n"
+            "event('step_finish', part={'reason':'stop'})\n"
+        )
+        activity = ActivityWindow(
+            lambda: ActivityObservation(True, True, ("opencode-session-unobserved",)),
+            window_seconds=self.WINDOW, sample_seconds=0.05)
+        with mock.patch("foreground_activity.owner_turn_activity", return_value=activity):
+            started = time.monotonic()
+            result, code = self.turn(ordinary_owner_turn=True)
+        self.assertGreater(time.monotonic() - started, self.WINDOW)
+        self.assertEqual((result["result"], code), ("done", 0))
+
 
 class SharedControllerTest(unittest.TestCase):
     def setUp(self):
