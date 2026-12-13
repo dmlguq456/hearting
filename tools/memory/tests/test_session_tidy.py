@@ -4888,6 +4888,44 @@ class CardContractTest(TidyCase):
         self.card("sid-A", "진행 중: 다음 카드")
         self.assertEqual(json.loads(source.read_text())["body"], original)
 
+    def _latest_card(self, sid):
+        cards = [json.loads(p.read_text()) for p in (self.state / "cards").glob("*.json")]
+        mine = [c for c in cards if (c.get("author") or {}).get("sid") == sid]
+        return max(mine, key=lambda c: c["generation"])
+
+    def _sections(self, body):
+        return {key: raw for key, _title, raw in st.card_format.split_card_sections(body)}
+
+    def test_edit_mode_changes_only_the_given_sections(self):
+        full = ("## 원래 목표\n목표 원문 그대로\n## 진행 중\n첫 진행 내용\n"
+                "## 다음 할 일\n다음 일 하나\n"
+                '## 사용자 요구 원문 발췌\n[2026-11-04] "원래 요구 인용"')
+        self.card("sid-A", full)
+        before = self._sections(self._latest_card("sid-A")["body"])
+        result = self.cli("card", "--harness", "claude", "--session-id", "sid-A", "--edit",
+                          "--text", "## 진행 중\n새 진행 내용입니다", pane=PANE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        latest = self._latest_card("sid-A")
+        self.assertEqual(latest["generation"], 2)
+        after = self._sections(latest["body"])
+        self.assertEqual(after["in_progress"], "## 진행 중\n새 진행 내용입니다")
+        for key in ("original_goal", "next_actions", "user_request_quote"):
+            self.assertEqual(after[key], before[key], key)
+
+    def test_edit_mode_without_previous_card_writes_as_new(self):
+        self.cli("card", "--harness", "claude", "--session-id", "sid-B", "--edit",
+                 "--text", "## 진행 중\n첫 카드 내용", pane=PANE)
+        latest = self._latest_card("sid-B")
+        self.assertEqual(latest["generation"], 1)
+        self.assertIn("첫 카드 내용", latest["body"])
+
+    def test_without_edit_the_card_is_rewritten_whole(self):
+        self.card("sid-A", "## 원래 목표\n목표\n## 진행 중\n첫 진행")
+        self.card("sid-A", "## 진행 중\n전부 새로 쓴 진행")
+        body = self._latest_card("sid-A")["body"]
+        self.assertIn("전부 새로 쓴 진행", body)
+        self.assertNotIn("목표", body)
+
     def test_overflow_uses_complete_sections_then_line_boundaries(self):
         lines = ["- 실제 결과 경로 /자료/실험/결과-%03d.json" % i for i in range(300)]
         original = ("## 원래 목표\n원래 목표 원문\n## 진행 중\n" + "\n".join(lines) +

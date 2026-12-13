@@ -2057,10 +2057,21 @@ const CARRIER_UNOBSERVED_SEND_LIMIT = 2
 const sweepRel = path.join("utilities", "dispatch_session_sweep.py")
 const OWED_STATES = new Set(["pending", "claimed", "sent-ambiguous"])
 
-// Sessions this plugin instance has seen are another directory's or a child
-// (task) session: neither changes, so its carriers stop spawning helpers for it.
+// Sessions this plugin instance has *proved* are another directory's or a
+// child (task) session: neither changes, so its carriers stop spawning
+// helpers for it. A merely incomplete or transient native read proves
+// nothing and must never register here — one rejected read would otherwise
+// hide the session from every later tick and rearm.
 const v2ForeignSessions = new WeakMap()
 function v2ForeignSession(ctx, sid) { return !!v2ForeignSessions.get(ctx)?.has(sid) }
+function v2ForeignDefinite(info, origin) {
+  if (!info || typeof info !== "object" || Array.isArray(info)) return false
+  if (info.parentID !== undefined && info.parentID !== null) return true
+  const directory = typeof info.location?.directory === "string" ? info.location.directory
+    : typeof info.directory === "string" ? info.directory : null
+  if (!directory) return false
+  try { return realpathSync(directory) !== origin.directory } catch { return false }
+}
 function knownChildSession(sid) {
   return !!(sid && (sessionInfoById.get(sid)?.parentID || v2SessionInfo.get(sid)?.parentID))
 }
@@ -3609,7 +3620,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     let info = null
     try { info = pendingPeerSdkData(await bounded(client.get({ path: { id: sid } }))) } catch {}
     if (!pendingPeerIsNativeRoot(info, sid, origin)) {
-      if (info && typeof info === "object" && info.id === sid) {
+      if (info && typeof info === "object" && info.id === sid && v2ForeignDefinite(info, origin)) {
         if (!v2ForeignSessions.has(ctx)) v2ForeignSessions.set(ctx, new Set())
         v2ForeignSessions.get(ctx).add(sid)
       }
