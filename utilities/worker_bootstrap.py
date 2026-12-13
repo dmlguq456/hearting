@@ -3103,6 +3103,7 @@ _CHANGES_CLOSE = "# End of memory changes for attempt "
 _RESUME_INPUT = re.compile(r"^(?:Previous turn's result \(turn |Request for |## Verified recovery context)", re.M)
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CHANGE_REF = re.compile(r"([^\s=]+)=([0-9a-f]{64})")
+_REPLACED_REF = re.compile(r"^- (\S+) → (\S+) \[이후 대체\] ")
 _WHY_SEP = " · matched: "
 
 
@@ -3214,23 +3215,85 @@ def _archived_attempt_prompt(jobs, row) -> str:
 
 
 def _carried_memory_baselines(text, attempt_id):
-    """Read an earlier resume's complete comparison baseline from its assembled change block."""
+    """Read this resume's visible digests. None retires a source explicitly replaced on this turn."""
     close = _CHANGES_CLOSE + attempt_id + " · "
-    in_block = False
+    replacements = None
     for line in text.split("\n"):
         if line == _CHANGES_HEAD:
-            in_block = True
-        elif in_block and line.startswith(close):
+            replacements = []
+        elif replacements is None:
+            continue
+        elif line.startswith(close):
             refs = {}
             for pair in line[len(close):].split():
                 match = _CHANGE_REF.fullmatch(pair)
                 if not match or match[1] in refs:
                     return {}
                 refs[match[1]] = match[2]
+            for source, target in replacements:
+                if target in refs:
+                    refs.setdefault(source, None)
             return refs
-        elif in_block and not line.startswith("- "):
-            in_block = False
+        elif not line.startswith("- "):
+            replacements = None
+        elif match := _REPLACED_REF.match(line):
+            replacements.append(match.groups())
     return {}
+
+
+def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field_only, mem):
+    """Walk the retained chain newest first. A missing ID in a footer may have been hidden then."""
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
+    from dispatch_registry_cache import registry_read_scope
+
+    baselines, seen, lineage = {}, {attempt_id}, None
+    session_id = None
+    with registry_read_scope():
+        while previous:
+            if previous in seen or not _ATTEMPT_ID_RE.fullmatch(previous):
+                return {}
+            seen.add(previous)
+            try:
+                row = exact_attempt_row(jobs, previous)
+            except JoinContractError:
+                break
+            meta = row.metadata
+            if meta.get("launch_started") != "1" or Path(row.raw.split("\t")[3]).resolve() != worktree:
+                return {}
+            worker_type = meta.get("worker_type")
+            if owner_field_only and (worker_type != "owner" or meta.get("dispatch_depth") != "1"):
+                return {}
+            binding = (meta.get("owner_route_id") or meta.get("route_id"),
+                       meta.get("owner_route_hash") or meta.get("route_hash"),
+                       meta.get("route_node"), meta.get("harness"), worker_type, meta.get("unit"))
+            if lineage is not None and lineage != binding:
+                return {}
+            lineage = binding
+            if meta.get("session_id"):
+                if session_id and session_id != meta["session_id"]:
+                    return {}
+                session_id = meta["session_id"]
+            try:
+                text = _archived_attempt_prompt(jobs, row)
+            except FileNotFoundError:
+                break  # An expired ancestor cannot invalidate a newer confirmed delivery.
+            resumed = meta.get("session") == "resumed"
+            if resumed:
+                text = _RESUME_INPUT.split(text, maxsplit=1)[0]
+                for rid, digest in _carried_memory_baselines(text, previous).items():
+                    baselines.setdefault(rid, digest)
+            delivered = parse_delivered_memory(text, previous)
+            if delivered["evidence"] == "current":
+                for record in delivered["records"]:
+                    rid, body = record["id"], record["body"]
+                    if (record["form"] == "body" and body is not None and "=" not in rid
+                            and not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX)):
+                        baselines.setdefault(rid, hashlib.sha256(body.encode("utf-8")).hexdigest())
+                break
+            if not resumed:
+                break
+            previous = (meta.get("automatic_retry_of") if worker_type == "owner" else None) or meta.get("continues_attempt_id")
+    return {rid: digest for rid, digest in baselines.items() if digest is not None}
 
 
 def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree, owner_field_only=False) -> str:
@@ -3238,7 +3301,6 @@ def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree,
     try:
         if not (attempt_id and _ATTEMPT_ID_RE.fullmatch(attempt_id) and prev_attempt_id):
             return ""
-        from dispatch_completion_join import exact_attempt_row
         mem_dir = str(_REPO_ROOT / "tools" / "memory")
         if mem_dir not in sys.path:
             sys.path.insert(0, mem_dir)
@@ -3247,44 +3309,7 @@ def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree,
         jobs, worktree = Path(jobs), Path(worktree or ".").resolve(strict=True)
         if not worktree.is_dir() or not mem.DB.is_file():
             return ""
-        aid = prev_attempt_id
-        baselines, seen, lineage = {}, {attempt_id}, None
-        for _ in range(4):
-            if not aid or aid in seen or not _ATTEMPT_ID_RE.fullmatch(aid):
-                return ""
-            seen.add(aid)
-            row = exact_attempt_row(jobs, aid)
-            meta = row.metadata
-            if meta.get("launch_started") != "1" or Path(row.raw.split("\t")[3]).resolve() != worktree:
-                return ""
-            worker_type = meta.get("worker_type")
-            if owner_field_only and (worker_type != "owner" or meta.get("dispatch_depth") != "1"):
-                return ""
-            binding = (meta.get("owner_route_id") or meta.get("route_id"),
-                       meta.get("owner_route_hash") or meta.get("route_hash"),
-                       meta.get("route_node"), meta.get("harness"), worker_type, meta.get("unit"))
-            if lineage is not None and lineage != binding:
-                return ""
-            lineage = binding
-            text = _archived_attempt_prompt(jobs, row)
-            resumed = meta.get("session") == "resumed"
-            if resumed:
-                text = _RESUME_INPUT.split(text, maxsplit=1)[0]
-                baselines = _carried_memory_baselines(text, aid)
-                if baselines:
-                    break  # A change block carries the whole surviving baseline forward.
-            delivered = parse_delivered_memory(text, aid)
-            if delivered["evidence"] == "current":
-                for record in delivered["records"]:
-                    rid, body = record["id"], record["body"]
-                    if (record["form"] == "body" and body is not None and "=" not in rid
-                            and not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX)):
-                        baselines[rid] = hashlib.sha256(body.encode("utf-8")).hexdigest()
-                break
-            if not resumed:
-                break
-            aid = (meta.get("automatic_retry_of") if worker_type == "owner" else None) or meta.get("continues_attempt_id")
-
+        baselines = _retained_memory_baselines(jobs, prev_attempt_id, attempt_id, worktree, owner_field_only, mem)
         if not baselines:
             return ""
         project = mem.project_key(worktree)

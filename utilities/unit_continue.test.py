@@ -468,6 +468,71 @@ class MemoryChangesPromptTest(unittest.TestCase):
         self.assertIn("- A [이후 갱신] 표 v2", self.prompt(automatic_retry_of=FIRST).splitlines())
         self.assertEqual(prompt.read_bytes(), before)
 
+    def test_a_late_correction_survives_a_long_run_of_unchanged_resumes(self):
+        self.record()
+        original = self.archive(FIRST, self.saved_prompt([("A", "표 v1")]))
+        previous = FIRST
+        for turn in range(2, 14):
+            current = f"att-quiet-{turn}"
+            text = self.prompt(previous, current)
+            self.assertNotIn(self.wb._CHANGES_HEAD, text)
+            self.archive(current, text, session="resumed", continues_attempt_id=previous)
+            previous = current
+        self.update(body="표 v2")
+        changed = self.prompt(previous, self.SECOND)
+        self.assertEqual(changed.count("- A [이후 갱신] 표 v2"), 1)
+        self.archive(self.SECOND, changed, session="resumed", continues_attempt_id=previous)
+        self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.SECOND, self.THIRD))
+        # A retained change is still proof for A after the older bootstrap expires.
+        original.unlink()
+        self.update(body="표 v3")
+        self.assertIn("- A [이후 갱신] 표 v3", self.prompt(self.SECOND, self.THIRD))
+
+    def test_temporarily_hidden_reference_can_return_after_an_unrelated_update(self):
+        self.record("A", "표 v1", source="pref:date")
+        self.record("B", "설명 v1")
+        self.archive(FIRST, self.saved_prompt([("A", "표 v1"), ("B", "설명 v1")]))
+        self.update("A", injection_flag=1)
+        self.update("B", body="설명 v2")
+        other = self.prompt()
+        self.assertIn("- B [이후 갱신] 설명 v2", other)
+        for hidden in ("- A ", "A=", "표 v1", "제목 A", self.mem.reference_digest("표 v1")):
+            self.assertNotIn(hidden, other)
+        self.archive(self.SECOND, other, session="resumed", continues_attempt_id=FIRST)
+        self.update("A", injection_flag=0, body="표 v2")
+        returned = self.prompt(self.SECOND, self.THIRD)
+        self.assertEqual([line for line in returned.splitlines() if "[이후 " in line], ["- A [이후 갱신] 표 v2"])
+        self.archive(self.THIRD, returned, session="resumed", continues_attempt_id=self.SECOND)
+        self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.THIRD, self.FOURTH))
+
+    def test_conflict_resolution_uses_the_last_delivered_version_before_the_conflict(self):
+        self.record("A", "표 v2", source="pref:date")
+        self.record("B", "설명 v1")
+        self.archive(FIRST, self.saved_prompt([("A", "표 v1"), ("B", "설명 v1")]))
+        updated = self.prompt()
+        self.assertIn("- A [이후 갱신] 표 v2", updated)
+        self.archive(self.SECOND, updated, session="resumed", continues_attempt_id=FIRST)
+        self.record("rival", "경쟁 지시", source="pref:date")
+        self.update("B", body="설명 v2")
+        restricted = self.prompt(self.SECOND, self.THIRD)
+        self.assertIn("- B [이후 갱신] 설명 v2", restricted)
+        for hidden in ("- A ", "A=", "rival", "표 v2", self.mem.reference_digest("표 v2")):
+            self.assertNotIn(hidden, restricted)
+        self.archive(self.THIRD, restricted, session="resumed", continues_attempt_id=self.SECOND)
+        self.update("rival", status="superseded", superseded_by="A")
+        self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.THIRD, self.FOURTH))
+        self.update(body="표 v1")
+        returned = self.prompt(self.THIRD, self.FOURTH)
+        self.assertEqual([line for line in returned.splitlines() if "[이후 " in line], ["- A [이후 갱신] 표 v1"])
+
+    def test_a_broken_predecessor_chain_never_bridges_to_an_older_session(self):
+        self.record(body="표 v2")
+        self.archive(FIRST, self.saved_prompt([("A", "표 v1")]), session_id="older")
+        self.archive(self.SECOND, "quiet turn", session="resumed", session_id="other", continues_attempt_id=FIRST)
+        self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.SECOND, self.THIRD))
+        self.archive(self.THIRD, "quiet turn", session="resumed", continues_attempt_id=self.THIRD)
+        self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.THIRD, self.FOURTH))
+
     def test_reinforcement_access_and_quoted_blocks_do_not_change_the_baseline(self):
         self.record()
         self.archive(FIRST, self.saved_prompt([("A", "표 v1")]))
