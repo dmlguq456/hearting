@@ -4477,6 +4477,27 @@ class SidlessObligationProcessBindingTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(peer_steward.peer_message._read_pending(ref)["state"], "pending")
         notice.assert_not_called()
 
+    def test_week_old_sidless_duty_ends_stale_without_sender_notice(self):
+        _proof, ref, store, duty = self._row_and_duty()
+        path = store._record_path(duty["id"])
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["accepted_at"] = time.time() - 8 * 86400
+        # The hand-built fixture duty lacks the scheduled duty's body_digest;
+        # the cancel path's intent match needs it, as in production duties.
+        record["intent"]["body_digest"] = \
+            peer_steward.peer_message._read_pending(ref)["body_sha256"]
+        path.write_text(json.dumps(record), encoding="utf-8")
+        duty = store.get(duty["id"])
+        with self._no_window(), \
+             mock.patch.object(peer_steward, "_ensure_sender_delay_notice") as notice:
+            peer_steward._resume_message_obligation(duty, store)
+        result = store.get(duty["id"])
+        self.assertEqual((result["state"], result["observation"]["reason"]),
+                         ("cancelled", "recipient-gone-stale"))
+        self.assertEqual(peer_steward.peer_message._read_pending(ref)["state"], "pending")
+        notice.assert_not_called()
+        self.assertIsNone(store.get("delay-" + ref))
+
     def test_existing_sender_notices_read_the_active_list_once_per_pass(self):
         import fcntl
         obligations = peer_steward.peer_obligations
@@ -4588,6 +4609,31 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
                           settled["observation"]["reason"]),
                          ("cancelled","failed","recipient-session-ended"))
         sender_notice.assert_called_once()
+
+    def _backdate_duty(self, store, duty, days=8):
+        path = store._record_path(duty["id"])
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["accepted_at"] = time.time() - days * 86400
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return store.get(duty["id"])
+
+    def test_week_unseen_unknown_lifetime_cancels_without_sender_notice(self):
+        import peer_steward_native
+        store, duty, row, _recipient = self._ordinary_message_duty("stale-unseen-recipient")
+        duty = self._backdate_duty(store, duty)
+        with mock.patch.object(peer_steward, "_current_shell_binding", return_value=(None, "attachment-missing")), \
+             mock.patch.object(peer_steward, "native_lifetime", return_value="unknown"), \
+             mock.patch.object(peer_steward_native, "native_lifetime", return_value="unknown"), \
+             mock.patch.object(peer_steward, "_ensure_sender_delay_notice") as sender_notice:
+            peer_steward._resume_message_obligation(duty, store)
+        settled = store.get(duty["id"])
+        self.assertEqual((settled["state"], settled["delivery"],
+                          settled["observation"]["reason"]),
+                         ("cancelled", "failed", "recipient-gone-stale"))
+        # No new duty is minted for the sender: nothing piles up at a gone window.
+        sender_notice.assert_not_called()
+        self.assertIsNone(store.get("delay-" + row["ref"]))
+        self.assertEqual(peer_steward.peer_message._read_pending(row["ref"])["state"], "pending")
 
     def test_unknown_native_recipient_lifetime_keeps_pending_message(self):
         store,duty,row,_recipient=self._ordinary_message_duty("unknown-recipient")

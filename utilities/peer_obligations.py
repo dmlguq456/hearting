@@ -3765,7 +3765,8 @@ class ObligationStore:
                 if evidence.get("server") != (identity.get("server") or "default"):
                     return record
                 if evidence.get("kind") not in {"recipient-session-absent", "recipient-session-ended",
-                                                   "first-input-process-dead", "request-withdrawn"}:
+                                                   "first-input-process-dead", "request-withdrawn",
+                                                   "recipient-gone-stale"}:
                     return record
                 endpoint = identity.get("server") or "default"
                 recipient_binding = evidence.get("recipient_binding")
@@ -3810,6 +3811,18 @@ class ObligationStore:
                         if disposition != "self":
                             return record
                     except Exception:
+                        return record
+                elif evidence.get("kind") == "recipient-gone-stale":
+                    # The duty has waited 7+ days with its recipient unresolved or
+                    # unseen on every observation (the observer re-reads the age
+                    # here); this ends it like the ended proof, without claiming
+                    # the recipient ended.
+                    accepted = evidence.get("accepted_at")
+                    if (not isinstance(accepted, (int, float))
+                            or isinstance(accepted, bool)
+                            or time.time() - float(accepted) < 7 * 86400
+                            or evidence.get("harness") != (effective.get("harness") or "")
+                            or evidence.get("session_id") != (effective.get("session_id") or "")):
                         return record
                 elif evidence.get("kind") == "request-withdrawn":
                     # The sender superseded or cancelled this revision before it was

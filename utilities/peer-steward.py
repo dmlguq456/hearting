@@ -5941,6 +5941,13 @@ def _ensure_sender_delay_notice_if_due(row, store=None):
     return None
 
 
+def _duty_stale_7d(duty) -> bool:
+    """True when the duty was accepted 7+ days ago (the stale-recipient rule)."""
+    accepted = duty.get("accepted_at")
+    return (isinstance(accepted, (int, float)) and not isinstance(accepted, bool)
+            and accepted > 0 and time.time() - float(accepted) >= 7 * 86400)
+
+
 def _resume_message_obligation(duty, store, *, read_context=None):
     """Observe and deliver on the duty's endpoint, including unresolved addresses."""
     global _HERDR_SESSION, _PEER_NAMESPACE
@@ -5971,6 +5978,31 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             duty_id, expected_revision=duty.get("revision"),
             skip_unchanged=True, **changes)
         return duty
+
+    def stale_cancel() -> bool:
+        # 7+ days unresolved/unseen (measured 2026-12-13: hundreds of such
+        # duties re-observed every pass forever). Ends through the same
+        # cancel path as the ended proof, but creates no sender delay notice:
+        # the sender has waited 7+ days too, and a new duty there is pile-up.
+        if not _duty_stale_7d(duty):
+            return False
+        effective = row.get("bound_to") or row.get("to") or {}
+        evidence = {"kind": "recipient-gone-stale",
+                    "server": (intent.get("identity") or {}).get("server") or "default",
+                    "accepted_at": float(duty["accepted_at"]),
+                    "harness": effective.get("harness")
+                        or (intent.get("identity") or {}).get("recipient_harness") or "",
+                    "session_id": effective.get("session_id") or ""}
+        status = peer_message.cancel_message_obligation(
+            ref, duty_id=duty_id, expected_revision=duty.get("revision"),
+            identity=intent.get("identity") or {}, message=row, evidence=evidence)
+        if status != "cancelled":
+            return False
+        checkpoint(state="cancelled", delivery="failed", cleanup="complete",
+                   observation={"ref": ref, "reason": "recipient-gone-stale",
+                                "session_id": evidence["session_id"],
+                                "harness": evidence["harness"]})
+        return True
 
     target = intent.get("target")
     # Later checkpoints replace the observation but carry the minted delay
@@ -6057,13 +6089,18 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         namespace = globals()["_PEER_NAMESPACE"] or row.get("namespace")
         if peer_address.is_herdr_pane_address(name) and not namespace:
             # An older window request never recorded where it was made; the
-            # runner's own Herdr namespace is no evidence of it. It stays refused.
+            # runner's own Herdr namespace is no evidence of it. It stays refused,
+            # unless the wait itself has outlived a week unresolved.
+            if stale_cancel():
+                return
             _ensure_sender_delay_notice_if_due(row, store)
             checkpoint(state="unknown", observation={"ref": ref, "reason": "target-namespace-unrecorded"})
             return
         current, error = peer_address.resolve(name, server=globals()["_HERDR_SESSION"],
                                               namespace=namespace)
         if not current or not peer_message.usable_session_id(current.get("session_id")):
+            if stale_cancel():
+                return
             _ensure_sender_delay_notice_if_due(row, store)
             checkpoint(state="unknown", observation={"ref": ref, "reason": error or "target-identity-unverified"})
             return
@@ -6123,6 +6160,8 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
     if not native_recipient:
         # A window-bound row without a session id (first input to a fresh window)
         # has no Hearting record to deliver through. It is never typed.
+        if stale_cancel():
+            return
         _ensure_sender_delay_notice_if_due(row, store)
         checkpoint(state="unknown", observation={"ref": ref, "reason": "target-session-unresolved"})
         return
@@ -6134,6 +6173,7 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         _ensure_sender_delay_notice_if_due(row, store)
         checkpoint(state="unknown", observation={"ref": ref, "reason": attachment_reason})
         return
+    lifetime = None
     if attachment is None:
         from peer_steward_native import end_observation, native_lifetime
         lifetime = native_lifetime(
@@ -6165,6 +6205,10 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
                        observation={"ref": ref, "reason": "recipient-end-unsettled",
                                     "lifetime": lifetime})
             return
+    if lifetime == "unknown" and stale_cancel():
+        # A week unseen and still not provably ended: end it like the ended
+        # proof instead of re-observing it every pass.
+        return
     held_codex_restart = (
         harness == "codex" and row.get("state") == "queued"
         and str(row.get("receipt") or "").startswith("native-queue-held-interrupted"))
@@ -6529,9 +6573,18 @@ def _resume_registered_obligation(duty, store, *, read_context=None,
                             "recipient_pid_start": row.metadata.get("parent_runtime_pid_start", "")},
                             skip_unchanged=True)
                         return
-            store.update(duty["id"], observation={"reason": "recipient-unavailable",
-                                                  "session_id": recipient_sid},
-                         skip_unchanged=True)
+            if _duty_stale_7d(duty):
+                # Presence was just re-read absent above; a week of that ends
+                # the duty instead of re-observing it every pass.
+                store.update(duty["id"], state="cancelled", delivery="failed",
+                             cleanup="complete",
+                             observation={**observation, "reason": "recipient-gone-stale",
+                                          "session_id": recipient_sid},
+                             skip_unchanged=True)
+            else:
+                store.update(duty["id"], observation={"reason": "recipient-unavailable",
+                                                      "session_id": recipient_sid},
+                             skip_unchanged=True)
             return
         pane = recipient_harness + ":" + recipient_sid
         if transferred_is_current and transferred and transferred.get("state") == "pending":
@@ -7876,9 +7929,19 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                                              "reason": "recipient-unavailable"})
                     return
             for item in batch:
-                store.update(item[0]["id"], observer_error="recipient-unavailable",
-                             observation={**(item[0].get("observation") or {}),
-                                          "recipient_sid": recipient_sid, "reason": "recipient-unavailable"})
+                if (_duty_stale_7d(item[0])
+                        and "answer_binding" not in (item[4].get("receipt") or {})):
+                    # A week with no recipient present: end it instead of
+                    # re-observing it every pass. Answers keep their path above.
+                    store.update(item[0]["id"], state="cancelled", delivery="failed",
+                                 cleanup="complete",
+                                 observation={**(item[0].get("observation") or {}),
+                                              "recipient_sid": recipient_sid,
+                                              "reason": "recipient-gone-stale"})
+                else:
+                    store.update(item[0]["id"], observer_error="recipient-unavailable",
+                                 observation={**(item[0].get("observation") or {}),
+                                              "recipient_sid": recipient_sid, "reason": "recipient-unavailable"})
             return
 
         def recipient_current():

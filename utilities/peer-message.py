@@ -4613,6 +4613,18 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                         return "unknown"
                 except Exception:
                     return "unknown"
+            elif evidence.get("kind") == "recipient-gone-stale":
+                # The duty waited 7+ days unresolved/unseen; re-read under the
+                # row lock that the evidence still names this exact recipient
+                # and that the wait really is that old. Ends the attempt only.
+                accepted = evidence.get("accepted_at")
+                if (not isinstance(accepted, (int, float))
+                        or isinstance(accepted, bool)
+                        or time.time() - float(accepted) < 7 * 86400):
+                    return "unknown"
+                if (evidence.get("harness") != (effective.get("harness") or "")
+                        or evidence.get("session_id") != (effective.get("session_id") or "")):
+                    return "changed"
             elif evidence.get("kind") == "request-withdrawn":
                 # The request record, read again under the row lock, still names
                 # this revision superseded or cancelled. This cancels the delivery

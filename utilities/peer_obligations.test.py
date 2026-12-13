@@ -1267,6 +1267,30 @@ class ObligationStoreTest(unittest.TestCase):
                 body_digest=digest, identity=identity, message=pending, evidence=evidence)
         self.assertEqual(current["state"], "pending")
 
+    def test_stale_recipient_evidence_requires_a_week_and_cancels(self):
+        ref, digest = "9" * 32, "a" * 64
+        recipient = {"harness": "codex", "session_id": "sid-stale-7d", "name": "worker"}
+        identity = {"server": "default", "pane": "", **recipient}
+        duty = self.store.create("message-" + ref, "message", identity,
+                                 {"ref": ref, "body_digest": digest, "to": dict(recipient)})
+        pending = {"ref": ref, "body_sha256": digest, "state": "pending", "to": dict(recipient)}
+
+        def cancel(accepted_at):
+            evidence = {"kind": "recipient-gone-stale", "server": "default",
+                        "harness": "codex", "session_id": recipient["session_id"],
+                        "accepted_at": accepted_at}
+            return self.store.cancel_message_delivery(
+                duty["id"], expected_revision=duty["revision"], ref=ref,
+                body_digest=digest, identity=identity, message=pending, evidence=evidence)
+
+        # A fresh duty is not stale, however unseen its recipient is.
+        self.assertEqual(cancel(time.time())["state"], "pending")
+        # The same evidence at 7+ days ends it through the existing cancel path.
+        cancelled = cancel(time.time() - 8 * 86400)
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(cancelled["delivery"], "failed")
+        self.assertEqual(cancelled["observation"]["reason"], "recipient-gone-stale")
+
     def test_receipt_wins_over_a_stale_terminal_cancellation(self):
         ref, digest = "1" * 32, "2" * 64
         recipient = {"harness": "codex", "session_id": "sid-race"}
