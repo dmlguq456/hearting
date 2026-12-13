@@ -499,16 +499,25 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const choice=listed.find(c=>value(c)===v);
       return choice===undefined?undefined:String(typeof choice==='object'?choice.label||choice.value:v);
     };
+    const headOf=(question)=>{
+      const text=String(question&&question.question||'').replace(/\s+/g,' ').trim();
+      return !text?'':text.length>10?text.slice(0,10).trimEnd()+'…':text;
+    };
+    const pair=(answer,question)=>{
+      const head=headOf(question);
+      return head?`${answer} (${head})`:answer;
+    };
     const local=state(item),shown=[];
     if(Array.isArray(item.sent)&&item.sent.length){
       for(const v of item.sent.map(String)){
-        const named=(item.questions||[]).filter(q=>!q.secret).map(q=>label(q,v)).find(x=>x!==undefined);
-        shown.push(named??v);
+        const question=(item.questions||[]).filter(q=>!q.secret).find(q=>label(q,v)!==undefined);
+        const named=question?label(question,v):undefined;
+        shown.push(question&&named!==undefined?pair(named,question):v);
       }
     }else for(const question of item.questions||[]){
       for(const v of local.answers[question.id]||[]){
         if(question.secret){shown.push('•••');continue;}
-        shown.push(label(question,v)??String(v));
+        shown.push(pair(label(question,v)??String(v),question));
       }
     }
     const said=shown.join(', ').replace(/\s+/g,' ').trim();
