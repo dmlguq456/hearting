@@ -606,6 +606,154 @@ def top_fields(data: bytes, names: Iterable[str]) -> Optional[Dict[str, Any]]:
     return {name: document[name] for name in set(names) if name in document}
 
 
+def iter_top_stream(stream: Any, array_names: Iterable[str] = (),
+                    scalar_names: Iterable[str] = (), *, capture_all: bool = False):
+    """Yield ``(key, value, is_element)`` for the named top-level fields of a JSON object.
+
+    Fields named in `array_names` yield one item per array element; fields named in
+    `scalar_names` (or every field, with `capture_all`) yield their whole parsed value;
+    other fields are scanned past without being captured. One chunk at a time is held,
+    so a manifest of any size streams in bounded memory. Blanks between tokens are
+    tolerated. Raises ValueError on malformed input."""
+    import codecs
+    arrays, scalars = set(array_names), set(scalar_names)
+    decoder = json.JSONDecoder()
+    decode_bytes = codecs.getincrementaldecoder("utf-8")().decode
+    buf, eof = "", False
+    pos_cell = [0]
+
+    def fill() -> bool:
+        nonlocal buf, eof
+        if eof:
+            return False
+        if pos_cell[0] > 65536:
+            buf = buf[pos_cell[0]:]
+            pos_cell[0] = 0
+        chunk = stream.read(1 << 16)
+        if not chunk:
+            eof = True
+            buf += decode_bytes(b"", True)
+            return False
+        buf += decode_bytes(chunk)
+        return True
+
+    def skip_blank2() -> None:
+        while True:
+            while pos_cell[0] < len(buf) and buf[pos_cell[0]] in " \t\r\n":
+                pos_cell[0] += 1
+            if pos_cell[0] < len(buf) or not fill():
+                return
+
+    def parse() -> Any:
+        """One JSON value at the cursor (filling until it decodes or the stream ends).
+
+        A number is the one token `raw_decode` can return cut short at the
+        buffer end (`12` of `12345`, `1` of `1e5`): refill and decode again
+        while it may still continue, instead of settling for the prefix."""
+        while True:
+            try:
+                value, end = decoder.raw_decode(buf, pos_cell[0])
+            except json.JSONDecodeError as exc:
+                if eof:
+                    raise ValueError("manifest value unreadable") from exc
+                fill()
+                continue
+            except RecursionError as exc:
+                raise ValueError("manifest value unreadable") from exc
+            if type(value) in (int, float) and not eof and (
+                    end >= len(buf) or buf[end] in ".eE"):
+                fill()
+                continue
+            pos_cell[0] = end
+            return value
+
+    def skip_value() -> None:
+        """Scan one value past without building it (containers by bracket depth)."""
+        skip_blank2()
+        if pos_cell[0] >= len(buf):
+            raise ValueError("manifest value unreadable")
+        first = buf[pos_cell[0]]
+        if first not in "[{":
+            parse()
+            return
+        depth = 0
+        in_string = escaped = False
+        while True:
+            if pos_cell[0] >= len(buf):
+                if not fill():
+                    raise ValueError("manifest value unreadable")
+                continue
+            char = buf[pos_cell[0]]
+            pos_cell[0] += 1
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            elif char in "[{":
+                depth += 1
+            elif char in "]}":
+                depth -= 1
+                if depth == 0:
+                    return
+            elif depth == 0:
+                raise ValueError("manifest value unreadable")
+
+    def take(char: str) -> bool:
+        skip_blank2()
+        if pos_cell[0] < len(buf) and buf[pos_cell[0]] == char:
+            pos_cell[0] += 1
+            return True
+        return False
+
+    def finish() -> None:
+        """After the top-level object only blanks may follow, up to EOF."""
+        skip_blank2()
+        if pos_cell[0] < len(buf):
+            raise ValueError("manifest trailing data")
+
+    if not take("{"):
+        raise ValueError("manifest is not an object")
+    if take("}"):
+        finish()
+        return
+    while True:
+        skip_blank2()
+        try:
+            key = parse()
+        except ValueError as exc:
+            raise ValueError("manifest key unreadable") from exc
+        if not isinstance(key, str):
+            raise ValueError("manifest key unreadable")
+        if not take(":"):
+            raise ValueError("manifest colon missing")
+        skip_blank2()
+        if key in arrays or (capture_all and pos_cell[0] < len(buf) and buf[pos_cell[0]] == "["):
+            if not take("["):
+                raise ValueError("manifest array missing")
+            while True:
+                if take("]"):
+                    break
+                yield key, parse(), True
+                if take("]"):
+                    break
+                if not take(","):
+                    raise ValueError("manifest array separator missing")
+        elif key in scalars or capture_all:
+            yield key, parse(), False
+        else:
+            skip_value()
+        if take("}"):
+            finish()
+            return
+        if not take(","):
+            raise ValueError("manifest separator missing")
+
+
 # ---------------------------------------------------------------------------
 # shape helpers
 # ---------------------------------------------------------------------------

@@ -43,7 +43,7 @@ class CorrectionTest(unittest.TestCase):
             for entrance in ("complete", "writer"):
                 with self.subTest(harness=harness, entrance=entrance):
                     f = self.fixture(harness=harness, ship=True, provenance_blocked=True,
-                                     legacy=harness == "codex", append_hash=harness == "codex")
+                                     legacy=harness == "codex")
                     marker = f.replay(entrance)
                     self.assertEqual(marker["review_independence"], "independent")
                     self.assertEqual(marker["reviewer_disposition"]["settled_basis"], "historical-provenance-blocked")
