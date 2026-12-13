@@ -231,6 +231,8 @@ class Window:
 
     def __init__(self, case, harness, *, sid, extra=None, gate=False, size=(30, 130), old=None):
         self.case, self.harness, self.sid = case, harness, sid
+        # A native that reports no session (SUCC_NO_SELECT) keeps its seat as '-'.
+        self.unselected = (extra or {}).get('SUCC_NO_SELECT') == '1'
         Window.count += 1
         self.root = case.root/('win-%d-%s' % (Window.count, harness))
         self.root.mkdir(mode=0o700)
@@ -348,7 +350,9 @@ class Window:
         end = time.monotonic()+timeout
         while time.monotonic() < end:
             row = self.binding()
-            if row and row['host_pid'] != other_than:
+            # A host publishes its seat as '-' at start, before the native's start hook selects its
+            # session (12-13): the window's attachment is the selected one.
+            if row and row['host_pid'] != other_than and (row['sid'] != '-' or self.unselected):
                 return row
             self.pump(.05)
         self.case.fail('binding unavailable '+repr(self.binding()))

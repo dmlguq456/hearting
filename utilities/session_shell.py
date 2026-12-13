@@ -847,7 +847,11 @@ def _codex_current_root(pid, birth, sid):
     proved = False
     if attached:
         selected = _codex_selected_root(attached[0])
-        if selected is not None:
+        # An unselected seat ('-', a new Codex before its first message) names no root: only a
+        # footer that names one decides for it. One it could not read or refused leaves the
+        # answer to the native's own proof, as with no seat, so an unreadable frame at the first
+        # start hook cannot keep the seat '-' until a later start or selection.
+        if selected is not None and (selected.get("selected_sid") or attached[0]["sid"] != "-"):
             proved = True
             current = selected.get("selected_sid")
     after = process(pid)

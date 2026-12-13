@@ -370,7 +370,7 @@ def _prompt_process_session(pane, harness, info):
             # The optional attachment/Fleet reader is absent in partial
             # runtimes. Keep independent native process proof available.
             attachment = None
-        if attachment is not None:
+        if attachment is not None and not _seat_claims_no_session(attachment):
             claims.add(attachment["sid"])
         if harness == "codex":
             from pane_ownership import current_codex_thread
@@ -964,7 +964,7 @@ def _observe_target(payload, target, *, server=None):
         return observed
     if conflict:
         return "unknown", ident, 4, conflict
-    if binding is None:
+    if binding is None or _seat_claims_no_session(binding):
         return observed
     if sid and sid != binding["sid"]:
         return "unknown", ident, 4, "target-identity-changed"
@@ -2565,7 +2565,9 @@ def _wrapped_foreground(pane, harness, info):
         # shell host has no session for it) has no session another could be confused
         # with: its births are its identity, on every adapter. Its first start hook
         # selects a session and so changes the attachment, which every later look
-        # compares. A native that proves a session of its own was refused above.
+        # compares. A native that proves a session of its own never reaches here: the
+        # join leaves a Codex or Claude one to its own record, as with no seat, and
+        # refuses an OpenCode one.
         unselected = binding["sid"] == _UNSELECTED_SEAT
         # Protection, not re-proof: a shared Codex daemon can retain several roots,
         # so input goes only to the thread the TUI currently selects.
@@ -9067,8 +9069,22 @@ def _pane_shell_binding_result(pane, harness, sid=None, *, expected=None, info=N
         native = process_identity(binding["native_pid"], binding["harness"])
         if (native.confidence == PROVEN and native.session_id
                 and native.session_id != binding["sid"]):
+            if _seat_claims_no_session(binding):
+                # The host has not been told the session its native already proves: the
+                # native's own record names it, as with no seat (peer_address.native_sessions).
+                return None, None
             return None, "target-identity-changed"
     return binding, None
+
+
+def _seat_claims_no_session(binding):
+    """Whether a joined seat is a Codex or Claude seat published as '-' before its start hook.
+
+    The host publishes a seat that starts with no session as '-' at once (host.cjs). For
+    Codex (no thread before its first message) and Claude (until its start hook reaches
+    the host) that seat claims no session: the native's own record still names one, read
+    as with no seat. OpenCode's '-' is its home route, which has none; it stays as it is."""
+    return binding.get("sid") == _UNSELECTED_SEAT and binding.get("harness") != "opencode"
 
 
 def _prompt_codex_native_owner(sid):
@@ -9086,10 +9102,11 @@ def _prompt_codex_native_owner(sid):
         rows = session_shell.bindings(harness="codex")
     except (OSError, ValueError, RuntimeError):
         return None
-    # An independently known attachment conflict is not an absent attachment.
+    # An independently known attachment conflict is not an absent attachment. An unselected
+    # seat ('-', a new Codex before its first message) names no session, so it conflicts with none.
     matches = [row for row in rows if row["native_pid"] == pid
                and row["native_start"] == birth]
-    if len(matches) > 1 or any(row["sid"] != sid for row in matches):
+    if len(matches) > 1 or any(row["sid"] not in (sid, _UNSELECTED_SEAT) for row in matches):
         return None
     return owner
 
@@ -9128,7 +9145,7 @@ def _prompt_codex_owner_conflict(sid):
     except (OSError, ValueError, RuntimeError):
         return False
     matches = [row for row in rows if (row["native_pid"], row["native_start"]) == tuple(owner)]
-    return len(matches) > 1 or any(row["sid"] != sid for row in matches)
+    return len(matches) > 1 or any(row["sid"] not in (sid, _UNSELECTED_SEAT) for row in matches)
 
 
 def _peer_reference_access_evidence(harness, sid, *, binding=None, native_owner=None):
@@ -9240,12 +9257,21 @@ def _codex_submission(sid, binding, pane, native_owner=None):
         if not owner or not info or native_owner and owner != native_owner:
             raise QueueDeliveryError("target-native-process-changed")
         pid, birth = owner
-        in_pane = (owner == (binding["native_pid"], binding["native_start"])
-                   and session_shell.pane_seat(info, "codex") == binding if binding else
-                   any(isinstance(p, dict) and p.get("pid") == pid for p in info["foreground_processes"]))
+        # The pane's seat. A shell-wrapped pane's foreground is its PTY owner (the broker), never
+        # the Codex TUI, and a new Codex selects no thread before its first message: until then no
+        # attachment is chosen by this SID, and the window's own seat ('-') is the one joined. Only
+        # a bare pane, with no seat, is judged by its foreground processes.
+        seat = session_shell.pane_seat(info, "codex")
+        if binding:
+            in_pane = owner == (binding["native_pid"], binding["native_start"]) and seat == binding
+        elif seat:
+            in_pane = owner == (seat["native_pid"], seat["native_start"])
+        else:
+            in_pane = any(isinstance(p, dict) and p.get("pid") == pid for p in info["foreground_processes"])
         if not in_pane or not session_shell._codex_current_root(pid, birth, sid):
             raise QueueDeliveryError("target-native-process-changed")
-        if reason := _screen_ready("codex", _read_screen(pane, seat=binding) or [], first_input=True):
+        # The seat's own native cells, never the framed pane with the shell's panel around them.
+        if reason := _screen_ready("codex", _read_screen(pane, seat=binding or seat) or [], first_input=True):
             raise QueueDeliveryError(reason)
         if _retire_pane_info(pane, timeout=0.25) != info or _proc_start_ticks(pid) != birth:
             raise QueueDeliveryError("target-native-process-changed")

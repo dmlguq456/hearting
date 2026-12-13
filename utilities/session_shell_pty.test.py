@@ -318,6 +318,16 @@ function existing(file){return new Promise((resolve,reject)=>{
  const timer=setTimeout(()=>{watch.close();reject(Error('binding unavailable'));},12000);
  if(fs.existsSync(file)){clearTimeout(timer);watch.close();resolve();}
 });}
+// The host publishes its seat as '-' at start; the native's start hook then selects cfg.sid (12-13).
+function selected(file){return new Promise((resolve,reject)=>{
+ const end=Date.now()+12000;
+ const check=()=>{
+   try{if(JSON.parse(fs.readFileSync(file,'utf8')).sid===cfg.sid)return resolve();}catch{}
+   if(Date.now()>end)return reject(Error('binding unselected'));
+   setTimeout(check,20);
+ };
+ check();
+});}
 (async()=>{try{
  if(cfg.barrier)barrier=fs.openSync(cfg.barrier,fs.constants.O_RDWR|fs.constants.O_NONBLOCK);
  // `hideMemfd`: the launcher's Python has no os.memfd_create (as on macOS); everything else is the same.
@@ -341,7 +351,7 @@ function existing(file){return new Promise((resolve,reject)=>{
  if(barrier!==undefined){fs.writeSync(barrier,Buffer.from('1'));fs.closeSync(barrier);barrier=undefined;}
  await existing(cfg.hostPidFile);const hostPID=Number(fs.readFileSync(cfg.hostPidFile,'utf8'));
  const file=path.join(cfg.registry,'claude','session-shell-'+hostPID+'.json');
- await existing(file);
+ await existing(file);await selected(file);
  // A published identity is not yet a completed display/readiness observation.
  await waitFor(/project\/|(?:\]|REPO)(?:\x1b\[[0-9;]*m)* +(?:\x1b\[[0-9;]*m)*project/);
  if(cfg.inputLatency){

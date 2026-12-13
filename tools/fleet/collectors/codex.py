@@ -2264,9 +2264,12 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
             # A failed join of an existing attachment can mean a conflicting
             # current claim; do not bypass it. Older wrappers may have no
             # attachment at all, while their native PID still proves its root.
+            # An unselected seat ('-', a new TUI before its first message)
+            # claims no thread, so its native's own proof still counts.
             try:
                 import session_shell
-                attached = {row["native_pid"] for row in session_shell.bindings(harness="codex")}
+                attached = {row["native_pid"] for row in session_shell.bindings(harness="codex")
+                            if row["sid"] != "-"}
             except ImportError:
                 attached = set()  # Independent native proof also works in partial installs.
             except (OSError, ValueError, TypeError, KeyError):
