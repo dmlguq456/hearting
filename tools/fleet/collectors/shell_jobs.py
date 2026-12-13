@@ -572,9 +572,7 @@ def _store_task(state, key, item):
 # new index on disk: byproducts of rows already scanned for the SHELL box.
 _UNIT_OWNERS = OrderedDict()
 _MAX_UNIT_OWNERS = 512
-_TIMER_TRIGGERS = ("--on-calendar", "--on-active", "--on-boot", "--on-unit-active",
-                   "--on-battery", "--on-ac")
-_TIMER_PROPS = ("OnCalendar=", "OnActiveSec=", "OnBootSec=", "OnUnitActiveSec=")
+_CONTROL_SYMBOLS = ("&&", "||", ";", "|", "\n", "\r", "$(", "`")
 
 
 def _reset_transcript_reservations():
@@ -582,58 +580,62 @@ def _reset_transcript_reservations():
 
 
 def _systemd_run_timer_unit(command):
-    """The timer unit a ``systemd-run`` shell command creates, or None.
+    """The timer unit one plain ``systemd-run`` command creates, or None.
 
-    Only an explicit ``--unit``/``-u`` name can be tied back later; an unnamed
-    transient (``run-…``) is unpredictable and stays unattributed."""
-    if not isinstance(command, str) or "systemd-run" not in command:
+    Strict on purpose (12-14 R4): exactly one ``systemd-run``, no shell control
+    symbols or conditionals anywhere in the command, and an explicit
+    ``--unit``/``-u`` name. Anything richer stays unattributed; an unnamed
+    transient (``run-…``) is unpredictable and likewise never tied back. The
+    exact result line at finalize time is the other half of the proof."""
+    if not isinstance(command, str):
         return None
-    texts = [command[:4096]]
     try:
-        wrapped = shlex.split(command[:4096])
+        argv = shlex.split(command[:4096])
     except ValueError:
-        wrapped = []
-    if (len(wrapped) >= 3 and os.path.basename(wrapped[0]) in {"sh", "bash", "zsh"}
-            and wrapped[1] in {"-c", "-lc"}):
-        texts.append(wrapped[2][:4096])
-    for text in texts:
-        for segment in re.split(r"[;&|]\s*", text):
-            try:
-                argv = shlex.split(segment)
-            except ValueError:
-                continue
-            while argv and "=" in argv[0] and "/" not in argv[0]:
-                argv.pop(0)                       # leading VAR=value assignments
-            if not argv or os.path.basename(argv[0]) != "systemd-run":
-                continue
-            unit, timer = None, False
-            i = 1
-            while i < len(argv):
-                tok = argv[i]
-                if tok.startswith(_TIMER_TRIGGERS):
-                    timer = True
-                elif tok.startswith("--unit="):
-                    unit = tok[len("--unit="):]
-                elif tok in ("--unit", "-u") and i + 1 < len(argv):
-                    unit = argv[i + 1]
-                    i += 1
-                elif tok in ("-p", "--property") and i + 1 < len(argv):
-                    if any(p in argv[i + 1] for p in _TIMER_PROPS):
-                        timer = True
-                    i += 1
-                elif tok.startswith("--property=") and any(p in tok for p in _TIMER_PROPS):
-                    timer = True
-                i += 1
-            if unit and timer:
-                unit = unit.strip().strip("'\"")
-                if not re.fullmatch(r"[A-Za-z0-9_.@:-]+", unit):
-                    continue
-                if unit.endswith(".timer"):
-                    return unit
-                if unit.endswith(".service"):
-                    return unit[:-len(".service")] + ".timer"
-                return unit + ".timer"
-    return None
+        return None
+    text = command[:4096]
+    if (len(argv) >= 3 and os.path.basename(argv[0]) in {"sh", "bash", "zsh"}
+            and argv[1] in {"-c", "-lc"}):
+        text = argv[2][:4096]
+        try:
+            argv = shlex.split(text)
+        except ValueError:
+            return None
+    if text.count("systemd-run") != 1:
+        return None
+    if any(s in text for s in _CONTROL_SYMBOLS) or re.search(r"\b(if|then)\b", text):
+        return None
+    while argv and "=" in argv[0] and "/" not in argv[0]:
+        argv.pop(0)                               # leading VAR=value assignments
+    if not argv or os.path.basename(argv[0]) != "systemd-run":
+        return None
+    unit = None
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok.startswith("--unit="):
+            unit = tok[len("--unit="):]
+        elif tok in ("--unit", "-u") and i + 1 < len(argv):
+            unit = argv[i + 1]
+            i += 1
+        i += 1
+    if not unit:
+        return None
+    unit = unit.strip().strip("'\"")
+    if not re.fullmatch(r"[A-Za-z0-9_.@:-]+", unit):
+        return None
+    if unit.endswith(".timer"):
+        return unit
+    if unit.endswith(".service"):
+        return unit[:-len(".service")] + ".timer"
+    return unit + ".timer"
+
+
+def _result_names_unit(text, unit):
+    """True when one output line is exactly ``Running timer as unit: <unit>`` —
+    a substring, or a longer unit's line containing this unit's name, is not it."""
+    target = f"Running timer as unit: {unit}"
+    return any(line.strip() == target for line in (text or "").splitlines())
 
 
 def _add_unit_owner(unit, harness, session_id):
@@ -1096,9 +1098,8 @@ def read_claude_jobs(path, *, session_id, attempt_id=None, now=None):
                     call_id = part.get("tool_use_id")
                     pending_unit = (state.get("systemd_calls", {}).pop(call_id, None)
                                     if isinstance(call_id, str) else None)
-                    if pending_unit and part.get("is_error") is not True and (
-                            f"Running timer as unit: {pending_unit}"
-                            in _claude_result_text(part.get("content"))):
+                    if pending_unit and part.get("is_error") is not True and _result_names_unit(
+                            _claude_result_text(part.get("content")), pending_unit):
                         _add_unit_owner(pending_unit, "claude", session_id)
                     call = state["calls"].pop(call_id, None)
                     if not isinstance(call, dict):
@@ -1425,8 +1426,7 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
             if completed and exit_code == 0:
                 unit = _systemd_run_timer_unit(item.get("command"))
                 output = item.get("aggregated_output")
-                if unit and isinstance(output, str) and (
-                        f"Running timer as unit: {unit}" in output):
+                if unit and isinstance(output, str) and _result_names_unit(output, unit):
                     _add_unit_owner(unit, "codex", session_id)
             continue
         if (event_type == "item_completed" and isinstance(item, dict)

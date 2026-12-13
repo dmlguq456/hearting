@@ -1,11 +1,11 @@
 """12-14: the SCHEDULED box's collector, producer, panel rows and render.
 
 The collector is driven only by fake ``systemctl``/``journalctl`` output and
-temporary at/crontab/watch fixtures: no real timer is touched. Covered: the
-five states (scheduled/ran/failed/cancelled-suspected/unknown) through the
-snapshot state machine, ``[tag]`` attribution markers, crontab comments read
-without their commands, peer-watch ownership, the producer's tag resolution,
-the panel rows, and the real panel renderer (node) at tall and tiny heights.
+temporary fixtures: no real timer is touched. Covered: the five states
+(scheduled/ran/failed/cancelled-suspected/unknown) through the snapshot state
+machine, ``[tag]`` attribution markers, strict systemd-run attribution, the
+producer's tag resolution, the panel rows, and the real panel renderer (node)
+at tall and tiny heights.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -64,8 +64,6 @@ def fake_runner(timers="", shows=None, journals=None):
             return timers
         if argv[0] == "journalctl":
             return journals.get(argv[argv.index("-u") + 1], "")
-        if argv[:2] == ["crontab", "-l"]:
-            return ""
         units = [a for a in argv if a.endswith((".timer", ".service"))]
         return "\n".join(shows.get(u, "") for u in units)
 
@@ -85,7 +83,6 @@ class ScheduledCollectorTests(unittest.TestCase):
         scheduled._reset_for_tests()
 
     def collect(self, now, runner, **kw):
-        kw.setdefault("watch_root", str(Path(self.temp.name) / "no-watches"))
         return scheduled.collect(now=now, runner=runner, **kw)
 
     def test_scheduled_timer_with_marker(self):
@@ -100,8 +97,8 @@ class ScheduledCollectorTests(unittest.TestCase):
         self.assertEqual(row["state"], "scheduled")
         self.assertEqual(row["tag"], "b3")
         self.assertEqual(row["at"], nxt)
-        self.assertIn("주간 점검", row["name"])
-        self.assertNotIn("[b3]", row["name"])
+        self.assertEqual(row["name"], "demo")   # the description is never the row name
+        self.assertNotIn("주간 점검", row["name"])
 
     def test_fired_persistent_ran_and_failed(self):
         last = NOW0 - 3600
@@ -165,28 +162,6 @@ class ScheduledCollectorTests(unittest.TestCase):
         self.assertEqual(by_id["gone2.timer"]["state"], "unknown")
         self.assertEqual(by_id["soon.timer"]["state"], "cancelled")
 
-    def test_watch_rows(self):
-        root = Path(self.temp.name)
-        watch_root = root / "peer-watches"
-        watch_root.mkdir()
-        (watch_root / "w1.json").write_text(json.dumps(
-            {"steward": {"harness": "claude", "session_id": "sid-b3"},
-             "target": "codex:sid-x"}))
-        (watch_root / "w2.json").write_text(json.dumps(
-            {"steward": {"harness": "opencode", "session_id": "sid-y"},
-             "target": "claude:sid-z"}))
-        (watch_root / "w2.receipt.json").write_text(json.dumps({"state": "done"}))
-        old_arm = watch_root / "w0.json"
-        old_arm.write_text(json.dumps(
-            {"steward": {"harness": "claude", "session_id": "sid-b3"}, "target": "x"}))
-        os.utime(old_arm, (NOW0 - 90000, NOW0 - 90000))   # past the 24h retention: history, not a row
-        rows = self.collect(NOW0, fake_runner(), watch_root=str(watch_root))
-        watches = {r["id"]: r for r in rows if r["source"] == "watch"}
-        self.assertEqual(watches["watch:w1"]["owner"], ("claude", "sid-b3"))
-        self.assertEqual(watches["watch:w1"]["state"], "scheduled")
-        self.assertEqual(watches["watch:w2"]["state"], "ran")
-        self.assertNotIn("watch:w0", watches)
-
     def test_unattributed_filter(self):
         rows = [{"owner": None, "tag": "b3"}, {"owner": None, "tag": None},
                 {"owner": ("claude", "s"), "tag": None}, {"owner": None, "tag": "zz"}]
@@ -201,9 +176,9 @@ class ScheduledProducerTests(unittest.TestCase):
 
     def test_producer_maps_owner_and_tag_and_leaves_the_rest(self):
         rows = [
-            {"id": "watch:w1", "name": "peer 감시", "state": "scheduled", "at": None,
-             "tag": None, "owner": ("claude", "sid-b3"), "source": "watch",
-             "evidence": "peer watch 감시 중", "failed": False},
+            {"id": "attributed.timer", "name": "attributed", "state": "scheduled", "at": NOW0 + 3600,
+             "tag": None, "owner": ("claude", "sid-b3"), "source": "systemd",
+             "evidence": "systemd 타이머 · transcript systemd-run", "failed": False},
             {"id": "demo.timer", "name": "주간 점검", "state": "scheduled", "at": NOW0 + 7200,
              "tag": "b3", "owner": None, "source": "systemd",
              "evidence": "systemd 타이머", "failed": False},
@@ -221,7 +196,7 @@ class ScheduledProducerTests(unittest.TestCase):
                            return_value=lambda h, s: "b3" if (h, s) == ("claude", "sid-b3") else None):
             out = self.view.session_scheduled(snapshot, keys)
         mine = out.get("claude\0sid-b3") or []
-        self.assertEqual({r["id"] for r in mine}, {"watch:w1", "demo.timer"})
+        self.assertEqual({r["id"] for r in mine}, {"attributed.timer", "demo.timer"})
         self.assertNotIn("codex\0sid-9", out)
 
     def test_valid_scheduled_bounds_rows(self):
@@ -321,9 +296,7 @@ class TranscriptAttributionTests(unittest.TestCase):
                                             nxt=NOW0 + 7200, fragment=fragment)})
 
     def collect(self, runner):
-        return scheduled.collect(
-            now=NOW0, runner=runner,
-            watch_root=str(Path(self.temp.name) / "no-watches"))
+        return scheduled.collect(now=NOW0, runner=runner)
 
     def systemd_result_row(self, sid="sid-b3", epoch=NOW0, text="Running timer as unit: demo.timer",
                            is_error=None):
@@ -388,6 +361,32 @@ class TranscriptAttributionTests(unittest.TestCase):
         self.assertIn("tran.timer", ids)
 
 
+    def test_two_systemd_run_in_one_call_not_attributed(self):
+        path = self.write_transcript("b3.jsonl", [
+            self.bash_row("systemd-run --user --unit=demo --on-calendar='2026-12-15 04:00' true; "
+                          "systemd-run --user --unit=demo2 --on-calendar='2026-12-15 04:00' true"),
+            self.systemd_result_row()])
+        shell_jobs.read_claude_jobs(path, session_id="sid-b3")
+        self.assertEqual(shell_jobs.transcript_unit_owners(), {})
+
+    def test_control_symbol_not_attributed(self):
+        path = self.write_transcript("b3.jsonl", [
+            self.bash_row("systemd-run --user --unit=demo --on-calendar='2026-12-15 04:00' true && echo ok"),
+            self.systemd_result_row()])
+        shell_jobs.read_claude_jobs(path, session_id="sid-b3")
+        self.assertEqual(shell_jobs.transcript_unit_owners(), {})
+
+    def test_inexact_result_line_not_attributed(self):
+        for text in ("Running timer as unit: demo2.timer",
+                     "note: Running timer as unit: demo.timer"):
+            scheduled._reset_for_tests()
+            path = self.write_transcript("b3.jsonl", [
+                self.bash_row("systemd-run --user --unit=demo --on-calendar='2026-12-15 04:00' true"),
+                self.systemd_result_row(text=text)])
+            shell_jobs.read_claude_jobs(path, session_id="sid-b3")
+            self.assertEqual(shell_jobs.transcript_unit_owners(), {}, text)
+
+
 class EvidenceTests(unittest.TestCase):
     """R3: assertions must match evidence (review RV-panel-scheduled-work-1214)."""
 
@@ -397,8 +396,7 @@ class EvidenceTests(unittest.TestCase):
         scheduled._reset_for_tests()
 
     def collect(self, runner, now=NOW0):
-        return scheduled.collect(now=now, runner=runner,
-                                 watch_root=str(Path(self.temp.name) / "no-watches"))
+        return scheduled.collect(now=now, runner=runner)
 
     def demo(self, description="D7 재개 확인", fragment="", nxt=NOW0 + 7200, last=None):
         return fake_runner(
@@ -406,9 +404,9 @@ class EvidenceTests(unittest.TestCase):
             shows={"demo.timer": show_block("demo.timer", description, "demo.service",
                                             nxt=nxt, last=last, fragment=fragment)})
 
-    def test_unsafe_description_never_shown(self):
+    def test_description_never_shown(self):
         for description in ("--token=supersecretvalue 점검", "my passphrase is hunter2",
-                            "점검 --force 재시작"):
+                            "점검 --force 재시작", "api_key=deadbeef 주간 점검", "주간 점검"):
             scheduled._reset_for_tests()
             rows = self.collect(self.demo(description=description))
             mine = [r for r in rows if r["id"] == "demo.timer"]
@@ -510,22 +508,56 @@ class EvidenceTests(unittest.TestCase):
             calls.append("list-timers" in argv)
             return ""
         with mock.patch.object(scheduled, "_run", counting):
-            scheduled.collect(now=NOW0, watch_root=str(Path(self.temp.name) / "w"))
-            scheduled.collect(now=NOW0 + 5, watch_root=str(Path(self.temp.name) / "w"))
+            scheduled.collect(now=NOW0)
+            scheduled.collect(now=NOW0 + 5)
         self.assertEqual(calls.count(True), 1)
 
-    def test_watch_root_from_peer_state_root(self):
-        from peer_steward_base import peer_message
-        root = Path(self.temp.name) / "dispatch"
-        watches = root / "peer-watches"
-        watches.mkdir(parents=True)
-        (watches / "w9.json").write_text(json.dumps(
-            {"steward": {"harness": "codex", "session_id": "sid-new"}, "target": "x"}))
-        with mock.patch.object(peer_message, "peer_state_root", return_value=root):
-            rows = scheduled.collect(now=NOW0, runner=fake_runner(), watch_root=None)
-        mine = [r for r in rows if r["id"] == "watch:w9"]
+
+
+    def test_vanished_row_survives_read_failure(self):
+        self.collect(self.demo())
+        rows = self.collect(fake_runner(), now=NOW0 + 600)
+        mine = [r for r in rows if r["id"] == "demo.timer"]
+        self.assertEqual(mine[0]["state"], "cancelled")
+        def failing(argv):
+            return None if "list-timers" in argv else ""
+        rows = self.collect(failing, now=NOW0 + 1200)
+        mine = [r for r in rows if r["id"] == "demo.timer"]
         self.assertEqual(len(mine), 1)
-        self.assertEqual(mine[0]["owner"], ("codex", "sid-new"))
+        self.assertEqual(mine[0]["state"], "cancelled")   # last shown, not resurrected scheduled
+
+    def test_reappearing_unit_clears_gone_future(self):
+        nxt = NOW0 + 3600
+        present = fake_runner(
+            timers=timers_line("demo.timer", "demo.service") + "\n",
+            shows={"demo.timer": show_block("demo.timer", "점검", "demo.service", nxt=nxt)})
+        self.collect(present)
+        rows = self.collect(fake_runner(), now=NOW0 + 600)
+        self.assertEqual({r["id"]: r for r in rows}["demo.timer"]["state"], "cancelled")
+        rows = self.collect(present, now=NOW0 + 1200)
+        self.assertEqual({r["id"]: r for r in rows}["demo.timer"]["state"], "scheduled")
+        rows = self.collect(fake_runner(journals={
+            "demo.service": "Dec 14 07:00:21 systemd[1]: Finished demo.service - 점검.\n"}),
+            now=NOW0 + 7200)
+        self.assertEqual({r["id"]: r for r in rows}["demo.timer"]["state"], "ran")
+
+    def test_journal_budget_rotates_across_passes(self):
+        nxt = NOW0 + 3600
+        timers, shows, journals = "", {}, {}
+        for i in range(7):
+            unit, service = f"u{i}.timer", f"u{i}.service"
+            timers += timers_line(unit, service) + "\n"
+            shows[unit] = show_block(unit, f"단위 {i}", service, nxt=nxt)
+            journals[service] = (f"Dec 14 07:00:20 systemd[1]: Started {service} - x.\n"
+                                 f"Dec 14 07:00:21 systemd[1]: Finished {service} - x.\n")
+        self.collect(fake_runner(timers=timers, shows=shows))
+        gone = fake_runner(journals=journals)
+        first = {r["id"]: r for r in self.collect(gone, now=NOW0 + 7200)}
+        self.assertEqual([first[f"u{i}.timer"]["state"] for i in range(7)],
+                         ["ran"] * 5 + ["unknown"] * 2)
+        second = {r["id"]: r for r in self.collect(gone, now=NOW0 + 7300)}
+        self.assertEqual(second["u5.timer"]["state"], "ran")
+        self.assertEqual(second["u6.timer"]["state"], "ran")
 
 
 class FailedAttributionTests(TranscriptAttributionTests):

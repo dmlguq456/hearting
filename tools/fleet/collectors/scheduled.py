@@ -1,9 +1,11 @@
 """Scheduled work a session left behind, read-only (12-14, the person's 12-11 ask).
 
 Rows for systemd user timers (persistent units and transient ``systemd-run``
-ones) and hearting's own peer watches. Nothing here creates, changes or runs a
-timer: every source is read, and the tests drive it with fake
-``systemctl``/``journalctl`` output only.
+ones) — the only reservation kind the panel shows. Nothing here creates,
+changes or runs a timer: every source is read, and the tests drive it with
+fake ``systemctl``/``journalctl`` output only. A unit's description is never
+shown (its text can carry anything); the row name is always the unit name,
+and the description is read only to lift out a ``[tag]`` attribution marker.
 
 State words are evidence-bound: a fired transient unit is gone from systemd, so
 its row survives on this collector's snapshot (24h) plus its journal lines;
@@ -19,14 +21,12 @@ be read is likewise withheld rather than guessed at.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
 import time
-from pathlib import Path
 
-from .shell_jobs import command_summary, transcript_unit_owners
+from .shell_jobs import transcript_unit_owners
 
 RETENTION_S = 24 * 3600
 CACHE_S = 20.0
@@ -37,17 +37,17 @@ _SYSTEM_FRAGMENTS = ("/usr/", "/etc/", "/lib/")
 _MARKER = re.compile(r"\[([A-Za-z0-9_-]{1,16})\]")
 _TIMER_LINE = re.compile(r"([A-Za-z0-9_.@-]+\.timer)\s+([A-Za-z0-9_.@-]+\.service)\s*$")
 _FAIL_STATUS = re.compile(r"status=(\d+)/")
-_SECRET_WORD = re.compile(
-    r"(?i)\b(pass|passwd|password|passphrase|key|token|secret|credentials?|auth)\b")
-
 # unit -> {"next_elapse", "service", "name", "tag", "seen_at", "row", "gone_future"}
 _SNAPSHOT = {}
 _CACHE = {"at": 0.0, "rows": []}
+_JOURNAL_CURSOR = 0
 
 
 def _reset_for_tests():
+    global _JOURNAL_CURSOR
     _SNAPSHOT.clear()
     _CACHE.update(at=0.0, rows=[])
+    _JOURNAL_CURSOR = 0
     try:
         from .shell_jobs import _reset_transcript_reservations
         _reset_transcript_reservations()
@@ -81,28 +81,15 @@ def _stamp(text):
         return None
 
 
-def _description_safe(text):
-    """A description is shown verbatim only when nothing in it looks like an
-    option or a secret (a leading-dash token, an assignment, a secret word)."""
-    if not text or "=" in text or _SECRET_WORD.search(text):
-        return False
-    return not any(tok.startswith("-") for tok in text.split())
-
-
 def _label(text, fallback):
-    """The display name: the description when it is safe to show, else the unit
-    base name. The ``[tag]`` marker is lifted out either way (the tag travels
-    in its own field); unsafe originals are never shown."""
+    """(row name, tag): the name is always the (truncated) unit base name —
+    never description text, which can carry anything. The description is read
+    only to lift out a ``[tag]`` attribution marker; it is not stored."""
     tag = None
     match = _MARKER.search(text or "")
     if match:
         tag = match.group(1)
-        text = (text[:match.start()] + text[match.end():]).strip(" ·:-")
-    if text and _description_safe(text):
-        name = command_summary(text)
-        if name:
-            return name, tag
-    return fallback, tag
+    return fallback[:48], tag
 
 
 def _show(units, props, runner):
@@ -210,9 +197,10 @@ def _systemd_rows(now, runner):
         name, tag = _label("" if description == unit else description, base)
         nxt = _stamp(found.get("NextElapseUSec")) or line_next.get(unit)
         last = _stamp(found.get("LastTriggerUSec")) or line_last.get(unit)
+        # A unit standing in the listing again is present, whatever its earlier
+        # disappearance recorded: the gone-future suspicion is cleared.
         _SNAPSHOT[unit] = {"next_elapse": nxt, "service": service, "name": name,
-                           "tag": tag, "seen_at": now,
-                           "gone_future": _SNAPSHOT.get(unit, {}).get("gone_future", False)}
+                           "tag": tag, "seen_at": now, "gone_future": False}
         row = None
         if nxt is not None and nxt > now:
             row = _row(unit, name, "scheduled", nxt, tag, "systemd",
@@ -232,111 +220,49 @@ def _systemd_rows(now, runner):
             rows.append(row)
     # Vanished units the snapshot knew: fired, cancelled-suspected, or unknown.
     # Only a successful list read reaches here, so absence is real evidence.
-    journal_budget = JOURNAL_BUDGET
+    # Each emitted row is also stored as the unit's last row, so a later failed
+    # read replays the state actually last shown (never an older scheduled).
+    vanished = []
     for unit, snap in list(_SNAPSHOT.items()):
         if unit in units:
             continue
         nxt = snap.get("next_elapse")
-        if nxt is None:
+        if nxt is None or now - nxt > RETENTION_S:
             _SNAPSHOT.pop(unit, None)
             continue
-        if now - nxt > RETENTION_S:
-            _SNAPSHOT.pop(unit, None)
-            continue
+        vanished.append((unit, snap))
+    # Rotate the journal budget across passes: the units past this pass's five
+    # lookups are first in line on a later pass instead of starving forever.
+    global _JOURNAL_CURSOR
+    if vanished:
+        start = _JOURNAL_CURSOR % len(vanished)
+        vanished = vanished[start:] + vanished[:start]
+        _JOURNAL_CURSOR += JOURNAL_BUDGET
+    journal_budget = JOURNAL_BUDGET
+    for unit, snap in vanished:
+        nxt = snap["next_elapse"]
         if snap.get("gone_future") or nxt > now:
             # Seen gone while its elapse was still future: it stays cancelled-suspected
             # even after that elapse passes with no journal trace.
             snap["gone_future"] = True
-            rows.append(_row(unit, snap["name"], "cancelled", nxt, snap.get("tag"),
-                             "systemd", "예정으로 본 뒤 사라짐(취소로 보임)"))
+            row = _row(unit, snap["name"], "cancelled", nxt, snap.get("tag"),
+                       "systemd", "예정으로 본 뒤 사라짐(취소로 보임)")
         else:
             if journal_budget > 0:
                 journal_budget -= 1
                 state = _journal_outcome(snap.get("service") or "", nxt, runner)
             else:
                 state = "unknown"
-            rows.append(_row(unit, snap["name"], state, nxt, snap.get("tag"), "systemd",
-                             "journal에서 종료 확인" if state == "ran"
-                             else "journal 실패 확인" if state == "failed"
-                             else "시각은 지났으나 실행 결과 미확인"))
+            row = _row(unit, snap["name"], state, nxt, snap.get("tag"), "systemd",
+                       "journal에서 종료 확인" if state == "ran"
+                       else "journal 실패 확인" if state == "failed"
+                       else "시각은 지났으나 실행 결과 미확인")
+        snap["row"] = row
+        rows.append(row)
     return rows, True
 
 
-def _watch_root_default():
-    env = os.environ.get("HEARTING_PEER_WATCH_ROOT")
-    if env:
-        return Path(env)
-    peer_state_root = None
-    try:
-        from peer_message import peer_state_root as _resolved
-        peer_state_root = _resolved
-    except Exception:
-        try:
-            from peer_steward_base import peer_message
-            peer_state_root = peer_message.peer_state_root
-        except Exception:
-            peer_state_root = None
-    if peer_state_root is not None:
-        try:
-            return Path(peer_state_root()) / "peer-watches"
-        except Exception:
-            pass
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    for candidate in (state / "hearting" / "dispatch" / "peer-watches",
-                      state / "hearting" / "peer-watches"):
-        if candidate.is_dir():
-            return candidate
-    return state / "hearting" / "dispatch" / "peer-watches"
-
-
-def _watch_rows(root, now=None):
-    now = time.time() if now is None else now
-    rows = []
-    base = Path(root) if root else _watch_root_default()
-    if not base.is_dir():
-        return rows
-    for arm_path in sorted(base.glob("*.json")):
-        stem = arm_path.name[:-len(".json")]
-        if stem.endswith((".receipt", ".ack", ".observation")):
-            continue
-        try:
-            arm = json.loads(arm_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(arm, dict):
-            continue
-        steward = arm.get("steward") if isinstance(arm.get("steward"), dict) else {}
-        harness, sid = steward.get("harness"), steward.get("session_id")
-        owner = (harness, sid) if isinstance(harness, str) and isinstance(sid, str) and sid else None
-        target = arm.get("target") if isinstance(arm.get("target"), str) else ""
-        if not target:
-            agent = arm.get("agent") if isinstance(arm.get("agent"), dict) else {}
-            target = agent.get("name") or ""
-        name = command_summary(f"peer 감시 · {target}") if target else "peer 감시"
-        receipt_state, at = None, None
-        receipt_path = base / f"{stem}.receipt.json"
-        try:
-            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-            receipt_state = receipt.get("state") if isinstance(receipt, dict) else None
-            at = receipt_path.stat().st_mtime
-        except (OSError, ValueError):
-            pass
-        if at is None:
-            try:
-                at = arm_path.stat().st_mtime
-            except OSError:
-                at = None
-        if at is not None and now - at > RETENTION_S:
-            continue        # an old arm file is history, not a standing watch
-        done = receipt_state in ("idle", "done", "blocked")
-        rows.append(_row(f"watch:{stem}", name or "peer 감시",
-                         "ran" if done else "scheduled", at, None, "watch",
-                         "peer watch 통지됨" if done else "peer watch 감시 중",
-                         owner=owner))
-    return rows
-
-
-def collect(now=None, runner=None, watch_root=None):
+def collect(now=None, runner=None):
     """Every scheduled row now visible. ``runner`` is the test seam; in
     production a 20-second in-process cache bounds the systemctl calls
     (an empty result is cached too)."""
@@ -353,10 +279,6 @@ def collect(now=None, runner=None, watch_root=None):
     else:
         # The list read failed: keep the previous systemd rows as they stood.
         rows += [dict(snap["row"]) for snap in _SNAPSHOT.values() if snap.get("row")]
-    try:
-        rows += _watch_rows(watch_root, now)
-    except Exception:
-        pass
     # Transcript evidence (12-14 R2): a markerless systemd timer whose creating
     # `systemd-run` command succeeded in exactly one session's transcript
     # belongs to that session; two sessions naming the same unit leave it

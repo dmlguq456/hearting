@@ -2216,7 +2216,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // session's). Short of rows the second rows go after the output's line and before the rows, the last command's first (`take.SHELL_TWO`).
     const shells=view.tab==='work'&&Array.isArray(model.shells)?model.shells.filter(j=>j&&typeof j==='object'&&clean(j.name).trim()):[];
     // 12-14 (the person: "예약같은 정보들은 패널에 어떻게 뜨게 못하나?"): the work tab's SCHEDULED box, under SHELL:
-    // reservations this session left behind (systemd timers, crontab comments, peer watches), one row each: its
+    // reservations this session left behind (systemd user timers), one row each: its
     // mark (`◷` scheduled, `✓` ran, `✕` failed, `◌` cancelled-suspected/unknown), its elapse, its name and the
     // state word at the right. Short of rows it gives way before SHELL (the ladder below); a press opens the popup.
     const scheduled=view.tab==='work'&&Array.isArray(model.scheduled)?model.scheduled.filter(j=>j&&typeof j==='object'&&clean(j.name).trim()):[];
