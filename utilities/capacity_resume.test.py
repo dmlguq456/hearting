@@ -742,6 +742,32 @@ class CapacityResumeTest(unittest.TestCase):
         self.statuses[aid] = dict(verdict="FAIL", completion_proven=False, marker=None, marker_digest=None)
         return aid
 
+    def test_unit_replacement_admission_busy_arms_resume_through_public_start(self):
+        original = self.seed_unit("claude")
+        self.route["selection_pins"] = {"worker": {"harness": "claude"}}
+        self.path.write_text(json.dumps(self.route))
+        starts = []
+        def busy(command, **kwargs):
+            self.launcher(command, **kwargs)
+            aid = command[command.index("--attempt-id") + 1]
+            self.set_status(aid, "done", launch_claimed="0", launch_started="0",
+                            launch_outcome="never-launched", note="dead-launch-error")
+            return subprocess.CompletedProcess(command, 73,
+                "check=failed\nreason=admission-busy\ndetail=busy\nchild_spawned=0\n", "")
+        def arm(result, path, jobs):
+            starts.append(dict(result))
+            return ARM(result, path, jobs, environ={}, spawn=lambda *a, **k: object())
+        with mock.patch("dispatch_capacity_evidence.harness_hold", return_value=None), \
+             mock.patch("capacity_auto_resume.arm", side_effect=arm), \
+             mock.patch.object(CA, "end_with_test"):
+            receipt = self.start(run=busy)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual((starts[-1]["reason"], starts[-1]["required_action"], starts[-1]["launch_reason"]),
+                         ("replacement-launch-not-started", "resume-later", "admission-busy"))
+        self.assertEqual((receipt["state"], receipt["required_action"], receipt["auto_resume"]["cause"]),
+                         ("waiting-capacity", "wait-for-auto-resume", "launch-not-started"))
+        self.assertTrue(Path(receipt["auto_resume"]["record"]).is_file())
+
     def test_pinned_unit_waits_and_the_same_node_launches_once_after_reset(self):
         for harness in ("claude", "codex", "opencode"):
             with self.subTest(harness=harness), mock.patch("dispatch_capacity_evidence.harness_hold") as hold:

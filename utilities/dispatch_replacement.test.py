@@ -6691,7 +6691,7 @@ class ClosedNativeFrameCapacityRecoveryTest(unittest.TestCase):
                     **D.parse_registry_metadata(digest_field)}
         return history, candidate, metadata
 
-    def _public_start(self, launches, *, register=True):
+    def _public_start(self, launches, *, register=True, refuse=False, arm_callback=None):
         import work_start as W
 
         def join(**kwargs):
@@ -6707,6 +6707,16 @@ class ClosedNativeFrameCapacityRecoveryTest(unittest.TestCase):
             binding = R.source_binding(self.jobs, source)
             record = R._read(R._record_path(self.jobs, binding[0]))
             _, _, metadata = self._candidate_input(record)
+            if refuse:
+                metadata.update(launch_claimed="0", launch_started="0", launch_outcome="never-launched",
+                                note="dead-launch-error")
+                row = (f"now\tdone\t{self.root}\t{self.root}\tframe\t"
+                       + ",".join(f"{key}={value}" for key, value in metadata.items()))
+                with R._locked(self.jobs) as lines:
+                    row, _ = R.replacement_row(self.jobs, lines, row)
+                    with self.jobs.open("a") as stream:
+                        stream.write(row + "\n")
+                return subprocess.CompletedProcess(command, 73, ADMISSION_BUSY_REFUSAL, "")
             metadata.update(launch_claimed="1", launch_started="1")
             self.assertEqual(R.admission(self.jobs, self.jobs.read_text().splitlines(), metadata), record)
             row = (f"now\trunning\t{self.root}\t{self.root}\tframe\t"
@@ -6720,7 +6730,7 @@ class ClosedNativeFrameCapacityRecoveryTest(unittest.TestCase):
         with mock.patch.dict(os.environ, ReplacementTest.parent_env(self, "parent", "codex"), clear=True), \
              mock.patch.object(W, "continuation_work_request", return_value={"text": "the raw task"}), \
              mock.patch.object(W, "join_selected_attempts", side_effect=join), \
-             mock.patch("capacity_auto_resume.arm", return_value=None), \
+             mock.patch("capacity_auto_resume.arm", return_value=None, side_effect=arm_callback), \
              mock.patch("start_receipt.save", side_effect=lambda result, _jobs: result):
             return W.start_work(self.route, self.path, self.jobs, run=launch)
 
@@ -6740,6 +6750,23 @@ class ClosedNativeFrameCapacityRecoveryTest(unittest.TestCase):
              mock.patch.object(R, "_capacity_reader", return_value=capacity), \
              mock.patch.object(capacity, "capacity_report", return_value=report):
             yield
+
+    def test_frame_replacement_admission_busy_arms_resume_through_public_start(self):
+        import capacity_auto_resume as CAP
+        real_arm = CAP.arm
+        seen = []
+        def arm(result, path, jobs):
+            seen.append(dict(result))
+            return real_arm(result, path, jobs, environ={}, spawn=lambda *a, **k: object())
+        launches = []
+        with self._current_capacity(80), mock.patch.object(CAP, "end_with_test"):
+            result = self._public_start(launches, refuse=True, arm_callback=arm)
+        self.assertEqual(len(launches), 1)
+        self.assertEqual((seen[-1].get("reason"), seen[-1].get("required_action"), seen[-1].get("launch_reason")),
+                         ("replacement-launch-not-started", "resume-later", "admission-busy"), result)
+        self.assertEqual((result["state"], result["required_action"], result["auto_resume"]["cause"]),
+                         ("waiting-capacity", "wait-for-auto-resume", "launch-not-started"))
+        self.assertTrue(Path(result["auto_resume"]["record"]).is_file())
 
     def test_public_start_resumes_released_capacity_once_and_preserves_successful_peer(self):
         before = self.jobs.read_bytes()
