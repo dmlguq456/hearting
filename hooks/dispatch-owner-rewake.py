@@ -1008,6 +1008,7 @@ def claim_arm(jobs: Path, attempt_id: str, session: str, *, fresh: bool) -> ArmC
                 "state": "waiting",
                 "arms": arms,
                 "gate_delivery_id": None,
+                "steward_seen": (existing or {}).get("steward_seen"),
                 "armed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             }
             _write_arm(path, record)
@@ -1021,7 +1022,8 @@ def claim_arm(jobs: Path, attempt_id: str, session: str, *, fresh: bool) -> ArmC
     return ArmClaim(path=path, attempt_id=attempt_id, session_id=session, arms=arms, holder=identity)
 
 
-def settle_arm(claim: ArmClaim, state: str, *, gate_delivery_id: str | None = None) -> bool:
+def settle_arm(claim: ArmClaim, state: str, *, gate_delivery_id: str | None = None,
+               extra: dict[str, Any] | None = None) -> bool:
     """Record how this hook process's wait ended, if it still holds the claim.
 
     `ended` is permanent (a terminal receipt was emitted); `gate-wake-sent`
@@ -1043,6 +1045,8 @@ def settle_arm(claim: ArmClaim, state: str, *, gate_delivery_id: str | None = No
             existing["state"] = state
             existing["gate_delivery_id"] = gate_delivery_id
             existing["settled_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            if extra:
+                existing.update(extra)
             _write_arm(claim.path, existing)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -1067,7 +1071,7 @@ def _bounded_number(name: str, default: int, minimum: int, maximum: int) -> int:
     return min(maximum, max(minimum, value))
 
 
-def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
+def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None, wake_probe=None,
                              deadline: float | None = None) -> tuple[str, str]:
     interval = _bounded_number(
         "AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS", DEFAULT_INTERVAL_SECONDS, 1, 300
@@ -1119,6 +1123,10 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
                 return "timeout", f"owner-not-quiescent-after-{maximum}s"
             if gate_probe is not None and gate_probe():
                 return "gate", "human-gate-open"
+            if wake_probe is not None:
+                wake = wake_probe()
+                if wake:
+                    return "steward", wake
             time.sleep(min(interval, remaining))
     finally:
         try:
@@ -1129,7 +1137,8 @@ def _wait_for_shared_attempt(launch: Launch, *, gate_probe=None,
 
 
 def wait_for_attempt(
-    launch: Launch, readiness: Path, *, gate_probe: Any = None, deadline: float | None = None
+    launch: Launch, readiness: Path, *, gate_probe: Any = None, wake_probe: Any = None,
+    deadline: float | None = None
 ) -> tuple[str, str]:
     """Poll the exact attempt to terminal quiescence.
 
@@ -1147,7 +1156,8 @@ def wait_for_attempt(
                                and (canonical_readiness.parent / "peer-steward.py").is_file())
     if (shared_runner_available
             and Path(readiness).resolve(strict=False) == canonical_readiness.resolve(strict=False)):
-        return _wait_for_shared_attempt(launch, gate_probe=gate_probe, deadline=deadline)
+        return _wait_for_shared_attempt(launch, gate_probe=gate_probe, wake_probe=wake_probe,
+                                        deadline=deadline)
     interval = _bounded_number(
         "AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS", DEFAULT_INTERVAL_SECONDS, 1, 300
     )
@@ -1197,6 +1207,10 @@ def wait_for_attempt(
             return "timeout", f"owner-not-quiescent-after-{maximum}s"
         if gate_probe is not None and gate_probe():
             return "gate", "human-gate-open"
+        if wake_probe is not None:
+            wake = wake_probe()
+            if wake:
+                return "steward", wake
         time.sleep(interval)
 
 
@@ -2135,6 +2149,40 @@ def _announce_gate(launch: Launch, claim: ArmClaim, observation: dict[str, Any])
     return code
 
 
+def _steward_check_notice(launch, claim, store=None):
+    """(duty_id, signature, message) when this session's steward check changed.
+
+    The periodic check runs in the obligation runner whether or not this
+    session acts; while it rests, its results otherwise reach the session
+    only at the next prompt or tool boundary. This carrier already waits in
+    the background, so it watches the check's own signature: a signature
+    other than the quiet one and other than the one this arm last woke for
+    is new steward-check news for exactly this session."""
+    try:
+        if store is None:
+            store = peer_obligations.ObligationStore(launch.jobs.parent)
+        seen = (_read_arm(claim.path) or {}).get("steward_seen")
+        for duty in store.list(kinds={"steward-check"}, states={"pending"}):
+            identity = (duty.get("intent") or {}).get("identity") or {}
+            if identity.get("session_id") != launch.session_id:
+                continue
+            observation = duty.get("observation") or {}
+            signature = observation.get("check_signature")
+            if not signature or signature == observation.get("quiet_signature") \
+                    or signature == seen:
+                continue
+            reason = str(observation.get("reason") or "changed")[:80]
+            message = (
+                "[dispatch-owner-rewake] schema=2 state=steward-check "
+                f"session_id={launch.session_id} reason={reason} — new steward-check "
+                "results are waiting for this session; run the steward check now."
+            )
+            return duty.get("id"), signature, message
+    except Exception:  # noqa: BLE001 - a failed probe never disturbs the attempt wait
+        return None
+    return None
+
+
 def _run_carrier(launch, claim, payload, observation, holder) -> int:
     interval = _bounded_number("AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS", DEFAULT_INTERVAL_SECONDS, 1, 300)
     maximum = _bounded_number("AGENT_CLAUDE_REWAKE_MAX_SECONDS", DEFAULT_MAX_SECONDS, interval, 86_400)
@@ -2179,11 +2227,27 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
         maximum = _bounded_number(
             "AGENT_CLAUDE_REWAKE_MAX_SECONDS", DEFAULT_MAX_SECONDS, interval, 86_400
         )
+        steward_store = peer_obligations.ObligationStore(launch.jobs.parent)
         while True:
             wait_state, wait_reason = wait_for_attempt(
                 launch, readiness, gate_probe=lambda: _open_gate_pending(launch),
+                wake_probe=lambda: _steward_check_notice(launch, claim, steward_store),
                 deadline=deadline,
             )
+            if wait_state == "steward":
+                # This session's periodic check produced new results while it
+                # rests: spend this carrier's one wake on them (the attempt
+                # wait re-arms at the next Bash call), and remember the
+                # signature so the same results never wake it twice.
+                duty_id, signature, message = wait_reason
+                observation.update(wait_state="steward", reason=str(duty_id))
+                if not _holds_arm(claim) or _handed_away(launch):
+                    observation["reason"] = "arm-not-held-or-handed-away"
+                    return 0
+                code = emit_receipt("attention", message, block=False)
+                settle_arm(claim, "gate-wake-sent", gate_delivery_id=duty_id,
+                           extra={"steward_seen": signature})
+                return code
             observation.update(wait_state=wait_state, reason=wait_reason)
             if wait_state in {"ready", "attention"}:
                 try:

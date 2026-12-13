@@ -572,6 +572,52 @@ class DispatchOwnerRewakeTest(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         sleep.assert_not_called()
 
+    def test_wake_probe_returns_steward_state_before_next_poll(self) -> None:
+        launch = rewake.parse_launch(self.payload())
+        assert launch is not None
+        wake = ("steward-duty-1", "sig-2", "fixture steward notice")
+        with mock.patch.object(
+                rewake.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 2)):
+            outcome = rewake.wait_for_attempt(
+                launch, self.root / "ready.py", wake_probe=lambda: wake)
+        self.assertEqual(outcome, ("steward", wake))
+
+    def test_steward_check_notice_only_for_new_nonquiet_signature(self) -> None:
+        # The idle-wake gap: a resting session's periodic check results must
+        # wake it through the carrier it already holds, once per signature.
+        launch = rewake.parse_launch(self.payload())
+        assert launch is not None
+        arm_path = self.root / "arm.json"
+        claim = rewake.ArmClaim(arm_path, "att-owner-1", launch.session_id, 1, ("7", "8", "ns"))
+
+        def duty(sid, signature, quiet="quiet-sig", reason="changed"):
+            return {"id": f"steward-{sid}", "intent": {"kind": "steward-check",
+                    "identity": {"harness": "claude", "session_id": sid}},
+                    "observation": {"check_signature": signature,
+                                    "quiet_signature": quiet, "reason": reason}}
+
+        class Store:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def list(self, *, kinds=None, states=None):
+                return self.rows
+
+        sid = launch.session_id
+        notice = rewake._steward_check_notice(
+            launch, claim, Store([duty(sid, "sig-2")]))
+        self.assertIsNotNone(notice)
+        self.assertEqual(notice[1], "sig-2")
+        self.assertIn("steward-check", notice[2])
+        arm_path.write_text(json.dumps({"steward_seen": "sig-2"}), encoding="utf-8")
+        self.assertIsNone(rewake._steward_check_notice(
+            launch, claim, Store([duty(sid, "sig-2")])))
+        self.assertIsNone(rewake._steward_check_notice(
+            launch, claim, Store([duty(sid, "quiet-sig")])))
+        self.assertIsNone(rewake._steward_check_notice(
+            launch, claim, Store([duty("other-session", "sig-9")])))
+
     def assert_exact_failure_inspection(self, message: str) -> None:
         commands = [line for line in message.splitlines() if " observed-status " in line]
         self.assertEqual(len(commands), 1)
