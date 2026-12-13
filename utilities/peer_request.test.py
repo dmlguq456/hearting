@@ -507,6 +507,37 @@ class RevisionAndCancelTest(Fixture):
         import dispatch_seat_handover as handover
         return mock.patch.object(handover, "session_successor", self._successor_unreadable_for_b)
 
+    def test_pending_for_lineage_successor_shows_predecessor_row_once(self):
+        # A sealed peer-request row addressed to B, moved to successor B2 by
+        # lineage: `pending --to-session-id B2` shows it (the OpenCode plugin's
+        # only path), B and an unrelated C do not, and the single pending claim
+        # lets it be taken once.
+        request_id, _ = self.new_request(title="t")
+        record = pr.load(request_id)
+        ref = record["revisions"][0]["transfer_ref"]
+        self.successors[B] = (B2[1], B2[0])
+
+        def pending_refs(who):
+            return [row["ref"] for row in peer_message.pending_messages(
+                {"harness": who[0], "session_id": who[1]})]
+
+        self.assertIn(ref, pending_refs(B2))
+        self.assertNotIn(ref, pending_refs(B))
+        self.assertNotIn(ref, pending_refs(C))
+        # The single pending claim arbitrates the two paths: back at the
+        # pending state, B2's reserve takes the row's one claim and a second
+        # reserve (the runner racing the pending read) gets nothing.
+        row = peer_message._read_pending(ref)
+        peer_message._save_pending(
+            {k: v for k, v in row.items() if k != "rpc_claim"} | {"state": "pending"})
+        first = peer_message.reserve_pending_herdr(
+            ref, {"harness": B2[0], "session_id": B2[1]})
+        self.assertIsNotNone(first)
+        second = peer_message.reserve_pending_herdr(
+            ref, {"harness": B2[0], "session_id": B2[1]})
+        self.assertIsNone(second)
+        self.assertTrue(peer_message.release_unsent_herdr_claim(first))
+
     def test_cancel_whose_successor_read_fails_queues_the_notice_despite_the_ended_original(self):
         # A live successor may stand behind B while the ledger is unreadable at
         # the cancel moment: the ended original alone must not drop the notice,
