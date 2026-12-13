@@ -222,9 +222,33 @@ def _endpoint(value):
 UNBOUND = "-"
 
 
+# Why a window request no session received was closed (``_age_pass``, ``close_unreceived``).
+UNRECEIVED_EXPIRY = "만료: 받은 세션 없음"
+WINDOW_ENDED = "받을 창의 OpenCode가 끝남"
+
+
 def unbound(record):
     """True while a window request's recipient session is not known yet."""
     return record["recipient"].get("session_id") == UNBOUND
+
+
+def close_unreceived(request_id, reason=WINDOW_ENDED):
+    """End a window request no session received once its window can no longer take it.
+
+    Its native ended before a first input made a session: the request is cancelled with
+    ``reason`` and its requester told, as an expiry is. A request already received, or closed,
+    is left as it is."""
+    try:
+        with request_lock(request_id):
+            fresh = _settled_for_update(request_id)
+            if fresh["state"] not in _OPEN_STATES or not unbound(fresh):
+                return None
+            _cancel_locked(fresh, reason, time.time(), deadline=True)
+            _store(fresh)
+    except (OSError, ValueError):
+        return None
+    _age_notice(fresh, reason)
+    return fresh
 
 
 def _first_receiver(record):
@@ -1270,6 +1294,15 @@ def _age_send(body, sender, recipient, refs=()):
     return ref
 
 
+def _notice_sender(record):
+    """Who an expiry notice comes from: the recipient session, or, for a window request no session
+    received, the window itself (an address with no session id, as its delay notice names it)."""
+    recipient = record["recipient"]
+    if unbound(record):
+        return {"harness": recipient["harness"], "session_id": None, "name": recipient.get("name") or None}
+    return recipient
+
+
 def _age_notice(record, reason):
     request_id = record["id"]
     sender = current_requester(record)
@@ -1279,7 +1312,7 @@ def _age_notice(record, reason):
         return
     body = "요청 %s 만료: %s (%s)" % (request_id, clean(record.get("title"), _TITLE_LIMIT), reason)
     try:
-        ref = _age_send(body, record["recipient"], sender)
+        ref = _age_send(body, _notice_sender(record), sender)
     except (OSError, ValueError):
         ref = ""
     if ref:
@@ -1291,9 +1324,9 @@ def _age_notice(record, reason):
 def _age_pass(record, now):
     """Settle sealed replies before claiming a reminder or cancelling under the same lock.
 
-    A window request no session has received yet is not aged: its message's own delivery
-    duty says it is undelivered."""
-    if record is None or record["state"] not in _OPEN_STATES or unbound(record):
+    A window request no session has received yet ages on the same clock: there is no session
+    to remind, so its reminder is only claimed, and it expires as any other with its requester told."""
+    if record is None or record["state"] not in _OPEN_STATES:
         return None
     request_id = record["id"]
     with request_lock(request_id):
@@ -1311,7 +1344,7 @@ def _age_pass(record, now):
             if (now - float(reask.get("at") or now) < EXPIRE_AFTER_REASK_SECONDS
                     or fresh["updated"] != record["updated"]):
                 return None
-            reason = "만료: 되묻기 뒤에도 답 없음"
+            reason = UNRECEIVED_EXPIRY if unbound(fresh) else "만료: 되묻기 뒤에도 답 없음"
             _cancel_locked(fresh, reason, now, deadline=True)
         else:
             updated = float(fresh.get("updated") or fresh.get("created") or now)
@@ -1329,6 +1362,8 @@ def _age_pass(record, now):
         _age_notice(fresh, reason)
         return "expired"
     record = fresh
+    if unbound(record):
+        return None  # no session received it: nothing to remind; the clock runs on to its expiry
     revision = current_revision(record)
     line = render_line(record, "followup", revision=revision["n"] if revision else 1)
     body = line + "\n\n3일 동안 답이 없어 한 번 되묻습니다. 계속 진행해 주세요."

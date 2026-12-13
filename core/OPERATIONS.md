@@ -3638,8 +3638,15 @@ recipient SID and sealed ref; a new foreground PID/start of the same exact threa
 remains the same recipient. A known shell attachment that names another session
 for the thread's own process, or a shell attachment whose inner native process is
 proven on another session, is a changed identity and submits nothing. Peer
-delivery types into no window, so there is no sid-less first input: a window with
-no session yet is refused as `target-session-unresolved`.
+delivery types into no window that has a session. The one sid-less first input is an
+OpenCode window on its home route (seat `-`): a person's or supervisor's own `prompt` or
+plain `request` to it is sealed for that window and its native's birth; that native's host
+submits the earliest such row once through its `inject` (idle, empty composer); the native's
+own receipt binds it, and the window's rows sealed before that receipt, to the session it
+made. Another process in the window, or a session the person opened or picked instead, takes
+none of them. A window request no session received expires on the ordinary request clock, or
+closes when its native ends, with its requester told. Any other window with no session yet is
+refused as `target-session-unresolved`.
 
 Sender-delay duties retain their logical body digest and match their minted
 transfer through its source digest and delay refs. Each runner checkpoint

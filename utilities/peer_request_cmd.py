@@ -169,6 +169,11 @@ def _handed_over(steward, record):
     return False
 
 
+# The harnesses whose start can name no session (Codex before its first message, OpenCode on its
+# home route): only their start names get a window hint. A Claude start names its session.
+_SESSIONLESS_STARTS = ("codex", "opencode")
+
+
 def _started_pane(steward, me, name):
     import peer_address
     marker = steward.peer_message._steward_marker(me["harness"], me["session_id"])
@@ -176,7 +181,7 @@ def _started_pane(steward, me, name):
     panes = set()
     try:
         for entry in steward.peer_message.steward_evidence_targets(marker):
-            if (entry.get("source"), entry.get("name")) != ("start", name) or entry.get("harness") not in pr._HARNESSES:
+            if (entry.get("source"), entry.get("name")) != ("start", name) or entry.get("harness") not in _SESSIONLESS_STARTS:
                 continue
             pane = peer_address.started_pane_address(entry, endpoint)
             if not pane:

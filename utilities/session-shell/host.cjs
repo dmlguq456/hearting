@@ -385,10 +385,13 @@ function projectionAnswered(data){
 // MAX_SCREEN_BYTES is the same number): a 300 × 800 window filled to the width is about 440 KB.
 // Past it the screen is `screen-large`, its input box not read; a cut screen is never judged.
 const SCREEN_BYTES=1024*1024;
-function source(op, extra={}) {
+// `home`: OpenCode's home route (no session yet) reads its own composer and takes its first input
+// for a courier's delivery (`status` with `courier`, then `inject`); the backend admits only that
+// seat's own native's first-input claim. Any other reading of a seat with no session asks nothing.
+function source(op, extra={}, home=false) {
   const SCREEN_OPS=new Set(['readiness','payload']),limit=SCREEN_OPS.has(op)?1024*1024:65536;
   if(op==='action'||op==='answer')return readAction(extra,op);
-  if (!backend || backend.exitCode !== null || !sid&&!['display-settings','fleet-settings','display-bootstrap','display-model','register','unregister'].includes(op)) return Promise.resolve({ok:false,reason:'source-unavailable'});
+  if (!backend || backend.exitCode !== null || !sid&&!(home&&SCREEN_OPS.has(op))&&!['display-settings','fleet-settings','display-bootstrap','display-model','register','unregister'].includes(op)) return Promise.resolve({ok:false,reason:'source-unavailable'});
   return new Promise(resolve => {
     const id=++callID;
     // Startup display replies are finite, asynchronous reads. A busy backend
@@ -2317,6 +2320,8 @@ function screenSnapshot() {
 // Returns why the reading gave no answer for the screen it was asked about ('moved': the screen,
 // input or lifecycle changed meanwhile; 'unavailable': the backend did not answer), or '' when it did.
 async function refreshReadiness() {
+  // `arguments[0]` true: a courier's reading of OpenCode's home route before its first input (`source`).
+  const home=arguments[0]===true;
   // A previous empty frame cannot acknowledge bytes still waiting inside the
   // native input loop. Untouched startup or an exact submitted frontier can be
   // corroborated by the screen/native-idle observation; so can keys the native
@@ -2351,7 +2356,7 @@ async function refreshReadiness() {
     empty=false;lastHold=currentDelivery?'busy':relay?'unobserved':'unsettled';return '';}
   // A lifecycle event that arrives meanwhile is newer than this observation.
   const before=epoch,selected=selection,revision=screenRevision,observed=sequence,frontier=nativeEpoch;
-  const result=await source('readiness',{screen:screenSnapshot(),state});
+  const result=await source('readiness',{screen:screenSnapshot(),state},home);
   if(before!==epoch||selected!==selection||revision!==screenRevision||observed!==sequence||currentDelivery){empty=false;return 'moved';}
   empty=result.ok===true&&result.ready===true;
   lastHold=empty?'':HOLD_OF[result.reason]||'unobserved';
@@ -2868,6 +2873,10 @@ async function lifecycle(req) {
   if(req.event==='deselect'){
     resetLatency();
     unselected={sid:req.sid,nativeEpoch,table,routeScroll};
+    // OpenCode's `/new` leaves its session for the home route: as with a selection, the bytes up to
+    // the Enter that chose it were taken, so the reading of the home composer can settle that
+    // frontier. Keys or clicks after it still wait for the next submitted turn.
+    submitted=Math.max(submitted,lastEnter);
     selection++;sid='';state=harness==='opencode'?'idle':'unknown';nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;footer='';footerSegments=[];panelLines=[];panelSections=undefined;panelModel={};displayValues={};nativeContext=undefined;table=null;heldStop();block.update([]);
     for(const row of watchers.values())row.watch.close();watchers.clear();
     source('register');rebuildDisplay();return {ok:true};
@@ -2905,7 +2914,7 @@ async function request(req) {
   if(req.op==='input-latency')return {ok:true,input_latency:readLatency()};
   if(req.op==='native-selection')return {ok:!relay,native_frame:nativeSelectionFrame()};
   if(req.op==='status'){
-    await refreshReadiness();if(empty)checkRelease();
+    await refreshReadiness(req.courier===true&&!sid&&harness==='opencode');if(empty)checkRelease();
     const now=status();
     // A courier's own reading (`courier`): a hold now owes it a wake when the window frees.
     if(req.courier===true&&now.hold)owe();
@@ -2952,7 +2961,7 @@ async function request(req) {
   const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode;
   if(!safe())return refused(req);
   const selected=selection,revision=screenRevision;
-  const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state});
+  const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state},!sid&&harness==='opencode');
   // The window moved while the backend read the payload: owed a wake like any refusal. A payload the
   // backend refused (its authority, not the window) keeps its own reason.
   if(data.ok&&(selected!==selection||revision!==screenRevision||!safe()))return {...refused(req,injectRefusal(req)||'input-changed'),reason:'input-changed'};
@@ -3116,7 +3125,9 @@ function successionSafe(skipEmpty=false) {
   const quiet=!relay&&activated&&!ended&&running&&!succeeding&&state==='idle'&&!paste&&!keyTail&&!block.focused&&!settings&&!fleetView
     &&!currentDelivery&&!releasing&&heldBytes===0&&!table&&!actionWorker&&!dragging&&!settingsPaste
     &&displayVTs.size===0&&!rebuilding&&!checkingNativeSelection&&!modelReading&&!mouseInput.pending()&&terminal.modes.bracketedPasteMode;
-  return quiet&&(skipEmpty||empty);
+  // A seat with no session (OpenCode's home route) hands over only once one is selected: a courier's
+  // reading of its composer is for its first input, not for this.
+  return quiet&&(skipEmpty||empty&&!!sid);
 }
 // Every reason to look again is kept until a look has seen it: one that comes while a look is under
 // way is taken up when that look ends (it may have read a screen that changed since), and the second's

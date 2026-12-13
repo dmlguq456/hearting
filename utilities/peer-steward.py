@@ -6278,6 +6278,28 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         # first input made exists. A Codex or Claude window row keeps the rule below.
         import session_shell
         result = session_shell.deliver_pending(ref, row["to"]["harness"], None) or {}
+        if result.get("reason") == "target-process-changed" and _first_input_native_dead(row):
+            # The native that held the window ended before a first input made its session: no
+            # process can take this row. Its duty closes on the existing proof, a request with it
+            # (its requester told), and the sender of a plain message gets its notice.
+            status = peer_message.cancel_message_obligation(
+                ref, duty_id=duty_id, expected_revision=duty.get("revision"),
+                identity=intent.get("identity") or {}, message=row,
+                evidence={"kind": "first-input-process-dead",
+                          "server": (intent.get("identity") or {}).get("server") or "default",
+                          "process": peer_message.pending_first_input_process(row),
+                          "process_disposition": "dead"})
+            if status == "cancelled":
+                import peer_request
+                requests = [item["id"] for item in peer_request.delivery_ref_refs(row)
+                            if item["role"] == "request"]
+                for request_id in requests:
+                    peer_request.close_unreceived(request_id)
+                if not requests:
+                    _ensure_sender_delay_notice(row, store)
+                checkpoint(state="cancelled", delivery="failed", cleanup="complete",
+                           observation={"ref": ref, "reason": "first-input-process-dead"})
+                return
         if row.get("state") == "pending":
             try:
                 peer_message.note_pending_hold(ref, "" if result.get("ok") else str(result.get("hold") or ""),
@@ -9301,6 +9323,18 @@ def _codex_submission(sid, binding, pane, native_owner=None):
     if peer_address.is_pane_address(pane):
         options["before_first_add"] = check_first
     return options
+
+
+def _first_input_native_dead(row):
+    """Whether the native process a window row was sealed for has ended (same pid and birth)."""
+    proof = peer_message.pending_first_input_process(row)
+    if proof is None:
+        return False
+    try:
+        from dispatch_contract import process_identity_disposition
+        return process_identity_disposition(proof["pid"], proof["start"]) == "dead"
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _own_start_entries(harness, sid):

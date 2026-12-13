@@ -36,9 +36,11 @@ peer = fixture.peer
 sys.modules.setdefault(peer.__name__, peer)  # `cmd_request` hands itself on by module name
 pm = peer.peer_message
 _FIXTURE = vars(fixture.WrappedPaneResolutionTest)  # its setUp and helpers, not its tests
+SCHEDULE = peer._schedule_message_obligation  # the real one: the fixture replaces it per test
 REF = re.compile(r"(?<!\S)ref=([0-9a-f]{32})")
 REQUEST = re.compile(r"^request=(rq-[0-9a-f]{6})\b")
 MADE = "ses_0a1b2c3d4e5f6a7b8c9d0e1f2a"  # the session the first input makes
+AGAIN = "ses_0a1b2c3d4e5f6a7b8c9d0e1f2b"  # the session a later home round's first input makes
 
 
 class _Home(unittest.TestCase):
@@ -108,11 +110,11 @@ class _Home(unittest.TestCase):
         """The first input made a session: the native's selection republishes its seat."""
         self.publish("opencode", sid=MADE)
 
-    def receive(self, text):
+    def receive(self, text, session=MADE):
         """The native's own receipt of the submitted text (its plugin's `chat.message` → receive)."""
         with mock.patch.object(pm, "_first_input_process_is_current",
-                               side_effect=lambda proof, sid: proof["pid"] == self.native["pid"] and sid == MADE):
-            return pm.receive_peer_message(text, {"harness": "opencode", "session_id": MADE})
+                               side_effect=lambda proof, sid: proof["pid"] == self.native["pid"] and sid == session):
+            return pm.receive_peer_message(text, {"harness": "opencode", "session_id": session})
 
     def start_entry(self, **changes):
         return {"source": "start", "harness": "opencode", "name": "fresh", "pane": self.pane,
@@ -340,7 +342,7 @@ class StartNameTest(_Home):
                                                       started=[entry]),
                                  (None, "target-name-not-found"))
 
-    def test_a_request_by_start_name_reaches_the_window_and_the_hint_names_any_harness(self):
+    def test_a_request_by_start_name_reaches_the_window_and_its_start_gets_the_hint(self):
         import peer_request_cmd
         self.window["empty"] = False
         with mock.patch.object(peer, "_own_start_entries", return_value=[self.start_entry()]):
@@ -352,6 +354,155 @@ class StartNameTest(_Home):
         with mock.patch.object(pm, "_steward_marker", return_value=marker):
             self.assertEqual(peer_request_cmd._started_pane(peer, {"harness": "codex", "session_id": "sender"},
                                                             "fresh"), self.pane)
+
+
+class SecondHomeRoundTest(_Home):
+    """After `/new` the same native is on its home route again: that round has its own first input."""
+
+    def first_round(self):
+        self.prompt("first look")
+        self.made()
+        self.assertEqual(self.receive(self.payloads[0]["text"]), 0)
+        self.publish("opencode", sid="-")  # the person's `/new`: home again, the same native
+
+    def test_a_session_picked_again_never_takes_the_later_rounds_row(self):
+        self.first_round()
+        self.window["empty"] = False  # held (a draft, or the keys that typed `/new`)
+        code, line = self.request("round two")
+        self.assertEqual(code, 0, line)
+        (row,) = [item for item in self.rows() if item.get("request")]
+        self.made()  # the person picks the first round's session again (`/sessions`)
+        self.window["empty"] = True
+        result = session_shell.deliver_pending(row["ref"], "opencode", None)
+        self.assertEqual(result["reason"], session_shell.FIRST_INPUT_WAIT)
+        self.assertIsNone(pm._read_pending(row["ref"]).get("bound_to"))
+        self.assertNotIn(row["ref"], [item["ref"] for item in
+                                      pm.pending_messages({"harness": "opencode", "session_id": MADE})])
+        self.assertEqual(len(self.injects()), 1)
+
+    def test_the_later_round_takes_its_own_first_input(self):
+        self.first_round()
+        _code, line = self.prompt("round two")
+        ref = REF.search(line)[1]
+        self.assertEqual(len(self.injects()), 2)
+        self.publish("opencode", sid=AGAIN)
+        self.assertEqual(self.receive(self.payloads[1]["text"], AGAIN), 0)
+        self.assertEqual(pm._read_pending(ref)["bound_to"]["session_id"], AGAIN)
+
+
+class UnreceivedWindowRequestTest(_Home):
+    """A window request no session received does not stay open: its clock or its window's end closes it."""
+
+    def setUp(self):
+        super().setUp()
+        import peer_obligations
+        import peer_request_cmd
+        mock.patch.object(peer_obligations, "ensure_normal_runner", return_value=False).start()
+        mock.patch.object(peer_request_cmd, "_recipient_ended", return_value=False).start()
+
+    def held_request(self):
+        import peer_request as pr
+        self.window["empty"] = False
+        _code, line = self.request("please look")
+        request_id = REQUEST.match(line)[1]
+        return pr, request_id
+
+    def test_it_expires_on_the_ordinary_clock_and_its_requester_is_told(self):
+        import steward_check
+        pr, request_id = self.held_request()
+        since = pr.load(request_id)["updated"]
+        with mock.patch.object(steward_check, "_session_liveness", return_value="unknown"):
+            self.assertEqual(steward_check._sent_open_requests([request_id], "codex", "sender"), {request_id})
+        rows = len(self.rows())
+        pr.maintain(now=since + pr.REASK_AFTER_SECONDS + 1)
+        record = pr.load(request_id)
+        self.assertEqual((record["state"], bool(record.get("reask"))), ("open", True))
+        self.assertEqual(len(self.rows()), rows)  # no session to remind: nothing is sent
+        pr.maintain(now=since + pr.REASK_AFTER_SECONDS + pr.EXPIRE_AFTER_REASK_SECONDS + 2)
+        record = pr.load(request_id)
+        self.assertEqual((record["state"], record["cancel"]["reason"]), ("cancelled", pr.UNRECEIVED_EXPIRY))
+        notice = pm._read_pending(record["cancel"]["notice_ref"])
+        self.assertEqual((notice["to"]["harness"], notice["to"]["session_id"]), ("codex", "sender"))
+        self.assertEqual(notice["from"], {"harness": "opencode", "session_id": None, "name": self.pane})
+        with mock.patch.object(steward_check, "_session_liveness", return_value="unknown"):
+            self.assertEqual(steward_check._sent_open_requests([request_id], "codex", "sender"), set())
+
+    def test_a_window_whose_native_ended_closes_its_duty_and_its_request(self):
+        pr, request_id = self.held_request()
+        (row,) = self.rows()
+        SCHEDULE(row, self.pane, pane=self.pane)  # the duty the send left with the runner
+        store = peer.peer_obligations.ObligationStore()
+        duty = store.get("message-" + row["ref"])
+        self.children[1].stdin.close()  # the native ends (its window closed) before any first input
+        self.children[1].wait(timeout=5)
+        self.ops.clear()
+        peer._resume_message_obligation(duty, store)
+        self.assertEqual(store.get(duty["id"])["state"], "cancelled")
+        self.assertEqual(store.get(duty["id"])["observation"]["reason"], "first-input-process-dead")
+        record = pr.load(request_id)
+        self.assertEqual((record["state"], record["cancel"]["reason"]), ("cancelled", pr.WINDOW_ENDED))
+        self.assertTrue(record["cancel"]["notice_ref"])
+        self.assertFalse(self.injects())
+
+
+class FirstInputGuardsTest(_Home):
+    """The backend's own birth check, the order of a window's first input, and the narrowed scan."""
+
+    def payload(self, binding, ref, claim):
+        with mock.patch.object(session_shell.os, "getppid", return_value=binding["host_pid"]), \
+             mock.patch.object(session_shell, "_input_readiness", return_value={"ok": True, "ready": True}):
+            return session_shell._backend_operation({"op": "payload", "binding": binding, "ref": ref,
+                                                     "claim": claim, "screen": [], "state": "idle"})
+
+    def test_the_backend_takes_a_first_input_only_for_the_rows_own_native(self):
+        self.window["empty"] = False
+        _code, line = self.prompt("first look")
+        ref = REF.search(line)[1]
+        reserved = pm.reserve_pending_first_input(ref, {"harness": "opencode", "pane_id": self.pane}, self.proof())
+        own = session_shell.read_binding(session_shell.binding_path("opencode", self.host["pid"]))
+        # Another home seat in the same account (its own native) presents the same claim.
+        other = self.publish("opencode", sid="-", host_pid=self.native["pid"], host_start=self.native["start"],
+                             native_pid=self.host["pid"], native_start=self.host["start"])
+        self.assertEqual(self.payload(other, ref, reserved["rpc_claim"]), {"ok": False, "reason": "peer-claim-changed"})
+        self.assertEqual(pm._read_pending(ref)["state"], "pending")
+        self.assertTrue(self.payload(own, ref, reserved["rpc_claim"])["ok"])
+        self.assertEqual(pm._read_pending(ref)["state"], "unverified")
+
+    def test_the_earliest_sealed_row_is_the_windows_first_input(self):
+        self.window["empty"] = False
+        self.request("please look")  # sent first
+        _code, line = self.prompt("and this")
+        later = REF.search(line)[1]
+        (earlier,) = [row["ref"] for row in self.rows() if row.get("request")]
+        self.window["empty"] = True
+        self.assertEqual(session_shell.deliver_pending(later, "opencode", None)["reason"],
+                         session_shell.FIRST_INPUT_WAIT)
+        self.assertFalse(self.injects())
+        self.assertTrue(session_shell.deliver_pending(earlier, "opencode", None)["ok"])
+        self.assertEqual(len(self.injects()), 1)
+        self.assertEqual(pm._read_pending(earlier)["state"], "queued")
+
+    def test_only_rows_naming_the_window_are_parsed(self):
+        sender = {"harness": "codex", "session_id": "sender"}
+        for number in range(12):
+            pm.prepare_peer_message("unrelated %d" % number, sender,
+                                    {"harness": "claude", "session_id": "other-%d" % number}, defer=True)
+        self.window["empty"] = False
+        self.prompt("first look")
+        parsed, real = [], pm.json.loads
+        with mock.patch.object(pm.json, "loads", side_effect=lambda *a, **k: parsed.append(1) or real(*a, **k)):
+            rows = pm.window_first_input_rows(self.proof())
+        self.assertEqual(len(rows), 1)
+        self.assertLess(len(parsed), 12)
+
+    def test_a_claude_start_name_gets_no_window_hint(self):
+        import peer_request_cmd
+        session_shell.binding_path("opencode", self.host["pid"]).unlink()
+        self.publish("claude", sid=self.sid)  # a Claude start names its session
+        entry = self.start_entry(harness="claude", session_id=self.sid, start_process=None)
+        with mock.patch.object(pm, "_steward_marker", return_value={"targets": {"fresh": entry}}):
+            self.assertIsNone(peer_request_cmd._started_pane(
+                peer, {"harness": "codex", "session_id": "sender"}, "fresh"))
 
 
 if __name__ == "__main__":

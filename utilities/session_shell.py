@@ -722,15 +722,21 @@ def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
 
     Only the native process that held the window when the row was sealed takes it (the row's
     ``first_input_process``: same pid and birth). While that native's seat is still ``-`` its host
-    submits this one row through the ordinary ``inject`` (idle, empty composer, no other first
-    input of the window in flight); the submission makes the session, and the native's own
-    receipt binds the row to it (``peer-message`` receive). Once the same native holds a session,
-    the window's rows are bound to it (``bind_window_rows``) and leave as any row of that session
-    does (OpenCode: its plugin callback). A draft, a form or a turn holds it; another process in
-    the window never takes it."""
+    submits one row through the ordinary ``inject`` (idle, empty composer, no other first input
+    of the window in flight): the earliest sealed of the window's waiting rows, so a request sent
+    first is the first input. The submission makes the session, and the native's own receipt binds
+    the row to it (``peer-message`` receive). Once the same native holds that session, the rows
+    sealed before its first input was received are bound to it (``bind_window_rows``) and leave as
+    any row of that session does (OpenCode: its plugin callback). A draft, a form or a turn holds
+    it; so does a person's click or typed key since the last submitted turn (``unsettled``: OpenCode's
+    focus may have left its empty composer), which a window request outlives only until its expiry
+    (``peer_request._age_pass``). Another process in the window never takes it. A row with no trailer
+    can never be bound, so it is never submitted here."""
     proof = peer.pending_first_input_process(row) if row else None
     if harness != "opencode" or proof is None or proof["harness"] != harness:
         return {"ok": False, "reason": "target-session-unresolved", "not_started": True}
+    if row.get("no_trailer"):
+        return {"ok": False, "reason": "awaiting-native-receiver", "not_started": True}
     seats = [binding for binding in bindings(harness=harness)
              if (binding["native_pid"], binding["native_start"]) == (proof["pid"], proof["start"])]
     if len(seats) != 1:
@@ -744,10 +750,13 @@ def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
         if bound is not None and (current or {}).get("state") == "pending":
             return deliver_pending(ref, harness, bound["session_id"])
         return {"ok": False, "reason": FIRST_INPUT_WAIT, "hold": FIRST_INPUT_WAIT, "not_started": True}
-    if row.get("state") != "pending" or any(
+    waiting = [other for other in rows if other.get("state") == "pending" and not other.get("no_trailer")
+               and not peer._request_withdrawn(other)]
+    first = min(waiting, key=lambda other: (other.get("created", 0), other["ref"]), default=None)
+    if row.get("state") != "pending" or (first is not None and first["ref"] != ref) or any(
             other["ref"] != ref and (other.get("rpc_claim") or other.get("state") in ("unverified", "queued"))
             for other in rows):
-        # One first input per window: the next waits for the session the first one makes.
+        # One first input per window, the earliest sealed: the rest wait for the session it makes.
         return {"ok": False, "reason": FIRST_INPUT_WAIT, "hold": FIRST_INPUT_WAIT, "not_started": True}
     before = control(seat, "status", courier=True)
     if not before.get("ok") or before.get("state") != "idle" or not before.get("empty"):

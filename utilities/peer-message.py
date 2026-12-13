@@ -1867,13 +1867,19 @@ def claim_pending_first_input(ref, recipient, process_proof):
 def window_first_input_rows(proof):
     """Every readable row sealed for one window's first input: the same admission proof.
 
-    Only rows whose stored proof names this process are read in full (their transfer
-    records checked); every other row is passed over on its raw bytes."""
+    Only a row whose bytes name a first-input proof and this window is parsed and read in full
+    (its transfer record checked); every other row is passed over on its raw bytes, as a
+    filtered recipient scan passes over rows that name neither endpoint (``_scan_markers``)."""
+    markers = (b'"first_input_process"', json.dumps(proof["pane_id"], ensure_ascii=False).encode("utf-8"))
     rows = []
     for path in sorted(_pending_dir().glob("*.json")):
-        raw_row, _raw = _raw_pending_row(path)
-        if not isinstance(raw_row, dict) or not first_input_process_matches(
-                raw_row.get("first_input_process"), proof):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as handle:
+                raw = handle.read(65537)
+        except OSError:
+            continue
+        if not all(marker in raw for marker in markers):
             continue
         try:
             row = _read_pending(path.stem)
@@ -1885,24 +1891,37 @@ def window_first_input_rows(proof):
     return rows
 
 
+def _window_session_made_at(rows, target):
+    """When the first input that made ``target`` was received there, else None.
+
+    Nothing is received in a session before the input that made it, so the earliest receipt
+    there among the window's rows is that first input's."""
+    times = [row["received_at"] for row in rows
+             if row.get("state") == "received" and type(row.get("received_at")) in (int, float)
+             and _same_transfer_session(pending_delivery_recipient(row), target)]
+    return min(times) if times else None
+
+
 def bind_window_rows(proof, recipient, rows=None):
     """Bind a window's waiting first-input rows to the session its first input made.
 
     ``recipient`` is ``{harness, session_id}``: the session the same native process (``proof``'s)
-    holds now. Only once one of these rows was received by that session (the native's own receipt
-    bound it there) is it the session the first input made, not one a person opened before it:
-    then every row not yet sent is bound to it and leaves as that session's rows do. A row the host
-    already submitted is bound only by that receipt, never here: it is never sent again.
-    Returns the refs bound now."""
+    holds now. It is the session the first input made only for the rows sealed before that first
+    input was received there (the native's own receipt bound it): those not yet sent are bound to
+    it and leave as that session's rows do. A row sealed after it waited for a later home route of
+    the same native (after ``/new``) and belongs to the first input of that round, so a session the
+    person picks again (``/sessions``) never takes it. A row the host already submitted is bound
+    only by that receipt, never here: it is never sent again. Returns the refs bound now."""
     rows = window_first_input_rows(proof) if rows is None else rows
     target = {"harness": recipient["harness"], "session_id": recipient["session_id"],
               "pane_id": proof["pane_id"]}
-    if not any(row.get("state") == "received"
-               and _same_transfer_session(pending_delivery_recipient(row), target) for row in rows):
+    made_at = _window_session_made_at(rows, target)
+    if made_at is None:
         return []
     return [row["ref"] for row in rows
             if row.get("state") == "pending" and not row.get("rpc_claim")
             and pending_delivery_recipient(row) is None
+            and type(row.get("created")) in (int, float) and row["created"] <= made_at
             and bind_pending_recipient(row["ref"], target, process_proof=proof)]
 
 
