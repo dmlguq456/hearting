@@ -2802,7 +2802,9 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
             self.assertNotIn(obsolete, prompt)
         # Every address resolves from Hearting records and goes to the native carrier.
         # Only the guarded first-input queue add may read the composer.
-        self.assertIn("peer_address.resolve(", prompt)
+        # The display-name slug retry wraps the same resolver (_resolve_address_name).
+        self.assertIn("_resolve_address_name(", prompt)
+        self.assertIn("peer_address.resolve(", segments["_resolve_address_name"])
         self.assertIn("_cmd_prompt_native(", prompt)
         for path in ("cmd_prompt", "_cmd_prompt_native", "_prompt_unresolved"):
             for window_io in ("_herdr_prompt", "send-text", "send-keys", "_pane_send"):

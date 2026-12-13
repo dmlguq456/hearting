@@ -245,7 +245,8 @@ def _verified_caller_pane(harness, sid):
 
 
 _SESSION_ID_ADDRESS_RE = re.compile(
-    r"^(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|ses_[A-Za-z0-9]+)$"
+    r"^(?:(?:claude|codex|opencode):)?"
+    r"(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|ses_[A-Za-z0-9]+)$"
 )
 
 
