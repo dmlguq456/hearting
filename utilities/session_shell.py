@@ -144,6 +144,75 @@ def save_display_policy(settings, environ=None):
     return {key: value[key] for key in DISPLAY_DEFAULTS}
 
 
+# Fleet's own settings that also fit the panel ⚙ rows (cycle/step): the allocation
+# strategy and its integer bounds, and the steward loop's two integers. They keep
+# Fleet's storage (the user dispatch-defaults.yaml) and Fleet's readers; this op is
+# only another writer through dispatch_settings, validated by dispatch-defaults.
+FLEET_SETTINGS = ("allocation_strategy", "allocation_window", "allocation_gate",
+                  "allocation_exponent", "steward_interval", "steward_max")
+_FLEET_DISPATCH_KEYS = {"allocation_strategy": ("allocation", "strategy"),
+                        "allocation_window": ("allocation", "window"),
+                        "allocation_gate": ("allocation", "usage_gate_used_percent"),
+                        "allocation_exponent": ("allocation", "usage_headroom_exponent"),
+                        "steward_interval": ("steward", "check_interval_seconds"),
+                        "steward_max": ("steward", "max_supervisors_per_repo")}
+
+
+def _fleet_settings_module():
+    install = str(Path(__file__).resolve().parents[1] / "tools/install")
+    if install not in sys.path:
+        sys.path.insert(0, install)
+    import dispatch_settings
+    return dispatch_settings
+
+
+def fleet_settings_values(environ=None):
+    """The panel names for Fleet's applied allocation/steward values (Fleet's readers)."""
+    settings = _fleet_settings_module()
+    module = settings._defaults_module()
+    policy, _ignored, _warnings = module.load_with_ignored(
+        module.default_config_path(environ), module.default_topology_path())
+    allocation = module.query_allocation(policy)
+    steward = module.query_steward_policy(policy)
+    return {"allocation_strategy": allocation.get("strategy"),
+            "allocation_window": allocation.get("window"),
+            "allocation_gate": allocation.get("usage_gate_used_percent"),
+            "allocation_exponent": allocation.get("usage_headroom_exponent"),
+            "steward_interval": steward.get("check_interval_seconds"),
+            "steward_max": steward.get("max_supervisors_per_repo")}
+
+
+def fleet_settings_apply(updates, environ=None):
+    """Write the panel's Fleet items through dispatch_settings, then read them back."""
+    if not isinstance(updates, dict) or not updates or not set(updates) <= set(FLEET_SETTINGS):
+        raise ValueError("invalid fleet settings")
+    settings = _fleet_settings_module()
+    module = settings._defaults_module()
+    ranges = {"allocation_window": (3, 300), "allocation_gate": (0, 100),
+              "allocation_exponent": (1, 4),
+              "steward_interval": module.STEWARD_CHECK_INTERVAL_RANGE,
+              "steward_max": module.STEWARD_MAX_SUPERVISORS_RANGE}
+    by_section = {"allocation": {}, "steward": {}}
+    for key, value in updates.items():
+        section, dispatch_key = _FLEET_DISPATCH_KEYS[key]
+        if key == "allocation_strategy":
+            if value not in module.ALLOCATION_STRATEGIES:
+                raise ValueError("invalid fleet settings")
+        elif type(value) is not int or not ranges[key][0] <= value <= ranges[key][1]:
+            raise ValueError("invalid fleet settings")
+        by_section[section][dispatch_key] = value
+    path = settings.config_path(environ)
+    # Validate both sections' candidates before writing either: a file with no
+    # steward block must fail here, not after allocation already landed.
+    for section, section_updates in by_section.items():
+        if section_updates:
+            settings.set_allocation(section_updates, config=path, section=section, dry_run=True)
+    for section, section_updates in by_section.items():
+        if section_updates:
+            settings.set_allocation(section_updates, config=path, section=section)
+    return fleet_settings_values(environ)
+
+
 def process(pid: int) -> dict | None:
     """Fresh identity (Linux /proc, macOS libproc); unknown is never a live attachment."""
     if type(pid) is not int or pid <= 1:
@@ -2733,7 +2802,7 @@ def _input_readiness(binding, request):
 def _backend_operation(request: dict) -> dict:
     op = request.get("op")
     binding = request.get("binding") or {}
-    if op in {"display-settings", "display-bootstrap", "display-model"}:
+    if op in {"display-settings", "display-bootstrap", "display-model", "fleet-settings"}:
         # Local display preferences need no SID, but still only our live parent.
         host = process(binding.get("host_pid"))
         if not host or host["pid"] != os.getppid() or host["start"] != binding.get("host_start"):
@@ -2774,6 +2843,16 @@ def _backend_operation(request: dict) -> dict:
                                for key in PANEL_STYLE_KEYS}
             panel.update(colors=colors, no_color=no_color)
             return {"ok": True, "panel": panel}
+        if op == "fleet-settings":
+            try:
+                if request.get("action") == "write":
+                    return {"ok": True, "fleet": fleet_settings_apply(request.get("settings"))}
+                return {"ok": True, "fleet": fleet_settings_values()}
+            except Exception:
+                # DefaultsConfigError (a malformed user policy) is a plain Exception
+                # subclass in dispatch-defaults; it must land here as unavailable,
+                # not escape to the backend loop's generic catch.
+                return {"ok": False, "reason": "fleet-settings-unavailable"}
         try:
             return {"ok": True, "settings": save_display_policy(request.get("settings"))}
         except (OSError, ValueError, TypeError):

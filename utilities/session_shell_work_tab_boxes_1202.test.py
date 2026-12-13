@@ -487,9 +487,10 @@ class WorkTabBoxes(unittest.TestCase):
         # the sizes where the messages fold beside the two-row request box, and the most message rows one of them folds
         self.assertEqual((folds, most), PINNED_FOLDS)
         # the bottom layout, the folded strip and the settings screen: the same bytes as before, with any tab,
-        # but their request rows (12-01: the head names the harness alone, the one intended difference)
+        # but their request rows (12-01: the head names the harness alone, the one intended difference).
+        # The settings screen's bytes are pinned to its new screen instead (PINNED_SETTINGS_DIGESTS).
         forms = [{"side": False, "height": height} for height in (6, 8, 12, 20)] + [{"side": True, "folded": True, "height": 40},
-                 {"side": False, "folded": True, "height": 10}, {"side": True, "height": 30, "settings": 2}]
+                 {"side": False, "folded": True, "height": 10}]
         cases = [{"data": d, "width": w, "lean": True, **form, **({"tab": t} if t else {})} for d in ("가", "요청17") for w in (36, 69, 100)
                  for form in forms for t in (None, *TABS)]
         with tempfile.TemporaryDirectory() as scratch:
@@ -497,6 +498,13 @@ class WorkTabBoxes(unittest.TestCase):
         for case, was, now in zip(cases, before, render(cases)):
             self.assertEqual(without_request_rows(now["rows"]), without_request_rows(was["rows"]), case)
             self.assertEqual((now["hits"], now.get("routeArea")), (was["hits"], was.get("routeArea")), case)
+        settings_forms = [{"side": True, "height": 30, "settings": 2}, {"side": True, "height": 12, "settings": 0}]
+        settings_cases = [{"data": d, "width": w, "lean": True, **form, **({"tab": t} if t else {})}
+                          for d in ("가", "요청17") for w in (36, 69, 100) for form in settings_forms for t in (None, *TABS)]
+        for case, now in zip(settings_cases, render(settings_cases)):
+            digest = hashlib.sha256(json.dumps({"rows": now["rows"], "hits": now["hits"]},
+                                                ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            self.assertEqual(digest, PINNED_SETTINGS_DIGESTS[(case["width"], case["height"], case["settings"])], case)
 
 
     def test_8_a_taller_records_tab_never_shows_fewer_items_or_rows(self):
@@ -546,6 +554,17 @@ class WorkTabBoxes(unittest.TestCase):
 PINNED_ROUTE_ROWS = (26206, 28596, 465)
 PINNED_TABS = (2546, 20, 15)
 PINNED_FOLDS = (20, 7)   # (sizes, the most MESSAGES rows folded at one: the request box takes its two-row form beside them)
+# The settings screen gained Fleet's allocation/steward rows after the before
+# renderer, so its forms pin the new screen's digest (rows+hits sha256 by
+# width/height/settings index) instead of the old bytes; the pin still catches
+# unintended changes to the existing eleven rows' order, labels and buttons.
+PINNED_SETTINGS_DIGESTS = {
+    (36, 30, 2): "ae520b6d68359043a07b437be74d6b57027cb6f8cc433bd60408c12d91a59ddb",
+    (36, 12, 0): "10392f1790e02bab934192249bf089bf60e60ae281b78fd4f1350b6a668b6d52",
+    (69, 30, 2): "9f99230adfdcce2e4a3b1777cdc6c2001bc9f2d5b1908b423ce0321e0474a0f4",
+    (69, 12, 0): "170cde3fac64664df136a0b4338fbc34e07373e48821735ef317750a0e6e1c45",
+    (100, 30, 2): "bd498b0821f3f33fec4e4592f24d0106679b7bc0ce667c2ddd7cd004c4057421",
+    (100, 12, 0): "3c644eea199ac22510c9d6b211f25667569d6c4f53c9b587d7106ccb0fe1ed09"}
 
 
 if __name__ == "__main__":

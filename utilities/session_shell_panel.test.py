@@ -48,13 +48,13 @@ let failures=0;
 function check(name,fn){try{fn();console.log('PASS',name);}catch(error){failures++;console.log('ASSERT_FAIL',name,error.message);}}
 check('normal settings click routes keys to its settings editor',()=>{
  const f=fixture(undefined);assert.equal(f.context.mouse(0,130,1,false),true);assert(f.context.settings);
- f.context.bytes(Buffer.from('\r'));assert.equal(f.saved[0]?.op,'settings-input');assert.equal(f.held.length,0);
+ f.context.bytes(Buffer.from('\r'));assert.equal(f.saved.find(s=>s.op==='settings-input')?.op,'settings-input');assert.equal(f.held.length,0);
 });
 check('peer delivery must not show a settings editor while sending its Enter to native hold',()=>{
  const f=fixture('fixture-peer-ref');assert.equal(f.context.mouse(0,130,1,false),true);assert(f.context.settings);
  f.context.bytes(Buffer.from('\r'));
  assert.equal(f.held.length,0,'Enter intended for the visible settings editor entered the native delivery hold queue');
- assert.equal(f.saved.length,1);
+ assert.equal(f.saved.filter(s=>s.op==='settings-input').length,1);
 });
 check('ordinary native typing remains held during peer delivery',()=>{
  const f=fixture('fixture-peer-ref');f.context.bytes(Buffer.from('native-draft'));
@@ -80,9 +80,19 @@ check('settings leave retains native bytes in their original order',()=>{
 });
 check('display failure still holds native bytes even with stale shell focus',()=>{
  const f=fixture('fixture-peer-ref');f.context.mouse(0,130,1,false);f.context.block.enter();f.context.relay=true;
- f.context.bytes(Buffer.from('raw-draft'));assert.equal(Buffer.concat(f.held).toString(),'raw-draft');assert.equal(f.saved.length,0);
+ f.context.bytes(Buffer.from('raw-draft'));assert.equal(Buffer.concat(f.held).toString(),'raw-draft');assert.equal(f.saved.filter(s=>s.op==='settings-input').length,0);
 });
-console.log(JSON.stringify({checks:7,assertionFailures:failures}));
+check('dragging the panel boundary with settings open keeps the Fleet values',()=>{
+ const f=fixture('fixture-peer-ref');f.context.mouse(0,130,1,false);assert(f.context.settings);
+ f.context.settings.value.allocation_gate=70;
+ assert.equal(f.context.mouse(0,94,1,false),true);
+ f.context.mouse(0,120,1,false);
+ assert.equal(f.context.settings.value.allocation_gate,70);
+ assert.equal(f.context.settings.value.side_width,32);
+ assert.equal(f.context.displayConfiguration.side_width,32);
+ assert.equal(f.context.displayConfiguration.allocation_gate,undefined);
+});
+console.log(JSON.stringify({checks:8,assertionFailures:failures}));
 process.exitCode=failures?1:0;
 """
         result = subprocess.run(["node", "-e", script, str(ROOT)], capture_output=True, text=True, timeout=10)
@@ -1588,6 +1598,60 @@ assert(r.rows.flat().map(p=>p.text).join('').includes('route line'));assert(r.hi
             self.assertIs(json.loads(path.read_text())["enabled"], True)
             with self.assertRaises(ValueError):
                 shell.save_display_policy({**desired, "rule_motion": "fast"}, env)
+
+    def test_fleet_settings_rows_write_dispatch_defaults_and_fleet_reads_them_back(self):
+        # Panel ⚙ rows for Fleet's allocation/steward items write the same
+        # dispatch-defaults.yaml keys Fleet MODELS reads, through the same
+        # dispatch_settings setter and dispatch-defaults validation.
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "dispatch-defaults.yaml"
+            config.write_text((ROOT / "profiles/dispatch-defaults.yaml").read_text())
+            env = {"DISPATCH_DEFAULTS_CONFIG": str(config), "XDG_CONFIG_HOME": directory, "HOME": directory}
+            self.assertEqual(shell.fleet_settings_values(env)["allocation_strategy"], "balanced")
+            applied = shell.fleet_settings_apply(
+                {"allocation_strategy": "capacity-aware", "allocation_window": 42,
+                 "allocation_gate": 70, "allocation_exponent": 3,
+                 "steward_interval": 3600, "steward_max": 4}, env)
+            self.assertEqual(applied["allocation_window"], 42)
+            sys.path.insert(0, str(ROOT / "tools/install"))
+            import dispatch_settings
+            module = dispatch_settings._defaults_module()
+            policy, _ignored, _warnings = module.load_with_ignored(str(config), module.default_topology_path())
+            allocation = module.query_allocation(policy)
+            self.assertEqual((allocation["strategy"], allocation["window"],
+                              allocation["usage_gate_used_percent"], allocation["usage_headroom_exponent"]),
+                             ("capacity-aware", 42, 70, 3))
+            steward = module.query_steward_policy(policy)
+            self.assertEqual((steward["check_interval_seconds"], steward["max_supervisors_per_repo"]), (3600, 4))
+            with self.assertRaises(ValueError):
+                shell.fleet_settings_apply({"allocation_window": 9999}, env)
+            with self.assertRaises(ValueError):
+                shell.fleet_settings_apply({"theme": "light"}, env)
+            # A policy file with no steward block, changed in both sections at
+            # once, fails before either section is written: the file stays put.
+            lines = config.read_text().splitlines(keepends=True)
+            start = next(i for i, line in enumerate(lines) if line.startswith("steward:"))
+            end = next(i for i in range(start + 1, len(lines))
+                       if lines[i] and not lines[i][0].isspace() and not lines[i].startswith("#"))
+            config.write_text("".join(lines[:start] + lines[end:]))
+            untouched = config.read_text()
+            with self.assertRaises(RuntimeError):
+                shell.fleet_settings_apply({"allocation_window": 43, "steward_interval": 3600}, env)
+            self.assertEqual(config.read_text(), untouched)
+        script = r'''
+const assert=require('node:assert/strict'),v=require(process.argv[1]);
+const measure=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
+assert.deepEqual(v.options.allocation_strategy,['capacity-aware','balanced','least-recent-attempts']);
+assert.equal(v.change({...v.fleetDefaults},'allocation_window',1).allocation_window,31);
+assert.equal(v.change({...v.fleetDefaults},'allocation_strategy',1).allocation_strategy,'least-recent-attempts');
+const i=v.fields.indexOf('allocation_strategy');assert(i>=0);
+const value={...v.fleetDefaults,allocation_strategy:'least-recent-attempts'};
+const r=v.render({width:36,height:30,side:true,model:{labels:{'least-recent-attempts':'least-recent'}},settings:{index:i,value},questions:()=>[]});
+const rows=r.rows.map(row=>row.map(p=>p.text).join(''));
+assert(rows.some(row=>row.includes('strategy')&&row.includes('least-recent')),rows.join('\n'));
+assert(rows.every(row=>measure(row)<=36),rows.filter(row=>measure(row)>36).join('\n'));
+'''
+        self.node(script, "panel-view.cjs")
 
     def test_sent_messages_come_from_this_sessions_own_ledger_shard(self):
         import time

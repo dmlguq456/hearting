@@ -338,6 +338,39 @@ class UndoTest(TidyApplyCase):
         self.assertEqual(again.returncode, 0)
         self.assertIn("이미 되돌렸습니다", self.last_line(again))
 
+    def test_an_undone_batch_applies_again_under_the_same_name_and_undoes_again(self):
+        old = self.seed("durable", "lesson", "an old lesson the batch will replace again")
+        hot = self.seed("durable", "lesson", "a lesson the batch will reinforce again")
+        before = self.rows()
+        actions = [self.add_action(41), self.add_action(42),
+                   {"kind": "supersede", "old_id": old, "body": "the replacement lesson, applied twice"},
+                   {"kind": "reinforce", "target_id": hot}]
+        result, batch = self.apply(actions, batch="s4-reapply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.mem("tidy-undo", batch).returncode, 0)
+        undone_rows = self.rows()
+        for rid in (old, hot):
+            self.assertEqual(undone_rows[rid], before[rid], rid)
+
+        again, same_batch = self.apply(actions, batch="s4-reapply")
+        self.assertEqual(same_batch, batch)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        doc = self.result_json(batch)
+        self.assertFalse(doc.get("already_applied"))
+        self.assertEqual(doc["status"], "applied")
+        reapplied = self.rows()
+        self.assertEqual(reapplied[old][0], "superseded")
+        self.assertEqual(reapplied[hot][1], before[hot][1] + 1)
+        for rid in doc["added"]:
+            self.assertEqual(reapplied[rid][0], "active", rid)
+
+        self.assertEqual(self.mem("tidy-undo", batch).returncode, 0)
+        restored = self.rows()
+        for rid in (old, hot):
+            self.assertEqual(restored[rid], before[rid], rid)
+        for rid in doc["added"]:
+            self.assertNotEqual(restored[rid][0], "active", rid)
+
     def test_undo_refuses_when_a_later_change_touched_a_new_record(self):
         result, batch = self.apply([self.add_action(1)])
         added = self.result_json(batch)["added"][0]

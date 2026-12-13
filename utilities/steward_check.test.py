@@ -867,6 +867,36 @@ class StewardCheckOpenWorkSourceTest(unittest.TestCase):
             self.assertEqual(SC._open_work("claude", SID), (["#1425 review"], []))
         observed.assert_called_once_with("/repo/wt")
 
+    def test_another_living_stewards_obligation_is_not_offered_here(self):
+        # An obligation record names its maker session in its entities. While that
+        # steward lives (or its end is unproven), this check does not offer the
+        # record; the maker's own, an ended maker's, and makerless records stay,
+        # and a non-obligation record is never filtered this way.
+        holder = SimpleNamespace(harness="claude", session_id=SID, cwd="/repo/wt")
+        other = SimpleNamespace(harness="claude", session_id="sid-steward-B", cwd="/repo/wt")
+        ended = SimpleNamespace(harness="codex", session_id="sid-steward-C", cwd="/repo/wt")
+        unknown = SimpleNamespace(harness="codex", session_id="sid-steward-D", cwd="/repo/wt")
+        collector = SimpleNamespace(
+            _registry_sessions=lambda: [holder, other, ended, unknown],
+            _session_keys=lambda row: {(row.harness, row.session_id)},
+            _repository_key=lambda cwd: "/repo/.git" if cwd == "/repo/wt" else None)
+        from fleet import session_work
+        rows = [
+            {"type": "unresolved-obligation", "headline": "other live", "entities": ["sid-steward-B"]},
+            {"type": "unresolved-obligation", "headline": "own", "entities": [SID]},
+            {"type": "unresolved-obligation", "headline": "ended maker", "entities": ["sid-steward-C"]},
+            {"type": "unresolved-obligation", "headline": "unknown maker", "entities": ["sid-steward-D"]},
+            {"type": "unresolved-obligation", "headline": "no maker", "entities": []},
+            {"type": "backlog", "headline": "backlog by other", "entities": ["sid-steward-B"]},
+        ]
+        liveness = {"sid-steward-B": "live", "sid-steward-C": "ended", "sid-steward-D": "unknown"}
+        with mock.patch.object(SC, "_collector", return_value=collector), \
+                mock.patch.object(session_work, "observe", return_value=(rows, [])), \
+                mock.patch.object(SC, "_session_liveness",
+                                  side_effect=lambda h, s, agents=None, observation=None: liveness.get(s, "unknown")):
+            work, decisions = SC._open_work("claude", SID)
+        self.assertEqual(work, ["own", "ended maker", "no maker", "backlog by other"])
+
     def test_unknown_or_ambiguous_cwd_reads_no_backlog(self):
         rows = [SimpleNamespace(harness="claude", session_id=SID, cwd="/a"),
                 SimpleNamespace(harness="claude", session_id=SID, cwd="/b")]
@@ -1030,6 +1060,27 @@ class StewardCheckPeerRequestCountTest(CheckBase):
                 self.assertEqual(seen["pending_messages"], expected)
                 self.assertIn("%d peer request(s) queued for you" % expected,
                               " ".join(SC.next_actions(seen, {}, T0)))
+
+
+    def test_a_superseded_revision_row_of_a_finished_request_does_not_count(self):
+        # The stale first-revision row of a request that later went final (and of a
+        # cancelled one) is not a queued request; the live latest revision and a
+        # single-revision request still count. `peer_request.withdrawn` is the
+        # delivery side's same judgment, stubbed here by row identity.
+        import peer_request
+        stale = self.row("claude", SID, sender="codex", text="rev1",
+                         refs=["peer-request:rq-stale:1:request"])
+        cancelled = self.row("claude", SID, sender="codex", text="cancelled",
+                             refs=["peer-request:rq-cancelled:1:request"])
+        self.row("claude", SID, sender="codex", text="rev2 live",
+                 refs=["peer-request:rq-live:2:request"])
+        self.row("claude", SID, sender="codex", text="only revision",
+                 refs=["peer-request:rq-one:1:request"])
+        stale_ids = {id(stale), id(cancelled)}
+        with mock.patch.object(peer_request, "withdrawn",
+                               side_effect=lambda row: id(row) in stale_ids):
+            seen = REAL_OBSERVE("claude", SID)
+        self.assertEqual(seen["pending_messages"], 2)
 
 
 class StewardCheckOwnTargetsTest(CheckBase):
@@ -1602,7 +1653,7 @@ class StewardCheckProcessProofTest(CheckBase):
         for target_module, name, replacement in (
                 (SC, "_session_liveness", REAL_SESSION_LIVENESS),
                 (steward, "end_observation", self.factory),
-                (codex, "exact_rollout_for_session_id", lambda sid, homes=None: "/rollout/%s" % sid),
+                (codex, "rollout_exists_for_session_id", lambda sid, homes=None: True),
                 (opencode, "session_activity", lambda sid: (1_000, None))):
             patch = mock.patch.object(target_module, name, replacement)
             patch.start()

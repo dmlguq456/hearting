@@ -16,7 +16,8 @@
   `N REQUESTS` box that scrolls to the last; the records tab shows STATUS, BACKLOG and MEM under QUESTIONS; the head lists neither part;
 * a press on a tab's name carries `tab:<name>`, and the host holds the tab and changes it on that press alone; on an English screen
   (`Work 2 │ Requests 2 │ Records`) the row stands where it does and reads and presses alike;
-* the bottom layout, the folded strip and the settings screen take no tab: the same bytes with any tab, and the tabs' before's.
+* the bottom layout, the folded strip and the settings screen take no tab: the same bytes with any tab, and the tabs' before's
+  (the settings screen's bytes only with any tab: Fleet's allocation/steward rows joined it after the tabs-before baseline).
 """
 import os
 import sys
@@ -484,8 +485,10 @@ class LowWindow(unittest.TestCase):
 
     def test_no_tab_form_is_the_tabs_before(self):
         # The bottom layout, the folded strip and the settings screen: the same bytes as v4.89.9's with any tab.
+        # (The settings screen gained Fleet's allocation/steward rows after the tabs-before
+        # baseline, so its forms keep only their tab-invariance below, not the old bytes.)
         forms = [{"side": False, "height": height} for height in (6, 8, 12, 20)] + [{"side": True, "folded": True, "height": 40},
-                 {"side": False, "folded": True, "height": 10}, {"side": True, "height": 30, "settings": 2}, {"side": True, "height": 12, "settings": 0}]
+                 {"side": False, "folded": True, "height": 10}]
         cases = [{**given, **form, "width": width, "digest": True, **({"tab": tab} if tab else {})}
                  for given in ({}, Frame.LONG, {"model": "B36", "questions": 1}) for form in forms for width in (36, 69, 100)
                  for tab in (None, *TABS, "elsewhere")]
@@ -496,6 +499,17 @@ class LowWindow(unittest.TestCase):
                              {key: value for key, value in case.items() if key not in ("title", "now")})
             self.assertEqual(now["hits"], was["hits"],
                              {key: value for key, value in case.items() if key not in ("title", "now")})
+        settings_forms = [{"side": True, "height": 30, "settings": 2}, {"side": True, "height": 12, "settings": 0}]
+        settings_cases = [{**given, **form, "width": width, "digest": True, **({"tab": tab} if tab else {})}
+                          for given in ({}, Frame.LONG, {"model": "B36", "questions": 1}) for form in settings_forms
+                          for width in (36, 69, 100) for tab in (None, *TABS, "elsewhere")]
+        drawn = self.draw(*settings_cases)
+        tabs_count = len((None, *TABS, "elsewhere"))
+        for at in range(0, len(settings_cases), tabs_count):
+            first = drawn[at]
+            for view in drawn[at:at + tabs_count]:
+                self.assertEqual(view["rows"], first["rows"], settings_cases[at])
+                self.assertEqual(view["hits"], first["hits"], settings_cases[at])
 
 
 if __name__ == "__main__":

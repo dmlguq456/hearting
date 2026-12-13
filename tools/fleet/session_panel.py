@@ -1251,7 +1251,9 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     labels["popup_board_line"] = ui_text("fleet.session_panel.popup_board_line", cells=LINE_CELLS)
     # Fixed words are English in every language (spec rule 3).
     labels.update(settings="Settings", routes="route", context="context", route_line="route line", worker_box="worker box",
-                  rule_motion="rule motion")
+                  rule_motion="rule motion",
+                  # The panel ⚙ allocation strategy values, short enough for its narrow rows.
+                  **{"capacity-aware": "capacity", "least-recent-attempts": "least-recent"})
     from .session_line import effort_label, gauge_parts, answer_wait_word
     selected = [(_clean_model(model) or ui_text("fleet.session_panel.checking"), _model_key(model, harness=harness))]
     if effort_label(values.get("effort")):

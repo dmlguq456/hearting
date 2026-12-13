@@ -1159,20 +1159,29 @@ def _message_source(envelope, *, display_reads=None):
     return signal
 
 
-def _message_incarnation_current(signal, *, read_context=None):
-    """Whether the asking session still holds its seat.
+def _message_incarnation_state(signal, *, read_context=None):
+    """True (still holds its seat), False (another session proved to hold it),
+    or None (the lineage could not be read this once: not a proved end).
 
     The question belongs to its session id: the same session in a new process (a native
     resume, a restart, a compaction) still answers it, and the answer goes to that session as
     it is now (the exact-SID courier keeps its own process proof). Only another session that
-    took the seat (a confirmed handover) or an unreadable lineage ends it here (11-14). The
-    recorded process stays part of the question's identity, not of its currency.
+    took the seat (a confirmed handover) proves the end here (11-14); an unreadable lineage
+    (one torn ledger anywhere fails the common observation) only defers. The recorded
+    process stays part of the question's identity, not of its currency.
     """
     from dispatch_seat_handover import resolve_recipient
     resolved = resolve_recipient("provenance", session=signal["session_id"], harness=signal["harness"],
                                  read_context=read_context)
-    return not (resolved.state == "unreadable" or resolved.session_id != signal["session_id"]
+    if resolved.state == "unreadable":
+        return None
+    return not (resolved.session_id != signal["session_id"]
                 or resolved.harness != signal["harness"])
+
+
+def _message_incarnation_current(signal, *, read_context=None):
+    """The boolean seat check for fail-closed gates: only a proved current holds."""
+    return _message_incarnation_state(signal, read_context=read_context) is True
 
 
 def _message_answer_error(text):
@@ -1321,8 +1330,14 @@ def message_answer_body(binding, *, current=False):
                 or signal.get("harness") != binding["harness"]
                 or signal.get("session_id") != binding["session_id"]
                 or signal.get("sequence") != binding["sequence"]
-                or signal.get("lifecycle") != "open"
-                or not _message_incarnation_current(signal)):
+                or signal.get("lifecycle") != "open"):
+            raise ValueError("message-question-no-longer-current")
+        incarnation = _message_incarnation_state(signal)
+        if incarnation is None:
+            # One failed lineage read only defers, exactly like the unreadable
+            # signal file above: the pending answer is preserved, not refused.
+            raise OSError("message-answer-storage-unreadable")
+        if incarnation is False:
             raise ValueError("message-question-no-longer-current")
     return text
 
@@ -1591,7 +1606,12 @@ def _submit_message(envelope, portable, action_id, *, answer_attachment=None):
     native = envelope["native_ref"]
     with tidy.seat_lock(native["seat_key"]):
         signal = _message_source(envelope)
-        if not signal or signal.get("lifecycle") != "open" or not _message_incarnation_current(signal):
+        if not signal or signal.get("lifecycle") != "open":
+            return _selected_fallback(envelope, "message-question-no-longer-current")
+        incarnation = _message_incarnation_state(signal)
+        if incarnation is None:
+            return _selected_fallback(envelope, "message-question-incarnation-unreadable")
+        if incarnation is False:
             return _selected_fallback(envelope, "message-question-no-longer-current")
         options = {"answer_attachment": answer_attachment} if answer_attachment is not None else {}
         claimed, entry = _claim_selected_action(envelope, action_id, portable, **options)
@@ -4574,7 +4594,8 @@ def _workflow_selected_transport(base, *, display_reads=None):
         signal = _message_source(base, display_reads=display_reads)
         if signal is None:
             return {"state": "unknown", "reason": "message-question-no-longer-current"}
-        current = _message_incarnation_current(signal, read_context=display_reads.lineage if display_reads else None)
+        incarnation = _message_incarnation_state(signal, read_context=display_reads.lineage if display_reads else None)
+        current = incarnation is True
         state = {"open": "open", "cancelled": "cancelled"}.get(signal.get("lifecycle"), "applied")
         entry = _selected_entry(base, display_reads=display_reads)
         if signal.get("completion") and entry and entry.get("action_id"):
@@ -4583,7 +4604,8 @@ def _workflow_selected_transport(base, *, display_reads=None):
                 "request_id": signal["id"], "turn_id": None, "question_id": "message-response",
                 "detail": signal["detail"], "support": current and signal.get("lifecycle") == "open",
                 "result": entry.get("result") if entry else None,
-                "reason": None if current else "message-session-incarnation-changed",
+                "reason": (None if current else "message-session-incarnation-unreadable"
+                           if incarnation is None else "message-session-incarnation-changed"),
                 "native_ref": _message_ref(signal)}
     if source == "S4":
         signal = next((value for value in read_signals(display_reads=display_reads)
@@ -5931,6 +5953,23 @@ def _bounded(value):
     return dict(list(value.items())[:_SESSION_DOERS]) if isinstance(value, dict) else {}
 
 
+def _answer_waits(jobs_paths):
+    """One answer-wait observation for the panel refresh.
+
+    A lineage generation that changed mid-observation (another session's ledger
+    landed during the read) fails the whole pass with
+    `lineage-observation-changed`; observe once more, in place, so registered
+    questions do not vanish for a pass. A second such failure, and every other
+    failure, propagates exactly as before."""
+    import human_gate_observation
+    try:
+        return human_gate_observation.read_answer_waits(jobs_paths=jobs_paths)
+    except OSError as exc:
+        if str(exc) != "lineage-observation-changed":
+            raise
+        return human_gate_observation.read_answer_waits(jobs_paths=jobs_paths)
+
+
 def _refresh_cache() -> bool:
     """Run one observational refresh. Caller owns the single-flight lock."""
     try:
@@ -5938,9 +5977,7 @@ def _refresh_cache() -> bool:
         if project_root not in sys.path:
             sys.path.insert(0, project_root)
         from tools.fleet.collectors import dispatch
-        import human_gate_observation
-        result = human_gate_observation.read_answer_waits(
-            jobs_paths=dispatch.human_gate_registry_paths())
+        result = _answer_waits(dispatch.human_gate_registry_paths())
         demands = _route_demands()
         result["route_sessions"] = demands
         result["route_status"] = {}

@@ -1001,42 +1001,24 @@ REVIEW_SELF_PROVENANCE_BLOCKER = (
 def _review_report_hash_receipt(command, report, evidence):
     """Recognize a public hash read, without executing or retaining shell text.
 
-    Support a literal sha256sum argv and the historical report-append command:
-    literal F assignment, installed write preflight, one heredoc append, then
-    sha256sum. No general shell expansion, arbitrary stdout or script execution
-    can stand in for a registered byte receipt.
+    One literal sha256sum argv naming the report and the evidence (optionally
+    wrapped in a shell -lc/-c); nothing else can stand in for a registered byte
+    receipt. The historical heredoc append form (write preflight, cat >> $F,
+    sha256sum) is no longer recognized: its writer retired with the write
+    gates, and no surviving record reaches this check in that form.
     """
     tokens = shlex.split(command)
     if len(tokens) == 3 and tokens[1] in {"-lc", "-c"}:
         if Path(tokens[0]).name not in {"sh", "bash", "zsh"}:
             return False
         command = tokens[2]
-    lines = command.splitlines()
-    variable = None
-    if len(lines) > 1:
-        # The actual append receipt uses an unquoted EOF body; inspect only
-        # its command structure. Never evaluate the body or copy its preimage.
-        lexer = shlex.shlex(lines[0], posix=True, punctuation_chars=";<>")
-        lexer.whitespace_split = True
-        first = list(lexer)
-        if (len(first) != 12 or not first[0].startswith("F=")
-                or first[1] != ";" or not first[2].endswith("/adapters/codex/bin/preflight.sh")
-                or first[3:5] != ["write", "$F"] or first[6:] != [";", "cat", ">>", "$F", "<<", "EOF"]):
-            return False
-        variable = first[0][2:]
-        if (not variable or any(c in variable for c in "$`\n")
-                or Path(variable).resolve() != report.resolve()):
-            return False
-        # Only a single heredoc followed by one hash command is supported.
-        if lines[-2] != "EOF" or "EOF" in lines[1:-2]:
-            return False
-        command = lines[-1]
+    if "\n" in command:
+        return False
     argv = shlex.split(command)
     if len(argv) != 3 or argv[0] != "sha256sum":
         return False
-    args = [variable if arg == "$F" and variable else arg for arg in argv[1:]]
-    return (all(Path(arg).is_absolute() and not any(c in arg for c in "$`\n") for arg in args)
-            and [Path(arg).resolve() for arg in args] == [report.resolve(), evidence.resolve()])
+    return (all(Path(arg).is_absolute() and not any(c in arg for c in "$`\n") for arg in argv[1:])
+            and [Path(arg).resolve() for arg in argv[1:]] == [report.resolve(), evidence.resolve()])
 
 
 def review_self_blocked_basis(route, node, prior, metadata, terminal, *, jobs):
