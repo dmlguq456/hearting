@@ -1062,6 +1062,27 @@ class StewardCheckPeerRequestCountTest(CheckBase):
                               " ".join(SC.next_actions(seen, {}, T0)))
 
 
+    def test_a_superseded_revision_row_of_a_finished_request_does_not_count(self):
+        # The stale first-revision row of a request that later went final (and of a
+        # cancelled one) is not a queued request; the live latest revision and a
+        # single-revision request still count. `peer_request.withdrawn` is the
+        # delivery side's same judgment, stubbed here by row identity.
+        import peer_request
+        stale = self.row("claude", SID, sender="codex", text="rev1",
+                         refs=["peer-request:rq-stale:1:request"])
+        cancelled = self.row("claude", SID, sender="codex", text="cancelled",
+                             refs=["peer-request:rq-cancelled:1:request"])
+        self.row("claude", SID, sender="codex", text="rev2 live",
+                 refs=["peer-request:rq-live:2:request"])
+        self.row("claude", SID, sender="codex", text="only revision",
+                 refs=["peer-request:rq-one:1:request"])
+        stale_ids = {id(stale), id(cancelled)}
+        with mock.patch.object(peer_request, "withdrawn",
+                               side_effect=lambda row: id(row) in stale_ids):
+            seen = REAL_OBSERVE("claude", SID)
+        self.assertEqual(seen["pending_messages"], 2)
+
+
 class StewardCheckOwnTargetsTest(CheckBase):
     """The real role_targets winner rule: each steward sees only the targets it wins."""
 

@@ -474,10 +474,7 @@ def _read_every_record_source_cycle(root, campaign_id, *, capability, route_chai
                 continue
         if found is not None:
             session_cycles.add(found)
-    for cycle_id in reversed(cycles):
-        if cycle_id in session_cycles:
-            return cycle_id
-    for cycle_id in reversed(cycles):
+    def capability_of(cycle_id):
         rec = records.get(cycle_id)
         route_capability = rec.get("route_capability") if rec else None
         if not route_capability and rec and rec.get("route_file"):
@@ -487,7 +484,14 @@ def _read_every_record_source_cycle(root, campaign_id, *, capability, route_chai
                     route_capability = (P._read_json(route_file) or {}).get("capability")
             except Exception:
                 pass
-        if route_capability == capability:
+        return route_capability
+
+    # Session priority applies only within the same capability.
+    for cycle_id in reversed(cycles):
+        if cycle_id in session_cycles and capability_of(cycle_id) == capability:
+            return cycle_id
+    for cycle_id in reversed(cycles):
+        if capability_of(cycle_id) == capability:
             return cycle_id
     return None
 
@@ -585,17 +589,20 @@ class SameFlowNewestFirstTest(unittest.TestCase):
         # No composed route of this session: the newest code cycle, 3 records instead of 2,435.
         with self.fabricated(cycles, records):
             self.assertEqual(self.both("autopilot-code"), (cycles[-3], cycles[-3], 2435, 3))
-        # The session's newest composed route began the fifth newest cycle: 5 records.
+        # The session's newest composed route began the fifth newest cycle, but that
+        # cycle is another capability's: never chosen, so the newest code cycle wins
+        # and the rejection costs the whole read.
         records[cycles[-5]]["route_id"] = "rt-own"
         lineage = {"rt-own": ["rt-own"], "rt-7": ["rt-7"], "rt-cont": ["rt-cont", "rt-2433"]}
         with self.fabricated(cycles, records, composed={"rt-own", "rt-7"}, lineage=lineage):
-            self.assertEqual(self.both("autopilot-code"), (cycles[-5], cycles[-5], 2435, 5))
-        # A composed continuation whose lineage names a newer cycle's route: every record, the same answer.
+            self.assertEqual(self.both("autopilot-code"), (cycles[-3], cycles[-3], 2435, 2435))
+        # A composed continuation whose lineage names a newer cycle's route, also
+        # another capability's: every record, the same answer.
         with self.fabricated(cycles, records, composed={"rt-own", "rt-cont"}, lineage=lineage):
-            self.assertEqual(self.both("autopilot-code"), (cycles[-2], cycles[-2], 2435, 2435))
+            self.assertEqual(self.both("autopilot-code"), (cycles[-3], cycles[-3], 2435, 2435))
         # A campaign that lists a cycle twice is read whole, as before.
         with self.fabricated(cycles + [cycles[0]], records, composed={"rt-own"}, lineage=lineage):
-            self.assertEqual(self.both("autopilot-code"), (cycles[-5], cycles[-5], 2435, 2435))
+            self.assertEqual(self.both("autopilot-code"), (cycles[-3], cycles[-3], 2435, 2435))
 
 
 NATIVE_ENV = ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
@@ -665,13 +672,16 @@ class SameFlowLedgerTest(SourceBase):
         with self.session(None):
             self.assertEqual(self.source_cycle(self.compose(campaign_key="mixed")), {x["cycle_id"]})
 
-    def test_a163f_1b_the_sessions_own_cycle_wins_even_for_another_capability(self):
+    def test_a163f_1b_the_sessions_own_cycle_of_another_capability_is_not_chosen(self):
+        # Session priority applies only within the same capability: sess-A's own
+        # older code cycle wins over sess-B's newer code cycle, and sess-A's own
+        # newest refine cycle is not this flow's source at all.
         y = self.flow_cycle("sess-A")
         self.flow_cycle("sess-B")
         z = self.flow_cycle("sess-A", capability="autopilot-refine", mode="default")
         with self.session("sess-A"):
             route = self.compose(campaign_key="mixed")
-        self.assertEqual(self.source_cycle(route), {z["cycle_id"]})
+        self.assertEqual(self.source_cycle(route), {y["cycle_id"]})
         self.assertNotEqual(z["cycle_id"], y["cycle_id"])
 
     def test_a163f_1c_a_ledger_line_of_another_campaign_or_root_is_not_this_flow(self):
@@ -718,9 +728,9 @@ class SameFlowLedgerTest(SourceBase):
         with self.session("sess-C"):
             self.assert_not_found(campaign_key="mixed")
         with self.session("sess-B"):
-            # the same campaign, but sess-B composed the refine cycle itself: its own flow
-            route = self.compose(campaign_key="mixed")
-        self.assertEqual(self.source_cycle(route), {P.list_cycle_records(self.root)[0]["cycle_id"]})
+            # the same campaign, and sess-B composed the refine cycle itself: still
+            # another capability, so never this flow's source
+            self.assert_not_found(campaign_key="mixed")
 
     def test_a163f_2c_an_unreadable_ledger_falls_to_the_capability_rule(self):
         self.flow_cycle("sess-A")

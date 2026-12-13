@@ -194,7 +194,14 @@ class RetireBoundWorkTest(unittest.TestCase):
                      source_attempt_id=owner["attempt_id"], retry_at="2026-12-02T00:02:00Z")
         now = capacity._epoch("2026-12-02T00:00:00Z")
         with patch.object(capacity, "end_with_test", side_effect=lambda child: child):
-            return capacity.arm(pause, self.route_path, self.jobs, spawn=spawn, now=lambda: now)
+            armed = capacity.arm(pause, self.route_path, self.jobs, spawn=spawn, now=lambda: now)
+        if armed and armed.get("state") in {"armed", "already-armed"}:
+            # The fake spawn starts no process; this fixture's armed timer is
+            # the live one the retire check waits for.
+            patcher = patch.object(capacity, "_record_runner_alive", return_value=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return armed
 
     def autoclose_route(self):
         self.outcome_path.write_text(json.dumps({**self.route, "terminal_gate_proven": False,

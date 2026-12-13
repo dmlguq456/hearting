@@ -884,15 +884,26 @@ def _pending_count(module, harness: str, session_id) -> int:
     would nag the holder about its own undelivered notices forever."""
     if module is None or not session_id:
         return 0
-    from peer_request import codex_queue_hold
+    from peer_request import codex_queue_hold, withdrawn
     try:
         rows = module.pending_messages({"harness": harness, "session_id": session_id})
     except Exception:  # noqa: BLE001
         return 0
+
+    def _withdrawn(row):
+        # A superseded revision row of a request that later went final (or was
+        # cancelled) is already judged unsendable by `peer_request.withdrawn`;
+        # counting it would nag forever over a request that is over.
+        try:
+            return withdrawn(row)
+        except Exception:  # noqa: BLE001 -- an unreadable request record never hides a live request
+            return False
+
     return len([row for row in rows or ()
                 if (row.get("state") == "pending" or codex_queue_hold(row))
                 and (row.get("from") or {}).get("harness") != "runtime"
-                and not _is_sender_delay_notice(row)])
+                and not _is_sender_delay_notice(row)
+                and not _withdrawn(row)])
 
 
 def _observe_lab(cwds) -> dict:

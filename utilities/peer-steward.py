@@ -3312,6 +3312,15 @@ def cmd_retire(args):
                     "foreground-changed" if _retire_foreground(pane, harness) != identity else "")
             if stop:
                 return finish(_retire_send_stopped(store, duty_id, stop, sent), pending=True)
+            if index == 0:
+                # One last bound-work look immediately before the first exit
+                # key: work bound between the last readiness and this send
+                # must still hold the retire (the gap the pre-loop recheck
+                # narrowed but did not close).
+                readiness = retire_readiness()
+                if readiness.state != "ready":
+                    return finish(_retire_send_stopped(store, duty_id, readiness.reason, sent),
+                                  pending=True, blockers=readiness.blockers)
             if not _pane_send(pane, operation, value):
                 # tmux refused the first keystroke itself: nothing reached the pane,
                 # so the exit was not requested after all. Anything later stays unknown.
