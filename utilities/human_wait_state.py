@@ -2771,11 +2771,103 @@ def _release_unsubmitted_selected_action(envelope, action_id, result):
                 or entry.get("source_terminal") or entry.get("transport_settled")):
             return False
         entry = dict(entry, state="open", result=result, updated_at=time.time())
-        for name in ("action_id", "answer_attachment"):
+        for name in ("action_id", "answer_attachment", "message_binding"):
             entry.pop(name, None)
         overlay[key] = entry
         projection["selected_responses"] = overlay
         return _write_cache_value(_republish_answer_marks(projection))
+
+
+def _codex_action_unreceived(envelope, entry):
+    """Whether the Codex gateway provably never applied this entry's action:
+    its saved request is still `open` at the saved gateway epoch. Anything
+    else (applied/submitted/retired, a replaced epoch, an unreachable gateway)
+    may have arrived and keeps the claim."""
+    native = envelope.get("native_ref") if isinstance(envelope.get("native_ref"), dict) else {}
+    saved_ref = native.get("request") if isinstance(native.get("request"), dict) else None
+    path = native.get("control_path") or native.get("path")
+    epoch = native.get("epoch")
+    if not saved_ref or not path or epoch is None:
+        return False
+    result = _codex_control_request(path, {
+        "schema_version": 1, "op": "interaction-detail", "ref": saved_ref})
+    request = result.get("request") if isinstance(result, dict) else None
+    if (not isinstance(request, dict)
+            or request.get("session_id") != saved_ref.get("session_id")
+            or not _same_request_id(request.get("request_id"), saved_ref.get("request_id"))
+            or request.get("turn_id") != saved_ref.get("turn_id")):
+        return False
+    # The gateway's open envelope carries no epoch keys at all: it answers
+    # `open` only for the exact pending ref at its own current epoch (a stale
+    # ref epoch gets the expired envelope), so the epoch to compare is the
+    # one saved in the ref/native_ref at claim time. An epoch the response
+    # does carry must still match — the older contract at the read path
+    # above treats a present-but-different epoch as not current.
+    if saved_ref.get("epoch") != epoch:
+        return False
+    request_epoch = request.get("connection_epoch", request.get("gateway_epoch", request.get("epoch")))
+    if request_epoch is not None and request_epoch != epoch:
+        return False
+    return request.get("state") == "open"
+
+
+def _pending_action_rejected(envelope, entry):
+    """Whether this exact message answer's pending delivery ended undelivered
+    (`rejected`: the courier refused it at its gate before any handover)."""
+    binding = entry.get("message_binding")
+    action_id = entry.get("action_id")
+    if not isinstance(binding, dict) or not action_id:
+        return False
+    try:
+        from dispatch_contract import resolve_agent_home, resolve_dispatch_state_root
+        import dispatch_pending_delivery as pending
+        root = resolve_dispatch_state_root(resolve_agent_home())
+        directory = pending.record_directory(root, envelope["session_id"])
+        for path in sorted(directory.glob("*.json")):
+            record = pending.read(root, envelope["session_id"], path.name[:-len(".json")])
+            receipt = record.get("receipt") if isinstance(record, dict) else None
+            answer_binding = receipt.get("answer_binding") if isinstance(receipt, dict) else None
+            if (isinstance(answer_binding, dict)
+                    and answer_binding.get("action_id") == action_id
+                    and answer_binding == binding):
+                return record.get("state") == "rejected"
+    except Exception:
+        return False
+    return False
+
+
+def _release_proved_changed_claim(envelope):
+    """Atomically release a still-`submitted` claim whose answer window has
+    provably changed and whose delivery provably never arrived, so the
+    question can be answered again. Unknown (one failed read), a received or
+    applied answer, and any delivery that may still arrive keep the claim.
+
+    The proof is read outside the cache lock; the release re-checks the exact
+    action under it. On the Codex path an old in-flight reply can still land
+    between proof and claim and win the gateway's single-consume race: the
+    new reply is then refused (never applied twice) and the entry surfaces
+    with that transport result instead of the old claim — the request itself
+    is settled by the old reply, so nothing is left stuck answerable."""
+    entry = _selected_entry(envelope)
+    if not entry or entry.get("state") != "submitted":
+        return False
+    if _answer_attachment_current(entry.get("answer_attachment"), envelope) is not False:
+        return False
+    action_id = entry.get("action_id")
+    if not action_id:
+        return False
+    native = envelope.get("native_ref") if isinstance(envelope.get("native_ref"), dict) else {}
+    if native.get("transport") == "codex-managed-control":
+        if not _codex_action_unreceived(envelope, entry):
+            return False
+    elif entry.get("message_binding"):
+        if not _pending_action_rejected(envelope, entry):
+            return False
+    else:
+        return False
+    return _release_unsubmitted_selected_action(
+        envelope, action_id,
+        {"status": "window-changed", "reason": "answer-window-changed"})
 
 
 def _proc_start_ticks(pid):
@@ -5470,6 +5562,8 @@ def submit_selected_response(ref, response, *, action_id=None, answer_attachment
             or identity.get("route_id") != base.get("route_id")):
         return _selected_fallback(base, "exact-request-turn-binding-required")
     current = read_selected_request(ref)
+    if current.get("state") == "submitted" and _release_proved_changed_claim(current):
+        current = read_selected_request(ref)
     current_identity = _selected_identity(current)
     if (current.get("state") != "open" or current.get("support", {}).get("supported") is not True
             or current_identity != identity
