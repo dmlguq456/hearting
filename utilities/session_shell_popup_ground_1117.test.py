@@ -112,6 +112,28 @@ console.log(JSON.stringify({checked:out.checked,line:out.line,chosenGap:out.chos
 """
 
 
+class NativeBackgroundFaceTest(unittest.TestCase):
+    def test_native_background_face_from_sampled_cells(self):
+        script = r"""
+const assert=require('node:assert/strict'),path=require('node:path');
+const {bgFace,majorityBgFace}=require(path.join(process.argv[1],'succession.cjs'));
+assert.equal(bgFace('48;2;30;30;46'),'dark');
+assert.equal(bgFace('48;2;245;243;238'),'light');
+assert.equal(bgFace('48;5;235'),'dark');
+assert.equal(bgFace('48;5;255'),'light');
+assert.equal(bgFace('48;5;220'),'light');   // palette cube (255,215,135)-ish: bright
+assert.equal(bgFace('48;5;236'),'dark');
+assert.equal(bgFace('49'),'');
+assert.equal(bgFace('48;5;3'),'');          // system palette: not judged
+assert.equal(majorityBgFace(['48;2;30;30;46','48;2;245;245;245','48;2;30;30;46','49']),'dark');
+assert.equal(majorityBgFace(['49','48;5;3']),'');
+assert.equal(majorityBgFace([]),'');
+console.log('bgface ok');
+"""
+        result = subprocess.run(["node", "-e", script, str(SHELL)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 class PopupGroundTest(unittest.TestCase):
     def test_the_popup_ground_each_face_and_color_count_and_every_word_reads_on_it(self):
         result = subprocess.run(["node", "-e", SCRIPT, str(SHELL)], capture_output=True, text=True, timeout=60)

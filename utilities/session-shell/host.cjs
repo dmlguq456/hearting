@@ -598,7 +598,7 @@ function panelViewNow(){
   const model=stale?{...panelModel,stale}:panelModel;
   return panelView.render({width:panelColumns(),height:maxHeight(),side:geometry().side,
     model,native:displayValues,state:shown,sid,harness,frame:spinFrame(),since:motionSince(shown),sections:panelSections,configuration:displayConfiguration,
-    settings,routeScroll,focused:block.focused,cwd:process.cwd(),cellWidth,background:terminalBackground,folded:!expanded,resourcesOpen,tab:panelTab,
+    settings,routeScroll,focused:block.focused,cwd:process.cwd(),cellWidth,background:panelBackground(),folded:!expanded,resourcesOpen,tab:panelTab,
     brief:()=>block.summary(),sent:()=>block.sent()});
 }
 // One beat for everything that runs (Fleet's 100 ms spinner frame and its
@@ -1138,7 +1138,7 @@ function popupNow(){
     table.space=space;
     title=tableTitle(table.kind);
     body=[...note,...all.slice(table.scroll,table.scroll+space),...guide];
-    view=panelView.popup({cols,rows,band,kind,title,body,sections:table.kind==='STEWARD'?[]:names,current,model:panelModel,configuration:displayConfiguration,cellWidth,background:terminalBackground,
+    view=panelView.popup({cols,rows,band,kind,title,body,sections:table.kind==='STEWARD'?[]:names,current,model:panelModel,configuration:displayConfiguration,cellWidth,background:panelBackground(),
       fixedTop:table.kind==='ROUTE'&&table.page});
     // The table's own press targets, moved to where its rows stand on the screen.
     const first=view.frame.top+1+note.length,left=view.frame.left+2;
@@ -1159,7 +1159,7 @@ function popupNow(){
     else if(block.question){const all=block.detail({budget:room+1,columns:inner});title=all[0]||label;body=all.slice(1);}
     else body=block.detail({budget:room,columns:inner});
     view=panelView.popup({cols,rows,band,kind,title,body,sections:names,current,model:panelModel,
-      configuration:displayConfiguration,cellWidth,background:terminalBackground});
+      configuration:displayConfiguration,cellWidth,background:panelBackground()});
   }
   // OpenCode paints its own background: every popup row starts from the terminal's own look. The cell
   // each side of the frame on its own ground (`margin`) is first written plain and then painted: a wide
@@ -1577,7 +1577,7 @@ function routeFirst(t){
   const r=routePopup;
   if(r&&r.sid===sid&&r.width===t.width&&r.open===t.open&&r.key===popupKeys.ROUTE&&!!r.page===!!t.page)
     return {rows:r.rows,hits:r.hits,routes:r.routes,loaded:true,stale:{at:r.at,failed:false},framed:!!r.page&&/^╔═/.test((r.rows[0]||[]).map(p=>p.text).join(''))};
-  const args={model:panelModel,columns:Math.max(20,Math.min(200,t.width-4)),cellWidth,configuration:displayConfiguration,background:terminalBackground};
+  const args={model:panelModel,columns:Math.max(20,Math.min(200,t.width-4)),cellWidth,configuration:displayConfiguration,background:panelBackground()};
   // (11-27: every form's page, unit, solo and team, draws its frame from the panel's values; a route the panel holds no leg band for, or a
   // drawing that throws, stays the panel's box: the first screen is a picture the popup can do without, never the reason the panel is lost.)
   let page=null;
@@ -1725,7 +1725,7 @@ function covered(y,x){const r=popupRect;return !!r&&y>=r.top&&y<r.top+r.height&&
 // at the frames it would have come at. Lifting or laying the veil writes every row whole once. Mono,
 // eight colors and NO_COLOR veil nothing (the popup's frame is bright there instead).
 let veiledFrame=null;
-function veilTone(){return popupLayer&&!fleetView&&!relay?panelView.veil(displayConfiguration,{colors:panelModel.colors??256,noColor:panelModel.no_color===true,background:terminalBackground}):null;}
+function veilTone(){return popupLayer&&!fleetView&&!relay?panelView.veil(displayConfiguration,{colors:panelModel.colors??256,noColor:panelModel.no_color===true,background:panelBackground()}):null;}
 // A serialized row in the veil: every SGR is the gray (a concealed cell stays concealed).
 function veilRow(row,tone){
   return String(row).replace(/\x1b\[([0-9;:]*)m/g,(_,list)=>{
@@ -1758,6 +1758,28 @@ function popupOver(wrote,changed=true){
 // unknown background keeps the terminal's own and paints no shade.
 const terminalBackground=(()=>{const value=String(process.env.COLORFGBG||''),bg=Number(value.split(';').pop());
   return value.includes(';')&&Number.isInteger(bg)?([7,15].includes(bg)?'light':bg>=0&&bg<16?'dark':''):'';})();
+// OpenCode paints its own theme background over the whole screen, so the
+// terminal's COLORFGBG names the wrong ground under its panel ("opencode는
+// 터미널이랑 색이 다르거든"). For opencode the face comes from the native
+// screen's own painted cells instead (sampled once per screen revision);
+// Claude/Codex keep the terminal's word, and an unsampled screen falls back
+// to it exactly as before.
+let sampledBackground='',sampledRevision=-1;
+function panelBackground(){
+  if(harness!=='opencode')return terminalBackground;
+  if(screenRevision===sampledRevision)return sampledBackground||terminalBackground;
+  sampledRevision=screenRevision;
+  const samples=[];
+  try{
+    const buf=terminal.buffer.active,cols=terminal.cols,rows=terminal.rows;
+    const at=(x,y)=>{if(x<0||y<0||x>=cols||y>=rows)return;const cell=buf.getLine(buf.viewportY+y)?.getCell(x);
+      if(cell&&!cell.isInverse())samples.push(succession.color(cell,true));};
+    for(const y of [0,Math.max(0,rows-1),Math.floor(rows/2)])
+      for(const x of [0,Math.max(0,cols-1),Math.floor(cols/2)])at(x,y);
+  }catch{}
+  sampledBackground=succession.majorityBgFace(samples);
+  return sampledBackground||terminalBackground;
+}
 // #1586 review follow-up 5: the press targets carry the placement they were drawn for; a press
 // while the panel is being drawn for another placement (folding or opening) is dropped.
 let panelHitsPlacement='';
