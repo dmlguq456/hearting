@@ -2119,6 +2119,53 @@ class FinalizeTest(ProducerTestBase):
         self.assertEqual(ctx.exception.code, "output-invalid")
         self.assertIn("file-outside-artifacts:stray.md", ctx.exception.detail)
 
+    def test_completed_finalize_moves_a_root_report_into_artifacts_and_records_it(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result)
+        cycle = Path(result["cycle_dir"])
+        data = b"root report body\n"
+        (cycle / "report.md").write_bytes(data)
+        self.close(route, route_file)
+        outcome = P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(outcome["status"], "sealed")
+        self.assertFalse((cycle / "report.md").exists())
+        self.assertEqual((cycle / "artifacts" / "report.md").read_bytes(), data)
+        moves = [{"from": "report.md", "to": "artifacts/report.md",
+                  "sha256": "sha256:" + hashlib.sha256(data).hexdigest(), "bytes": len(data)}]
+        self.assertEqual(outcome["root_report_moves"], moves)
+        record = P.read_cycle_record(self.root, result["cycle_id"])
+        self.assertEqual(record["root_report_moves"], moves)
+
+    def test_completed_finalize_refuses_a_root_report_whose_target_exists(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result, "report.md", b"already inside\n")
+        cycle = Path(result["cycle_dir"])
+        (cycle / "report.md").write_bytes(b"root copy\n")
+        self.close(route, route_file)
+        with self.assertRaises(P.ProducerError) as ctx:
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(ctx.exception.code, "root-report-target-exists")
+        self.assertIn("report.md", ctx.exception.detail)
+        self.assertIn("artifacts/report.md", ctx.exception.detail)
+        self.assertEqual((cycle / "report.md").read_bytes(), b"root copy\n")
+        self.assertEqual((cycle / "artifacts" / "report.md").read_bytes(), b"already inside\n")
+
+    def test_completed_finalize_still_rejects_a_non_report_root_file(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result)
+        cycle = Path(result["cycle_dir"])
+        (cycle / "notes.md").write_text("notes\n", encoding="utf-8")
+        self.close(route, route_file)
+        with self.assertRaises(P.ProducerError) as ctx:
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(ctx.exception.code, "output-invalid")
+        self.assertIn("file-outside-artifacts:notes.md", ctx.exception.detail)
+        self.assertTrue((cycle / "notes.md").is_file())
+        self.assertFalse((cycle / "artifacts" / "notes.md").exists())
+
     def test_every_intensity_shares_one_lifecycle(self):
         self.activate()
         for intensity in ("direct", "quick", "standard"):

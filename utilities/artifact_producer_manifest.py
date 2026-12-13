@@ -112,6 +112,31 @@ def _is_cycle_root_support(rel: str) -> bool:
     return _payload_root(rel) == "_internal"
 
 
+# The report names a seal may adopt from the cycle root, by the existing name
+# rules (primary candidates and user documents), compared NFC case-folded.
+_ROOT_REPORT_NAMES = frozenset(
+    unicodedata.normalize("NFC", name).casefold()
+    for name in (*PRIMARY_CANDIDATES, *USER_DOCUMENT_NAMES))
+
+
+def _is_root_report_name(name: str) -> bool:
+    return unicodedata.normalize("NFC", name).casefold() in _ROOT_REPORT_NAMES
+
+
+def _root_report_candidates(directory: Path) -> List[str]:
+    """Direct-child report files of a cycle folder, by the report name rules.
+
+    Symbolic links and inclusion-rule residue stay where they are (the output
+    scan already leaves them out); any other root file is not adopted."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return []
+    return sorted(entry.name for entry in entries
+                  if _is_root_report_name(entry.name) and not _outside_inclusion_rule(entry.name)
+                  and not entry.is_symlink() and entry.is_file())
+
+
 def _payload_inner(rel: str) -> str:
     return rel[len("artifacts/"):] if rel.startswith("artifacts/") else rel
 

@@ -58,8 +58,8 @@ from artifact_producer_interim import (
 
 from artifact_producer_manifest import (
     _bundle_exact_evidence_facts, _cycle_relative_primary, _output_paths, _output_placements,
-    _placed_locator, _publish_bundle_descriptors, _scan_directory_bundles, build_manifest,
-    output_invalid_detail,
+    _placed_locator, _publish_bundle_descriptors, _root_report_candidates,
+    _scan_directory_bundles, build_manifest, output_invalid_detail,
 )
 
 from artifact_producer_lease import (
@@ -287,8 +287,15 @@ def _finalize(
                     "storage_state": "sealed", "cycle_state": published})
         if record.get("state") != "open":
             raise ProducerError("cycle-not-open", record.get("state", "?"))
-        first_close_read = prescan is not None and prescan.open_cycle and not adopt_root_outputs
-        if not first_close_read and not (_last_try or adopt_root_outputs):
+        # A completed close adopts a report left directly under the cycle
+        # folder itself (below), so a prescan that still names it as outside
+        # `artifacts/` must not be trusted as the first-close read.
+        auto_root_reports = (_root_report_candidates(
+            cycle_dir(root, record["campaign_id"], cycle_id, record))
+            if state == "completed" and not adopt_root_outputs else [])
+        first_close_read = (prescan is not None and prescan.open_cycle and not adopt_root_outputs
+                            and not auto_root_reports)
+        if not first_close_read and not (_last_try or adopt_root_outputs or auto_root_reports):
             raise _StaleScan(cycle_id)  # the cycle was not open when it was read: read it, lock released
         # The open-cycle checkpoint assigns IDs under this lock; holding it until
         # the interim document is removed keeps a concurrent checkpoint from
@@ -374,9 +381,33 @@ def _finalize(
             if target.exists() or target.is_symlink():
                 raise ProducerError("root-output-adoption-target-exists", name)
             adoption_moves.append((name, source, target))
+        # A completed seal adopts a report left directly under the cycle
+        # folder itself: every target is proven free before any file moves,
+        # and each move is recorded below with its hash. The worker is never
+        # asked to redo the placement, and nothing is overwritten.
+        root_report_moves: List[Dict[str, Any]] = []
+        auto_names: set[str] = set()
+        if state == "completed" and not adopt_root_outputs:
+            for name in _root_report_candidates(directory):
+                target = directory / "artifacts" / name
+                if os.path.lexists(str(target)):
+                    raise ProducerError("root-report-target-exists",
+                                        f"{name} and artifacts/{name}")
+                adoption_moves.append((name, directory / name, target))
+                auto_names.add(name)
         for name, source, target in adoption_moves:
-            os.replace(source, target)
-            adopted_root_outputs.append(name)
+            if name in auto_names:
+                digest, size = _stream_file_facts(source)
+                os.replace(source, target)
+                root_report_moves.append({"from": name, "to": f"artifacts/{name}",
+                                          "sha256": digest, "bytes": size})
+            else:
+                os.replace(source, target)
+                adopted_root_outputs.append(name)
+        if root_report_moves:
+            record = dict(record)
+            record["root_report_moves"] = root_report_moves
+            _write_cycle_record(root, record, exclusive=False)
         placements = _output_placements(root, record)
         primary = _placed_locator(_cycle_relative_primary(primary, directory), placements)
         support_locators = tuple(_placed_locator(value, placements) for value in support_locators)
@@ -546,6 +577,8 @@ def _finalize(
             "artifact_count": len(facts), "lineage_committed": True, "cycle_state": document["cycle"]["state"],
             "storage_state": "sealed",
         }
+        if root_report_moves:
+            sealed_result["root_report_moves"] = root_report_moves
         if skipped_continuations:
             sealed_result["skipped_continuations"] = skipped_continuations
         if reservation != "absent":
