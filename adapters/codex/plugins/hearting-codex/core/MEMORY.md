@@ -177,7 +177,7 @@ Deterministic code may detect mechanical conditions and expose candidates around
 
 - `delivery_state` is `ordinary`, `pending`, or `consumed`. New `type=handoff` records and explicit `--requires-consume` threads are pending. Only `mem consume <id>` performs the normal pending-to-consumed transition. Source upsert and body dedup preserve pending monotonically rather than lowering it through an ordinary rewrite. `show`, recall/full, and inject are non-consuming. When retrieval exposes `[pending:<id>]`, read the full obligation, apply and verify it, then call `mem consume <id>`. A working pending record does not expire before consumption; its 21-day TTL starts over when consumed.
 - `curate-snapshot` shows pending records under `PROTECTED PENDING` but excludes them from destructive `IDS:`. `prune`, `delete`, `merge`, and `lifecycle --apply` recheck DB state immediately before execution and fail closed on pending records. A merge containing any pending record aborts entirely without changing strength or deleting anything.
-- Deleted records remain in the graveyard with action and canonical metadata and can be restored one at a time through `mem restore <id>`. Automatic consumption is allowed only in narrow pipeline paths that name the handoff ID and prove successful application through artifacts.
+- Deleted records retain their action and canonical metadata. `mem restore <id>` restores a deletion. For a merged source, read its history with `mem show <id> --include-superseded`. Automatic consumption is allowed only in narrow pipeline paths that name the handoff ID and prove successful application through artifacts.
 
 ### §7.6. User Profiles — Aspect-to-Consumer Matrix
 

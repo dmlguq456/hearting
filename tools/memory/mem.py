@@ -1843,6 +1843,17 @@ def _state_visible(state, project, all_projects=False):
                 or (project is not None and state.get("cwd_origin") == project))
 
 
+def _verified_prior_state(con, rid, op_id=None):
+    """State immediately before the effective removal, if confirmed by its recorded digest."""
+    try:
+        candidate = _v2_restore_candidate(con, rid)
+    except (sync_v2.SyncInvariantError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return None
+    if candidate and (op_id is None or candidate[1] == op_id):
+        return candidate[0]
+    return None
+
+
 def merge_trail(con, rid, *, project, all_projects=False):
     """What became of a record a ``merge`` took out of the table, read-only, within the reader's fences.
 
@@ -1861,13 +1872,7 @@ def merge_trail(con, rid, *, project, all_projects=False):
     if first is None:
         return None
     target, op_id, last = first
-    prior = None
-    try:
-        causal = _v2_restore_candidate(con, rid)
-        if causal and causal[0] is not None and causal[1] == op_id:
-            prior = causal[0]
-    except (sync_v2.SyncInvariantError, sqlite3.Error, ValueError, TypeError, KeyError):
-        prior = None
+    prior = _verified_prior_state(con, rid, op_id)
     if not _state_visible(prior or last, project, all_projects):
         return {"visible": False}
     chain, seen = [], {rid}
@@ -1882,13 +1887,10 @@ def merge_trail(con, rid, *, project, all_projects=False):
                 hop = _merge_rows(con, [target]).get(target)
             except (sqlite3.Error, ValueError, TypeError, KeyError):
                 hop = None
-            status, state = ("merged", hop[2]) if hop else ("gone", None)
-            if hop is None:
-                try:
-                    gone = _v2_restore_candidate(con, target)
-                    state = gone[0] if gone else None
-                except (sync_v2.SyncInvariantError, sqlite3.Error, ValueError, TypeError, KeyError):
-                    state = None
+            if hop:
+                status, state = "merged", _verified_prior_state(con, target, hop[1]) or hop[2]
+            else:
+                status, state = "gone", _verified_prior_state(con, target)
         if not _state_visible(state, project, all_projects):
             chain.append((None, "hidden"))
             break
@@ -4545,7 +4547,11 @@ def restore(rid):
         if con.execute("SELECT 1 FROM records WHERE id=?", (rid,)).fetchone():
             print(f"[restore] refused; live ID already exists: {rid}")
             return False
-        causal = _v2_restore_candidate(con, rid)
+        try:
+            causal = _v2_restore_candidate(con, rid)
+        except sync_v2.SyncInvariantError:
+            print(f"[restore] cannot confirm the prior state for {rid}; nothing restored")
+            return False
         target_op_id = None
         if causal is not None:
             causal_state, target_op_id, namespace = causal
@@ -4560,6 +4566,21 @@ def restore(rid):
         ):
             print(f"[restore] visible graveyard record not found: {rid}")
             return False
+        if target_op_id is None:
+            prior_op = con.execute(
+                "SELECT destructive_op_id FROM sync_transactional_graveyard "
+                "WHERE record_id=? ORDER BY recorded_at DESC, destructive_op_id DESC LIMIT 1",
+                (rid,),
+            ).fetchone()
+            target_op_id = prior_op[0] if prior_op else None
+        if target_op_id:
+            target = con.execute("SELECT kind FROM sync_objects WHERE op_id=?", (target_op_id,)).fetchone()
+            if not target or target[0] not in protocol_v2.RESTORABLE_KINDS:
+                if target and target[0] == "merge" and _state_visible(found, pkey):
+                    print(f"[restore] merged record; read its history with mem show {rid} --include-superseded")
+                else:
+                    print(f"[restore] visible graveyard record not found: {rid}")
+                return False
         body = found.get("body", "")
         meta = {k: found.get(k) for k in RECORD_COLS if k != "body"}
         for key in ("tags", "links", *CAPSULE_LIST_FIELDS):
@@ -4578,13 +4599,6 @@ def restore(rid):
             con.execute("INSERT INTO records_cjk(id, body) VALUES(?,?)",
                         (rid, _cjk_shadow_text(body)))
         _sync_capsule_row(con, rid)
-        if target_op_id is None:
-            prior_op = con.execute(
-                "SELECT destructive_op_id FROM sync_transactional_graveyard "
-                "WHERE record_id=? ORDER BY recorded_at DESC, destructive_op_id DESC LIMIT 1",
-                (rid,),
-            ).fetchone()
-            target_op_id = prior_op[0] if prior_op else None
         if target_op_id:
             _capture_v2_operation(
                 con, "restore", post_ids=[rid], target_ops={rid: target_op_id},

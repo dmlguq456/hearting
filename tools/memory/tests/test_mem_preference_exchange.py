@@ -519,6 +519,9 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
         later = self.split_address("c", key, OTHER, "later-lookup", said=T5)   # c meets the others later
         self.sync("a", "b", "a", "b")
         self.settle("a", keep, new)                                  # the old address's words are not chosen
+        local = self.stored("a")
+        self.assertEqual(self.mem("a", "restore", old, ok=False).returncode, 1)
+        self.assertEqual(self.stored("a"), local)
 
         def reads(name, gone, words, current):
             before = self.stored(name)
@@ -559,6 +562,26 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
         for name in ("a", "b", "c"):
             self.assertEqual(self.conflicts(name), [], name)
             reads(name, [(old, LAST, keep, later), (keep, new, later, None)], OTHER, later)
+
+    def test_concurrent_equivalent_heads_preserve_the_visible_merge_chain(self):
+        (old,) = self.tidy("a", "first", FIRST, SAID_FIRST, T1, key="first-rule")["added"]
+        (middle,) = self.tidy("a", "middle", LAST, SAID_LAST, T4, key="middle-rule")["added"]
+        (current,) = self.tidy("a", "current", OTHER, SAID_OTHER, T5, key="current-rule")["added"]
+        self.mem("a", "merge", "--canonical", middle, middle, old)
+        self.sync("a", "b")
+        for name in ("a", "b"):
+            self.mem(name, "reinforce", middle)
+        self.sync("a", "b", "a", "b")
+        with sqlite3.connect(self.root / "store-a" / "memory.db") as con:
+            (heads,) = con.execute("SELECT count(*) FROM sync_frontier WHERE record_id=?", (middle,)).fetchone()
+            self.assertEqual(heads, 2)
+        self.mem("a", "merge", "--canonical", current, current, middle)
+        self.sync("a", "b")
+        for name in ("a", "b"):
+            shown = self.mem(name, "show", old, "--include-superseded").stdout
+            self.assertIn(f"merged_into: {middle}\ncurrent_id: {current}\n", shown)
+            self.assertTrue(shown.endswith("\n\n" + FIRST + "\n"))
+            self.assertNotIn(OTHER, shown)
 
     def test_a_merged_id_outside_the_readers_fences_stays_hidden(self):
         """The same fences as any record: a flagged record and the ID it went to stay hidden, another
