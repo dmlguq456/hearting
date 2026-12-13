@@ -796,6 +796,68 @@ class UnitFinishTest(UnitLegBase):
             {"children": [{"attempt_id": attempt, "required_action": "inspect-done-failure"}]}, jobs=str(jobs),
             include_provider_failure=False), text)
 
+    # The refusal tail wording at 47729d417, and the tail main delivered before d94e5730d changed it.
+    _REFUSED_TAIL_NEW = ("The handle runs this review once more on this route without the refused harness "
+                         "and model, or its receipt says why not and what to run (for a route pinned to "
+                         "that harness, how to move the pin). No manual workflow/cycle finalization is implied.")
+    _REFUSED_TAIL_OLD = "No replacement launch or manual workflow/cycle finalization is implied."
+
+    def test_a_refused_leg_body_delivered_before_the_new_tail_stays_a_match_variant(self):
+        # Main at 47729d417 delivered "Provider failure ... cyberPolicy." + SAME_PROVIDER_REFUSAL with the
+        # old tail. Once the new tail ships, recovery must still match those exact bytes or the queue
+        # item and pending record strand and redeliver.
+        route, path = self.unit_route()
+        jobs = Path(self.root) / "jobs.log"
+        jobs.write_text(self.leg_row(route, path, status="done", note="dead-missing-result",
+                                     provider_failure_kind="cyberPolicy"))
+        attempt = W.attempt_id(route, "unit")
+        receipt = {"children": [{"attempt_id": attempt, "required_action": "inspect-done-failure"}]}
+        current = JOIN.completion_followup_text(receipt, jobs=str(jobs))
+        delivered = current.replace(self._REFUSED_TAIL_NEW, self._REFUSED_TAIL_OLD)
+        self.assertNotEqual(delivered, current)
+        self.assertIn(f"Provider failure for {attempt} was cyberPolicy.", delivered)
+        self.assertIn("Retrying with the same harness and model is likely to return the same refusal.",
+                      delivered)
+        self.assertTrue(delivered.endswith(self._REFUSED_TAIL_OLD), delivered)
+        variants = JOIN.completion_match_followups(receipt, jobs=str(jobs))
+        self.assertEqual(variants[0], current)        # the current body stays first
+        self.assertIn(delivered, variants)
+
+    def test_a_refused_leg_beside_a_blocked_owner_keeps_the_delivered_body_as_a_variant(self):
+        # A BLOCKED owner sibling must not push the delivered body out of the variants: the old tail
+        # variant has to be reachable through the blocked-owner recursion as well.
+        route, path = self.unit_route()
+        jobs = Path(self.root) / "jobs.log"
+        attempt = W.attempt_id(route, "unit")
+        # The blocked owner needs its own route file: with the leg's, both rows share one resume
+        # command string and the blocked-owner recursion would drop the leg as already covered.
+        from route_identity import route_hash, route_id_from_hash
+        owner_route = {"work_request": {"text": "owner task", "owner_harness": "codex"}}
+        owner_route["route_hash"] = route_hash(owner_route)
+        owner_route["route_id"] = route_id_from_hash(owner_route["route_hash"])
+        owner_path = Path(self.root) / "owner-route.json"
+        owner_path.write_text(json.dumps(owner_route))
+        jobs.write_text(
+            self.leg_row(route, path, status="done", note="dead-missing-result",
+                         provider_failure_kind="cyberPolicy")
+            + self.leg_row(route, path, status="done", note="dead-worker-blocked",
+                           attempt_id="att-blocked-owner", worker_type="owner",
+                           route_file=str(owner_path), route_id=owner_route["route_id"],
+                           route_hash=owner_route["route_hash"]))
+        receipt = {"children": [
+            {"attempt_id": attempt, "required_action": "inspect-done-failure"},
+            {"attempt_id": "att-blocked-owner", "required_action": "inspect-done-failure"},
+        ]}
+        current = JOIN.completion_followup_text(receipt, jobs=str(jobs))
+        self.assertIn("ended BLOCKED", current)
+        self.assertIn(self._REFUSED_TAIL_NEW, current)
+        delivered = current.replace(self._REFUSED_TAIL_NEW, self._REFUSED_TAIL_OLD)
+        self.assertNotEqual(delivered, current)
+        variants = JOIN.completion_match_followups(receipt, jobs=str(jobs))
+        self.assertEqual(variants[0], current)
+        self.assertIn(delivered, variants)
+        self.assertNotIn("Blocker reported by", "\n".join(variants))
+
 
 class ReviewSectionTest(unittest.TestCase):
     def test_a_review_reports_blocking_findings_are_the_summarys_remaining_items(self):

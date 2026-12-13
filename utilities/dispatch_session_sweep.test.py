@@ -481,6 +481,28 @@ def _provider_failure_row(attempt):
             "harness=codex,note=dead-runtime-error,failure_class=runtime")
 
 
+# The refusal tail d94e5730d introduced, and the tail main delivered before it (47729d417).
+_REFUSED_TAIL_NEW = ("The handle runs this review once more on this route without the refused harness "
+                     "and model, or its receipt says why not and what to run (for a route pinned to "
+                     "that harness, how to move the pin). No manual workflow/cycle finalization is implied.")
+_REFUSED_TAIL_OLD = "No replacement launch or manual workflow/cycle finalization is implied."
+
+
+def _refused_unit_leg_row(root, attempt, **extra):
+    """A unit leg row whose end renders the refused-review follow-up (provider line + refusal tail)."""
+    from route_identity import route_hash, route_id_from_hash
+    route = {"work_request": {"text": "review", "owner_harness": "codex"}}
+    route["route_hash"] = route_hash(route)
+    route["route_id"] = route_id_from_hash(route["route_hash"])
+    route_path = Path(root) / "unit-route.json"
+    route_path.write_text(json.dumps(route))
+    fields = {"dispatch_depth": "1", "worker_type": "worker", "workflow_completion": "runtime-v1",
+              "route_file": str(route_path), "route_id": route["route_id"],
+              "route_hash": route["route_hash"], "provider_failure_kind": "cyberPolicy", **extra}
+    return _provider_failure_row(attempt) + "," + ",".join(
+        f"{key}={value}" for key, value in fields.items())
+
+
 def _receipt(**overrides):
     base = {
         "schema_version": 2,
@@ -1036,6 +1058,45 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
                 self.assertEqual(queue, [])
                 self.assertEqual(calls[-1], ("thread/queue/delete", {
                     "threadId": "sess-owner", "queuedSubmissionId": "old-body"}))
+
+    def test_ack_retires_refused_unit_leg_body_with_the_old_tail(self):
+        # The body main delivered at 47729d417 ("Provider failure ... cyberPolicy." with the old
+        # tail) must still be a retire candidate now that the tail wording changed.
+        import codex_queue_delivery as delivery
+        from dispatch_completion_join import completion_followup_text
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        jobs = self.root / "jobs.log"
+        attempt = "att-refused-unit-leg"
+        receipt = {"kind": "completion", "job_registry": str(jobs), "children": [{
+            "attempt_id": attempt, "status": "done", "reason": "terminal-failure-or-unclosed",
+            "required_action": "inspect-done-failure", "delivery_classification": "attention",
+        }]}
+        record = PD.create(
+            root=self.root, recipient_kind="codex-native-queue", recipient_key="sess-owner",
+            delivery_id="delivery-refused-unit", session_generation="",
+            session_generation_supported="0", attempt_ids=[attempt],
+            parent_attempt_id="att-parent", route_id="rt-unit", route_node="unit",
+            receipt=receipt, receipt_digest=PD._canonical_receipt_digest(receipt),
+            row_revisions={attempt: "revision"})
+        jobs.write_text(_refused_unit_leg_row(self.root, attempt) + "\n")
+        record = PD.claim(self.root, "sess-owner", record["delivery_id"],
+                          claim_owner="refused-unit-test", lease_seconds=30.0,
+                          jobs=jobs)
+        current_followup = completion_followup_text(receipt, jobs=str(jobs))
+        self.assertIn(f"Provider failure for {attempt} was cyberPolicy.", current_followup)
+        self.assertIn(_REFUSED_TAIL_NEW, current_followup)
+        delivered_followup = current_followup.replace(_REFUSED_TAIL_NEW, _REFUSED_TAIL_OLD)
+        self.assertNotEqual(delivered_followup, current_followup)
+        body = delivery.native_completion_body("sess-owner", [record], receipt, delivered_followup)
+        client_id = delivery.native_client_message_id("sess-owner", [record["delivery_id"]])
+        queue = [{"id": "refused-old-body", "clientUserMessageId": client_id,
+                  "input": [{"type": "text", "text": body}]}]
+        count, calls = self._ack_native_with_fake_queue([record], queue)
+        self.assertEqual(count, 1)
+        self.assertEqual(queue, [])
+        self.assertEqual(calls[-1], ("thread/queue/delete", {
+            "threadId": "sess-owner", "queuedSubmissionId": "refused-old-body"}))
 
     def test_ack_retirement_failures_preserve_ack_count_state_and_acknowledger(self):
         import codex_queue_delivery as delivery
@@ -3370,6 +3431,42 @@ console.log(JSON.stringify({prompts, logs}));
         final = PD.read(self.root, self.SID, did)
         self.assertEqual((final["state"], final["attempts"]), ("acked", 1))
 
+    def test_refused_unit_leg_body_with_the_old_tail_is_acked_by_the_opencode_sweep(self):
+        # The body main delivered at 47729d417 for a refused unit leg (provider line with the old
+        # tail) must still validate as an already-delivered/OpenCode body and ACK, not redeliver.
+        receipt = _receipt()
+        attempt = "att-refused-unit-leg"
+        receipt["children"][0].update(
+            attempt_id=attempt, status="done", reason="terminal-failure-or-unclosed",
+            required_action="inspect-done-failure", delivery_classification="attention")
+        did = "delivery-" + "b" * 32
+        self.seed_turn(receipt=receipt, attempt_ids=[attempt], delivery_id=did,
+                       row_revisions={attempt: "deadbeef"})
+        record = self._mark_sent_ambiguous(did)
+        batch = [(self.root, [{**record, SWEEP.STORAGE_KEY: self.SID}])]
+        jobs = self.root / "jobs.log"
+        jobs.write_text(_refused_unit_leg_row(
+            self.root, attempt, parent_sid=self.SID, parent_harness="opencode",
+            parent_completion_delivery="opencode-turn", delivery_id=did) + "\n")
+        current = SWEEP.delivery_context(batch)
+        self.assertIn(f"Provider failure for {attempt} was cyberPolicy.", current)
+        self.assertIn(_REFUSED_TAIL_NEW, current)
+        delivered = current.replace(_REFUSED_TAIL_NEW, _REFUSED_TAIL_OLD)
+        self.assertNotEqual(delivered, current)
+
+        def native(text, session=self.SID):
+            return [{"info": {"sessionID": session, "role": "user"},
+                     "parts": [{"type": "text", "text": text}]}]
+
+        matches = SWEEP._opencode_delivery_expectations(
+            [self.root], "opencode-turn", self.SID, native(delivered))
+        self.assertEqual([match["text"] for match in matches], [delivered])
+        self._expire_ambiguous([did])
+        result = self.deliver_in_process(messages=native(delivered))
+        self.assertEqual((result["text"], result["records"]), ("", []))
+        final = PD.read(self.root, self.SID, did)
+        self.assertEqual((final["state"], final["attempts"]), ("acked", 1))
+
     def test_claim_change_between_deliver_and_settle_without_receipt_never_sends(self):
         self.seed_turn()
         result = self.run_plugin(self.IDLE_THEN_WAIT, claim_change=True)
@@ -3706,7 +3803,9 @@ console.log(JSON.stringify({prompts, logs}));
         import route_parent_close
         import work_intent
         from types import SimpleNamespace
-        owner = SimpleNamespace(metadata={"dispatch_depth": "1", "worker_type": "owner",
+        # status="done": a real row always carries it, and the receipt-wide blocker-line
+        # suppression (#2324) reads it for every child before rendering.
+        owner = SimpleNamespace(status="done", metadata={"dispatch_depth": "1", "worker_type": "owner",
                                           "workflow_completion": "runtime-v1"})
         summary = ("[완료 요약] autopilot-code · route rt-example\n의도: 받는 창에 찍히는 글을 줄인다\n"
                    "결과: 끝남 — 실패·못 한 것 있음(아래)\n비용: 걸린 시간 12m 30s · 토큰 알 수 없음\n산출물: 없음")
@@ -3746,7 +3845,9 @@ console.log(JSON.stringify({prompts, logs}));
         import route_parent_close
         import work_intent
         from types import SimpleNamespace
-        owner = SimpleNamespace(metadata={"dispatch_depth": "1", "worker_type": "owner",
+        # status="done": a real row always carries it, and the receipt-wide blocker-line
+        # suppression (#2324) reads it for every child before rendering.
+        owner = SimpleNamespace(status="done", metadata={"dispatch_depth": "1", "worker_type": "owner",
                                           "workflow_completion": "runtime-v1"})
         summary = "[완료 요약] autopilot-code · route rt-example\n결과: 완료\n산출물: 없음"
         for case, sealed, frozen in (("no-summary", None, _FROZEN_PREVIOUS_RUNTIME_V1_FOLLOWUP),
