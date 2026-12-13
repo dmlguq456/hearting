@@ -9,6 +9,8 @@ import json
 import contextlib
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -200,6 +202,272 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertIn('rolled back interrupted convert', out)
         self.assertFalse(qdir.exists())
+        self.assert_all_logical()
+
+    def test_meta_less_quarantine_bak_only_is_recovered(self):
+        # Crash after _new_quarantine's mkdir+bak write, before meta lands (review 🔴-3).
+        qdir = self.base / 'revisions' / ('.backfill-quarantine-' + self.r2 + '-deadbeef')
+        qdir.mkdir(parents=True)
+        shutil.copy2(self.base / 'revisions' / self.r2 / 'revision.json',
+                     qdir / 'revision.json.bak')
+        code, out, err = self.run_tool('--apply')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('recovered', out)
+        self.assertFalse(qdir.exists())
+        self.assert_all_logical()
+
+    def test_meta_less_quarantine_after_completion_is_cleaned(self):
+        # Interruption during post-verification rmtree: meta (and bak) partially gone.
+        original_r3_header = (self.base / 'revisions' / self.r3 / 'revision.json').read_bytes()
+        code, out, err = self.run_tool('--apply')
+        self.assertEqual(code, 0, out + err)
+        qdir = self.base / 'revisions' / ('.backfill-quarantine-' + self.r3 + '-cafef00d')
+        (qdir / 'files').mkdir(parents=True)
+        (qdir / 'revision.json.bak').write_bytes(original_r3_header)
+        (qdir / 'files' / 'b.txt').write_bytes(B1)  # leftover not yet deleted
+        qdir2 = self.base / 'revisions' / ('.backfill-quarantine-' + self.r2 + '-beeff00d')
+        qdir2.mkdir(parents=True)  # bak and meta both already deleted by the interrupted rmtree
+        code, out, err = self.run_tool('--apply')
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(qdir.exists())
+        self.assertFalse(qdir2.exists())
+        self.assert_all_logical()
+
+    def test_consumer_verification_failure_rolls_back(self):
+        original = storage.read_revision
+
+        def flaky(root, reference_id, revision_id, *args, **kwargs):
+            if revision_id == self.r4:  # consumer referencing the converted r2
+                raise storage.StorageError('injected consumer failure')
+            return original(root, reference_id, revision_id, *args, **kwargs)
+
+        bf.storage.read_revision = flaky
+        try:
+            code, _out, err = self.run_tool('--apply')
+        finally:
+            bf.storage.read_revision = original
+        self.assertNotEqual(code, 0)
+        self.assertIn('consumer', err + _out)
+        self.assertEqual(self.header(self.r2)['schema_version'], 1)
+        self.assertEqual((self.base / 'revisions' / self.r2 / 'b.txt').read_bytes(), B1)
+        self.assertEqual([q for q in self._snapshot() if '.backfill-' in q], [])
+        self.assert_all_logical()
+
+    def test_rename_fallback_swap_converts_and_rolls_back(self):
+        # Filesystems without renameat2 exchange (e.g. some NFS servers)
+        # take the two-rename path; force it and prove both directions.
+        original_probe = bf._probe_exchange
+        bf._probe_exchange = lambda _path: False
+        try:
+            code, out, err = self.run_tool('--apply')
+            self.assertEqual(code, 0, out + err)
+            self.assert_all_logical()
+            self.assertEqual(self.header(self.r2)['schema_version'], 2)
+            self.assertEqual([q for q in self._snapshot() if '.backfill-' in q], [])
+        finally:
+            bf._probe_exchange = original_probe
+
+    def test_rename_fallback_rolls_back_on_consumer_failure(self):
+        original_probe = bf._probe_exchange
+        original_read = storage.read_revision
+
+        def flaky(root, reference_id, revision_id, *args, **kwargs):
+            if revision_id == self.r4:
+                raise storage.StorageError('injected consumer failure')
+            return original_read(root, reference_id, revision_id, *args, **kwargs)
+
+        bf._probe_exchange = lambda _path: False
+        bf.storage.read_revision = flaky
+        try:
+            code, _out, err = self.run_tool('--apply')
+        finally:
+            bf._probe_exchange = original_probe
+            bf.storage.read_revision = original_read
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.header(self.r2)['schema_version'], 1)
+        self.assertEqual([q for q in self._snapshot() if '.backfill-' in q], [])
+        self.assert_all_logical()
+
+    def test_reader_during_apply_never_sees_inconsistent_revision(self):
+        failures = []
+        persistent = []
+        stop = threading.Event()
+
+        def reader():
+            while not stop.is_set():
+                for rid in (self.r2, self.r4, self.r5):
+                    try:
+                        storage.read_revision(self.root, self.ref, rid)
+                    except Exception as error:  # noqa: BLE001 - recorded, asserted below
+                        failures.append((rid, str(error)))
+                        # A snapshot spanning the swap may fail transiently;
+                        # an immediate retry must succeed. Sustained failure
+                        # means the reader saw a mid-move revision.
+                        try:
+                            storage.read_revision(self.root, self.ref, rid)
+                        except Exception as retry_error:  # noqa: BLE001
+                            persistent.append((rid, str(retry_error)))
+                time.sleep(0.001)
+
+        reader_thread = threading.Thread(target=reader, daemon=True)
+        reader_thread.start()
+        original_rename = os.rename
+        paused = threading.Event()
+        release = threading.Event()
+        state = {'done': False}
+
+        def spy(src, dst, *args, **kwargs):
+            result = original_rename(src, dst, *args, **kwargs)
+            if (not state['done'] and '.backfill-quarantine-' in str(dst)
+                    and '/files' in str(dst).replace(os.sep, '/')):
+                state['done'] = True
+                paused.set()
+                release.wait(timeout=10)
+            return result
+
+        result = {}
+
+        def applier():
+            result['code'], result['out'], result['err'] = self.run_tool('--apply')
+
+        applier_thread = threading.Thread(target=applier)
+        os.rename = spy
+        try:
+            applier_thread.start()
+            while applier_thread.is_alive() and not paused.is_set():
+                paused.wait(0.02)
+            if paused.is_set():
+                time.sleep(0.3)  # let the reader sample the old-style move window
+            release.set()
+            applier_thread.join(timeout=30)
+        finally:
+            release.set()
+            applier_thread.join(timeout=30)
+            os.rename = original_rename
+            stop.set()
+            reader_thread.join(timeout=10)
+        self.assertEqual(result.get('code'), 0, result.get('out', '') + result.get('err', ''))
+        # No sustained inconsistency: every failure was transient (a snapshot
+        # spanning the atomic swap, or the brief two-rename gap where the
+        # filesystem has no exchange) and an immediate retry succeeded.
+        self.assertEqual(persistent, [])
+        if paused.is_set():
+            # The legacy move-into-quarantine window was hit; readers must
+            # not have failed at all while it was held open.
+            self.assertEqual(failures, [])
+        self.assert_all_logical()
+
+
+class ProtectedProviderTest(unittest.TestCase):
+    """Later revisions already referencing a convertible provider's physical
+    files must keep those files in place (review 🔴-1)."""
+
+    F1, G1, H1 = b'file eff\n', b'body gee\n', b'body aitch\n'
+
+    def _build(self, kind):
+        tmp = tempfile.TemporaryDirectory(prefix='spec-backfill-prot-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / '.agent_reports'
+        self.ref = 'ref_' + 'b' * 32
+        self.ra, self.rb, self.rc = ('rrev_' + 'a' * 32, 'rrev_' + 'b' * 32,
+                                     'rrev_' + 'c' * 32)
+        self.base = self.root / 'shared/spec' / self.ref
+        logical_ab = {'f.txt': self.F1, 'g.txt': self.G1, 'topic/prd.md': P1, V1: P0}
+        self._write_rev(self.ra, logical_ab, logical_ab, sequence=1)
+        self._write_rev(self.rb, logical_ab, logical_ab, sequence=2)
+        logical_rc = {**logical_ab, 'h.txt': self.H1}
+        if kind == 'v2':
+            self._write_rev(self.rc, {'h.txt': self.H1}, logical_rc, sequence=3,
+                            schema_version=2, stored_in={
+                                name: {'revision_id': self.rb, 'source_path': name}
+                                for name in logical_ab})
+        elif kind == 'v1legacy':
+            self._write_rev(self.rc, {'h.txt': self.H1}, logical_rc, sequence=3,
+                            stored_in={name: self.rb for name in logical_ab})
+        elif kind == 'preimage':
+            logical_rc = {**logical_ab, 'h.txt': self.H1, V2: P1}
+            self._write_rev(self.rc, {**logical_ab, 'h.txt': self.H1}, logical_rc,
+                            sequence=3, schema_version=2, stored_in={
+                                V2: {'revision_id': self.rb, 'source_path': 'topic/prd.md'}})
+        else:
+            raise AssertionError(kind)
+        (self.base / 'reference.json').write_text(json.dumps({
+            'shared_reference_id': self.ref, 'latest_revision_id': self.rc,
+            'revisions': [self.ra, self.rb, self.rc]}))
+        self.logical_before = {r: storage.read_revision(self.root, self.ref, r)[0]
+                               for r in (self.ra, self.rb, self.rc)}
+
+    def _write_rev(self, rid, physical, logical, *, sequence, schema_version=1,
+                   stored_in=None):
+        directory = self.base / 'revisions' / rid
+        directory.mkdir(parents=True)
+        for name, raw in physical.items():
+            target = directory / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+        rows = P._spec_inventory(logical)
+        record = {'schema_version': schema_version, 'sequence': sequence,
+                  'shared_reference_id': self.ref, 'shared_reference_revision_id': rid,
+                  'kind': 'shared-spec', 'files': rows,
+                  'content_digest': P._spec_inventory_digest(rows)}
+        if stored_in is not None:
+            record['stored_in'] = stored_in
+        (directory / 'revision.json').write_text(
+            json.dumps(record, indent=2, sort_keys=True) + '\n')
+
+    def run_tool(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = bf.main(['--root', str(self.root), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def header(self, rid):
+        return json.loads((self.base / 'revisions' / rid / 'revision.json').read_text())
+
+    def assert_all_logical(self):
+        for rid, expected in self.logical_before.items():
+            self.assertEqual(storage.read_revision(self.root, self.ref, rid)[0], expected, rid)
+
+    def _rb_row(self, payload):
+        return next(row for row in payload['references'][0]['rows']
+                    if row['revision_id'] == self.rb)
+
+    def test_later_v2_referencing_provider_keeps_physical_files(self):
+        self._build('v2')
+        code, out, err = self.run_tool('--json')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self._rb_row(json.loads(out))['saved_files'], 0)
+        code, out, err = self.run_tool('--apply')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.header(self.rb)['schema_version'], 1)
+        self.assertEqual((self.base / 'revisions' / self.rb / 'f.txt').read_bytes(), self.F1)
+        self.assert_all_logical()
+
+    def test_later_v1_legacy_stored_in_keeps_physical_files(self):
+        self._build('v1legacy')
+        code, out, err = self.run_tool('--json')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self._rb_row(json.loads(out))['saved_files'], 0)
+        code, out, err = self.run_tool('--apply')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.header(self.rb)['schema_version'], 1)
+        self.assert_all_logical()
+
+    def test_preimage_cross_path_reference_keeps_referenced_file(self):
+        self._build('preimage')
+        code, out, err = self.run_tool('--json')
+        self.assertEqual(code, 0, out + err)
+        # topic/prd.md stays physical in rb (rc's V2 points at it cross-path);
+        # the other three duplicates still convert.
+        self.assertEqual(self._rb_row(json.loads(out))['saved_files'], 3)
+        code, out, err = self.run_tool('--apply')
+        self.assertEqual(code, 0, out + err)
+        record = self.header(self.rb)
+        self.assertEqual(record['schema_version'], 2)
+        self.assertNotIn('topic/prd.md', record['stored_in'])
+        self.assertEqual(record['stored_in']['f.txt'],
+                         {'revision_id': self.ra, 'source_path': 'f.txt'})
+        self.assertEqual((self.base / 'revisions' / self.rb / 'topic/prd.md').read_bytes(), P1)
         self.assert_all_logical()
 
 

@@ -13,26 +13,46 @@ preimages):
 
 1. hash every physical source (local copies and providers) against the
    revision manifest; any mismatch aborts before that revision is touched;
-2. move duplicate local files into a per-revision quarantine directory under
-   ``revisions/`` (never delete outright) together with the original header;
-3. atomically swap in the schema-2 header;
-4. verify the converted revision with the deployed reader
-   (``artifact_spec_storage.read_revision``); only then delete the quarantine.
+2. build the converted revision in a staging directory next to it (kept
+   physical files linked/copied in, new header written, roster verified)
+   while the live directory still holds the untouched original;
+3. swap staging and live directories (``renameat2`` exchange where the
+   filesystem supports it), then verify with the deployed reader
+   (``artifact_spec_storage.read_revision``) the converted revision, every
+   revision that already references it, and the latest revision;
+4. only then discard the old directory (kept in quarantine until this
+   point, together with the original header bytes).
 
-A verification failure rolls the revision back (header + quarantined files)
-and stops the run. A crash mid-revision is recovered on the next ``--apply``
-run from the quarantine manifest. Re-running is idempotent: schema-2
-revisions, the latest revision, ``current/`` and headerless adopted
-revisions are never modified, and a provider's physical files are never
-moved or deleted.
+Planning is two-pass: before any dedup decision, every revision's
+``stored_in`` is collected into a ``(provider_rev, source_path)`` reference
+set, and a physical file in that set is never moved — a later revision that
+already reads through this revision keeps its provider. Dry-run savings
+therefore exclude protected files.
+
+A verification failure rolls the revision back and stops the run. A crash
+mid-revision is recovered on the next ``--apply`` run from the quarantine
+manifest; a quarantine whose ``meta.json`` was never written or was deleted
+by an interrupted cleanup is recovered from the backup header, the live
+header, and the directories actually present. Re-running is idempotent:
+schema-2 revisions, the latest revision, ``current/`` and headerless
+adopted revisions are never modified, and a provider's physical files are
+never moved or deleted.
 
 ``--restore <revision_id>`` with ``--apply`` materializes one delta revision
 back into a full physical copy (schema 1, no ``stored_in``); without
 ``--apply`` it only prints the plan.
 
-Readers may observe a transient roster mismatch inside the revision being
-converted/restored while ``--apply`` runs; run it when admission is quiesced
-(the admission lock is held throughout).
+Reader window, stated plainly: the admission lock excludes only publishers
+that take it; lock-free readers (``read_revision``/``read_files``) do not.
+The directory swap is atomic where the filesystem supports exchange, so
+the on-disk revision is never a mixture of old and new; a reader snapshot
+that spans the swap can still mix the old header with the new roster (or
+vice versa) and fail transiently — retrying the read succeeds. Where
+exchange is unavailable (for example some NFS servers) the swap is two
+renames and a reader starting in the brief gap may instead see a missing
+revision directory; the same retry applies. Run ``--apply`` in a
+maintenance window whenever possible; the converted revision's bytes are
+never lost either way.
 """
 from __future__ import annotations
 
@@ -56,6 +76,14 @@ from artifact_spec_storage import StorageError, _parts
 PREIMAGE_RE = re.compile(r'(?:^|/)_internal/versions/v[0-9]+/prd\.md$')
 QUARANTINE_PREFIX = '.backfill-quarantine-'
 QUARANTINE_RE = re.compile(r'^\.backfill-quarantine-rrev_[0-9a-f]{32}-[0-9a-f]+$')
+STAGING_PREFIX = '.backfill-staging-'
+OLD_PREFIX = '.backfill-old-'
+TRASH_PREFIX = '.backfill-trash-'
+SWAP_PREFIX = '.backfill-swap-'
+META_TMP_PREFIX = '.backfill-meta-'
+_RID = r'(rrev_[0-9a-f]{32})-([0-9a-f]+)'
+STAGING_RE = re.compile(r'^\.backfill-staging-' + _RID + r'$')
+OLD_RE = re.compile(r'^\.backfill-old-' + _RID + r'$')
 META_NAME = 'meta.json'
 HEADER_BAK_NAME = 'revision.json.bak'
 META_LIMIT = 32 * 1024 * 1024
@@ -210,6 +238,9 @@ class RevPlan:
     after_files: int = 0
     after_bytes: int = 0
     providers: Dict[str, int] = field(default_factory=dict)
+    # Dedup candidates kept physical because a later revision already
+    # references this revision's file (see _plan_reference pass 1).
+    kept_protected: int = 0
 
     @property
     def saved_files(self) -> int:
@@ -225,6 +256,9 @@ class RefPlan:
     reference_id: str
     latest_revision_id: Optional[str]
     rows: List[RevPlan] = field(default_factory=list)
+    # provider revision_id -> consumer revision_ids (roster order, deduped),
+    # from the pre-conversion stored_in of every revision in this reference.
+    consumers: Dict[str, List[str]] = field(default_factory=dict)
 
     def totals(self) -> dict:
         return {
@@ -262,15 +296,23 @@ def _normalize_sources(record: dict, entries: Dict[str, dict]) -> Dict[str, Phys
 
 
 def _dedup_vs_prev(prev, entries: Dict[str, dict], sources: Dict[str, PhysSrc],
-                   own_revision: str) -> Dict[str, PhysSrc]:
-    """artifact_producer_shared admission rule replayed against the predecessor."""
+                   own_revision: str,
+                   protected=frozenset()) -> Tuple[Dict[str, PhysSrc], int]:
+    """artifact_producer_shared admission rule replayed against the predecessor.
+
+    ``protected`` is the reference set collected from every revision's
+    pre-conversion ``stored_in``: a candidate whose own physical file
+    ``(own_revision, path)`` is already referenced by a later revision is
+    kept physical (counted), never moved. Returns ``(new_stored, kept)``.
+    """
     if not prev:
-        return {}
+        return {}, 0
     by_content: Dict[Tuple[str, int], PhysSrc] = {}
     for path in sorted(prev):
         sha, size, phys = prev[path]
         by_content.setdefault((sha, size), phys)
     out: Dict[str, PhysSrc] = {}
+    kept = 0
     for path in sorted(entries):
         if path in sources:
             continue
@@ -283,8 +325,11 @@ def _dedup_vs_prev(prev, entries: Dict[str, dict], sources: Dict[str, PhysSrc],
         elif PREIMAGE_RE.search(path):
             candidate = by_content.get(key)
         if candidate is not None and candidate[0] != own_revision:
+            if (own_revision, path) in protected:
+                kept += 1
+                continue
             out[path] = candidate
-    return out
+    return out, kept
 
 
 def _plan_reference(root: Path, reference_id: str) -> RefPlan:
@@ -302,8 +347,12 @@ def _plan_reference(root: Path, reference_id: str) -> RefPlan:
     latest = reference.get('latest_revision_id')
     plan = RefPlan(reference_id=reference_id,
                    latest_revision_id=latest if isinstance(latest, str) else None)
-    # path -> (sha256, byte_size, physical source) of the predecessor after its plan
-    prev: Optional[Dict[str, Tuple[str, int, PhysSrc]]] = None
+    # Pass 1: load every header and collect the pre-conversion reference set
+    # {(provider_rev, source_path)} plus provider -> consumers, from all
+    # revisions' stored_in (v1 legacy and v2 alike). A physical file in this
+    # set is never moved by pass 2, whoever references it.
+    protected = set()
+    consumers: Dict[str, List[str]] = {}
     for index, revision_id in enumerate(revisions):
         rev_dir = ref_dir / 'revisions' / revision_id
         header_path = rev_dir / 'revision.json'
@@ -313,7 +362,6 @@ def _plan_reference(root: Path, reference_id: str) -> RefPlan:
             # Adopted base (no manifest): never a provider, next revision starts fresh.
             plan.rows.append(RevPlan(reference_id, revision_id, index, index + 1, None,
                                      'skip-no-header'))
-            prev = None
             continue
         try:
             record = storage.read_inventory(root, reference_id, revision_id)
@@ -323,17 +371,33 @@ def _plan_reference(root: Path, reference_id: str) -> RefPlan:
         entries = {row['path']: row for row in record['files']}
         schema = record.get('schema_version', 1)
         sources = _normalize_sources(record, entries)
-        row = RevPlan(reference_id, revision_id, index,
-                      record.get('sequence') if type(record.get('sequence')) is int else index + 1,
-                      schema, 'skip-noop', record=record, entries=entries,
-                      sources_before=sources)
+        plan.rows.append(RevPlan(
+            reference_id, revision_id, index,
+            record.get('sequence') if type(record.get('sequence')) is int else index + 1,
+            schema, 'skip-noop', record=record, entries=entries, sources_before=sources))
+        for phys in sources.values():
+            protected.add(phys)
+            bucket = consumers.setdefault(phys[0], [])
+            if revision_id not in bucket:
+                bucket.append(revision_id)
+    plan.consumers = consumers
+    # Pass 2: dedup decisions in roster order against the predecessor's
+    # planned physical sources, honoring the protected set.
+    # path -> (sha256, byte_size, physical source) of the predecessor after its plan
+    prev: Optional[Dict[str, Tuple[str, int, PhysSrc]]] = None
+    for row in plan.rows:
+        if row.status == 'skip-no-header':
+            prev = None
+            continue
+        revision_id, entries, sources = row.revision_id, row.entries, row.sources_before
         new_stored: Dict[str, PhysSrc] = {}
-        if schema == 2:
+        if row.schema_before == 2:
             row.status = 'skip-v2'
         elif revision_id == latest:
             row.status = 'skip-latest'
         else:
-            new_stored = _dedup_vs_prev(prev, entries, sources, revision_id)
+            new_stored, row.kept_protected = _dedup_vs_prev(
+                prev, entries, sources, revision_id, protected)
             if new_stored:
                 row.status = 'convert'
         plan_sources = dict(sources)
@@ -345,7 +409,6 @@ def _plan_reference(root: Path, reference_id: str) -> RefPlan:
         row.after_files = len(entries) - len(plan_sources)
         row.after_bytes = sum(entries[p]['byte_size'] for p in entries if p not in plan_sources)
         row.providers = dict(Counter(phys[0] for phys in new_stored.values()))
-        plan.rows.append(row)
         prev = {p: (entries[p]['sha256'], entries[p]['byte_size'],
                     plan_sources.get(p, (revision_id, p))) for p in entries}
     return plan
@@ -390,6 +453,221 @@ def _find_quarantines(root: Path, reference_id: str) -> List[Path]:
     return found
 
 
+_FRAGMENT_PREFIXES = (QUARANTINE_PREFIX, STAGING_PREFIX, OLD_PREFIX,
+                      TRASH_PREFIX, SWAP_PREFIX, META_TMP_PREFIX)
+
+
+def _pending_fragments(root: Path, reference_id: str) -> List[Path]:
+    """Every backfill fragment (quarantine, staging, old, trash, meta tmp)."""
+    revisions_dir = root / 'shared' / 'spec' / reference_id / 'revisions'
+    if not revisions_dir.is_dir():
+        return []
+    return [revisions_dir / name for name in sorted(os.listdir(str(revisions_dir)))
+            if name.startswith(_FRAGMENT_PREFIXES)]
+
+
+def _quarantine_parts(qdir: Path) -> Tuple[str, str]:
+    rest = qdir.name[len(QUARANTINE_PREFIX):]
+    return rest[:37], rest[38:]
+
+
+def _staging_path(revisions_dir: Path, revision_id: str, suffix: str) -> Path:
+    return revisions_dir / (STAGING_PREFIX + revision_id + '-' + suffix)
+
+
+def _old_path(revisions_dir: Path, revision_id: str, suffix: str) -> Path:
+    return revisions_dir / (OLD_PREFIX + revision_id + '-' + suffix)
+
+
+def _read_if_exists(path: Path) -> Optional[bytes]:
+    try:
+        with open(str(path), 'rb') as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _trash_remove(revisions_dir: Path, path: Path) -> Path:
+    """Rename *path* out of its live name; the trash tree is removed next."""
+    trash = revisions_dir / (TRASH_PREFIX + os.urandom(8).hex())
+    os.rename(str(path), str(trash))
+    _fsync_dir(revisions_dir)
+    return trash
+
+
+def _discard_and_remove(revisions_dir: Path, paths: List[Path]) -> None:
+    """Trash-rename then delete each existing path.
+
+    A crash during the deletions leaves only ``.backfill-trash-*`` trees,
+    which recovery removes unconditionally (any operation reaching this
+    point has already been verified or rolled back).
+    """
+    trashes = []
+    for path in paths:
+        if os.path.lexists(str(path)):
+            trashes.append(_trash_remove(revisions_dir, path))
+    for trash in trashes:
+        try:
+            shutil.rmtree(str(trash))
+        except OSError as error:
+            raise BackfillError(
+                f'leftover backfill trash {trash} could not be removed ({error}); '
+                f'the next --apply run removes it') from error
+    if trashes:
+        _fsync_dir(revisions_dir)
+
+
+# --------------------------------------------------------------------------
+# atomic directory swap (renameat2 exchange, with two-rename fallback)
+
+
+_RENAMEAT2_NR = {'x86_64': 316, 'amd64': 316, 'aarch64': 276, 'arm64': 276}
+_EXCHANGE_CACHE: Dict[str, bool] = {}
+
+
+def _exchange_dirs(first: Path, second: Path) -> bool:
+    """Atomically exchange two directories via renameat2(RENAME_EXCHANGE)."""
+    import platform
+    number = _RENAMEAT2_NR.get(platform.machine())
+    if number is None:
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        result = libc.syscall(number, ctypes.c_int(-100),
+                              ctypes.c_char_p(os.fsencode(str(first))),
+                              ctypes.c_int(-100),
+                              ctypes.c_char_p(os.fsencode(str(second))),
+                              ctypes.c_uint(2))  # RENAME_EXCHANGE
+        return result == 0
+    except Exception:  # noqa: BLE001 - any failure means: use the fallback
+        return False
+
+
+def _probe_exchange(revisions_dir: Path) -> bool:
+    """Whether this filesystem supports atomic directory exchange (cached)."""
+    key = str(revisions_dir)
+    if key not in _EXCHANGE_CACHE:
+        supported = False
+        first = revisions_dir / ('.backfill-probe-a-' + os.urandom(8).hex())
+        second = revisions_dir / ('.backfill-probe-b-' + os.urandom(8).hex())
+        try:
+            first.mkdir()
+            second.mkdir()
+            (first / 'marker').write_bytes(b'a')
+            (second / 'marker').write_bytes(b'b')
+            supported = _exchange_dirs(first, second)
+        except OSError:
+            supported = False
+        finally:
+            shutil.rmtree(str(first), ignore_errors=True)
+            shutil.rmtree(str(second), ignore_errors=True)
+        _EXCHANGE_CACHE[key] = supported
+    return _EXCHANGE_CACHE[key]
+
+
+def _swap_in(rev_dir: Path, staging: Path, old: Path) -> str:
+    """Put *staging* live in place of *rev_dir*; return the mode used.
+
+    Exchange mode keeps the old content at *staging*; rename mode keeps it
+    at *old*. Readers see either the old or the new revision, except for
+    the brief missing-directory gap of the rename fallback.
+    """
+    revisions_dir = rev_dir.parent
+    if _probe_exchange(revisions_dir) and _exchange_dirs(rev_dir, staging):
+        _fsync_dir(revisions_dir)
+        return 'exchange'
+    os.rename(str(rev_dir), str(old))
+    _fsync_dir(revisions_dir)
+    try:
+        os.rename(str(staging), str(rev_dir))
+    except BaseException:
+        os.rename(str(old), str(rev_dir))
+        raise
+    _fsync_dir(revisions_dir)
+    return 'rename'
+
+
+def _swap_back(rev_dir: Path, staging: Path, old: Path, mode: str) -> None:
+    """Undo :func:`_swap_in` (same mode), restoring the old content live."""
+    revisions_dir = rev_dir.parent
+    if mode == 'exchange':
+        if not _exchange_dirs(rev_dir, staging):
+            raise BackfillError(
+                f'atomic swap-back of {rev_dir} failed; old content is at {staging}')
+    else:
+        os.rename(str(rev_dir), str(staging))
+        try:
+            os.rename(str(old), str(rev_dir))
+        except BaseException:
+            os.rename(str(staging), str(rev_dir))
+            raise
+    _fsync_dir(revisions_dir)
+
+
+def _link_or_copy(src: Path, dst: Path, entry: Optional[dict], *, mode: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if mode == 'link':
+        try:
+            os.link(str(src), str(dst))
+            return
+        except OSError:
+            pass  # fall through to the verified copy
+    digest = hashlib.sha256()
+    total = 0
+    fd = os.open(str(src), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        out_fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(out_fd, 'wb') as out:
+            while True:
+                chunk = os.read(fd, CHUNK)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+    finally:
+        os.close(fd)
+    if entry is not None and ('sha256:' + digest.hexdigest() != entry['sha256']
+                              or total != entry['byte_size']):
+        dst.unlink(missing_ok=True)
+        raise BackfillError(
+            f'staging copy bytes mismatch for {src} '
+            f'(manifest {entry["sha256"][:19]}…/{entry["byte_size"]}B); nothing was committed')
+
+
+def _build_staging(revisions_dir: Path, reference_id: str, revision_id: str,
+                   suffix: str, header_raw: bytes,
+                   placements: List[Tuple[str, Path, Optional[dict], str]],
+                   expected_physical) -> Path:
+    """Create the staging revision directory and verify its roster locally."""
+    staging = _staging_path(revisions_dir, revision_id, suffix)
+    staging.mkdir(parents=False)
+    _fsync_dir(revisions_dir)
+    for rel, src, entry, mode in placements:
+        _link_or_copy(src, staging.joinpath(*_parts_or_error(rel)), entry, mode=mode)
+    _write_file_exclusive(staging / 'revision.json', header_raw)
+    _fsync_tree_dirs(staging)
+    _fsync_dir(staging)
+    found = set()
+    for current, _dirs, files in os.walk(str(staging)):
+        for name in files:
+            rel = (Path(current) / name).relative_to(staging).as_posix()
+            if rel != 'revision.json':
+                found.add(rel)
+    if found != set(expected_physical):
+        raise BackfillError(
+            f'staging roster mismatch for {reference_id}/{revision_id}: '
+            f'{sorted(found)} != expected {sorted(expected_physical)}')
+    record = _load_json(staging / 'revision.json', what='staging header')
+    if (record.get('shared_reference_id') != reference_id
+            or record.get('shared_reference_revision_id') != revision_id):
+        raise BackfillError(f'staging header identity mismatch: {staging}')
+    return staging
+
+
 # --------------------------------------------------------------------------
 # quarantine / recovery
 
@@ -407,17 +685,29 @@ def _quarantine_meta(qdir: Path) -> dict:
 
 def _new_quarantine(root: Path, reference_id: str, revision_id: str, op: str,
                     files: List[str], header_raw: bytes) -> Path:
+    """Create a quarantine, meta first.
+
+    The meta is written (and fsynced) under a temporary name in
+    ``revisions/`` before the quarantine directory exists, then renamed in
+    atomically — so a crash can leave at most: a meta tmp file with no
+    quarantine (cleaned by recovery), or a quarantine holding only the
+    backup header (recovered from the backup/live headers). The directory
+    entry itself is fsynced right after mkdir.
+    """
     revisions_dir = root / 'shared' / 'spec' / reference_id / 'revisions'
     suffix = os.urandom(8).hex()
-    qdir = revisions_dir / (QUARANTINE_PREFIX + revision_id + '-' + suffix)
-    qdir.mkdir(parents=False)
-    _write_file_exclusive(qdir / HEADER_BAK_NAME, header_raw)
     meta = {'reference_id': reference_id, 'revision_id': revision_id, 'op': op,
             'files': sorted(files)}
-    tmp = qdir / (META_NAME + '.tmp-' + os.urandom(4).hex())
-    _write_file_exclusive(tmp, (json.dumps(meta, sort_keys=True) + '\n').encode())
-    os.replace(str(tmp), str(qdir / META_NAME))
+    meta_tmp = revisions_dir / (META_TMP_PREFIX + suffix + '.tmp')
+    _write_file_exclusive(meta_tmp, (json.dumps(meta, sort_keys=True) + '\n').encode())
+    _fsync_dir(revisions_dir)
+    qdir = revisions_dir / (QUARANTINE_PREFIX + revision_id + '-' + suffix)
+    qdir.mkdir(parents=False)
+    _fsync_dir(revisions_dir)
+    _write_file_exclusive(qdir / HEADER_BAK_NAME, header_raw)
+    os.rename(str(meta_tmp), str(qdir / META_NAME))
     _fsync_dir(qdir)
+    _fsync_dir(revisions_dir)
     return qdir
 
 
@@ -457,34 +747,202 @@ def _rollback_quarantine(root: Path, reference_id: str, qdir: Path, meta: dict) 
             f'rollback of {reference_id}/{revision_id} does not verify: {error}') from error
 
 
-def _recover_reference(root: Path, reference_id: str) -> List[str]:
-    """Resolve dangling quarantines before planning. Returns action strings."""
-    actions: List[str] = []
-    for qdir in _find_quarantines(root, reference_id):
-        meta = _quarantine_meta(qdir)
+def _legacy_file_list(qdir: Path) -> List[str]:
+    """Files actually present under a legacy quarantine ``files/`` tree."""
+    files_dir = qdir / 'files'
+    found = []
+    if files_dir.is_dir() and not files_dir.is_symlink():
+        for current, _dirs, files in os.walk(str(files_dir)):
+            for name in files:
+                rel = (Path(current) / name).relative_to(files_dir).as_posix()
+                _parts_or_error(rel)  # refuse unsafe legacy entries loudly
+                found.append(rel)
+    return sorted(found)
+
+
+def _rollback_swap(root: Path, reference_id: str, revision_id: str, bak: bytes,
+                   siblings: List[Path]) -> Optional[Path]:
+    """Restore the sibling holding the backup header live; verify by reader.
+
+    Returns a displaced-content path to discard, or None.
+    """
+    revisions_dir = root / 'shared' / 'spec' / reference_id / 'revisions'
+    rev_dir = revisions_dir / revision_id
+    holder = next((p for p in siblings
+                   if os.path.lexists(str(p))
+                   and _read_if_exists(p / 'revision.json') == bak), None)
+    if holder is None:
+        raise BackfillError(
+            f'cannot roll back {reference_id}/{revision_id}: no staging/old '
+            f'directory holds the backup header among {siblings}')
+    displaced = None
+    if os.path.lexists(str(rev_dir)):
+        if _exchange_dirs(rev_dir, holder):
+            displaced = holder  # now holds the displaced new content
+        else:
+            displaced = revisions_dir / (SWAP_PREFIX + os.urandom(8).hex())
+            os.rename(str(rev_dir), str(displaced))
+            try:
+                os.rename(str(holder), str(rev_dir))
+            except BaseException:
+                os.rename(str(displaced), str(rev_dir))
+                raise
+    else:
+        os.rename(str(holder), str(rev_dir))
+    _fsync_dir(revisions_dir)
+    try:
+        storage.read_revision(root, reference_id, revision_id)
+    except StorageError as error:
+        raise BackfillError(
+            f'rollback of {reference_id}/{revision_id} does not verify: {error}') from error
+    return displaced
+
+
+def _recover_one(root: Path, reference_id: str, qdir: Path) -> str:
+    """Resolve one quarantine, meta present or not. Returns an action string."""
+    revision_id, suffix = _quarantine_parts(qdir)
+    revisions_dir = qdir.parent
+    rev_dir = revisions_dir / revision_id
+    staging = _staging_path(revisions_dir, revision_id, suffix)
+    old = _old_path(revisions_dir, revision_id, suffix)
+    siblings = [p for p in (old, staging) if os.path.lexists(str(p))]
+    meta = None
+    if os.path.lexists(str(qdir / META_NAME)):
+        meta = _quarantine_meta(qdir)  # present-but-malformed stays a loud error
         if meta['reference_id'] != reference_id:
             raise BackfillError(f'quarantine meta reference mismatch: {qdir}')
-        revision_id = meta['revision_id']
-        rev_dir = root / 'shared' / 'spec' / reference_id / 'revisions' / revision_id
-        with open(str(qdir / HEADER_BAK_NAME), 'rb') as handle:
-            bak = handle.read()
-        header_path = rev_dir / 'revision.json'
-        current = header_path.read_bytes() if os.path.lexists(str(header_path)) else None
-        if current == bak:
+        if meta['revision_id'] != revision_id:
+            raise BackfillError(f'quarantine meta revision mismatch: {qdir}')
+    op = meta['op'] if meta else 'convert'
+    bak = _read_if_exists(qdir / HEADER_BAK_NAME)
+    current = _read_if_exists(rev_dir / 'revision.json')
+    legacy_files = _legacy_file_list(qdir)
+    discard = siblings + [qdir]
+
+    def finish(action: str, extra: Optional[Path] = None) -> str:
+        _discard_and_remove(revisions_dir,
+                            discard + ([extra] if extra is not None else []))
+        return action
+
+    if not os.path.lexists(str(rev_dir)):
+        # Crash between the two swap renames (or before any rename with the
+        # live directory otherwise lost): put a complete sibling back.
+        holder = next((p for p in (old, staging) if os.path.lexists(str(p))), None)
+        if holder is None:
+            raise BackfillError(
+                f'revision {reference_id}/{revision_id} is missing and no '
+                f'staging/old directory remains to restore it from; '
+                f'quarantine kept at {qdir} for manual recovery')
+        os.rename(str(holder), str(rev_dir))
+        _fsync_dir(revisions_dir)
+        try:
+            storage.read_revision(root, reference_id, revision_id)
+        except StorageError as error:
+            raise BackfillError(
+                f'restored {reference_id}/{revision_id} from {holder} but it '
+                f'does not verify ({error}); quarantine kept at {qdir}') from error
+        remaining = [p for p in discard if p != holder]
+        _discard_and_remove(revisions_dir, remaining)
+        return (f'recovered {revision_id}: restored missing revision directory '
+                f'from interrupted {op}')
+    if bak is not None and current == bak:
+        # Swap never happened (or a legacy header was never swapped): the
+        # live revision is the original; only legacy in-place moves and a
+        # legacy restore's materialized files need undoing.
+        if legacy_files:
+            legacy_meta = meta or {'reference_id': reference_id,
+                                   'revision_id': revision_id, 'op': 'convert',
+                                   'files': legacy_files}
+            _rollback_quarantine(root, reference_id, qdir, legacy_meta)
+        elif meta is not None and meta['op'] == 'restore' and not siblings:
             _rollback_quarantine(root, reference_id, qdir, meta)
-            shutil.rmtree(str(qdir))
-            actions.append(f'recovered {revision_id}: rolled back interrupted {meta["op"]}')
+        return finish(f'recovered {revision_id}: rolled back interrupted {op}')
+    try:
+        storage.read_revision(root, reference_id, revision_id)
+    except StorageError:
+        # The swapped-in revision does not verify: roll back, then stop.
+        if bak is not None and siblings:
+            displaced = _rollback_swap(root, reference_id, revision_id, bak, siblings)
+            _discard_and_remove(
+                revisions_dir,
+                discard + ([displaced] if displaced is not None else []))
+        elif legacy_files or (meta is not None and meta['op'] == 'restore'):
+            legacy_meta = meta or {'reference_id': reference_id,
+                                   'revision_id': revision_id, 'op': 'convert',
+                                   'files': legacy_files}
+            _rollback_quarantine(root, reference_id, qdir, legacy_meta)
+            _discard_and_remove(revisions_dir, discard)
         else:
-            try:
-                storage.read_revision(root, reference_id, revision_id)
-            except StorageError:
-                _rollback_quarantine(root, reference_id, qdir, meta)
-                shutil.rmtree(str(qdir))
-                raise BackfillError(
-                    f'recovered {reference_id}/{revision_id} by rollback after its '
-                    f'interrupted {meta["op"]} failed verification; rerun to retry')
-            shutil.rmtree(str(qdir))
-            actions.append(f'recovered {revision_id}: completed interrupted {meta["op"]}')
+            raise BackfillError(
+                f'interrupted {op} of {reference_id}/{revision_id} does not '
+                f'verify and no rollback material remains; quarantine kept '
+                f'at {qdir} for manual recovery')
+        raise BackfillError(
+            f'recovered {reference_id}/{revision_id} by rollback after its '
+            f'interrupted {op} failed verification; rerun to retry')
+    if bak is None and meta is None:
+        action = f'recovered {revision_id}: cleaned leftover quarantine'
+    else:
+        action = f'recovered {revision_id}: completed interrupted {op}'
+    return finish(action)
+
+
+def _recover_reference(root: Path, reference_id: str) -> List[str]:
+    """Resolve dangling quarantines before planning. Returns action strings.
+
+    Handles quarantines with no ``meta.json`` (crash right after mkdir, or
+    an interrupted cleanup that deleted it first): the state is decided
+    from the backup header vs live header and the directories present.
+    """
+    actions: List[str] = []
+    revisions_dir = root / 'shared' / 'spec' / reference_id / 'revisions'
+    if not revisions_dir.is_dir():
+        return actions
+    # Post-decision trash from an interrupted cleanup: safe to delete.
+    for name in sorted(os.listdir(str(revisions_dir))):
+        if name.startswith(TRASH_PREFIX):
+            path = revisions_dir / name
+            if path.is_symlink() or not path.is_dir():
+                raise BackfillError(f'backfill trash entry is not a directory: {path}')
+            _discard_and_remove(revisions_dir, [path])
+            actions.append(f'recovered: removed leftover trash {name}')
+        elif name.startswith(META_TMP_PREFIX) and name.endswith('.tmp'):
+            path = revisions_dir / name
+            if not path.is_file() or path.is_symlink():
+                raise BackfillError(f'backfill meta tmp entry is not a file: {path}')
+            path.unlink()
+            actions.append(f'recovered: removed orphan meta tmp {name}')
+    for qdir in _find_quarantines(root, reference_id):
+        actions.append(_recover_one(root, reference_id, qdir))
+    # Orphan staging/old/swap fragments whose quarantine is already gone.
+    for name in sorted(os.listdir(str(revisions_dir))):
+        match = STAGING_RE.match(name) or OLD_RE.match(name)
+        if match:
+            frag = revisions_dir / name
+            if frag.is_symlink() or not frag.is_dir():
+                raise BackfillError(f'backfill fragment is not a directory: {frag}')
+            revision_id = match.group(1)
+            rev_dir = revisions_dir / revision_id
+            if not os.path.lexists(str(rev_dir)):
+                os.rename(str(frag), str(rev_dir))
+                _fsync_dir(revisions_dir)
+                try:
+                    storage.read_revision(root, reference_id, revision_id)
+                except StorageError as error:
+                    raise BackfillError(
+                        f'restored {reference_id}/{revision_id} from orphan '
+                        f'{frag} but it does not verify: {error}') from error
+                actions.append(f'recovered {revision_id}: restored from orphan {name}')
+            else:
+                _discard_and_remove(revisions_dir, [frag])
+                actions.append(f'recovered {revision_id}: removed orphan {name}')
+        elif name.startswith(SWAP_PREFIX):
+            frag = revisions_dir / name
+            if frag.is_symlink() or not frag.is_dir():
+                raise BackfillError(f'backfill swap fragment is not a directory: {frag}')
+            _discard_and_remove(revisions_dir, [frag])
+            actions.append(f'recovered: removed orphan swap fragment {name}')
+    _fsync_dir(revisions_dir)
     return actions
 
 
@@ -512,10 +970,41 @@ def _verify_with_reader(root: Path, row: RevPlan) -> None:
         raise BackfillError('reader verification: manifest changed during conversion')
 
 
+def _verify_revision_ids(root: Path, reference_id: str, revision_ids: List[str],
+                         *, context_revision: str) -> None:
+    """End-to-end reader check of consumers (and the latest revision)."""
+    for rid in revision_ids:
+        try:
+            storage.read_revision(root, reference_id, rid)
+        except StorageError as error:
+            raise BackfillError(
+                f'consumer verification failed for {reference_id}/{rid} after '
+                f'converting {reference_id}/{context_revision}: {error}') from error
+
+
+def _rollback_staged(root: Path, row: RevPlan, qdir: Path, staging: Path,
+                     old: Path, mode: Optional[str]) -> None:
+    """Undo a staged convert/restore, verify the original, discard staging."""
+    revisions_dir = staging.parent
+    rev_dir = revisions_dir / row.revision_id
+    if mode:
+        _swap_back(rev_dir, staging, old, mode)
+        try:
+            storage.read_revision(root, row.reference_id, row.revision_id)
+        except StorageError as error:
+            raise BackfillError(
+                f'rollback of {row.reference_id}/{row.revision_id} does not '
+                f'verify: {error}') from error
+    _discard_and_remove(revisions_dir,
+                        [p for p in (staging, qdir) if os.path.lexists(str(p))])
+
+
 def _convert_revision(root: Path, row: RevPlan,
-                      cache: Dict[Tuple[str, str, str], Tuple[str, int]]) -> None:
+                      cache: Dict[Tuple[str, str, str], Tuple[str, int]],
+                      consumers: List[str]) -> None:
     reference_id, revision_id = row.reference_id, row.revision_id
-    rev_dir = root / 'shared' / 'spec' / reference_id / 'revisions' / revision_id
+    revisions_dir = root / 'shared' / 'spec' / reference_id / 'revisions'
+    rev_dir = revisions_dir / revision_id
     # 1. Pre-verify every physical source against the manifest; touch nothing yet.
     for path in sorted(row.entries):
         phys = row.plan_sources.get(path, (revision_id, path))
@@ -529,42 +1018,47 @@ def _convert_revision(root: Path, row: RevPlan,
     header_raw = (rev_dir / 'revision.json').read_bytes()
     qdir = _new_quarantine(root, reference_id, revision_id, 'convert',
                            sorted(row.new_stored), header_raw)
-    files_dir = qdir / 'files'
+    _rid, suffix = _quarantine_parts(qdir)
+    staging = _staging_path(revisions_dir, revision_id, suffix)
+    old = _old_path(revisions_dir, revision_id, suffix)
+    mode: Optional[str] = None
     try:
-        # 2. Quarantine (move, never delete) the duplicate local copies.
-        for rel in sorted(row.new_stored):
-            src = _existing_file(rev_dir, rel)
-            dst = files_dir.joinpath(*_parts_or_error(rel))
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(str(src), str(dst))
-        _fsync_tree_dirs(rev_dir)
-        _fsync_tree_dirs(qdir)
-        # 3. Swap in the schema-2 header.
+        # 2. Build the converted revision beside the untouched live one:
+        #    kept physical files linked/copied in, schema-2 header written.
         record = dict(row.record)
         record['schema_version'] = 2
         record['stored_in'] = {p: {'revision_id': phys[0], 'source_path': phys[1]}
                                for p, phys in sorted(row.plan_sources.items())}
         record['physical_file_count'] = row.after_files
         record['physical_byte_size'] = row.after_bytes
-        _swap_header(rev_dir, _header_bytes(record), qdir)
-        # 4. Deployed-reader verification; quarantine is deleted only after it.
+        kept = [p for p in sorted(row.entries) if p not in row.plan_sources]
+        _build_staging(revisions_dir, reference_id, revision_id, suffix,
+                       _header_bytes(record),
+                       [(rel, rev_dir.joinpath(*_parts_or_error(rel)),
+                         row.entries[rel], 'link') for rel in kept],
+                       kept)
+        # 3. Swap directories (atomic exchange where supported).
+        mode = _swap_in(rev_dir, staging, old)
+        # 4. End-to-end reader verification: this revision, every revision
+        #    already referencing it, and the latest. Any failure rolls back
+        #    while the old directory is still intact.
         _verify_with_reader(root, row)
+        _verify_revision_ids(root, reference_id, consumers,
+                             context_revision=revision_id)
     except BaseException as error:
         try:
-            meta = _quarantine_meta(qdir)
-            _rollback_quarantine(root, reference_id, qdir, meta)
-            shutil.rmtree(str(qdir), ignore_errors=True)
-        except Exception as rollback_error:  # keep the quarantine for manual recovery
+            _rollback_staged(root, row, qdir, staging, old, mode)
+        except Exception as rollback_error:  # keep fragments for next-run recovery
             raise BackfillError(
                 f'conversion of {reference_id}/{revision_id} failed ({error}) and '
-                f'rollback also failed ({rollback_error}); quarantine kept at {qdir}'
+                f'rollback also failed ({rollback_error}); quarantine kept at '
+                f'{qdir} (staging {staging}, old {old})'
             ) from error
         if isinstance(error, BackfillError):
             raise error
         raise BackfillError(f'conversion of {reference_id}/{revision_id} failed: {error}') from error
-    shutil.rmtree(str(qdir))
-    revisions_dir = rev_dir.parent
-    _fsync_dir(revisions_dir)
+    _discard_and_remove(revisions_dir,
+                        [p for p in (old, staging, qdir) if os.path.lexists(str(p))])
 
 
 # --------------------------------------------------------------------------
@@ -590,72 +1084,55 @@ def _restore_plan(root: Path, reference_id: str, revision_id: str) -> Tuple[RevP
 
 def _restore_revision(root: Path, row: RevPlan, sources: Dict[str, PhysSrc]) -> None:
     reference_id, revision_id = row.reference_id, row.revision_id
-    rev_dir = root / 'shared' / 'spec' / reference_id / 'revisions' / revision_id
+    revisions_dir = root / 'shared' / 'spec' / reference_id / 'revisions'
+    rev_dir = revisions_dir / revision_id
     header_raw = (rev_dir / 'revision.json').read_bytes()
+    # Targets must be absent (they are stored, not physical) before any write.
+    for rel in sorted(sources):
+        _refuse_symlink_prefix(rev_dir, rel)
+        if os.path.lexists(str(rev_dir.joinpath(*_parts_or_error(rel)))):
+            raise BackfillError(f'restore target already exists: {rev_dir / rel}')
     qdir = _new_quarantine(root, reference_id, revision_id, 'restore',
                            sorted(sources), header_raw)
+    _rid, suffix = _quarantine_parts(qdir)
+    staging = _staging_path(revisions_dir, revision_id, suffix)
+    old = _old_path(revisions_dir, revision_id, suffix)
+    mode: Optional[str] = None
     try:
-        # Targets must be absent (they are stored, not physical) before any write.
-        for rel in sorted(sources):
-            _refuse_symlink_prefix(rev_dir, rel)
-            if os.path.lexists(str(rev_dir.joinpath(*_parts_or_error(rel)))):
-                raise BackfillError(f'restore target already exists: {rev_dir / rel}')
-        # Materialize provider bytes, hashing while copying.
-        for rel in sorted(sources):
-            phys = sources[rel]
-            provider = _existing_file(
-                root / 'shared' / 'spec' / reference_id / 'revisions' / phys[0], phys[1])
-            tmp = qdir / ('materialize-' + os.urandom(8).hex())
-            digest = hashlib.sha256()
-            total = 0
-            fd = os.open(str(provider), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-            try:
-                out_fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-                with os.fdopen(out_fd, 'wb') as out:
-                    while True:
-                        chunk = os.read(fd, CHUNK)
-                        if not chunk:
-                            break
-                        digest.update(chunk)
-                        total += len(chunk)
-                        out.write(chunk)
-                    out.flush()
-                    os.fsync(out.fileno())
-            finally:
-                os.close(fd)
-            want = row.entries[rel]
-            if 'sha256:' + digest.hexdigest() != want['sha256'] or total != want['byte_size']:
-                tmp.unlink(missing_ok=True)
-                raise BackfillError(
-                    f'provider bytes mismatch for {reference_id}/{revision_id}/{rel} '
-                    f'(provider {phys[0]}/{phys[1]}); nothing was committed')
-            dst = rev_dir.joinpath(*_parts_or_error(rel))
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(str(tmp), str(dst))
-        _fsync_tree_dirs(rev_dir)
-        # Swap in the schema-1 header (no stored_in), then verify with the reader.
+        # Build the full copy in staging: kept files linked/copied,
+        # provider bytes materialized with hash verification.
         record = dict(row.record)
         record['schema_version'] = 1
         record.pop('stored_in', None)
         record['physical_file_count'] = len(row.entries)
         record['physical_byte_size'] = sum(r['byte_size'] for r in row.entries.values())
-        _swap_header(rev_dir, _header_bytes(record), qdir)
+        placements: List[Tuple[str, Path, Optional[dict], str]] = []
+        for rel in sorted(row.entries):
+            if rel in sources:
+                phys = sources[rel]
+                provider = _existing_file(revisions_dir / phys[0], phys[1])
+                placements.append((rel, provider, row.entries[rel], 'copy'))
+            else:
+                placements.append((rel, rev_dir.joinpath(*_parts_or_error(rel)),
+                                   row.entries[rel], 'link'))
+        _build_staging(revisions_dir, reference_id, revision_id, suffix,
+                       _header_bytes(record), placements, sorted(row.entries))
+        mode = _swap_in(rev_dir, staging, old)
         _verify_with_reader(root, row)
     except BaseException as error:
         try:
-            meta = _quarantine_meta(qdir)
-            _rollback_quarantine(root, reference_id, qdir, meta)
-            shutil.rmtree(str(qdir), ignore_errors=True)
-        except Exception as rollback_error:
+            _rollback_staged(root, row, qdir, staging, old, mode)
+        except Exception as rollback_error:  # keep fragments for next-run recovery
             raise BackfillError(
                 f'restore of {reference_id}/{revision_id} failed ({error}) and '
-                f'rollback also failed ({rollback_error}); quarantine kept at {qdir}'
+                f'rollback also failed ({rollback_error}); quarantine kept at '
+                f'{qdir} (staging {staging}, old {old})'
             ) from error
         if isinstance(error, BackfillError):
             raise error
         raise BackfillError(f'restore of {reference_id}/{revision_id} failed: {error}') from error
-    shutil.rmtree(str(qdir))
-    _fsync_dir(rev_dir.parent)
+    _discard_and_remove(revisions_dir,
+                        [p for p in (old, staging, qdir) if os.path.lexists(str(p))])
 
 
 # --------------------------------------------------------------------------
@@ -673,6 +1150,7 @@ def _row_dict(row: RevPlan) -> dict:
         'bytes_after': row.after_bytes,
         'saved_files': row.saved_files,
         'saved_bytes': row.saved_bytes,
+        'kept_protected_files': row.kept_protected,
         'providers': dict(sorted(row.providers.items())),
     }
 
@@ -693,7 +1171,8 @@ def _print_plans(plans: List[RefPlan], mode: str) -> dict:
                   f'{row.status:<14} '
                   f'{str(row.before_files) + "f/" + _human(row.before_bytes):>18} '
                   f'{str(row.after_files) + "f/" + _human(row.after_bytes):>18} '
-                  f'{str(row.saved_files) + "f/" + _human(row.saved_bytes):>18}  {providers}')
+                  f'{str(row.saved_files) + "f/" + _human(row.saved_bytes):>18}  {providers}'
+                  f'{" kept×" + str(row.kept_protected) if row.kept_protected else ""}')
         totals = plan.totals()
         print(f'  total saved {totals["saved_files"]} files / {_human(totals["saved_bytes"])} '
               f'({totals["saved_bytes"]} bytes); convertible={totals["converted"]}')
@@ -729,7 +1208,7 @@ def _run_restore(root: Path, refs: List[str], revision_id: str, apply: bool,
               f'pass --reference', file=sys.stderr)
         return 1
     reference_id = matches[0]
-    pending = _find_quarantines(root, reference_id)
+    pending = _pending_fragments(root, reference_id)
     row, sources = _restore_plan(root, reference_id, revision_id)
     to_materialize = len(sources)
     to_bytes = sum(row.entries[p]['byte_size'] for p in sources)
@@ -759,6 +1238,7 @@ def _run_restore(root: Path, refs: List[str], revision_id: str, apply: bool,
         return 0
     import artifact_admission
     try:
+        print(READER_WINDOW_WARNING, file=sys.stderr)
         with artifact_admission.lock_roots([root]):
             for action in _recover_reference(root, reference_id):
                 print(action)
@@ -783,10 +1263,31 @@ def _run_restore(root: Path, refs: List[str], revision_id: str, apply: bool,
     return 0
 
 
+READER_WINDOW_WARNING = (
+    'note: --apply holds the admission lock against publishers only; '
+    'lock-free readers are not blocked. A reader snapshot spanning the '
+    'atomic directory swap may fail transiently (on filesystems without '
+    'exchange, it may briefly see a missing revision directory); retrying '
+    'the read succeeds. Prefer a maintenance window.')
+
+
+def _consumers_for(root: Path, plan: RefPlan, row: RevPlan) -> List[str]:
+    """Revisions to re-verify end-to-end after converting *row*."""
+    consumers = [rid for rid in plan.consumers.get(row.revision_id, [])
+                 if rid != row.revision_id]
+    latest = plan.latest_revision_id
+    if (latest and latest != row.revision_id and latest not in consumers
+            and os.path.lexists(str(root / 'shared' / 'spec' / plan.reference_id
+                                    / 'revisions' / latest / 'revision.json'))):
+        consumers.append(latest)
+    return consumers
+
+
 def _run_backfill(root: Path, refs: List[str], apply: bool, as_json: bool) -> int:
     if apply:
         import artifact_admission
         try:
+            print(READER_WINDOW_WARNING, file=sys.stderr)
             with artifact_admission.lock_roots([root]):
                 for ref in refs:
                     for action in _recover_reference(root, ref):
@@ -800,7 +1301,8 @@ def _run_backfill(root: Path, refs: List[str], apply: bool, as_json: bool) -> in
                     for row in plan.rows:
                         if row.status != 'convert':
                             continue
-                        _convert_revision(root, row, cache)
+                        _convert_revision(root, row, cache,
+                                          _consumers_for(root, plan, row))
                         done += 1
                         print(f'converted {row.reference_id}/{row.revision_id}: '
                               f'saved {row.saved_files} files / {_human(row.saved_bytes)}')
@@ -823,7 +1325,7 @@ def _run_backfill(root: Path, refs: List[str], apply: bool, as_json: bool) -> in
             print(f'error: stopped: {error}', file=sys.stderr)
             return 1
     # dry-run: read-only planning, no lock
-    pending = [(ref, _find_quarantines(root, ref)) for ref in refs]
+    pending = [(ref, _pending_fragments(root, ref)) for ref in refs]
     pending = [(ref, qs) for ref, qs in pending if qs]
     if pending:
         for ref, qs in pending:
