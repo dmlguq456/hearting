@@ -2919,10 +2919,12 @@ async function request(req) {
   // run with no await between them, so input typed meanwhile cannot slip in
   // as it can between a separate status read and a pane key-send.
   if(req.op==='retire-keys'){
+    if(!running||succeeding)return refused(req,succeeding?'succeeding':'not-running');
     if(typeof req.ref!=='string'||req.ref.length>128)return {ok:false,reason:'peer-ref-unavailable',not_started:true};
     if(retireKeys.has(req.ref))return {ok:true,duplicate:true,sent:0};
     await refreshReadiness();
-    const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode;
+    if(retireKeys.has(req.ref))return {ok:true,duplicate:true,sent:0};
+    const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery;
     if(!safe())return refused(req);
     const keys=Array.isArray(req.keys)?req.keys:[];
     const bytes=[];let valid=keys.length>0;

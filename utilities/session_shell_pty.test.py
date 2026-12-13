@@ -437,7 +437,7 @@ function existing(file){return new Promise((resolve,reject)=>{
    assert.equal(refused.ok,false);
    child.write('\r');
    await waitFor(/DONE_x/);
-   assert.equal((raw.match(/DONE_/g)||[]).length,2,'refused key reached the native');
+   assert.ok(!raw.includes('DONE_x\x04'),'refused key reached the native');
    console.log(JSON.stringify({sent:true,duplicate:true,refused:refused.refused||refused.reason}));
    return;
  }

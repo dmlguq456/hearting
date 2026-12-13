@@ -1241,7 +1241,10 @@ def _retire_first_key_via_host(seat, duty_id, operation, value, epoch):
     stop = {"epoch": "target-changed", "attachment": "foreground-changed",
             "relay": "foreground-unverified", "ended": "target-changed",
             "succeeding": "target-changed",
-            "not-running": "foreground-unverified"}.get(word, "draft-unknown")
+            "not-running": "foreground-unverified",
+            "attachment-changed": "foreground-changed", "state": "target-changed",
+            "form": "shell-editor-open", "settings": "shell-editor-open",
+            "fleet": "shell-editor-open"}.get(word, "draft-unknown")
     return "stop", stop
 
 

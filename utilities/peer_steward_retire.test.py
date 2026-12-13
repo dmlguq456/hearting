@@ -1919,6 +1919,14 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
         self.assertIn("pending=true", line)
         self.assertEqual(world.actions(), [])
 
+    def test_retire_first_key_unknown_send_does_not_fall_back(self):
+        world = _RetireWorld()
+        rc, line, _calls = self.host_retire(world, {"ok": False, "reason": "control-unavailable", "not_started": False})
+        self.assertEqual(rc, 0, line)
+        self.assertIn("reason=exit-send-unknown", line)
+        self.assertIn("pending=true", line)
+        self.assertEqual(world.actions(), [])
+
     def test_retire_first_key_falls_back_when_the_host_has_no_such_op(self):
         # An older host answers unsupported-operation: the pane send carries the key.
         world = _RetireWorld()
