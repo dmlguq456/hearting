@@ -10123,13 +10123,25 @@ def _restore_watch_role(watch_id, arm, *, identity=None):
         return
     # Checked under the grant lock, so a release landing at any point is never undone. A re-arm
     # (the rewake hook's, `steward on`'s) is no new choice: its entry keeps the time it was chosen,
-    # and one lost meanwhile (the entry limit) comes back with its watch's: never newer than a claim since.
+    # and one lost meanwhile (the entry limit) comes back with its watch's. But a re-arm is no new
+    # action either, so it never takes a cell back that another steward claimed since the watch was
+    # armed (a panel takeover, even one already let go): only the grant's own claim record is read,
+    # under the grant lock that serializes every claim (ties go to the claim, as the panel's rule).
     paths, key = _watch_paths(watch_id), peer_message.usable_session_id(agent.get("session_id")) or agent.get("name")
+    armed = arm.get("armed_ts") if isinstance(arm.get("armed_ts"), str) else ""
+
+    def admit():
+        if _watch_ending(paths):
+            return False
+        claim = peer_message.steward_claim(key)
+        if claim and claim.get("holder") != [harness, sid] and str(claim.get("ts") or "") >= armed:
+            return False
+        return [key]
+
     _mark_observed(agent["harness"], agent.get("session_id"), agent.get("name"),
                    from_identity=(sid, harness), pane=agent.get("pane"),
                    target_cwd=agent.get("cwd"), steward_seat=arm.get("steward_seat"),
-                   server=arm.get("server"), admit=lambda: not _watch_ending(paths) and [key],
-                   chosen=arm.get("armed_ts"))
+                   server=arm.get("server"), admit=admit, chosen=arm.get("armed_ts"))
 
 
 def _restore_own_watch_roles(harness, sid):

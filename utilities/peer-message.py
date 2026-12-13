@@ -5955,6 +5955,51 @@ def _steward_grant_lock(wait=10.0):
             os.close(fd)
 
 
+_STEWARD_CLAIMS_MAX = 512
+
+
+def _steward_claims_path():
+    return peer_state_root() / "peer-steward" / "claims.json"
+
+
+def _read_steward_claims():
+    try:
+        with open(_steward_claims_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def steward_claim(key):
+    """The newest claim any steward made on target ``key`` (its marker key): ``{"holder": [harness,
+    session_id], "ts": ...}``, or None. A release takes the entry away but not this record, so
+    "someone claimed it since" survives the claimant letting go. Read under the grant lock."""
+    claim = _read_steward_claims().get(key)
+    return claim if isinstance(claim, dict) else None
+
+
+def _note_steward_claim(key, harness, session_id, ts):
+    """Keep the newest claim time per target, written by every grant (the one place a cell is
+    made) under the grant lock; a tie goes to the later write: the claim, as the panel's same-second rule does."""
+    if key == "-" or not isinstance(ts, str):
+        return
+    claims = _read_steward_claims()
+    old = claims.get(key)
+    if isinstance(old, dict) and isinstance(old.get("ts"), str) and old["ts"] > ts:
+        return
+    claims[key] = {"holder": [harness, session_id], "ts": ts}
+    if len(claims) > _STEWARD_CLAIMS_MAX:
+        for k in sorted(claims, key=lambda k: str((claims[k] or {}).get("ts")))[: len(claims) - _STEWARD_CLAIMS_MAX]:
+            claims.pop(k, None)
+    path = _steward_claims_path()
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(claims, fh, ensure_ascii=False)
+    # destructive-ok: reason=atomic publish of the steward claim record (tmp → final); boundary=<dispatch-state-root>/peer-steward/claims.json
+    os.replace(tmp, path)
+
+
 def _window(pane, server):
     """A window as `peer_address.started_pane_address` qualifies it, nothing guessed: a tmux pane and its socket, else a server."""
     import peer_address, terminal_surface  # noqa: E401
@@ -6154,6 +6199,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             json.dump(data, fh, ensure_ascii=False)
         # destructive-ok: reason=atomic publish of the rewritten steward marker (tmp → final); boundary=<dispatch-state-root>/peer-steward/<harness>/<sid>.json
         os.replace(tmp, path)
+        with contextlib.suppress(OSError):  # best effort: only the revive check reads it
+            _note_steward_claim(key, harness, session_id, chosen_ts)
         if source != "explicit" and not any(previous_entries):  # a new target: the steward chose again
             chose.append(_steward_check("chose_again", harness, session_id, target=(to.get("harness"),
                          to.get("session_id")), target_cwd=target_cwd, repository=data.get("repository")))

@@ -2955,24 +2955,28 @@ class _Takeover:
         self.assertEqual((self.winners(), self.held((harness, a2)), self.told_to((harness, a2))), ({'x': a2}, {'x'}, []))
         self.assertIn((a2, 'x'), self.watching())
 
-    def test_24_a_lost_entrys_rearm_after_the_takeover_comes_back_with_its_watchs_time(self):
-        """(rv-2220 A 🟡1, N6) A's X entry was let go for the 32-entry limit (room again since) while A's watch on X stays
-        open, so B's SAVE finds no claim of A's to take over. A's watcher dies and the rewake re-arms it: X comes back to A
-        with the time A's watch was armed, older than B's claim, so the screen stays B's and nobody is told. Likewise for
-        `steward on`; neither makes a new choice of X."""
+    def lose_x(self):
+        """A's X entry let go for the 32-entry limit (room again since), its watch on X still open."""
         path = f.peer_message.steward_marker_path(*self.A)
         marker = json.loads(path.read_text())
         del marker['targets']['x']
         marker['targets']['y'] = {'harness': self.h, 'session_id': 'y', 'name': 'y', 'kind': 'watch', 'source': 'watch',
                                   'ts': later(-30)}
         path.write_text(json.dumps(marker))
+
+    def test_24_a_lost_entrys_rearm_after_the_takeover_does_not_come_back(self):
+        """(rv-2220 A 🟡1, N6; 12-13) A's X entry was let go for the 32-entry limit (room again since) while A's watch on X stays
+        open, so B's SAVE finds no claim of A's to take over. A's watcher dies and the rewake re-arms it: the re-arm is no
+        new choice, so it does not write X back beside B's claim (the time it would carry is older than B's, and it would
+        show as A's once B lets go: test_71). Likewise for `steward on`."""
+        self.lose_x()
         self.panel(self.B, ('x', True))
         told = list(self.told)
         self.assertEqual((self.winners(), self.held(self.A), self.watching()),
                          ({'x': self.B[1]}, {'y'}, sorted([(self.A[1], 'x'), (self.B[1], 'x')])))
         for again in (self.rearm, self.restore):
             again()
-            self.assertEqual((self.winners(), self.held(self.A), self.ts(self.A), self.told), ({'x': self.B[1]}, {'x', 'y'}, f.TS, told))
+            self.assertEqual((self.winners(), self.held(self.A), self.told), ({'x': self.B[1]}, {'y'}, told))
 
     def test_25_a_follow_its_holder_let_go_of_meanwhile_arms_nothing_beside_the_watch_it_found(self):
         """(rv-2220 A 🟡3) A's second-notice follow finds A's other open watch on X (armed after it looked), and under the grant
@@ -3822,6 +3826,97 @@ class _Takeover:
         lineage = f.fleet_steward.Lineage()
         self.assertEqual((self.ho.chain_end(self.h, 'c0'), [lineage.related(self.h, f'c{70 - d}', 'c70') for d in (1, 64, 65, 70)]),
                          (('c70', 'successor'), [True, True, True, True]))
+
+
+    # -- 12-13 slot revive (r3): the grant keeps each target's newest claim; a re-arm reads only that -----------------
+
+    def test_71_a_taker_letting_go_before_the_rearm_leaves_the_lost_entry_gone(self):
+        """(r1 P1) B took X over and let it go again before A's rearm/`steward on` runs: A's watch was armed before B's claim,
+        and the claim record outlives B's release, so X is nobody's, not A's again."""
+        self.lose_x()
+        self.panel(self.B, ('x', True))
+        self.panel(self.B, ('x', False))
+        self.rearm()
+        self.restore()
+        self.assertEqual((self.winners(), self.held(self.A)), ({}, {'y'}))
+
+    def test_72_a_claim_in_the_same_second_as_the_arm_is_not_older(self):
+        """(r1 P2) B's claim carries the same second as A's armed_ts (and A's own claim): at second resolution the two cannot
+        be told apart, so the tie goes to the claim (test_11's rule) and A's watch does not bring X back."""
+        self.lose_x()
+        with mock.patch.object(self.ps, '_utc_now', return_value=f.TS):
+            self.panel(self.B, ('x', True))
+        self.panel(self.B, ('x', False))
+        self.rearm()
+        self.restore()
+        self.assertEqual((self.winners(), self.held(self.A)), ({}, {'y'}))
+
+    def test_73_a_takeover_landing_just_before_the_revive_grant_is_seen_under_its_lock(self):
+        """(r1 P3) B's claim lands between A's read of its watch and A's grant: the check runs inside the grant's admit, under
+        the lock that serializes B's grant, so the late claim still refuses the cell, though B lets go at once."""
+        self.lose_x()
+        real_grant, done = self.ps.peer_message.grant_steward, []
+
+        def grant(*args, **kwargs):
+            if not done:
+                done.append(True)
+                real_grant(self.B[0], self.B[1], {'harness': self.h, 'session_id': 'x', 'name': 'x', 'pane': self.PANE},
+                           'watch', later(), source='watch', steward_seat=None)
+            return real_grant(*args, **kwargs)
+        with mock.patch.object(self.ps.peer_message, 'grant_steward', side_effect=grant):
+            self.rearm()
+        self.panel(self.B, ('x', False))
+        self.assertEqual((self.winners(), self.held(self.A)), ({}, {'y'}))
+
+    def test_74_a_claim_through_a_reused_watch_counts_though_its_arm_is_older(self):
+        """(r2 W5) B watched X before A did (an arm older than A's) and lost its entry; B checks X in the panel again, which
+        reuses that arm and grants anew. The claim is the grant's, not the arm's: once B lets go, A's rearm brings nothing back."""
+        self.lose_x()
+        self.cli(self.B, '2026-10-26T23:59:00Z')
+        path = f.peer_message.steward_marker_path(*self.B)
+        marker = json.loads(path.read_text())
+        marker['targets'].pop('x', None)
+        path.write_text(json.dumps(marker))
+        arms = len(list(self.ps._watch_entries(self.root)))
+        self.panel(self.B, ('x', True))
+        self.assertEqual(len(list(self.ps._watch_entries(self.root))), arms)   # reused: no arm of B's newer than A's
+        self.panel(self.B, ('x', False))
+        self.rearm()
+        self.restore()
+        self.assertEqual((self.winners(), self.held(self.A)), ({}, {'y'}))
+
+    def test_75_a_wait_claim_with_no_arm_counts_after_the_taker_lets_go(self):
+        """(r2 W1) B's claim on X is a `wait` answer: it writes no watch arm at all. B lets go, A's rearm brings nothing back."""
+        self.lose_x()
+        self.waits(self.B, later(30))
+        self.assertEqual(self.winners(), {'x': self.B[1]})
+        self.panel(self.B, ('x', False))
+        self.rearm()
+        self.restore()
+        self.assertEqual((self.winners(), self.held(self.A)), ({}, {'y'}))
+
+    def test_76_a_lost_entry_without_a_takeover_still_comes_back_and_a_new_act_after_the_takeover_keeps_it(self):
+        """(#2229, test_27) The normal revive: no other steward claimed X, so the rearm writes it back with its watch's time.
+        And once B has taken and let go of X, A's new act on it is A's choice again, and its own rearm after another loss
+        revives it (the newest claim is A's)."""
+        self.lose_x()
+        self.rearm()
+        self.assertEqual((self.winners(), self.held(self.A), self.ts(self.A)), ({'x': self.A[1]}, {'x', 'y'}, f.TS))
+        self.lose_x()
+        self.panel(self.B, ('x', True))
+        self.panel(self.B, ('x', False))
+        self.waits(self.A, later(90))
+        self.assertEqual((self.winners(), self.held(self.A)), ({'x': self.A[1]}, {'x', 'y'}))
+        self.lose_x()
+        self.rearm()
+        self.assertEqual((self.winners(), self.held(self.A)), ({'x': self.A[1]}, {'x', 'y'}))
+
+    def test_77_a_grant_that_is_refused_leaves_no_claim(self):
+        """(r2 🟡4) A grant its admission withdrew writes nothing, so it is no claim that could keep another steward's revive out."""
+        before = f.peer_message.steward_claim('x')
+        result = f.peer_message.grant_steward(*self.B, {'harness': self.h, 'session_id': 'x', 'name': 'x'}, 'watch', later(),
+                                              source='watch', steward_seat=None, admit=lambda: False)
+        self.assertEqual((result['written'], f.peer_message.steward_claim('x')), (False, before))
 
 
 class ClaudeToCodexTakeoverTest(_Takeover, f.GrantFixture):
