@@ -1240,10 +1240,15 @@ def request_refresh(root: Path, cycle_id: Optional[str] = None) -> None:
             code = ("import sys; from pathlib import Path; "
                     "sys.path.insert(0, sys.argv[1]); import artifact_entrance as e; "
                     "e._refresh_requested(Path(sys.argv[2]), int(sys.argv[3]))")
+            # Hearting's own refresh worker is not the triggering worker's process:
+            # spawn it without the attempt tag, so the supervisor's tagged-descendant
+            # scan cannot count it as residue the worker left running.
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ("AGENT_DISPATCH_ATTEMPT_ID", "AGENT_DISPATCH_PARENT_ATTEMPT_ID")}
             end_with_test(subprocess.Popen(
                 [sys.executable, "-c", code, str(Path(__file__).resolve().parent), str(root), str(fd)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                close_fds=True, pass_fds=(fd,), start_new_session=True))
+                close_fds=True, pass_fds=(fd,), start_new_session=True, env=env))
         finally:
             # Do not LOCK_UN: the child inherits this same locked description.
             os.close(fd)

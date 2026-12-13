@@ -80,6 +80,21 @@ class PreSendReadFailureTest(unittest.TestCase):
         self.assertEqual(held["state"], "claimed", "the pending delivery is preserved, not rejected")
         self.assertIsNone(held.get("expiry_reason"))
 
+    def test_a_torn_ledger_elsewhere_only_defers_this_answer(self):
+        # One torn line in another session's ledger makes the common lineage
+        # observation unreadable. That is a failed read, not a proved end: the
+        # pre-send check defers (OSError, the pending record stays current)
+        # instead of refusing the answer as no-longer-current.
+        self.assertTrue(session_notice.notice_is_current(self.record))
+        other = self.f.seat("claude", "other-session")
+        path = __import__("session_tidy")._native_ledger_path(other)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{broken\n", encoding="utf-8")
+        with self.assertRaises(OSError):
+            waits.message_answer_body(self.binding, current=True)
+        self.assertTrue(session_notice.notice_is_current(self.record),
+                        "an unreadable lineage defers; it does not end the answer")
+
     def test_a_proved_end_still_refuses(self):
         # The question itself closed (proved, readable): the answer no longer stands.
         self.assertEqual(waits.close_message(self.signal["harness"], self.signal["session_id"],

@@ -1672,12 +1672,12 @@ def _answer_line(body: str, t) -> str:
 SECRET_ANSWER_LINE = "•••"  # the panel's own one-line form of a secret value (questions.py)
 
 
-def _answered_question_secret(binding) -> bool:
-    """Whether the question this answer belongs to was asked as a secret one.
+def _answered_question_info(binding):
+    """``(secret, head)`` for the question this answer belongs to, from its recorded signal.
 
-    Read from the question's own recorded signal (its ``is_secret``, the same field the panel line
-    and the answer record follow). Anything not plainly ``False`` (the signal gone, unreadable, of
-    another request, or without the field) counts as secret: a doubtful answer is hidden."""
+    ``head`` is that question's short first text for the window line's parenthesis, cut at a
+    fixed width; it is ``None`` exactly when the answer is hidden (secret or not plainly
+    readable as ordinary), so a doubtful question never shows its text either."""
     try:
         import human_wait_state as waits
         path = waits._signal_path(binding)
@@ -1685,10 +1685,23 @@ def _answered_question_secret(binding) -> bool:
         if (not signal or signal.get("id") != binding.get("request_id")
                 or signal.get("harness") != binding.get("harness")
                 or signal.get("session_id") != binding.get("session_id")):
-            return True
-        return signal["detail"]["questions"][0].get("is_secret") is not False
+            return True, None
+        first = signal["detail"]["questions"][0]
+        if first.get("is_secret") is not False:
+            return True, None
+        text = " ".join(str(first.get("question") or (signal.get("detail") or {}).get("title") or "").split())
+        return False, (text[:24].rstrip() + "…" if len(text) > 24 else text) or None
     except Exception:  # noqa: BLE001 -- not readable: hide
-        return True
+        return True, None
+
+
+def _answered_question_secret(binding) -> bool:
+    """Whether the question this answer belongs to was asked as a secret one.
+
+    Read from the question's own recorded signal (its ``is_secret``, the same field the panel line
+    and the answer record follow). Anything not plainly ``False`` (the signal gone, unreadable, of
+    another request, or without the field) counts as secret: a doubtful answer is hidden."""
+    return _answered_question_info(binding)[0]
 
 
 def delivery_holds_secret_answer(batches: list[tuple[Path, list[dict]]]) -> bool:
@@ -1736,8 +1749,13 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
                             return None
                         binding = receipt["answer_binding"]
                         # A secret question's answer never reaches the person's window line.
-                        shown = (SECRET_ANSWER_LINE if _answered_question_secret(binding)
+                        secret = _answered_question_secret(binding)
+                        shown = (SECRET_ANSWER_LINE if secret
                                  else _answer_line(waits.message_answer_body(binding), t))
+                        if not secret:
+                            question_head = _answered_question_info(binding)[1]
+                            if question_head:
+                                shown = f"{shown} ({question_head})"
                         answers.append((ident, t("delivery_line.answered", answer=shown)))
                         continue
                     lines = [work_intent.completion_line(summary, t)

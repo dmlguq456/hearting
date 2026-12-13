@@ -389,7 +389,7 @@ console.log('ok');
  press(b,'\x1b[200~FOREIGN\x1b[201~\r');await tick();
  const photo=words(b);assert(photo.includes('표지 글을 적어')&&photo.includes(labels.sent+' · 내가 보낸 값'),photo);
  assert(!b.typing&&b.focused);assert.equal(answered,1);
- put(b,[...crowd,sent]);assert.equal(b.sent()[0].map(part=>part.text).join(''),labels.sent+' · 내가 보낸 값');
+ put(b,[...crowd,sent]);assert.equal(b.sent()[0].map(part=>part.text).join(''),labels.sent+' · 내가 보낸 값 (표지 글을 적어 주…)');
  close(b);})().catch(e=>{console.error(e);process.exit(1);});
 """)
 

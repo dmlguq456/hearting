@@ -241,8 +241,8 @@ class SessionEndTest(f.GrantFixture):
                                side_effect=lambda *a, **k: (True, set(live), set())), \
              mock.patch.object(codex, 'open_rollout_sessions',
                                side_effect=lambda *a, **k: {'complete': True, 'open': frozenset(live)}), \
-             mock.patch.object(codex, 'exact_rollout_for_session_id',
-                               side_effect=lambda sid, homes=None: '/rollout/%s' % sid), \
+             mock.patch.object(codex, 'rollout_exists_for_session_id',
+                               side_effect=lambda sid, homes=None: True), \
              mock.patch.object(opencode, 'session_visibility', side_effect=lambda *a, **k: {
                  'complete': True, 'visible': frozenset(live), 'earliest_start_ms': 5_000}), \
              mock.patch.object(opencode, 'session_activity', return_value=(4_000, None)), \

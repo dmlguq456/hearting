@@ -871,6 +871,23 @@ class RefusedRecordFreeComposeCliTest(unittest.TestCase):
         path = Path(receipt["route_file"])
         return path.with_name(path.stem + ".outcome.json").is_file()
 
+    @staticmethod
+    def printed_launches(saved):
+        """The saved launches as printed: receipt text out, its slowest-call lines kept."""
+        out = []
+        for launch in saved["launches"]:
+            slim = {key: value for key, value in launch.items() if key != "receipt"}
+            for line in str(launch.get("receipt") or "").splitlines():
+                for key in ("wrapper_start_slowest", "owner_start_slowest"):
+                    if line.startswith(key + "="):
+                        raw = line[len(key) + 1:].strip()
+                        try:
+                            slim[key] = json.loads(raw)
+                        except ValueError:
+                            slim[key] = raw
+            out.append(slim)
+        return out
+
     def compose(self, brief):
         return self.run_cli(
             [sys.executable, str(HERE / "capability-route.py"), "compose", "--start", "--unit", "general/explore",
@@ -892,9 +909,11 @@ class RefusedRecordFreeComposeCliTest(unittest.TestCase):
         self.assertIn("--ephemeral", argv)
         self.assertNotIn("--artifact-root", argv)
         self.assertIn(f"resume_command={first['resume_command']}", line)
-        # the saved receipt is the printed one (compose adds only its own display facts after the save)
+        # the saved receipt is the printed one, bar the launch receipt text the
+        # printed copy drops (its slowest-call lines stay as small fields)
         saved = json.loads(Path(first["receipt_file"]).read_text())["receipt"]
-        self.assertEqual({key: first.get(key) for key in saved}, saved)
+        self.assertEqual({key: first.get(key) for key in saved},
+                         {**saved, "launches": self.printed_launches(saved)})
         self.assertEqual(Path(first["receipt_file"]).parent, self.jobs.parent / "start-receipts")
 
         again, _ = self.run_cli(argv)                 # as printed: no stdin, the brief comes from its file
@@ -921,7 +940,8 @@ class RefusedRecordFreeComposeCliTest(unittest.TestCase):
         self.assertEqual(shlex.split(refused["resume_command"])[2], "start")
         self.assertEqual(refused["required_action"], "resume-later")
         saved = json.loads(Path(refused["receipt_file"]).read_text())["receipt"]
-        self.assertEqual({key: refused.get(key) for key in saved}, saved)
+        self.assertEqual({key: refused.get(key) for key in saved},
+                         {**saved, "launches": self.printed_launches(saved)})
 
 
 if __name__ == "__main__":

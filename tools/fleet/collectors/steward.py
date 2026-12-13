@@ -1121,7 +1121,7 @@ def _process_proof(harness, session_id, observation):
             if not seen["complete"]:
                 return "unknown"
             from . import codex
-            return "ended" if codex.exact_rollout_for_session_id(session_id) else "unknown"
+            return "ended" if codex.rollout_exists_for_session_id(session_id) else "unknown"
         seen = observation.opencode()
         if not seen:
             return "unknown"

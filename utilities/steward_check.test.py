@@ -1602,7 +1602,7 @@ class StewardCheckProcessProofTest(CheckBase):
         for target_module, name, replacement in (
                 (SC, "_session_liveness", REAL_SESSION_LIVENESS),
                 (steward, "end_observation", self.factory),
-                (codex, "exact_rollout_for_session_id", lambda sid, homes=None: "/rollout/%s" % sid),
+                (codex, "rollout_exists_for_session_id", lambda sid, homes=None: True),
                 (opencode, "session_activity", lambda sid: (1_000, None))):
             patch = mock.patch.object(target_module, name, replacement)
             patch.start()

@@ -54,8 +54,8 @@ class OpenOnlyLimitTest(fixture.GrantFixture):
                 mock.patch.object(codex, 'open_rollout_sessions',
                                   side_effect=lambda *a, **k: {'open': frozenset(self.live), 'complete': self.complete}),
                 # The rollout file of a closed Codex session may be gone: nothing proves its end.
-                mock.patch.object(codex, 'exact_rollout_for_session_id',
-                                  side_effect=lambda sid, *a, **k: Path('/fixture/rollout') if sid in self.ended else None),
+                mock.patch.object(codex, 'rollout_exists_for_session_id',
+                                  side_effect=lambda sid, *a, **k: sid in self.ended),
                 mock.patch.object(opencode, 'session_visibility', side_effect=lambda *a, **k: {
                     'complete': self.complete, 'visible': frozenset(self.live), 'earliest_start_ms': 1_000, 'boot_ms': None}),
                 mock.patch.object(opencode, 'session_activity',
