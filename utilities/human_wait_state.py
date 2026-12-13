@@ -2979,10 +2979,13 @@ def _proc_listening_sockets(pid):
                 port = int(port_hex, 16)
             except (ValueError, OverflowError):
                 continue
-            if not address.is_loopback or not port:
+            # Only the two literals a request is pinned to: another loopback
+            # address (127.0.0.2) read as 127.0.0.1 would send the pinned,
+            # authenticated request to a different listener (R3 review).
+            if str(address) not in ("127.0.0.1", "::1") or not port:
                 continue
             target = listeners.setdefault(port, {"hosts": set(), "inodes": set()})
-            target["hosts"].add("127.0.0.1" if address.version == 4 else "::1")
+            target["hosts"].add(str(address))
             target["inodes"].add(fields[9])
     if len(listeners) != 1:
         return None

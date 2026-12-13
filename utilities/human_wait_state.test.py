@@ -1111,6 +1111,35 @@ class _OpenCodeHTTPConsumer:
             raise AssertionError("owned HTTP consumer did not stop")
 
 
+class ListenerLiteralTest(unittest.TestCase):
+    """R3 review: the listener address is the literal a request is pinned to."""
+
+    def listen(self, host):
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(sock.close)
+        try:
+            sock.bind((host, 0))
+        except OSError as exc:
+            self.skipTest(f"cannot bind {host}: {exc}")
+        sock.listen(1)
+        return sock.getsockname()[1]
+
+    def test_another_loopback_address_is_not_read_as_127_0_0_1(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("reads /proc")
+        self.listen("127.0.0.2")
+        self.assertIsNone(state._proc_listening_sockets(os.getpid()))
+
+    def test_127_0_0_1_listener_keeps_its_literal(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("reads /proc")
+        port = self.listen("127.0.0.1")
+        listener = state._proc_listening_sockets(os.getpid())
+        self.assertIsNotNone(listener)
+        self.assertEqual(listener[:2], (port, "127.0.0.1"))
+
+
 class SelectedQuestionActionsTest(unittest.TestCase):
     """Strict isolated tests for selected private detail and one-shot native replies."""
 
