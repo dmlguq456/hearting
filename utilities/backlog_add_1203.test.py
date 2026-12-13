@@ -518,6 +518,88 @@ class AfterReviewTest(Case):
                 self.assertEqual(staged[0].read_bytes(), old)
 
 
+class BlockOpsTest(Case):
+    """close/state/note: one job block at a time, by exact title prefix, under the same
+    lock·.bak·whole-swap write as `add`; bytes outside the block (and the `갱신` stamp) stay."""
+
+    def op(self, *args):
+        return subprocess.run(["sh", str(ROOT / "tools/install/harness.sh"), "run", "backlog", *args],
+                              cwd=self.project, env=env(), capture_output=True, text=True, timeout=120)
+
+    def doc(self, text=DOC):
+        self.file.write_text(text, encoding="utf-8")
+        return text.encode("utf-8")
+
+    def test_close_moves_one_block_to_the_closed_record(self):
+        old = self.doc()
+        done = self.op("close", "Answer goes", "--text", "fixed by #1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        new = self.file.read_bytes()
+        parsed = B.parse(new.decode("utf-8").splitlines())
+        self.assertEqual([job["title"] for _h, job in B.jobs(parsed)],
+                         ["Loose job", "Second answer job", "Board by topic", "Old loose one"])
+        # Every other job's block survives byte for byte (the 11-28 accident shape).
+        for block in ("- Loose job\n  kind: note\n", "- Second answer job\n  note: kept\n",
+                      "- Board by topic\n", "- Old loose one\n"):
+            self.assertIn(block, new.decode("utf-8"))
+        closed = (self.file.parent / "backlog-closed.md").read_text(encoding="utf-8")
+        self.assertIn("## 2026-11-29_sample-a\n", closed)
+        self.assertIn("### 질문에 한 번 답하면 어디로 갔는지 안다\n", closed)
+        self.assertIn("- Answer goes somewhere\n  date: 2026-11-27\n  kind: task\n", closed)
+        self.assertRegex(closed, r"  closed: \d{4}-\d{2}-\d{2} fixed by #1\n")
+        self.assertEqual(self.file.with_name(".backlog.md.bak").read_bytes(), old)
+
+    def test_close_last_job_of_a_topic_removes_its_heading(self):
+        self.doc()
+        done = self.op("close", "Board by topic")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        text = self.file.read_text(encoding="utf-8")
+        self.assertNotIn("### 패널에서 백로그를 주제로 본다", text)
+        self.assertIn("### 질문에 한 번 답하면 어디로 갔는지 안다", text)
+        closed = (self.file.parent / "backlog-closed.md").read_text(encoding="utf-8")
+        self.assertIn("- Board by topic\n", closed)
+
+    def test_state_and_note_numbering(self):
+        self.doc("# Backlog\n갱신 2026-11-26 09:30\n\n## C\n"
+                 "- Stateful job\n  state: discuss\n  note: kept\n"
+                 "- Loose job\n  kind: task\n")
+        done = self.op("state", "Stateful job", "ready", "--note", "next step written down")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        text = self.file.read_text(encoding="utf-8")
+        self.assertIn("- Stateful job\n  state: ready\n  note: kept\n  note2: next step written down\n", text)
+        done = self.op("note", "Loose job", "seen again on 12-13")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        text = self.file.read_text(encoding="utf-8")
+        self.assertIn("- Loose job\n  kind: task\n  note: seen again on 12-13\n", text)
+        done = self.op("note", "Loose job", "and once more")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("  note2: and once more\n", self.file.read_text(encoding="utf-8"))
+        # Field lines of the untouched job are all still there.
+        self.assertEqual(self.file.read_text(encoding="utf-8").count("kind:"), 1)
+
+    def test_no_match_and_ambiguous_prefix_write_nothing(self):
+        old = self.doc()
+        done = self.op("close", "No such job")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.file.read_bytes(), old)
+        self.assertFalse(self.file.with_name(".backlog.md.bak").exists())
+        self.doc("# Backlog\n갱신 2026-11-26 09:30\n\n## C\n- Same prefix one\n  kind: task\n"
+                 "- Same prefix two\n  kind: fix\n")
+        before = self.file.read_bytes()
+        done = self.op("note", "Same prefix", "do not land")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("Same prefix one", done.stderr + done.stdout)
+        self.assertIn("Same prefix two", done.stderr + done.stdout)
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_failed_closed_write_leaves_backlog_untouched(self):
+        old = self.doc()
+        (self.file.parent / "backlog-closed.md").mkdir()
+        done = self.op("close", "Board by topic")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.file.read_bytes(), old)
+
+
 class StartDocumentTest(unittest.TestCase):
     def test_10_the_three_start_documents_carry_the_same_action_line(self):
         lines = {}

@@ -11,6 +11,7 @@ import argparse
 import datetime
 import fcntl
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -199,6 +200,227 @@ def add(args):
     return said + backup_warning, parsed
 
 
+CLOSED_NAME = "backlog-closed.md"
+
+
+def _eol_of(line, fallback="\n"):
+    ending = line[len(line.rstrip("\r\n")):]
+    return ending or fallback
+
+
+def _job_blocks(lines):
+    """``(start, end)`` ranges of jobs: a ``- `` line outside a fence below the first
+    heading, through its indented lines (the counting rule in backlog_items)."""
+    shape = _shape(lines)
+    first = next((i for i, (part, _name) in enumerate(shape) if part in ("h2", "h3")), len(lines))
+    blocks = []
+    for i, raw in enumerate(lines):
+        if i <= first or shape[i][0] != "text" or not raw.startswith("- "):
+            continue
+        end = i + 1
+        while end < len(lines) and lines[end].startswith("  "):
+            end += 1
+        blocks.append((i, end))
+    return blocks
+
+
+def _find_one(lines, prefix, path):
+    """The one job block whose title starts with ``prefix``; nothing is written otherwise."""
+    matches = [(start, end) for start, end in _job_blocks(lines)
+               if lines[start][2:].rstrip("\r\n").startswith(prefix)]
+    if len(matches) == 1:
+        start, end = matches[0]
+        return start, end, lines[start][2:].rstrip("\r\n").strip()
+    if not matches:
+        raise SystemExit(f'backlog: no job title starts with "{prefix}" in {path}; nothing written')
+    shown = "\n".join(f"  - {lines[start][2:].rstrip(chr(13) + chr(10)).strip()}" for start, _end in matches)
+    raise SystemExit(f'backlog: "{prefix}" matches {len(matches)} jobs in {path}; nothing written:\n{shown}')
+
+
+def _headings_of(lines, start):
+    """The ``##`` campaign and ``###`` topic lines above a job (stripped), or None each."""
+    campaign = topic = None
+    for k in range(start - 1, -1, -1):
+        raw = lines[k].rstrip("\r\n")
+        if topic is None and raw.startswith("### "):
+            topic = raw.strip()
+        if raw.startswith("## "):
+            campaign = raw.strip()
+            break
+    return campaign, topic
+
+
+def _note_line(block, text, eol):
+    """The next ``note``/``noteN`` line for a block (a bare ``note:`` counts as note 1)."""
+    numbers = []
+    for raw in block[1:]:
+        matched = re.match(r"  note(\d*):", raw)
+        if matched:
+            numbers.append(int(matched.group(1) or 1))
+    label = "note" if not numbers else f"note{max(numbers) + 1}"
+    return f"  {label}: {text}{eol}"
+
+
+def _refresh_stamp(lines, now):
+    for i, (part, _name) in enumerate(_shape(lines)):
+        if part == "h2":
+            break
+        if part == "text" and B._stamp(lines[i]):
+            lines[i] = lines[i].replace(B._stamp(lines[i])[1], f"{now:%Y-%m-%d %H:%M}", 1)
+            break
+
+
+def _compose_block(old, cold, args, today, now, path, closed_path):
+    """``old`` (and ``cold`` for a close) with one job-block operation applied.
+
+    Returns ``(backlog bytes, closed bytes or None, parsed after, full title)``.
+    Raises SystemExit (nothing written) when the title prefix does not match
+    exactly one job, the job has no ``state:`` line to change, or the result
+    would not be read back as intended. Bytes outside the job block (and the
+    one ``갱신`` stamp) are unchanged.
+    """
+    text = old.decode("utf-8", "surrogateescape")
+    lines = text.splitlines(keepends=True)
+    start, end, title = _find_one(lines, args.title, path)
+    block = lines[start:end]
+    closed_bytes = None
+    if args.command == "close":
+        eol = _eol_of(block[-1]) if block else "\n"
+        closed_line = f"  closed: {today}" + (f" {args.text}" if args.text else "") + eol
+        campaign, topic = _headings_of(lines, start)
+        new_lines = lines[:start] + lines[end:]
+        if topic:
+            heading = next((k for k in range(min(start, len(new_lines)) - 1, -1, -1)
+                            if new_lines[k].rstrip("\r\n").strip() == topic), None)
+            if heading is not None:
+                after = heading + 1
+                while after < len(new_lines) and not new_lines[after].strip():
+                    after += 1
+                if after >= len(new_lines) or not new_lines[after].startswith("- "):
+                    del new_lines[heading:after]
+        lines = new_lines
+        closed_text = cold.decode("utf-8", "surrogateescape") if cold else ""
+        closed_lines = closed_text.splitlines(keepends=True)
+        ceol = _eol_of(closed_lines[-1]) if closed_lines else "\n"
+        last_campaign = last_topic = None
+        for raw in closed_lines:
+            stripped = raw.strip()
+            if stripped.startswith("## "):
+                last_campaign, last_topic = stripped, None
+            elif stripped == "###":
+                last_topic = None
+            elif stripped.startswith("### "):
+                last_topic = stripped
+        want_campaign = campaign or "## Unassigned"
+        want_topic = topic or "###"
+        additions = []
+        if closed_lines:
+            if last_campaign != want_campaign:
+                additions += ["", want_campaign]
+                last_topic = None
+            if want_topic != last_topic:
+                additions += ["", want_topic]
+            additions += [""]
+        else:
+            additions += [want_campaign, "", want_topic, ""]
+        piece = "".join(line + ceol for line in additions)
+        moved = "".join(block)
+        if moved and not moved.endswith("\n"):
+            moved += ceol
+        piece += moved + closed_line
+        closed_bytes = (cold or b"") + (b"\n" if cold and not cold.endswith(b"\n") else b"") \
+            + piece.encode("utf-8", "surrogateescape")
+        closed_after = B.parse(closed_bytes.decode("utf-8", "surrogateescape").splitlines())
+        landed = [job for _heading, job in B.jobs(closed_after) if job["title"].strip() == title]
+        if len(landed) != 1:
+            raise SystemExit(f"backlog: the closed job would not be read in {closed_path}; nothing written")
+    elif args.command == "state":
+        at = next((i for i in range(start + 1, end) if lines[i].rstrip("\r\n").strip().startswith("state:")), None)
+        if at is None:
+            raise SystemExit(f'backlog: "{title}" has no state: line to change; nothing written')
+        eol = _eol_of(lines[at])
+        lines[at] = f"  state: {args.state}" + eol
+        if args.note:
+            lines.insert(end, _note_line(block, args.note, eol))
+    else:  # note
+        lines.insert(end, _note_line(block, args.note, _eol_of(block[-1]) if block else "\n"))
+    _refresh_stamp(lines, now)
+    result = "".join(lines).encode("utf-8", "surrogateescape")
+    after = B.parse(result.decode("utf-8", "surrogateescape").splitlines())
+    totals = B.counts(after)["total"]
+    before_total = B.counts(B.parse(text.splitlines()))["total"]
+    here = B.jobs(after)
+    if args.command == "close":
+        if totals != before_total - 1 or [job for _h, job in here if job["title"].strip() == title]:
+            raise SystemExit("backlog: the job would not leave the open file cleanly; nothing written")
+    elif totals != before_total or len([job for _h, job in here if job["title"].strip() == title]) != 1:
+        raise SystemExit("backlog: the job would not be read where it was kept; nothing written")
+    return result, closed_bytes, after, title
+
+
+def _block_op(args):
+    """close / state / note under the same lock, .bak copies and whole-file swap as ``add``:
+    the closed file is replaced first, so a failed closed write leaves backlog.md untouched."""
+    (root := _root()).mkdir(parents=True, exist_ok=True)
+    path, closed_path = root / NAME, root / CLOSED_NAME
+    backup, closed_backup = root / f".{NAME}.bak", root / f".{CLOSED_NAME}.bak"
+    now = datetime.datetime.now()
+    warning = ""
+    with open(root / f".{NAME}.lock", "a") as lock:
+        _hold(lock)
+        for _try in range(TRIES):
+            old, version = _read(path)
+            cold, cversion = _read(closed_path)
+            result, closed_result, parsed, title = _compose_block(
+                old or b"", cold, args, now.date().isoformat(), now, path, closed_path)
+            mode = version[0] if version is not None else stat.S_IMODE(os.fstat(lock.fileno()).st_mode)
+            closed_mode = cversion[0] if cversion is not None else mode
+            staged = []
+            backups = []
+            try:
+                if old is not None:
+                    tmp = _stage(backup, old, mode)
+                    staged.append(tmp)
+                    backups.append((tmp, backup))
+                if cold is not None:
+                    tmp = _stage(closed_backup, cold, closed_mode)
+                    staged.append(tmp)
+                    backups.append((tmp, closed_backup))
+                closed_tmp = None
+                if closed_result is not None:
+                    closed_tmp = _stage(closed_path, closed_result, closed_mode)
+                    staged.append(closed_tmp)
+                back_tmp = _stage(path, result, mode)
+                staged.append(back_tmp)
+                if _read(path) != (old, version) or _file_version(path) != version \
+                        or _read(closed_path) != (cold, cversion) or _file_version(closed_path) != cversion:
+                    continue
+                if closed_tmp is not None:
+                    os.replace(closed_tmp, closed_path)
+                    staged.remove(closed_tmp)
+                os.replace(back_tmp, path)
+                staged.remove(back_tmp)
+                for tmp, dest in backups:  # Keep each staged recovery copy if its rename fails.
+                    staged.remove(tmp)
+                    try:
+                        os.replace(tmp, dest)
+                    except OSError:
+                        warning += f" Warning: backup {dest} was not updated. Previous contents are in {tmp}."
+                break
+            finally:
+                for tmp in staged:
+                    Path(tmp).unlink(missing_ok=True)
+        else:
+            raise SystemExit(f"backlog: {path} kept changing while this job was put in (is it being edited?); nothing written")
+    if args.command == "close":
+        said = f'Closed "{title}" from {path} into {closed_path}.'
+    elif args.command == "state":
+        said = f'Set "{title}" to state: {args.state} in {path}.'
+    else:
+        said = f'Added a note to "{title}" in {path}.'
+    return said + warning, parsed
+
+
 def _rank(value):
     if B._rank(value.strip()) is None:
         raise argparse.ArgumentTypeError(f"{value!r} is not read as an order (a whole number 1 to 999999, 1 first); nothing written")
@@ -223,7 +445,52 @@ def main(argv=None):
         group = put.add_mutually_exclusive_group()
         group.add_argument(f"--{name}", help=meaning)
         group.add_argument(f"--{name}-file", metavar="PATH", help=f"the {name} text from a file ('-': standard input)")
+    close = sub.add_parser("close", allow_abbrev=False, help="move one job from backlog.md to backlog-closed.md",
+                           epilog="example: hearting run backlog close 'Panel shows the wrong count' --text 'fixed by #1234'")
+    close.add_argument("title", help="the job's exact title prefix (must match exactly one job)")
+    group = close.add_mutually_exclusive_group()
+    group.add_argument("--text", help="the closed: line's decision and evidence")
+    group.add_argument("--text-file", metavar="PATH", help="the closed: text from a file ('-': standard input)")
+    state = sub.add_parser("state", allow_abbrev=False, help="change one job's state: line",
+                           epilog="example: hearting run backlog state 'Panel shows the wrong count' ready --note 'next step written down'")
+    state.add_argument("title", help="the job's exact title prefix (must match exactly one job)")
+    state.add_argument("state", choices=B.STATES)
+    group = state.add_mutually_exclusive_group()
+    group.add_argument("--note", help="one note line to append with the change")
+    group.add_argument("--note-file", metavar="PATH", help="the note text from a file ('-': standard input)")
+    note = sub.add_parser("note", allow_abbrev=False, help="append one note line to one job",
+                          epilog="example: hearting run backlog note 'Panel shows the wrong count' 'still seen on 12-13'")
+    note.add_argument("title", help="the job's exact title prefix (must match exactly one job)")
+    note.add_argument("text", nargs="?", help="the note text, one line (or --note-file)")
+    note.add_argument("--note-file", metavar="PATH", help="the note text from a file ('-': standard input)")
     args = parser.parse_args(argv)
+    if args.command in ("close", "state", "note"):
+        for name in ("text", "note"):
+            file = getattr(args, f"{name}_file", None)
+            try:
+                if file is not None:
+                    setattr(args, name, (sys.stdin.read() if file == "-" else Path(file).read_text(encoding="utf-8")).rstrip("\r\n"))
+            except (OSError, UnicodeDecodeError) as exc:
+                raise SystemExit(f"backlog: cannot read --{name}-file: {exc}; nothing written")
+        if args.command == "note":
+            if (args.text is None) == (args.note_file is None):
+                parser.error("note takes exactly one of the text argument or --note-file")
+            if args.text is not None:
+                args.note = args.text
+        if len(args.title.splitlines()) != 1 or not args.title.strip():
+            parser.error("the title takes one non-empty line")
+        args.title = args.title.strip()
+        for name in ("text", "note"):
+            value = getattr(args, name, None)
+            if value is not None and (len(value.splitlines()) != 1 or not value.strip()):
+                parser.error(f"the {name} takes one non-empty line")
+        try:
+            message, parsed = _block_op(args)
+        except OSError as exc:
+            raise SystemExit(f"backlog: {exc}; nothing written")
+        counts = B.counts(parsed)
+        print(f"{message} Backlog: {counts['topics']} topics · {counts['total']} items.")
+        return 0
     for name in ("source", "note"):
         file = getattr(args, f"{name}_file")
         try:
