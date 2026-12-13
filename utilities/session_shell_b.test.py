@@ -168,11 +168,11 @@ const done={...open,answerable:false,request_state:'applied'};
 const b=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
 b.update([open]);b.enter();b.input(Buffer.from('\r'));await new Promise(setImmediate);
 assert.equal(b.focused,false);assert.deepEqual(b.detail(),[]);
-assert.deepEqual(b.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · a']);
+assert.deepEqual(b.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · a (Which?)']);
 assert.deepEqual(b.references(),[{id:'S4:q',revision:'r'}]);
 b.update([done]);
 assert.deepEqual(b.references(),[{id:'S4:q',revision:'r'}]);assert.deepEqual(b.detail(),[]);
-assert.deepEqual(b.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · a']);
+assert.deepEqual(b.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · a (Which?)']);
 now+=10*60*1000+1000;b.update([done]);
 assert.deepEqual(b.references(),[]);assert.deepEqual(b.detail(),[]);assert.deepEqual(b.sent(),[]);
 // The backend no longer asks for it; were it still sent while unfocused, it stays out.
@@ -222,7 +222,7 @@ for(const edited of [false,true]){
  b.input(Buffer.from('\tsecond\r'));await new Promise(setImmediate);
  assert.deepEqual(sent,[{question_id:'exact',revision:'r',answers:{first:[edited?'first-EDIT':'first'],second:['second']}}]);
  // Rule 5: the one line of the sent answer carries the latest drafts.
- assert.deepEqual(b.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · '+(edited?'first-EDIT':'first')+', second']);
+ assert.deepEqual(b.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · '+(edited?'first-EDIT (First?)':'first (First?)')+', second (Second?)']);
 }
 const sent=[],b=create({changed(){},answer:async x=>{sent.push(x);return {state:'received'};},action(){}});
 b.update([{id:'cleared',revision:'r',answerable:true,questions:[{id:'first',question:'First?'},{id:'second',question:'Second?'}]}]);b.enter();
@@ -259,7 +259,7 @@ b.input(Buffer.from('\r'));assert.equal(sent.length,2);assert.deepEqual(sent[1].
 release({state:'received'});await new Promise(setImmediate);
 // Rule 5: B was sent where the person stood, so focus returns; both are with their session.
 assert.equal(b.focused,false);assert.deepEqual(b.detail(),[]);
-assert.deepEqual(b.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · one','✓ answer sent · two']);
+assert.deepEqual(b.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · one (A)','✓ answer sent · two (B)']);
 now+=10*60*1000+1000;b.update([{...item('A'),answerable:false,request_state:'received'},{...item('B'),answerable:false,request_state:'received'}]);
 assert.deepEqual(b.sent(),[]);
 assert.ok(!JSON.stringify(b.detail()).includes('consumed'));

@@ -499,17 +499,33 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const choice=listed.find(c=>value(c)===v);
       return choice===undefined?undefined:String(typeof choice==='object'?choice.label||choice.value:v);
     };
+    const headOf=(question)=>{
+      const text=String(question&&question.question||'').replace(/\s+/g,' ').trim();
+      return !text?'':text.length>10?text.slice(0,10).trimEnd()+'…':text;
+    };
+    const pair=(answer,question)=>{
+      const head=headOf(question);
+      return head?`${answer} (${head})`:answer;
+    };
     const local=state(item),shown=[];
     if(Array.isArray(item.sent)&&item.sent.length){
+      // The head names the question, so it is written once per question: a
+      // question's values are joined first, then paired with its head.
+      const groups=[];
       for(const v of item.sent.map(String)){
-        const named=(item.questions||[]).filter(q=>!q.secret).map(q=>label(q,v)).find(x=>x!==undefined);
-        shown.push(named??v);
+        const question=(item.questions||[]).filter(q=>!q.secret).find(q=>label(q,v)!==undefined);
+        const named=question?label(question,v):undefined;
+        const text=question&&named!==undefined?named:v;
+        const group=groups.find(g=>g.question===question);
+        if(group)group.values.push(text);else groups.push({question,values:[text]});
       }
+      for(const {question,values} of groups)
+        shown.push(question?pair(values.join(', '),question):values.join(', '));
     }else for(const question of item.questions||[]){
-      for(const v of local.answers[question.id]||[]){
-        if(question.secret){shown.push('•••');continue;}
-        shown.push(label(question,v)??String(v));
-      }
+      const values=local.answers[question.id]||[];
+      if(question.secret){for(const _v of values)shown.push('•••');continue;}
+      if(values.length)
+        shown.push(pair(values.map(v=>label(question,v)??String(v)).join(', '),question));
     }
     const said=shown.join(', ').replace(/\s+/g,' ').trim();
     // This window's own reading keeps it from taking the answer: say so, in the words its messages carry.

@@ -137,6 +137,55 @@ class SupervisorExitedSettlementTest(unittest.TestCase):
             work.kill()
             work.wait()
 
+    def test_heartings_own_entrance_refresher_left_running_is_not_the_workers_residue(self):
+        """A real artifact-entrance refresher spawned from a tagged process, blocked
+        mid-refresh, is Hearting's own cleanup helper -- not a process the worker
+        started -- so it must not make the settled PASS read as still running."""
+        import artifact_entrance as entrance
+        self.jobs.write_text(row(ATT_OWNER, status="done", **{k: v for k, v in self.owner("claude").items()}))
+        receipt = self.receipt(ATT_OWNER)
+        root = Path(self.temp.name) / "artifact-root"
+        root.mkdir()
+        release, started = Path(self.temp.name) / "release", Path(self.temp.name) / "started"
+        injected = ("import time\noriginal = e.refresh\n"
+                    "def slow(root, cycle_id=None):\n"
+                    f"    Path({str(started)!r}).touch()\n"
+                    "    deadline = time.monotonic() + 30\n"
+                    f"    while not Path({str(release)!r}).exists():\n"
+                    "        if time.monotonic() > deadline: raise RuntimeError('fixture deadline')\n"
+                    "        time.sleep(0.01)\n"
+                    "    return original(root, cycle_id=cycle_id)\n"
+                    "e.refresh = slow\n")
+        children = []
+        popen = subprocess.Popen
+
+        def spawn(args, **kwargs):
+            args = list(args)
+            args[2] = args[2].replace("e._refresh_requested(", f"exec({injected!r}); e._refresh_requested(")
+            child = popen(args, **kwargs)
+            children.append(child)
+            return child
+
+        try:
+            with mock.patch.dict(os.environ, {"AGENT_DISPATCH_ATTEMPT_ID": ATT_OWNER}), \
+                    mock.patch.object(entrance, "in_test_process", return_value=False), \
+                    mock.patch.object(entrance.subprocess, "Popen", side_effect=spawn):
+                entrance.request_refresh(root)
+            deadline = time.monotonic() + 5
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(started.exists())
+            self.assertEqual(supervision.settling_after_pass(receipt), [])
+            self.assertNotIn("a process it started is still running", supervision.render_text(receipt))
+        finally:
+            release.touch()
+            for child in children:
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+
     def test_a_real_stop_or_unknown_evidence_keeps_the_attention_notice(self):
         cases = {
             "blocked-owner": ("done", {"failure_class": "blocked", "note": "dead-worker-blocked"}, "quiescent"),
