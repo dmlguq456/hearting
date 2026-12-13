@@ -170,24 +170,53 @@ def _correction_unit(route_id, session, environ):
     return unit_label(stored[5:]) if isinstance(stored, str) and stored.startswith("unit:") else None
 
 
+def _route_labels(route_id, route_file, env):
+    labels = [field_label(route_file)]
+    try:
+        from session_identity import session_label
+        session = session_label(env, default="")
+        labels.append(_correction_unit(route_id, session, env) if session else None)
+    except Exception:
+        pass  # no unit is no label; the field still stands
+    return [label for label in labels if label]
+
+
 def labels_for_session(environ=None, now=None):
     """The labels to put on a ``user-correction`` record from this session; ``[]`` when unsure."""
     env = os.environ if environ is None else environ
     try:
         route = current_route(env, now)
-        if route is None:
-            return []
-        route_id, route_file = route
-        labels = [field_label(route_file)]
-        try:
-            from session_identity import session_label
-            session = session_label(env, default="")
-            labels.append(_correction_unit(route_id, session, env) if session else None)
-        except Exception:
-            pass  # no unit is no label; the field still stands
-        return [label for label in labels if label]
+        return _route_labels(*route, env) if route else []
     except Exception:
         return []
+
+
+def labels_for_route(route_id, environ=None):
+    """The labels of the route a record names as its ground (``route:<id>``), when that route is
+    linked to the record: one this session itself started, in its own ledger. Unlike
+    ``labels_for_session`` it does not need to be the only route; anything else names nothing."""
+    env = os.environ if environ is None else environ
+    try:
+        rc = _chain()
+        anchor = rc.writer_identity(env)
+        lines = rc.read_tail(*anchor, max_bytes=None) if anchor else []
+        line = next((item for item in lines if item.get("route_id") == route_id and not item.get("automatic")
+                     and item.get("capability") != "route-frame"), None)
+        if line is None or not Path(line["route_file"]).is_file():
+            return []
+        return _route_labels(route_id, line["route_file"], env)
+    except Exception:
+        return []
+
+
+def main_session(environ=None):
+    """``session:<harness>:<id>`` of this depth-0 main session, the ground a manual record can name
+    for the user's words in it; None for a worker or an unknown session."""
+    try:
+        anchor = _chain().writer_identity(os.environ if environ is None else environ)
+    except Exception:
+        return None
+    return "session:%s:%s" % anchor if anchor else None
 
 
 def stage_unit_label(jobs, attempt_id, find_row):
