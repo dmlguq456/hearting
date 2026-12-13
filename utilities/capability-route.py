@@ -1929,7 +1929,7 @@ def main():
                     help="choose the tool (and optionally model and effort) once; the route seals it for the owner, "
                          "frame legs or depth-2 workers and every resume/replacement reuses it. TARGET is owner|frame|worker|review, "
                          "e.g. --pin owner=opencode:<provider/model>@<effort> --pin worker=opencode. "
-                         "Top models are accepted for frame only (owner/worker keep the tool and drop the model with a warning)")
+                         "Top models are accepted for frame only (owner/worker/review keep the tool and drop the model with a warning)")
     cp.add_argument("--campaign-key", help="the work stream this route joins, creates, or reopens. "
                     "Defaults check this session's latest route in the same artifact root and the current "
                     "folder's sole active stream, skipping closed campaigns. A folder name or near spelling "
