@@ -1945,6 +1945,7 @@ _EXPECTED_WRITER_CENSUS = {
     ("artifact_producer_cycle_ops.py", "set_campaign_related"): "no-row-effect",
     ("artifact_producer_finalize.py", "_finalize"): "no-row-effect",  # the no-lineage cycle-record write
     ("artifact_producer_finalize.py", "_recover_locked"): "no-row-effect",  # the dropped-record write
+    ("artifact_producer_finalize.py", "_undo_root_moves"): "no-row-effect",  # restores the pre-seal record of a moved root report
     ("artifact_producer_refresh.py", "_refresh_journal_resume"): "no-row-effect",  # pending history; row changes use _commit_sealed
     ("artifact_producer_history.py", "_observe_control_changes"): "no-row-effect",  # observation digests and pending history only
     ("artifact_producer_routes.py", "_bind_cycle_route_locked"): "no-row-effect",  # D-120: `route_bindings[]` is audit-only, never a judgment input
