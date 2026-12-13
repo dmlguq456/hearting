@@ -1,0 +1,1087 @@
+#!/usr/bin/env python3
+"""`hearting show`: hand an HTML page or folder to the person, the same way in every harness.
+
+One preview server per user serves every handed folder on one fixed loopback
+port. Sessions never open a port of their own: they register a folder, and the
+first one that finds the server down starts it again on the same port while it
+holds the state lock, so sessions running at once share one server and one
+port. The port is recorded once in ``~/.config/hearting/show.json``; when
+another account or program holds it, the next free number is recorded and kept
+from then on. When the optional ``laptop`` entry in the same file is reachable
+the folder is also copied there and its file count and sizes compared.
+
+The command prints the links and, per environment, what is known: a browser
+request recorded by the server (the command's own checks are marked and never
+count), files verified on the laptop, or handed over and not yet confirmed.
+``hearting show --status`` answers the same later. This is output only: no
+step waits on it and nothing refuses work because of it. The server starts
+again at the next ``hearting show`` or ``--status``; no boot unit is installed.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import fcntl
+import hashlib
+import html.parser
+import http.client
+import json
+import mimetypes
+import os
+import posixpath
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import unicodedata
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import artifact_nofollow as nofollow  # noqa: E402
+import artifact_viewer as viewer  # noqa: E402
+
+PROTOCOL = 'hearting-show/v1'
+PROBE = '__hearting_show__'
+FIRST_PORT, LAST_PORT = 5501, 5599   # 5500 is left to the servers people start by hand
+CHECK_HEADER = 'X-Hearting-Show-Check'
+CHECK_AGENT = 'hearting-show-check/1'
+SKIPPED = frozenset(viewer.HIDDEN | {'__pycache__', 'node_modules'})
+MAX_FILES = 20000
+MAX_LAPTOP_BYTES = 1 << 30
+MAX_PARSE_BYTES = 20 << 20
+MAX_CHECKED = 1000
+LOG_LIMIT = 4 << 20
+NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+TOKEN_RE = re.compile(r'[0-9a-f]{16}')
+SCHEME_RE = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*:')
+OK_STATUS = (200, 206, 304)
+
+
+class ShowError(Exception):
+    """A refusal with a message the agent can act on; exit code 2."""
+
+
+# ---------------------------------------------------------------- locations
+
+def _xdg(name: str, default: str) -> Path:
+    value = os.environ.get(name, '')
+    return Path(value) if value and os.path.isabs(value) else Path.home() / default
+
+
+def config_path() -> Path:
+    return _xdg('XDG_CONFIG_HOME', '.config') / 'hearting' / 'show.json'
+
+
+def state_dir() -> Path:
+    return _xdg('XDG_STATE_HOME', '.local/state') / 'hearting' / 'show'
+
+
+def owner_key(state: Path) -> str:
+    return hashlib.sha256(f'{os.getuid()}:{os.path.realpath(state)}'.encode()).hexdigest()[:16]
+
+
+def _translator():
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools' / 'i18n'))
+        import ui_text
+        return ui_text.translator()
+    except Exception:  # the command still works without the catalog
+        return lambda key, **kw: key + ''.join(f' {k}={v}' for k, v in kw.items())
+
+
+def _write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def _locked(state: Path):
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(state / 'lock', os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------- user config
+
+def read_config(path: Path | None = None) -> dict:
+    """The user's `show.json`, validated; `{}` when absent."""
+    path = path or config_path()
+    if not path.exists() and not path.is_symlink():
+        return {}
+    if path.is_symlink() or not path.is_file():
+        raise ShowError(f'{path} is not a regular file; fix or remove it')
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ShowError(f'{path} is not valid JSON ({exc}); fix or remove it') from None
+    if not isinstance(data, dict) or data.get('schema_version', 1) != 1:
+        raise ShowError(f'{path} needs a JSON object with schema_version 1')
+    port = data.get('port')
+    if port is not None and (not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535):
+        raise ShowError(f'{path}: "port" must be an integer from 1024 to 65535')
+    laptop = data.get('laptop')
+    if laptop is not None:
+        if not isinstance(laptop, dict):
+            raise ShowError(f'{path}: "laptop" must be an object')
+        host, user, lport, folder = (laptop.get(k) for k in ('ssh_host', 'ssh_user', 'ssh_port', 'dir'))
+        if not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9._:\[\]-]+', host) or host.startswith('-'):
+            raise ShowError(f'{path}: "laptop.ssh_host" must be a host name or ssh alias')
+        if user is not None and (not isinstance(user, str) or not re.fullmatch(r'[A-Za-z0-9._][A-Za-z0-9._-]*', user)):
+            raise ShowError(f'{path}: "laptop.ssh_user" must be a plain user name')
+        if lport is not None and (not isinstance(lport, int) or isinstance(lport, bool) or not 1 <= lport <= 65535):
+            raise ShowError(f'{path}: "laptop.ssh_port" must be a port number')
+        if not isinstance(folder, str) or not (folder.startswith('~/') or folder.startswith('/')) \
+                or '..' in folder.split('/') or any(c in folder for c in '\n\r\0'):
+            raise ShowError(f'{path}: "laptop.dir" must be an absolute or ~/ folder on the laptop')
+    return data
+
+
+def validate_user_config() -> dict:
+    """`harness config status` reading for the optional show.json."""
+    path = config_path()
+    try:
+        data = read_config(path)
+    except ShowError as exc:
+        return {'status': 'invalid', 'ok': False, 'path': str(path), 'detail': str(exc)}
+    if not data:
+        return {'status': 'absent', 'ok': True, 'path': str(path),
+                'detail': 'the first `hearting show` records its port here'}
+    detail = f"port {data.get('port', 'not chosen yet')}; laptop copy " + ('on' if data.get('laptop') else 'off')
+    return {'status': 'valid', 'ok': True, 'path': str(path), 'detail': detail}
+
+
+def _record_port(port: int) -> None:
+    path = config_path()
+    data = {}
+    if path.exists():
+        data = json.loads(path.read_text(encoding='utf-8'))
+    data.setdefault('schema_version', 1)
+    data['port'] = port
+    _write_private(path, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+
+
+# ---------------------------------------------------------------- the folder
+
+class _Refs(html.parser.HTMLParser):
+    """Relative references a page needs (resources) or links to (navigation)."""
+    RESOURCE = {'src', 'poster', 'data', 'srcset', 'imagesrcset'}
+    LINK_RESOURCE = {'stylesheet', 'icon', 'preload', 'modulepreload', 'manifest', 'prefetch', 'apple-touch-icon'}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        # (kind, ref): resource (the page breaks without it), link (navigation
+        # or a guessed module import: reported only), css or module (inline text)
+        self.found: list[tuple[str, str]] = []
+        self._style = False
+        self._module = False
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        for name, value in attrs:
+            if value is None:
+                continue
+            if name in ('srcset', 'imagesrcset'):
+                for item in value.split(','):
+                    if item.strip():
+                        self.found.append(('resource', item.strip().split()[0]))
+            elif name in self.RESOURCE:
+                self.found.append(('resource', value))
+            elif name in ('href', 'xlink:href'):
+                rel = set((values.get('rel') or '').lower().split())
+                kind = 'resource' if tag in ('use', 'image', 'feimage') or (tag == 'link' and rel & self.LINK_RESOURCE) else 'link'
+                self.found.append((kind, value))
+            elif name == 'action' and tag == 'form':
+                self.found.append(('link', value))
+            elif name == 'style':
+                self.found.append(('css', value))
+        self._style = tag == 'style'
+        self._module = tag == 'script' and (values.get('type') or '').strip().lower() == 'module' and 'src' not in values
+
+    def handle_endtag(self, tag):
+        self._style = self._module = False
+
+    def handle_data(self, data):
+        if self._style:
+            self.found.append(('css', data))
+        elif self._module:
+            self.found.append(('module', data))
+
+
+CSS_URL = re.compile(r'''url\(\s*(['"]?)([^'")]+)\1\s*\)|@import\s+(['"])([^'"]+)\3''', re.IGNORECASE)
+JS_IMPORT = re.compile(r'''(?:\bfrom\s*|\bimport\s*\(?\s*)(['"])(\.{1,2}/[^'"]+)\1''')
+
+
+def _css_refs(text: str) -> list[str]:
+    return [m.group(2) or m.group(4) for m in CSS_URL.finditer(text)]
+
+
+def _hidden(rel: str) -> bool:
+    return any(part.startswith('.') or part in SKIPPED for part in rel.split('/'))
+
+
+class _Files:
+    """The files below a folder: all of them listed once (a folder), or looked
+    up one reference at a time (a single page, so a page saved in a large
+    project folder does not walk the whole project)."""
+
+    def __init__(self, root: Path, *, listed: bool):
+        self.root = root
+        self.sizes: dict[str, int] = {}
+        self.listed = listed
+        if listed:
+            self._list()
+
+    def _list(self):
+        for current, dirs, names in os.walk(self.root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in SKIPPED)
+            for name in sorted(names):
+                if name.startswith('.') or name in SKIPPED:
+                    continue
+                full = os.path.join(current, name)
+                info = os.lstat(full)
+                if stat.S_ISREG(info.st_mode):
+                    self.sizes[os.path.relpath(full, self.root).replace(os.sep, '/')] = info.st_size
+                    if len(self.sizes) > MAX_FILES:
+                        raise ShowError(f'{self.root} holds more than {MAX_FILES} files; '
+                                        'pass the page itself or the folder that holds just the page')
+
+    def _lstat(self, rel: str):
+        """lstat of rel when no component is hidden or a symbolic link."""
+        if not rel or _hidden(rel):
+            return None
+        path = self.root
+        try:
+            for part in rel.split('/'):
+                path = path / part
+                info = os.lstat(path)
+                if stat.S_ISLNK(info.st_mode):
+                    return None
+        except OSError:
+            return None
+        return info
+
+    def has(self, rel: str) -> bool:
+        if rel in self.sizes or self.listed:
+            return rel in self.sizes
+        info = self._lstat(rel)
+        if info is None or not stat.S_ISREG(info.st_mode):
+            return False
+        self.sizes[rel] = info.st_size
+        return True
+
+    def is_dir(self, rel: str) -> bool:
+        if self.listed:
+            return any(name.startswith(rel + '/') for name in self.sizes)
+        info = self._lstat(rel)
+        return info is not None and stat.S_ISDIR(info.st_mode)
+
+    def unicode_twin(self, rel: str) -> bool:
+        """A file whose name differs from rel only in Unicode form."""
+        want = unicodedata.normalize('NFC', rel)
+        if self.listed:
+            return any(unicodedata.normalize('NFC', name) == want for name in self.sizes)
+        parent, _, leaf = rel.rpartition('/')
+        try:
+            names = os.listdir(self.root / parent) if parent else os.listdir(self.root)
+        except OSError:
+            return False
+        leaf = unicodedata.normalize('NFC', leaf)
+        return any(unicodedata.normalize('NFC', name) == leaf and name != rel.rpartition('/')[2] for name in names)
+
+
+def _refs_in(root: Path, rel: str, size: int) -> list[tuple[str, str]]:
+    """References in one page, style sheet or module script."""
+    lower = rel.lower()
+    kind = 'html' if lower.endswith(('.html', '.htm', '.svg', '.xhtml')) else \
+        'css' if lower.endswith('.css') else 'module' if lower.endswith(('.js', '.mjs')) else None
+    if kind is None or size > MAX_PARSE_BYTES:
+        return []
+    try:
+        text = (root / rel).read_bytes().decode('utf-8', 'replace')
+    except OSError:
+        return []
+    if kind == 'css':
+        return [('resource', ref) for ref in _css_refs(text)]
+    if kind == 'module':     # a static guess at module imports: reported, never refused
+        return [('link', m.group(2)) for m in JS_IMPORT.finditer(text)]
+    parser = _Refs()
+    with contextlib.suppress(Exception):
+        parser.feed(text)
+        parser.close()
+    found = []
+    for what, value in parser.found:
+        if what == 'css':
+            found += [('resource', ref) for ref in _css_refs(value)]
+        elif what == 'module':
+            found += [('link', m.group(2)) for m in JS_IMPORT.finditer(value)]
+        else:
+            found.append((what, value))
+    return found
+
+
+def check_bundle(root: Path, entry: str, *, from_page: bool = False
+                 ) -> tuple[list[str], list[str], dict[str, int]]:
+    """Problems that break the page (errors), broken links (warnings), and the bundle's files.
+
+    A folder hands over every file in it. A single page hands over itself and
+    what it reaches through its references (pages it links to included), so a
+    page saved beside unrelated work does not carry that work along.
+    """
+    t = _translator()
+    files = _Files(root, listed=not from_page)
+    errors: list[str] = []
+    warnings: list[str] = []
+    if not files.has(entry):
+        errors.append(t('show.problem.missing', file=entry, ref=entry))
+    queue = [entry] if from_page else list(files.sizes)
+    reached = {rel for rel in queue if files.has(rel)}
+    parsed: set[str] = set()
+    while queue:
+        rel = queue.pop()
+        if rel in parsed or not files.has(rel):
+            continue
+        parsed.add(rel)
+        for what, ref in _refs_in(root, rel, files.sizes[rel]):
+            problem, target = _check_ref(rel, ref.strip(), files, t)
+            if problem:
+                (errors if what == 'resource' else warnings).append(problem)
+            elif target is not None and target not in reached:
+                reached.add(target)
+                queue.append(target)
+    bundle = {rel: files.sizes[rel] for rel in sorted(reached)}
+    folded: dict[str, str] = {}
+    for rel in bundle:
+        if any(ord(c) < 32 or ord(c) == 127 for c in rel):
+            errors.append(t('show.problem.name', file=repr(rel)))
+            continue
+        key = unicodedata.normalize('NFC', rel).casefold()
+        if key in folded:
+            errors.append(t('show.problem.collision', a=folded[key], b=rel))
+        folded[key] = rel
+    return list(dict.fromkeys(errors)), list(dict.fromkeys(warnings)), bundle
+
+
+def _check_ref(rel, ref, files, t):
+    """(problem, None) or (None, the file inside the folder it reaches, or None)."""
+    if not ref or ref.startswith('#') or '{' in ref or '$' in ref or ref.startswith('//'):
+        return None, None
+    if ref.startswith('/') or ref.lower().startswith('file:'):
+        return t('show.problem.absolute', file=rel, ref=ref), None
+    if SCHEME_RE.match(ref):
+        return None, None   # http(s), data:, blob:, mailto: ... are not part of the folder
+    path = unquote(ref.split('#', 1)[0].split('?', 1)[0])
+    if not path:
+        return None, None
+    target = posixpath.normpath(posixpath.join(posixpath.dirname(rel), path))
+    if target == '..' or target.startswith('../'):
+        return t('show.problem.outside', file=rel, ref=ref), None
+    if target == '.':
+        target = ''
+    if target and files.has(target):
+        return None, target
+    if path.endswith('/') or target == '' or files.is_dir(target):
+        index = posixpath.join(target, 'index.html') if target else 'index.html'
+        if files.has(index):
+            return None, index
+    if target and files.unicode_twin(target):
+        return t('show.problem.unicode', file=rel, ref=ref), None
+    return t('show.problem.missing', file=rel, ref=ref), None
+
+
+def resolve_target(raw: str) -> tuple[Path, str, bool]:
+    """(folder, entry page, whether a single page was named)."""
+    path = Path(raw).expanduser()
+    if not path.exists():
+        raise ShowError(f'{raw}: no such file or folder')
+    path = Path(os.path.realpath(path))
+    if path.is_file():
+        return path.parent, path.name, True
+    if not path.is_dir():
+        raise ShowError(f'{raw}: pass an HTML page or the folder that holds it')
+    if (path / 'index.html').is_file():
+        return path, 'index.html', False
+    pages = sorted(p.name for p in path.iterdir() if p.is_file() and p.suffix.lower() in ('.html', '.htm'))
+    if len(pages) == 1:
+        return path, pages[0], False
+    if not pages:
+        raise ShowError(f'{raw}: no HTML page in this folder; pass the page itself')
+    raise ShowError(f'{raw}: several pages ({", ".join(pages[:5])}); pass the one to open first')
+
+
+def _default_name(root: Path, entry: str, from_page: bool) -> str:
+    for candidate in ((Path(entry).stem, root.name) if from_page else (root.name, Path(entry).stem)):
+        ascii_name = unicodedata.normalize('NFKD', candidate).encode('ascii', 'ignore').decode()
+        ascii_name = re.sub(r'[^A-Za-z0-9._-]+', '-', ascii_name).strip('-._')[:64]
+        if len(ascii_name) >= 2 and NAME_RE.fullmatch(ascii_name):
+            return ascii_name
+    return 'page'
+
+
+# ---------------------------------------------------------------- registry and log
+
+def _registry(state: Path) -> dict:
+    try:
+        data = json.loads((state / 'bundles.json').read_text(encoding='utf-8'))
+        return data['bundles'] if isinstance(data.get('bundles'), dict) else {}
+    except (OSError, ValueError, KeyError, AttributeError):
+        return {}
+
+
+def _save_registry(state: Path, bundles: dict) -> None:
+    _write_private(state / 'bundles.json', json.dumps({'schema_version': 1, 'bundles': bundles},
+                                                      ensure_ascii=False, indent=1) + '\n')
+
+
+def _bundle_id(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:8]
+
+
+def register(state: Path, root: Path, entry: str, name: str | None, files: dict[str, int],
+             from_page: bool) -> dict:
+    """Add or refresh a bundle; handing the same folder (or page) again keeps its address and name."""
+    bundles = _registry(state)
+    now = time.time()
+    page = entry if from_page else None
+    token = next((tok for tok, b in bundles.items()
+                  if b.get('source') == str(root) and b.get('page') == page), None) or secrets.token_hex(8)
+    record = bundles.get(token, {'created': now})
+    name = name or record.get('name') or _default_name(root, entry, from_page)
+    record.update({'id': _bundle_id(token), 'name': name, 'source': str(root), 'entry': entry, 'page': page,
+                   'updated': now, 'files': len(files), 'bytes': sum(files.values())})
+    record.pop('only', None)
+    if from_page:
+        record['only'] = sorted(files)      # the server serves exactly these
+    bundles[token] = record
+    _save_registry(state, bundles)
+    return {'token': token, **record}
+
+
+def read_log(state: Path) -> list[dict]:
+    rows = []
+    for name in ('access.log.1', 'access.log'):
+        with contextlib.suppress(OSError):
+            for line in (state / name).read_text(encoding='utf-8', errors='replace').splitlines():
+                with contextlib.suppress(ValueError):
+                    rows.append(json.loads(line))
+    return rows
+
+
+def _platform(agent: str) -> str:
+    for marker, label in (('Windows', 'Windows'), ('Macintosh', 'macOS'), ('iPhone', 'iPhone'),
+                          ('Android', 'Android'), ('Linux', 'Linux')):
+        if marker in agent:
+            return label
+    return agent[:40] or '?'
+
+
+# ---------------------------------------------------------------- server
+
+class ShowHandler(viewer.ViewerHandler):
+    server_version = 'HeartingShow'
+    host_any_port = True
+    content_sandbox = False
+    render_markdown_files = False
+
+    def end_headers(self):
+        # A token in the address leaves through Referer when a page loads a
+        # font or script from elsewhere; keep it on this machine.
+        self.send_header('Referrer-Policy', 'no-referrer')
+        super().end_headers()
+
+    def log_request(self, code='-', size='-'):
+        self.server.record(self, code)
+
+    def _get(self):
+        self.bundle, self.rel, self.probe = None, '', False
+        if not self._host_ok(): self._error(400); return
+        try:
+            raw = self.raw_requestline.decode('iso-8859-1').split()[1]
+            parts, trailing, query = viewer.parse_target(raw)
+        except (ValueError, UnicodeError, IndexError):
+            self._error(404); return
+        if parts == [PROBE] and not trailing:
+            self.probe = True
+            data = json.dumps({'protocol': PROTOCOL, 'owner': self.server.owner, 'pid': os.getpid()}).encode()
+            self._respond(data, 'application/json'); return
+        bundle = self.server.lookup(parts[0]) if parts else None
+        rest = parts[1:]
+        if bundle is None or any(p.startswith('.') or p in SKIPPED for p in rest):
+            self._error(404); return     # no listing at the root or anywhere else
+        self.bundle, self.rel = bundle, '/'.join(rest)
+        try:
+            root_fd = nofollow.open_root(bundle['source'])
+        except (OSError, RuntimeError):
+            self._error(404); return
+        try:
+            fd = self._open(root_fd, rest, trailing, parts)
+            if fd is None:
+                return
+            only = bundle.get('only')
+            if only is not None and self.rel not in only:
+                os.close(fd); self._error(404); return
+            try:
+                self._file(fd, self.rel.split('/'), query)
+            except OSError:
+                pass        # the browser went away mid-response
+            finally:
+                os.close(fd)
+        finally:
+            os.close(root_fd)
+
+    def _open(self, root_fd, rest, trailing, parts):
+        """A regular file's fd, or None once a 301/404 has been sent."""
+        try:
+            fd = nofollow.open_relative(root_fd, rest, SKIPPED)
+        except OSError:
+            self._error(404); return None
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            if trailing:
+                os.close(fd); self._error(404); return None
+            return fd
+        if not trailing:
+            os.close(fd)
+            self.send_response(301); self.send_header('Location', viewer._encoded(parts) + '/')
+            self.send_header('Content-Length', '0'); self.end_headers(); return None
+        try:
+            index = nofollow.open_relative(fd, ['index.html'])
+        except OSError:
+            index = None
+        finally:
+            os.close(fd)
+        if index is None or not stat.S_ISREG(os.fstat(index).st_mode):
+            if index is not None: os.close(index)
+            self._error(404); return None       # a folder is never listed
+        self.rel = '/'.join(rest + ['index.html'])
+        return index
+
+    do_GET = _get
+    do_HEAD = _get
+
+
+class ShowServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, sock: socket.socket, state: Path):
+        self.state = Path(state)
+        self.owner = owner_key(self.state)
+        self.t = lambda key, **kw: key
+        self._cache: tuple = (None, {})
+        self._log_lock = threading.Lock()
+        super().__init__(sock.getsockname(), ShowHandler, bind_and_activate=False)
+        self.socket.close()
+        self.socket = sock
+        self.server_name, self.server_port = 'localhost', sock.getsockname()[1]
+
+    def get_request(self):
+        request, address = super().get_request()
+        request.settimeout(30)
+        return request, address
+
+    def lookup(self, segment: str) -> dict | None:
+        token = segment.rsplit('-', 1)[-1]
+        if not TOKEN_RE.fullmatch(token):
+            return None
+        path = self.state / 'bundles.json'
+        try:
+            info = path.stat()
+            key = (info.st_ino, info.st_mtime_ns, info.st_size)
+        except OSError:
+            return None
+        if self._cache[0] != key:
+            bundles = _registry(self.state)
+            for record in bundles.values():
+                if isinstance(record.get('only'), list):
+                    record['only'] = frozenset(record['only'])
+            self._cache = (key, bundles)
+        return self._cache[1].get(token)
+
+    def record(self, handler, code) -> None:
+        if getattr(handler, 'probe', False):
+            return
+        headers = getattr(handler, 'headers', None)
+        agent = (headers.get('User-Agent', '') if headers else '')[:300]
+        kind = 'check' if headers is not None and headers.get(CHECK_HEADER) == '1' else \
+            'browser' if agent.startswith('Mozilla/') else 'other'
+        bundle = getattr(handler, 'bundle', None)
+        row = {'t': round(time.time(), 3), 'id': bundle['id'] if bundle else None,
+               'm': getattr(handler, 'command', None), 'p': getattr(handler, 'rel', ''),
+               's': int(code) if str(code).isdigit() else 0, 'ua': agent, 'kind': kind}
+        line = (json.dumps(row, ensure_ascii=False) + '\n').encode()
+        with self._log_lock:
+            path = self.state / 'access.log'
+            with contextlib.suppress(OSError):
+                if path.stat().st_size > LOG_LIMIT:
+                    os.replace(path, self.state / 'access.log.1')
+            with contextlib.suppress(OSError):
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                try: os.write(fd, line)
+                finally: os.close(fd)
+
+
+def serve(fd: int, state: Path) -> int:
+    sock = socket.socket(fileno=fd)
+    server = ShowServer(sock, state)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+def probe(port: int, timeout: float = 1.0) -> tuple[str, dict]:
+    """`ours`, `none` (nothing listening) or `foreign`, with the probe body."""
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+    try:
+        connection.request('GET', '/' + PROBE, headers={'Host': f'localhost:{port}'})
+        response = connection.getresponse()
+        body = response.read(4097)
+        data = json.loads(body.decode('utf-8')) if response.status == 200 and len(body) <= 4096 else {}
+        if isinstance(data, dict) and data.get('protocol') == PROTOCOL and data.get('owner') == owner_key(state_dir()):
+            return 'ours', data
+        return 'foreign', {}
+    except ConnectionRefusedError:
+        return 'none', {}
+    except (OSError, ValueError, http.client.HTTPException):
+        return 'foreign', {}
+    finally:
+        connection.close()
+
+
+def _candidates(port: int | None) -> list[int]:
+    if port is None:
+        return list(range(FIRST_PORT, LAST_PORT + 1))
+    if FIRST_PORT <= port <= LAST_PORT:
+        return [port] + list(range(port + 1, LAST_PORT + 1)) + list(range(FIRST_PORT, port))
+    return [p for p in range(port, min(port + 100, 65536)) if p != 5500]
+
+
+def _listen(port: int) -> socket.socket | None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(('127.0.0.1', port))
+        sock.listen(64)
+        return sock
+    except OSError:
+        sock.close()
+        return None
+
+
+def _our_server_pid(state: Path, port: int) -> int | None:
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        info = json.loads((state / 'server.json').read_text(encoding='utf-8'))
+        pid = int(info['pid'])
+        if info.get('port') != port:
+            return None
+        cmdline = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+        if b'--serve' in cmdline and os.fsencode(str(state)) in cmdline:
+            return pid
+    return None
+
+
+def ensure_server(state: Path) -> dict:
+    """The user's one server: alive on the recorded port, started again if not.
+
+    Call with the state lock held. A port held by another account or program
+    moves the server to the next free number, which is recorded and kept.
+    """
+    config = read_config()
+    recorded = config.get('port')
+    if recorded is not None:
+        kind, body = probe(recorded)
+        stale = _our_server_pid(state, recorded) if kind != 'ours' else None
+        if stale:
+            for _ in range(10):          # our own server, busy for a moment
+                time.sleep(0.1)
+                kind, body = probe(recorded, timeout=0.3)
+                if kind == 'ours': break
+            else:
+                _stop(stale)             # ours but not answering: replace it on the same port
+        if kind == 'ours':
+            return {'port': recorded, 'pid': body.get('pid'), 'started': False, 'revived': False, 'moved_from': None}
+    revived = (state / 'server.json').exists()
+    for port in _candidates(recorded):
+        if port == 5500:
+            continue
+        sock = _listen(port)
+        if sock is None:
+            continue
+        try:
+            pid = _spawn(sock, state)
+        finally:
+            sock.close()
+        for _ in range(100):
+            kind, body = probe(port, timeout=0.5)
+            if kind == 'ours': break
+            time.sleep(0.05)
+        else:
+            with contextlib.suppress(OSError): os.killpg(pid, signal.SIGTERM)
+            raise ShowError(f'the preview server did not answer on 127.0.0.1:{port}; see {state / "server.log"}')
+        if port != recorded:
+            _record_port(port)
+        _write_private(state / 'server.json', json.dumps({'pid': pid, 'port': port, 'started': time.time()}) + '\n')
+        return {'port': port, 'pid': pid, 'started': True, 'revived': revived,
+                'moved_from': recorded if recorded != port else None}
+    raise ShowError(f'no free loopback port near {recorded or FIRST_PORT}; set "port" in {config_path()}')
+
+
+def _stop(pid: int) -> None:
+    with contextlib.suppress(OSError):
+        os.killpg(pid, signal.SIGTERM)
+    for _ in range(50):
+        if not Path(f'/proc/{pid}').exists():
+            return
+        time.sleep(0.05)
+    with contextlib.suppress(OSError):
+        os.killpg(pid, signal.SIGKILL)
+    time.sleep(0.1)
+
+
+def _spawn(sock: socket.socket, state: Path) -> int:
+    log = os.open(state / 'server.log', os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        process = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), '--serve', str(sock.fileno()), '--state', str(state)],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=str(state),
+            start_new_session=True, pass_fds=(sock.fileno(),))
+    finally:
+        os.close(log)
+    return process.pid
+
+
+# ---------------------------------------------------------------- checks
+
+def _url_path(bundle: dict, rel: str) -> str:
+    return f"/{bundle['name']}-{bundle['token']}/" + quote(rel, safe='/')
+
+
+def self_check(port: int, bundle: dict, root: Path, files: dict[str, int]) -> tuple[int, list[str], int]:
+    """Fetch the page in full and the other files' headers, marked as the command's own requests.
+
+    Returns (served, failed paths, checked); at most MAX_CHECKED files are asked for.
+    """
+    failed = []
+    headers = {'Host': f'localhost:{port}', 'User-Agent': CHECK_AGENT, CHECK_HEADER: '1'}
+    order = [bundle['entry']] + [rel for rel in files if rel != bundle['entry']]
+    checked = {rel: files[rel] for rel in order[:MAX_CHECKED] if rel in files}
+    for rel, size in checked.items():
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        try:
+            media = (mimetypes.guess_type(rel)[0] or '').startswith(('video/', 'audio/'))
+            if rel == bundle['entry']:
+                connection.request('GET', _url_path(bundle, rel), headers=headers)
+                response = connection.getresponse()
+                ok = response.status == 200 and response.read() == (root / rel).read_bytes()
+            elif media and size > 1:
+                connection.request('GET', _url_path(bundle, rel), headers={**headers, 'Range': 'bytes=0-1'})
+                response = connection.getresponse()
+                ok = response.status == 206 and len(response.read()) == 2
+            else:
+                connection.request('HEAD', _url_path(bundle, rel), headers=headers)
+                response = connection.getresponse(); response.read()
+                ok = response.status == 200 and response.getheader('Content-Length') == str(size)
+        except (OSError, http.client.HTTPException):
+            ok = False
+        finally:
+            connection.close()
+        if not ok:
+            failed.append(rel)
+    return len(checked) - len(failed), failed, len(checked)
+
+
+# ---------------------------------------------------------------- laptop copy
+
+def _ssh(laptop: dict) -> list[str]:
+    command = [shutil.which('ssh') or 'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
+               '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3']
+    if laptop.get('ssh_port'):
+        command += ['-p', str(laptop['ssh_port'])]
+    host = laptop['ssh_host']
+    return command + [f"{laptop['ssh_user']}@{host}" if laptop.get('ssh_user') else host]
+
+
+def _remote_base(laptop: dict) -> str:
+    folder = laptop['dir'].rstrip('/') or '/'
+    return '"$HOME"/' + shlex.quote(folder[2:]) if folder.startswith('~/') else shlex.quote(folder)
+
+
+def _remote(laptop: dict, script: str, *, stdin=None, timeout: float = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(_ssh(laptop) + ['/bin/sh -c ' + shlex.quote(script)], stdin=stdin,
+                          capture_output=True, timeout=timeout)
+
+
+def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]) -> dict:
+    """Copy the folder to `<laptop dir>/<name>/` and compare count and sizes there.
+
+    Files only: nothing is opened on the laptop. A folder of that name that this
+    command did not create is left alone and `<name>-<id>` is used instead.
+    """
+    total = sum(files.values())
+    if total > MAX_LAPTOP_BYTES:
+        return {'state': 'skipped', 'reason': 'too-large'}
+    base = _remote_base(laptop)
+    marker = bundle['id']
+    choose = (f'set -e; base={base}; mkdir -p "$base"; '
+              f'for name in {shlex.quote(bundle["name"])} {shlex.quote(bundle["name"] + "-" + marker)}; do '
+              f'target="$base/$name"; '
+              f'if [ ! -e "$target" ] || [ "$(head -n 1 "$target/.hearting-show" 2>/dev/null)" = {marker} ]; then '
+              f'mkdir -p "$target"; printf "%s\\n" {marker} > "$target/.hearting-show"; '
+              f'cd "$target"; pwd -P; exit 0; fi; done; exit 3')
+    try:
+        chosen = _remote(laptop, choose)
+    except (OSError, subprocess.TimeoutExpired):
+        return {'state': 'missing', 'reason': 'unreachable'}
+    if chosen.returncode == 3:
+        return {'state': 'missing', 'reason': 'name-taken'}
+    remote_dir = chosen.stdout.decode('utf-8', 'replace').strip().splitlines()[-1:] if chosen.returncode == 0 else []
+    if not remote_dir or not remote_dir[0].startswith('/'):
+        return {'state': 'missing', 'reason': 'unreachable'}
+    remote_dir = remote_dir[0]
+    receive = (f'set -e; cd {shlex.quote(remote_dir)}; tar -xf -; '
+               'find . -type f ! -name .hearting-show -print | while IFS= read -r f; do '
+               's=$(wc -c < "$f"); printf "%s\\t%s\\n" $s "$f"; done')
+    process = subprocess.Popen(_ssh(laptop) + ['/bin/sh -c ' + shlex.quote(receive)],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    output: dict[str, bytes] = {}
+
+    def drain(name, stream):
+        output[name] = stream.read()
+
+    readers = [threading.Thread(target=drain, args=(n, s), daemon=True)
+               for n, s in (('out', process.stdout), ('err', process.stderr))]
+    for reader in readers: reader.start()
+    root_fd = nofollow.open_root(root)
+    try:
+        with tarfile.open(fileobj=process.stdin, mode='w|', format=tarfile.PAX_FORMAT) as archive:
+            for rel in files:
+                fd = nofollow.open_relative(root_fd, rel.split('/'))
+                with os.fdopen(fd, 'rb') as handle:
+                    info = tarfile.TarInfo(rel)
+                    meta = os.fstat(handle.fileno())
+                    info.size, info.mtime, info.mode = meta.st_size, int(meta.st_mtime), 0o644
+                    archive.addfile(info, handle)
+    except OSError:
+        pass
+    finally:
+        os.close(root_fd)
+        with contextlib.suppress(OSError): process.stdin.close()
+    try:
+        process.wait(timeout=max(120, total / 500_000))
+    except subprocess.TimeoutExpired:
+        process.kill(); process.wait()
+        return {'state': 'missing', 'reason': 'timeout'}
+    for reader in readers: reader.join(timeout=5)
+    if process.returncode != 0:
+        return {'state': 'missing', 'reason': 'copy-failed'}
+    arrived = {}
+    for line in output.get('out', b'').decode('utf-8', 'replace').splitlines():
+        size, _, name = line.partition('\t')
+        if size.strip().isdigit() and name.startswith('./'):
+            arrived[unicodedata.normalize('NFC', name[2:])] = int(size)
+    expected = {unicodedata.normalize('NFC', rel): size for rel, size in files.items()}
+    matched = sum(1 for rel, size in expected.items() if arrived.get(rel) == size)
+    entry_url = 'file://' + quote(remote_dir + '/' + bundle['entry'], safe='/')
+    result = {'dir': remote_dir, 'url': entry_url, 'matched': matched, 'expected': len(expected),
+              'bytes': total, 'extra': len(set(arrived) - set(expected)), 't': time.time()}
+    result['state'] = 'arrived' if matched == len(expected) else 'mismatch'
+    return result
+
+
+# ---------------------------------------------------------------- reading the state
+
+def browser_seen(rows: list[dict], bundle: dict) -> dict | None:
+    """The latest browser request for this bundle since it was last handed over."""
+    seen = [r for r in rows if r.get('id') == bundle['id'] and r.get('kind') == 'browser'
+            and r.get('s') in OK_STATUS and r.get('t', 0) >= bundle.get('updated', 0) - 1]
+    return seen[-1] if seen else None
+
+
+def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None) -> dict:
+    """One bundle's links and states, the same for `show` and `--status`."""
+    browser = browser_seen(rows, bundle)
+    laptop = bundle.get('laptop')
+    states = []
+    if browser:
+        states.append('opened')
+    if laptop and laptop.get('state') == 'arrived':
+        states.append('arrived')
+    report = {
+        'id': bundle['id'], 'name': bundle['name'], 'source': bundle['source'], 'entry': bundle['entry'],
+        'files': bundle['files'], 'bytes': bundle['bytes'],
+        'url': f'http://localhost:{port}' + _url_path(bundle, bundle['entry']),
+        'laptop': laptop, 'browser': browser, 'states': states or ['pending'],
+        'checks': sum(1 for r in rows if r.get('id') == bundle['id'] and r.get('kind') == 'check'),
+        'source_present': os.path.isdir(bundle['source']),
+    }
+    lines = [t('show.bundle', name=bundle['name'], id=bundle['id'], files=bundle['files'], size=_size(bundle['bytes']))]
+    lines.append('  ' + t('show.link.server', url=report['url']))
+    if laptop and laptop.get('url'):
+        lines.append('  ' + t('show.link.laptop', url=laptop['url']))
+    if not report['source_present']:
+        lines.append('  ' + t('show.source_gone', source=bundle['source']))
+    if check is not None:
+        lines.append('  ' + t('show.check', ok=check[0], total=check[2]))
+        lines += ['    ' + t('show.check.failed', file=rel) for rel in check[1][:10]]
+    if browser:
+        when = time.strftime('%Y-%m-%d %H:%M', time.localtime(browser['t']))
+        lines.append('  ' + t('show.browser.seen', when=when, platform=_platform(browser.get('ua', ''))))
+    else:
+        lines.append('  ' + t('show.browser.none'))
+    if laptop:
+        if laptop.get('state') == 'arrived':
+            lines.append('  ' + t('show.laptop.arrived', files=laptop['matched'], size=_size(laptop['bytes'])))
+        elif laptop.get('state') == 'mismatch':
+            lines.append('  ' + t('show.laptop.mismatch', matched=laptop['matched'], total=laptop['expected']))
+        else:
+            lines.append('  ' + t('show.laptop.missing', reason=t('show.reason.' + laptop.get('reason', 'unreachable'))))
+    lines.append('  ' + t('show.state', state=' · '.join(t('show.state.' + s) for s in report['states'])))
+    report['text'] = lines
+    return report
+
+
+def _size(count: int) -> str:
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if count < 1024 or unit == 'GB':
+            return f'{count} {unit}' if unit == 'B' else f'{count:.1f} {unit}'
+        count /= 1024
+    return str(count)
+
+
+def _server_line(server: dict, t) -> list[str]:
+    lines = [t('show.server', port=server['port'], pid=server.get('pid') or '?')]
+    if server.get('moved_from'):
+        lines.append(t('show.port_moved', old=server['moved_from'], new=server['port'], config=config_path()))
+    elif server.get('revived'):
+        lines.append(t('show.server_started'))
+    return lines
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_show(target: str, name: str | None, as_json: bool) -> int:
+    t = _translator()
+    config = read_config()
+    root, entry, from_page = resolve_target(target)
+    if name is not None and not NAME_RE.fullmatch(name):
+        raise ShowError(f'--name {name!r}: use English letters, digits, ".", "_" or "-" (up to 64)')
+    errors, warnings, files = check_bundle(root, entry, from_page=from_page)
+    if errors:
+        print(t('show.refused', count=len(errors), folder=root), file=sys.stderr)
+        for line in errors:
+            print('  ' + line, file=sys.stderr)
+        return 3
+    state = state_dir()
+    with _locked(state):
+        bundle = register(state, root, entry, name, files, from_page)
+        server = ensure_server(state)
+    check = self_check(server['port'], bundle, root, files)
+    laptop = config.get('laptop')
+    if laptop:
+        result = copy_to_laptop(laptop, bundle, root, files)
+        with _locked(state):
+            bundles = _registry(state)
+            if bundle['token'] in bundles:
+                bundles[bundle['token']]['laptop'] = result
+                _save_registry(state, bundles)
+        bundle['laptop'] = result
+    else:
+        bundle.pop('laptop', None)
+    report = describe(bundle, server['port'], read_log(state), t, check=check)
+    if as_json:
+        print(json.dumps({'server': server, 'bundle': {k: v for k, v in report.items() if k != 'text'},
+                          'self_check': {'ok': check[0], 'failed': check[1], 'checked': check[2]},
+                          'warnings': warnings},
+                         ensure_ascii=False, indent=1))
+    else:
+        print('\n'.join(_server_line(server, t) + report['text']))
+        for line in warnings:
+            print('  ' + t('show.warning', text=line))
+        print(t('show.next', id=bundle['id']))
+    return 0 if not check[1] else 1
+
+
+def cmd_status(ref: str | None, as_json: bool) -> int:
+    t = _translator()
+    read_config()
+    state = state_dir()
+    if not _registry(state):
+        print(json.dumps({'server': None, 'bundles': []}) if as_json else t('show.none'))
+        return 0
+    with _locked(state):
+        server = ensure_server(state)
+    bundles = [{'token': tok, **b} for tok, b in _registry(state).items()]
+    if ref:
+        real = os.path.realpath(os.path.expanduser(ref))
+        bundles = [b for b in bundles if ref in (b['id'], b['name']) or real in (b['source'], os.path.join(b['source'], b['entry']))]
+        if not bundles:
+            raise ShowError(f'{ref}: no page handed over under that id, name or path')
+    bundles = sorted(bundles, key=lambda b: b.get('updated', 0), reverse=True)[:10]
+    rows = read_log(state)
+    reports = [describe(b, server['port'], rows, t) for b in bundles]
+    if as_json:
+        print(json.dumps({'server': server, 'bundles': [{k: v for k, v in r.items() if k != 'text'} for r in reports]},
+                         ensure_ascii=False, indent=1))
+        return 0
+    lines = _server_line(server, t)
+    for report in reports:
+        lines += report['text']
+    if not reports:
+        lines.append(t('show.none'))
+    print('\n'.join(lines))
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog='hearting show',
+        description='Hand an HTML page or its folder to the person: one fixed loopback address, '
+                    'a copy on the configured laptop, and whether the person opened it.')
+    parser.add_argument('target', nargs='?', help='the page, or the folder that holds it')
+    parser.add_argument('--name', help='English folder name on the laptop and in the address')
+    parser.add_argument('--status', action='store_true', help='show handed pages and whether a browser opened them')
+    parser.add_argument('--json', action='store_true', help='machine-readable output')
+    parser.add_argument('--serve', type=int, help=argparse.SUPPRESS)
+    parser.add_argument('--state', help=argparse.SUPPRESS)
+    try:
+        args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    if args.serve is not None:
+        return serve(args.serve, Path(args.state or state_dir()))
+    try:
+        if args.status or not args.target:
+            return cmd_status(args.target, args.json)
+        return cmd_show(args.target, args.name, args.json)
+    except ShowError as exc:
+        print('hearting show: ' + str(exc), file=sys.stderr)
+        return 2
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            print(f'hearting show: {exc}', file=sys.stderr)
+            return 2
+        raise
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

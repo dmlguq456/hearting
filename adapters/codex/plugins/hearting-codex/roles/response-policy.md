@@ -123,6 +123,17 @@ Each clause is one contract line plus the signal that it was violated.
   advice in its notices and start context is how one begins. *Violation signal:*
   an ad-hoc replacement for a rule that is already written down somewhere, or a
   report label that hides which operation ran.
+- **Pages through one command** — to hand the person an HTML page (a mockup,
+  an analysis or report page), run `hearting show <page or folder>` and pass on
+  the links and state line it prints, as printed. Do not start an `http.server`
+  on a port of your choosing, give a Tailscale, campus or other network
+  address, or give only a path on the server. A `curl` 200 on the server is the
+  command's own check, not the person opening the page: `hearting show --status
+  <id>` says whether their browser requested it. Upload to claude.ai only when
+  the person asks for that. Mechanics: `core/ARTIFACT_META.md` "Handing a page
+  to the person". *Violation signal:* a hand-made server or an address the
+  person cannot reach, or "it opens" reported without a request from the
+  person or a confirmed laptop arrival.
 
 ### Pause and autonomy
 

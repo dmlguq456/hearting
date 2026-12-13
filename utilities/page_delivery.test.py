@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import http.client
+import json
+import re
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / 'tools'))
+import fixture_processes  # noqa: E402
+import page_delivery as D  # noqa: E402
+
+TOOL = HERE / 'page_delivery.py'
+CHROME_WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
+FAKE_SSH = r'''#!/usr/bin/env python3
+import os, sys
+if os.environ.get('FAKE_SSH_MODE') == 'down':
+    sys.stderr.write('ssh: connect to host localhost port 2222: Connection refused\n')
+    sys.exit(255)
+args, i = sys.argv[1:], 0
+while i < len(args) and args[i].startswith('-'):
+    i += 2 if args[i] in ('-o', '-p') else 1
+os.environ['HOME'] = os.environ['FAKE_LAPTOP_HOME']
+os.execvp('sh', ['sh', '-c', ' '.join(args[i + 1:])])
+'''
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+class ShowTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='hs-')
+        self.addCleanup(tmp.cleanup)
+        self.marker = 'hs-test-' + uuid.uuid4().hex[:12]
+        # Registered after the directory cleanup, so it runs first: every
+        # server a test started is gone before its state folder is removed.
+        self.addCleanup(fixture_processes.reap, self.marker)
+        self.base = Path(tmp.name)
+        self.config = self.base / 'config'
+        self.state = self.base / 'state'
+        self.laptop_home = self.base / 'laptop'
+        self.laptop_home.mkdir()
+        bin_dir = self.base / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'ssh').write_text(FAKE_SSH)
+        (bin_dir / 'ssh').chmod(0o755)
+        self.env = {**os.environ, 'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state),
+                    'HOME': str(self.base / 'home'), 'FLEET_NOW_LANG': 'en', 'HS_TEST_MARKER': self.marker,
+                    'PATH': f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    'FAKE_LAPTOP_HOME': str(self.laptop_home)}
+        self.page = self.make_bundle(self.base / 'work' / 'page')
+
+    # -- fixtures -------------------------------------------------------
+    def make_bundle(self, root):
+        (root / 'img').mkdir(parents=True)
+        (root / '영상').mkdir()
+        (root / 'img' / '그림 1.png').write_bytes(b'\x89PNG-fixture')
+        (root / 'img' / '배경.png').write_bytes(b'\x89PNG-background')
+        self.video = bytes(range(256)) * 16
+        (root / '영상' / 'clip.mp4').write_bytes(self.video)
+        (root / 'style.css').write_text('body { background: url("img/배경.png") }', encoding='utf-8')
+        (root / '.secret').write_text('hidden')
+        (root / 'notes.txt').write_text('unrelated work beside the page')
+        self.entry_text = ('<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="style.css">'
+                           '<img src="img/%EA%B7%B8%EB%A6%BC%201.png">'
+                           '<video src="영상/clip.mp4" poster="img/그림 1.png" controls></video>'
+                           '<a href="https://example.com/">elsewhere</a>')
+        (root / '분석 결과.html').write_text(self.entry_text, encoding='utf-8')
+        return root
+
+    def set_config(self, **values):
+        (self.config / 'hearting').mkdir(parents=True, exist_ok=True)
+        (self.config / 'hearting' / 'show.json').write_text(json.dumps({'schema_version': 1, **values}))
+
+    def read_config(self):
+        return json.loads((self.config / 'hearting' / 'show.json').read_text())
+
+    def run_show(self, *args, extra=None):
+        return subprocess.run([sys.executable, str(TOOL), *args], cwd=self.base, capture_output=True, text=True,
+                              env={**self.env, **(extra or {})}, timeout=120)
+
+    def show_json(self, *args, extra=None):
+        done = self.run_show(*args, '--json', extra=extra)
+        self.assertIn(done.returncode, (0, 1), done.stderr)
+        return json.loads(done.stdout)
+
+    def server(self):
+        return json.loads((self.state / 'hearting' / 'show' / 'server.json').read_text())
+
+    def kill_server(self):
+        info = self.server()
+        os.killpg(info['pid'], signal.SIGTERM)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.state)}):
+                if D.probe(info['port'], timeout=0.3)[0] == 'none':
+                    return info
+            time.sleep(0.05)
+        self.fail('server did not stop')
+
+    def request(self, port, path, *, host=None, agent='test-client', headers=None, method='GET'):
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        try:
+            connection.request(method, path, headers={'Host': host or f'localhost:{port}', 'User-Agent': agent,
+                                                      **(headers or {})})
+            response = connection.getresponse()
+            return response.status, dict(response.getheaders()), response.read()
+        finally:
+            connection.close()
+
+    def serve_processes(self):
+        needle = str(self.state / 'hearting' / 'show').encode()
+        found = []
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmdline = (entry / 'cmdline').read_bytes().split(b'\0')
+            except OSError:
+                continue
+            if b'--serve' in cmdline and needle in cmdline:
+                found.append(int(entry.name))
+        return found
+
+    # -- tests ------------------------------------------------------------
+    def test_one_command_serves_page_pictures_and_video_ranges_at_a_fixed_address(self):
+        port = free_port()
+        self.set_config(port=port)
+        done = self.run_show(str(self.page / '분석 결과.html'), '--name', 'analysis')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        match = re.search(rf'http://localhost:{port}/(analysis-[0-9a-f]{{16}})/(\S+)', done.stdout)
+        self.assertIsNotNone(match, done.stdout)
+        segment, entry = match.groups()
+        self.assertEqual(entry, '%EB%B6%84%EC%84%9D%20%EA%B2%B0%EA%B3%BC.html')
+        self.assertIn('Server self-check: 5/5 files served', done.stdout)
+        self.assertNotIn('notes.txt', (self.state / 'hearting' / 'show' / 'bundles.json').read_text())
+        self.assertIn('State: handed over, not yet confirmed', done.stdout)
+        self.assertEqual(self.read_config()['port'], port)
+
+        status, headers, body = self.request(port, f'/{segment}/{entry}')
+        self.assertEqual((status, body.decode('utf-8')), (200, self.entry_text))
+        self.assertNotIn('Content-Security-Policy', headers)          # fetch() and modules keep their origin
+        self.assertEqual(headers['Referrer-Policy'], 'no-referrer')
+        self.assertEqual(self.request(port, f'/{segment}/img/%EA%B7%B8%EB%A6%BC%201.png')[2], b'\x89PNG-fixture')
+        status, headers, body = self.request(port, f'/{segment}/%EC%98%81%EC%83%81/clip.mp4',
+                                             headers={'Range': 'bytes=100-199'})
+        self.assertEqual((status, headers['Content-Range'], body), (206, 'bytes 100-199/4096', self.video[100:200]))
+        # A forwarded local port differs from the server port: the name decides.
+        other = port + 1 if port < 65535 else port - 1
+        self.assertEqual(self.request(port, f'/{segment}/{entry}', host=f'localhost:{other}')[0], 200)
+        self.assertEqual(self.request(port, f'/{segment}/{entry}', host=f'127.0.0.1:{other}')[0], 200)
+        for host in ('evil.example', f'localhost.evil:{port}', f'user@localhost:{port}'):
+            self.assertEqual(self.request(port, f'/{segment}/{entry}', host=host)[0], 400, host)
+        # No listing anywhere; hidden files and unknown addresses are absent.
+        for path in ('/', f'/{segment}/', f'/{segment}/img/', f'/{segment}/.secret',
+                     '/analysis-0000000000000000/', '/' + D.PROBE + '/'):
+            self.assertEqual(self.request(port, path)[0], 404, path)
+        self.assertEqual(self.request(port, f'/{segment}')[0], 301)
+
+    def test_a_page_carries_what_it_references_and_a_folder_carries_everything(self):
+        self.set_config(port=free_port())
+        page = self.show_json(str(self.page / '분석 결과.html'))
+        folder = self.show_json(str(self.page))
+        self.assertEqual((page['bundle']['files'], folder['bundle']['files']), (5, 6))
+        self.assertEqual(page['self_check'], {'ok': 5, 'failed': [], 'checked': 5})
+        port = page['server']['port']
+        prefix = lambda report: report['bundle']['url'].split(str(port), 1)[1].rsplit('/', 1)[0]
+        self.assertNotEqual(prefix(page), prefix(folder))
+        self.assertEqual(self.request(port, prefix(page) + '/notes.txt')[0], 404)
+        self.assertEqual(self.request(port, prefix(folder) + '/notes.txt')[0], 200)
+        self.assertEqual(self.request(port, prefix(page) + '/style.css')[0], 200)
+
+    def test_status_before_any_hand_over_starts_nothing(self):
+        done = self.run_show('--status')
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, 'No page has been handed over yet.'))
+        self.assertFalse((self.state / 'hearting' / 'show' / 'server.json').exists())
+        self.assertEqual(self.serve_processes(), [])
+
+    def test_an_unanswering_server_of_ours_is_replaced_on_the_same_port(self):
+        port = free_port()
+        self.set_config(port=port)
+        show_state = self.state / 'hearting' / 'show'
+        show_state.mkdir(parents=True)
+        code = ('import socket, sys, time; s = socket.socket(); '
+                's.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); '
+                's.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(1); time.sleep(600)')
+        stuck = subprocess.Popen([sys.executable, '-c', code, str(port), '--serve', str(show_state)],
+                                 env=self.env, start_new_session=True)
+        self.addCleanup(stuck.wait)
+        deadline = time.monotonic() + 10
+        while D.probe(port, timeout=0.2)[0] == 'none' and time.monotonic() < deadline:
+            time.sleep(0.05)
+        (show_state / 'server.json').write_text(json.dumps({'pid': stuck.pid, 'port': port}))
+        report = self.show_json(str(self.page))
+        self.assertEqual(report['server']['port'], port)
+        self.assertNotEqual(report['server']['pid'], stuck.pid)
+        self.assertEqual(self.read_config()['port'], port)
+        self.assertIsNotNone(stuck.poll())
+
+    def test_browser_request_is_told_apart_from_the_commands_own_checks(self):
+        self.set_config(port=free_port())
+        report = self.show_json(str(self.page), '--name', 'analysis')
+        bundle = report['bundle']
+        self.assertEqual((bundle['states'], bundle['browser']), (['pending'], None))
+        self.assertGreaterEqual(bundle['checks'], 5)
+        port = report['server']['port']
+        path = bundle['url'].split(str(port), 1)[1]
+        self.request(port, path, agent='curl/8.5.0')
+        status = self.show_json('--status', bundle['id'])['bundles'][0]
+        self.assertEqual(status['states'], ['pending'])     # a tool's request is not the person's
+        self.request(port, path, agent=CHROME_WINDOWS)
+        done = self.run_show('--status', bundle['id'])
+        self.assertIn('Browser: request from the person confirmed', done.stdout)
+        self.assertIn('Windows', done.stdout)
+        self.assertIn('State: request from the person confirmed', done.stdout)
+        rows = [json.loads(line) for line in
+                (self.state / 'hearting' / 'show' / 'access.log').read_text(encoding='utf-8').splitlines()]
+        kinds = {row['kind'] for row in rows}
+        self.assertEqual(kinds, {'check', 'other', 'browser'})
+        self.assertTrue(all(row['ua'] == D.CHECK_AGENT for row in rows if row['kind'] == 'check'))
+        self.assertNotIn(path.split('/')[1], json.dumps(rows))      # the address token is not logged
+
+    def test_a_stopped_server_comes_back_at_the_same_address(self):
+        self.set_config(port=free_port())
+        first = self.show_json(str(self.page))['bundle']['url']
+        before = self.kill_server()
+        status = self.show_json('--status')
+        self.assertEqual(status['server']['port'], before['port'])
+        self.assertNotEqual(status['server']['pid'], before['pid'])
+        self.assertEqual(status['bundles'][0]['url'], first)
+        port = before['port']
+        self.assertEqual(self.request(port, first.split(str(port), 1)[1])[0], 200)
+        self.kill_server()
+        done = self.run_show(str(self.page))
+        self.assertIn(first, done.stdout)                       # same folder, same address
+        self.assertIn('started again on the same port', done.stdout)
+
+    def test_sessions_handing_pages_at_once_share_one_server_and_port(self):
+        self.set_config(port=free_port())
+        second = self.make_bundle(self.base / 'work' / 'second')
+        commands = [[sys.executable, str(TOOL), str(folder), '--json'] for folder in (self.page, second)]
+        processes = [subprocess.Popen(c, cwd=self.base, env=self.env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) for c in commands]
+        results = [p.communicate(timeout=120) for p in processes]
+        self.assertEqual([p.returncode for p in processes], [0, 0], results)
+        ports = {json.loads(out)['server']['port'] for out, _ in results}
+        self.assertEqual(ports, {self.read_config()['port']})
+        self.assertEqual(len(self.serve_processes()), 1)
+        urls = {json.loads(out)['bundle']['url'] for out, _ in results}
+        self.assertEqual(len(urls), 2)
+
+    def test_a_held_port_moves_to_the_next_free_number_once_and_stays(self):
+        holder = socket.socket()
+        holder.bind(('127.0.0.1', 0))
+        holder.listen(1)
+        held = holder.getsockname()[1]
+        try:
+            self.set_config(port=held)
+            done = self.run_show(str(self.page))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            moved = self.read_config()['port']
+            self.assertNotEqual(moved, held)
+            self.assertIn(f'Port {held} is held by another account or program', done.stdout)
+            self.assertIn(f'http://localhost:{moved}/', done.stdout)
+        finally:
+            holder.close()
+        self.kill_server()
+        status = self.show_json('--status')
+        self.assertEqual((status['server']['port'], self.read_config()['port']), (moved, moved))
+
+    def test_port_candidates_start_at_5501_and_never_take_5500(self):
+        self.assertEqual(D._candidates(None)[:2], [5501, 5502])
+        self.assertEqual(D._candidates(5598)[:3], [5598, 5599, 5501])
+        for start in (None, 5501, 5599, 5450, 5500):
+            self.assertNotIn(5500, D._candidates(start), start)
+
+    def test_outside_missing_and_colliding_references_are_caught_before_handing_over(self):
+        self.set_config(port=free_port())
+        broken = self.base / 'work' / 'broken'
+        broken.mkdir(parents=True)
+        (self.base / 'work' / 'outside.png').write_bytes(b'x')
+        (broken / 'A.png').write_bytes(b'a')
+        (broken / 'a.png').write_bytes(b'b')
+        (broken / 'index.html').write_text(
+            '<img src="../outside.png"><img src="missing.png"><script src="/abs.js"></script>'
+            '<a href="../elsewhere.html">nav</a>', encoding='utf-8')
+        done = self.run_show(str(broken))
+        self.assertEqual(done.returncode, 3)
+        for expected in ('"../outside.png" points outside the folder', '"missing.png" is not in the folder',
+                         '"/abs.js" is an absolute path', 'become the same name on the laptop'):
+            self.assertIn(expected, done.stderr)
+        self.assertNotIn('elsewhere.html', done.stderr)         # navigation is reported, not refused
+        show = self.state / 'hearting' / 'show'
+        self.assertFalse((show / 'bundles.json').exists())
+        self.assertFalse((show / 'server.json').exists())
+        (broken / 'index.html').write_text('<a href="../elsewhere.html">nav</a>', encoding='utf-8')
+        (broken / 'a.png').unlink()
+        done = self.run_show(str(broken))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('note: index.html: "../elsewhere.html" points outside the folder', done.stdout)
+
+    def test_no_tunnel_says_the_laptop_has_not_received_it(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'ssh_port': 2222, 'dir': '~/agent_delivery'})
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'down'})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('Laptop: not delivered (no connection to the laptop)', done.stdout)
+        self.assertIn('State: handed over, not yet confirmed', done.stdout)
+        self.assertNotIn('file://', done.stdout)
+
+    def test_laptop_copy_is_compared_and_leaves_other_folders_alone(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'ssh_user': 'someone',
+                                                  'ssh_port': 2222, 'dir': '~/agent_delivery'})
+        foreign = self.laptop_home / 'agent_delivery' / 'analysis'
+        foreign.mkdir(parents=True)
+        (foreign / 'notes.txt').write_text('the person\'s own file')
+        report = self.show_json(str(self.page), '--name', 'analysis')
+        laptop = report['bundle']['laptop']
+        self.assertEqual((laptop['state'], laptop['matched'], laptop['expected']), ('arrived', 6, 6))
+        self.assertEqual(report['bundle']['states'], ['arrived'])
+        target = Path(laptop['dir'])
+        self.assertEqual(target.parent, (self.laptop_home / 'agent_delivery').resolve())
+        self.assertNotEqual(target.name, 'analysis')             # not written into a folder it did not make
+        self.assertEqual(sorted(p.name for p in foreign.iterdir()), ['notes.txt'])
+        self.assertEqual((target / '영상' / 'clip.mp4').read_bytes(), self.video)
+        self.assertEqual(laptop['url'], 'file://' + str(target) + '/%EB%B6%84%EC%84%9D%20%EA%B2%B0%EA%B3%BC.html')
+        again = self.show_json(str(self.page))['bundle']['laptop']
+        self.assertEqual(again['dir'], laptop['dir'])             # the same hand-over reuses its folder
+
+    def test_user_config_is_validated_and_reported(self):
+        with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}):
+            self.assertEqual(D.validate_user_config()['status'], 'absent')
+            self.set_config(port=5501, laptop={'ssh_host': 'localhost', 'dir': '~/x'})
+            self.assertEqual(D.validate_user_config()['status'], 'valid')
+            for bad in ({'port': 80}, {'laptop': {'ssh_host': '-oProxyCommand=x', 'dir': '~/x'}},
+                        {'laptop': {'ssh_host': 'h', 'dir': 'relative'}}):
+                self.set_config(**bad)
+                self.assertEqual(D.validate_user_config()['status'], 'invalid', bad)
+        done = self.run_show(str(self.page))
+        self.assertEqual(done.returncode, 2)
+        self.assertIn('show.json', done.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
