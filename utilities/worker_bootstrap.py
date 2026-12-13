@@ -3100,7 +3100,10 @@ _MEMORY_CLOSE = "# End of saved preferences for attempt "
 _CHANGES_HEAD = ("# Saved preferences changed since your earlier turn "
                  "(read-only; open a full record with mem show <id> --no-touch)")
 _CHANGES_CLOSE = "# End of memory changes for attempt "
-_RESUME_INPUT = re.compile(r"^(?:Previous turn's result \(turn |Request for |## Verified recovery context)", re.M)
+# The first complete heading after dispatch facts delimits the part written by the resume assembler.
+_RESUME_INPUT = re.compile(
+    r"^(?:Previous turn's result \(turn [0-9]+\):|Request for (?:this turn(?:, [^\n]+)?|the interrupted turn):"
+    r"|## Verified recovery context|## Batch leg / retry brief)\n", re.M)
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CHANGE_REF = re.compile(r"([^\s=]+)=([0-9a-f]{64})")
 _UPDATED_REF = re.compile(r"^- (\S+) \[이후 갱신\] ")
@@ -3290,7 +3293,10 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
                 session_id = recorded_session
             resumed = meta.get("session") == "resumed"
             if resumed:
-                text = _RESUME_INPUT.split(text, maxsplit=1)[0]
+                boundary = _RESUME_INPUT.search(text)
+                if boundary is None:
+                    break  # A torn prefix can look exactly like a turn without changes.
+                text = text[:boundary.start()]
             delivered = parse_delivered_memory(text, previous)
             if delivered["evidence"] == "current":
                 for record in delivered["records"]:

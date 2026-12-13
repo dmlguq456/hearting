@@ -537,11 +537,13 @@ class MemoryChangesPromptTest(unittest.TestCase):
         self.assertEqual([line for line in returned.splitlines() if "[이후 " in line], ["- A [이후 갱신] 표 v1"])
 
     def test_a_broken_predecessor_chain_never_bridges_to_an_older_session(self):
-        self.record(body="표 v2")
+        self.record()
         self.archive(FIRST, self.saved_prompt([("A", "표 v1")]), session_id="older")
-        self.archive(self.SECOND, "quiet turn", session="resumed", session_id="other", continues_attempt_id=FIRST)
+        quiet = self.prompt()
+        self.archive(self.SECOND, quiet, session="resumed", session_id="other", continues_attempt_id=FIRST)
+        self.update(body="표 v2")
         self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.SECOND, self.THIRD))
-        self.archive(self.THIRD, "quiet turn", session="resumed", continues_attempt_id=self.THIRD)
+        self.archive(self.THIRD, quiet, session="resumed", continues_attempt_id=self.THIRD)
         self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.THIRD, self.FOURTH))
 
     def test_session_identity_from_logs_also_bounds_the_retained_chain(self):
@@ -577,6 +579,8 @@ class MemoryChangesPromptTest(unittest.TestCase):
         legacy = "\n".join([self.wb.BOOTSTRAP_SECTION_HEAD, self.wb._MEMORY_HEAD,
                             "## [preference] A (project)", "옛 지시", "", "Assignment:", "Table", ""])
         for name, damaged in {
+            "before heading": replacement[:replacement.index(self.wb._CHANGES_HEAD)],
+            "partial heading": replacement[:replacement.index(self.wb._CHANGES_HEAD) + 12],
             "torn": replacement.replace(end, end[:-1]),
             "missing footer": replacement.replace(end, ""),
             "orphan line": replacement.replace(end, "").replace(self.wb._CHANGES_HEAD, ""),
@@ -596,6 +600,32 @@ class MemoryChangesPromptTest(unittest.TestCase):
                                      ["- B [이후 갱신] 설명 v3"])
                     self.assertNotIn("A=", text)
                     self.assertNotIn("C=", text)
+
+    def test_incomplete_last_resume_neither_repeats_nor_guesses_a_correction(self):
+        self.record(body="표 v2")
+        self.archive(FIRST, self.saved_prompt([("A", "표 v1")]))
+        changed = self.prompt()
+        path = self.archive(self.SECOND, changed, session="resumed", continues_attempt_id=FIRST)
+        self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.SECOND, self.THIRD))
+        for cut in (changed.index(self.wb._CHANGES_HEAD), changed.index("Request for this turn:") + 12):
+            path.write_text(changed[:cut], encoding="utf-8")
+            for body in ("표 v2", "표 v3"):
+                with self.subTest(cut=cut, body=body):
+                    self.update(body=body)
+                    self.assertEqual(self.prompt(self.SECOND, self.THIRD), self.prompt(self.SECOND, ""))
+
+    def test_quiet_resume_ends_at_the_previous_result_or_interrupted_request(self):
+        self.record()
+        self.archive(FIRST, self.saved_prompt([("A", "표 v1")]))
+        quotation = self.wb._CHANGES_HEAD + "\n- A [이후 갱신] 인용문"
+        with mock.patch.object(UC, "previous_result", return_value=quotation):
+            quiet = self.prompt()
+        retry = self.prompt(automatic_retry_of=FIRST, continuation_text=quotation)
+        self.update(body="표 v2")
+        for attempt, text in ((self.SECOND, quiet), (self.THIRD, retry)):
+            with self.subTest(attempt=attempt):
+                self.archive(attempt, text, session="resumed", continues_attempt_id=FIRST)
+                self.assertIn("- A [이후 갱신] 표 v2", self.prompt(attempt, self.FOURTH))
 
     def test_reinforcement_access_and_quoted_blocks_do_not_change_the_baseline(self):
         self.record()
@@ -728,14 +758,20 @@ class MemoryChangesPromptTest(unittest.TestCase):
                 self.assertIn("- A [이후 갱신] 표 v2", got.splitlines())
                 fresh = UC.owner_turn_prompt(args, self.FRESH, self.METADATA, "FULL", "", self.jobs)
                 self.assertNotIn(self.wb._CHANGES_HEAD, fresh)
-        retry = UC.owner_turn_prompt(self.args(worker_type="owner", unit="_kernel/owner", continues_attempt_id=None,
-                                               automatic_retry_of=FIRST, current=""), self.RESUMED,
-                                     self.METADATA, "FULL", "", self.jobs)
-        self.archive(self.SECOND, retry, session="resumed", automatic_retry_of=FIRST,
-                     worker_type="owner", unit="_kernel/owner", dispatch_depth="1")
-        args = self.args(self.SECOND, self.THIRD, worker_type="owner", unit="_kernel/owner")
-        self.assertIn("- A [이후 갱신] 표 v2", UC.owner_turn_prompt(
-            args, self.RESUMED, self.METADATA, "FULL", "", self.jobs).splitlines())
+        for i, header in enumerate(("", "## Verified recovery context", "## Batch leg / retry brief")):
+            with self.subTest(header=header):
+                self.update(body="표 v1")
+                attempt = f"att-retry-{i}"
+                args = self.args(worker_type="owner", unit="_kernel/owner", continues_attempt_id=None,
+                                 automatic_retry_of=FIRST, current=attempt)
+                recovery = f"\n\n{header}\n{self.wb._CHANGES_HEAD}\n" if header else ""
+                retry = UC.owner_turn_prompt(args, self.RESUMED, self.METADATA, "FULL", recovery, self.jobs)
+                self.archive(attempt, retry, session="resumed", automatic_retry_of=FIRST,
+                             worker_type="owner", unit="_kernel/owner", dispatch_depth="1")
+                self.update(body="표 v2")
+                args = self.args(attempt, self.THIRD, worker_type="owner", unit="_kernel/owner")
+                self.assertIn("- A [이후 갱신] 표 v2", UC.owner_turn_prompt(
+                    args, self.RESUMED, self.METADATA, "FULL", "", self.jobs).splitlines())
 
 
 class KeepWindowTest(unittest.TestCase):

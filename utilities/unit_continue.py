@@ -633,6 +633,9 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
             # The woken session holds the later request itself, but its children read this
             # launch's refs: carry that request's ref through the replacement lineage too.
             taken_over_turn(jobs, args.automatic_retry_of, args=args)
+        # A retry without a recovery brief still needs a request after the dispatch facts.
+        if not recovery:
+            recovery = "\n\nRequest for the interrupted turn:\nContinue the existing assignment.\n"
         return (f"This continues the earlier owner's work on the same route, in its own session, as a new attempt. "
                 f"{OWNER_SCOPE} The dispatch facts below are this attempt's. Read the context that follows, then "
                 f"continue; end with the final handoff as before.\n\n{metadata_block}{recovery}")

@@ -1796,6 +1796,11 @@ another caller is refused. A stopped route takes no later request; a BLOCKED or 
 the owner input path above. A route with review nodes keeps its review records and takes the new request as a new
 route. A shared Codex owner home drops session files no owner holds an hour after their last write.
 
+When a unit or owner resumes, Hearting compares preferences against the latest preserved delivery of each
+record in that session. A resumed input can show that nothing changed only if its dispatch facts reach the
+start of the previous result, request or recovery context. If the archive ends earlier, comparison stops
+there. Later confirmed deliveries still count, and the session continues even without a comparison.
+
 ### §5.11. Commit and Push Policy for `<agent-home>`
 
 Fleet's two-hex session numbers have one shared resolver,
