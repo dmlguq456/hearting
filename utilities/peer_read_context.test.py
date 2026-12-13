@@ -71,6 +71,35 @@ class PeerReadContextTest(unittest.TestCase):
         self.assertEqual(
             JOIN.current_attempt_row(self.jobs, "att-c").status, "done")
 
+    def test_append_only_snapshot_reobserves_after_atomic_replace(self):
+        # R2 review: a view read earlier in this pass must not be promoted to
+        # the first snapshot after the writer atomically replaced the file.
+        self.jobs.write_text(row("att-a", "open") + "\n")
+        context = PeerReadContext(registry_append_only=True)
+        self.assertEqual(context.registry_view(self.jobs, append_only=True).record_count, 1)
+        replacement = Path(self.tmp.name) / "jobs.new"
+        replacement.write_text(row("att-a", "done") + "\n" + row("att-b") + "\n")
+        os.replace(replacement, self.jobs)
+        snap = context.registry_snapshot(self.jobs)
+        self.assertEqual(snap.view.record_count, 2)
+        self.assertEqual(snap.lines, tuple(self.jobs.read_text().splitlines()))
+        record, error = snap.view.completion_attempt("att-a")
+        self.assertIsNone(error)
+        self.assertEqual(record.status, "done")
+
+    def test_append_only_snapshot_falls_back_for_noncanonical_line_separators(self):
+        # R2 review: with CR/FF line boundaries the full snapshot keeps the
+        # plain splitlines() text; the append-only view path must not serve
+        # its LF-segmented lines instead.
+        for tail in ("partial\rsecond", "partial\x0csecond\n"):
+            with self.subTest(tail=tail):
+                self.jobs.write_text(row("att-a") + "\n" + tail)
+                CACHE.clear_cache()
+                snap = PeerReadContext(registry_append_only=True).registry_snapshot(self.jobs)
+                full = CACHE.registry_snapshot(self.jobs)
+                self.assertEqual(snap.lines, full.lines)
+                self.assertEqual(snap.complete, full.complete)
+
     def test_unrelated_invalid_schema_is_ignored_and_exact_invalid_schema_fails(self):
         self.jobs.write_text(row("att-good") + "\n" + row("att-bad", schema="1") + "\n")
         context = PeerReadContext()

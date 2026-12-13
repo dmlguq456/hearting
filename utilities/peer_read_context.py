@@ -130,25 +130,42 @@ class PeerReadContext:
         jobs = Path(jobs)
         key = self.jobs_key(jobs)
         if key not in self._registry_snapshots:
+            view = None
             if self.registry_append_only:
                 # The runner's append-only contexts already assert the writer
                 # protocol for their views; serving the snapshot from that
                 # same tail-read view keeps one generation per pass without
-                # re-reading the whole registry for the snapshot's sake. The
-                # view, its lines and its completeness are the same bytes a
-                # full stable read would return for this generation.
-                from dispatch_registry_cache import RegistrySnapshot
+                # re-reading the whole registry for the snapshot's sake.
+                # Writer-protocol assertion (R2): append or atomic replace only;
+                # a same-inode rewrite of the prefix is outside that contract.
+                from dispatch_registry_cache import RegistrySnapshot, _stat_signature
 
                 try:
-                    view = self.registry_view(jobs, append_only=True)
+                    candidate = self.registry_view(jobs, append_only=True)
                 except FileNotFoundError:
-                    view = None
-                self._registry_snapshots[key] = None if view is None else RegistrySnapshot(
+                    candidate = None
+                if candidate is not None:
+                    # Re-verify the generation just before promoting the view:
+                    # an atomic replace or shrink since the view was built
+                    # must re-observe, never serve the old generation. The
+                    # eligibility mirror matches _observe_generation's own
+                    # condition for trusting view.lines as the exact text.
+                    try:
+                        same_generation = _stat_signature(jobs.stat()) == tuple(candidate.signature)
+                    except OSError:
+                        same_generation = False
+                    if (same_generation and candidate._prefix_reuse_eligible
+                            and not candidate.has_invalid_utf8):
+                        view = candidate
+            if view is not None:
+                self._registry_snapshots[key] = RegistrySnapshot(
                     path_identity=str(jobs.absolute()), resolved_path=view.resolved_path,
                     signature=tuple(view.signature), view=view, _pinned=[view, None],
                     complete=not view.completeness_reason,
                     reason=view.completeness_reason)
             else:
+                # Changed since the view, or text the view path cannot serve
+                # exactly: fall back to the ordinary full snapshot below.
                 from dispatch_registry_cache import registry_snapshot
 
                 try:
