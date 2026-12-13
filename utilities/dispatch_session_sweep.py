@@ -2220,7 +2220,8 @@ def _opencode_prior_delivery_bodies(rendered: str, members: list[tuple[Path, dic
 
 
 def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
-                                    session_id: str, messages=None, *, notice_context=None) -> list[dict]:
+                                    session_id: str, messages=None, *, notice_context=None,
+                                    deadline_ns: int | None = None) -> list[dict]:
     """Rebuild only batches named by native markers and verify their exact body.
 
     Markers select candidate records; the rendered body and each current immutable
@@ -2245,8 +2246,14 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
         native_rows.append((text, markers))
         candidate_ids.update(delivery_id for delivery_id, _digest in markers)
 
+    if not candidate_ids:
+        # No marker named a batch: the discovery below would only repeat the
+        # claim pass's own enumeration, at full lineage cost, on every tick.
+        return []
+
     for root in roots:
-        records, _count = addressed_records(root, recipient_kind, session_id, read_context=read_context)
+        records, _count = addressed_records(root, recipient_kind, session_id,
+                                            read_context=read_context, deadline_ns=deadline_ns)
         for record in records:
             delivery_id = record.get("delivery_id")
             if delivery_id in candidate_ids:
@@ -2255,7 +2262,8 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
     # Open records are already enumerated above. Look up only marker-selected
     # terminal records so an ACKed member can validate the old complete batch.
     harness = _recipient_harness(recipient_kind)
-    recipients = storage_recipients(session_id, harness=harness, read_context=read_context)
+    recipients = storage_recipients(session_id, harness=harness, read_context=read_context,
+                                    deadline_ns=deadline_ns)
     for delivery_id in candidate_ids - by_id.keys():
         for root in roots:
             for storage, allowed in recipients:
@@ -2855,7 +2863,8 @@ def main(argv: list[str] | None = None) -> int:
                 if expected["bindings"]:
                     expected_messages.append(expected)
             expected_messages.extend(_opencode_delivery_expectations(
-                roots, args.recipient_kind, args.session, handed.get("messages"), notice_context=notice_context))
+                roots, args.recipient_kind, args.session, handed.get("messages"), notice_context=notice_context,
+                deadline_ns=deadline_ns))
         else:
             supplied = handed.get("expected_native_messages")
             if isinstance(supplied, list):
@@ -2981,8 +2990,16 @@ def main(argv: list[str] | None = None) -> int:
             native_evidence = (opencode_messages_evidence(
                 handed.get("messages"), args.session,
                 _opencode_delivery_expectations(roots, args.recipient_kind, args.session,
-                                                handed.get("messages"), notice_context=notice_context))
+                                                handed.get("messages"), notice_context=notice_context,
+                                                deadline_ns=deadline_ns))
                                if args.action == "deliver" else None)
+            # The expectations rebuild above is preparation, not the claim pass:
+            # under load it can spend the action budget before discovery starts,
+            # and every tick then claimed nothing (measured 2026-12-13: OpenCode
+            # runtime notices waited ~2 days behind `nothing-claimed` ticks).
+            # The claim pass gets its own budget measured from here.
+            sweep_deadline_ns = (time.monotonic_ns() + int(ACTION_BUDGET_SECONDS * 1_000_000_000)
+                                 if args.action == "deliver" else deadline_ns)
             for root in roots:
                 if args.action == "activate":
                     records = activate(root, args.recipient_kind, args.session,
@@ -2992,7 +3009,7 @@ def main(argv: list[str] | None = None) -> int:
                     records, _entries = sweep_deliver(
                         root, args.recipient_kind, args.session,
                         native_evidence=native_evidence, notice_context=notice_context,
-                        deadline_ns=deadline_ns)
+                        deadline_ns=sweep_deadline_ns)
                 if records:
                     batches.append((root, records))
             import session_notice

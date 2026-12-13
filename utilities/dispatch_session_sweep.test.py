@@ -2719,6 +2719,44 @@ for (let i = 0; i < 100 && !prompts.length; i++) await new Promise(r => setTimeo
             ]), 0)
         return json.loads(output.getvalue())
 
+    def test_expectations_without_markers_skip_discovery(self):
+        # No marker named a batch: expectations must not re-run the claim
+        # pass's discovery (measured 2026-12-13: that unbounded re-run ate
+        # the action budget on every tick and starved OpenCode delivery).
+        with mock.patch.object(SWEEP, "addressed_records",
+                               side_effect=AssertionError("discovery ran without markers")):
+            self.assertEqual(SWEEP._opencode_delivery_expectations(
+                [self.root], "opencode-turn", self.SID, []), [])
+            self.assertEqual(SWEEP._opencode_delivery_expectations(
+                [self.root], "opencode-turn", self.SID,
+                [{"role": "user", "parts": [{"type": "text", "text": "plain prompt"}]}]), [])
+
+    def test_deliver_claim_pass_gets_a_fresh_budget_after_expectations(self):
+        # The expectations rebuild may consume the whole action budget under
+        # load; the claim pass must still claim in the same tick.
+        self.seed_turn()
+        clock = [time.monotonic_ns()]
+        original = SWEEP._opencode_delivery_expectations
+
+        def slow_expectations(*args, **kwargs):
+            result = original(*args, **kwargs)
+            clock[0] += int((SWEEP.ACTION_BUDGET_SECONDS + 30) * 1_000_000_000)
+            return result
+
+        output = io.StringIO()
+        with mock.patch.object(SWEEP, "_state_roots", return_value=[self.root]), \
+                mock.patch.object(SWEEP, "_opencode_delivery_expectations", slow_expectations), \
+                mock.patch.object(SWEEP.time, "monotonic_ns", side_effect=lambda: clock[0]), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"messages": []}))), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(SWEEP.main([
+                "deliver", "--recipient-kind", "opencode-turn", "--session", self.SID,
+            ]), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual([item["delivery_id"] for item in result["records"]],
+                         ["delivery-" + "a" * 32])
+        self.assertEqual(self.state(), "claimed")
+
     def test_v2_plugin_delivers_one_turn_and_settles_without_resend(self):
         """The V2 translation layer carries one opencode-turn record through the native
         prompt shape, settles it from session.context, and does not send it again."""
