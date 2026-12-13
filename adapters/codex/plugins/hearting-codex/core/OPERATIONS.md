@@ -3165,7 +3165,8 @@ free grid cell, then an agent-free empty shell, then a split of the reference
 pane itself — only while the tab holds fewer than four panes; a tab of four
 or more takes no fifth: the start reuses a confirmed empty shell of that tab, else
 of another tab of the workspace, else opens a new tab, and another tab's pane is
-not split. Existing
+not split. An explicit `--beside` is the exception: it splits the reference pane
+inside that named tab however full the tab already is. Existing
 tab names, layouts and sizes are preserved apart from filling an available grid
 cell. Openings in one workspace serialize on the
 peer-start claim `peer-starts/<sha256(session:workspace)>.lock`, the file pinned
@@ -3275,9 +3276,10 @@ Same-seat succession uses `peer-steward.py start <name> --kind <harness>`,
 which with no `--pane` or `--beside` uses the calling pane (`HERDR_PANE_ID`)
 as its placement reference, in the Git primary checkout (the calling cwd outside
 Git) unless `--cwd` names another. `--beside` fixes the reference tab and
-placement stays inside it while that tab holds fewer than four panes; with four
-or more the start takes a confirmed empty shell or a new tab, in the order above;
-it does not select the split direction; `--pane` retains explicit reuse. Placement follows the window
+placement stays inside it: an explicit `--beside` splits the reference pane
+itself however full that tab already is, while a start that merely borrows
+the calling pane keeps the fewer-than-four rule above; it does not select
+the split direction; `--pane` retains explicit reuse. Placement follows the window
 contract above, and `start` holds the workspace claim through launch so
 concurrent starts cannot claim the same shell or subdivide a stale layout.
 Names longer than Herdr's 32-character limit are explained before any placement

@@ -592,6 +592,20 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
             self.assertIsNone(current)
             self.assertEqual(error, "target-identity-changed")
 
+    def test_korean_display_name_resolves_by_registered_slug(self):
+        # The receipt names the session "새 세션" but herdr registered it under
+        # its slug; prompt by the display name must still find it.
+        slug = peer_steward._herdr_agent_name("새 세션")
+        row = self._inventory_row(sid="sid-child", name=slug)
+        self._set_inventory([row])
+        with mock.patch.object(peer_steward, "_prompt_agent_inventory",
+                               return_value=([row], None)), \
+             mock.patch.object(peer_steward, "_retire_target", side_effect=self._target_for), \
+             mock.patch.object(peer_steward, "_retire_pane_info", side_effect=self._pane_info_for):
+            current, error, _panes = peer_steward._resolve_prompt_target("새 세션")
+        self.assertIsNone(error)
+        self.assertEqual((current["session_id"], current["pane"]), ("sid-child", "w1:pX"))
+
     def test_native_process_wins_over_stale_label_but_other_native_sid_is_protected(self):
         ident = {"harness": "claude", "session_id": "stale-label", "pane": "w1:pX", "name": "peer"}
         info = self._pane_info_for("w1:pX")
