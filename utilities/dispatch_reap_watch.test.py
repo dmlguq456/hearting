@@ -555,6 +555,31 @@ class DispatchReapWatchTest(unittest.TestCase):
             self.assertEqual(meta['launch_claimed'], '0')
             self.assertNotIn('pid', meta)
 
+    def test_leader_gone_open_row_reaps_tagged_setsid_survivor(self):
+        # The leader process is gone (its helper already exited) and the row is
+        # still open with no terminal envelope: the tagged setsid survivor is
+        # residue of a dead writer, so the reap must collect it instead of
+        # waiting forever for a terminal basis that will never arrive.
+        import route_parent_close as CLOSE
+        with tempfile.TemporaryDirectory() as td:
+            jobs = Path(td) / 'jobs.log'
+            attempt = unique_attempt_id('att-leader-gone-residue')
+            identity = self._tagged_residue_worker(attempt, ignore_term=True)
+            self.assertEqual(
+                D.attempt_tagged_descendants({'attempt_id': attempt, **identity}).state,
+                'populated')
+            metadata = ','.join(f'{key}={value}' for key, value in {
+                **identity, 'attempt_id': attempt, 'launch_lifecycle': 'detached',
+                'pid_scope': 'namespace-local',
+            }.items())
+            fields = ['2026-10-09T00:00:00Z', 'running', '/repo', '/wt', 'worker',
+                      f'{CURRENT},{metadata}']
+            jobs.write_text('\t'.join(fields) + '\n')
+            CLOSE.reap_terminal_descendants(jobs, fields)
+            self.assertEqual(
+                D.attempt_tagged_descendants({'attempt_id': attempt, **identity}).state,
+                'empty')
+
     def test_pidless_cleanup_preserves_resource_tagged_residue_unsettled(self):
         # The pid-less branch keeps the resource policy: a survivor carrying
         # a resource-run tag is not agent residue, so cleanup stays unsettled
