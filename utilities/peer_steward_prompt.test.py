@@ -2907,27 +2907,75 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
         return (mock.patch.object(peer_steward, "_recipient_ended_no_successor",
                                   return_value=verdict),)
 
+    def _seat_graph(self, edges=(), unresolved=frozenset()):
+        import dispatch_seat_handover as handover
+        return handover.LineageGraph(
+            edges=(), unresolved=frozenset(), ledger_keys=None, ledger_rows=None,
+            binding_rows=None, generation=(), seat_edges=tuple(edges),
+            seat_unresolved=frozenset(unresolved))
+
     def test_ended_no_successor_helper_uses_only_positive_proof(self):
         import dispatch_seat_handover
         import peer_steward_native
 
-        def helper(lifetime, disposition):
+        def helper(lifetime, graph):
             with mock.patch.object(peer_steward_native, "native_lifetime",
                                    return_value=lifetime), \
                  mock.patch.object(dispatch_seat_handover, "lineage_graph",
-                                   return_value={}), \
-                 mock.patch.object(dispatch_seat_handover, "_chain_end",
-                                   return_value=(self.sid, disposition)):
+                                   return_value=graph):
                 return peer_steward._recipient_ended_no_successor("claude", self.sid)
 
-        self.assertTrue(helper("ended", "self"))
-        self.assertFalse(helper("ended", "successor"))
-        self.assertFalse(helper("unknown", "self"))
-        self.assertFalse(helper("live", "self"))
+        self.assertTrue(helper("ended", self._seat_graph()))
+        # A retire-only successor (a seat edge with no tidy edge) still counts:
+        # the tidy-only chain end called this "self" and ended the duty.
+        self.assertFalse(helper("ended", self._seat_graph(
+            edges=((("claude", self.sid), ("claude", "successor-sid")),))))
+        self.assertFalse(helper("ended", self._seat_graph(
+            unresolved={("claude", self.sid)})))
+        self.assertFalse(helper("unknown", self._seat_graph()))
+        self.assertFalse(helper("live", self._seat_graph()))
         with mock.patch.object(peer_steward_native, "native_lifetime",
                                side_effect=OSError("unreadable")):
             self.assertFalse(peer_steward._recipient_ended_no_successor("claude", self.sid))
         self.assertFalse(peer_steward._recipient_ended_no_successor("claude", ""))
+
+    def test_ended_no_successor_reads_census_and_graph_once_per_pass(self):
+        # Five duties in one pass share one census and one lineage graph; the
+        # judgement is still per duty. (Review 🔴2: per-duty census walks.)
+        import dispatch_seat_handover
+        import peer_steward_native
+        from peer_read_context import PeerReadContext
+
+        builds = []
+        observations = []
+
+        def fake_end_observation():
+            builds.append(1)
+            return object()
+
+        def fake_lifetime(_harness, _sid, *, observation=None):
+            observations.append(observation)
+            return "ended"
+
+        graph_builds = []
+
+        def fake_graph(*_args, **_kwargs):
+            graph_builds.append(1)
+            return self._seat_graph()
+
+        context = PeerReadContext()
+        with mock.patch.object(peer_steward_native, "end_observation",
+                               side_effect=fake_end_observation), \
+             mock.patch.object(peer_steward_native, "native_lifetime",
+                               side_effect=fake_lifetime), \
+             mock.patch.object(dispatch_seat_handover, "lineage_graph",
+                               side_effect=fake_graph):
+            verdicts = [peer_steward._recipient_ended_no_successor(
+                "claude", f"sid-{index}", read_context=context) for index in range(5)]
+        self.assertEqual(verdicts, [True] * 5)
+        self.assertEqual(len(builds), 1)
+        self.assertEqual(len(set(observations)), 1)
+        self.assertEqual(len(graph_builds), 1)
 
     def test_run_notice_ends_only_on_ended_no_successor_proof(self):
         import contextlib
@@ -2970,7 +3018,7 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(len(duties), 2)
         calls = {"n": 0}
 
-        def verdict(_harness, _sid):
+        def verdict(_harness, _sid, **_kwargs):
             calls["n"] += 1
             return calls["n"] == 1
 
@@ -3080,7 +3128,7 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
         import contextlib
         jobs, pending, sid, did, store, duty = self._registered_stale_fixture()
 
-        def verdict(_harness, _sid):
+        def verdict(_harness, _sid, **_kwargs):
             store.update(duty["id"], state="complete", delivery="acked",
                          cleanup="complete")
             return True

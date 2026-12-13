@@ -5941,24 +5941,30 @@ def _ensure_sender_delay_notice_if_due(row, store=None):
     return None
 
 
-def _recipient_ended_no_successor(harness, recipient_sid) -> bool:
+def _recipient_ended_no_successor(harness, recipient_sid, *, read_context=None) -> bool:
     """The one proof that ends a waiting duty: the recipient session's life is
-    positively ``ended`` and its lineage ends at itself (no successor).
+    positively ``ended`` and its seat lineage ends at itself (no successor).
 
     Absence, a name or a pane never proves this: ``unknown`` lifetime, an
     unreadable lineage, a live recipient or a successor all keep the duty
-    waiting. The proof reads no session list; callers judge it fresh for each
-    duty/recipient instead of reusing an earlier verdict.
+    waiting. The lineage judgment is ``_seat_end`` (tidy and retire edges
+    alike), not the tidy-only chain end. Both proofs reuse the pass's shared
+    readings (`read_context`): one census and one lineage graph per pass
+    however many duties ask; the verdict itself is still judged fresh per
+    duty/recipient, so a recipient who returns mid-batch is caught next pass.
     """
     if not harness or not recipient_sid:
         return False
     try:
-        from peer_steward_native import native_lifetime
-        if native_lifetime(harness, recipient_sid) != "ended":
+        from peer_steward_native import end_observation, native_lifetime
+        observation = (read_context.end_observation(end_observation)
+                       if read_context is not None else None)
+        if native_lifetime(harness, recipient_sid, observation=observation) != "ended":
             return False
         import dispatch_seat_handover as handover
-        _end, disposition = handover._chain_end(
-            handover.lineage_graph(), harness, recipient_sid)
+        graph = handover._pass_lineage_graph(read_context)
+        _end_sid, _end_harness, disposition = handover._seat_end(
+            graph, harness, recipient_sid)
         return disposition == "self"
     except Exception:  # noqa: BLE001 - an unreadable proof proves nothing
         return False
@@ -6552,7 +6558,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None,
                             "recipient_pid_start": row.metadata.get("parent_runtime_pid_start", "")},
                             skip_unchanged=True)
                         return
-            if _recipient_ended_no_successor(recipient_harness, recipient_sid):
+            if _recipient_ended_no_successor(recipient_harness, recipient_sid,
+                                             read_context=read_context):
                 # The recipient's end is positively proven (no successor):
                 # end the duty instead of re-observing it every pass. The
                 # pending record stays sweep-owned; only the duty ends here
@@ -7924,7 +7931,8 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                 # handover or transfer that landed first win.
                 if ((duty.get("intent") or {}).get("kind") == "run-notice"
                         and "answer_binding" not in (item[4].get("receipt") or {})
-                        and _recipient_ended_no_successor(harness, recipient_sid)):
+                        and _recipient_ended_no_successor(
+                            harness, recipient_sid, read_context=read_context)):
                     obs = duty.get("observation") or {}
                     store.update(duty["id"], state="cancelled", delivery="failed",
                                  cleanup="complete",
