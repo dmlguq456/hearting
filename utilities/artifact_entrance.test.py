@@ -548,6 +548,31 @@ class RefreshWorkerTests(EntranceFixture):
             self.assertEqual(children[-1].wait(timeout=10), 0)
         self.assertEqual(len(children), 2)
 
+    def test_refresh_worker_is_spawned_without_the_attempt_tag(self):
+        self.cycle("2026-01-02_one", "2026-01-02_alpha",
+                   [("artifacts/final_report.md", "# Safe\n\nBody.\n")])
+        captured, children = {}, []
+        popen = subprocess.Popen
+
+        def spawn(args, **kwargs):
+            captured.update(kwargs)
+            child = popen(args, **kwargs)
+            children.append(child)
+            return child
+
+        self.addCleanup(lambda: [child.wait(timeout=10) for child in children])
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_ATTEMPT_ID": "att-owner",
+                                          "AGENT_DISPATCH_PARENT_ATTEMPT_ID": "att-parent"}), \
+                mock.patch.object(E, "in_test_process", return_value=False), \
+                mock.patch.object(E.subprocess, "Popen", side_effect=spawn):
+            E.request_refresh(self.root)
+            self.assertEqual(children[-1].wait(timeout=10), 0)
+        env = captured.get("env")
+        self.assertIsNotNone(env)
+        self.assertNotIn("AGENT_DISPATCH_ATTEMPT_ID", env)
+        self.assertNotIn("AGENT_DISPATCH_PARENT_ATTEMPT_ID", env)
+        self.assertIn("PATH", env)
+
     def test_refresh_failure_releases_worker_for_the_next_request(self):
         self.cycle("2026-01-02_one", "2026-01-02_alpha",
                    [("artifacts/final_report.md", "# Safe\n\nBody.\n")])
