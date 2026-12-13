@@ -430,6 +430,15 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   choice or confirmation needs the person's answer, it is not put here:
   register it as a question, which stands on the question screens (the status document does not
   list it).
+
+  The decision seat is the question screens alone. When a job needs the person's answer, the
+  session that finds it runs `hearting run questions ask '…' --choice … --recommend N` (naming
+  the recommended choice), adds one note line to the job naming the question
+  (`question: S4:<id>`, by `hearting run backlog note`), and leaves the job at `state: waiting`.
+  When the answer comes back to that session, that session moves the job — `state: ready` when
+  the answer lets the work start, or closes it — and notes the chosen answer and the question id
+  on the job. `discuss` is only for a direction still being settled between sessions; it never
+  holds a decision waiting on the person. No new state, field or check carries this.
 - **`date:` line.** `YYYY-MM-DD`, the day the job came up; a date that does not exist or two
   different dates is no date (shown `—`).
 - **`priority:` line.** A session may assign 1 to work the person requested, 2 to defects that stop

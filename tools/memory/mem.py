@@ -2713,18 +2713,177 @@ def topics(query=None, limit=30, include_superseded=False):
 
 
 def _recall_sessions(query, cwd):
+    """Raw historical transcripts across every harness's session records.
+
+    Claude's per-project JSONL, Codex rollouts and OpenCode's session DB, one
+    labeled line per hit, round-robin across tools under the old 30-line cap.
+    `cwd` scoping narrows Codex/OpenCode by the cwd each record itself carries
+    (rollout session_meta, session directory); a record without one is out of
+    scope. Compressed Codex records (.jsonl.zst) have no reader here yet: they
+    are counted and skipped, never read."""
+    has_rg = subprocess.run(["bash", "-c", "command -v rg"], capture_output=True).returncode == 0
+    claude_base = PROJECTS / encode_project_dir(Path.cwd()) if cwd else PROJECTS
+    per_tool = [
+        _recall_claude_sessions(query, cwd, has_rg),
+        _recall_codex_sessions(query, cwd, has_rg),
+        _recall_opencode_sessions(query, cwd),
+    ]
+    lines = []
+    index = 0
+    while len(lines) < 30 and any(index < len(tool) for tool in per_tool):
+        for tool_lines in per_tool:
+            if index < len(tool_lines) and len(lines) < 30:
+                lines.append(tool_lines[index])
+        index += 1
+    if lines:
+        print("\n".join(lines))
+    elif not claude_base.exists():
+        print(f"(no session records: {claude_base})")
+    else:
+        print("(no session matches)")
+    skipped = per_tool[1].skipped_zst if hasattr(per_tool[1], "skipped_zst") else 0
+    if skipped:
+        print(f"(skipped {skipped} compressed codex session records (.jsonl.zst))")
+
+
+def _rg_or_grep_lines(query, base, has_rg, cap=300):
+    targets = [str(base)] if isinstance(base, (str, Path)) else [str(p) for p in base]
+    if has_rg:
+        cmd = ["rg", "-i", "-oP", "-n", "--no-heading", "-g", "*.jsonl",
+               r".{0,40}\Q" + query + r"\E.{0,140}", *targets]
+    else:
+        recursive = ["-r"] if len(targets) == 1 and Path(targets[0]).is_dir() else []
+        cmd = ["grep", "-i", "-n", *recursive, "--include=*.jsonl", query, *targets]
+    return subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()[:cap]
+
+
+def _recall_claude_sessions(query, cwd, has_rg):
     base = PROJECTS / encode_project_dir(Path.cwd()) if cwd else PROJECTS
     if not base.exists():
-        print(f"(no session records: {base})")
-        return
-    rg = subprocess.run(["bash", "-c", "command -v rg"], capture_output=True).returncode == 0
-    if rg:
-        cmd = ["rg", "-i", "-oP", "-n", "--no-heading", "-g", "*.jsonl",
-               r".{0,40}\Q" + query + r"\E.{0,140}", str(base)]
+        return []
+    return [f"claude: {line}" for line in _rg_or_grep_lines(query, base, has_rg)[:30]]
+
+
+def _codex_rollout_cwd(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            first = json.loads(fh.readline())
+    except (OSError, ValueError):
+        return None
+    if isinstance(first, dict) and first.get("type") == "session_meta":
+        cwd = (first.get("payload") or {}).get("cwd")
+        return str(Path(cwd).resolve()) if isinstance(cwd, str) and cwd else None
+    return None
+
+
+class _CodexSessionLines(list):
+    skipped_zst = 0
+
+
+def _recall_codex_sessions(query, cwd, has_rg):
+    base = Path(os.environ.get("CODEX_SESSIONS", CODEX_SESSIONS))
+    lines = _CodexSessionLines()
+    if not base.exists():
+        return lines
+    lines.skipped_zst = sum(1 for _ in base.rglob("*.jsonl.zst"))
+    if cwd:
+        # Pick this project's rollouts by their session_meta cwd first, then search
+        # only those files: a whole-tree search capped before the cwd filter let
+        # other projects' hits crowd this project's out.
+        want = str(Path.cwd().resolve())
+        files = [str(p) for p in sorted(base.rglob("rollout-*.jsonl"))
+                 if _codex_rollout_cwd(p) == want]
+        raw = _rg_or_grep_lines(query, files, has_rg) if files else []
     else:
-        cmd = ["grep", "-i", "-rn", "--include=*.jsonl", query, str(base)]
-    out = subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()[:30]
-    print("\n".join(out) if out else "(no session matches)")
+        raw = _rg_or_grep_lines(query, base, has_rg)
+    lines.extend(f"codex: {line}" for line in raw[:30])
+    return lines
+
+
+def _opencode_db_for_recall():
+    # Mirrors utilities/opencode_runtime.opencode_db_path (env resolution only).
+    override = str(os.environ.get("OPENCODE_DB") or "").strip()
+    home = Path(os.environ.get("HOME") or Path.home())
+    data_dir = Path(os.environ.get("OPENCODE_DATA_DIR") or os.environ.get("OPENCODE_DATA_HOME")
+                    or Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share") / "opencode").expanduser()
+    if override:
+        path = Path(override).expanduser()
+        return path if path.is_absolute() else data_dir / path
+    return data_dir / "opencode.db"
+
+
+def _recall_opencode_sessions(query, cwd):
+    """Text hits from OpenCode's session DB, legacy and v2 tables alike.
+
+    Current windows write session_v2/session_message (user rows carry data.text,
+    assistant rows data.content[] with text items); older ones wrote
+    session/part. Both pairs are searched when present, with the readable-type
+    filter in SQL so tool rows cannot eat the LIMIT."""
+    db = _opencode_db_for_recall()
+    if not db.exists():
+        return []
+    like = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    scope = [str(Path.cwd().resolve())] if cwd else []
+    needle = query.casefold()
+    lines = []
+
+    def offer(session_id, text):
+        at = str(text).casefold().find(needle)
+        if at < 0:
+            return
+        snippet = " ".join(str(text)[max(0, at - 40):at + len(query) + 140].split())
+        line = f"opencode: {session_id}: {snippet}"
+        if line not in lines:
+            lines.append(line)
+
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            tables = {row[0] for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            if {"session", "part"} <= tables:
+                where = "json_extract(p.data, '$.type') = 'text' AND p.data LIKE ? ESCAPE '\\'"
+                params = [*scope, like]
+                sql = ("SELECT s.id, p.data FROM part p JOIN session s ON s.id = p.session_id "
+                       f"WHERE {'s.directory = ? AND ' if scope else ''}{where} "
+                       "ORDER BY p.time_created DESC LIMIT 200")
+                try:
+                    rows = con.execute(sql, params).fetchall()
+                except sqlite3.Error:  # no JSON1: filter the type in Python instead
+                    sql = ("SELECT s.id, p.data FROM part p JOIN session s ON s.id = p.session_id "
+                           f"WHERE {'s.directory = ? AND ' if scope else ''}p.data LIKE ? ESCAPE '\\' "
+                           "ORDER BY p.time_created DESC LIMIT 200")
+                    rows = con.execute(sql, params).fetchall()
+                for session_id, data in rows:
+                    try:
+                        part = json.loads(data)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        offer(session_id, part.get("text") or "")
+            if {"session_v2", "session_message"} <= tables:
+                sql = ("SELECT s.id, m.data FROM session_message m "
+                       "JOIN session_v2 s ON s.id = m.session_id "
+                       f"WHERE {'s.directory = ? AND ' if scope else ''}"
+                       "m.type IN ('user', 'assistant') AND m.data LIKE ? ESCAPE '\\' "
+                       "ORDER BY m.time_created DESC LIMIT 200")
+                for session_id, data in con.execute(sql, [*scope, like]):
+                    try:
+                        message = json.loads(data)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(message, dict):
+                        continue
+                    if isinstance(message.get("text"), str):
+                        offer(session_id, message["text"])
+                    for item in message.get("content") or ():
+                        if isinstance(item, dict) and item.get("type") == "text":
+                            offer(session_id, item.get("text") or "")
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error):
+        return lines
+    return lines[:30]
 
 
 # ---------- session distill (Cluster C, D-11~13) ----------
@@ -4907,6 +5066,209 @@ def stats():
     print(f"  total: {total}  ({STORE}/memory.db)")
     if flagged_n > 0:
         print(f"  injection-flagged: {flagged_n}  (excluded from recall/inject; inspect false positives)")
+
+
+_BROWSE_META_COLUMNS = (
+    "id", "tier", "scope", "type", "status", "delivery_state", "cwd_origin", "headline",
+    "created", "updated", "strength", "last_accessed", "expires", "source", "canonical_id",
+    "superseded_by", "injection_flag", "capsule_version", "tags", "links", "entities",
+    "topics", "artifact_refs", "aliases",
+)
+_BROWSE_LIST_COLUMNS = ("tags", "links", "entities", "topics", "artifact_refs", "aliases")
+
+_BROWSE_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Memory browse</title>
+<style>
+body{font:14px system-ui,sans-serif;margin:1em;color:#222}
+.controls{display:flex;flex-wrap:wrap;gap:.5em;align-items:center;margin-bottom:.5em}
+table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #ccc;padding:.25em .5em;text-align:left;vertical-align:top}
+th{background:#f0f0f0}
+tr[data-id]{cursor:pointer}
+tr[data-id]:hover{background:#eef}
+tr.selected{background:#dde}
+.detail{border:1px solid #888;padding:.5em;margin-top:.5em;white-space:pre-wrap;word-break:break-word}
+.detail dt{font-weight:bold}
+.detail dd{margin:0 0 .25em 0}
+code{background:#eee;padding:.1em .3em}
+</style>
+</head>
+<body>
+<h1>Memory browse</h1>
+<div class="controls">
+<input id="q" type="search" placeholder="search headline or id">
+<select id="f-tier"><option value="">tier: all</option></select>
+<select id="f-scope"><option value="">scope: all</option></select>
+<select id="f-type"><option value="">type: all</option></select>
+<select id="f-status"><option value="">status: all</option></select>
+<select id="f-delivery"><option value="">delivery: all</option></select>
+<select id="f-cwd"><option value="">cwd_origin: all</option></select>
+<select id="sort">
+<option value="updated:desc">updated ↓</option>
+<option value="updated:asc">updated ↑</option>
+<option value="created:desc">created ↓</option>
+<option value="created:asc">created ↑</option>
+<option value="strength:desc">strength ↓</option>
+<option value="strength:asc">strength ↑</option>
+<option value="last_accessed:desc">last accessed ↓</option>
+<option value="last_accessed:asc">last accessed ↑</option>
+</select>
+<label><input id="show-superseded" type="checkbox"> include superseded</label>
+<label><input id="show-graveyard" type="checkbox"> include graveyard</label>
+</div>
+<div id="count"></div>
+<table><thead><tr>
+<th>id</th><th>headline</th><th>tier</th><th>scope</th><th>type</th><th>status</th>
+<th>delivery</th><th>cwd_origin</th><th>created</th><th>updated</th><th>strength</th><th>last_accessed</th>
+</tr></thead><tbody id="rows"></tbody></table>
+<div id="detail" class="detail" hidden></div>
+<script type="application/json" id="data">__ROWS_JSON__</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("data").textContent);
+const $ = id => document.getElementById(id);
+function options(sel, values){
+  for (const v of values){ const o=document.createElement("option"); o.value=v; o.textContent=v; sel.appendChild(o); }
+}
+for (const [sel, key] of [["f-tier","tier"],["f-scope","scope"],["f-type","type"],
+                          ["f-status","status"],["f-delivery","delivery_state"],["f-cwd","cwd_origin"]]){
+  options($(sel), [...new Set(DATA.rows.map(r => r[key] ?? ""))].filter(v => v !== "").sort());
+}
+function cell(tr, text){ const td=document.createElement("td"); td.textContent=text ?? ""; tr.appendChild(td); }
+function show(row){
+  const d=$("detail"); d.hidden=false; d.replaceChildren();
+  const dl=document.createElement("dl");
+  for (const [k,v] of Object.entries(row)){
+    const dt=document.createElement("dt"); dt.textContent=k;
+    const dd=document.createElement("dd");
+    dd.textContent=Array.isArray(v) ? v.join(", ") : (v ?? "");
+    dl.append(dt,dd);
+  }
+  d.appendChild(dl);
+  const cmd="mem show "+row.id+" --no-touch";
+  const p=document.createElement("p");
+  const code=document.createElement("code"); code.textContent=cmd;
+  const btn=document.createElement("button"); btn.textContent="copy";
+  btn.addEventListener("click", () => { navigator.clipboard?.writeText(cmd); });
+  p.append("Read the body with: ", code, " ", btn);
+  d.appendChild(p);
+  document.querySelectorAll("tr.selected").forEach(t => t.classList.remove("selected"));
+}
+function render(){
+  const q=$("q").value.toLowerCase();
+  const want={tier:$("f-tier").value, scope:$("f-scope").value, type:$("f-type").value,
+              status:$("f-status").value, delivery_state:$("f-delivery").value, cwd_origin:$("f-cwd").value};
+  const sup=$("show-superseded").checked, grave=$("show-graveyard").checked;
+  let rows=DATA.rows.filter(r =>
+    (grave || r.source !== "graveyard") &&
+    (sup || r.status !== "superseded") &&
+    Object.entries(want).every(([k,v]) => !v || (r[k] ?? "") === v) &&
+    (!q || (r.headline||"").toLowerCase().includes(q) || r.id.toLowerCase().includes(q)));
+  const [field, dir]= $("sort").value.split(":");
+  rows.sort((a,b) => {
+    const x=a[field] ?? "", y=b[field] ?? "";
+    const c = typeof x === "number" && typeof y === "number" ? x-y : String(x).localeCompare(String(y));
+    return dir === "desc" ? -c : c;
+  });
+  const tbody=$("rows"); tbody.replaceChildren();
+  for (const r of rows.slice(0,100)){
+    const tr=document.createElement("tr"); tr.dataset.id=r.id;
+    tr.addEventListener("click", () => { show(r); tr.classList.add("selected"); });
+    cell(tr, r.id); cell(tr, r.headline); cell(tr, r.tier); cell(tr, r.scope); cell(tr, r.type);
+    cell(tr, r.status); cell(tr, r.delivery_state); cell(tr, r.cwd_origin);
+    cell(tr, r.created); cell(tr, r.updated); cell(tr, r.strength); cell(tr, r.last_accessed);
+    tbody.appendChild(tr);
+  }
+  $("count").textContent = `showing ${Math.min(100, rows.length)} of ${rows.length} (embedded ${DATA.rows.length} records)`;
+}
+for (const id of ["q","f-tier","f-scope","f-type","f-status","f-delivery","f-cwd","sort","show-superseded","show-graveyard"])
+  $(id).addEventListener("input", render);
+render();
+</script>
+</body>
+</html>
+"""
+
+
+def _browse_meta(text):
+    try:
+        value = json.loads(text) if isinstance(text, str) else text
+    except (TypeError, ValueError):
+        return text or ""
+    if isinstance(value, list):
+        return [str(item)[:160] for item in value if isinstance(item, str)][:32]
+    return value
+
+
+def browse(out=None):
+    """Write an offline HTML page to browse every record's metadata (read-only).
+
+    The database is opened `mode=ro` and no access date is touched; bodies are
+    never embedded — a row's detail carries its metadata plus the copyable
+    `mem show <id> --no-touch` command. Superseded and graveyard rows ride
+    along hidden behind their toggles. The output defaults to the user state
+    folder (outside any repository) and is written 0600."""
+    if not DB.exists():
+        print(f"  (DB missing: {DB})")
+        return None
+    if out is None:
+        state_home = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state"))
+        out = state_home / "agent-memory" / "browse.html"
+    out = Path(out).expanduser()
+    try:
+        con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+        try:
+            columns = {row[1] for row in con.execute("PRAGMA table_info(records)")}
+            fields = [c for c in _BROWSE_META_COLUMNS if c in columns]
+            select = ", ".join(fields)
+            rows = [{**{c: (None if c not in fields else row[fields.index(c)]) for c in _BROWSE_META_COLUMNS},
+                     "source": "db"}
+                    for row in con.execute(f"SELECT {select} FROM records")]
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error) as exc:
+        print(f"  (browse unreadable: {type(exc).__name__})")
+        return None
+    for row in rows:
+        for column in _BROWSE_LIST_COLUMNS:
+            if isinstance(row.get(column), str):
+                row[column] = _browse_meta(row[column])
+    graveyard = STORE / "deleted-records.jsonl"
+    grave_rows = []
+    if graveyard.exists():
+        try:
+            for line in graveyard.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or not entry.get("id"):
+                    continue
+                grave_rows.append({**{c: entry.get(c) for c in _BROWSE_META_COLUMNS
+                                     if c != "body"},
+                                   "source": "graveyard", "deleted_at": entry.get("_deleted_at")})
+        except OSError:
+            grave_rows = []
+    payload = json.dumps({"rows": [*rows, *grave_rows]},
+                         ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    page = _BROWSE_PAGE.replace("__ROWS_JSON__", payload)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + f".tmp{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(page)
+        os.replace(tmp, out)
+        os.chmod(out, 0o600)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    print(f"browse: {out} ({len(rows)} records, {len(grave_rows)} graveyard, {out.stat().st_size} bytes)")
+    return out
 
 
 def orphans():
@@ -9025,6 +9387,9 @@ def _cli_main():
     rp = sub.add_parser("register-postit", help="Register a post-it.md path")
     rp.add_argument("path")
 
+    bw = sub.add_parser("browse", help="Write an offline HTML page to browse record metadata (read-only)")
+    bw.add_argument("--out", help="Output file (default: user state folder, outside any repository)")
+
     ex = sub.add_parser("export", help="Export the DB to dump.jsonl or profile Markdown")
     ex.add_argument("--target", choices=["dump", "profile"], default="dump")
     ex.add_argument("--apply", action="store_true", help="Write profile files (default: dry-run)")
@@ -9236,6 +9601,8 @@ def _cli_main():
         promote_candidates()
     elif args.cmd == "stats":
         stats()
+    elif args.cmd == "browse":
+        sys.exit(0 if browse(args.out) else 1)
     elif args.cmd == "sync":
         _EXCHANGE_SUPPRESS = True  # the explicit sync is the exchange
         sys.exit(sync(json_output=args.json_output))

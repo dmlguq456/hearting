@@ -1809,6 +1809,65 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(sent, [])
         schedule.assert_called_once()
 
+    def test_opencode_prompt_with_attachment_leaves_row_pending_for_native_callback(self):
+        # An OpenCode recipient with a shell attachment still does not take the
+        # screen inject: the row stays pending for the plugin callback, no shell
+        # control runs, and the receipt/via name that path, not session-shell.
+        import session_shell
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sid-steward"
+        self._set_inventory([self._inventory_row(harness="opencode", sid="sid-oc")])
+        binding = {"harness": "opencode", "sid": "sid-oc", "host_pid": 1}
+        with mock.patch.object(peer_steward, "_current_session_identity",
+                               return_value=("sid-steward", "claude")), \
+             mock.patch.object(peer_steward, "_from_name", return_value="steward"), \
+             mock.patch.object(peer_steward, "_project_of", return_value="/fixture"), \
+             mock.patch.object(session_shell, "exact_binding", return_value=(binding, "")), \
+             mock.patch.object(session_shell, "control",
+                               side_effect=AssertionError("no shell control")) as control, \
+             mock.patch.object(peer_steward, "_read_screen",
+                               side_effect=AssertionError("no window screen is read")), \
+             mock.patch.object(peer_steward, "_herdr_prompt",
+                               side_effect=AssertionError("no window input")), \
+             mock.patch.object(peer_steward, "_schedule_message_obligation") as schedule, \
+             mock.patch("builtins.print") as printed:
+            args = peer_steward.build_parser().parse_args(
+                ["prompt", "child", "[steer] exact private recipient ref"])
+            rc = peer_steward.cmd_prompt(args)
+        line = printed.call_args[0][0]
+        self.assertEqual(rc, 0, line)
+        self.assertIn("prompted=queued", line)
+        self.assertIn("via=opencode-native", line)
+        self.assertNotIn("via=session-shell", line)
+        self.assertIn("reason=awaiting-native-callback", line)
+        control.assert_not_called()
+        record = self._all_records()[-1]
+        row = peer_steward.peer_message._read_pending(record["transfer_ref"])
+        self.assertEqual(row["state"], "pending")
+        self.assertEqual(record["delivery"]["receipt"],
+                         "native-callback:awaiting-native-callback")
+        schedule.assert_called_once()
+
+    def test_opencode_runner_pass_without_attachment_holds_for_the_native_callback(self):
+        # An OpenCode row with no shell attachment is also taken by the plugin's own callback, not by a
+        # window: the courier's pass must say that, never "outside the shell, type once in that window".
+        import session_shell
+        sender = {"harness": "claude", "session_id": "sid-steward", "name": "steward"}
+        recipient = {"harness": "opencode", "session_id": "sid-oc", "name": None}
+        _text, ref = peer_steward.peer_message.prepare_peer_message(
+            "runner pass for an OpenCode row", sender, recipient, defer=True)
+        row = peer_steward.peer_message._read_pending(ref)
+        duty = peer_steward._schedule_message_obligation(row, "child")
+        self.assertIsNotNone(duty)
+        store = peer_steward.peer_obligations.ObligationStore()
+        with mock.patch.object(session_shell, "exact_binding", return_value=(None, "attachment-unavailable")), \
+             mock.patch.object(session_shell, "control", side_effect=AssertionError("no shell control")), \
+             mock.patch("peer_steward_native.native_lifetime", return_value="live"):
+            peer_steward._resume_message_obligation(store.get(duty["id"]), store)
+        held = peer_steward.peer_message._read_pending(ref)
+        self.assertEqual(held["state"], "pending")
+        self.assertEqual((held.get("held") or {}).get("reason"), "awaiting-native-callback")
+        self.assertEqual(store.get(duty["id"])["observation"].get("reason"), "awaiting-native-callback")
+
     def test_prompt_foreground_proof_requires_sid_pid_birth_and_namespace(self):
         pid = 424242
         group = pid
@@ -2692,7 +2751,8 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
         identity = resumed["intent"]["identity"]
         self.assertEqual((resumed["state"], identity["server"], identity["session_id"]),
                          ("pending", "selected", "oc-original"))
-        self.assertEqual(resumed["observation"]["reason"], "awaiting-native-receiver")
+        # OpenCode waits for its plugin callback: that is the courier's recorded reason for it.
+        self.assertEqual(resumed["observation"]["reason"], "awaiting-native-callback")
         pending = peer_steward.peer_message._read_pending(ref)
         self.assertEqual((pending["state"], pending["to"]["session_id"]), ("pending", "oc-original"))
 
@@ -6102,12 +6162,18 @@ class TidyDeferredPeerTest(_TmpRootMixin, unittest.TestCase):
                         self.assertEqual(self.clear.read_reservation(seat.key)["status"], "compacted")
                         wake.assert_called_once_with(store.root)
                     # The completed booking releases the claim; the existing courier
-                    # delivers once through the session's own carrier.
+                    # delivers once through the session's own carrier. OpenCode has
+                    # no shell carrier: its row stays pending for the plugin callback.
                     peer_steward._resume_message_obligation(store.get(duty["id"]), store)
-                    self.assertEqual(self.sent, [text])
-                    self.assertEqual(store.get(duty["id"])["state"], "complete")
-                    peer_steward._resume_message_obligation(store.get(duty["id"]), store)
-                    self.assertEqual(self.sent, [text])
+                    if harness == "opencode":
+                        self.assertEqual(self.sent, [])
+                        self.assertEqual(
+                            peer_steward.peer_message._read_pending(row["ref"])["state"], "pending")
+                    else:
+                        self.assertEqual(self.sent, [text])
+                        self.assertEqual(store.get(duty["id"])["state"], "complete")
+                        peer_steward._resume_message_obligation(store.get(duty["id"]), store)
+                        self.assertEqual(self.sent, [text])
 
     def test_compact_claim_defers_all_three_existing_carriers(self):
         for harness in ("claude", "codex", "opencode"):
@@ -6186,7 +6252,13 @@ class TidyDeferredPeerTest(_TmpRootMixin, unittest.TestCase):
                 row, text, recipient = self.pending(harness, "ordinary-" + harness, "w1:p-normal")
                 with self.transport(recipient, text, state="idle"):
                     self.submit(row, recipient, "idle")
-                self.assertEqual(self.sent, [text])
+                if harness == "opencode":
+                    # No shell inject for OpenCode: the row waits for its plugin callback.
+                    self.assertEqual(self.sent, [])
+                    self.assertEqual(
+                        peer_steward.peer_message._read_pending(row["ref"])["state"], "pending")
+                else:
+                    self.assertEqual(self.sent, [text])
         # After compaction a busy session (new input) takes nothing from its host.
         seat, req = self.booking("claude")
         req.update(status="compacted", finished=time.time(), clear_claim={"command": "compact"})

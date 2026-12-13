@@ -610,6 +610,13 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
         if delivery:
             details.append([word("request_label_delivery"), delivery_text, "dim"])
         work_text = work
+        if state == "cancelled":
+            # The cancel reason stands here whole: it is where the requester
+            # leaves what remains ('일부 해 두고 인계 글로 넘김: <path>'), and
+            # the record, the notice body and `show` already carry it verbatim.
+            cancel_reason = " ".join(str((record.get("cancel") or {}).get("reason") or "").split())
+            if cancel_reason:
+                work_text += " · " + cancel_reason
         if state in ("partial", "final", "rejected") and reports:
             tail = reports[-1]
             if tail.get("remaining"):

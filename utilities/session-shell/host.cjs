@@ -2337,6 +2337,8 @@ async function refreshReadiness() {
   // too, once quiet and the readiness reading below rechecks empty, except a mouse report taken
   // after the last submitted turn (`moused` past `submitted`): a click can move that focus while
   // the composer still reads empty, and a dialog's or pane's screen can read ready (see above).
+  // NOTE: OpenCode peer rows no longer enter by this screen inject (`deliver_pending` leaves them to
+  // the plugin path), so this settle reading is not used by the OpenCode peer path.
   const inputSettled=nativeEpoch===0||(submitted>=0&&submitted===nativeEpoch);
   const untyped=typed<=Math.max(submitted,0);
   const mouseAfterSubmit=moused>Math.max(submitted,0);

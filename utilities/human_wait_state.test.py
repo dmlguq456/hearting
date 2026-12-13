@@ -866,6 +866,43 @@ class HumanWaitStateTests(unittest.TestCase):
         self.assertEqual(value["items"], [])
         self.assertGreater(value["observed_at"], 0)
 
+    def test_a_lineage_generation_change_mid_read_is_reobserved_once_in_place(self):
+        # Another session's ledger lands during the observation: the pass fails with
+        # lineage-observation-changed and, unretried, publishes no questions at all.
+        # One re-observation in place sees them; a second change (or any other
+        # failure) keeps the old publish-nothing outcome.
+        import human_gate_observation
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from fleet.collectors import dispatch
+        seen = {"items": [{"id": "S2:rt-1:frame-review:1", "source": "S2", "question": "q",
+                           "since": time.time(),
+                           "owner": {"harness": "claude", "session_id": "sid-a"}}],
+                "complete": True, "health": []}
+        calls = []
+        def flaky(**kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("lineage-observation-changed")
+            return seen
+        with mock.patch.object(dispatch, "human_gate_registry_paths", return_value=[]), \
+             mock.patch.object(human_gate_observation, "read_answer_waits", side_effect=flaky):
+            self.assertTrue(state._refresh_cache())
+        self.assertEqual(len(calls), 2)
+        value = state._read_cache()
+        self.assertEqual([item["id"] for item in value["items"]], ["S2:rt-1:frame-review:1"])
+        calls.clear()
+        with mock.patch.object(dispatch, "human_gate_registry_paths", return_value=[]), \
+             mock.patch.object(human_gate_observation, "read_answer_waits",
+                               side_effect=OSError("lineage-observation-changed")) as always:
+            self.assertFalse(state._refresh_cache())
+        self.assertEqual(always.call_count, 2)
+        self.assertEqual(state._read_cache()["items"], [])
+        with mock.patch.object(dispatch, "human_gate_registry_paths", return_value=[]), \
+             mock.patch.object(human_gate_observation, "read_answer_waits",
+                               side_effect=OSError("boom")) as once:
+            self.assertFalse(state._refresh_cache())
+        self.assertEqual(once.call_count, 1)
+
     def test_an_applied_gate_or_native_answer_stays_out_of_the_counts_until_the_next_collection(self):
         # Review 1633, follow-up 1: a human gate or an OpenCode/Codex request answered from the
         # panel or Fleet left the counts while `submitted` and came back once `applied`, until the

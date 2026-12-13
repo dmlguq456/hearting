@@ -1214,6 +1214,81 @@ def _capacity_pause(result, attention, resume, *, unit=False, refused=""):
     return waiting
 
 
+_UI_TRANSLATOR = None
+_UI_TRIED = False
+
+
+def _ui_translator():
+    """The shared UI catalog translator, loaded by path; None when unavailable."""
+    global _UI_TRANSLATOR, _UI_TRIED
+    if _UI_TRIED:
+        return _UI_TRANSLATOR
+    _UI_TRIED = True
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "_hearting_work_start_ui", ROOT / "tools" / "i18n" / "ui_text.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _UI_TRANSLATOR = module.translator()
+    except Exception:
+        _UI_TRANSLATOR = None
+    return _UI_TRANSLATOR
+
+
+def _uncommitted_count(route_file):
+    """Uncommitted-entry count in the route's cwd from one read-only git status,
+    or None when the folder cannot be read as a repository."""
+    try:
+        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+        cwd = route.get("cwd") if isinstance(route, dict) else None
+        if not cwd:
+            return None
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(cwd), "status",
+             "--porcelain=v1", "-z", "--untracked-files=all"],
+            capture_output=True, timeout=30)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    records = [record for record in result.stdout.split(b"\0") if record]
+    count = index = 0
+    while index < len(records):
+        status, index = records[index][:2], index + 1
+        count += 1
+        if b"R" in status or b"C" in status:
+            index += 1  # a rename/copy carries its source path as the next record
+    return count
+
+
+def _replacement_wait_line(replacement, route):
+    """The parent-facing one line for a replacement waiting on a proven
+    admission/lineage refusal, with the inherited worktree's uncommitted
+    count appended when it can be read; None for any other wait."""
+    if replacement.get("launch_reason") == "admission-busy":
+        key = "work_start.replacement_wait.admission_busy"
+    elif replacement.get("reason") == "handover-unreadable":
+        key = "work_start.replacement_wait.handover_unreadable"
+    else:
+        return None
+    translate = _ui_translator()
+    if translate is None:
+        return None
+    try:
+        line = translate(key)
+    except Exception:
+        return None
+    record = replacement.get("record") if isinstance(replacement.get("record"), dict) else {}
+    count = _uncommitted_count(record.get("route_file") or route)
+    if count is not None:
+        try:
+            line += " " + translate("work_start.replacement_wait.uncommitted", count=count)
+        except Exception:
+            pass
+    return line
+
+
 def _outcome(jobs, aid):
     state = current_delivery_state(jobs, aid, parent_attempt_id=aid, advance=False)
     if state.cancellation_requested:
@@ -2974,13 +3049,17 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     result["replacement_attention"] = [replacement]
                     if replacement["reason"] == "replacement-capacity-wait":
                         return _capacity_pause(result, replacement, resume)
-                    return {**result, "state": "needs-attention", "reason": replacement["reason"],
+                    attention = {**result, "state": "needs-attention", "reason": replacement["reason"],
                             "missing_terminal_gates": missing,
                             **{key: replacement[key] for key in ("detail", "required_action", "launch_reason") if replacement.get(key)},
                             "next_action": replacement.get("next_action", "same-command"),
                             "retry_when": replacement.get("retry_when", ""),
                             "next_step": replacement.get("retry_when") or replacement.get(
                                 "next_step", "Retry resume_command after the exact launch settles.")}
+                    wait_line = _replacement_wait_line(replacement, path)
+                    if wait_line is not None:
+                        attention["next_step"] = wait_line
+                    return attention
             # The owner input path takes no text for a PASS row, so no correction is offered here.
             return {**{key: value for key, value in result.items() if key != "correction_command"},
                     "state": "needs-attention", "reason": "workflow-executor-exited",
@@ -3068,6 +3147,9 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                      "next_action": replacement.get("next_action", "same-command"),
                      "retry_when": replacement.get("retry_when", ""),
                      "next_step": replacement.get("retry_when") or replacement.get("next_step", "Retry resume_command after the exact launch settles.")}
+        wait_line = _replacement_wait_line(replacement, path)
+        if wait_line is not None:
+            attention["next_step"] = wait_line
         if replacement["reason"] == "replacement-process-live":
             # What is still alive, and the command that starts the replacement once it has ended. A kept answer
             # waits on the one automatic resume (`capacity_auto_resume`); the live part is checked again at launch.

@@ -288,13 +288,20 @@ class PanelWakeTest(_Panel, unittest.TestCase):
                 self.run_duty(duty)
                 self.assertEqual([i for i in self.ends.injected if i[1] == ref], [])
                 self.assertEqual(peer_steward.peer_message._read_pending(ref)["state"], "pending")
-                # Idle and empty: delivered there and then, once.
+                # Idle and empty: Claude's window takes it there and then, once. An OpenCode window is never
+                # typed into: its row stays pending for the plugin callback, whose receipt is the same call.
                 self.ends.hold.clear()
                 self.run_duty(duty)
-                (delivered,) = [i for i in self.ends.injected if i[1] == ref]
-                self.assertIn(f"[peer-steward] watch_id={watch_id} state=idle", delivered[2])
+                if harness == "opencode":
+                    self.assertEqual([i for i in self.ends.injected if i[1] == ref], [])
+                    self.assertEqual(peer_steward.peer_message._read_pending(ref)["state"], "pending")
+                    shown = peer_steward.peer_message._read_pending(ref)["text"]
+                else:
+                    (delivered,) = [i for i in self.ends.injected if i[1] == ref]
+                    shown = delivered[2]
+                self.assertIn(f"[peer-steward] watch_id={watch_id} state=idle", shown)
                 # Taken: the steward's receipt of it acknowledges the watch, so no sweep carries it again.
-                peer_steward.peer_message.receive_peer_message(delivered[2], me(harness))
+                peer_steward.peer_message.receive_peer_message(shown, me(harness))
                 self.assertEqual(peer_steward._status_entry(watch_id, self.arm(watch_id), self.watch_root)["state"], "acked")
                 self.assertEqual((self.undelivered(harness), self.rows(harness, "peer-watch:")), ([], []))
                 self._env("held")  # the target works again for the next watch
@@ -634,7 +641,10 @@ class PanelSeatTest(_Panel, unittest.TestCase):
                 self.run_duty(duty)  # the steward window idle and empty; Codex: its thread's queue
                 ref = duty["intent"]["ref"]
                 carried = self.ends.queued if harness == "codex" else [i[1] for i in self.ends.injected]
-                self.assertEqual(carried.count(ref), 1)
+                # An OpenCode window is not typed into: its plugin callback carries the row (still pending).
+                self.assertEqual(carried.count(ref), 0 if harness == "opencode" else 1)
+                if harness == "opencode":
+                    self.assertEqual(peer_steward.peer_message._read_pending(ref)["state"], "pending")
                 self._env("held")
 
 
