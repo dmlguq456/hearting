@@ -812,6 +812,13 @@ def _verify_route(route, expected_cwd, *, allow_stale_registry):
             raise ValueError("unit registered-headless evidence is not canonical")
         leg=nodes[0]
         expected=unit_leg_node(route_recipe, leg.get("unit"))
+        # The leg template is built from the unit head itself, so it cannot
+        # catch a hand-made route file naming a unit that may not start as a
+        # unit leg at all (neither read-only nor writes-its-own-folder):
+        # re-check the head's start eligibility here, as the launcher does.
+        head=TOPO._unit_frontmatter(leg.get("unit"))
+        if head.get("read_only") != "true" and head.get("writes") != "output":
+            raise ValueError("unit node axes mismatch")
         own=("model_profile","profile_demand","profile_selection","profile_explicit",
              "harness_policy","harness_affinity","fallback_hops")
         if ({k: v for k, v in leg.items() if k not in own}
