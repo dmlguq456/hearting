@@ -559,6 +559,33 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(second["u5.timer"]["state"], "ran")
         self.assertEqual(second["u6.timer"]["state"], "ran")
 
+    def test_settled_outcomes_stay_and_spend_no_lookup(self):
+        # R4 review: rotating the budget over settled units turned a read
+        # ran/failed back to unknown on the passes that skipped it.
+        nxt = NOW0 + 3600
+        timers, shows, journals = "", {}, {}
+        for i in range(7):
+            unit, service = f"u{i}.timer", f"u{i}.service"
+            timers += timers_line(unit, service) + "\n"
+            shows[unit] = show_block(unit, f"단위 {i}", service, nxt=nxt)
+            journals[service] = (f"Dec 14 07:00:20 systemd[1]: Started {service} - x.\n"
+                                 f"Dec 14 07:00:21 systemd[1]: Finished {service} - x.\n")
+        self.collect(fake_runner(timers=timers, shows=shows))
+        base, calls = fake_runner(journals=journals), []
+
+        def counting(argv):
+            if argv[0] == "journalctl":
+                calls.append(argv)
+            return base(argv)
+
+        self.collect(counting, now=NOW0 + 7200)
+        self.assertEqual(len(calls), 5)
+        for when, lookups in ((NOW0 + 7300, 2), (NOW0 + 7400, 0), (NOW0 + 7500, 0)):
+            calls.clear()
+            rows = {r["id"]: r for r in self.collect(counting, now=when)}
+            self.assertEqual(len(calls), lookups)
+            self.assertEqual([rows[f"u{i}.timer"]["state"] for i in range(7)], ["ran"] * 7)
+
 
 class FailedAttributionTests(TranscriptAttributionTests):
     def test_failed_systemd_run_not_attributed(self):

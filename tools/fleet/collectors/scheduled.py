@@ -231,34 +231,39 @@ def _systemd_rows(now, runner):
             _SNAPSHOT.pop(unit, None)
             continue
         vanished.append((unit, snap))
-    # Rotate the journal budget across passes: the units past this pass's five
-    # lookups are first in line on a later pass instead of starving forever.
+    # A journal lookup is spent only on a unit whose outcome is still open: a
+    # ran/failed already read stays as read (R4 review: rotating lookups over
+    # settled units turned them back to unknown). The open ones rotate across
+    # passes, so the units past this pass's five are first in line next time.
     global _JOURNAL_CURSOR
-    if vanished:
-        start = _JOURNAL_CURSOR % len(vanished)
-        vanished = vanished[start:] + vanished[:start]
+    open_units = [unit for unit, snap in vanished
+                  if not snap.get("gone_future") and snap["next_elapse"] <= now
+                  and (snap.get("row") or {}).get("state") not in ("ran", "failed")]
+    lookups = set()
+    if open_units:
+        start = _JOURNAL_CURSOR % len(open_units)
+        lookups = set((open_units[start:] + open_units[:start])[:JOURNAL_BUDGET])
         _JOURNAL_CURSOR += JOURNAL_BUDGET
-    journal_budget = JOURNAL_BUDGET
     for unit, snap in vanished:
         nxt = snap["next_elapse"]
+        previous = snap.get("row") or {}
         if snap.get("gone_future") or nxt > now:
             # Seen gone while its elapse was still future: it stays cancelled-suspected
             # even after that elapse passes with no journal trace.
             snap["gone_future"] = True
             row = _row(unit, snap["name"], "cancelled", nxt, snap.get("tag"),
                        "systemd", "예정으로 본 뒤 사라짐(취소로 보임)")
+        elif previous.get("state") in ("ran", "failed"):
+            row = previous
         else:
-            if journal_budget > 0:
-                journal_budget -= 1
-                state = _journal_outcome(snap.get("service") or "", nxt, runner)
-            else:
-                state = "unknown"
+            state = (_journal_outcome(snap.get("service") or "", nxt, runner)
+                     if unit in lookups else "unknown")
             row = _row(unit, snap["name"], state, nxt, snap.get("tag"), "systemd",
                        "journal에서 종료 확인" if state == "ran"
                        else "journal 실패 확인" if state == "failed"
                        else "시각은 지났으나 실행 결과 미확인")
         snap["row"] = row
-        rows.append(row)
+        rows.append(dict(row))
     return rows, True
 
 
