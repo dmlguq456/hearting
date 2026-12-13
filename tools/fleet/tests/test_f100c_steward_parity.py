@@ -435,6 +435,37 @@ class StewardCollectorTest(unittest.TestCase):
         self.assertEqual(local.steward_parents[0]["session_id"], "self")
         self.assertIsNone(foreign.steward_parents)
 
+    def test_started_target_in_foreign_repository_shows_without_stealing_same_repo_target(self):
+        # The reported case: a supervisor in a known repository starts a
+        # session in a non-git folder; the exact-id start claim shows.
+        parent = Session(harness="codex", pid=1, session_id="self", cwd="/x")
+        started = Session(harness="claude", pid=2, session_id="started-target", cwd="/foreign")
+        markers = {("codex", "self"): {"session_id": "self", "targets": {
+            "started-target": {"harness": "claude", "session_id": "started-target",
+                               "kind": "start", "source": "start", "ts": "1"}}}}
+        steward.enrich([parent, started], markers=markers)
+        self.assertEqual([t["session_id"] for t in parent.steward_targets or []],
+                         ["started-target"])
+        self.assertEqual(started.steward_parents[0]["session_id"], "self")
+        # A newer foreign claim must not steal a same-repository supervisor's
+        # target: cross-repository exact claims only fill empty targets.
+        keeper = Session(harness="codex", pid=3, session_id="keeper", cwd="/x")
+        local_target = Session(harness="claude", pid=4, session_id="local-target", cwd="/x")
+        foreign = Session(harness="codex", pid=5, session_id="foreign", cwd="/foreign")
+        markers = {
+            ("codex", "keeper"): {"session_id": "keeper", "targets": {
+                "local-target": {"harness": "claude", "session_id": "local-target",
+                                 "kind": "watch", "source": "watch", "ts": "1"}}},
+            ("codex", "foreign"): {"session_id": "foreign", "targets": {
+                "local-target": {"harness": "claude", "session_id": "local-target",
+                                 "kind": "watch", "source": "watch", "ts": "9"}}},
+        }
+        steward.enrich([keeper, foreign, local_target], markers=markers)
+        self.assertEqual([t["session_id"] for t in keeper.steward_targets or []],
+                         ["local-target"])
+        self.assertFalse(foreign.steward_targets)
+        self.assertEqual(local_target.steward_parents[0]["session_id"], "keeper")
+
     def test_foreign_only_holder_flags_alike_in_fleet_and_pane_title(self):
         # W7 [b6], revised 12-01: a holder whose targets all live in another repository
         # flags when it watched them (user: a steward's watched session belongs to it),

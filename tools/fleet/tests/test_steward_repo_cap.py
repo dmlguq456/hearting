@@ -301,6 +301,7 @@ class LaunchedOrWatchedElsewhereTest(_RepoFixture, unittest.TestCase):
         watch, start = _entry("w", "watch", "1"), _entry("p", "start", "1")
         markers = self.enrich(rows, {"boss": [watch], "boss2": [start]})
         markers[("claude", "boss2")]["repository"] = self.key  # a non-git target is admitted here
+        self.claude_seen(holders={"boss2"})  # the census counts holders seen open
         result = self.census(rows, [_relation("boss", targets=[watch]),
                                     _relation("boss2", targets=[start])], markers=markers)
         self.assertEqual([(h["session_id"], h["basis"]) for h in result["holders"]],
