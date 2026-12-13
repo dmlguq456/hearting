@@ -14,8 +14,11 @@ handoff-only leftover) is treated as absent, so `steward_targets` holds evidence
 entries only. Nothing here writes, and a missing or unreadable marker root (or an
 unavailable ledger module) leaves every session's default (`steward=False`).
 An explicit self-role entry keeps the flag without inventing a target. Target
-relations still require metadata confirming the same repository; foreign and
-unknown targets remain communication only.
+relations require metadata confirming the same repository, except that a
+known-repository holder's `start`/`watch` entry naming an exact session in a
+folder with no repository shows that session; a target in another known
+repository remains communication only. The per-repository count reads
+same-repository targets only.
 """
 import os
 import copy
@@ -715,9 +718,14 @@ def _native_role_sessions(markers, rows, relations=()):
     return out
 
 
-def _role_winners(markers, rows, evidence, relations=(), table=None):
+def _role_winners(markers, rows, evidence, relations=(), table=None, *, foreign=False):
     """Newest evidenced same-repo supervisor per canonical target; no marker mutation. ``table`` (a dict) gets each claim
-    on a target the screen can draw: ``{target: [(instant, steward, its marker or holder key, ts)]}`` (a panel takeover's)."""
+    on a target the screen can draw: ``{target: [(instant, steward, its marker or holder key, ts)]}`` (a panel takeover's).
+
+    ``foreign`` (the display reads, never the count) also shows a known-repository
+    holder's exact-SID ``start``/``watch`` target in a folder with no repository,
+    but only where the same-repository decision placed neither endpoint. A target
+    in another known repository remains communication, never supervision."""
     from .peer_messages import _parse_ts
     by_key, by_name, repos = {}, {}, {}
     for row in rows:
@@ -732,18 +740,27 @@ def _role_winners(markers, rows, evidence, relations=(), table=None):
             return None
         identities = {(row.harness, row.session_id) for row in candidates}
         repositories = {repos[id(row)] for row in candidates}
-        if len(identities) != 1 or len(repositories) != 1 or None in repositories:
+        if len(identities) != 1:
             return None
-        return next(iter(identities)), next(iter(repositories))
+        return next(iter(identities)), (next(iter(repositories)) if len(repositories) == 1 else None)
 
-    def child_for(target):
+    resolved, crossing = [], []
+
+    def add(parent, target, parent_key):
         harness = str(target.get("harness") or "").lower()
         sid = target.get("session_id")
-        candidates = by_key.get((harness, sid), ()) if sid \
-            else by_name.get((harness, target.get("name")), ())
-        return one(candidates)
-
-    resolved = []
+        candidates = by_key.get((harness, sid), ()) if sid else by_name.get((harness, target.get("name")), ())
+        child = one(candidates)
+        if child is None or parent[1] is None:
+            return
+        if child[1] == parent[1]:
+            resolved.append((parent[0], child[0], target, parent_key))
+        elif (foreign and sid and target.get("source") in ("start", "watch")
+              and {repos[id(row)] for row in candidates} == {None}):
+            # A launched or watched exact session in a folder with no
+            # repository. A known-repository target never crosses; candidates
+            # disagreeing about the repository do not cross either.
+            crossing.append((parent[0], child[0], target, parent_key))
     try:
         import sys
         utilities = _utilities_dir()
@@ -770,10 +787,7 @@ def _role_winners(markers, rows, evidence, relations=(), table=None):
         except Exception:
             continue
         for target in targets:
-            child = child_for(target)
-            if child is None or child[1] != parent[1]:
-                continue
-            resolved.append((parent[0], child[0], target, parent_key))
+            add(parent, target, parent_key)
     for relation in relations:
         if relation.get("released") is True:
             continue
@@ -783,42 +797,50 @@ def _role_winners(markers, rows, evidence, relations=(), table=None):
         if parent is None:
             continue
         for target in relation.get("targets") or ():
-            child = child_for(target)
-            if child is None or child[1] != parent[1]:
-                continue
-            resolved.append((parent[0], child[0], target, parent_key))
-    starts = {(parent, child) for parent, child, target, _key in resolved
+            add(parent, target, parent_key)
+    starts = {(parent, child) for parent, child, target, _key in resolved + crossing
               if target.get("source") == "start" or "start_ts" in target}
-    claims = {}
-    for parent, child, target, key in resolved:
-        # Waiting for the launcher does not turn its worker into a supervisor.
-        # Use canonical, same-repo endpoints so names and resumed IDs agree.
-        if ((target.get("source") or target.get("kind")) == "watch"
-                and (child, parent) in starts):
-            continue
-        raw_ts = str(target.get("ts") or "")
-        instant = _parse_ts(raw_ts)
-        instant = instant if instant is not None else float("-inf")
-        if table is not None:
-            table.setdefault(child, []).append((instant, parent, key, raw_ts))
-        rank = (instant, *parent)
-        owners = claims.setdefault(child, {})
-        previous = owners.get(parent)
-        first = (instant, raw_ts)
-        order = min(first, previous[3]) if previous else first
-        if previous is None or rank > previous[0]:
-            owners[parent] = (rank, parent, dict(target, session_id=child[1]), order)
-        else:
-            owners[parent] = (*previous[:3], order)
-    winners = {child: max(owners.values(), key=lambda claim: claim[0])
-               for child, owners in claims.items()}
+
+    def pick(entries, record_table=False):
+        claims = {}
+        for parent, child, target, key in entries:
+            # Waiting for the launcher does not turn its worker into a supervisor.
+            # Use canonical endpoints so names and resumed IDs agree.
+            if ((target.get("source") or target.get("kind")) == "watch"
+                    and (child, parent) in starts):
+                continue
+            raw_ts = str(target.get("ts") or "")
+            instant = _parse_ts(raw_ts)
+            instant = instant if instant is not None else float("-inf")
+            if record_table and table is not None:
+                table.setdefault(child, []).append((instant, parent, key, raw_ts))
+            rank = (instant, *parent)
+            owners = claims.setdefault(child, {})
+            previous = owners.get(parent)
+            first = (instant, raw_ts)
+            order = min(first, previous[3]) if previous else first
+            if previous is None or rank > previous[0]:
+                owners[parent] = (rank, parent, dict(target, session_id=child[1]), order)
+            else:
+                owners[parent] = (*previous[:3], order)
+        return {child: max(owners.values(), key=lambda claim: claim[0])
+                for child, owners in claims.items()}
+
+    winners = pick(resolved, record_table=True)
     # Decide peers after the existing handover: only an actor with a winning
     # same-repository target is a supervisor. Relations between those actors
     # are communication, not another layer of supervision. Keep marker bytes.
     supervisors = {claim[1] for claim in winners.values()}
     for child in supervisors.intersection(table or ()):  # a steward's claims on another steward: no target's
         table.pop(child)
-    return {child: claim for child, claim in winners.items() if child not in supervisors}
+    shown = {child: claim for child, claim in winners.items() if child not in supervisors}
+    # Another repository's launch/watch only fills what that decision left empty:
+    # it never moves a placed target or supervisor, nor lifts a shown target.
+    extra = pick([(parent, child, target, key) for parent, child, target, key in crossing
+                  if child not in winners and child not in supervisors and parent not in shown])
+    leaders = {claim[1] for claim in extra.values()}
+    shown.update((child, claim) for child, claim in extra.items() if child not in leaders)
+    return shown
 
 
 def _owner_targets(winners, harness, session_id):
@@ -855,7 +877,7 @@ def self_role_candidate(harness, session_id, *, aliases=(), markers=None, relati
 
 def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, sessions=None,
                  _winners=None, include_native=False, _relations=None, _claims=None):
-    """One same-repository role lookup for Fleet and herdr, with proven prior ids.
+    """One role lookup for Fleet and herdr from the holder's repository, with proven prior ids.
 
     Current snapshot rows override registry history for their exact join keys.
     A name-only marker can join an unambiguous existing native/herdr name; it
@@ -903,7 +925,7 @@ def role_targets(harness, session_id, *, aliases=(), markers=None, cwd=None, ses
     rows = [own] + [row for row in rows if not own_keys.intersection(_session_keys(row))]
     if read_native and not native_loaded:
         rows += _native_role_sessions(markers, rows, relations)
-    winners = _role_winners(markers, rows, evidence, relations, _claims)
+    winners = _role_winners(markers, rows, evidence, relations, _claims, foreign=True)
     return _owner_targets(winners, harness, session_id)
 
 
@@ -924,8 +946,8 @@ def unresolved_role_targets(harness, session_id, *, sessions=None):
                 continue
             if (sid and (h, sid) in keys) or (not sid and name and (h, name) in names):
                 continue
-            # Known native metadata may put it in a foreign repository: exclude
-            # that communication edge rather than labelling it unresolved.
+            # Known native metadata resolves it (`role_targets` reads the same
+            # rows), so it is not unresolved.
             if sid and _native_role_sessions({(h, sid): {}}, rows):
                 continue
             key = (h, sid, name, target.get("pane"))
@@ -1493,7 +1515,7 @@ def enrich(sessions, markers=None, *, record_supervision=True):
     evidence = getattr(mod, "steward_evidence_targets", None) if mod is not None else None
     if evidence is None:
         return
-    winners = _role_winners(markers, context, evidence, relations)
+    winners = _role_winners(markers, context, evidence, relations, foreign=True)
     # target key → the stewards that named it. Built from the SAME evidence entries the
     # forward projection uses, so "who watches me" can never claim a relation that the
     # steward's own row does not also show.

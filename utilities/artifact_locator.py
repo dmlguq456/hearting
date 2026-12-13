@@ -1279,9 +1279,9 @@ def prepare_index_update(root: Path, campaign_ids: Iterable[str], *, hand_over: 
     conflict on the touched campaign is refused before any byte changes.
 
     With ``hand_over`` (a begin), the result also carries, in process only,
-    its scan of the one touched campaign; the same caller passes it to
-    `update_indexes(prepared=...)` under the same admission lock instead of
-    scanning that campaign twice."""
+    its scan of the one touched campaign. A begin can prepare outside the
+    admission lock, then recheck its selected campaign under the lock and pass
+    the scan to `update_indexes`, which verifies the index and opened folders."""
 
     _rows, _mapping, status, rescanned, skipped, scans = _plan_update(root, campaign_ids, keep=hand_over)
     return IndexUpdate(status=status, rescanned=rescanned, skipped=skipped, scans=scans)
@@ -1296,7 +1296,7 @@ def update_indexes(root: Path, campaign_ids: Iterable[str], *, prepared: Optiona
     other writer, exactly like `rebuild_indexes`.
 
     ``prepared`` is this caller's own `prepare_index_update(hand_over=True)`
-    result, made under the same lock hold; ``added`` is the one cycle folder
+    result; ``added`` is the one cycle folder
     the caller created since. Together they let the campaign that precheck
     handed over be answered from it; whenever that cannot be shown equal to
     a fresh scan (`_rows_after_own_cycle`), the campaign is scanned again.

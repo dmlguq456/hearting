@@ -6873,6 +6873,43 @@ class ParallelOwnerStartTest(ProducerTestBase):
         self.assertEqual(len(campaigns), 1)  # the starts that arrived together joined one campaign
         self.assertEqual(sorted(campaigns[0]["cycles"]), sorted(cycles))
 
+    def test_same_name_parallel_starts_reserve_distinct_cycles_and_folders(self):
+        self.activate()
+        starts, rows = [], []
+        for index in range(2):
+            route, route_file = self.route("quick", slug="same-parallel-name",
+                                           gate_source=f"same-parallel-{index}",
+                                           campaign_key="same-parallel-campaign")
+            node = route["nodes"][0]
+            attempt = f"att-same-parallel-{index}"
+            metadata = dict(attempt_id=attempt, worker_type="owner", dispatch_depth="1",
+                registered_worker="1", harness="codex", capability="autopilot-code",
+                capability_mode="dev", intensity="quick", route_file=str(route_file),
+                route_id=route["route_id"], route_hash=route["route_hash"], route_node=node["id"],
+                registry_digest=route["registry_digest"], completion_gate=node["completion_gate"],
+                write_scope=";".join(node["write_scope"]))
+            rows.append("2026-11-02T00:50:00Z\topen\t" + str(R.ROOT) + "\t" + str(R.ROOT)
+                        + f"\towner-{index}\t" + ",".join(f"{k}={v}" for k, v in metadata.items()) + "\n")
+            starts.append((route_file, attempt))
+        self.jobs.write_text("".join(rows), encoding="utf-8")
+        start_at = time.time() + 1.0
+        procs = [subprocess.Popen(
+            [sys.executable, "-c", _PARALLEL_OWNER_START, str(Path(P.__file__).resolve().parent),
+             str(route_file), str(self.jobs), attempt, str(start_at)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for route_file, attempt in starts]
+        cycles = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=P.OWNER_LAUNCH_ADMISSION_WAIT_SECONDS)
+            self.assertEqual(proc.returncode, 0, err[-3000:])
+            result = json.loads(out.strip().splitlines()[-1])
+            self.assertEqual(result["cycle"], result["bound"])
+            cycles.append(result["cycle"])
+        self.assertEqual(len(set(cycles)), 2)
+        records = [P.read_cycle_record(self.root, cycle) for cycle in cycles]
+        self.assertEqual(len({record["locator"] for record in records}), 2)
+        self.assertEqual({record["campaign_id"] for record in records},
+                         {records[0]["campaign_id"]})
+
 
 class OwnerLaunchBindingTest(ProducerTestBase):
     def _prepared_owner(self):
