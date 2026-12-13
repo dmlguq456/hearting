@@ -2146,11 +2146,70 @@ class FinalizeTest(ProducerTestBase):
         self.close(route, route_file)
         with self.assertRaises(P.ProducerError) as ctx:
             P.finalize(self.root, cycle_id=result["cycle_id"])
-        self.assertEqual(ctx.exception.code, "root-report-target-exists")
-        self.assertIn("report.md", ctx.exception.detail)
-        self.assertIn("artifacts/report.md", ctx.exception.detail)
+        # The refusal reuses the deterministic `output-invalid` form and names both copies.
+        self.assertEqual(ctx.exception.code, "output-invalid")
+        self.assertIn("root-report-target-exists:report.md", ctx.exception.detail)
+        self.assertIn("root-report-target-exists:artifacts/report.md", ctx.exception.detail)
         self.assertEqual((cycle / "report.md").read_bytes(), b"root copy\n")
         self.assertEqual((cycle / "artifacts" / "report.md").read_bytes(), b"already inside\n")
+
+    def test_root_report_target_check_ignores_case_and_normalization(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result, "report.md", b"already inside\n")
+        cycle = Path(result["cycle_dir"])
+        (cycle / "Report.md").write_bytes(b"root copy\n")
+        self.close(route, route_file)
+        with self.assertRaises(P.ProducerError) as ctx:
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(ctx.exception.code, "output-invalid")
+        self.assertIn("root-report-target-exists:Report.md", ctx.exception.detail)
+        self.assertIn("root-report-target-exists:artifacts/report.md", ctx.exception.detail)
+        self.assertEqual((cycle / "Report.md").read_bytes(), b"root copy\n")
+        self.assertFalse((cycle / "artifacts" / "Report.md").exists())
+
+    def test_a_refused_seal_leaves_the_root_report_and_the_record_as_they_were(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result)
+        cycle = Path(result["cycle_dir"])
+        (cycle / "report.md").write_bytes(b"root report body\n")
+        (cycle / "notes.md").write_text("stray\n", encoding="utf-8")
+        self.close(route, route_file)
+        with self.assertRaises(P.ProducerError) as ctx:
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(ctx.exception.code, "output-invalid")
+        self.assertEqual((cycle / "report.md").read_bytes(), b"root report body\n")
+        self.assertFalse((cycle / "artifacts" / "report.md").exists())
+        self.assertNotIn("root_report_moves", P.read_cycle_record(self.root, result["cycle_id"]))
+        (cycle / "notes.md").unlink()   # a person removes the stray file; the next close judges again
+        outcome = P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(outcome["status"], "sealed")
+        self.assertEqual([row["from"] for row in outcome["root_report_moves"]], ["report.md"])
+        self.assertEqual([row["from"] for row in P.read_cycle_record(
+            self.root, result["cycle_id"])["root_report_moves"]], ["report.md"])
+
+    def test_the_moved_root_report_old_path_resolves_to_the_new_one(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result)
+        cycle = Path(result["cycle_dir"])
+        (cycle / "report.md").write_bytes(b"root report body\n")
+        self.close(route, route_file)
+        old = cycle / "report.md"
+        self.assertEqual(P.resolve_placed_output(old), old)   # still where the worker wrote it
+        outcome = P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(outcome["status"], "sealed")
+        self.assertEqual(P.resolve_placed_output(old), cycle / "artifacts" / "report.md")
+        # A name the seal did not move stays unresolved, and a retry keeps the record and the result.
+        self.assertEqual(P.resolve_placed_output(cycle / "other.md"), cycle / "other.md")
+        again = P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(again["status"], "already-sealed")
+        self.assertEqual([row["from"] for row in again["root_report_moves"]], ["report.md"])
+        self.assertEqual(P.resolve_placed_output(old), cycle / "artifacts" / "report.md")
+        proof = P.placed_output_proof(old, route_id=route["route_id"], route_hash=route["route_hash"])
+        self.assertIsNotNone(proof)
+        self.assertEqual(proof["destination"], str(cycle / "artifacts" / "report.md"))
 
     def test_completed_finalize_still_rejects_a_non_report_root_file(self):
         self.activate()
@@ -6011,6 +6070,30 @@ class TerminalTransactionIntegrationTest(ProducerTestBase):
             R.complete_node(route,node,node["id"],artifact,attempt_id=child,jobs=jobs)
             request=terminal.TerminalCommitRequest(route_file,owner,jobs,self.root)
             return route,route_file,jobs,owner,result,artifact,request
+
+    def _prepare_quick_root_report(self, harness="claude", slug="root-report-fixture"):
+        """A quick (owner-terminal) route whose report sits directly under the cycle folder."""
+        import dispatch_terminal_commit as terminal
+        self.activate()
+        route=R.compose_route(capability="autopilot-code",capability_mode="dev",shape="solo",graph=None,slug=slug,
+            cwd=R.ROOT,artifact_root=self.root,intensity="quick",frameless=True,unassigned=True,
+            registered_headless_evidence=registered_headless())
+        route_file=Path(L.admit_runtime_route(self.root,route).route_file)
+        jobs=Path(self._tmp.name)/"jobs.log"
+        owner="att-root-report-owner"
+        owner_meta=dict(attempt_id=owner,worker_type="owner",unit="_kernel/owner",dispatch_depth="1",
+            registered_worker="1",harness=harness,owner_route_file=str(route_file),
+            owner_route_id=route["route_id"],owner_route_hash=route["route_hash"])
+        jobs.write_text(f"2026-09-08T00:00:00Z\topen\t{route['cwd']}\t{route['cwd']}\towner\t"
+                        +",".join(f"{k}={v}" for k,v in owner_meta.items())+"\n")
+        with mock.patch.dict(os.environ,{"AGENT_DISPATCH_JOBS":str(jobs)}):
+            result=P.begin(self.root,route_file=route_file,capability="autopilot-code",intensity="quick",
+                           jobs=jobs,owner_attempt_id=owner)
+        cycle=Path(result["cycle_dir"])
+        self.write_output(result,rel="plans/fixture/plan.md",data=b"fixture plan\n")
+        report=cycle/"report.md"
+        report.write_bytes(b"verified fixture report\n")
+        return route,route_file,jobs,owner,result,report,terminal.TerminalCommitRequest(route_file,owner,jobs,self.root)
 
     def test_spec_owner_settlement_uses_native_executor_evidence_for_all_harnesses(self):
         import dispatch_terminal_commit as terminal

@@ -59,7 +59,7 @@ from artifact_producer_interim import (
 from artifact_producer_manifest import (
     _bundle_exact_evidence_facts, _cycle_relative_primary, _output_paths, _output_placements,
     _placed_locator, _publish_bundle_descriptors, _root_report_candidates,
-    _scan_directory_bundles, build_manifest, output_invalid_detail,
+    _root_report_collisions, _scan_directory_bundles, build_manifest, output_invalid_detail,
 )
 
 from artifact_producer_lease import (
@@ -157,8 +157,31 @@ def _finalize(
     sweep_unresolved: List[Dict[str, Any]] = []
     sealed: Optional[Dict[str, Any]] = None
     kept_scan: Optional[_Prescan] = None
+    # Root reports the seal moved into `artifacts/` (target, original place) and the record
+    # as it was before; kept until the manifest is published (the seal's commit point).
+    undo_root_moves: List[Tuple[Path, Path]] = []
+    undo_root_record: List[Mapping[str, Any]] = []
+
+    def _undo_root_moves() -> None:
+        for target, source in reversed(undo_root_moves):
+            try:
+                if os.path.lexists(str(target)) and not os.path.lexists(str(source)):
+                    os.replace(target, source)
+            except OSError:
+                pass
+        if undo_root_record:
+            try:
+                _write_cycle_record(root, dict(undo_root_record[0]), exclusive=False)
+            except OSError:
+                pass
+        undo_root_moves.clear()
+        undo_root_record.clear()
+
+    sealed_moves: List[Any] = []   # the root-report moves an already sealed cycle recorded
 
     def _finish(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if sealed_moves and "root_report_moves" not in payload:
+            payload = dict(payload, root_report_moves=list(sealed_moves))   # a retry still names what moved
         # duplicate-copy: an unrelated campaign the recovery sweep had to
         # isolate (§3.6a) is surfaced on every return, not swallowed.
         if sweep_unresolved:
@@ -229,6 +252,8 @@ def _finalize(
             return _finish(_finalize_deleted_locked(root, record, state=state, now=now,
                                                     abandon_reason=abandon_reason))
         if record.get("state") == "sealed":
+            if isinstance(record.get("root_report_moves"), list):
+                sealed_moves.extend(record["root_report_moves"])
             # Storage sealing is not task completion: the manifest commit is an
             # immutable snapshot, and the *published* cycle state
             # (`_published_cycle_state`) is the only thing a re-finalize
@@ -382,32 +407,46 @@ def _finalize(
                 raise ProducerError("root-output-adoption-target-exists", name)
             adoption_moves.append((name, source, target))
         # A completed seal adopts a report left directly under the cycle
-        # folder itself: every target is proven free before any file moves,
-        # and each move is recorded below with its hash. The worker is never
-        # asked to redo the placement, and nothing is overwritten.
+        # folder itself: every target is proven free (in any case or
+        # normalization) before any file moves, and each move is recorded
+        # with its hash. The worker is never asked to redo the placement, and
+        # nothing is overwritten. The moves and their record stand only with
+        # the seal: a refusal or failure before the manifest is published puts
+        # every file and the record back (`undo_root_moves` below).
         root_report_moves: List[Dict[str, Any]] = []
         auto_names: set[str] = set()
         if state == "completed" and not adopt_root_outputs:
-            for name in _root_report_candidates(directory):
-                target = directory / "artifacts" / name
-                if os.path.lexists(str(target)):
-                    raise ProducerError("root-report-target-exists",
-                                        f"{name} and artifacts/{name}")
-                adoption_moves.append((name, directory / name, target))
+            candidates = _root_report_candidates(directory)
+            collisions = _root_report_collisions(directory, candidates)
+            if collisions:
+                raise ProducerError("output-invalid", output_invalid_detail(
+                    [f"root-report-target-exists:{rel}" for rel in collisions]))
+            for name in candidates:
+                adoption_moves.append((name, directory / name, directory / "artifacts" / name))
                 auto_names.add(name)
-        for name, source, target in adoption_moves:
-            if name in auto_names:
-                digest, size = _stream_file_facts(source)
-                os.replace(source, target)
-                root_report_moves.append({"from": name, "to": f"artifacts/{name}",
-                                          "sha256": digest, "bytes": size})
-            else:
-                os.replace(source, target)
-                adopted_root_outputs.append(name)
-        if root_report_moves:
+        if auto_names:
+            # The record names the moves before the files move, so a crash between the two
+            # leaves no move unrecorded; an earlier attempt's moves that did happen stay in it.
+            planned = []
+            for name in sorted(auto_names):
+                digest, size = _stream_file_facts(directory / name)
+                planned.append({"from": name, "to": f"artifacts/{name}", "sha256": digest, "bytes": size})
+            kept = [row for row in (record.get("root_report_moves") or [])
+                    if isinstance(row, dict) and row.get("from") not in auto_names
+                    and os.path.lexists(str(directory / str(row.get("to", ""))))]
+            root_report_moves = kept + planned
+            undo_root_record.append(record)
             record = dict(record)
             record["root_report_moves"] = root_report_moves
             _write_cycle_record(root, record, exclusive=False)
+        for name, source, target in adoption_moves:
+            os.replace(source, target)
+            if name in auto_names:
+                undo_root_moves.append((target, source))
+            else:
+                adopted_root_outputs.append(name)
+        if not auto_names and record.get("root_report_moves"):
+            root_report_moves = list(record["root_report_moves"])   # an earlier seal attempt's moves
         placements = _output_placements(root, record)
         primary = _placed_locator(_cycle_relative_primary(primary, directory), placements)
         support_locators = tuple(_placed_locator(value, placements) for value in support_locators)
@@ -558,6 +597,8 @@ def _finalize(
         artifact_lifecycle.preserve_manifest_snapshot(root, cycle_id, manifest_bytes)
         # COMMIT POINT: exclusive manifest creation.
         _write_exclusive(manifest_path, manifest_bytes)
+        undo_root_moves.clear()   # published: the moves and their record now stand with the seal
+        undo_root_record.clear()
         if crash_after_manifest:  # test hook: simulate a crash after the commit point
             raise artifact_admission.AdmissionRecoveryRequired("simulated crash after manifest publish")
         try:
@@ -599,7 +640,10 @@ def _finalize(
         if first_close_read:
             kept_scan = prescan
     except _StaleScan:
-        pass  # read again below, with the lock released
+        _undo_root_moves()
+    except BaseException:
+        _undo_root_moves()   # nothing was published: a refused seal leaves the files as they were
+        raise
     finally:
         interim_guard.close()
         if lock_fd is not None:
