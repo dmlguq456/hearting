@@ -700,7 +700,7 @@ const spawn=()=>{const child=cp.spawn(input.python,driver,{stdio:['pipe','pipe',
   child.stdout.on('data',data=>{waiting-=String(data).split('\n').length-1;});child.on('close',()=>{waiting=0;});return child;};
 const c={panelView,statusList,boardLine,backlogBoard,cellAttr,cellWidth,Buffer,TextDecoder,setTimeout,clearTimeout,setImmediate,console,
   cols:input.cols,rows:input.rows,expanded:false,height:()=>0,selection:1,epoch:0,empty:false,actionLines:[],relay:false,fleetView:undefined,
-  panelModel:{labels,styles:{dim:{dim:true},loc_repo:{foreground:6},lvl_y:{foreground:3}},colors:256},displayConfiguration:{},terminalBackground:'dark',
+  panelModel:{labels,styles:{dim:{dim:true},loc_repo:{foreground:6},lvl_y:{foreground:3}},colors:256},displayConfiguration:{},terminalBackground:'dark',panelBackground:()=>'',panelGroundColor:()=>'',
   POPUP_KIND:{ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now'},listed:k=>k==='STATUS'||k==='BACKLOG'||k==='BOARD',
   headed:k=>k==='STATUS'||k==='BOARD',tableKind:n=>n==='ROUTE'?'route':'table',sections:()=>['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','MEM'],
   popupShown:()=>true,label:(n,f)=>labels[n]||f,statusGeneration:1,popupKeys:{},routePopup:null,statusPopup:null,statusValue:null,sid:'s',
