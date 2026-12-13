@@ -85,24 +85,13 @@ class ResumeCourierTest(fixture._TmpRootMixin,unittest.TestCase):
         return record,duty
 
     def test_resume_idle_native_receipt_settles_the_same_notice_for_all_three(self):
-        # OpenCode is not among them: its notice is taken by its plugin callback, not the screen.
-        for harness in ('claude','codex'):
+        for harness in ('claude','codex','opencode'):
             with self.subTest(harness=harness),mock.patch.object(session_resume,'current',return_value=True):
                 record,duty=self.notice(harness)
                 store,sends=self._run_notice_duty(harness,duty)
                 self.assertEqual(len(sends),1)
                 import dispatch_pending_delivery as pending
                 self.assertEqual(pending.read(self.tmp_root,self.sid,record['delivery_id'])['state'],'acked')
-
-    def test_resume_notice_for_opencode_stays_pending_for_the_plugin_callback(self):
-        # No screen send for OpenCode, idle or not: the notice waits for the plugin path.
-        with mock.patch.object(session_resume,'current',return_value=True):
-            record,duty=self.notice('opencode')
-            store,sends=self._run_notice_duty('opencode',duty)
-            self.assertEqual(sends,[])
-            import dispatch_pending_delivery as pending
-            # Its record rides the sealed peer row that waits for the plugin (queued, not received).
-            self.assertEqual(pending.read(self.tmp_root,self.sid,record['delivery_id'])['state'],'sent-ambiguous')
 
     def test_accepted_codex_queue_is_not_submitted_again_without_exact_receipt(self):
         with mock.patch.object(session_resume,'current',return_value=True):
@@ -150,7 +139,7 @@ class ResumeCourierTest(fixture._TmpRootMixin,unittest.TestCase):
         import session_tidy as tidy
         import time
         import dispatch_pending_delivery as pending
-        for harness in ('claude','codex'):
+        for harness in ('claude','codex','opencode'):
             with self.subTest(harness=harness):
                 seat=session_resume._seat(harness,self.sid)
                 source={'session_seq':1,'prompt_seq':tidy.read_prompt_seq(seat),'ts':time.time()}

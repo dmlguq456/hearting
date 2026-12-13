@@ -2224,8 +2224,11 @@ function pendingPeerRowWaiting(roots, sid) {
         seen = { mtime, recipient: "", lineage: false, state: "" }
         try {
           const row = JSON.parse(readFileSync(file, "utf8"))
-          seen.recipient = peerRowRecipient(row)
-          seen.lineage = peerRowLineage(row)
+          // A runtime row (a question's answer, a notice) carries a `producer_binding`: its own
+          // courier delivers it (bundle, order, bytes, receipt), so it never arms this peer path.
+          const peerText = row?.producer_binding === undefined || row?.producer_binding === null
+          seen.recipient = peerText ? peerRowRecipient(row) : ""
+          seen.lineage = peerText && peerRowLineage(row)
           seen.state = typeof row?.state === "string" ? row.state : ""
         } catch { continue }
         rearmPeerSeen.set(file, seen)

@@ -6167,7 +6167,7 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         # waits on a window: its plugin callback takes it, attached or not.
         hold = "no-shell"
         detail = None
-        if harness == "opencode":
+        if harness == "opencode" and session_shell.peer_text_row(row):
             reason = hold = "awaiting-native-callback"
         elif attachment is not None:
             result = session_shell.deliver_pending(ref, harness, sid) or {}
@@ -9213,10 +9213,10 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         _schedule_message_obligation(current, f"{harness}:{sid}", pane=pane)
     surface = "codex-queue" if harness == "codex" else harness + "-native"
     # The receipt/via names name the path actually taken, not the attachment
-    # that exists: an OpenCode row with a shell attachment still leaves by the
+    # that exists: an OpenCode peer-text row with a shell attachment still leaves by the
     # native callback (`session_shell.deliver_pending` refuses the screen
-    # inject), so it is not stamped session-shell.
-    shell_path = binding is not None and harness != "opencode"
+    # inject), so it is not stamped session-shell; a runtime row (answer, notice) is.
+    shell_path = binding is not None and not (harness == "opencode" and session_shell.peer_text_row(row))
     elapsed_ms = int((time.monotonic() - started) * 1000)
     _record(to_harness=harness, to_name=args.target, kind=_prompt_message_kind(body, request),
             summary_text=text, to_session_id=sid, to_pane=None, ref=row.get("refs", args.ref),

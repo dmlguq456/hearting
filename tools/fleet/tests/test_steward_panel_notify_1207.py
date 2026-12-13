@@ -216,10 +216,11 @@ class StewardPanelNotify(RealPrompt):
     def test_3_a_person_typing_keeps_the_notice_waiting_and_the_popup_says_so_until_it_is_received(self):
         # [02] (OpenCode) has a draft; this window's popup is open (`form`). Neither is typed into. (12-11: the steward's own
         # notice is a Hearting notice, kept for its session; the courier, not this save, carries it to its window.)
+        # An OpenCode steward's peer text waits for its plugin: no window status, screen or input is asked of [02].
         ends = Ends({B: "draft", ME: "form"})
         relation = Relation(True, {A}, [A, B])
         answer = self.save(relation, {"step": "save", "changes": [want(B, True)]}, ends)
-        self.assertEqual(sorted(ends.asked), [(B, "status", None)])
+        self.assertEqual(sorted(ends.asked), [])
         self.assertEqual(self.notified, [(ME, steward_text(EN, took=[B]), "run-steward-check")])
         waiting = self.rows()
         self.assertEqual({sid: [state for _ref, state, _text in rows] for sid, rows in waiting.items()}, {B: ["pending"]})
@@ -287,7 +288,7 @@ run(async()=>{
 """, {"answer": answer, "ko": labels("ko")})
 
     def test_6_each_harness_receives_through_its_own_carrier(self):
-        # Claude [01] idle and empty: its shell host takes it. OpenCode [02] with a draft: held. Codex [03]: its thread's queue.
+        # Claude [01] idle and empty: its shell host takes it. OpenCode [02]: waits for its plugin (no window asked). Codex [03]: its thread's queue.
         ends = Ends({B: "draft", ME: "form"})
         relation = Relation(True, set(), [A, B, C])
         answer = self.save(relation, {"step": "save", "changes": [want(A, True), want(B, True), want(C, True)]}, ends)
@@ -295,7 +296,7 @@ run(async()=>{
         self.assertEqual(sorted(rows), sorted([A, B, C]))
         ref = {sid: found[0][0] for sid, found in rows.items()}
         self.assertEqual([asked for asked in ends.asked if asked[0] == A], [(A, "status", None), (A, "inject", ref[A])])
-        self.assertEqual([asked for asked in ends.asked if asked[0] == B], [(B, "status", None)])
+        self.assertEqual([asked for asked in ends.asked if asked[0] == B], [])
         self.assertEqual(ends.queued, [ref[C]])
         self.assertEqual(len(ends.pasted), 1)
         self.assertTrue(ends.pasted[0].startswith(EN["target_took"]), ends.pasted)

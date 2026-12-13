@@ -639,6 +639,12 @@ def _wake_courier(harness, sid):
         return False
 
 
+def peer_text_row(row) -> bool:
+    """A peer's own text (no runtime producer): the only row an OpenCode plugin callback takes over
+    from the screen. A courier-sent row (answer, notice) carries a ``producer_binding``."""
+    return not (isinstance(row, dict) and row.get("producer_binding") is not None)
+
+
 def deliver_pending(ref: str, harness: str, sid: str) -> dict:
     """Use the existing peer claim once; socket acceptance is not a receipt."""
     if harness not in ("claude", "opencode"):
@@ -651,13 +657,15 @@ def deliver_pending(ref: str, harness: str, sid: str) -> dict:
         row = None
     if row and peer._request_withdrawn(row):
         return {"ok": False, "reason": "request-withdrawn", "not_started": True}
-    if harness == "opencode":
+    if harness == "opencode" and peer_text_row(row):
         # OpenCode peer rows reach the session through its plugin callback
         # (`pendingPeerDelivery`: promptAsync plus exact-history ACK), not by
         # typing into its screen: a paste there is cancelled by selection and
         # callback changes, leaving only the text in the composer while the row
         # sits queued until the next submission. Leave the row pending for the
-        # plugin path; Claude keeps the screen inject below.
+        # plugin path; Claude keeps the screen inject below. A runtime row (a
+        # question's answer, a notice: it carries a `producer_binding`) stays on
+        # the courier's own path below, with its bundle, order, bytes and receipt.
         return {"ok": False, "reason": "awaiting-native-callback", "hold": "awaiting-native-callback",
                 "not_started": True}
     binding, reason = exact_binding(harness, sid)

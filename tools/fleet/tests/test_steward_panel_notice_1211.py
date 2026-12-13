@@ -257,7 +257,8 @@ class Reach(RealPrompt):
 
     def test_3_each_harness_has_its_notice_kept_and_handed_over_and_its_receipt_clears_the_mark(self):
         # Claude [01] and OpenCode [02] idle in a shell; Claude [04] with a person's draft; Codex [03] by its thread's queue;
-        # OpenCode and Claude sessions with no shell (their next native callback takes it).
+        # OpenCode and Claude sessions with no shell (their next native callback takes it). An OpenCode steward's peer
+        # text waits for its plugin even in a shell: its window is not typed into, so [02] stays pending.
         E, F = "1111aaaa-0000-4000-8000-000000000005", "1111aaaa-0000-4000-8000-000000000006"
         harness = {A: "claude", B: "opencode", C: "codex", D: "claude", E: "opencode", F: "claude"}
         ends = Ends({D: "draft"})
@@ -270,17 +271,17 @@ class Reach(RealPrompt):
         self.assertEqual(([(r["sid"], r["ok"]) for r in answer["results"]], answer["lost"]), ([(s, True) for s in harness], False))
         rows = self.rows()
         self.assertEqual({sid: [state for _ref, state, _text in found] for sid, found in rows.items()},
-                         {A: ["queued"], B: ["queued"], C: ["pending"], D: ["pending"], E: ["pending"], F: ["pending"]})
+                         {A: ["queued"], B: ["pending"], C: ["pending"], D: ["pending"], E: ["pending"], F: ["pending"]})
         ref = {sid: found[0][0] for sid, found in rows.items()}
         self.assertEqual(ends.queued, [ref[C]])                                             # Codex: its thread's exact queue
-        self.assertEqual(sorted(sid for sid, operation, _ref in ends.asked if operation == "inject"), sorted([A, B]))
-        self.assertFalse({E, F} & {sid for sid, *_rest in ends.asked})                     # no shell: none asked of one
+        self.assertEqual(sorted(sid for sid, operation, _ref in ends.asked if operation == "inject"), [A])
+        self.assertFalse({B, E, F} & {sid for sid, *_rest in ends.asked})                  # no shell, or OpenCode: none asked of one
         store = self.steward.peer_obligations.ObligationStore()
         self.assertTrue(all(store.get("message-" + r) for r in ref.values()))               # each kept by its delivery duty
         self.assertEqual([(r["sid"], r["notice"]) for r in answer["rows"]], [(s, True) for s in harness])
         # Each session's own receipt (of the text its carrier gave it) clears its mark, and only its own.
         for sid in (A, B, C, E, F):
-            text = next(t for t in ends.pasted if ref[sid] in t) if sid in (A, B) else rows[sid][0][2]
+            text = next(t for t in ends.pasted if ref[sid] in t) if sid == A else rows[sid][0][2]
             self.peer.receive_peer_message(text, {"harness": harness[sid], "session_id": sid})
         read = self.save(relation, {"step": "read"}, ends)
         self.assertEqual([(r["sid"], r["notice"]) for r in read["rows"]], [(s, s == D) for s in harness])
