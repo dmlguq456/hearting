@@ -373,14 +373,16 @@ def _deadline_opener(deadline):
 
 
 def read_service_record(*, environ=None):
-    """Return ``(record, generation)`` for the shared V2 service.json.
+    """Return ``(record, read_generation, generation)`` for the shared V2 service.json.
 
-    ``generation`` is a zero-argument callable returning the file's stat
-    identity, so a caller can re-check after a later exchange that the record
-    did not change. Raises FileNotFoundError when the file is absent and
-    ValueError/OSError when present but unusable (foreign uid, oversize,
-    changed while reading, not a JSON object). The record carries the service
-    password: callers keep it in-process only, never in returns or logs.
+    ``read_generation`` is the stat identity captured at the moment the record
+    was read; ``generation`` is a zero-argument callable returning the file's
+    current stat identity, so a caller can re-check after a later exchange
+    that the record did not change by comparing against ``read_generation``.
+    Raises FileNotFoundError when the file is absent and ValueError/OSError
+    when present but unusable (foreign uid, oversize, changed while reading,
+    not a JSON object). The record carries the service password: callers keep
+    it in-process only, never in returns or logs.
     """
     env = os.environ if environ is None else environ
     home = Path(env.get("HOME") or Path.home())
@@ -403,7 +405,7 @@ def read_service_record(*, environ=None):
     service = json.loads(raw)
     if generation() != before or not isinstance(service, dict):
         raise ValueError("service record unavailable")
-    return service, generation
+    return service, before, generation
 
 
 def read_model_catalog(*, directory=None, environ=None, deadline=None):
@@ -428,8 +430,7 @@ def read_model_catalog(*, directory=None, environ=None, deadline=None):
                "observed_at": None}
 
     try:
-        service, generation = read_service_record(environ=env)
-        before = generation()
+        service, before, generation = read_service_record(environ=env)
     except FileNotFoundError:
         return unknown if is_v2(resolve_binary(environ=env), environ=env) else None
     except (OSError, ValueError):

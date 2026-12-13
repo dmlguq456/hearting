@@ -2991,8 +2991,8 @@ def _proc_listening_sockets(pid):
     return port, host, tuple(sorted(listener["inodes"]))
 
 
-def _proc_connected_to_port(pid, port):
-    """True when this PID holds an ESTABLISHED TCP socket to a loopback `port`."""
+def _proc_connected_to_port(pid, host, port):
+    """True when this PID holds an ESTABLISHED TCP socket to exactly `host:port`."""
     fd_root = Path("/proc") / str(pid) / "fd"
     try:
         inodes = set()
@@ -3026,7 +3026,7 @@ def _proc_connected_to_port(pid, port):
                     raw = b"".join(raw[pos:pos + 4][::-1] for pos in range(0, 16, 4))
                 else:
                     raw = raw[::-1]
-                if ipaddress.ip_address(raw).is_loopback:
+                if str(ipaddress.ip_address(raw)) == host:
                     return True
             except (ValueError, OverflowError):
                 continue
@@ -3034,7 +3034,7 @@ def _proc_connected_to_port(pid, port):
 
 
 def _service_record():
-    """(record, generation) from `opencode_runtime.read_service_record`, else (None, None)."""
+    """(record, read_generation, generation) from `opencode_runtime`, else Nones."""
     try:
         import opencode_runtime
     except ImportError:
@@ -3044,16 +3044,23 @@ def _service_record():
         try:
             import opencode_runtime
         except Exception:
-            return None, None
+            return None, None, None
     try:
         return opencode_runtime.read_service_record()
     except Exception:
-        return None, None
+        return None, None, None
 
 
-def _opencode_service_password():
-    record, _generation = _service_record()
-    if not isinstance(record, dict):
+def _opencode_service_password(endpoint):
+    """The service password, only when the fresh record still is this endpoint's
+    server: same url, same pid, same service-file generation it was bound to."""
+    record, read_generation, _generation = _service_record()
+    if not isinstance(record, dict) or read_generation is None:
+        return None
+    if (record.get("url") != endpoint.get("url")
+            or record.get("pid") != endpoint.get("server_pid")
+            or [str(part) for part in read_generation]
+            != [str(part) for part in (endpoint.get("service_file_generation") or ())]):
         return None
     password = record.get("password")
     return password if isinstance(password, str) and password else None
@@ -3106,18 +3113,22 @@ def _opencode_info_matches_listener(url, advertised_urls, listener_port, listene
     return sorted(set(matching))
 
 
-def _opencode_info_listener(base_url, *, service=False):
+def _opencode_info_listener(base_url, *, service=False, service_pid=None,
+                            service_file_generation=None):
     """Bind `base_url` to its V2 server PID and physical loopback listener.
 
     Returns the server pid/start, matching advertised urls and listener socket
     inodes, or None when any check fails. With `service`, the request carries
-    the shared-service Basic auth (read fresh from service.json per call).
+    the shared-service Basic auth, bound to the record the caller just read
+    (pid + file generation); `_opencode_http` re-reads it per call.
     """
     if _opencode_loopback_url(base_url) is None:
         return None
     probe = {"url": base_url}
     if service:
         probe["service"] = True
+        probe["server_pid"] = service_pid
+        probe["service_file_generation"] = service_file_generation
     info_result = _opencode_http(probe, "GET", "/api/info")
     info = info_result.get("body") if isinstance(info_result, dict) else None
     if (not isinstance(info_result, dict) or info_result.get("status") != 200
@@ -3251,12 +3262,8 @@ def _opencode_endpoint(session_id):
 
 def _opencode_service_candidate():
     """The checked shared `opencode serve --service` server from service.json, or None."""
-    record, generation = _service_record()
-    if not isinstance(record, dict) or generation is None:
-        return None
-    try:
-        before = generation()
-    except Exception:
+    record, before, generation = _service_record()
+    if not isinstance(record, dict) or generation is None or before is None:
         return None
     url = record.get("url")
     server_pid = record.get("pid")
@@ -3267,7 +3274,7 @@ def _opencode_service_candidate():
             or server_pid <= 0 or not isinstance(service_id, str) or not service_id
             or not isinstance(password, str) or not password):
         return None
-    _hosts, port = parsed
+    hosts, port = parsed
     if _proc_uid(server_pid) != os.getuid():
         return None
     server_start = _proc_start_ticks(server_pid)
@@ -3277,11 +3284,16 @@ def _opencode_service_candidate():
     if (len(argv) < 3 or os.path.basename(argv[0]) != "opencode"
             or argv[1] != "serve" or argv[2] != "--service"):
         return None
+    # The url's exact host:port must be this pid's listener address *before*
+    # /api/info is called, so the password is only ever sent to the checked
+    # listener behind the checked url.
     listener = _proc_listening_sockets(server_pid)
     if (not isinstance(listener, tuple) or len(listener) != 3
-            or listener[0] != port):
+            or listener[0] != port or listener[1] not in hosts):
         return None
-    facts = _opencode_info_listener(url, service=True)
+    facts = _opencode_info_listener(
+        url, service=True, service_pid=server_pid,
+        service_file_generation=[str(part) for part in before])
     if (facts is None or facts["server_pid"] != server_pid
             or facts["server_start"] != server_start
             or _proc_start_ticks(server_pid) != server_start
@@ -3294,21 +3306,36 @@ def _opencode_service_candidate():
         return None
     return {"url": url, "port": port, "pid": server_pid,
             "server_start": server_start, "service_id": service_id,
+            "listener_host": listener[1], "file_generation": before,
             "server_urls": facts["server_urls"], "socket_ids": facts["socket_ids"]}
 
 
-def _opencode_service_endpoint(candidate, frontend_pid, frontend_start):
+def _opencode_service_endpoint(candidate, frontend_pid, frontend_start,
+                               opencode_collector, selected_sid):
     """Bind one connected TUI to the checked shared-service server."""
     server_pid = candidate["pid"]
     if (_proc_uid(frontend_pid) != os.getuid()
             or str(_proc_start_ticks(frontend_pid)) != str(frontend_start)
             or _proc_start_ticks(server_pid) != candidate["server_start"]
-            or not _proc_connected_to_port(frontend_pid, candidate["port"])):
+            or not _proc_connected_to_port(
+                frontend_pid, candidate["listener_host"], candidate["port"])):
         return None
+    # Re-read the TUI selection at the last moment, as the own-listener path
+    # does: a switch since the first read must not hand back the old binding.
+    try:
+        selected, source = opencode_collector.session_of_process(frontend_pid)
+    except Exception:
+        return None
+    if (selected != selected_sid or source != "opencode-tui-selection"
+            or str(_proc_start_ticks(frontend_pid)) != str(frontend_start)
+            or _proc_start_ticks(server_pid) != candidate["server_start"]):
+        return None
+    file_generation = [str(part) for part in candidate["file_generation"]]
     identity_parts = [str(frontend_pid), str(frontend_start), str(server_pid),
                       str(candidate["server_start"]), candidate["url"],
                       *candidate["server_urls"], *candidate["socket_ids"],
-                      "service\0" + candidate["service_id"]]
+                      "service\0" + candidate["service_id"],
+                      "service-file\0" + "\0".join(file_generation)]
     generation = hashlib.sha256("\0".join(identity_parts).encode("utf-8")).hexdigest()
     return {"url": candidate["url"], "generation": generation,
             "pid": server_pid, "proc_start": str(candidate["server_start"]),
@@ -3316,7 +3343,8 @@ def _opencode_service_endpoint(candidate, frontend_pid, frontend_start):
             "server_proc_start": str(candidate["server_start"]),
             "server_urls": candidate["server_urls"],
             "frontend_pid": frontend_pid,
-            "frontend_proc_start": str(frontend_start), "service": True}
+            "frontend_proc_start": str(frontend_start), "service": True,
+            "service_file_generation": file_generation}
 
 
 def _opencode_service_session_endpoint(session_id, tuis, opencode_collector):
@@ -3329,7 +3357,7 @@ def _opencode_service_session_endpoint(session_id, tuis, opencode_collector):
     for pid, start, _argv in tuis:
         if _proc_start_ticks(pid) != start:
             continue
-        if not _proc_connected_to_port(pid, candidate["port"]):
+        if not _proc_connected_to_port(pid, candidate["listener_host"], candidate["port"]):
             continue
         try:
             selected, source = opencode_collector.session_of_process(pid)
@@ -3341,13 +3369,16 @@ def _opencode_service_session_endpoint(session_id, tuis, opencode_collector):
         bound.setdefault(selected, []).append((pid, start))
     if not bound:
         return None
-    probe = {"url": candidate["url"], "service": True}
+    probe = {"url": candidate["url"], "service": True,
+             "server_pid": candidate["pid"],
+             "service_file_generation": [str(part) for part in candidate["file_generation"]]}
     target = session_id
     for hop in range(9):
         if target in bound:
             built = []
             for pid, start in bound[target]:
-                endpoint = _opencode_service_endpoint(candidate, pid, start)
+                endpoint = _opencode_service_endpoint(
+                    candidate, pid, start, opencode_collector, target)
                 if endpoint is not None:
                     built.append(endpoint)
             return built[0] if len(built) == 1 else None
@@ -3358,7 +3389,9 @@ def _opencode_service_session_endpoint(session_id, tuis, opencode_collector):
         if not isinstance(result, dict) or result.get("status") != 200:
             return None
         data = _opencode_data(result)
-        parent = data.get("parentID") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or data.get("id") != target:
+            return None
+        parent = data.get("parentID")
         if not isinstance(parent, str) or not parent or parent == target:
             return None
         target = parent
@@ -3381,9 +3414,10 @@ def _opencode_http(endpoint, method, path, payload=None):
     if data is not None:
         headers["Content-Type"] = "application/json"
     if endpoint.get("service"):
-        # The shared-service password is read fresh on every call and never
-        # stored on the endpoint, a native_ref, a cache or a log line.
-        password = _opencode_service_password()
+        # The shared-service password is read fresh on every call — and only
+        # attached when the fresh record still is this endpoint's server — and
+        # never stored on the endpoint, a native_ref, a cache or a log line.
+        password = _opencode_service_password(endpoint)
         if password:
             headers["Authorization"] = "Basic " + base64.b64encode(
                 ("opencode:" + password).encode("utf-8")).decode("ascii")
