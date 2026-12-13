@@ -2991,8 +2991,8 @@ def _proc_listening_sockets(pid):
     return port, host, tuple(sorted(listener["inodes"]))
 
 
-def _proc_connected_to_port(pid, host, port):
-    """True when this PID holds an ESTABLISHED TCP socket to exactly `host:port`."""
+def _proc_socket_inodes(pid):
+    """The socket inodes this PID holds, or None when they cannot be read."""
     fd_root = Path("/proc") / str(pid) / "fd"
     try:
         inodes = set()
@@ -3005,9 +3005,32 @@ def _proc_connected_to_port(pid, host, port):
             if match:
                 inodes.add(match.group(1))
     except OSError:
+        return None
+    return inodes or None
+
+
+def _tcp_endpoint(text, ipv6):
+    address_hex, port_hex = text.split(":", 1)
+    raw = bytes.fromhex(address_hex)
+    if ipv6:
+        raw = b"".join(raw[pos:pos + 4][::-1] for pos in range(0, 16, 4))
+    else:
+        raw = raw[::-1]
+    return str(ipaddress.ip_address(raw)), int(port_hex, 16)
+
+
+def _proc_connected_to_server(tui_pid, server_pid, host, port):
+    """True only when a socket this TUI holds is the accepted peer of a socket
+    the server PID itself owns: the TUI-side row (remote = host:port) must pair
+    with a server-side row (local = host:port, remote = the TUI's local
+    address) whose inode is among the server PID's fds. Any unreadable piece
+    is False — a replaced listener at the same address is not this server."""
+    tui_inodes = _proc_socket_inodes(tui_pid)
+    server_inodes = _proc_socket_inodes(server_pid)
+    if not tui_inodes or not server_inodes:
         return False
-    if not inodes:
-        return False
+    tui_locals = set()
+    server_rows = []
     for table, ipv6 in ((Path("/proc/net/tcp"), False), (Path("/proc/net/tcp6"), True)):
         try:
             lines = table.read_text(encoding="ascii", errors="replace").splitlines()[1:]
@@ -3015,22 +3038,18 @@ def _proc_connected_to_port(pid, host, port):
             continue
         for line in lines:
             fields = line.split()
-            if len(fields) < 10 or fields[3] != "01" or fields[9] not in inodes:
+            if len(fields) < 10 or fields[3] != "01":
                 continue
             try:
-                address_hex, port_hex = fields[2].split(":", 1)
-                if int(port_hex, 16) != port:
-                    continue
-                raw = bytes.fromhex(address_hex)
-                if ipv6:
-                    raw = b"".join(raw[pos:pos + 4][::-1] for pos in range(0, 16, 4))
-                else:
-                    raw = raw[::-1]
-                if str(ipaddress.ip_address(raw)) == host:
-                    return True
+                local = _tcp_endpoint(fields[1], ipv6)
+                remote = _tcp_endpoint(fields[2], ipv6)
             except (ValueError, OverflowError):
                 continue
-    return False
+            if fields[9] in tui_inodes and remote == (host, port):
+                tui_locals.add(local)
+            if fields[9] in server_inodes and local == (host, port):
+                server_rows.append(remote)
+    return any(remote in tui_locals for remote in server_rows)
 
 
 def _service_record():
@@ -3053,11 +3072,17 @@ def _service_record():
 
 def _opencode_service_password(endpoint):
     """The service password, only when the fresh record still is this endpoint's
-    server: same url, same pid, same service-file generation it was bound to."""
+    server: its url resolves to the endpoint's literal address and port, same
+    pid, same service-file generation it was bound to."""
     record, read_generation, _generation = _service_record()
     if not isinstance(record, dict) or read_generation is None:
         return None
-    if (record.get("url") != endpoint.get("url")
+    record_url = _opencode_loopback_url(record.get("url"))
+    endpoint_url = _opencode_loopback_url(endpoint.get("url"))
+    if record_url is None or endpoint_url is None:
+        return None
+    (record_hosts, record_port), (endpoint_hosts, endpoint_port) = record_url, endpoint_url
+    if (record_port != endpoint_port or not endpoint_hosts.issubset(record_hosts)
             or record.get("pid") != endpoint.get("server_pid")
             or [str(part) for part in read_generation]
             != [str(part) for part in (endpoint.get("service_file_generation") or ())]):
@@ -3291,6 +3316,11 @@ def _opencode_service_candidate():
     if (not isinstance(listener, tuple) or len(listener) != 3
             or listener[0] != port or listener[1] not in hosts):
         return None
+    # Pin the connection to the listener's IP literal: a service.json url of
+    # "localhost" must never be re-resolved at HTTP time to a different
+    # loopback address than the one just checked.
+    formatted_host = "[" + listener[1] + "]" if ":" in listener[1] else listener[1]
+    url = f"http://{formatted_host}:{port}"
     facts = _opencode_info_listener(
         url, service=True, service_pid=server_pid,
         service_file_generation=[str(part) for part in before])
@@ -3317,8 +3347,8 @@ def _opencode_service_endpoint(candidate, frontend_pid, frontend_start,
     if (_proc_uid(frontend_pid) != os.getuid()
             or str(_proc_start_ticks(frontend_pid)) != str(frontend_start)
             or _proc_start_ticks(server_pid) != candidate["server_start"]
-            or not _proc_connected_to_port(
-                frontend_pid, candidate["listener_host"], candidate["port"])):
+            or not _proc_connected_to_server(
+                frontend_pid, server_pid, candidate["listener_host"], candidate["port"])):
         return None
     # Re-read the TUI selection at the last moment, as the own-listener path
     # does: a switch since the first read must not hand back the old binding.
@@ -3357,7 +3387,8 @@ def _opencode_service_session_endpoint(session_id, tuis, opencode_collector):
     for pid, start, _argv in tuis:
         if _proc_start_ticks(pid) != start:
             continue
-        if not _proc_connected_to_port(pid, candidate["listener_host"], candidate["port"]):
+        if not _proc_connected_to_server(
+                pid, candidate["pid"], candidate["listener_host"], candidate["port"]):
             continue
         try:
             selected, source = opencode_collector.session_of_process(pid)
@@ -3414,13 +3445,15 @@ def _opencode_http(endpoint, method, path, payload=None):
     if data is not None:
         headers["Content-Type"] = "application/json"
     if endpoint.get("service"):
-        # The shared-service password is read fresh on every call — and only
-        # attached when the fresh record still is this endpoint's server — and
-        # never stored on the endpoint, a native_ref, a cache or a log line.
+        # The shared-service password is read fresh on every call — and the
+        # request is only sent at all when the fresh record still is this
+        # endpoint's checked server (same address, pid and file generation).
+        # It is never stored on the endpoint, a native_ref, a cache or a log.
         password = _opencode_service_password(endpoint)
-        if password:
-            headers["Authorization"] = "Basic " + base64.b64encode(
-                ("opencode:" + password).encode("utf-8")).decode("ascii")
+        if not password:
+            return {"status": 0, "reason": "opencode-server-replaced"}
+        headers["Authorization"] = "Basic " + base64.b64encode(
+            ("opencode:" + password).encode("utf-8")).decode("ascii")
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:

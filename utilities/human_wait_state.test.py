@@ -3427,6 +3427,7 @@ class OpenCodeServiceEndpointTest(unittest.TestCase):
         self.http_calls = []
         self.http_endpoints = []
         self.real_http = state._opencode_http
+        self.real_connected = getattr(state, "_proc_connected_to_server", None)
         project_root = str(Path(__file__).resolve().parents[1])
         if project_root not in sys.path:
             sys.path.insert(0, project_root)
@@ -3446,7 +3447,7 @@ class OpenCodeServiceEndpointTest(unittest.TestCase):
             mock.patch.object(state, "_proc_start_ticks", side_effect=self._proc_start),
             mock.patch.object(state, "_proc_argv", side_effect=self._proc_argv),
             mock.patch.object(state, "_proc_listening_sockets", side_effect=self._listener),
-            mock.patch.object(state, "_proc_connected_to_port", side_effect=self._connected),
+            mock.patch.object(state, "_proc_connected_to_server", side_effect=self._connected, create=True),
             mock.patch.object(state, "_service_record", side_effect=self._record),
             mock.patch.object(state, "_opencode_http", side_effect=self._http),
             mock.patch.object(collector, "session_of_process", side_effect=self._selection),
@@ -3467,8 +3468,9 @@ class OpenCodeServiceEndpointTest(unittest.TestCase):
     def _listener(self, pid):
         return self.listeners.get(int(pid))
 
-    def _connected(self, pid, host, port):
-        return (int(pid), host, port) in self.connected_addrs
+    def _connected(self, pid, server_pid, host, port):
+        return (int(server_pid) == self.server_pid
+                and (int(pid), host, port) in self.connected_addrs)
 
     def _record(self):
         if self.record is None:
@@ -3577,7 +3579,11 @@ class OpenCodeServiceEndpointTest(unittest.TestCase):
                 return False
 
         class FakeOpener:
+            def __init__(self):
+                self.opens = 0
+
             def open(self, request, timeout=None):
+                self.opens += 1
                 captured["url"] = request.full_url
                 captured["auth"] = request.get_header("Authorization")
                 return FakeResponse()
@@ -3590,13 +3596,16 @@ class OpenCodeServiceEndpointTest(unittest.TestCase):
             ("opencode:" + self.password).encode()).decode("ascii")
         self.assertEqual(captured["auth"], expected)
         self.assertNotIn(self.password, captured["url"])
-        # Once the fresh record no longer is this endpoint's server, no header.
+        # Once the fresh record no longer is this endpoint's server, the
+        # request is not sent at all (and no header rides on anything).
         self.record = {**self.record, "url": "http://127.0.0.1:4097"}
-        captured.clear()
+        second_opener = FakeOpener()
         with mock.patch.object(state.urllib.request, "build_opener",
-                               return_value=FakeOpener()):
-            self.real_http(endpoint, "GET", f"/api/session/{self.parent_sid}")
-        self.assertIsNone(captured["auth"])
+                               return_value=second_opener):
+            refused = self.real_http(endpoint, "POST", f"/api/session/{self.parent_sid}/form/frm_1/reply",
+                                     {"answer": {}})
+        self.assertEqual(second_opener.opens, 0)
+        self.assertEqual(refused, {"status": 0, "reason": "opencode-server-replaced"})
 
 
     def test_service_url_mismatch_is_rejected_before_any_info_call(self):
@@ -3664,6 +3673,60 @@ class OpenCodeServiceEndpointTest(unittest.TestCase):
         self.assertTrue(selected["support"]["supported"], selected)
         self.assertNotIn(self.password, json.dumps(selected.get("native_ref")))
         self.assertFalse([call for call in self.http_calls if call[0] == "POST"])
+
+
+    def test_service_localhost_url_is_pinned_to_the_listener_literal(self):
+        self.record = {**self.record, "url": "http://localhost:4096"}
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertEqual(endpoint["url"], "http://127.0.0.1:4096")
+        info_probes = [ep for _m, p, ep in self.http_endpoints if p == "/api/info"]
+        self.assertTrue(info_probes)
+        for probe in info_probes:
+            self.assertEqual(probe.get("url"), "http://127.0.0.1:4096")
+
+    def test_service_credential_failure_never_sends_the_post(self):
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.generation_value = ("fixture-generation", 2)
+        self.generation_now = self.generation_value
+        opens = []
+
+        class CountingOpener:
+            def open(self, request, timeout=None):
+                opens.append(request.full_url)
+                raise AssertionError("request must not be sent")
+
+        with mock.patch.object(state.urllib.request, "build_opener",
+                               return_value=CountingOpener()):
+            refused = self.real_http(
+                endpoint, "POST", f"/api/session/{self.parent_sid}/form/frm_1/reply",
+                {"answer": {"choice": ["red"]}})
+        self.assertEqual(opens, [])
+        self.assertEqual(refused, {"status": 0, "reason": "opencode-server-replaced"})
+
+    def test_connected_to_server_requires_the_servers_own_socket(self):
+        import socket as socket_module
+        listener = socket_module.socket(socket_module.AF_INET, socket_module.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        client = socket_module.create_connection(("127.0.0.1", port))
+        accepted, _addr = listener.accept()
+        try:
+            mine = os.getpid()
+            self.assertTrue(self.real_connected(mine, mine, "127.0.0.1", port))
+            self.assertFalse(self.real_connected(mine, mine, "127.0.0.1", port + 1))
+            other = subprocess.Popen(["sleep", "30"])
+            try:
+                self.assertFalse(self.real_connected(mine, other.pid, "127.0.0.1", port))
+            finally:
+                other.terminate()
+                other.wait(timeout=10)
+        finally:
+            client.close()
+            accepted.close()
+            listener.close()
 
 
 class WorkflowOwnerPersonContextTest(unittest.TestCase):
