@@ -374,6 +374,76 @@ try {
             with self.subTest(native=native):
                 self.completion_case(native=native, writes=int(native in {"empty", "missing"}))
 
+    def test_completion_carrier_transient_native_read_does_not_hide_the_session(self):
+        # The V2 root read registering a session as foreign must require
+        # definite evidence (a parentID, or a directory that realpaths
+        # elsewhere): one incomplete read (no time fields yet) rejects only
+        # that pass, and the next pass delivers. A definite child stays
+        # registered, as before.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required")
+        with tempfile.TemporaryDirectory() as temporary:
+            script = r'''
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import {realpathSync} from 'node:fs'
+const source = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
+const extract = (start, end) => {
+  const a = source.indexOf(start), b = source.indexOf(end, a)
+  assert(a >= 0 && b > a, `missing actual source: ${start}`)
+  return source.slice(a, b)
+}
+const row = {ref: 'r1', text: 'hello', state: 'pending', created: 1700000000}
+const trace = [], pendingPeerBusy = new Set(), pendingPeerStatus = new Map()
+let writes = 0, malformed = true, childInfo = false
+const session = {
+  get: async () => {
+    const info = {id: 'B', projectID: 'fixture', location: {directory: process.cwd()},
+      time: {created: 1, updated: 1}}
+    if (malformed) delete info.time
+    if (childInfo) info.parentID = 'A'
+    return {data: info, response: {ok: true, status: 200}}
+  },
+  wait: async () => {},
+  messages: async () => ({data: [], response: {ok: true, status: 200}}),
+  promptAsync: async () => { writes++; return {response: {ok: true, status: 204}} },
+}
+const ctx = {directory: process.cwd(), nativeHost: 'v2', client: {session}}
+const build = new Function('ctx', 'pendingPeerTrace', 'pendingPeerCommandAsync', 'pendingPeerCommand',
+  'pendingPeerTransition', 'pendingPeerTransitionAsync', 'pendingPeerProcessIdentity',
+  'pendingPeerRoot', 'peerSendText', 'promptText', 'realpathSync', 'paneNativeOrigin',
+  `const pendingPeerBusy = new Set(), pendingPeerStatus = new Map();
+   ${extract('const v2ForeignSessions', 'function knownChildSession')}
+   ${extract('function pendingPeerRoot(ctx, sid)', 'function nativeMessageTime')}
+   ${extract('function nativeMessageTime', 'async function pendingPeerDelivery(')}
+   ${extract('async function pendingPeerDeliveryV2', '// What the prompt hook may know')}
+   return {deliver: pendingPeerDeliveryV2, foreign: sid => v2ForeignSession(ctx, sid)};`)
+const api = build(ctx,
+  (c, sid, stage, reason) => trace.push([stage, reason]),
+  async () => [row],
+  (sid, args) => args[0] === '--reserve'
+    ? {...row, rpc_claim: {token: 'tok'}}
+    : {...row, state: 'unverified', rpc_claim: {token: 'tok'}},
+  () => true, async () => true,
+  () => ({pid: process.pid, start: '1'}),
+  () => true, r => r.text, () => '', realpathSync, {sid: 'B', directory: process.cwd(), state: 'pending'})
+assert.equal(await api.deliver(ctx, 'B'), 'not-root-session')
+assert.equal(api.foreign('B'), false, 'a transient incomplete read registered the session foreign')
+malformed = false
+assert.equal(await api.deliver(ctx, 'B'), 'processed', JSON.stringify(trace))
+assert.equal(writes, 1)
+childInfo = true
+assert.equal(await api.deliver(ctx, 'B'), 'not-root-session')
+assert.equal(api.foreign('B'), true, 'a definite child answer is still kept foreign')
+console.log(JSON.stringify({writes, trace}))
+'''
+            env = dict(BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+            result = subprocess.run([node, "--input-type=module", "-e", script], cwd=temporary,
+                                    env=env, text=True, capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)["writes"], 1)
+
     def test_completion_carrier_rechecks_every_prewrite_await_and_releases_own_claim(self):
         for boundary in ("roots", "recipients", "root:1", "status:1", "history:1", "deliver",
                          "root:2", "status:2", "history:2", "settle"):
