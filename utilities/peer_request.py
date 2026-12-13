@@ -1204,6 +1204,28 @@ def maintain(now=None):
     return {"settled": settled, "pruned": len(prune(now)), "reserved": reserved}
 
 
+def recipient_load(harness, sid):
+    """One send-time load token for the recipient: ``load="open N · live"``.
+
+    Open/partial requests addressed to this session (including inherited
+    ones) plus the same native-lifetime word the other send paths use. Any
+    read failure, an unknown lifetime, or a sid-less pane target yields ""
+    -- the send line simply carries no token (DESIGN-SESSION-LOAD-AWARE-1214).
+    """
+    if not harness or not sid:
+        return ""
+    try:
+        from peer_steward_native import native_lifetime
+        life = native_lifetime(harness, sid)
+        if life not in ("live", "ended"):
+            return ""
+        received = session_requests(harness, sid)["in"]
+        open_n = sum(1 for record in received if record.get("state") in _OPEN_STATES)
+    except Exception:  # noqa: BLE001 - a display token never costs the send
+        return ""
+    return 'load="open %d · %s"' % (open_n, life)
+
+
 def load_any(request_id):
     """Same as :func:`load` (kept for retention readers)."""
     return load(request_id)

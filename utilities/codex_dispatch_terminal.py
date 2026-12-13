@@ -353,28 +353,46 @@ def _read_terminal(path: str | Path | None, *, harness: str = "") -> dict[str, o
             # reported as a malformed handoff (2026-09-10, att-2164dce2).
             # One classifier, both readers.
             supervised = classify_session_result(terminal_row, 1, runtime=runtime)
-            from dispatch_capacity_evidence import native_quota
-            quota = native_quota(rows[:terminal_index + 1], observed_at=log_path.stat().st_mtime)
-            quota_fields = ({"quota_window": quota["window"], "quota_reset_epoch": str(quota["reset_epoch"]),
-                             "quota_model_scope": quota["model_scope"]} if quota else {})
-            return _result(
-                3,
-                "invalid",
-                terminal_source,
-                "-",
-                "unchecked",
-                supervised.failure_class if supervised.failure_class in {"capacity", "auth"} else "contract-violation",
-                # the runtime case keeps its long-standing string; only the
-                # two it used to swallow get their own name
-                reason=(f"{runtime}-result-runtime-error"
-                        if supervised.failure_class == "runtime"
-                        else f"{runtime}-result-{supervised.failure_class}"),
-                failure_note=supervised.note,
-                failure_class=supervised.failure_class,
-                **({"provider_failure_kind": supervised.provider_failure_kind}
-                   if supervised.provider_failure_kind else {}),
-                **quota_fields,
+            # OpenCode parity (2026-12-14): a provider error that lands AFTER
+            # the final text part completed (time.end present) and a readable
+            # handoff envelope is not a broken envelope -- the envelope checks
+            # below (artifact readable etc.) still decide validity. Capacity
+            # and auth deaths keep their supervised classification above all.
+            accept_completed = (
+                runtime == "opencode" and supervised.failure_class == "runtime"
+                and isinstance(terminal_row.get("result"), str)
+                and bool(terminal_row["result"].strip())
+                and handoff_search(terminal_row["result"]) is not None
+                and any(
+                    (part := row.get("part") or {}).get("type") == "text"
+                    and isinstance(part.get("time"), dict)
+                    and part["time"].get("end") is not None
+                    for row in rows[:terminal_index] if row.get("type") == "text"
+                )
             )
+            if not accept_completed:
+                from dispatch_capacity_evidence import native_quota
+                quota = native_quota(rows[:terminal_index + 1], observed_at=log_path.stat().st_mtime)
+                quota_fields = ({"quota_window": quota["window"], "quota_reset_epoch": str(quota["reset_epoch"]),
+                                 "quota_model_scope": quota["model_scope"]} if quota else {})
+                return _result(
+                    3,
+                    "invalid",
+                    terminal_source,
+                    "-",
+                    "unchecked",
+                    supervised.failure_class if supervised.failure_class in {"capacity", "auth"} else "contract-violation",
+                    # the runtime case keeps its long-standing string; only the
+                    # two it used to swallow get their own name
+                    reason=(f"{runtime}-result-runtime-error"
+                            if supervised.failure_class == "runtime"
+                            else f"{runtime}-result-{supervised.failure_class}"),
+                    failure_note=supervised.note,
+                    failure_class=supervised.failure_class,
+                    **({"provider_failure_kind": supervised.provider_failure_kind}
+                       if supervised.provider_failure_kind else {}),
+                    **quota_fields,
+                )
         text = terminal_row.get("result")
         final_message = text if isinstance(text, str) else None
     elif terminal_event == "step_finish":

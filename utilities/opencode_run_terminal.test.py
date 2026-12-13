@@ -86,6 +86,36 @@ class OpenCodeRunTerminalTest(unittest.TestCase):
         self.assertTrue(row["is_error"])
         self.assertIn("error", row)
 
+    def test_provider_error_after_completed_envelope_text_still_validates(self):
+        # 2026-12-13 incident shape: the final text part completed (time.end)
+        # and carries the whole envelope, then the result event reports a
+        # provider error. The envelope is not discarded for that alone.
+        rows = [
+            {"type": "step_start", "sessionID": SESSION, "part": {"type": "step-start"}},
+            {"type": "text", "sessionID": SESSION,
+             "part": {"type": "text", "text": self.handoff,
+                      "time": {"start": 1797177828128, "end": 1797177828666}}},
+            {"type": "error", "sessionID": SESSION,
+             "error": {"type": "provider.internal", "status": 200,
+                       "message": "server_error: The model failed to generate a response."}},
+        ]
+        text = "".join(json.dumps(r) + "\n" for r in rows)
+        row = self.append(text, 1)
+        self.assertEqual((row["subtype"], row["is_error"]),
+                         ("error_during_execution", True))
+        checked = self.check()
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertIn("\tvalid\texact-opencode-result\tPASS", checked.stdout)
+
+    def test_provider_error_before_any_envelope_stays_invalid(self):
+        text = stream("", error={"type": "provider.internal", "status": 503,
+                                  "message": "Upstream request failed: Endpoint is unavailable"})
+        row = self.append(text, 1)
+        self.assertTrue(row["is_error"])
+        checked = self.check()
+        self.assertNotEqual(checked.returncode, 0)
+        self.assertIn("invalid", checked.stdout)
+
     def test_a_second_session_in_one_log_is_not_a_success(self):
         mixed = stream(self.handoff) + stream(self.handoff, session="ses_other01")
         row = self.append(mixed, 0)

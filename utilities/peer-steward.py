@@ -9285,10 +9285,16 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
                       "codex-queue:" if harness == "codex" else "native-callback:") + reason),
             from_identity=from_identity, from_name=from_name, transfer_ref=ref,
             surface=surface, producer_binding=producer_binding)
+    load_token = ""
+    try:
+        import peer_request as _pr
+        load_token = _pr.recipient_load(harness, sid)
+    except Exception:  # noqa: BLE001 - a display token never costs the send
+        load_token = ""
     print(f"prompted={outcome} target={args.target} to_harness={harness} "
           f"to_alias={peer_message.peer_alias(harness, sid)} kind={_prompt_message_kind(body, request)} "
           f"ref={ref} via={'session-shell' if shell_path else surface} "
-          f"ms={elapsed_ms} reason={reason}")
+          f"ms={elapsed_ms} reason={reason}" + (f" {load_token}" if load_token else ""))
     _prompt_carrier_note(ref, args.target, outcome)
     return _PROMPT_EXIT[outcome]
 
