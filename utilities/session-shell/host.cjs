@@ -2342,8 +2342,11 @@ async function refreshReadiness() {
   const mouseAfterSubmit=moused>Math.max(submitted,0);
   const painted=!inputSettled&&(screenRevision>keyRevision||untyped)&&(harness!=='opencode'||(untyped&&!mouseAfterSubmit))&&performance.now()-keyAt>=KEY_QUIET_MS;
   const loneEscape=keyTail==='\x1b'&&!paste;
-  if(relay||paste||(keyTail&&!(loneEscape&&painted))||currentDelivery||!sid||(!inputSettled&&!painted)){
-    empty=false;lastHold=currentDelivery?'busy':!sid||relay?'unobserved':'unsettled';return '';}
+  // A preselect pane (no SID yet) reads its composer through this same path: the
+  // reading's own refusal keeps it not empty, so a draft typed just before a
+  // select is seen here instead of through a stale same-epoch screen verdict.
+  if(relay||paste||(keyTail&&!(loneEscape&&painted))||currentDelivery||(!inputSettled&&!painted)){
+    empty=false;lastHold=currentDelivery?'busy':relay?'unobserved':'unsettled';return '';}
   // A lifecycle event that arrives meanwhile is newer than this observation.
   const before=epoch,selected=selection,revision=screenRevision,observed=sequence,frontier=nativeEpoch;
   const result=await source('readiness',{screen:screenSnapshot(),state});
