@@ -1003,6 +1003,42 @@ def _lab_summary(observation: dict, notified) -> tuple[str, str, dict]:
     return line, names, {**dict.fromkeys(ids, 1), **overflow}
 
 
+def _preboot_unfinished(jobs=None):
+    """``(interrupted, unknown)`` among the registry's open attempts.
+
+    Interrupted means the attempt's retained governor identity proves a previous
+    kernel boot (`previous_boot_evidence`, the same proof quiescence settles on):
+    work started before this boot and never finished. An open attempt with no
+    retained identity counts as unknown — its boot is never invented. An
+    unreadable registry reads as ([], 0): the check goes on without it."""
+    try:
+        if jobs is None:
+            import session_notice
+            jobs = session_notice._registry(None)
+        from dispatch_supervision import _rows
+        from resource_run_registry import previous_boot_evidence, recorded_governor_identity
+        rows = _rows(Path(jobs))
+    except Exception:  # noqa: BLE001 - an unknown registry invents no bundle
+        return [], 0
+    interrupted, unknown = [], 0
+    for aid, (status, meta) in rows.items():
+        if status == "done":
+            continue
+        try:
+            identity = recorded_governor_identity(meta)
+            proven = previous_boot_evidence(identity) if identity else None
+        except Exception:  # noqa: BLE001 - unreadable evidence counts as unknown, not interrupted
+            identity, proven = None, None
+        if identity is None:
+            unknown += 1
+        elif proven:
+            interrupted.append({"attempt_id": aid,
+                                "route_id": meta.get("owner_route_id") or meta.get("route_id") or "",
+                                "route_file": meta.get("owner_route_file") or meta.get("route_file") or ""})
+    interrupted.sort(key=lambda item: item["attempt_id"])
+    return interrupted, unknown
+
+
 def _observe_role(harness: str, session_id: str) -> dict:
     """``{"targets": [{name, harness, session_id, state, liveness, owed}],
     "pending_messages": n, "open_work": [headline, ...], "user_decisions": [headline, ...],
@@ -1075,9 +1111,12 @@ def _observe_role(harness: str, session_id: str) -> dict:
     work, decisions = _open_work(harness, session_id, observation, [
         t["session_id"] for t in targets if t.get("session_id") and not t.get("unresolved")])
     lab = _observe_lab(cwds)
+    interrupted, unknown = _preboot_unfinished()
+    bundle = {"attempts": interrupted, "unknown": unknown} if interrupted else None
     return {"targets": targets, "pending_messages": pending,
             "open_work": work, "user_decisions": decisions, "lab": lab,
-            "flagged": flagged, "parented_routes": count(view, session_id)}
+            "flagged": flagged, "parented_routes": count(view, session_id),
+            "preboot_unfinished": bundle}
 
 
 def _registry_view():
@@ -1141,6 +1180,7 @@ def _remaining(observation: dict) -> bool:
     A peer request queued for a target is the runtime's delivery, not a next action
     the steward can take; it no longer keeps the check awake."""
     return bool(observation.get("open_work")) or bool(observation.get("user_decisions")) \
+        or bool(observation.get("preboot_unfinished")) \
         or observation.get("pending_messages", 0) > 0
 
 
@@ -1230,6 +1270,17 @@ def next_actions(observation: dict, waiting_since=None, now: float | None = None
     pending = int(observation.get("pending_messages") or 0)
     if pending:
         actions.insert(0, f"{pending} peer request(s) queued for you → handle them as they arrive")
+    bundle = observation.get("preboot_unfinished") or {}
+    attempts = bundle.get("attempts") or ()
+    if attempts:
+        shown = ", ".join(f"{a.get('route_id') or '-'} {a.get('attempt_id')}" for a in attempts[:3])
+        more = f" +{len(attempts) - 3} more" if len(attempts) > 3 else ""
+        unknown = int(bundle.get("unknown") or 0)
+        extra = f" · unknown boot {unknown}" if unknown else ""
+        route_file = next((a.get("route_file") for a in attempts if a.get("route_file")), "")
+        resume = (f" → resume: capability-route.py start --route {route_file}"
+                  if route_file else " → resume from its route")
+        actions.insert(0, f"interrupted by reboot ({len(attempts)}): {shown}{more}{extra}{resume}")
     return actions
 
 
@@ -1237,9 +1288,12 @@ def _signature(action: str, observation: dict) -> str:
     rows = sorted((t["name"], t["harness"], str(t["session_id"]), t["state"], t["liveness"],
                    int(t.get("owed") or 0))
                   for t in observation["targets"])
+    bundle = observation.get("preboot_unfinished") or {}
     raw = repr((action, rows, observation["pending_messages"],
                 tuple(observation.get("open_work") or ()),
-                tuple(observation.get("user_decisions") or ())))
+                tuple(observation.get("user_decisions") or ()),
+                tuple(a.get("attempt_id") for a in bundle.get("attempts") or ()),
+                int(bundle.get("unknown") or 0)))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 

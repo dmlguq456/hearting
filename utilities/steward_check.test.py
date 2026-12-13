@@ -925,6 +925,56 @@ class StewardCheckOpenWorkSourceTest(unittest.TestCase):
         self.assertEqual(seen["open_work"], ["w"])
 
 
+class StewardCheckPrebootUnfinishedTest(CheckBase):
+    """Work started before the current boot and never finished, in one bundle line."""
+
+    def _bundle(self, rows, identities):
+        import resource_run_registry as registry
+        with mock.patch.object(registry, "recorded_governor_identity",
+                               side_effect=lambda meta: identities.get(meta.get("attempt_id"))), \
+                mock.patch.object(registry, "previous_boot_evidence",
+                                  side_effect=lambda ident: {"previous_boot_id": "old"} if ident == "old-boot" else None), \
+                mock.patch("dispatch_supervision._rows", return_value=rows):
+            return SC._preboot_unfinished(Path("jobs.log"))
+
+    def _meta(self, aid, **extra):
+        return {"attempt_id": aid, "route_id": "rt-" + aid[4:], "route_file": f"/routes/{aid}.json", **extra}
+
+    def test_an_old_boot_open_attempt_is_the_interrupted_one(self):
+        rows = {"att-old": ("open", self._meta("att-old"))}
+        interrupted, unknown = self._bundle(rows, {"att-old": "old-boot"})
+        self.assertEqual(interrupted, [{"attempt_id": "att-old", "route_id": "rt-old",
+                                        "route_file": "/routes/att-old.json"}])
+        self.assertEqual(unknown, 0)
+
+    def test_a_current_boot_open_attempt_is_not_interrupted(self):
+        rows = {"att-new": ("open", self._meta("att-new"))}
+        interrupted, unknown = self._bundle(rows, {"att-new": "same-boot"})
+        self.assertEqual((interrupted, unknown), ([], 0))
+
+    def test_a_finished_attempt_is_never_interrupted(self):
+        rows = {"att-done": ("done", self._meta("att-done"))}
+        interrupted, unknown = self._bundle(rows, {"att-done": "old-boot"})
+        self.assertEqual((interrupted, unknown), ([], 0))
+
+    def test_an_identity_less_open_attempt_counts_as_unknown(self):
+        rows = {"att-legacy": ("open", self._meta("att-legacy"))}
+        interrupted, unknown = self._bundle(rows, {})
+        self.assertEqual((interrupted, unknown), ([], 1))
+
+    def test_the_bundle_line_appears_only_when_something_was_interrupted(self):
+        base = {"targets": [], "pending_messages": 0, "open_work": [], "user_decisions": []}
+        bundle = {"attempts": [{"attempt_id": "att-old", "route_id": "rt-old",
+                                 "route_file": "/routes/att-old.json"}], "unknown": 2}
+        line = next(action for action in SC.next_actions({**base, "preboot_unfinished": bundle}, {}, T0)
+                    if "interrupted by reboot" in action)
+        self.assertIn("att-old", line)
+        self.assertIn("unknown boot 2", line)
+        self.assertIn("capability-route.py start --route /routes/att-old.json", line)
+        self.assertTrue(SC._remaining({**base, "preboot_unfinished": bundle}))
+        self.assertFalse(SC._remaining({**base, "preboot_unfinished": None}))
+
+
 class StewardCheckPeerRequestCountTest(CheckBase):
     """Only a request another session sent and the holder has not received is a
     "peer request queued for you"; runtime notices (route completions, experiment
