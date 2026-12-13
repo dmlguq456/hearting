@@ -2778,6 +2778,81 @@ def _release_unsubmitted_selected_action(envelope, action_id, result):
         return _write_cache_value(_republish_answer_marks(projection))
 
 
+def _codex_action_unreceived(envelope, entry):
+    """Whether the Codex gateway provably never applied this entry's action:
+    its saved request is still `open` at the saved gateway epoch. Anything
+    else (applied/submitted/retired, a replaced epoch, an unreachable gateway)
+    may have arrived and keeps the claim."""
+    native = envelope.get("native_ref") if isinstance(envelope.get("native_ref"), dict) else {}
+    saved_ref = native.get("request") if isinstance(native.get("request"), dict) else None
+    path = native.get("control_path") or native.get("path")
+    epoch = native.get("epoch")
+    if not saved_ref or not path or epoch is None:
+        return False
+    result = _codex_control_request(path, {
+        "schema_version": 1, "op": "interaction-detail", "ref": saved_ref})
+    request = result.get("request") if isinstance(result, dict) else None
+    if (not isinstance(request, dict)
+            or request.get("session_id") != saved_ref.get("session_id")
+            or not _same_request_id(request.get("request_id"), saved_ref.get("request_id"))
+            or request.get("turn_id") != saved_ref.get("turn_id")):
+        return False
+    request_epoch = request.get("connection_epoch", request.get("gateway_epoch", request.get("epoch")))
+    return request.get("state") == "open" and request_epoch == epoch
+
+
+def _pending_action_rejected(envelope, entry):
+    """Whether this exact message answer's pending delivery ended undelivered
+    (`rejected`: the courier refused it at its gate before any handover)."""
+    binding = entry.get("message_binding")
+    action_id = entry.get("action_id")
+    if not isinstance(binding, dict) or not action_id:
+        return False
+    try:
+        from dispatch_contract import resolve_agent_home, resolve_dispatch_state_root
+        import dispatch_pending_delivery as pending
+        root = resolve_dispatch_state_root(resolve_agent_home())
+        directory = pending.record_directory(root, envelope["session_id"])
+        for path in sorted(directory.glob("*.json")):
+            record = pending.read(root, envelope["session_id"], path.name[:-len(".json")])
+            receipt = record.get("receipt") if isinstance(record, dict) else None
+            answer_binding = receipt.get("answer_binding") if isinstance(receipt, dict) else None
+            if (isinstance(answer_binding, dict)
+                    and answer_binding.get("action_id") == action_id
+                    and answer_binding == binding):
+                return record.get("state") == "rejected"
+    except Exception:
+        return False
+    return False
+
+
+def _release_proved_changed_claim(envelope):
+    """Atomically release a still-`submitted` claim whose answer window has
+    provably changed and whose delivery provably never arrived, so the
+    question can be answered again. Unknown (one failed read), a received or
+    applied answer, and any delivery that may still arrive keep the claim."""
+    entry = _selected_entry(envelope)
+    if not entry or entry.get("state") != "submitted":
+        return False
+    if _answer_attachment_current(entry.get("answer_attachment"), envelope) is not False:
+        return False
+    action_id = entry.get("action_id")
+    if not action_id:
+        return False
+    native = envelope.get("native_ref") if isinstance(envelope.get("native_ref"), dict) else {}
+    if native.get("transport") == "codex-managed-control":
+        if not _codex_action_unreceived(envelope, entry):
+            return False
+    elif entry.get("message_binding"):
+        if not _pending_action_rejected(envelope, entry):
+            return False
+    else:
+        return False
+    return _release_unsubmitted_selected_action(
+        envelope, action_id,
+        {"status": "window-changed", "reason": "answer-window-changed"})
+
+
 def _proc_start_ticks(pid):
     try:
         raw = (Path("/proc") / str(pid) / "stat").read_text(encoding="ascii", errors="replace")
@@ -5470,6 +5545,8 @@ def submit_selected_response(ref, response, *, action_id=None, answer_attachment
             or identity.get("route_id") != base.get("route_id")):
         return _selected_fallback(base, "exact-request-turn-binding-required")
     current = read_selected_request(ref)
+    if current.get("state") == "submitted" and _release_proved_changed_claim(current):
+        current = read_selected_request(ref)
     current_identity = _selected_identity(current)
     if (current.get("state") != "open" or current.get("support", {}).get("supported") is not True
             or current_identity != identity

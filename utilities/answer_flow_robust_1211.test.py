@@ -348,6 +348,61 @@ class ChangedWindowTest(unittest.TestCase):
             self.assertTrue(session_notice.notice_is_current(self.record),
                             "one unread window only defers; the pending record is preserved")
 
+    def _reject_pending(self):
+        claimed = pending.claim(self.f.root, self.signal["session_id"], self.record["delivery_id"],
+                                claim_owner="window-test", lease_seconds=30,
+                                require_generation_proof=False, jobs=self.f.jobs)
+        pending.reject_claimed(self.f.root, self.signal["session_id"], self.record["delivery_id"],
+                               claim_owner="window-test", reason="notice-obligation-resolved")
+        return claimed
+
+    def test_proved_changed_window_releases_the_claim_and_the_new_answer_goes_once(self):
+        self._reject_pending()
+        answers = iter([False, True, True])
+        with mock.patch.object(session_shell, "answer_attachment_current",
+                               side_effect=lambda _attachment: next(answers)):
+            result = waits.submit_selected_response(
+                self.envelope, {"answers": {"message-response": ["Second answer"]}},
+                action_id="window-action-2", answer_attachment=self.binding)
+        self.assertEqual(result["state"], "submitted", result)
+        entry = waits._selected_entry(self.envelope)
+        self.assertEqual(entry["action_id"], "window-action-2")
+        # The old action's delivery stays ended-undelivered; exactly the new
+        # action carries a live pending record.
+        directory = pending.record_directory(self.f.root, self.signal["session_id"])
+        records = [pending.read(self.f.root, self.signal["session_id"], path.name[:-len(".json")])
+                   for path in sorted(directory.glob("*.json"))]
+        by_action = {(r["receipt"]["answer_binding"]["action_id"]): r["state"] for r in records
+                     if isinstance(r.get("receipt"), dict) and "answer_binding" in r["receipt"]}
+        self.assertEqual(by_action["window-action"], "rejected")
+        self.assertIn(by_action["window-action-2"], pending.OPEN_STATES)
+
+    def test_unknown_window_read_keeps_the_submitted_claim(self):
+        self._reject_pending()
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=None):
+            result = waits.submit_selected_response(
+                self.envelope, {"answers": {"message-response": ["Second answer"]}},
+                action_id="window-action-2", answer_attachment=self.binding)
+        self.assertEqual(result["state"], "submitted", result)
+        self.assertEqual(waits._selected_entry(self.envelope)["action_id"], "window-action")
+
+    def test_a_delivery_that_may_still_arrive_keeps_the_claim(self):
+        # Proved change alone is not enough while the pending record is still
+        # open: it may still arrive, so the claim is not released.
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=False):
+            result = waits.submit_selected_response(
+                self.envelope, {"answers": {"message-response": ["Second answer"]}},
+                action_id="window-action-2", answer_attachment=self.binding)
+        self.assertEqual(result["state"], "submitted", result)
+        self.assertEqual(waits._selected_entry(self.envelope)["action_id"], "window-action")
+
+    def test_two_panels_releasing_the_same_claim_release_it_once(self):
+        self._reject_pending()
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=False):
+            self.assertTrue(waits._release_proved_changed_claim(self.envelope))
+            self.assertFalse(waits._release_proved_changed_claim(self.envelope))
+        self.assertEqual(waits._selected_entry(self.envelope)["state"], "open")
+
     def test_submission_permission_is_false_for_both_changed_and_unknown(self):
         binding = self.record["receipt"]["answer_binding"]
         for state in (False, None):
