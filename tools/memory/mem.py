@@ -2713,18 +2713,142 @@ def topics(query=None, limit=30, include_superseded=False):
 
 
 def _recall_sessions(query, cwd):
-    base = PROJECTS / encode_project_dir(Path.cwd()) if cwd else PROJECTS
-    if not base.exists():
-        print(f"(no session records: {base})")
-        return
-    rg = subprocess.run(["bash", "-c", "command -v rg"], capture_output=True).returncode == 0
-    if rg:
+    """Raw historical transcripts across every harness's session records.
+
+    Claude's per-project JSONL, Codex rollouts and OpenCode's session DB, one
+    labeled line per hit, round-robin across tools under the old 30-line cap.
+    `cwd` scoping narrows Codex/OpenCode by the cwd each record itself carries
+    (rollout session_meta, session directory); a record without one is out of
+    scope. Compressed Codex records (.jsonl.zst) have no reader here yet: they
+    are counted and skipped, never read."""
+    has_rg = subprocess.run(["bash", "-c", "command -v rg"], capture_output=True).returncode == 0
+    claude_base = PROJECTS / encode_project_dir(Path.cwd()) if cwd else PROJECTS
+    per_tool = [
+        _recall_claude_sessions(query, cwd, has_rg),
+        _recall_codex_sessions(query, cwd, has_rg),
+        _recall_opencode_sessions(query, cwd),
+    ]
+    lines = []
+    index = 0
+    while len(lines) < 30 and any(index < len(tool) for tool in per_tool):
+        for tool_lines in per_tool:
+            if index < len(tool_lines) and len(lines) < 30:
+                lines.append(tool_lines[index])
+        index += 1
+    if lines:
+        print("\n".join(lines))
+    elif not claude_base.exists():
+        print(f"(no session records: {claude_base})")
+    else:
+        print("(no session matches)")
+    skipped = per_tool[1].skipped_zst if hasattr(per_tool[1], "skipped_zst") else 0
+    if skipped:
+        print(f"(skipped {skipped} compressed codex session records (.jsonl.zst))")
+
+
+def _rg_or_grep_lines(query, base, has_rg, cap=300):
+    if has_rg:
         cmd = ["rg", "-i", "-oP", "-n", "--no-heading", "-g", "*.jsonl",
                r".{0,40}\Q" + query + r"\E.{0,140}", str(base)]
     else:
         cmd = ["grep", "-i", "-rn", "--include=*.jsonl", query, str(base)]
-    out = subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()[:30]
-    print("\n".join(out) if out else "(no session matches)")
+    return subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()[:cap]
+
+
+def _recall_claude_sessions(query, cwd, has_rg):
+    base = PROJECTS / encode_project_dir(Path.cwd()) if cwd else PROJECTS
+    if not base.exists():
+        return []
+    return [f"claude: {line}" for line in _rg_or_grep_lines(query, base, has_rg)[:30]]
+
+
+def _codex_rollout_cwd(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            first = json.loads(fh.readline())
+    except (OSError, ValueError):
+        return None
+    if isinstance(first, dict) and first.get("type") == "session_meta":
+        cwd = (first.get("payload") or {}).get("cwd")
+        return str(Path(cwd).resolve()) if isinstance(cwd, str) and cwd else None
+    return None
+
+
+class _CodexSessionLines(list):
+    skipped_zst = 0
+
+
+def _recall_codex_sessions(query, cwd, has_rg):
+    base = Path(os.environ.get("CODEX_SESSIONS", CODEX_SESSIONS))
+    lines = _CodexSessionLines()
+    if not base.exists():
+        return lines
+    lines.skipped_zst = sum(1 for _ in base.rglob("*.jsonl.zst"))
+    raw = _rg_or_grep_lines(query, base, has_rg)
+    if cwd:
+        want = str(Path.cwd().resolve())
+        keep = {}
+        scoped = []
+        for line in raw:
+            path = line.split(":", 1)[0]
+            if path not in keep:
+                keep[path] = _codex_rollout_cwd(path) == want
+            if keep[path]:
+                scoped.append(line)
+        raw = scoped
+    lines.extend(f"codex: {line}" for line in raw[:30])
+    return lines
+
+
+def _opencode_db_for_recall():
+    # Mirrors utilities/opencode_runtime.opencode_db_path (env resolution only).
+    override = str(os.environ.get("OPENCODE_DB") or "").strip()
+    home = Path(os.environ.get("HOME") or Path.home())
+    data_dir = Path(os.environ.get("OPENCODE_DATA_DIR") or os.environ.get("OPENCODE_DATA_HOME")
+                    or Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share") / "opencode").expanduser()
+    if override:
+        path = Path(override).expanduser()
+        return path if path.is_absolute() else data_dir / path
+    return data_dir / "opencode.db"
+
+
+def _recall_opencode_sessions(query, cwd):
+    db = _opencode_db_for_recall()
+    if not db.exists():
+        return []
+    like = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    sql = ("SELECT s.id, p.data FROM part p JOIN session s ON s.id = p.session_id "
+           "WHERE p.data LIKE ? ESCAPE '\\' ORDER BY p.time_created DESC LIMIT 200")
+    params = [like]
+    if cwd:
+        sql = sql.replace("WHERE p.data LIKE ?", "WHERE s.directory = ? AND p.data LIKE ?")
+        params = [str(Path.cwd().resolve()), like]
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            rows = con.execute(sql, params).fetchall()
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error):
+        return []
+    lines = []
+    needle = query.casefold()
+    for session_id, data in rows:
+        try:
+            part = json.loads(data)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(part, dict) or part.get("type") != "text":
+            continue
+        text = part.get("text") or ""
+        at = text.casefold().find(needle)
+        if at < 0:
+            continue
+        snippet = " ".join(str(text)[max(0, at - 40):at + len(query) + 140].split())
+        lines.append(f"opencode: {session_id}: {snippet}")
+        if len(lines) >= 30:
+            break
+    return lines
 
 
 # ---------- session distill (Cluster C, D-11~13) ----------
