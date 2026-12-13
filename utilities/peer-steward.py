@@ -5941,12 +5941,27 @@ def _ensure_sender_delay_notice_if_due(row, store=None):
     return None
 
 
-def _duty_stale_7d(duty) -> bool:
-    """True when the duty was accepted 7+ days ago (the stale-recipient rule)."""
-    accepted = duty.get("accepted_at")
-    return (isinstance(accepted, (int, float)) and not isinstance(accepted, bool)
-            and accepted > 0
-            and time.time() - float(accepted) >= peer_obligations.STALE_RECIPIENT_SECONDS)
+def _recipient_ended_no_successor(harness, recipient_sid) -> bool:
+    """The one proof that ends a waiting duty: the recipient session's life is
+    positively ``ended`` and its lineage ends at itself (no successor).
+
+    Absence, a name or a pane never proves this: ``unknown`` lifetime, an
+    unreadable lineage, a live recipient or a successor all keep the duty
+    waiting. The proof reads no session list; callers judge it fresh for each
+    duty/recipient instead of reusing an earlier verdict.
+    """
+    if not harness or not recipient_sid:
+        return False
+    try:
+        from peer_steward_native import native_lifetime
+        if native_lifetime(harness, recipient_sid) != "ended":
+            return False
+        import dispatch_seat_handover as handover
+        _end, disposition = handover._chain_end(
+            handover.lineage_graph(), harness, recipient_sid)
+        return disposition == "self"
+    except Exception:  # noqa: BLE001 - an unreadable proof proves nothing
+        return False
 
 
 def _resume_message_obligation(duty, store, *, read_context=None):
@@ -5979,31 +5994,6 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             duty_id, expected_revision=duty.get("revision"),
             skip_unchanged=True, **changes)
         return duty
-
-    def stale_cancel() -> bool:
-        # 7+ days unresolved/unseen (measured 2026-12-13: hundreds of such
-        # duties re-observed every pass forever). Ends through the same
-        # cancel path as the ended proof, but creates no sender delay notice:
-        # the sender has waited 7+ days too, and a new duty there is pile-up.
-        if not _duty_stale_7d(duty):
-            return False
-        effective = row.get("bound_to") or row.get("to") or {}
-        evidence = {"kind": "recipient-gone-stale",
-                    "server": (intent.get("identity") or {}).get("server") or "default",
-                    "accepted_at": float(duty["accepted_at"]),
-                    "harness": effective.get("harness")
-                        or (intent.get("identity") or {}).get("recipient_harness") or "",
-                    "session_id": effective.get("session_id") or ""}
-        status = peer_message.cancel_message_obligation(
-            ref, duty_id=duty_id, expected_revision=duty.get("revision"),
-            identity=intent.get("identity") or {}, message=row, evidence=evidence)
-        if status != "cancelled":
-            return False
-        checkpoint(state="cancelled", delivery="failed", cleanup="complete",
-                   observation={"ref": ref, "reason": "recipient-gone-stale",
-                                "session_id": evidence["session_id"],
-                                "harness": evidence["harness"]})
-        return True
 
     target = intent.get("target")
     # Later checkpoints replace the observation but carry the minted delay
@@ -6090,18 +6080,13 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         namespace = globals()["_PEER_NAMESPACE"] or row.get("namespace")
         if peer_address.is_herdr_pane_address(name) and not namespace:
             # An older window request never recorded where it was made; the
-            # runner's own Herdr namespace is no evidence of it. It stays refused,
-            # unless the wait itself has outlived a week unresolved.
-            if stale_cancel():
-                return
+            # runner's own Herdr namespace is no evidence of it. It stays refused.
             _ensure_sender_delay_notice_if_due(row, store)
             checkpoint(state="unknown", observation={"ref": ref, "reason": "target-namespace-unrecorded"})
             return
         current, error = peer_address.resolve(name, server=globals()["_HERDR_SESSION"],
                                               namespace=namespace)
         if not current or not peer_message.usable_session_id(current.get("session_id")):
-            if stale_cancel():
-                return
             _ensure_sender_delay_notice_if_due(row, store)
             checkpoint(state="unknown", observation={"ref": ref, "reason": error or "target-identity-unverified"})
             return
@@ -6161,8 +6146,6 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
     if not native_recipient:
         # A window-bound row without a session id (first input to a fresh window)
         # has no Hearting record to deliver through. It is never typed.
-        if stale_cancel():
-            return
         _ensure_sender_delay_notice_if_due(row, store)
         checkpoint(state="unknown", observation={"ref": ref, "reason": "target-session-unresolved"})
         return
@@ -6174,7 +6157,6 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         _ensure_sender_delay_notice_if_due(row, store)
         checkpoint(state="unknown", observation={"ref": ref, "reason": attachment_reason})
         return
-    lifetime = None
     if attachment is None:
         from peer_steward_native import end_observation, native_lifetime
         lifetime = native_lifetime(
@@ -6206,10 +6188,6 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
                        observation={"ref": ref, "reason": "recipient-end-unsettled",
                                     "lifetime": lifetime})
             return
-    if lifetime == "unknown" and stale_cancel():
-        # A week unseen and still not provably ended: end it like the ended
-        # proof instead of re-observing it every pass.
-        return
     held_codex_restart = (
         harness == "codex" and row.get("state") == "queued"
         and str(row.get("receipt") or "").startswith("native-queue-held-interrupted"))
@@ -6574,16 +6552,18 @@ def _resume_registered_obligation(duty, store, *, read_context=None,
                             "recipient_pid_start": row.metadata.get("parent_runtime_pid_start", "")},
                             skip_unchanged=True)
                         return
-            if (_duty_stale_7d(duty)
-                    and peer_address.presence(recipient_harness, recipient_sid) == "absent"):
-                # Fresh census absence (not the pass snapshot, not unknown):
-                # a week of that ends the duty instead of re-observing it
-                # every pass. The pending record stays sweep-owned; only the
-                # duty ends here (jobs rows are never rewritten by this path).
+            if _recipient_ended_no_successor(recipient_harness, recipient_sid):
+                # The recipient's end is positively proven (no successor):
+                # end the duty instead of re-observing it every pass. The
+                # pending record stays sweep-owned; only the duty ends here
+                # (jobs rows are never rewritten by this path). The phase
+                # condition inside the update's lock lets a completion,
+                # handover or transfer that landed first win.
                 store.update(duty["id"], state="cancelled", delivery="failed",
                              cleanup="complete",
-                             observation={**observation, "reason": "recipient-gone-stale",
+                             observation={**observation, "reason": "recipient-session-ended",
                                           "session_id": recipient_sid},
+                             expected_phases={(observation.get("phase") or "waiting")},
                              skip_unchanged=True)
             else:
                 store.update(duty["id"], observation={"reason": "recipient-unavailable",
@@ -7932,24 +7912,29 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                                              "recipient_sid": recipient_sid,
                                              "reason": "recipient-unavailable"})
                     return
-            fresh_absent = None    # one fresh census, only if a stale duty needs it
             for item in batch:
-                if fresh_absent is None and _duty_stale_7d(item[0]) \
-                        and "answer_binding" not in (item[4].get("receipt") or {}):
-                    fresh_absent = peer_address.presence(harness, recipient_sid) == "absent"
-                if (fresh_absent and _duty_stale_7d(item[0])
-                        and "answer_binding" not in (item[4].get("receipt") or {})):
-                    # Fresh census absence just re-read (not the pass snapshot,
-                    # not unknown): a week of that ends the duty. Answers keep
-                    # their path above; the pending record stays sweep-owned.
-                    store.update(item[0]["id"], state="cancelled", delivery="failed",
+                duty = item[0]
+                # Only run-notice duties end here, and only on the positive
+                # ended/no-successor proof, judged fresh for this item: an
+                # earlier item's verdict is never reused for the next one, so
+                # a recipient who returns mid-batch keeps the later duties
+                # waiting. Legacy session-notice duties and answers keep their
+                # paths; the pending record stays sweep-owned. The phase
+                # condition inside the update's lock lets a completion,
+                # handover or transfer that landed first win.
+                if ((duty.get("intent") or {}).get("kind") == "run-notice"
+                        and "answer_binding" not in (item[4].get("receipt") or {})
+                        and _recipient_ended_no_successor(harness, recipient_sid)):
+                    obs = duty.get("observation") or {}
+                    store.update(duty["id"], state="cancelled", delivery="failed",
                                  cleanup="complete",
-                                 observation={**(item[0].get("observation") or {}),
+                                 observation={**obs,
                                               "recipient_sid": recipient_sid,
-                                              "reason": "recipient-gone-stale"})
+                                              "reason": "recipient-session-ended"},
+                                 expected_phases={(obs.get("phase") or "waiting")})
                 else:
-                    store.update(item[0]["id"], observer_error="recipient-unavailable",
-                                 observation={**(item[0].get("observation") or {}),
+                    store.update(duty["id"], observer_error="recipient-unavailable",
+                                 observation={**(duty.get("observation") or {}),
                                               "recipient_sid": recipient_sid, "reason": "recipient-unavailable"})
             return
 

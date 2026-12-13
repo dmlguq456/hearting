@@ -4583,12 +4583,6 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
             if (recipient_binding is None and not watch_refs
                     and _valid_pane_bound_endpoint(current.get("to") or {})):
                 recipient_binding = {"recipient": dict(current["to"]), "watches": []}
-            if (recipient_binding is None and not watch_refs
-                    and evidence.get("kind") == "recipient-gone-stale"):
-                # Name-only / pane-name-only targets have no binding; the stale
-                # proof below synthesizes the effective recipient from the row's
-                # own `to` and re-resolves it under this lock.
-                recipient_binding = {"recipient": dict(current.get("to") or {}), "watches": []}
             saved_binding = evidence.get("recipient_binding")
             if (recipient_binding is None
                     or (watch_refs and not isinstance(saved_binding, dict))
@@ -4619,54 +4613,6 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                         return "unknown"
                 except Exception:
                     return "unknown"
-            elif evidence.get("kind") == "recipient-gone-stale":
-                # Fresh proof required, not just age: a 7+ day wait whose
-                # recipient is still only *unobserved this pass* (a reboot
-                # census gap) must not end. Re-read under the row lock:
-                # sid rows need ended-or-fresh-absent; name/pane-name rows
-                # need a deterministic not-found from a fresh resolution.
-                # Temporary unavailable/ambiguous answers end nothing.
-                from peer_obligations import STALE_RECIPIENT_SECONDS
-                accepted = evidence.get("accepted_at")
-                if (not isinstance(accepted, (int, float))
-                        or isinstance(accepted, bool)
-                        or time.time() - float(accepted) < STALE_RECIPIENT_SECONDS):
-                    return "unknown"
-                sid = effective.get("session_id") or ""
-                if sid:
-                    if (evidence.get("harness") != (effective.get("harness") or "")
-                            or evidence.get("session_id") != sid):
-                        return "changed"
-                    try:
-                        from peer_steward_native import native_lifetime
-                        life = native_lifetime(effective.get("harness"), sid)
-                        if life == "live":
-                            return "changed"
-                        if life == "unknown":
-                            import peer_address
-                            if peer_address.presence(effective.get("harness"), sid) != "absent":
-                                return "unknown"
-                    except Exception:
-                        return "unknown"
-                else:
-                    name = effective.get("name") or effective.get("pane_id") or ""
-                    if not name:
-                        return "unknown"
-                    try:
-                        import peer_address
-                        resolved, err = peer_address.resolve(
-                            name, server=current.get("server"),
-                            namespace=current.get("namespace"))
-                    except Exception:
-                        return "unknown"
-                    if resolved:
-                        return "changed"
-                    if err not in ("target-not-found", "target-name-not-found",
-                                   "target-pane-unresolved"):
-                        return "unknown"
-                evidence = {**evidence, "recipient_binding": recipient_binding,
-                            "harness": effective.get("harness") or evidence.get("harness") or "",
-                            "session_id": sid or evidence.get("session_id") or ""}
             elif evidence.get("kind") == "request-withdrawn":
                 # The request record, read again under the row lock, still names
                 # this revision superseded or cancelled. This cancels the delivery

@@ -2901,30 +2901,124 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
         path.write_text(json.dumps(record), encoding="utf-8")
         return store.get(duty["id"])
 
-    def test_week_old_run_notice_ends_only_on_fresh_absence(self):
+    def _proof_patches(self, verdict):
+        # Patch the steward's own proof helper, not the lineage/lifetime
+        # internals: other resume machinery reads lineage for its own checks.
+        return (mock.patch.object(peer_steward, "_recipient_ended_no_successor",
+                                  return_value=verdict),)
+
+    def test_ended_no_successor_helper_uses_only_positive_proof(self):
+        import dispatch_seat_handover
+        import peer_steward_native
+
+        def helper(lifetime, disposition):
+            with mock.patch.object(peer_steward_native, "native_lifetime",
+                                   return_value=lifetime), \
+                 mock.patch.object(dispatch_seat_handover, "lineage_graph",
+                                   return_value={}), \
+                 mock.patch.object(dispatch_seat_handover, "_chain_end",
+                                   return_value=(self.sid, disposition)):
+                return peer_steward._recipient_ended_no_successor("claude", self.sid)
+
+        self.assertTrue(helper("ended", "self"))
+        self.assertFalse(helper("ended", "successor"))
+        self.assertFalse(helper("unknown", "self"))
+        self.assertFalse(helper("live", "self"))
+        with mock.patch.object(peer_steward_native, "native_lifetime",
+                               side_effect=OSError("unreadable")):
+            self.assertFalse(peer_steward._recipient_ended_no_successor("claude", self.sid))
+        self.assertFalse(peer_steward._recipient_ended_no_successor("claude", ""))
+
+    def test_run_notice_ends_only_on_ended_no_successor_proof(self):
+        import contextlib
         import dispatch_pending_delivery as pending_delivery
         notice = self._notice("claude")
         store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
         duty, = store.list(kinds={"run-notice"})
-        duty = self._backdate(store, duty)
         jobs_before = self.jobs_path.read_bytes()
-        with mock.patch.object(peer_steward, "_current_shell_binding",
-                               return_value=(None, "attachment-missing")), \
-             mock.patch.object(peer_address, "presence", return_value="unknown"):
-            peer_steward._resume_session_notice_obligations([duty], store)
+
+        def resume(verdict):
+            patches = (mock.patch.object(peer_steward, "_current_shell_binding",
+                                         return_value=(None, "attachment-missing")),
+                       mock.patch.object(peer_address, "presence", return_value="absent"),
+                       *self._proof_patches(verdict))
+            with contextlib.ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
+                peer_steward._resume_session_notice_obligations([store.get(duty["id"])], store)
+
+        # Absence alone, however fresh, ends nothing (no positive proof).
+        resume(False)
         self.assertNotEqual(store.get(duty["id"])["state"], "cancelled")
-        with mock.patch.object(peer_steward, "_current_shell_binding",
-                               return_value=(None, "attachment-missing")), \
-             mock.patch.object(peer_address, "presence", return_value="absent"):
-            peer_steward._resume_session_notice_obligations([store.get(duty["id"])], store)
+        # The one proof: ended and the lineage ends at the recipient itself.
+        resume(True)
         settled = store.get(duty["id"])
         self.assertEqual((settled["state"], settled["observation"]["reason"]),
-                         ("cancelled", "recipient-gone-stale"))
+                         ("cancelled", "recipient-session-ended"))
         self.assertEqual(self.jobs_path.read_bytes(), jobs_before)
         self.assertEqual(pending_delivery.read(self.tmp_root, self.sid,
                                                notice["delivery_id"])["state"], "pending")
 
-    def test_week_old_registered_duty_ends_only_on_fresh_absence(self):
+    def test_run_notice_batch_return_keeps_later_duties_waiting(self):
+        # The verdict is judged fresh per item: the recipient who returns
+        # after the first item was cancelled keeps the next duty waiting.
+        import contextlib
+        self._notice("claude", key="checkpoint:run-1:slot-1")
+        self._notice("claude", key="checkpoint:run-1:slot-2")
+        store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+        duties = store.list(kinds={"run-notice"})
+        self.assertEqual(len(duties), 2)
+        calls = {"n": 0}
+
+        def verdict(_harness, _sid):
+            calls["n"] += 1
+            return calls["n"] == 1
+
+        patches = (mock.patch.object(peer_steward, "_current_shell_binding",
+                                     return_value=(None, "attachment-missing")),
+                   mock.patch.object(peer_address, "presence", return_value="absent"),
+                   mock.patch.object(peer_steward, "_recipient_ended_no_successor",
+                                     side_effect=verdict))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            peer_steward._resume_session_notice_obligations(duties, store)
+        states = sorted(store.get(duty["id"])["state"] for duty in duties)
+        self.assertEqual(states, ["cancelled", "pending"])
+
+    def test_legacy_session_notice_never_ends_on_ended_proof(self):
+        # Only run-notice duties end on the proof; the legacy session-notice
+        # kind keeps waiting even when the recipient is proven ended.
+        import contextlib
+        import dispatch_pending_delivery as pending_delivery
+        notice = self._notice("claude")
+        store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+        duty, = store.list(kinds={"run-notice"})
+        record = pending_delivery.read(self.tmp_root, self.sid, notice["delivery_id"])
+        path = store._record_path(duty["id"])
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        root = path.resolve().parents[2]
+        stored["intent"] = {**stored["intent"], "kind": "session-notice",
+                            "identity": {"state_root": str(root),
+                                         "storage_sid": self.sid,
+                                         "harness": "claude",
+                                         "delivery_id": notice["delivery_id"],
+                                         "receipt_digest": record["receipt_digest"]}}
+        path.write_text(json.dumps(stored), encoding="utf-8")
+        duty = store.get(duty["id"])
+        patches = (mock.patch.object(peer_steward, "_current_shell_binding",
+                                     return_value=(None, "attachment-missing")),
+                   mock.patch.object(peer_address, "presence", return_value="absent"),
+                   *self._proof_patches(True))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            peer_steward._resume_session_notice_obligations([duty], store)
+        settled = store.get(duty["id"])
+        self.assertNotEqual(settled["state"], "cancelled")
+        self.assertEqual(settled["observation"]["reason"], "recipient-unavailable")
+
+    def _registered_stale_fixture(self):
         import dispatch_pending_delivery as pending
         jobs = self.jobs_path
         sid, attempt, did = "sid-reg-child", "att-reg-stale", "delivery-reg-stale"
@@ -2947,18 +3041,58 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
         duty = store.create("registered-batch-" + "b" * 32, "registered-batch",
             dict(jobs=str(jobs), attempt_id=attempt, session_id=sid, harness="claude",
                  server="default"), dict(carrier="claude-parent-runtime"))
-        duty = self._backdate(store, duty)
+        return jobs, pending, sid, did, store, duty
+
+    def test_registered_duty_ends_only_on_ended_no_successor_proof(self):
+        import contextlib
+        jobs, pending, sid, did, store, duty = self._registered_stale_fixture()
         jobs_before = jobs.read_bytes()
-        with mock.patch.object(peer_address, "presence", return_value="unknown"):
-            peer_steward._resume_registered_obligation(duty, store)
+
+        def resume(verdict, **kw):
+            patches = (mock.patch.object(peer_address, "presence", return_value="absent"),
+                       *self._proof_patches(verdict))
+            with contextlib.ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
+                peer_steward._resume_registered_obligation(store.get(duty["id"]), store, **kw)
+
+        # Fresh census absence with an unproven lifetime ends nothing.
+        resume(False)
         self.assertNotEqual(store.get(duty["id"])["state"], "cancelled")
-        with mock.patch.object(peer_address, "presence", return_value="absent"):
-            peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
+        # The one proof: ended and lineage ends at the recipient itself. The
+        # pass census is still read only once; the proof needs no session list.
+        from peer_read_context import PeerReadContext
+        reads = []
+        context = PeerReadContext(registry_append_only=True)
+        with mock.patch.object(peer_address, "native_sessions",
+                               side_effect=lambda: reads.append(1) or []):
+            resume(True, read_context=context)
+        self.assertEqual(len(reads), 1)
         settled = store.get(duty["id"])
         self.assertEqual((settled["state"], settled["observation"]["reason"]),
-                         ("cancelled", "recipient-gone-stale"))
+                         ("cancelled", "recipient-session-ended"))
         self.assertEqual(jobs.read_bytes(), jobs_before)
         self.assertEqual(pending.read(jobs.parent, sid, did)["state"], "pending")
+
+    def test_registered_duty_completed_during_proof_is_not_cancelled(self):
+        # A completion landing between the proof and the cancel wins: the
+        # cancel carries the record's phase condition under the store lock.
+        import contextlib
+        jobs, pending, sid, did, store, duty = self._registered_stale_fixture()
+
+        def verdict(_harness, _sid):
+            store.update(duty["id"], state="complete", delivery="acked",
+                         cleanup="complete")
+            return True
+
+        patches = (mock.patch.object(peer_address, "presence", return_value="absent"),
+                   mock.patch.object(peer_steward, "_recipient_ended_no_successor",
+                                     side_effect=verdict))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
+        self.assertEqual(store.get(duty["id"])["state"], "complete")
 
     def _shell_host(self, harness, target_sid, *, target_state="idle", receive=None, sends=None):
         """Patches for one shell-attached recipient whose host injects into idle, empty input.
@@ -4543,27 +4677,26 @@ class SidlessObligationProcessBindingTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(peer_steward.peer_message._read_pending(ref)["state"], "pending")
         notice.assert_not_called()
 
-    def test_week_old_sidless_duty_ends_stale_without_sender_notice(self):
+    def test_week_old_sidless_duty_stays_waiting_on_unresolved_pane(self):
+        # R3: a pane/name-only duty has no SID to prove an end against, however
+        # old it is. Deterministic pane-unresolved keeps it waiting (unknown),
+        # and no sender delay duty is minted for it.
         _proof, ref, store, duty = self._row_and_duty()
         path = store._record_path(duty["id"])
         record = json.loads(path.read_text(encoding="utf-8"))
         record["accepted_at"] = time.time() - 8 * 86400
-        # The hand-built fixture duty lacks the scheduled duty's body_digest;
-        # the cancel path's intent match needs it, as in production duties.
         record["intent"]["body_digest"] = \
             peer_steward.peer_message._read_pending(ref)["body_sha256"]
         path.write_text(json.dumps(record), encoding="utf-8")
         duty = store.get(duty["id"])
         with self._no_window(), \
              mock.patch.object(peer_address, "resolve",
-                               return_value=(None, "target-pane-unresolved")), \
-             mock.patch.object(peer_steward, "_ensure_sender_delay_notice") as notice:
+                               return_value=(None, "target-pane-unresolved")):
             peer_steward._resume_message_obligation(duty, store)
         result = store.get(duty["id"])
-        self.assertEqual((result["state"], result["observation"]["reason"]),
-                         ("cancelled", "recipient-gone-stale"))
+        self.assertNotEqual(result["state"], "cancelled")
+        self.assertEqual(result["observation"]["reason"], "target-session-unresolved")
         self.assertEqual(peer_steward.peer_message._read_pending(ref)["state"], "pending")
-        notice.assert_not_called()
         self.assertIsNone(store.get("delay-" + ref))
 
     def test_existing_sender_notices_read_the_active_list_once_per_pass(self):
@@ -4685,7 +4818,10 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
         path.write_text(json.dumps(record), encoding="utf-8")
         return store.get(duty["id"])
 
-    def test_week_unseen_unknown_lifetime_cancels_without_sender_notice(self):
+    def test_week_unseen_unknown_lifetime_message_stays_waiting(self):
+        # R3: a week unseen with lifetime still unknown ends nothing, even
+        # when a fresh presence read says absent. Only a positive ended
+        # proof cancels a message duty.
         import peer_address
         import peer_steward_native
         store, duty, row, _recipient = self._ordinary_message_duty("stale-unseen-recipient")
@@ -4693,16 +4829,10 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
         with mock.patch.object(peer_steward, "_current_shell_binding", return_value=(None, "attachment-missing")), \
              mock.patch.object(peer_steward, "native_lifetime", return_value="unknown"), \
              mock.patch.object(peer_steward_native, "native_lifetime", return_value="unknown"), \
-             mock.patch.object(peer_address, "presence", return_value="absent"), \
-             mock.patch.object(peer_steward, "_ensure_sender_delay_notice") as sender_notice:
+             mock.patch.object(peer_address, "presence", return_value="absent"):
             peer_steward._resume_message_obligation(duty, store)
         settled = store.get(duty["id"])
-        self.assertEqual((settled["state"], settled["delivery"],
-                          settled["observation"]["reason"]),
-                         ("cancelled", "failed", "recipient-gone-stale"))
-        # No new duty is minted for the sender: nothing piles up at a gone window.
-        sender_notice.assert_not_called()
-        self.assertIsNone(store.get("delay-" + row["ref"]))
+        self.assertNotEqual(settled["state"], "cancelled")
         self.assertEqual(peer_steward.peer_message._read_pending(row["ref"])["state"], "pending")
 
     def test_week_unseen_unconfirmed_absence_keeps_pending_message(self):

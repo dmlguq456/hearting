@@ -1267,37 +1267,28 @@ class ObligationStoreTest(unittest.TestCase):
                 body_digest=digest, identity=identity, message=pending, evidence=evidence)
         self.assertEqual(current["state"], "pending")
 
-    def test_stale_recipient_evidence_requires_a_week_and_cancels(self):
+    def test_gone_stale_evidence_never_cancels_a_delivery(self):
+        # R3: the age/absence evidence kind was removed. A week-old duty is
+        # not ended by it under the duty lock either; only the positive
+        # ended proof (recipient-session-ended, lineage self) may cancel.
         ref, digest = "9" * 32, "a" * 64
         recipient = {"harness": "codex", "session_id": "sid-stale-7d", "name": "worker"}
         identity = {"server": "default", "pane": "", **recipient}
         duty = self.store.create("message-" + ref, "message", identity,
                                  {"ref": ref, "body_digest": digest, "to": dict(recipient)})
         pending = {"ref": ref, "body_sha256": digest, "state": "pending", "to": dict(recipient)}
-
-        def cancel(accepted_at):
-            evidence = {"kind": "recipient-gone-stale", "server": "default",
-                        "harness": "codex", "session_id": recipient["session_id"],
-                        "accepted_at": accepted_at}
-            return self.store.cancel_message_delivery(
-                duty["id"], expected_revision=duty["revision"], ref=ref,
-                body_digest=digest, identity=identity, message=pending, evidence=evidence)
-
-        # A fresh duty is not stale, however unseen its recipient is.
-        self.assertEqual(cancel(duty["accepted_at"])["state"], "pending")
-        # An evidence age that disagrees with the record's own accepted_at is
-        # not believed, however old it claims to be.
-        self.assertEqual(cancel(time.time() - 8 * 86400)["state"], "pending")
-        # Backdate the record itself: now the same 8-day evidence matches the
-        # record under the duty lock and ends it through the existing path.
         path = self.store._record_path(duty["id"])
         record = json.loads(path.read_text(encoding="utf-8"))
         record["accepted_at"] = time.time() - 8 * 86400
         path.write_text(json.dumps(record), encoding="utf-8")
-        cancelled = cancel(record["accepted_at"])
-        self.assertEqual(cancelled["state"], "cancelled")
-        self.assertEqual(cancelled["delivery"], "failed")
-        self.assertEqual(cancelled["observation"]["reason"], "recipient-gone-stale")
+        duty = self.store.get(duty["id"])
+        evidence = {"kind": "recipient-gone-stale", "server": "default",
+                    "harness": "codex", "session_id": recipient["session_id"],
+                    "accepted_at": record["accepted_at"]}
+        current = self.store.cancel_message_delivery(
+            duty["id"], expected_revision=duty["revision"], ref=ref,
+            body_digest=digest, identity=identity, message=pending, evidence=evidence)
+        self.assertEqual(current["state"], "pending")
 
     def test_receipt_wins_over_a_stale_terminal_cancellation(self):
         ref, digest = "1" * 32, "2" * 64

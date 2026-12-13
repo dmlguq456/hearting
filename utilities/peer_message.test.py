@@ -477,76 +477,35 @@ class PeerMessageTest(_TmpRootMixin, unittest.TestCase):
                          ("cancelled", None, "acknowledged"))
         self.assertEqual(latest["observation"]["receiver_receipt"]["ref"], ref)
 
-    def _stale_duty(self, ref, identity, pending_row):
+    def test_gone_stale_evidence_never_cancels_a_message(self):
+        # R3: absence/name-only proofs were removed. Even a week-old duty whose
+        # name deterministically resolves nowhere stays pending; only the
+        # positive ended proof (recipient-session-ended) may cancel a message.
+        import peer_address
         import peer_obligations
+        sender = {"harness": "claude", "session_id": "sender-session", "name": "sender"}
+        _text, ref = peer_message.prepare_peer_message(
+            "[steer] gone stale target", sender, {"name": "bee"}, defer=True)
+        pending = peer_message._read_pending(ref)
+        identity = {"server": "default", "pane": "", "harness": "", "session_id": ""}
         store = peer_obligations.ObligationStore()
         duty = store.create("message-" + ref, "message", identity,
-            {"ref": ref, "body_digest": pending_row["body_sha256"],
-             "from": pending_row.get("from") or {}, "to": pending_row.get("to") or {}})
+            {"ref": ref, "body_digest": pending["body_sha256"],
+             "from": pending.get("from") or {}, "to": pending.get("to") or {}})
         path = store._record_path(duty["id"])
         record = json.loads(path.read_text(encoding="utf-8"))
         record["accepted_at"] = time.time() - 8 * 86400
         path.write_text(json.dumps(record), encoding="utf-8")
-        return store, store.get(duty["id"])
-
-    def _stale_evidence(self, duty, **kw):
-        return {"kind": "recipient-gone-stale", "server": "default",
-                "accepted_at": duty["accepted_at"], **kw}
-
-    def test_name_only_stale_row_cancels_only_on_deterministic_not_found(self):
-        import peer_address
-        sender = {"harness": "claude", "session_id": "sender-session", "name": "sender"}
-        _text, ref = peer_message.prepare_peer_message(
-            "[steer] name only target", sender, {"name": "bee"}, defer=True)
-        pending = peer_message._read_pending(ref)
-        identity = {"server": "default", "pane": "", "harness": "", "session_id": ""}
-        store, duty = self._stale_duty(ref, identity, pending)
+        duty = store.get(duty["id"])
+        evidence = {"kind": "recipient-gone-stale", "server": "default",
+                    "accepted_at": duty["accepted_at"]}
         with mock.patch.object(peer_address, "resolve",
                                return_value=(None, "target-name-not-found")):
             status = peer_message.cancel_message_obligation(
                 ref, duty_id=duty["id"], expected_revision=duty["revision"],
-                identity=identity, message=pending,
-                evidence=self._stale_evidence(duty))
-        self.assertEqual(status, "cancelled")
-        self.assertEqual(store.get(duty["id"])["state"], "cancelled")
-
-    def test_name_only_stale_row_survives_unavailable_resolution(self):
-        import peer_address
-        sender = {"harness": "claude", "session_id": "sender-session", "name": "sender"}
-        _text, ref = peer_message.prepare_peer_message(
-            "[steer] name only target two", sender, {"name": "cee"}, defer=True)
-        pending = peer_message._read_pending(ref)
-        identity = {"server": "default", "pane": "", "harness": "", "session_id": ""}
-        store, duty = self._stale_duty(ref, identity, pending)
-        with mock.patch.object(peer_address, "resolve",
-                               return_value=(None, "target-observation-unavailable")):
-            status = peer_message.cancel_message_obligation(
-                ref, duty_id=duty["id"], expected_revision=duty["revision"],
-                identity=identity, message=pending,
-                evidence=self._stale_evidence(duty))
-        self.assertEqual(status, "unknown")
-        self.assertNotEqual(store.get(duty["id"])["state"], "cancelled")
-
-    def test_sid_stale_row_survives_unknown_lifetime_and_presence(self):
-        import peer_address
-        import peer_steward_native
-        sender = {"harness": "claude", "session_id": "sender-session", "name": "sender"}
-        recipient = {"harness": "codex", "session_id": "recipient-session", "name": "worker"}
-        _text, ref = peer_message.prepare_peer_message(
-            "[steer] sid stale target", sender, recipient, defer=True)
-        pending = peer_message._read_pending(ref)
-        identity = {"server": "default", "pane": "", "harness": "codex",
-                    "session_id": "recipient-session"}
-        store, duty = self._stale_duty(ref, identity, pending)
-        with mock.patch.object(peer_steward_native, "native_lifetime", return_value="unknown"), \
-             mock.patch.object(peer_address, "presence", return_value="unknown"):
-            status = peer_message.cancel_message_obligation(
-                ref, duty_id=duty["id"], expected_revision=duty["revision"],
-                identity=identity, message=pending,
-                evidence=self._stale_evidence(duty, harness="codex",
-                                              session_id="recipient-session"))
-        self.assertEqual(status, "unknown")
-        self.assertNotEqual(store.get(duty["id"])["state"], "cancelled")
+                identity=identity, message=pending, evidence=evidence)
+        self.assertNotEqual(status, "cancelled")
+        self.assertEqual(store.get(duty["id"])["state"], "pending")
 
     def test_path_layout(self):
         self._record()
