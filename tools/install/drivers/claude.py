@@ -18,7 +18,6 @@ import manifest
 import verifier
 import user_model_config
 import safe_fs
-import claude_settings_config
 import herdr_integration
 
 RUNTIME = "claude"
@@ -105,11 +104,9 @@ def install(scope="global", plugin=False, dry_run=False):
     """Apply symlinks, copy-once runtime surfaces, and optional plugin wrapping."""
     entries = projector.plan(["claude"], scope=scope)["claude"]
 
-    actions = [claude_settings_config.retire_hook_registrations(
-        paths.runtime_home(RUNTIME, scope) / "settings.json", dry_run=dry_run)]
-    actions.append(herdr_integration.migrate_hook_file(
+    actions = [herdr_integration.migrate_hook_file(
         paths.runtime_home(RUNTIME, scope) / "settings.json", RUNTIME,
-        dry_run=dry_run, source_root=paths.agent_home()))
+        dry_run=dry_run, source_root=paths.agent_home(), remove_existing=False)]
 
     if plugin:
         actions.append(_plugin_action(dry_run))
