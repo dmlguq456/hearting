@@ -2600,11 +2600,204 @@ def bootstrap_qualifies(raw_topics, labels, project):
     return _bootstrap_matched(_bootstrap_stated(raw_topics), _bootstrap_known(labels, project)) is not None
 
 
+BOOTSTRAP_TRUNCATION_SUFFIX = " … (truncated)"
+_REFERENCE_CHANGE_MAX_LINES = 4
+_REFERENCE_CHANGE_MAX_BYTES = 512
+
+
+def reference_digest(body) -> str:
+    """Fingerprint the same normalized text the bootstrap renderer carries."""
+    return hashlib.sha256(bootstrap_clean_body(body).encode("utf-8")).hexdigest()
+
+
+def _reference_recipient_matches(topics, known, main_session):
+    if isinstance(topics, str):
+        try:
+            topics = json.loads(topics)
+        except ValueError:
+            return False
+    if not isinstance(topics, list) or any(not isinstance(topic, str) for topic in topics):
+        return False
+    stated = _bootstrap_stated(topics)
+    if main_session:
+        stated = {kind: values for kind, values in stated.items() if kind == "repo"}
+    return stated.keys() <= known.keys() and _bootstrap_matched(stated, known) is not None
+
+
+def _reference_headline(headline):
+    return " ".join(str(headline or "").split())[:120]
+
+
+def reference_snapshot(ids, *, project, labels, main_session=False):
+    """Read eligible referenced records in one bounded, read-only snapshot.
+
+    Unlike selection, an unknown recipient axis is not evidence of authority to
+    disclose an existing reference. Missing or unreadable stores return no rows.
+    """
+    if not project or (labels is None and not main_session) or not DB.is_file():
+        return {}
+    ids = list(dict.fromkeys(i for i in ids if isinstance(i, str) and i))[:32]
+    if not ids:
+        return {}
+    con = None
+    try:
+        con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
+        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        con.execute("BEGIN")
+        marks = ",".join("?" for _ in ids)
+        conflicts = ("AND NOT EXISTS (SELECT 1 FROM sync_conflicts c "
+                     "WHERE c.record_id=r.id AND c.resolved_by IS NULL) "
+                     if has_sync_conflicts(con) else "")
+        rows = con.execute(
+            "SELECT r.id,r.headline,r.body,r.topics FROM records r "
+            f"WHERE r.id IN ({marks}) {_BOOTSTRAP_FENCE_SQL} "
+            f"AND {settled_preference_sql(con, 'r.id')} {conflicts}",
+            (*ids, project, datetime.date.today().isoformat())).fetchall()
+        known = _bootstrap_known(labels, project)
+        result = {}
+        for rid, headline, body, topics in rows:
+            if not _reference_recipient_matches(topics or [], known, main_session):
+                continue
+            result[rid] = {"headline": _reference_headline(headline)}
+            if not bootstrap_clean_body(body).endswith(BOOTSTRAP_TRUNCATION_SUFFIX):
+                result[rid]["body_sha256"] = reference_digest(body)
+        return result
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return {}
+    finally:
+        if con is not None:
+            con.close()
+
+
+def reference_updates(refs, *, project, labels, main_session=False):
+    """Return proven body changes or fully visible replacement chains.
+
+    The whole comparison uses one read transaction. A replacement is reported
+    only when each hop, including the removed state of a merge, is eligible for
+    this recipient. An unreadable or ambiguous hop makes the entire chain silent.
+    """
+    refs = [ref for ref in refs if isinstance(ref, dict) and isinstance(ref.get("id"), str)][:32]
+    if not refs or not project or (labels is None and not main_session) or not DB.is_file():
+        return []
+    con = None
+    try:
+        con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
+        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        con.execute("BEGIN")
+        known = _bootstrap_known(labels, project)
+        conflicts = ("AND NOT EXISTS (SELECT 1 FROM sync_conflicts c "
+                     "WHERE c.record_id=r.id AND c.resolved_by IS NULL) "
+                     if has_sync_conflicts(con) else "")
+
+        def eligible(state):
+            if not isinstance(state, dict) or not _state_visible(state, project):
+                return False
+            expires = state.get("expires")
+            if expires and (not isinstance(expires, str) or expires < datetime.date.today().isoformat()):
+                return False
+            kind = state.get("type")
+            if not isinstance(kind, str) or not (kind in ("feedback", "decision", "convention", "preference", "user-correction")
+                    or "convention" in kind.lower() or "preference" in kind.lower()):
+                return False
+            return _reference_recipient_matches(state.get("topics") or [], known, main_session)
+
+        def read_hop(rid):
+            columns = ("id", "headline", "body", "topics", "status", "superseded_by", "scope",
+                       "cwd_origin", "injection_flag", "expires", "type")
+            row = con.execute(
+                "SELECT " + ",".join("r." + c for c in columns) + " FROM records r WHERE r.id=? "
+                f"AND {settled_preference_sql(con, 'r.id')} {conflicts}", (rid,)).fetchone()
+            if row:
+                state = dict(zip(columns, row))
+                if not eligible(state):
+                    return None
+                if state["status"] == "active":
+                    return state, None
+                if state["status"] == "superseded" and state["superseded_by"]:
+                    return state, state["superseded_by"]
+                return None
+            # A conflicting existing record is never mistaken for a deleted merge.
+            if con.execute("SELECT 1 FROM records WHERE id=?", (rid,)).fetchone():
+                return None
+            if has_sync_conflicts(con) and con.execute(
+                    "SELECT 1 FROM sync_conflicts WHERE record_id=? AND resolved_by IS NULL", (rid,)).fetchone():
+                return None
+            merge = _merge_rows(con, [rid]).get(rid)
+            if not merge:
+                return None
+            state = _verified_prior_state(con, rid, merge[1])
+            if not eligible(state) or state.get("status") not in ("active", "superseded"):
+                return None
+            return state, merge[0]
+
+        changes, seen = [], set()
+        for ref in refs:
+            rid, baseline = ref["id"], ref.get("body_sha256")
+            if rid in seen or not isinstance(baseline, str) or not re.fullmatch(r"[0-9a-f]{64}", baseline):
+                continue
+            seen.add(rid)
+            current, chain = rid, set()
+            for hops in range(5):
+                if current in chain:
+                    break
+                chain.add(current)
+                result = read_hop(current)
+                if not result:
+                    break
+                state, target = result
+                if target is not None:
+                    if hops == 4 or not isinstance(target, str) or not target:
+                        break
+                    current = target
+                    continue
+                body = state.get("body")
+                digest = reference_digest(body)
+                if current != rid or baseline != digest:
+                    change = {"id": rid, "headline": _reference_headline(state.get("headline")),
+                              "body": bootstrap_clean_body(body), "body_sha256": digest, "kind": "갱신"}
+                    if current != rid:
+                        change.update(kind="대체", to=current)
+                    changes.append(change)
+                break
+        return changes
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, sync_v2.SyncInvariantError):
+        return []
+    finally:
+        if con is not None:
+            con.close()
+
+
+def reference_change_lines(changes, *, titles_only=False):
+    """Yield complete change lines with their source rows, within the shared byte and line limits."""
+    used = count = 0
+    for change in changes:
+        if count == _REFERENCE_CHANGE_MAX_LINES:
+            break
+        source = change["id"]
+        target = change.get("to", source)
+        address = source if source == target else f"{source} → {target}"
+        prefix = f"- {address} [이후 {change['kind']}] "
+        body = change["body"]
+        line = prefix + change["headline"]
+        if not titles_only:
+            if body.splitlines() == [body] and len((prefix + body).encode("utf-8")) <= 200:
+                line = prefix + body
+            else:
+                line += f" (mem show {target} --no-touch)"
+        size = len(line.encode("utf-8")) + 1
+        if used + size <= _REFERENCE_CHANGE_MAX_BYTES:
+            used += size
+            count += 1
+            yield change, line
+
+
 def bootstrap_clean_body(body, per_record_bytes=1600):
     """The body text exactly as a worker prompt carries it (control characters out, bounded)."""
     clean = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]+", " ", body or "").strip()
     if len(clean.encode("utf-8")) > per_record_bytes:
-        clean = _utf8_prefix(clean, per_record_bytes).rstrip() + " … (truncated)"
+        clean = _utf8_prefix(clean, per_record_bytes).rstrip() + BOOTSTRAP_TRUNCATION_SUFFIX
     return clean
 
 

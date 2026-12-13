@@ -62,6 +62,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -1064,22 +1065,25 @@ def journal_ids(run_dir: Path) -> list:
 
 
 def _current_headlines(ids: list) -> dict:
-    """``{id: headline}`` of the active records among ``ids`` (read only; best effort, never raises)."""
+    """Read each active reference's title and optional body digest from one snapshot."""
     out: dict = {}
     if not ids:
         return out
     try:
         mem = td.load_mem()
-        if not mem.DB.exists():
+        if not mem.DB.is_file():
             return out
-        con = mem.get_con()
-        try:
+        with contextlib.closing(sqlite3.connect(mem.DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as con:
+            con.execute("BEGIN")
             for rid in ids:
-                row = con.execute("SELECT headline, status FROM records WHERE id=?", (rid,)).fetchone()
-                if row and row[1] == "active":
-                    out[rid] = " ".join(str(row[0] or "").split())[:120]
-        finally:
-            con.close()
+                row = con.execute("SELECT headline, body FROM records WHERE id=? AND status='active'",
+                                  (rid,)).fetchone()
+                if row:
+                    headline, body = row
+                    digest = None
+                    if not mem.bootstrap_clean_body(body).endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX):
+                        digest = mem.reference_digest(body)
+                    out[rid] = (" ".join(str(headline or "").split())[:120], digest)
     except BaseException:  # noqa: BLE001 - the list is a nicety, never a reason to fail the tidy
         return out
     return out
@@ -1097,10 +1101,14 @@ def memory_refs(run_dir: Path, bundle: Optional[Bundle]) -> tuple:
         if rid not in heads:
             continue
         total += 1
-        line = f"- {rid} [{kind}] {heads[rid]}"
+        headline, digest = heads[rid]
+        line = f"- {rid} [{kind}] {headline}"
         size = len(line.encode("utf-8")) + 1
         if len(refs) < st.MEMORY_REFS_MAX and used + size <= st.MEMORY_REFS_BYTES:
-            refs.append({"id": rid, "kind": kind, "headline": heads[rid]})
+            ref = {"id": rid, "kind": kind, "headline": headline}
+            if digest is not None:
+                ref["body_sha256"] = digest
+            refs.append(ref)
             used += size
     return refs, total - len(refs)
 

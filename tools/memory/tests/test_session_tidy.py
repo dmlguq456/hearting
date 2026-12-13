@@ -3187,6 +3187,94 @@ class MemoryLayerTest(TidyCase):
     def read(self):
         return json.loads(next((self.state / "cards").glob("*.json")).read_text(encoding="utf-8"))
 
+    def test_published_baseline_changes_only_the_handoff_output_and_keeps_its_receipt(self):
+        from test_tidy_apply import load_fresh_mem
+
+        self.card("sid-A", "인계 카드")
+        run = self.state / "runs" / "b1"
+        run.mkdir(parents=True)
+        (run / "undo.json").write_text(json.dumps({"ops": [
+            {"op": "add", "state": "done", "id": rid} for rid in ("a", "unchanged", "long")
+        ]}), encoding="utf-8")
+        with self.library(), contextlib.ExitStack() as stack:
+            mem = load_fresh_mem("mem_card_baseline")
+            con = stack.enter_context(contextlib.closing(mem.get_con()))
+            stack.enter_context(mock.patch.object(runner.td, "load_mem", return_value=mem))
+            project = mem.project_key(self.cwd)
+            con.executemany("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline,topics) "
+                            "VALUES(?,'durable','project','preference',?,?,?,?)", [
+                ("a", project, " 첫\x01지시 ", "처음 제목", '["unit:editorial/write"]'),
+                ("unchanged", project, "보존되는 본문", "그대로인 제목", "[]"),
+                ("long", project, "긴 본문" * 400, "처음 기록한 긴 본문의 제목", "[]"),
+            ])
+            con.commit()
+            refs, more = runner.memory_refs(run, None)
+            self.assertEqual(refs[0]["body_sha256"], hashlib.sha256("첫 지시".encode()).hexdigest())
+            self.assertNotIn("body_sha256", refs[2])
+            issued = self.update(refs=refs, more=more, batch="b1", status="applied")
+            files = {path: path.read_bytes() for path in (self.state / "cards").iterdir()
+                     if path.suffix in (".json", ".md")}
+            self.assertEqual(len(files), 2)
+            con.execute("UPDATE records SET body='바뀐 본문' WHERE id='a'")
+            con.commit()
+            refreshed, more = runner.memory_refs(run, None)
+            self.assertEqual(self.update(refs=refreshed, more=more, batch="b1", status="applied"), issued)
+            con.execute("UPDATE records SET headline='현재 제목' WHERE id='a'")
+            con.commit()
+
+        self.confirmed_handover("claude", "sid-A", "sid-successor")
+        got = self.hook("claude", "start", "sid-successor", "--source", "clear")
+        self.assertIn("- a [이후 갱신] 현재 제목", got.splitlines())
+        self.assertIn("- unchanged [새] 그대로인 제목", got.splitlines())
+        self.assertNotIn("바뀐 본문", got)
+        self.assertLessEqual(len(got.encode()), st.INJECTION_MAX_BYTES)
+        for path, before in files.items():
+            self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.hook("claude", "prompt", "sid-successor"), "")
+        card_name = next(path.name for path in files if path.suffix == ".json")
+        consumed = json.loads((self.state / "consumed" / card_name).read_text(encoding="utf-8"))
+        self.assertEqual((consumed["generation"], consumed["memory_revision"]), (1, 1))
+        self.assertEqual(len(consumed["memory_receipts"]), 1)
+
+    def test_handoff_only_names_visible_replacements_and_bounds_changed_lines(self):
+        from test_tidy_apply import load_fresh_mem
+
+        self.card("sid-A", "인계 카드")
+        with self.library(), contextlib.ExitStack() as stack:
+            mem = load_fresh_mem("mem_card_replacements")
+            con = stack.enter_context(contextlib.closing(mem.get_con()))
+            project = mem.project_key(self.cwd)
+            con.executemany("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline) "
+                            "VALUES(?,'durable','project','preference',?,'before',?)", [
+                (rid, project, "이전 제목") for rid in ("a", "flagged-source", "other-source", "legacy", *"cdef")
+            ])
+            con.executemany("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline,injection_flag,topics) "
+                            "VALUES(?,'durable','project','preference',?,'after',?,?,?)", [
+                ("b", project, "대체 제목", 0, '["unit:editorial/report"]'),
+                ("hidden-flagged", project, "표시 금지", 1, "[]"),
+                ("hidden-other", "other", "다른 프로젝트", 0, "[]"),
+            ])
+            con.commit()
+            refs = [{"id": rid, "kind": "관련", "headline": "이전 제목", "body_sha256": mem.reference_digest("before")}
+                    for rid in ("a", "flagged-source", "other-source", *"cdef")]
+            refs.insert(1, {"id": "legacy", "kind": "관련", "headline": "이전 제목"})
+            self.update(refs=refs, batch="b1", status="applied")
+            con.executemany("UPDATE records SET status='superseded',superseded_by=? WHERE id=?", [
+                ("b", "a"), ("hidden-flagged", "flagged-source"), ("hidden-other", "other-source"),
+            ])
+            con.execute("UPDATE records SET body='after',headline=? WHERE id IN ('c','d','e','f','legacy')",
+                        ("한글" * 50,))
+            con.commit()
+
+        self.confirmed_handover("claude", "sid-A", "sid-successor")
+        got = self.hook("claude", "start", "sid-successor", "--source", "clear")
+        changed = [line for line in got.splitlines() if "[이후 " in line]
+        self.assertEqual(changed, ["- a → b [이후 대체] 대체 제목", "- c [이후 갱신] " + "한글" * 50])
+        self.assertLessEqual(sum(len(line.encode()) + 1 for line in changed), 512)
+        for rid in ("flagged-source", "other-source", "legacy"):
+            self.assertIn(f"- {rid} [관련] 이전 제목", got.splitlines())
+        self.assertNotIn("hidden-", got)
+
     def test_only_memory_refs_changes_and_the_same_batch_result_is_a_no_op(self):
         self.card("sid-A", "카드 본문")
         before = self.read()
@@ -8546,6 +8634,121 @@ class CompactionPositionTest(TidyCase):
         self.assertTrue(clear.compaction_moved("0", "0:" + "a" * 64))     # a booking from before "unknown"
         self.assertFalse(clear.compaction_moved("0:" + "a" * 64, "0:" + "a" * 64))
         self.assertEqual(self.position(None), "0:unknown")
+
+
+class ReferenceSnapshotTest(TidyCase):
+    def test_readonly_snapshot_requires_matching_recipient_and_content_fingerprint(self):
+        from test_tidy_apply import load_fresh_mem
+        with self.library():
+            mem = load_fresh_mem("mem_reference_snapshot")
+            con = mem.get_con()
+            try:
+                con.execute("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline,topics) "
+                            "VALUES(?,?,?,?,?,?,?,?)", ("a", "durable", "project", "preference", "p",
+                            "old", "제목", json.dumps(["field:docs", "unit:editorial/write"])))
+                con.commit()
+            finally:
+                con.close()
+            snapshot = lambda labels, project="p": mem.reference_snapshot(["a"], project=project, labels=labels)
+            self.assertEqual(snapshot(["field:docs"]), {})
+            self.assertEqual(snapshot(["field:docs", "unit:editorial/review"]), {})
+            self.assertEqual(snapshot(["field:docs", "unit:editorial/write"], "other"), {})
+            labels = ["field:docs", "unit:editorial/write"]
+            first = snapshot(labels)["a"]
+            self.assertEqual(first["body_sha256"], hashlib.sha256(b"old").hexdigest())
+            refs = [{"id": "a", **first}, {"id": "a", **first}, {"id": "legacy"}]
+            self.assertEqual(mem.reference_updates(refs, project="p", labels=labels), [])
+            con = mem.get_con()
+            try:
+                con.execute("UPDATE records SET body='new' WHERE id='a'")
+                con.commit()
+            finally:
+                con.close()
+            self.assertNotEqual(first["body_sha256"], snapshot(labels)["a"]["body_sha256"])
+            self.assertEqual(mem.reference_updates(refs, project="p", labels=labels),
+                             [{"id": "a", "headline": "제목", "kind": "갱신", "body": "new",
+                               "body_sha256": mem.reference_digest("new")}])
+            self.assertEqual(mem.reference_snapshot(["a"], project="p", labels=None, main_session=True),
+                             snapshot(labels))
+            self.assertEqual(mem.reference_updates(refs, project="p", labels=["field:docs"]), [])
+            con = mem.get_con()
+            try:
+                con.execute("UPDATE records SET source='pref:unsettled' WHERE id='a'")
+                con.execute("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline,topics,source) "
+                            "VALUES(?,?,?,?,?,?,?,?,?)", ("conflict", "durable", "project", "preference", "p",
+                            "other", "other", json.dumps(labels), "pref:unsettled"))
+                con.commit()
+                self.assertEqual(mem.reference_updates(refs, project="p", labels=labels), [])
+                con.execute("DELETE FROM records WHERE id='conflict'")
+                con.execute("UPDATE records SET injection_flag=1 WHERE id='a'")
+                con.commit()
+            finally:
+                con.close()
+            self.assertEqual(mem.reference_updates(refs, project="p", labels=labels), [])
+
+    def test_replacements_require_every_visible_hop_and_a_bounded_chain(self):
+        from test_tidy_apply import load_fresh_mem
+        with self.library():
+            mem = load_fresh_mem("mem_reference_chain")
+            labels = ["field:docs", "unit:editorial/write"]
+            con = mem.get_con()
+            try:
+                for rid in "abcdef":
+                    con.execute("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline,topics) "
+                                "VALUES(?,?,?,?,?,?,?,?)", (rid, "durable", "project", "preference", "p",
+                                "body-" + rid, "제목-" + rid, json.dumps(labels)))
+                con.commit()
+                baseline = mem.reference_snapshot(["a"], project="p", labels=labels)["a"]
+                refs = [{"id": "a", **baseline}]
+                def edge(source, target):
+                    con.execute("UPDATE records SET status='superseded',superseded_by=? WHERE id=?", (target, source))
+                    con.commit()
+                def updates():
+                    return mem.reference_updates(refs, project="p", labels=labels)
+                edge("a", "b")
+                self.assertEqual(updates(), [{"id": "a", "to": "b", "headline": "제목-b", "kind": "대체",
+                                              "body": "body-b", "body_sha256": mem.reference_digest("body-b")}])
+                edge("b", "c")
+                con.execute("UPDATE records SET injection_flag=1 WHERE id='b'")
+                con.commit()
+                self.assertEqual(updates(), [])
+                con.execute("UPDATE records SET injection_flag=0 WHERE id='b'")
+                con.execute("UPDATE records SET cwd_origin='other' WHERE id='c'")
+                con.commit()
+                self.assertEqual(updates(), [])
+                con.execute("UPDATE records SET cwd_origin='p' WHERE id='c'")
+                con.commit()
+                edge("c", "d")
+                edge("d", "e")
+                self.assertEqual(updates()[0]["to"], "e")
+                edge("e", "f")
+                self.assertEqual(updates(), [])
+                self.assertEqual(mem.reference_updates([{"id": "a"}], project="p", labels=labels), [])
+                self.assertEqual(mem.reference_updates(refs, project="p", labels=["field:docs"]), [])
+            finally:
+                con.close()
+
+    def test_merged_reference_uses_verified_prior_and_current_visibility(self):
+        from test_tidy_apply import load_fresh_mem
+        with self.library():
+            mem = load_fresh_mem("mem_reference_merge")
+            labels = ["field:docs"]
+            old = mem.write_record("durable", "project", "preference", "Use the former document layout.",
+                                   cwd_origin="p", topics=labels, record_id="merge-old", quiet=True)
+            new = mem.write_record("durable", "project", "preference", "Use the current document layout.",
+                                   cwd_origin="p", topics=labels, record_id="merge-new", quiet=True)
+            ref = {"id": old, **mem.reference_snapshot([old], project="p", labels=labels)[old]}
+            with mock.patch.object(mem, "project_key", return_value="p"):
+                self.assertTrue(mem.merge(new, [new, old]))
+            changes = mem.reference_updates([ref], project="p", labels=labels)
+            self.assertEqual([(c["id"], c["to"], c["kind"]) for c in changes], [(old, new, "대체")])
+            con = mem.get_con()
+            try:
+                con.execute("UPDATE records SET injection_flag=1 WHERE id=?", (new,))
+                con.commit()
+            finally:
+                con.close()
+            self.assertEqual(mem.reference_updates([ref], project="p", labels=labels), [])
 
 
 if __name__ == "__main__":

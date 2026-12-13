@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
 import re
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -3095,7 +3097,12 @@ _DELIVERED_TITLE = re.compile(r"^- \[(?P<kind>[^\]]+)\] (?P<id>\S+)(?: .*?)?(?: 
 
 
 _MEMORY_CLOSE = "# End of saved preferences for attempt "
+_CHANGES_HEAD = ("# Saved preferences changed since your earlier turn "
+                 "(read-only; open a full record with mem show <id> --no-touch)")
+_CHANGES_CLOSE = "# End of memory changes for attempt "
+_RESUME_INPUT = re.compile(r"^(?:Previous turn's result \(turn |Request for |## Verified recovery context)", re.M)
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CHANGE_REF = re.compile(r"([^\s=]+)=([0-9a-f]{64})")
 _WHY_SEP = " · matched: "
 
 
@@ -3184,6 +3191,120 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
         return {"evidence": "none", "records": []}
     return {"evidence": "older-format",
             "records": [{"id": rid, "form": "body", "why": why, "body": None} for rid, why in older_blocks[0]]}
+
+
+def _archived_attempt_prompt(jobs, row) -> str:
+    from dispatch_contract_roots import validate_dispatch_log_dir
+    from dispatch_log_retention import _prompt_name_for_log_name
+
+    meta = row.metadata
+    log = Path(meta["log_file"])
+    harness = meta.get("harness")
+    # Use only the registered adapter's canonical sibling, never a path from the request.
+    if not log.is_absolute() or validate_dispatch_log_dir(jobs, log.parent) != log.parent:
+        raise ValueError("attempt log directory mismatch")
+    if log.name not in {f"{row.slug}.{row.attempt_id}.{harness}.jsonl", f"{row.slug}.{harness}.jsonl"}:
+        raise ValueError("attempt log name mismatch")
+    path = log.with_name(_prompt_name_for_log_name(log.name, harness))
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="utf-8", newline="") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("attempt prompt is not a regular file")
+        return handle.read()
+
+
+def _carried_memory_baselines(text, attempt_id):
+    """Read an earlier resume's complete comparison baseline from its assembled change block."""
+    close = _CHANGES_CLOSE + attempt_id + " · "
+    in_block = False
+    for line in text.split("\n"):
+        if line == _CHANGES_HEAD:
+            in_block = True
+        elif in_block and line.startswith(close):
+            refs = {}
+            for pair in line[len(close):].split():
+                match = _CHANGE_REF.fullmatch(pair)
+                if not match or match[1] in refs:
+                    return {}
+                refs[match[1]] = match[2]
+            return refs
+        elif in_block and not line.startswith("- "):
+            in_block = False
+    return {}
+
+
+def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree) -> str:
+    """Report changes since a registered predecessor's kept input, for a resumed session only."""
+    try:
+        if not (attempt_id and _ATTEMPT_ID_RE.fullmatch(attempt_id) and prev_attempt_id):
+            return ""
+        from dispatch_completion_join import exact_attempt_row
+        mem_dir = str(_REPO_ROOT / "tools" / "memory")
+        if mem_dir not in sys.path:
+            sys.path.insert(0, mem_dir)
+        import mem
+
+        jobs, worktree = Path(jobs), Path(worktree or ".").resolve(strict=True)
+        if not worktree.is_dir() or not mem.DB.is_file():
+            return ""
+        aid = prev_attempt_id
+        baselines, seen, lineage = {}, {attempt_id}, None
+        for _ in range(4):
+            if not aid or aid in seen or not _ATTEMPT_ID_RE.fullmatch(aid):
+                return ""
+            seen.add(aid)
+            row = exact_attempt_row(jobs, aid)
+            meta = row.metadata
+            if meta.get("launch_started") != "1" or Path(row.raw.split("\t")[3]).resolve() != worktree:
+                return ""
+            worker_type = meta.get("worker_type")
+            binding = (meta.get("owner_route_id") or meta.get("route_id"),
+                       meta.get("owner_route_hash") or meta.get("route_hash"),
+                       meta.get("route_node"), meta.get("harness"), worker_type, meta.get("unit"))
+            if lineage is not None and lineage != binding:
+                return ""
+            lineage = binding
+            text = _archived_attempt_prompt(jobs, row)
+            resumed = meta.get("session") == "resumed"
+            if resumed:
+                text = _RESUME_INPUT.split(text, maxsplit=1)[0]
+                baselines = _carried_memory_baselines(text, aid)
+                if baselines:
+                    break  # A change block carries the whole surviving baseline forward.
+            delivered = parse_delivered_memory(text, aid)
+            if delivered["evidence"] == "current":
+                for record in delivered["records"]:
+                    rid, body = record["id"], record["body"]
+                    if (record["form"] == "body" and body is not None and "=" not in rid
+                            and not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX)):
+                        baselines[rid] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+                break
+            if not resumed:
+                break
+            aid = (meta.get("automatic_retry_of") if worker_type == "owner" else None) or meta.get("continues_attempt_id")
+
+        if not baselines:
+            return ""
+        project = mem.project_key(worktree)
+        refs = [{"id": rid, "body_sha256": digest} for rid, digest in baselines.items()]
+        changes = mem.reference_updates(refs, project=project, labels=labels)
+        lines, reported = [], {}
+        for change, line in mem.reference_change_lines(changes):
+            lines.append(line)
+            baselines.pop(change["id"], None)
+            reported[change.get("to", change["id"])] = change["body_sha256"]
+        if not lines:
+            return ""
+        # A footer is part of the prompt too. Do not copy IDs that are no longer visible.
+        # A visible change dropped by the budget keeps its old baseline for the next turn.
+        visible = mem.reference_snapshot(baselines, project=project, labels=labels)
+        deferred = {change["id"] for change in changes}
+        baseline = {rid: digest for rid, digest in baselines.items() if rid in visible or rid in deferred}
+        baseline.update(reported)
+        footer = " ".join(f"{rid}={digest}" for rid, digest in baseline.items())
+        return "\n".join([_CHANGES_HEAD, *lines, _CHANGES_CLOSE + attempt_id + " · " + footer])
+    except Exception:  # A missing or unreadable baseline never prevents continuation.
+        return ""
 
 
 def memory_record_states(items, since: str = "", *, labels=None, worktree=None,

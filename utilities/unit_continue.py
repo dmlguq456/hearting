@@ -482,6 +482,17 @@ def _refused_turn(jobs, prev_attempt_id) -> bool:
         return False
 
 
+def _resume_memory_metadata(args, jobs, predecessor, metadata_block):
+    import worker_bootstrap as wb
+
+    block = wb.memory_changes_block(jobs, predecessor, attempt_id=getattr(args, "attempt_id", ""),
+                                    labels=list(wb._work_style_labels(args)),
+                                    worktree=getattr(args, "worktree", None))
+    if block:
+        return metadata_block.rstrip("\n") + f"\n\n{block}\n"
+    return metadata_block
+
+
 def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
     """What the continued turn is told. A woken session already holds the brief and the kernel's rules:
     it gets this turn's dispatch facts and text. A capacity retry finishes the existing report.
@@ -489,6 +500,9 @@ def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
     number = int(getattr(args, "turn", 0) or 2)
     text = getattr(args, "continuation_text", "") or ""
     after_capacity = bool(getattr(args, "automatic_retry_of", None))
+    resumed = plan is not None and plan.kind == "resumed"
+    if resumed:
+        metadata_block = _resume_memory_metadata(args, jobs, args.continues_attempt_id, metadata_block)
     previous = previous_result(jobs, args.continues_attempt_id, after_capacity=after_capacity)
     carried = f"Previous turn's result (turn {number - 1}):\n{previous}\n\n" if previous else ""
     if after_capacity:
@@ -498,13 +512,13 @@ def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
         report = ("Finish the interrupted turn's report under artifact_output_dir. "
                   "If that file already exists, continue from what is there. Keep earlier findings.")
         request = f"{carried}Request for the interrupted turn:\n{text.rstrip()}\n"
-        if plan is not None and plan.kind == "resumed":
+        if resumed:
             return (f"{opening} in this session within the same scope. {report} End as before.\n\n"
                     f"{metadata_block}\n{request}")
         reason = plan.reason if plan else "session-missing"
         return (f"{brief.rstrip()}\n\n{opening} in a fresh session ({reason}) within the same scope. "
                 f"{report}\n\n{request}")
-    if plan is not None and plan.kind == "resumed":
+    if resumed:
         return (f"This is turn {number} of the same assignment, in the same session. The dispatch facts below "
                 f"are this turn's: write this turn's report under its artifact_output_dir, and keep the "
                 f"earlier report as it is. End as before.\n\n{metadata_block}\n{carried}"
@@ -583,6 +597,8 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
     before, the same new text and why it starts fresh."""
     reason = plan.reason if plan is not None and plan.kind != "resumed" else "session-missing"
     resumed = plan is not None and plan.kind == "resumed"
+    if resumed:
+        metadata_block = _resume_memory_metadata(args, jobs, owner_predecessor(args), metadata_block)
     if getattr(args, "continues_attempt_id", None) and not getattr(args, "automatic_retry_of", None):
         from dispatch_owner_input import correction_refs
         route_id = getattr(args, "route_id", None) or getattr(getattr(args, "owner_route_binding", None), "route_id", "")

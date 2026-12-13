@@ -2852,6 +2852,26 @@ def render_card_text(card: dict) -> str:
 STATUS_LABEL = {"applied": "정돈 결과", "partial": "일부만 반영", "failed": "정돈을 끝내지 못함"}
 
 
+def annotate_memory_changes(memory: dict, project: str) -> dict:
+    """Project only visible changes onto the delivered card, keeping the stored snapshot intact."""
+    try:
+        from tidy_decisions import load_mem
+        mem = load_mem()
+        refs = memory.get("refs") or []
+        changes = mem.reference_updates(refs, project=project, labels=None, main_session=True)
+        annotations = {}
+        for change, _line in mem.reference_change_lines(changes, titles_only=True):
+            rid = change["id"]
+            annotations[rid] = {"id": f"{rid} → {change['to']}" if "to" in change else rid,
+                                "kind": f"이후 {change['kind']}", "headline": change["headline"]}
+        if annotations:
+            return dict(memory, refs=[ref | annotations.get(ref.get("id"), {}) if isinstance(ref, dict) else ref
+                                      for ref in refs])
+    except Exception:  # A card can still be delivered when memory is unavailable.
+        pass
+    return memory
+
+
 def build_memory_injection(refs: dict, room: int) -> str:
     """The "참고할 기억" section within ``room`` UTF-8 bytes: ids and headlines only, never a record body.
 
@@ -2892,6 +2912,10 @@ def update_memory_refs(seat: Seat, *, batch: str, status: str, refs: list, more:
     batch that finishes after a newer card was written still lands here (marked with the generation
     it was queued under).  No card, no layer: ``None``.
     """
+    def visible_refs(refs):
+        return [{k: v for k, v in ref.items() if k != "body_sha256"} if isinstance(ref, dict) else ref
+                for ref in refs]
+
     now = now_epoch() if now is None else now
     with seat_lock(seat_state_key(seat)):
         card = read_latest_card(seat)
@@ -2900,7 +2924,9 @@ def update_memory_refs(seat: Seat, *, batch: str, status: str, refs: list, more:
         old = card.get("memory_refs") if isinstance(card.get("memory_refs"), dict) else {}
         new = {"batch": batch, "status": status, "refs": refs, "more": int(more), "coverage": coverage,
                "detail": detail, "result_path": result_path}
-        if old and all(old.get(k) == v for k, v in new.items()):
+        # An unchanged batch presentation keeps its original comparison baseline and receipt.
+        if (old and isinstance(old.get("refs"), list) and visible_refs(old["refs"]) == visible_refs(refs)
+                and all(old.get(k) == v for k, v in new.items() if k != "refs")):
             return old
         new["revision"] = int(old.get("revision", 0) or 0) + 1
         new["source_generation"] = int(card.get("generation", 0) or 0) if source_generation is None \
@@ -4229,6 +4255,11 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             room = INJECTION_MAX_BYTES - used - 1  # reserve the CLI emitter's trailing newline
             memory_text = ""
             if memory_due:
+                if cwd and any(isinstance(ref, dict) and ref.get("body_sha256") for ref in memory.get("refs") or []):
+                    with contextlib.suppress(Exception):
+                        from tidy_decisions import load_mem
+                        if Path(cwd).is_dir():
+                            memory = annotate_memory_changes(memory, load_mem().project_key(Path(cwd)))
                 wanted = build_memory_injection(memory, MEMORY_REFS_BYTES + 600)
                 memory_text = build_memory_injection(
                     memory, min(len(wanted.encode("utf-8")), room - CARD_MIN_WHEN_BUNDLED - 1) if card_due else room)
