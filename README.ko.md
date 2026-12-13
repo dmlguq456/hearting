@@ -285,7 +285,8 @@ worktree가 함께 씁니다. 계획이 필요한 일은 `campaigns/<campaign>/<
 아래 회차(cycle) 폴더 하나를 쓰고, campaign은 관련된 요청을 묶습니다. 작은 직접 작업과
 자동 턴 기록은 campaign의 하루 일지(`journals/YYYY-MM-DD.md`)에 모입니다. 저장됨이 시험
 통과를 뜻하지는 않습니다. `hearting reports`가 최근 결과를 보여 주고, `hearting open
-<번호 또는 검색어>`가 하나를 열며, `hearting view`가 로컬 뷰어를 띄웁니다. 일이
+<번호 또는 검색어>`가 하나를 열며, `hearting view`가 로컬 뷰어를 띄웁니다.
+에이전트는 HTML 페이지를 `hearting show <페이지>`로 건넵니다. 일이
 막혔다고 `.agent_reports/`를 지우지 마세요. 다음 단계가 거기 남은 근거를 읽습니다.
 
 **사용자의 방식이 일에 닿는 길.** 셋이 있습니다.

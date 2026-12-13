@@ -55,6 +55,14 @@ def _session_tidy_policy():
     return validate_user_config()
 
 
+def _show_config():
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+    from page_delivery import validate_user_config
+    return validate_user_config()
+
+
 def _herdr_history_key():
     path = herdr_integration._history_path()
     return {"status": "valid" if herdr_integration.history_key_available() else "absent",
@@ -110,6 +118,13 @@ SURFACES = (
         "seeded_by": "harness install (XDG data home, once)",
         "when_absent": "report-bundle tools refuse to run",
         "validate": report_bundle_config.validate,
+    },
+    {
+        "id": "show",
+        "title": "page hand-over (hearting show)",
+        "seeded_by": "first `hearting show` records its port; the user adds the optional laptop entry",
+        "when_absent": "the first `hearting show` picks a free port from 5501 and records it",
+        "validate": _show_config,
     },
     {
         "id": "memory-sync",
