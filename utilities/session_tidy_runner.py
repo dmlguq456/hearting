@@ -1118,10 +1118,12 @@ def publish_memory(item: dict, batch: str, run_dir: Path, bundle: Optional[Bundl
     """Refresh the seat card's "참고할 기억" list (never touches the card itself); best effort."""
     with contextlib.suppress(BaseException):
         refs, more = memory_refs(run_dir, bundle) if status != "failed" or journal_ids(run_dir) else ([], 0)
-        st.update_memory_refs(_card_seat(item), batch=batch, status=status, refs=refs, more=more,
+        seat = _card_seat(item)
+        st.update_memory_refs(seat, batch=batch, status=status, refs=refs, more=more,
                               coverage=coverage_note(bundle) if bundle else "", detail=detail,
                               result_path=str(run_dir / "result.json"),
-                              source_generation=item.get("card_generation"))
+                              source_generation=item.get("card_generation"),
+                              project_from_card=True)
 
 
 def _undo_cut(line: str) -> tuple:

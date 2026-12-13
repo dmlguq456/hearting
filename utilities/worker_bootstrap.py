@@ -3233,7 +3233,7 @@ def _carried_memory_baselines(text, attempt_id):
     return {}
 
 
-def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree) -> str:
+def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree, owner_field_only=False) -> str:
     """Report changes since a registered predecessor's kept input, for a resumed session only."""
     try:
         if not (attempt_id and _ATTEMPT_ID_RE.fullmatch(attempt_id) and prev_attempt_id):
@@ -3258,6 +3258,8 @@ def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree)
             if meta.get("launch_started") != "1" or Path(row.raw.split("\t")[3]).resolve() != worktree:
                 return ""
             worker_type = meta.get("worker_type")
+            if owner_field_only and (worker_type != "owner" or meta.get("dispatch_depth") != "1"):
+                return ""
             binding = (meta.get("owner_route_id") or meta.get("route_id"),
                        meta.get("owner_route_hash") or meta.get("route_hash"),
                        meta.get("route_node"), meta.get("harness"), worker_type, meta.get("unit"))
@@ -3287,7 +3289,7 @@ def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree)
             return ""
         project = mem.project_key(worktree)
         refs = [{"id": rid, "body_sha256": digest} for rid, digest in baselines.items()]
-        changes = mem.reference_updates(refs, project=project, labels=labels)
+        changes = mem.reference_updates(refs, project=project, labels=labels, owner_field_only=owner_field_only)
         lines, reported = [], {}
         for change, line in mem.reference_change_lines(changes):
             lines.append(line)
@@ -3297,7 +3299,7 @@ def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree)
             return ""
         # A footer is part of the prompt too. Do not copy IDs that are no longer visible.
         # A visible change dropped by the budget keeps its old baseline for the next turn.
-        visible = mem.reference_snapshot(baselines, project=project, labels=labels)
+        visible = mem.reference_snapshot(baselines, project=project, labels=labels, owner_field_only=owner_field_only)
         deferred = {change["id"] for change in changes}
         baseline = {rid: digest for rid, digest in baselines.items() if rid in visible or rid in deferred}
         baseline.update(reported)

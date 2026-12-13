@@ -2610,7 +2610,7 @@ def reference_digest(body) -> str:
     return hashlib.sha256(bootstrap_clean_body(body).encode("utf-8")).hexdigest()
 
 
-def _reference_recipient_matches(topics, known, main_session):
+def _reference_recipient_matches(topics, known, main_session, owner_field_only=False):
     if isinstance(topics, str):
         try:
             topics = json.loads(topics)
@@ -2621,6 +2621,12 @@ def _reference_recipient_matches(topics, known, main_session):
     stated = _bootstrap_stated(topics)
     if main_session:
         stated = {kind: values for kind, values in stated.items() if kind == "repo"}
+    elif owner_field_only and "unit" not in known:
+        # A one-shot owner has no unit label but is the route's field worker.
+        # Permit a previously delivered record only when its stated field
+        # explicitly matches; unit-only records remain unqualified.
+        if stated.get("field", set()) & known.get("field", set()):
+            stated = {kind: values for kind, values in stated.items() if kind != "unit"}
     return stated.keys() <= known.keys() and _bootstrap_matched(stated, known) is not None
 
 
@@ -2628,16 +2634,18 @@ def _reference_headline(headline):
     return " ".join(str(headline or "").split())[:120]
 
 
-def reference_snapshot(ids, *, project, labels, main_session=False):
+def reference_snapshot(ids, *, project, labels, main_session=False, strict=False, owner_field_only=False):
     """Read eligible referenced records in one bounded, read-only snapshot.
 
     Unlike selection, an unknown recipient axis is not evidence of authority to
     disclose an existing reference. Missing or unreadable stores return no rows.
     """
     if not project or (labels is None and not main_session) or not DB.is_file():
+        if strict:
+            raise OSError("reference snapshot unavailable")
         return {}
     ids = list(dict.fromkeys(i for i in ids if isinstance(i, str) and i))[:32]
-    if not ids:
+    if not ids and not strict:
         return {}
     con = None
     try:
@@ -2645,6 +2653,9 @@ def reference_snapshot(ids, *, project, labels, main_session=False):
         deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
         con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
         con.execute("BEGIN")
+        if not ids:
+            con.execute("SELECT id FROM records LIMIT 1").fetchall()
+            return {}
         marks = ",".join("?" for _ in ids)
         conflicts = ("AND NOT EXISTS (SELECT 1 FROM sync_conflicts c "
                      "WHERE c.record_id=r.id AND c.resolved_by IS NULL) "
@@ -2657,20 +2668,22 @@ def reference_snapshot(ids, *, project, labels, main_session=False):
         known = _bootstrap_known(labels, project)
         result = {}
         for rid, headline, body, topics in rows:
-            if not _reference_recipient_matches(topics or [], known, main_session):
+            if not _reference_recipient_matches(topics or [], known, main_session, owner_field_only):
                 continue
             result[rid] = {"headline": _reference_headline(headline)}
             if not bootstrap_clean_body(body).endswith(BOOTSTRAP_TRUNCATION_SUFFIX):
                 result[rid]["body_sha256"] = reference_digest(body)
         return result
     except (sqlite3.Error, OSError, ValueError, TypeError):
+        if strict:
+            raise
         return {}
     finally:
         if con is not None:
             con.close()
 
 
-def reference_updates(refs, *, project, labels, main_session=False):
+def reference_updates(refs, *, project, labels, main_session=False, owner_field_only=False):
     """Return proven body changes or fully visible replacement chains.
 
     The whole comparison uses one read transaction. A replacement is reported
@@ -2701,7 +2714,7 @@ def reference_updates(refs, *, project, labels, main_session=False):
             if not isinstance(kind, str) or not (kind in ("feedback", "decision", "convention", "preference", "user-correction")
                     or "convention" in kind.lower() or "preference" in kind.lower()):
                 return False
-            return _reference_recipient_matches(state.get("topics") or [], known, main_session)
+            return _reference_recipient_matches(state.get("topics") or [], known, main_session, owner_field_only)
 
         def read_hop(rid):
             columns = ("id", "headline", "body", "topics", "status", "superseded_by", "scope",

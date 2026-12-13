@@ -584,7 +584,8 @@ class MemoryChangesPromptTest(unittest.TestCase):
 
     def test_owner_requests_and_replacements_use_the_same_resume_comparison(self):
         self.record(body="표 v2")
-        self.archive(FIRST, self.saved_prompt([("A", "표 v1")]), worker_type="owner", unit="_kernel/owner")
+        self.archive(FIRST, self.saved_prompt([("A", "표 v1")]), worker_type="owner", unit="_kernel/owner",
+                     dispatch_depth="1")
         for lineage in ({}, {"continues_attempt_id": None, "automatic_retry_of": FIRST}):
             with self.subTest(lineage=lineage):
                 args = self.args(worker_type="owner", unit="_kernel/owner", **lineage)
@@ -596,7 +597,7 @@ class MemoryChangesPromptTest(unittest.TestCase):
                                                automatic_retry_of=FIRST, current=""), self.RESUMED,
                                      self.METADATA, "FULL", "", self.jobs)
         self.archive(self.SECOND, retry, session="resumed", automatic_retry_of=FIRST,
-                     worker_type="owner", unit="_kernel/owner")
+                     worker_type="owner", unit="_kernel/owner", dispatch_depth="1")
         args = self.args(self.SECOND, self.THIRD, worker_type="owner", unit="_kernel/owner")
         self.assertIn("- A [이후 갱신] 표 v2", UC.owner_turn_prompt(
             args, self.RESUMED, self.METADATA, "FULL", "", self.jobs).splitlines())

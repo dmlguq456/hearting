@@ -2852,24 +2852,41 @@ def render_card_text(card: dict) -> str:
 STATUS_LABEL = {"applied": "정돈 결과", "partial": "일부만 반영", "failed": "정돈을 끝내지 못함"}
 
 
-def annotate_memory_changes(memory: dict, project: str) -> dict:
-    """Project only visible changes onto the delivered card, keeping the stored snapshot intact."""
+def annotate_memory_changes(memory: dict, project: str) -> Optional[dict]:
+    """Project currently visible references without modifying the stored card; None means unavailable."""
     try:
         from tidy_decisions import load_mem
         mem = load_mem()
+        if not project or (memory.get("project") and memory["project"] != project):
+            return None
         refs = memory.get("refs") or []
-        changes = mem.reference_updates(refs, project=project, labels=None, main_session=True)
+        ids = [r.get("id") for r in refs if isinstance(r, dict)]
+        visible = mem.reference_snapshot(ids, project=project, labels=None, main_session=True, strict=True)
+        # Legacy cards lack a digest. A sentinel permits checking a replacement
+        # chain, but must never manufacture an update for an unchanged record.
+        comparison = [dict(r, body_sha256=r.get("body_sha256") or "0" * 64)
+                      for r in refs if isinstance(r, dict)]
+        changes = mem.reference_updates(comparison, project=project, labels=None, main_session=True)
+        baselined = {r.get("id") for r in refs if isinstance(r, dict) and r.get("body_sha256")}
+        changes = [change for change in changes if change.get("to") or change.get("id") in baselined]
         annotations = {}
         for change, _line in mem.reference_change_lines(changes, titles_only=True):
             rid = change["id"]
             annotations[rid] = {"id": f"{rid} → {change['to']}" if "to" in change else rid,
                                 "kind": f"이후 {change['kind']}", "headline": change["headline"]}
-        if annotations:
-            return dict(memory, refs=[ref | annotations.get(ref.get("id"), {}) if isinstance(ref, dict) else ref
-                                      for ref in refs])
+        projected = []
+        for ref in refs:
+            if not isinstance(ref, dict):
+                continue
+            rid = ref.get("id")
+            annotation = annotations.get(rid)
+            if annotation and (ref.get("body_sha256") or annotation["kind"] == "이후 대체"):
+                projected.append(ref | annotation)
+            elif rid in visible:
+                projected.append(ref)
+        return dict(memory, refs=projected, more=memory.get("more", 0) if memory.get("project") == project else 0)
     except Exception:  # A card can still be delivered when memory is unavailable.
-        pass
-    return memory
+        return None
 
 
 def build_memory_injection(refs: dict, room: int) -> str:
@@ -2886,24 +2903,20 @@ def build_memory_injection(refs: dict, room: int) -> str:
              if isinstance(r, dict)]
     hidden = int(refs.get("more") or 0)
     path = f"전체 결과: {refs['result_path']}" if refs.get("result_path") else ""
-    fixed = [head] + tail + ([path] if path else [])
     room = max(0, room)
-    used = sum(len(x.encode("utf-8")) + 1 for x in fixed)
-    shown: list = []
-    for line in items:
-        size = len(line.encode("utf-8")) + 1
-        if used + size + (24 if len(shown) + 1 < len(items) or hidden else 0) > room:
-            break
-        shown.append(line)
-        used += size
-    omitted = len(items) - len(shown) + hidden
-    lines = [head] + shown + ([f"외 {omitted}건"] if omitted else []) + tail + ([path] if path else [])
-    return _cut_bytes("\n".join(lines), room)[0] if room else ""
+    for count in range(len(items), -1, -1):
+        omitted = len(items) - count + hidden
+        lines = [head] + items[:count] + ([f"외 {omitted}건"] if omitted else []) + tail + ([path] if path else [])
+        text = "\n".join(lines)
+        if len(text.encode("utf-8")) <= room:
+            return text
+    return _cut_bytes(text, room)[0] if room else ""
 
 
 def update_memory_refs(seat: Seat, *, batch: str, status: str, refs: list, more: int = 0, coverage: str = "",
                        detail: str = "", result_path: str = "", source_generation: Optional[int] = None,
-                       now: Optional[float] = None) -> Optional[dict]:
+                       now: Optional[float] = None, project: Optional[str] = None,
+                       project_from_card: bool = False) -> Optional[dict]:
     """Set the latest card's layer B ("참고할 기억") for a finished tidy batch; takes the seat lock.
 
     Only ``memory_refs`` changes: the card's body, author, time and generation stay, so layer A is
@@ -2921,9 +2934,18 @@ def update_memory_refs(seat: Seat, *, batch: str, status: str, refs: list, more:
         card = read_latest_card(seat)
         if not card:
             return None
+        if project_from_card:
+            project = None
+            with contextlib.suppress(Exception):
+                from tidy_decisions import load_mem
+                cwd = card.get("cwd")
+                if cwd and Path(cwd).is_dir():
+                    project = load_mem().project_key(Path(cwd))
         old = card.get("memory_refs") if isinstance(card.get("memory_refs"), dict) else {}
         new = {"batch": batch, "status": status, "refs": refs, "more": int(more), "coverage": coverage,
                "detail": detail, "result_path": result_path}
+        if project:
+            new["project"] = project
         # An unchanged batch presentation keeps its original comparison baseline and receipt.
         if (old and isinstance(old.get("refs"), list) and visible_refs(old["refs"]) == visible_refs(refs)
                 and all(old.get(k) == v for k, v in new.items() if k != "refs")):
@@ -4255,15 +4277,17 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             room = INJECTION_MAX_BYTES - used - 1  # reserve the CLI emitter's trailing newline
             memory_text = ""
             if memory_due:
-                if cwd and any(isinstance(ref, dict) and ref.get("body_sha256") for ref in memory.get("refs") or []):
-                    with contextlib.suppress(Exception):
-                        from tidy_decisions import load_mem
-                        if Path(cwd).is_dir():
-                            memory = annotate_memory_changes(memory, load_mem().project_key(Path(cwd)))
-                wanted = build_memory_injection(memory, MEMORY_REFS_BYTES + 600)
-                memory_text = build_memory_injection(
-                    memory, min(len(wanted.encode("utf-8")), room - CARD_MIN_WHEN_BUNDLED - 1) if card_due else room)
-                room -= len(memory_text.encode("utf-8")) + 1
+                projected = None
+                with contextlib.suppress(Exception):
+                    from tidy_decisions import load_mem
+                    if cwd and Path(cwd).is_dir():
+                        projected = annotate_memory_changes(memory, load_mem().project_key(Path(cwd)))
+                if projected is not None:
+                    memory = projected
+                    wanted = build_memory_injection(memory, MEMORY_REFS_BYTES + 600)
+                    memory_text = build_memory_injection(
+                        memory, min(len(wanted.encode("utf-8")), room - CARD_MIN_WHEN_BUNDLED - 1) if card_due else room)
+                    room -= len(memory_text.encode("utf-8")) + 1
             if resume_text:
                 parts.append(resume_text)
             if card_due:
@@ -4326,7 +4350,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                              "path": str(_consumed_path(card_seat)),
                              "generation": card["generation"],
                              "receipt": _receipt(harness, sid, epoch)})
-        if memory_due:
+        if memory_due and memory_text:
             receipts.append({"kind": "memory-consumed",
                              "path": str(_consumed_path(card_seat)),
                              "revision": memory["revision"],

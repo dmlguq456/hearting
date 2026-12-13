@@ -487,7 +487,8 @@ def _resume_memory_metadata(args, jobs, predecessor, metadata_block):
 
     block = wb.memory_changes_block(jobs, predecessor, attempt_id=getattr(args, "attempt_id", ""),
                                     labels=list(wb._work_style_labels(args)),
-                                    worktree=getattr(args, "worktree", None))
+                                    worktree=getattr(args, "worktree", None),
+                                    owner_field_only=bool(owner_predecessor(args)))
     if block:
         return metadata_block.rstrip("\n") + f"\n\n{block}\n"
     return metadata_block

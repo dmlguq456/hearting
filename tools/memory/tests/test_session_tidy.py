@@ -72,6 +72,17 @@ class TidyCase(unittest.TestCase):
         proof.start()
         self.addCleanup(proof.stop)
 
+    def seed_memory(self, *ids):
+        from test_tidy_apply import load_fresh_mem
+        with self.library():
+            mem = load_fresh_mem("mem_tidy_fixture")
+            with contextlib.closing(mem.get_con()) as con:
+                con.executemany("INSERT OR IGNORE INTO records(id,tier,scope,type,cwd_origin,body,headline) "
+                                "VALUES(?,'durable','project','preference',?,'body',?)",
+                                [(rid, mem.project_key(self.cwd), rid) for rid in ids])
+                con.commit()
+        return mem
+
     def cli(self, *args, pane=PANE, extra=None, input=None, cwd=None):
         env = dict(extra or {})
         if pane:
@@ -708,6 +719,7 @@ class CardConsumeTest(TidyCase):
             self.assertEqual(len(list((self.state / "consumed").glob("*.json"))), 1)
 
     def test_confirmed_successor_migrates_the_exact_legacy_pane_card_once(self):
+        self.seed_memory()
         predecessor, successor = "legacy-pane-predecessor", "confirmed-pane-successor"
         source = st.Seat("pane", st._digest("pane", PANE), pane=PANE, harness="claude")
         card = {"schema": st.SCHEMA, "seat": source.as_dict(),
@@ -1041,6 +1053,10 @@ class ProjectFallbackTest(TidyCase):
             self.assertEqual(self.hook(harness, "start", following, "--source", "clear", pane=None), "")
 
     def test_late_project_memory_revision_is_retried_after_failed_emit_once(self):
+        mem = self.seed_memory("mem-late")
+        patch = mock.patch.object(runner.td, "load_mem", return_value=mem)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.hook("claude", "start", "author-A", pane=None)
         self.card("author-A", "layer A", pane=None)
         self.confirmed_handover("claude", "author-A", "successor-C", pane=None)
@@ -1465,6 +1481,9 @@ class NativeSessionContinuityTest(unittest.TestCase):
         return card
 
     def test_payload_sid_keeps_legacy_card_generation_and_next_input_across_env_drift(self):
+        detached = mock.patch.object(runner, "start_detached", return_value=42199)
+        detached.start()
+        self.addCleanup(detached.stop)
         bindings, imports = self._binding_inputs()
         for patcher in imports:
             patcher.start()
@@ -1534,6 +1553,16 @@ class NativeSessionContinuityTest(unittest.TestCase):
         with self.iso.patched_environ(self.environment(None)):
             self.assertEqual(st.run_hook("codex", "prompt", self.A, cwd=str(self.cwd),
                                          env=os.environ, now=5002), "")
+            from test_tidy_apply import load_fresh_mem
+            mem = load_fresh_mem("mem_native_fixture")
+            with contextlib.closing(mem.get_con()) as con:
+                con.execute("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline) "
+                            "VALUES('memory-a','durable','project','preference',?,'body','result-a')",
+                            (mem.project_key(self.cwd),))
+                con.commit()
+            patch = mock.patch.object(runner.td, "load_mem", return_value=mem)
+            patch.start()
+            self.addCleanup(patch.stop)
             run_dir = self.iso.root / "runs" / "batch-a"
             run_dir.mkdir(parents=True)
             refs = ([{"id": "memory-a", "kind": "새", "headline": "result-a"}], 0)
@@ -1547,6 +1576,7 @@ class NativeSessionContinuityTest(unittest.TestCase):
             saved = st.read_latest_card(logical_a)
             self.assertEqual((saved["generation"], saved["memory_refs"]["revision"],
                               saved["memory_refs"]["source_generation"]), (1, 1, 1))
+            self.assertEqual(saved["memory_refs"]["project"], mem.project_key(self.cwd))
             result_a = st.run_hook("codex", "prompt", self.A, cwd=str(self.cwd),
                                    env=os.environ, now=5003)
             runner.notify(by_sid[self.A], "tidy-result-a")  # a consumed operation stays consumed
@@ -2847,6 +2877,13 @@ class OpenCodeCompactObservationTest(TidyCase):
 class MemoryLayerTest(TidyCase):
     """Card layer B ("참고할 기억"): its own revision and receipt, beside the unchanged layer A."""
 
+    def setUp(self):
+        super().setUp()
+        mem = self.seed_memory(*(f"mem-{i}" for i in range(8)))
+        patch = mock.patch.object(runner.td, "load_mem", return_value=mem)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_first_reply_guidance_survives_all_harnesses_budgets_and_late_memory(self):
         guidance = st.CARD_FIRST_REPLY_GUIDANCE
         for requirement in ("첫 답 맨 앞", "도구 호출 전에", "사용자의 언어", "하던 일 · 남은 일 · 다음 할 일",
@@ -3271,9 +3308,94 @@ class MemoryLayerTest(TidyCase):
         changed = [line for line in got.splitlines() if "[이후 " in line]
         self.assertEqual(changed, ["- a → b [이후 대체] 대체 제목", "- c [이후 갱신] " + "한글" * 50])
         self.assertLessEqual(sum(len(line.encode()) + 1 for line in changed), 512)
-        for rid in ("flagged-source", "other-source", "legacy"):
-            self.assertIn(f"- {rid} [관련] 이전 제목", got.splitlines())
+        self.assertIn("- legacy [관련] 이전 제목", got.splitlines())
+        for rid in ("flagged-source", "other-source"):
+            self.assertNotIn(f"- {rid} [관련] 이전 제목", got.splitlines())
         self.assertNotIn("hidden-", got)
+
+    def test_exact_byte_budget_keeps_the_final_reference(self):
+        refs = self.refs(n=1)
+        full = st.build_memory_injection(refs, 1800)
+        self.assertEqual(st.build_memory_injection(refs, len(full.encode())), full)
+        short = st.build_memory_injection(refs, len(full.encode()) - 1)
+        self.assertNotIn("- mem-0", short)
+        self.assertIn("외 1건", short)
+
+    def test_projected_refs_drop_ineligible_entries_and_legacy_counts(self):
+        from test_tidy_apply import load_fresh_mem
+        with self.library():
+            mem = load_fresh_mem("mem_projection_fixture")
+            project = mem.project_key(self.cwd)
+            with contextlib.closing(mem.get_con()) as con:
+                con.executemany("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline,injection_flag,expires) "
+                                "VALUES(?,'durable','project','preference',?,'body',?,?,?)", [
+                    ("flagged", project, "secret flagged", 1, None),
+                    ("expired", project, "secret expired", 0, "2000-01-01"),
+                    ("deleted", project, "secret deleted", 0, None),
+                ])
+                con.execute("DELETE FROM records WHERE id='deleted'")
+                con.executemany("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline) "
+                                "VALUES(?,'durable','project','preference',?,'body',?)", [
+                    ("old-visible", project, "old visible"), ("new-visible", project, "new visible")])
+                con.execute("UPDATE records SET status='superseded',superseded_by='new-visible' WHERE id='old-visible'")
+                con.commit()
+            rows = [{"id": rid, "kind": "새", "headline": rid} for rid in
+                    ("mem-0", "flagged", "expired", "deleted")]
+            card = {"project": project, "refs": rows, "more": 3}
+            projected = st.annotate_memory_changes(card, project)
+            self.assertEqual([r["id"] for r in projected["refs"]], ["mem-0"])
+            self.assertEqual(projected["more"], 3)
+            self.assertIsNone(st.annotate_memory_changes(card, "another-project"))
+            legacy = st.annotate_memory_changes({"refs": rows, "more": 3}, project)
+            self.assertEqual([r["id"] for r in legacy["refs"]], ["mem-0"])
+            self.assertEqual(legacy["more"], 0)
+            replacement = st.annotate_memory_changes({"refs": [{"id": "old-visible", "kind": "새",
+                                                                 "headline": "old visible"}]}, project)
+            self.assertEqual(replacement["refs"][0]["id"], "old-visible → new-visible")
+            self.assertEqual(replacement["refs"][0]["kind"], "이후 대체")
+            with mock.patch.object(mem, "DB", self.iso.root / "missing.db"), \
+                    mock.patch.object(runner.td, "load_mem", return_value=mem):
+                self.assertIsNone(st.annotate_memory_changes(card, project))
+
+    def test_foreign_successor_keeps_memory_receipt_for_same_project(self):
+        from test_tidy_apply import load_fresh_mem
+        other = self.iso.root / "other-project"
+        other.mkdir()
+        self.card("sid-A", "카드 본문")
+        with self.library():
+            mem = load_fresh_mem("mem_foreign_fixture")
+            project = mem.project_key(self.cwd)
+            self.update(**self.refs(n=1), project=project)
+        self.confirmed_handover("claude", "sid-A", "sid-foreign")
+        got = self.hook("claude", "start", "sid-foreign", "--source", "clear", cwd=other)
+        self.assertIn("카드 본문", got)
+        self.assertNotIn("[참고할 기억]", got)
+        self.assertNotIn("mem-0", got)
+        self.assertNotIn("기억 0 제목", got)
+        with self.library():
+            seat = st.resolve_seat("claude", str(self.cwd), sid="sid-A")
+            consumed = st.read_json(st._consumed_path(st.session_seat(seat, "claude", "sid-A"))) or {}
+            self.assertNotIn("memory_revision", consumed)
+        self.confirmed_handover("claude", "sid-A", "sid-home")
+        home = self.hook("claude", "start", "sid-home", "--source", "clear")
+        self.assertIn("- mem-0 [새] 기억 0 제목", home)
+
+    def test_unavailable_db_keeps_layer_b_pending(self):
+        self.card("sid-A", "카드 본문")
+        with self.library():
+            mem = runner.td.load_mem()
+            project = mem.project_key(self.cwd)
+            self.update(**self.refs(n=1), project=project)
+            self.confirmed_handover("claude", "sid-A", "sid-next")
+            with mock.patch.object(mem, "DB", self.iso.root / "missing.db"):
+                got = st.run_hook("claude", "start", "sid-next", source="clear", cwd=str(self.cwd))
+            self.assertIn("카드 본문", got)
+            self.assertNotIn("[참고할 기억]", got)
+            seat = st.resolve_seat("claude", str(self.cwd), sid="sid-A")
+            consumed = st.read_json(st._consumed_path(st.session_seat(seat, "claude", "sid-A"))) or {}
+            self.assertNotIn("memory_revision", consumed)
+            later = st.run_hook("claude", "prompt", "sid-next", cwd=str(self.cwd))
+            self.assertIn("- mem-0 [새] 기억 0 제목", later)
 
     def test_only_memory_refs_changes_and_the_same_batch_result_is_a_no_op(self):
         self.card("sid-A", "카드 본문")
