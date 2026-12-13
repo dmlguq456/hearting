@@ -1068,10 +1068,11 @@ keep their existing authority.
 
 A peer request's work state (`open`, `partial`, `final`, `rejected`,
 `cancelled`) is its own record (`peer-request-v1`); a delivery receipt does not
-change it, and a request closes only by a final or reject report or its
-requester's cancel. A revision or cancel that is still `pending` is dropped when it is
-superseded or cancelled; Codex's native queue takes a line at once and counts it as
-delivered, so a cancel after that goes as its own line (PG-59).
+change it. A final or reject report or a cancellation closes it. All harnesses
+use the inactivity rule in `core/OPERATIONS.md`. A revision or cancel that is
+still `pending` is dropped when superseded or cancelled. Codex's native queue
+takes a line at once and counts it as delivered, so a cancel after that goes
+as its own line (PG-59).
 
 Peer delivery records have separate `pending`, `queued`, and `received`
 meanings. Native transport acceptance records `queued`. Only the exact

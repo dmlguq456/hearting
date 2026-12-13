@@ -1182,11 +1182,131 @@ def prune(now=None, *, examine=64):
     return removed
 
 
+# One clock for open and partial requests, including those whose recipient retired.
+REASK_AFTER_SECONDS = 3 * 86400
+EXPIRE_AFTER_REASK_SECONDS = 2 * 86400
+
+
+def _peer_message_module():
+    """Load the hyphen-named courier the same way the harness does."""
+    import importlib.util
+    path = Path(__file__).resolve().parent / "peer-message.py"
+    existing = sys.modules.get("peer_message")
+    if existing is not None and Path(getattr(existing, "__file__", "")).resolve() == path.resolve():
+        return existing
+    spec = importlib.util.spec_from_file_location("peer_message", str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError("peer-message-unavailable")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _age_send(body, sender, recipient, refs=()):
+    """Send one plain peer message through the existing courier; return its ref or ""."""
+    peer_message = _peer_message_module()
+    import peer_obligations
+    _text, ref = peer_message.prepare_peer_message(
+        body, sender, recipient, defer=True, refs=list(refs))
+    row = peer_message._read_pending(ref)
+    if row is not None:
+        identity = {"server": row.get("server") or "default",
+                    "pane": (recipient or {}).get("pane_id") or "",
+                    "harness": (recipient or {}).get("harness") or "",
+                    "session_id": (recipient or {}).get("session_id") or ""}
+        target = ("%s:%s" % (identity["harness"], identity["session_id"])
+                  if identity["session_id"] else str(recipient.get("name") or ""))
+        peer_obligations.ObligationStore().create(
+            "message-" + ref, "message", identity,
+            {"ref": ref, "body_digest": row.get("body_sha256"), "target": target,
+             "from": row.get("from") or {}, "to": row.get("to") or {},
+             "refs": list(row.get("refs") or [])})
+        with contextlib.suppress(OSError, ValueError):
+            peer_obligations.ensure_normal_runner()
+    return ref
+
+
+def _age_notice(record, reason):
+    request_id = record["id"]
+    sender = current_requester(record)
+    from peer_request_cmd import _recipient_ended
+    if _recipient_ended(sender):
+        set_cancel_notice(request_id, "", skipped="no-receiver")
+        return
+    body = "요청 %s 만료: %s (%s)" % (request_id, clean(record.get("title"), _TITLE_LIMIT), reason)
+    try:
+        ref = _age_send(body, record["recipient"], sender)
+    except (OSError, ValueError):
+        ref = ""
+    if ref:
+        set_cancel_notice(request_id, ref)
+    else:
+        set_cancel_notice(request_id, "", failed="send-failed")
+
+
+def _age_pass(record, now):
+    """Settle sealed replies before claiming a reminder or cancelling under the same lock."""
+    if record is None or record["state"] not in _OPEN_STATES:
+        return None
+    request_id = record["id"]
+    with request_lock(request_id):
+        fresh = _settled_for_update(request_id)
+        if fresh["state"] not in _OPEN_STATES:
+            return None
+        # A missing seal is an unconfirmed reservation. An unreadable or just
+        # published one still needs settlement before the clock may act.
+        if any(_sealed(request_id, entry) is not False for entry in _sending(fresh)):
+            return None
+        reports, revisions = len(fresh["reports"]), len(fresh["revisions"])
+        reask = fresh.get("reask") if isinstance(fresh.get("reask"), dict) else None
+        waiting = reask and (reports, revisions) == (reask["reports"], reask["revisions"])
+        if waiting:
+            if (now - float(reask.get("at") or now) < EXPIRE_AFTER_REASK_SECONDS
+                    or fresh["updated"] != record["updated"]):
+                return None
+            reason = "만료: 되묻기 뒤에도 답 없음"
+            _cancel_locked(fresh, reason, now, deadline=True)
+        else:
+            updated = float(fresh.get("updated") or fresh.get("created") or now)
+            if now - updated < REASK_AFTER_SECONDS:
+                if reask:
+                    # Clearing a reminder is not activity. Keep the reply's timestamp.
+                    del fresh["reask"]
+                    _atomic_write(_record_path(request_id), fresh)
+                return None
+            claim = {"at": now, "reports": reports, "revisions": revisions}
+            fresh["reask"] = claim
+            _event(fresh, "reasked")
+        _store(fresh)
+    if waiting:
+        _age_notice(fresh, reason)
+        return "expired"
+    record = fresh
+    revision = current_revision(record)
+    line = render_line(record, "followup", revision=revision["n"] if revision else 1)
+    body = line + "\n\n3일 동안 답이 없어 한 번 되묻습니다. 계속 진행해 주세요."
+    refs = [ref_for(record["id"], revision["n"], "followup")] if revision else []
+    try:
+        ref = _age_send(body, current_requester(record), current_recipient(record), refs)
+    except (OSError, ValueError):
+        ref = ""
+    if ref:
+        with request_lock(record["id"]):
+            fresh = _load_for_update(record["id"])
+            if fresh.get("reask") == claim:
+                fresh["reask"]["ref"] = ref
+                _store(fresh)
+    return "reasked"
+
+
 def maintain(now=None):
-    """The runner's due pass: settle confirmations and discussion deadlines, then prune.
+    """Settle confirmations and discussion deadlines, age open requests, then prune.
     Also returns waiting route request ids to repair the runner's discovery hints."""
     now = time.time() if now is None else now
     settled = 0
+    reasked = 0
+    expired = 0
     reserved = []
     for request_id in sorted(_record_ids()):
         record = load(request_id)
@@ -1198,10 +1318,20 @@ def maintain(now=None):
             record = after or record
         if (pair := (record or {}).get("discussion_pair")) and "summary" not in pair:
             with contextlib.suppress(OSError, ValueError), discussion_lock(record):
-                settle_discussion(record, now=now)
+                records = settle_discussion(record, now=now)
+                record = next((item for item in records if item["id"] == request_id), record)
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            outcome = _age_pass(record, now)
+            if outcome == "reasked":
+                reasked += 1
+                record = load(request_id) or record
+            elif outcome == "expired":
+                expired += 1
+                record = load(request_id) or record
         if reserved_route(record, include_assigned=True):
             reserved.append(request_id)
-    return {"settled": settled, "pruned": len(prune(now)), "reserved": reserved}
+    return {"settled": settled, "pruned": len(prune(now)), "reserved": reserved,
+            "reasked": reasked, "expired": expired}
 
 
 def recipient_load(harness, sid):
