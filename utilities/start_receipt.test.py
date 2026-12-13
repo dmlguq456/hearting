@@ -55,7 +55,8 @@ class StartReceiptTest(unittest.TestCase):
                   'resume_command': 'hearting run capability-route start --route rt-test',
                   'correction_command': 'hearting run capability-route correct --attempt-id att-1',
                   'launches': [{'attempt_id': 'att-1', 'exit_code': 0, 'diagnostic': '',
-                                'receipt': 'status=start\n' + 'x=' + 'y' * 6000 + '\nregistered=1\n'}]}
+                                'receipt': 'status=start\nwrapper_start_slowest={"call": "bind", "elapsed_ms": 12}\n'
+                                           'owner_start_slowest=not-json\nx=' + 'y' * 6000 + '\nregistered=1\n'}]}
         printed = receipt.stdout_result(result)
         payload = json.dumps(printed, ensure_ascii=False)
         self.assertNotIn('receipt', printed['launches'][0])
@@ -65,6 +66,8 @@ class StartReceiptTest(unittest.TestCase):
             self.assertEqual(printed[key], result[key], key)
         self.assertEqual(printed['launches'][0]['attempt_id'], 'att-1')
         self.assertEqual(printed['launches'][0]['exit_code'], 0)
+        self.assertEqual(printed['launches'][0]['wrapper_start_slowest'], {'call': 'bind', 'elapsed_ms': 12})
+        self.assertEqual(printed['launches'][0]['owner_start_slowest'], 'not-json')
         # The in-process result keeps its full receipt for its own readers.
         self.assertIn('registered=1', result['launches'][0]['receipt'])
         self.assertEqual(receipt.stdout_result({'state': 'running'}), {'state': 'running'})

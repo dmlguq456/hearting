@@ -178,7 +178,18 @@ class PublicStartTimingTest(unittest.TestCase):
             self.assertEqual(ROUTE.main(), 0)
         result = json.loads(out.getvalue().splitlines()[0])
         saved = json.loads(Path(result["receipt_file"]).read_text())["receipt"]
-        self.assertEqual(saved["launches"], result["launches"])
+        # The printed launches are exactly the saved ones without the receipt
+        # text, plus its slowest-call lines kept as small fields when present.
+        expected = {key: value for key, value in saved["launches"][0].items() if key != "receipt"}
+        for line in saved["launches"][0]["receipt"].splitlines():
+            for key in ("wrapper_start_slowest", "owner_start_slowest"):
+                if line.startswith(key + "="):
+                    raw = line[len(key) + 1:].strip()
+                    try:
+                        expected[key] = json.loads(raw)
+                    except ValueError:
+                        expected[key] = raw
+        self.assertEqual(result["launches"], [expected])
         self.assertEqual(len(saved["launches"]), 1)
         return saved, saved["launches"][0]
 

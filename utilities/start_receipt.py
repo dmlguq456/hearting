@@ -84,15 +84,35 @@ def stdout_result(result):
     consumers read the top-level directive fields (state, parent_next,
     resume_command, correction_command, receipt_file, ...) and stop there.
     In-process callers keep the full result; only this printed copy is slimmed,
-    so the session transcript does not carry the receipt twice."""
+    so the session transcript does not carry the receipt twice. The receipt's
+    two slowest-call lines stay, as small same-named fields, so a slow start's
+    cause remains visible on screen."""
     if not isinstance(result, dict):
         return result
     launches = result.get("launches")
     if not isinstance(launches, list):
         return result
     slim = dict(result)
-    slim["launches"] = [{key: value for key, value in launch.items() if key != "receipt"}
-                        if isinstance(launch, dict) else launch for launch in launches]
+    launches_out = []
+    for launch in launches:
+        if not isinstance(launch, dict):
+            launches_out.append(launch)
+            continue
+        slim_launch = {key: value for key, value in launch.items() if key != "receipt"}
+        # The two slowest-call lines are the receipt's diagnostic payload
+        # supervisors actually read on screen; keep just those values.
+        receipt_text = launch.get("receipt")
+        if isinstance(receipt_text, str):
+            for line in receipt_text.splitlines():
+                for key in ("wrapper_start_slowest", "owner_start_slowest"):
+                    if line.startswith(key + "="):
+                        raw = line[len(key) + 1:].strip()
+                        try:
+                            slim_launch[key] = json.loads(raw)
+                        except ValueError:
+                            slim_launch[key] = raw
+        launches_out.append(slim_launch)
+    slim["launches"] = launches_out
     return slim
 
 
