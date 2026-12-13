@@ -1391,8 +1391,25 @@ def scan_process_table() -> ProcessTableScan:
     )
 
 
+class _LazyProcessTableScan:
+    """A `ProcessTableScan` walked on first use, for a scope that may observe nothing.
+
+    An observe-only pass that has no attempt to read (an idle runner pass) must not
+    walk every ``/proc`` entry just for having opened the scope."""
+
+    def __init__(self):
+        self._scan = None
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if self._scan is None:
+            self._scan = scan_process_table()
+        return getattr(self._scan, name)
+
+
 @contextmanager
-def process_table_scan_scope(*, fresh=False):
+def process_table_scan_scope(*, fresh=False, lazy=False):
     """Observe-only batch path: one ``/proc`` walk for observations in one scope.
 
     `attempt_tagged_descendants` and `process_group_observation` are single-shot
@@ -1405,13 +1422,14 @@ def process_table_scan_scope(*, fresh=False):
     observe-only passes may hold this scope: a caller that waits for a process
     to disappear must stay outside it, which every existing quiescence caller
     does. A nested scope joins the enclosing pass unless it asks for a fresh
-    observation between cleanup effects.
+    observation between cleanup effects. ``lazy`` takes the walk on the first
+    observation instead of on entry, so a pass that observes nothing walks nothing.
     """
 
     if not fresh and _PROCESS_TABLE_SCAN.get() is not None:
         yield
         return
-    token = _PROCESS_TABLE_SCAN.set(scan_process_table())
+    token = _PROCESS_TABLE_SCAN.set(_LazyProcessTableScan() if lazy else scan_process_table())
     try:
         yield
     finally:
