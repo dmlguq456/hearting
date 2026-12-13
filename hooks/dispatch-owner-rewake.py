@@ -1503,23 +1503,26 @@ def emit_receipt(state: str, message: str, *, block: bool | None = None) -> int:
     attention -- now exits 2 with the receipt on stderr; the structured
     stdout payload is kept for success and non-blocking attention so a
     transcript reader sees the same notice as before. Non-terminal bridge
-    states (timeout, bridge-error) keep exit 0: there is nothing to wake for.
+    states (timeout, bridge-error) keep exit 0 and print nothing: there is
+    nothing to wake for, and exit-0 output is still delivered as context on
+    the next turn, so printing it taxed every ordinary Bash call in the
+    parent session (measured 238 such payloads in one supervisor transcript).
     """
 
     if block is None:
         block = state != "success"
     if state == "success" or not block:
-        payload = {"systemMessage": message}
-        if state == "success":
-            payload["terminalSequence"] = SUCCESS_NOTIFICATION
-        print(
-            json.dumps(
-                payload,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-        )
         if state in TERMINAL_STATES:
+            payload = {"systemMessage": message}
+            if state == "success":
+                payload["terminalSequence"] = SUCCESS_NOTIFICATION
+            print(
+                json.dumps(
+                    payload,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
             print(message, file=sys.stderr)
             return 2
         return 0

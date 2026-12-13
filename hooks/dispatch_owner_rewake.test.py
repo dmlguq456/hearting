@@ -1008,6 +1008,11 @@ class DispatchOwnerRewakeTest(unittest.TestCase):
                 self.assertEqual(
                     rc, 0, f"non-terminal state {state!r} must exit 0 on the real call path"
                 )
+                # Nothing to wake for, nothing to print: exit-0 output is
+                # delivered as context on the next turn, so a non-terminal
+                # payload taxed every ordinary Bash call in the parent.
+                self.assertEqual(stdout.getvalue(), "", state)
+                self.assertEqual(stderr.getvalue(), "", state)
 
     def test_promoted_success_and_attention_both_exit_two_to_wake(
         self,
@@ -2651,15 +2656,18 @@ class CarrierOneClaimGateTest(unittest.TestCase):
         # it. Regression guard for the claim-gate addition itself.
         #
         # A still-open owner is no longer announced as `attention` by a stale
-        # `ready` readout; the wait lapses at its deadline and the typed
-        # timeout notice goes out ungated, with the arm left re-armable.
+        # `ready` readout; the wait lapses at its deadline ungated, with the
+        # arm left re-armable. The lapse prints nothing: a non-terminal
+        # payload costs context on every later turn while waking nobody, and
+        # the lapsed arm (re-armed by the next Bash call) is the record.
         self._open_row()
         with mock.patch.dict(os.environ, {"AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS": "1",
                                           "AGENT_CLAUDE_REWAKE_MAX_SECONDS": "1"}), \
              mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY):
             code, stdout, stderr = self._run_main()
         self.assertEqual(code, 0)
-        self.assertIn("state=timeout", stdout)
+        self.assertEqual(stdout, "")
+        self.assertEqual(stderr, "")
         self.assertEqual(rewake._read_arm(rewake.arm_path(self.jobs, "att-owner-1"))["state"], "lapsed")
 
 
