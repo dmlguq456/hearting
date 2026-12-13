@@ -349,6 +349,96 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
             settings = self._read_user_settings(claude_home)
             self.assertIs(settings["autoMemoryEnabled"], False)
 
+    def test_stale_shaped_hooks_with_gone_files_are_dropped_with_backup(self):
+        # A fresh install over old settings has no recorded previous state, so
+        # the previous-release retirement cannot see these registrations.
+        with tempfile.TemporaryDirectory() as tmp:
+            active_root, claude_home = self._fixture(tmp)
+            user_hooks = {
+                "Stop": [{"matcher": "startup", "hooks": [{
+                    "type": "command",
+                    "command": 'sh "/old/hearting/hooks/run-hook.sh" exec retired-thing.py --harness claude',
+                }]}],
+                "PreToolUse": [{"matcher": "*", "hooks": [{
+                    "type": "command",
+                    "command": 'sh "/old/hearting/hooks/run-hook.sh" python3 retired-script.py',
+                }, {
+                    "type": "command",
+                    "command": 'sh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/run-hook.sh" python3 retired-script.py',
+                }, {
+                    "type": "command",
+                    "command": 'bash "$HOME/.claude/hooks/my-own.sh"',
+                }, {
+                    "type": "command",
+                    "command": 'bash "$HOME/my-own.sh"',
+                }]}],
+            }
+            settings = {"hooks": user_hooks, "statusLine": STATUS_LINE,
+                        "autoMemoryEnabled": False}
+            self._write_user_settings(claude_home, settings)
+            original_bytes = (claude_home / "settings.json").read_bytes()
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}):
+                result = runtime_activation._merge_claude_settings(active_root, None)
+            merged = self._read_user_settings(claude_home)
+            # Both checkout-root registrations are gone; the current-location
+            # registration (governed by the retired-name retirement) and the
+            # user's own hooks stay.
+            self.assertNotIn("Stop", merged["hooks"])
+            kept = merged["hooks"]["PreToolUse"][0]["hooks"]
+            self.assertEqual([hook["command"] for hook in kept],
+                             ['sh "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/run-hook.sh" python3 retired-script.py',
+                              'bash "$HOME/.claude/hooks/my-own.sh"', 'bash "$HOME/my-own.sh"'])
+            self.assertEqual(sorted(result["stale_hooks_removed"]),
+                             ["PreToolUse", "Stop"])
+            self.assertTrue(any("stale hearting hook registrations" in line
+                                for line in result["report_lines"]), result["report_lines"])
+            backup = claude_home / "settings.json.pre-hearting-stale-hooks"
+            self.assertEqual(backup.read_bytes(), original_bytes)
+
+    def test_an_old_root_spelling_of_a_current_hook_is_respelled_not_duplicated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active_root, claude_home = self._fixture(tmp)
+            source_path = active_root / "adapters/claude/settings.json"
+            source_command = 'python3 "$HOME/.claude/hooks/projection.py"'
+            source_path.write_text(json.dumps({
+                "autoMemoryEnabled": False,
+                "statusLine": STATUS_LINE,
+                "hooks": {"UserPromptSubmit": [{"matcher": "*", "hooks": [
+                    {"type": "command", "command": source_command}]}]},
+            }), encoding="utf-8")
+            self._write_user_settings(claude_home, {
+                "hooks": {"UserPromptSubmit": [{"matcher": "*", "hooks": [{
+                    "type": "command",
+                    "command": 'python3 "/old/hearting/hooks/projection.py"',
+                    "timeout": 123,
+                }]}]},
+                "statusLine": STATUS_LINE, "autoMemoryEnabled": False})
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}):
+                runtime_activation._merge_claude_settings(active_root, None)
+            groups = self._read_user_settings(claude_home)["hooks"]["UserPromptSubmit"]
+            self.assertEqual(groups, [{"matcher": "*", "hooks": [{
+                "type": "command", "command": source_command, "timeout": 123}]}])
+
+    def test_health_names_a_stale_shaped_hook_under_another_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active_root, claude_home = self._fixture(tmp)
+            old_root = Path(tmp) / "hearting-old"
+            (old_root / "hooks").mkdir(parents=True)
+            (old_root / "harness-manifest.json").write_text("{}\n", encoding="utf-8")
+            (old_root / "hooks" / "run-hook.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            self._write_user_settings(claude_home, {
+                "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{
+                    "type": "command",
+                    "command": f'sh "{old_root}/hooks/run-hook.sh" exec retired-thing.py',
+                }]}]},
+                "statusLine": STATUS_LINE, "autoMemoryEnabled": False})
+            statusline = claude_home / "statusline.sh"
+            statusline.write_text("#!/bin/sh\n", encoding="utf-8")
+            statusline.chmod(0o755)
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}):
+                _missing, conflicts = runtime_activation._claude_settings_health(active_root)
+            self.assertIn("hooks.SessionStart", conflicts)
+
     def test_health_reports_missing_and_conflicting_auto_memory(self):
         with tempfile.TemporaryDirectory() as tmp:
             active_root, claude_home = self._fixture(tmp, auto_memory=False)

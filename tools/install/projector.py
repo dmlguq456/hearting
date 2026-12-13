@@ -279,12 +279,40 @@ def claude_installer_owned_names():
     return set(_CLAUDE_SYMLINK_NAMES)
 
 
-def native_harness_target(runtime: str, candidate: Path) -> bool:
-    """Recognize only a canonical harness projection, never a path substring."""
+_NATIVE_HARNESS_PREFIXES = {
+    "codex": (
+        ("adapters", "codex", "skills"),
+        ("adapters", "codex", "agents"),
+        ("adapters", "codex", "modes"),
+        ("codex_setting", "codex-skills"),
+        ("codex_setting", "codex-agents"),
+        ("codex_setting", "codex-modes"),
+    ),
+    "claude": (
+        ("adapters", "claude", "skills"),
+        ("adapters", "claude", "agents"),
+        ("adapters", "claude", "agent-modes"),
+        ("claude_setting", "skills"),
+        ("claude_setting", "agents"),
+    ),
+    "opencode": (
+        ("adapters", "opencode", "skills"),
+        ("adapters", "opencode", "agents"),
+        ("adapters", "opencode", "commands"),
+        ("adapters", "opencode", "plugins"),
+        ("opencode_setting", "opencode-skills"),
+        ("opencode_setting", "opencode-agents"),
+        ("opencode_setting", "opencode-commands"),
+    ),
+}
+
+
+def native_harness_root(runtime: str, candidate: Path) -> Path | None:
+    """The harness root a candidate resolves into, when it is a canonical projection."""
     try:
         target = candidate.resolve(strict=False)
     except RuntimeError:
-        return False
+        return None
     for root in (target, *target.parents):
         if not (root / "harness-manifest.json").is_file():
             continue
@@ -292,32 +320,15 @@ def native_harness_target(runtime: str, candidate: Path) -> bool:
             relative = target.relative_to(root).parts
         except ValueError:
             continue
-        allowed = {
-            "codex": (
-                ("adapters", "codex", "skills"),
-                ("adapters", "codex", "agents"),
-                ("adapters", "codex", "modes"),
-                ("codex_setting", "codex-skills"),
-                ("codex_setting", "codex-agents"),
-                ("codex_setting", "codex-modes"),
-            ),
-            "claude": (
-                ("adapters", "claude", "skills"),
-                ("adapters", "claude", "agents"),
-                ("adapters", "claude", "agent-modes"),
-                ("claude_setting", "skills"),
-                ("claude_setting", "agents"),
-            ),
-            "opencode": (
-                ("adapters", "opencode", "skills"),
-                ("adapters", "opencode", "agents"),
-                ("adapters", "opencode", "commands"),
-                ("adapters", "opencode", "plugins"),
-            ),
-        }[runtime]
-        if any(relative[: len(prefix)] == prefix for prefix in allowed):
-            return True
-    return False
+        if any(relative[: len(prefix)] == prefix
+               for prefix in _NATIVE_HARNESS_PREFIXES[runtime]):
+            return root
+    return None
+
+
+def native_harness_target(runtime: str, candidate: Path) -> bool:
+    """Recognize only a canonical harness projection, never a path substring."""
+    return native_harness_root(runtime, candidate) is not None
 
 
 def native_leaf_preservation(runtime: str, source: Path, dest: Path) -> str | None:

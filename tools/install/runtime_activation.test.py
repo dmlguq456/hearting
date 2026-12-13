@@ -3944,6 +3944,60 @@ class NativeAgentRenderTest(unittest.TestCase):
                 # destructive-ok: reason=the user removes the kept link before the next runtime; boundary=one agent leaf this test created in its private runtime home
                 links["relinked"].unlink()
 
+    def test_stale_opencode_links_in_singular_trees_are_named_and_recorded_ones_removed(self):
+        # An older installer's OpenCode links sit in the singular agent/ and
+        # command/ trees the discovery patterns used to miss, so status read
+        # fresh over them. They are named now; the recorded one is removed by
+        # refresh even after its root is gone, unrecorded ones stay (named)
+        # until uninstall, and the user's own link is never touched.
+        activation.activate("opencode", "linked", str(REPO_ROOT))
+        home = self.home("opencode")
+        old_source = self.root / "older-release"
+        targets = {}
+        for rel in ("adapters/opencode/agents/stale-one.md",
+                    "adapters/opencode/commands/stale-cmd.md",
+                    "adapters/opencode/agents/recorded-one.md"):
+            target = old_source / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"old {target.name}\n", encoding="utf-8")
+            targets[target.name] = target
+        (old_source / "harness-manifest.json").write_text("{}\n", encoding="utf-8")
+
+        def plant(relative, target):
+            dest = home / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.symlink_to(target)
+            return dest
+
+        stale_agent = plant("agent/stale-one.md", targets["stale-one.md"])
+        stale_command = plant("command/stale-cmd.md", targets["stale-cmd.md"])
+        recorded = plant("agent/recorded-one.md", targets["recorded-one.md"])
+        mine_file = self.root / "mine.md"
+        mine_file.write_text("mine\n", encoding="utf-8")
+        mine = plant("agent/mine.md", mine_file)
+        state = activation._load_json(activation._state_path("opencode"))
+        state["owned_paths"].append(activation._entry(
+            targets["recorded-one.md"], recorded, "agent"))
+        activation._atomic_json(activation._state_path("opencode"), state)
+        shutil.rmtree(old_source)
+
+        status = activation.status("opencode")
+        self.assertEqual(status["freshness"], "duplicate", status)
+        self.assertIn("unmanaged-extra:agent/stale-one.md", status["duplicate_sources"])
+        self.assertIn("unmanaged-extra:command/stale-cmd.md", status["duplicate_sources"])
+        self.assertNotIn("unmanaged-extra:agent/mine.md", status["duplicate_sources"])
+        self.assertIn("agent/stale-one.md", status["next_action"], status["next_action"])
+
+        activation.refresh("opencode")
+        self.assertFalse(recorded.exists() or recorded.is_symlink(), recorded)
+        self.assertTrue(stale_agent.is_symlink(), stale_agent)
+        self.assertTrue(stale_command.is_symlink(), stale_command)
+        self.assertEqual(Path(os.readlink(mine)), mine_file)
+        # destructive-ok: reason=the user removes the fixture's own planted leaves; boundary=three agent leaves this test created in its private runtime home
+        for leaf in (stale_agent, stale_command, mine):
+            leaf.unlink()
+        activation.deactivate("opencode")
+
     def test_a_link_no_activation_recorded_alone_is_named(self):
         old_source = self.root / "older-release"
         target = old_source / "adapters/codex/agents/handmade.toml"
