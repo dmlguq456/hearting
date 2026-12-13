@@ -1145,6 +1145,18 @@ class SelectionPinContinuationTest(PinnedPlanFixture):
         self.assertEqual(set(self.pin_values(self.printed(leg))),
                          {"owner=codex", "worker=claude:sonnet@high", "frame=claude"})
 
+    def test_review_pin_change_is_inherited_by_the_next_leg(self):
+        import route_authority as AUTH
+        leg = self.leg_route()
+        AUTH.record_pin_change(leg, target="review", pin={"harness": "codex", "model": None, "effort": None},
+                               by={"harness": "claude", "session_id": "parent"},
+                               source="fixture", tuples=[], candidates=[])
+        argv = self.printed(leg)
+        self.assertIn("review=codex", self.pin_values(argv))
+        successor = self.run_compose(argv)
+        self.assertEqual(successor["selection_pins"]["review"]["harness"], "codex")
+        self.assertEqual(successor["selection_pins"]["worker"]["harness"], "claude")
+
     def test_the_printed_command_carries_every_pin_the_leg_was_sealed_with(self):
         leg0 = self.leg_route()
         self.assertEqual(leg0["selection_pins"], self.route["selection_pins"])

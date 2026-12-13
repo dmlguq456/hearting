@@ -555,11 +555,14 @@ class CellTexts(Cell):
             self.assertTrue(tuples and candidates)           # both: the owner's candidates, the review's tuples
             tuples, candidates = COMPOSE._pin_change_probe(route, "/jobs.log", "worker", "claude", "claude")
             self.assertTrue(tuples and not candidates)       # the review's tuples alone
+            tuples, candidates = COMPOSE._pin_change_probe(route, "/jobs.log", "review", "claude", "claude")
+            self.assertTrue(tuples and not candidates)
             quick = self.compose(shape="solo", slug="pin-quick")
             self.assertEqual(COMPOSE._pin_change_probe(quick, "/jobs.log", "worker", "claude", "claude"), ([], []))
+            self.assertEqual(COMPOSE._pin_change_probe(quick, "/jobs.log", "review", "claude", "claude"), ([], []))
             tuples, candidates = COMPOSE._pin_change_probe(quick, "/jobs.log", "owner", "codex", "claude")
             self.assertEqual((tuples, bool(candidates)), ([], True))
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
 
 
 # These subclasses reuse the parent's fixture for their own tests and override none of its

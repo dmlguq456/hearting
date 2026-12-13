@@ -1496,10 +1496,10 @@ def review_owner_authority(route, jobs, author_attempt_id) -> None:
 # 2. On which harness
 # ---------------------------------------------------------------------------
 
-# `compose --pin owner|frame|worker=<harness>[:<model>[:<effort>]]` seals one
+# `compose --pin owner|frame|worker|review=<harness>[:<model>[:<effort>]]` seals one
 # pin per target in the route; every launch, resume, replacement and stage
 # fallback reads it from the route file the launch is bound to.
-PIN_TARGETS = ("owner", "frame", "worker")
+PIN_TARGETS = ("owner", "frame", "worker", "review")
 
 
 def harness_admitted(route, harness, *, node=None) -> bool:
@@ -1525,16 +1525,38 @@ def selection_pin_rows(route) -> dict:
 
 
 def pin_target(worker_type: str | None) -> str:
-    return "frame" if worker_type == "frame" else "owner" if worker_type == "owner" else "worker"
+    return worker_type if worker_type in ("frame", "owner", "review") else "worker"
+
+
+def node_pin_worker_type(node: dict | None) -> str:
+    """The topology's review-worker identity, including a unit's sealed worker type."""
+    if isinstance(node, dict) and (node.get("worker_type") == "review" or node.get("kind") == "review-worker"):
+        return "review"
+    return "stage"
+
+
+def selection_pin_from_rows(pins, *, worker_type: str | None) -> dict | None:
+    """Select the pin for this identity; review falls back to the worker pin."""
+    if not isinstance(pins, dict):
+        return None
+    target = pin_target(worker_type)
+    pin = pins.get(target)
+    if not isinstance(pin, dict) and target == "review":
+        pin = pins.get("worker")
+    return pin if isinstance(pin, dict) else None
+
+
+def selection_pin(route, *, worker_type: str | None) -> dict | None:
+    pins = route_in_force(route).get("selection_pins") if isinstance(route, dict) else None
+    return selection_pin_from_rows(pins, worker_type=worker_type)
 
 
 def sealed_pin_harness(route, *, worker_type: str | None) -> str | None:
     """The harness pinned for the launch's pin target, or None: the sealed pin,
     or the route parent's later recorded change (`route_in_force`)."""
 
-    pins = route_in_force(route).get("selection_pins") if isinstance(route, dict) else None
-    pin = pins.get(pin_target(worker_type)) if isinstance(pins, dict) else None
-    return (pin.get("harness") or None) if isinstance(pin, dict) else None
+    pin = selection_pin(route, worker_type=worker_type)
+    return (pin.get("harness") or None) if pin else None
 
 
 def depth1_supported_harnesses(route, *, worker_type: str | None) -> set[str]:
@@ -1562,13 +1584,13 @@ def depth1_supported_harnesses(route, *, worker_type: str | None) -> set[str]:
 
 
 # A sealed route never changes; its parent may later move one of its pins
-# (`capability-route.py start --route <file> --pin owner|frame|worker=<harness>[:<model>[@<effort>]]`).
+# (`capability-route.py start --route <file> --pin owner|frame|worker|review=<harness>[:<model>[@<effort>]]`).
 # Each change is one append-only row beside the route: the new pin, the pin it replaced, who
 # changed it and when, what the runtime knew about where the instruction came from, and the
 # checked launch tuples the runtime probed for the new pin at that moment. Launch decisions
 # read the sealed route through `route_in_force`, after its hash is verified; an attempt that
 # already launched keeps what it launched with.
-PIN_CHANGE_TARGETS = ("owner", "frame", "worker")
+PIN_CHANGE_TARGETS = PIN_TARGETS
 PIN_CHANGE_SCHEMA = 1
 
 

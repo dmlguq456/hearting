@@ -3214,9 +3214,11 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
                 # Only the turn's stop and the step's reason go before the step's own instruction: whether
                 # the continuation launched is not settled here, so nothing is promised about it.
                 # No other harness was free to take a refused review, or the route pins the refused one.
+                pin_target = ("review" if source.get("worker_type") == "review"
+                              and "review" in route_authority.selection_pin_rows(route) else "worker")
                 elsewhere = step["reason"] == PROVIDER_REFUSAL_NO_ALTERNATIVE and (
                     f"{SAME_PROVIDER_REFUSAL} To run it on another harness, run resume_command with "
-                    "`--pin worker=<harness>`.")
+                    f"`--pin {pin_target}=<harness>`.")
                 return {**result, "state": "needs-attention", "reason": step["reason"],
                         "result": outcome, "replacement_attention": [step],
                         "parent_next": "inspect-receipt", "parent_next_command": "",
@@ -3497,25 +3499,25 @@ def _planned_leg_started(route, path, jobs):
                for status, meta in _rows(jobs).values())
 
 
-def _inherited_worker_pin(route):
+def _inherited_worker_pin(route, target="worker"):
     """The leg's worker pin is still the one it inherited: sealed, or last recorded by its plan."""
-    own = [row for row in route_authority.pin_changes(route) if row["target"] == "worker"]
+    own = [row for row in route_authority.pin_changes(route) if row["target"] == target]
     return not own or own[-1].get("source") == "approved-plan"
 
 
-def _refresh_planned_worker_pin(route, path, jobs, pin, module):
+def _refresh_planned_worker_pin(route, path, jobs, pin, module, target="worker"):
     """Until its owner starts, a prepared leg follows a changed pin of the leg or frame before
     it; a pin given to the leg itself stays."""
-    if (not pin or pin == route_authority.selection_pin_rows(route).get("worker")
-            or not _inherited_worker_pin(route) or _planned_leg_started(route, path, jobs)):
+    if (not pin or pin == route_authority.selection_pin_rows(route).get(target)
+            or not _inherited_worker_pin(route, target) or _planned_leg_started(route, path, jobs)):
         return
     harness, session = route_authority.caller_identity()
-    tuples, candidates = module._pin_change_probe(route, jobs, "worker", pin["harness"], harness)
+    tuples, candidates = module._pin_change_probe(route, jobs, target, pin["harness"], harness)
     from dispatch_wrapper_common import jobs_lock
     with jobs_lock(Path(jobs)):
-        if _inherited_worker_pin(route) and not _planned_leg_started(route, path, jobs):
+        if _inherited_worker_pin(route, target) and not _planned_leg_started(route, path, jobs):
             route_authority.record_pin_change(
-                route, target="worker", pin=pin, by={"harness": harness, "session_id": session},
+                route, target=target, pin=pin, by={"harness": harness, "session_id": session},
                 source="approved-plan", tuples=tuples, candidates=candidates)
 
 
@@ -3546,6 +3548,7 @@ def _plan_leg(route, jobs, index):
                 leg_path = root / row["route_file"]
                 leg_route = module.verify_route(json.loads(leg_path.read_text(encoding="utf-8")))
                 _refresh_planned_worker_pin(leg_route, leg_path, jobs, pins.get("worker"), module)
+                _refresh_planned_worker_pin(leg_route, leg_path, jobs, pins.get("review"), module, target="review")
                 return leg_route, leg_path
         cycle = RP.completed_cycle(route)
         if cycle is None:

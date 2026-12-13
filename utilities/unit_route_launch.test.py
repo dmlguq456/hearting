@@ -224,6 +224,17 @@ class UnitStartTest(UnitLegBase):
 
 
 class UnitVerificationStartTest(UnitLegBase):
+    def test_review_unit_uses_review_pin_at_launch_selection(self):
+        import route_authority as authority
+        pins = {"worker": {"harness": "claude", "model": None, "effort": None},
+                "review": {"harness": "codex", "model": None, "effort": None}}
+        route, _ = self.unit_route(selection_pins=pins)
+        node = route["nodes"][0]
+        self.assertEqual(node["worker_type"], "review")
+        self.assertEqual(authority.pinned_launch_harness(route, worker_type=node["worker_type"],
+                                                       requested="claude", available=lambda _: True),
+                         ("codex", "claude"))
+
     def test_registered_verification_units_keep_general_network_off(self):
         from codex_permission_profile import code_stage_profile_config
         from dispatch_contract_base import codex_owner_network_posture

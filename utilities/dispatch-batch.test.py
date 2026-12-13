@@ -3346,6 +3346,17 @@ class DispatchBatchTest(unittest.TestCase):
                 rows,_,_=self._assign_gated(route)
             self.assertEqual({row[1] for row in rows},{"codex"})
 
+    def test_review_pin_places_review_separately_from_worker(self):
+        route = self._pinned_balanced_route(pin="claude")
+        route["selection_pins"]["review"] = {"harness": "codex"}
+        route["nodes"][0]["kind"] = "pipeline-stage"
+        route["nodes"][1]["kind"] = "review-worker"
+        rows, _, _ = self._assign_gated(route)
+        self.assertEqual([row[1] for row in rows], ["claude", "codex"])
+        del route["selection_pins"]["review"]
+        rows, _, _ = self._assign_gated(route)
+        self.assertEqual([row[1] for row in rows], ["claude", "claude"])
+
     def test_a_sealed_worker_pin_is_placed_even_when_the_usage_gate_would_skip_it(self):
         # claude has 5% headroom (gated, not at a limit). With `--pin worker=claude` it still takes
         # every leg; without the pin, or with a pin for another target, today's placement avoids it.

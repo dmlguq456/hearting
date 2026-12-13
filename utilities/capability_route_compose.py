@@ -1115,7 +1115,8 @@ def _pin_change_probe(route, jobs, target, harness, caller):
     quick = ROUTE_FORM.serial_attempt_route(route) or route.get("registered_headless_candidates") is not None
     stages = ROUTE_FORM.starts_depth2_nodes(route)   # B: the owner starts depth-2 nodes
     rows = [row for row in (view.get("dispatch_evidence") or {}).get("tuples") or [] if isinstance(row, dict)]
-    if quick and not stages and target == "worker":
+    if quick and not stages and (target == "worker" or
+                                 (target == "review" and route.get("capability") != "unit")):
         return [], []
     if target == "owner" or (quick and not stages):
         children = sorted({row.get("child_harness") for row in rows if row.get("child_harness")}) \
@@ -1128,7 +1129,7 @@ def _pin_change_probe(route, jobs, target, harness, caller):
                  and (any(row.get("status") == "supported" and row.get("launch_authority") == "conductor"
                           for row in tuples) if stages or not quick else True))
     else:
-        if target == "worker":
+        if target in ("worker", "review"):
             owner = ((view.get("selection_pins") or {}).get("owner") or {}).get("harness")
             parents = [owner] if owner else sorted({row.get("parent_harness") for row in rows
                                                     if row.get("launch_authority") == "conductor"
@@ -1150,7 +1151,7 @@ def _pin_change_probe(route, jobs, target, harness, caller):
 
 
 def _change_pins(route, jobs, values):
-    """`start --pin owner|frame|worker=<harness>[:<model>[@<effort>]]`: the route's parent moves
+    """`start --pin owner|frame|worker|review=<harness>[:<model>[@<effort>]]`: the route's parent moves
     pins of a sealed route.
 
     Each pin's checked launch tuples are probed now (`_pin_change_probe`), all of them before
@@ -1305,13 +1306,14 @@ def _apply_selection_pins(route, pins):
         "contract_version": SELECTION_PIN_CONTRACT_VERSION,
         **{target: dict(pins[target]) for target in SELECTION_PIN_TARGETS if target in pins},
     }
-    worker = pins.get("worker")
-    if worker is None:
-        return
-    harness = worker["harness"]
     for node in route.get("nodes", []):
         if node.get("dispatch_depth") != 2:
             continue
+        worker = ROUTE_AUTHORITY.selection_pin_from_rows(
+            pins, worker_type=ROUTE_AUTHORITY.node_pin_worker_type(node))
+        if worker is None:
+            continue
+        harness = worker["harness"]
         node["harness_affinity"] = harness
         policy = node.get("harness_policy")
         if isinstance(policy, dict):
