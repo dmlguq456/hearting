@@ -769,7 +769,14 @@ class DispatchReapWatchTest(unittest.TestCase):
             base = Path(td)
             jobs = base / "jobs.log"
             attempt = unique_attempt_id("att-tagged-residue-open")
-            identity = self._tagged_residue_worker(attempt, hold=True)
+            # The survivor carries a resource tag, so the leader-gone reap
+            # preserves it (route_parent_close._non_resource_targets): a plain
+            # cat is legitimately reaped once the leader is gone (a75c7c106)
+            # and the watcher exits inside any fixed poll window, which is
+            # what flaked this assertion in CI. With the survivor preserved,
+            # the veto is the remaining rule: no terminal basis, no residue
+            # seal, the watcher keeps looking until the survivor exits.
+            identity = self._tagged_residue_worker(attempt, hold=True, resource=True)
             metadata = ",".join(
                 f"{key}={value}"
                 for key, value in {
