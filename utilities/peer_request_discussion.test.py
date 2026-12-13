@@ -227,7 +227,9 @@ class DiscussionTest(fixture.Fixture):
                 rc, out = self.request(A, rq, "wait while the draft is busy")
                 self.assertEqual(rc, 0, out)
                 self.assertEqual(pc._field(out, "ref"), ref)
-                self.assertEqual(ops, ["status"])
+                # D is an OpenCode window: its row waits for the plugin callback, so the shell host is not
+                # asked at all (nothing could be typed into the busy window, and none is even read).
+                self.assertEqual(ops, [])
             finally:
                 server.shutdown()
                 helper.join(timeout=2)
