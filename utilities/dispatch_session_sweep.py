@@ -83,6 +83,9 @@ DELIVER_BUDGET_SECONDS = 6.0
 # 10 s prompt hook; no new work starts after it. Rendering and ACK of what the
 # pass already holds run after it, so the remaining 4 s is their reserve under
 # load (HOOK-LATENCY 7-4; 8 s left 2 s and was decided down on 2026-11-04).
+# The OpenCode carrier's `deliver` is the exception: its helper runs under a
+# 30 s limit (hearting-guards.js carrierCommand), so the expectations rebuild
+# and the claim pass each get this budget there (about 12 s in all).
 ACTION_BUDGET_SECONDS = 6.0
 STORAGE_KEY = "_storage_key"     # added to a returned copy only: the directory a record is stored under
 
@@ -2998,8 +3001,11 @@ def main(argv: list[str] | None = None) -> int:
             # and every tick then claimed nothing (measured 2026-12-13: OpenCode
             # runtime notices waited ~2 days behind `nothing-claimed` ticks).
             # The claim pass gets its own budget measured from here.
+            # Only the OpenCode carrier calls `deliver` under its 30 s limit; any
+            # other caller keeps the single pass-wide deadline.
             sweep_deadline_ns = (time.monotonic_ns() + int(ACTION_BUDGET_SECONDS * 1_000_000_000)
-                                 if args.action == "deliver" else deadline_ns)
+                                 if args.action == "deliver" and args.recipient_kind == "opencode-turn"
+                                 else deadline_ns)
             for root in roots:
                 if args.action == "activate":
                     records = activate(root, args.recipient_kind, args.session,
