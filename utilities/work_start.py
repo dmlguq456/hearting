@@ -3959,7 +3959,21 @@ def _arm_capacity_resume(result, path, jobs):
     except (OSError, ValueError):
         armed = None
     if not armed:
+        if result.get("reason") == "replacement-launch-not-started":
+            return {**result, "required_action": "inspect-preparation",
+                    "parent_next": "inspect-receipt", "parent_next_command": "",
+                    "next_step": "No automatic recheck was armed. Inspect the receipt; the refused "
+                                 "frame or unit replacement will not restart automatically, and a new compose may be needed."}
         return result
+    if (armed.get("cause") == "launch-not-started"
+            and result.get("reason") == "replacement-launch-not-started"):
+        return {**result, "state": "waiting-capacity", "retry_at": armed["resume_at"],
+                "auto_resume": armed, "required_action": "wait-for-auto-resume",
+                "parent_next": "end-turn", "parent_next_reason": "launch-auto-resume",
+                "next_step": ("The frame or unit replacement did not start. The runtime rechecks the route "
+                    f"at {armed['resume_at']} and reports the result; this does not automatically restart "
+                    "the refused replacement and a new compose may be needed. End this turn and wait for "
+                    "the notice.")}
     if armed.get("cause") == "launch-not-started":
         # A pause like a full start budget, not a refusal: the runtime starts the same owner
         # itself. Parallel starts that met a busy admission lock read as refused and were

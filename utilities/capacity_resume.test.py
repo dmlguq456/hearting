@@ -767,6 +767,13 @@ class CapacityResumeTest(unittest.TestCase):
         self.assertEqual((receipt["state"], receipt["required_action"], receipt["auto_resume"]["cause"]),
                          ("waiting-capacity", "wait-for-auto-resume", "launch-not-started"))
         self.assertTrue(Path(receipt["auto_resume"]["record"]).is_file())
+        self.assertEqual(receipt["parent_next"], "end-turn")
+        self.assertIn("does not automatically restart", receipt["next_step"])
+        with mock.patch("dispatch_capacity_evidence.harness_hold", return_value=None):
+            second = self.start(run=busy)
+        self.assertEqual(len(self.calls), 1, second)
+        self.assertEqual((second["reason"], second["required_action"], second["parent_next"]),
+                         ("unit-outcome-needs-inspection", "compose-again", "compose"))
 
     def test_pinned_unit_waits_and_the_same_node_launches_once_after_reset(self):
         for harness in ("claude", "codex", "opencode"):

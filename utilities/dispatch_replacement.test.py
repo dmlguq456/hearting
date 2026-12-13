@@ -3049,6 +3049,17 @@ class ReplacementTest(unittest.TestCase):
         self.assertIn('reason=admission-busy', result['launcher_diagnostic'])
         self.assertEqual(CAP._pause(result, lambda: 0.0)[1], 'launch-not-started')
 
+    def test_admission_busy_for_other_worker_does_not_arm_frame_unit_retry(self):
+        self.meta.update(worker_type="stage", dispatch_depth="2")
+        self.write(self.meta)
+        record = self.claim()
+        closed = self._closed_before_start(record, self.jobs.read_text(),
+                                           worker_type="stage", dispatch_depth="2")
+        result = self._launch_refused(record, closed, ADMISSION_BUSY_REFUSAL)
+        self.assertEqual(result["reason"], "replacement-launch-pending", result)
+        self.assertNotIn("required_action", result)
+        self.assertNotIn("launch_reason", result)
+
     def test_launched_owner_rows_are_never_unlaunched(self):
         base={**self.meta,'worker_type':'owner','note':'dead-producer-binding-failed',
               'launch_outcome':'never-launched','launch_claimed':'0'}
@@ -6767,6 +6778,12 @@ class ClosedNativeFrameCapacityRecoveryTest(unittest.TestCase):
         self.assertEqual((result["state"], result["required_action"], result["auto_resume"]["cause"]),
                          ("waiting-capacity", "wait-for-auto-resume", "launch-not-started"))
         self.assertTrue(Path(result["auto_resume"]["record"]).is_file())
+        self.assertEqual(result["parent_next"], "end-turn")
+        self.assertIn("does not automatically restart", result["next_step"])
+        with self._current_capacity(80):
+            second = self._public_start(launches, refuse=True)
+        self.assertEqual(len(launches), 1, second)
+        self.assertEqual(second.get("reason"), "frame-outcome-needs-inspection", second)
 
     def test_public_start_resumes_released_capacity_once_and_preserves_successful_peer(self):
         before = self.jobs.read_bytes()

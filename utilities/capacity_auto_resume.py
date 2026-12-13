@@ -514,6 +514,10 @@ def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
         why = {"launch-not-started": "started again after a launch that did not start",
                "launch-capacity": "started again after the worker start budget freed",
                "answer": "continued with the answer another session sent"}.get(record.get("cause"))
+        if (record.get("cause") == "launch-not-started" and receipt.get("reason") in {
+                "frame-outcome-needs-inspection", "unit-outcome-needs-inspection"}):
+            why = ("rechecked the route; the replacement did not restart; "
+                   "inspect the result or compose again")
         if record.get("cause") == "replacement":
             why = ("the parent took over the remaining replacement work" if state in {"running", "completed"}
                    else "the parent's replacement start paused again" if again
@@ -537,6 +541,12 @@ def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
                    if live else "")
                 + (f"; start exited {record.get('exit_code')}, run it again: "
                    f"{resume_command(record['route_file'], record['jobs'], agent_home=ROOT)}" if failed else ""))
+        if (record.get("cause") == "launch-not-started"
+                and receipt.get("reason") == "unit-outcome-needs-inspection"
+                and receipt.get("parent_next") == "compose" and receipt.get("parent_next_command")):
+            command = "; compose: " + str(receipt["parent_next_command"])
+            if len(text + command) <= 600:
+                text += command
         if kept_live and not again:
             text = "Report this to the user now and end this turn. " + text
         if live and not again:  # the last notice: what is alive, and the command once it has ended (a notice holds 600 characters)

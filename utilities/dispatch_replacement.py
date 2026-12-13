@@ -3369,15 +3369,13 @@ def _advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capa
                               launch_reason=refusal, next_step='The owner did not start (admission-busy); '
                               'nothing ran and nothing failed. Run resume_command again later (after about '
                               'a minute); it starts the owner again.')
-            elif refusal == 'admission-busy':
-                # Frame/unit replacements met the same busy admission lock. They
-                # join the same resume-later wait the owner uses (armed by
-                # capacity_auto_resume) instead of the generic pending label,
-                # which nothing re-drives once the owner turn has ended.
+            elif refusal == 'admission-busy' and (source.get('worker_type') == 'frame' or unit):
+                # The wake rechecks this route, but a never-started frame/unit
+                # replacement is not itself relaunched by the current start path.
                 result.update(reason='replacement-launch-not-started', required_action='resume-later',
                               launch_reason=refusal, next_step='The replacement did not start (admission-busy); '
-                              'nothing ran and nothing failed. Run resume_command again later (after about '
-                              'a minute); it starts the replacement again.')
+                              'nothing ran. The route can be checked again later; the refused replacement '
+                              'will not automatically restart, and a new compose may be needed.')
         return result
     except (DC.DispatchContractError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         reason = getattr(exc,'reason','replacement-observation-unavailable')
