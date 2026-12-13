@@ -123,12 +123,20 @@ NO_CARD_REASONS = frozenset({"card-taken", "idle-card-not-accepted"})
 CONTINUE_QUIET = frozenset({"new-input", "draft", "card-changed", "handed-off", "no-card", "superseded", "off",
                             "card-taken"})
 # Idle skips that spend no request and leave the user-work interval open: an open registered route,
-# or the person's own screen at the due time (writing in the input box, an open question or
-# selection form). The session's next turn end books again; the person chose this for those two
-# screen reasons on 11-20 ("다시 예약한다"). Every send still passes the same checks, so the draft
-# and the question stay as they are. A box that cannot be read and the shell's own screens keep
-# the earlier rule.
-IDLE_REBOOK_REASONS = frozenset({"route-active", "route-observation-unavailable", "draft", "form-open"})
+# the person's own screen at the due time (writing in the input box, an open question or
+# selection form), a box or screen that could not be read at that look, the shell's own editor
+# screens, and a session that stayed busy through the whole window. The session's next turn end
+# books again (the person chose the screen reasons on 11-20, "다시 예약한다"; DESIGN-TIDY-RETRY-
+# REASONS-1213 widened the unreadable/busy ones the same way). Every send still passes the same
+# checks, so the draft and the question stay as they are. A screen too large to read and the
+# person's own pane states (copy mode, synchronized panes, input off) keep the earlier rule.
+IDLE_REBOOK_REASONS = frozenset({"route-active", "route-observation-unavailable", "draft", "form-open",
+                                 "draft-unknown", "shell-editor-open", "screen-unknown",
+                                 "shell-no-answer"})
+
+
+def _idle_rebookable(reason):
+    return reason in IDLE_REBOOK_REASONS or str(reason or "").startswith("not-idle-")
 
 
 # ---------------------------------------------------------------------------
@@ -736,7 +744,7 @@ def observe_idle_event(harness: str, sid: str, cwd: str, *, event_id: str, provi
                 if (existing and existing.get("origin") == "idle"
                         and existing.get("harness") == harness and existing.get("sid") == sid
                         and generation <= int((existing.get("idle") or {}).get("user_generation", 0))
-                        and existing.get("reason") not in IDLE_REBOOK_REASONS):
+                        and not _idle_rebookable(existing.get("reason"))):
                     return "booking=skipped reason=not-rearmed"
                 card = st.read_latest_card(seat)
                 card_generation = int(card.get("generation", 0) or 0) if card else 0
