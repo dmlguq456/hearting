@@ -649,7 +649,8 @@ def _owned_state_hook(command: Any) -> bool:
     ))
 
 
-def migrate_hook_data(data: dict, runtime: str, *, register: bool = True) -> bool:
+def migrate_hook_data(data: dict, runtime: str, *, register: bool = True,
+                      remove_existing: bool = True) -> bool:
     """Replace Hearting-owned Herdr lifecycle writers with one SessionStart report."""
     if runtime not in {"claude", "codex"}:
         raise ValueError(f"unsupported hook runtime: {runtime}")
@@ -669,6 +670,7 @@ def migrate_hook_data(data: dict, runtime: str, *, register: bool = True) -> boo
             kept = [hook for hook in group["hooks"]
                     if not isinstance(hook, dict)
                     or hook.get("command") == command
+                    or not remove_existing
                     or not _owned_state_hook(hook.get("command"))]
             changed |= len(kept) != len(group["hooks"])
             if kept:
@@ -713,7 +715,8 @@ def _write_config(path: Path, before: bytes | None, after: bytes, *, dry_run: bo
 
 
 def migrate_hook_file(path: Path, runtime: str, *, dry_run: bool = False,
-                      source_root: Path | None = None) -> dict:
+                      source_root: Path | None = None,
+                      remove_existing: bool = True) -> dict:
     """Migrate an existing harness hook file without following user symlinks."""
     path = Path(path)
     result = {"action": f"herdr-{runtime}-session-hook", "dest": str(path), "status": "unchanged"}
@@ -741,7 +744,7 @@ def migrate_hook_file(path: Path, runtime: str, *, dry_run: bool = False,
                  else Path(source_root) / "adapters/codex/hooks/herdr-agent-state.sh")
         expected_version = VERSIONS[runtime]
         register = version_marker(asset, runtime, expected_version)
-        changed = migrate_hook_data(data, runtime, register=register)
+        changed = migrate_hook_data(data, runtime, register=register, remove_existing=remove_existing)
         after = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         if not changed or after == before:
             return result

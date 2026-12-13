@@ -141,7 +141,7 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
                 with mock.patch.object(runtime_activation, "_atomic_json") as write:
                     second = runtime_activation._merge_claude_settings(active_root, previous)
             write.assert_not_called()
-            self.assertEqual(second["added"], 1)
+            self.assertEqual(second["added"], 0)
 
     def test_a_user_edit_between_read_and_write_survives_the_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -177,19 +177,19 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
                 "hooks": HOOKS, "statusLine": STATUS_LINE, "env": {"USER_FLAG": "before"}})
             state = {"managed_config": {"claude_hooks": HOOKS,
                                         "claude_values": {"statusLine": STATUS_LINE, "env": {}}}}
-            real_without = runtime_activation._without_hooks
+            real_without = runtime_activation._recorded_hook_keys
             edited = []
 
-            def edit_once(entries, drop):
+            def edit_once(entries):
                 if not edited:
                     edited.append(True)
                     current = json.loads(config.read_text(encoding="utf-8"))
                     current["env"]["USER_FLAG"] = "after"
                     current["userKey"] = "kept"
                     config.write_text(json.dumps(current), encoding="utf-8")
-                return real_without(entries, drop)
+                return real_without(entries)
 
-            with mock.patch.object(runtime_activation, "_without_hooks", edit_once):
+            with mock.patch.object(runtime_activation, "_recorded_hook_keys", edit_once):
                 restored = runtime_activation._unmerge_claude_settings_file(
                     state, "global", config_path=config)
             self.assertEqual(restored, [str(config)])
@@ -384,7 +384,7 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
             self._write_user_settings(claude_home, settings)
             original_bytes = (claude_home / "settings.json").read_bytes()
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}):
-                result = runtime_activation._merge_claude_settings(active_root, None)
+                result = runtime_activation._merge_claude_settings(active_root, {"agent_home": str(old_root)})
             merged = self._read_user_settings(claude_home)
             # Both checkout-root registrations are gone; the current-location
             # registration (governed by the retired-name retirement) and the
@@ -451,7 +451,7 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}), \
                  mock.patch.object(Path, "open", refusing_open):
                 with self.assertRaises(runtime_activation.ActivationError):
-                    runtime_activation._merge_claude_settings(active_root, None)
+                    runtime_activation._merge_claude_settings(active_root, {"agent_home": str(old_root)})
             self.assertEqual((claude_home / "settings.json").read_bytes(), before)
 
     def test_an_old_root_spelling_of_a_current_hook_is_respelled_not_duplicated(self):
@@ -478,8 +478,9 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}):
                 runtime_activation._merge_claude_settings(active_root, None)
             groups = self._read_user_settings(claude_home)["hooks"]["UserPromptSubmit"]
-            self.assertEqual(groups, [{"matcher": "*", "hooks": [{
-                "type": "command", "command": source_command, "timeout": 123}]}])
+            commands = [h["command"] for g in groups for h in g["hooks"]]
+            self.assertIn(f'python3 "{old_root}/hooks/projection.py"', commands)
+            self.assertIn(source_command, commands)
 
     def test_respell_never_rewrites_an_outside_root_hook_with_the_same_tail(self):
         # Review repro (3): an identical tail under a foreign root is that
@@ -510,7 +511,7 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
             statusline.chmod(0o755)
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}):
                 _missing, conflicts = runtime_activation._claude_settings_health(active_root)
-            self.assertIn("hooks.SessionStart", conflicts)
+            self.assertTrue(any(item.startswith("hooks.SessionStart:") for item in conflicts))
 
     def test_health_reports_missing_and_conflicting_auto_memory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -570,6 +571,63 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
                 settings["idleCompaction"] = False
                 self._write_user_settings(claude_home, settings)
                 self.assertEqual(runtime_activation._claude_settings_health(active_root), (False, []))
+
+
+
+    def test_unrecorded_user_hooks_are_preserved_and_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active, home = self._fixture(tmp)
+            foreign = Path(tmp) / "other"; (foreign / "hooks").mkdir(parents=True)
+            (foreign / "harness-manifest.json").write_text('{"name":"other"}')
+            commands = [f'{home}/hooks/run-hook.sh custom',
+                        f'{foreign}/hooks/run-hook.sh custom',
+                        f'python3 /foreign/hooks/run-hook.sh --config {active}/missing.json',
+                        f'env MODE=user {home}/hooks/check.sh --same']
+            entries = [{"hooks": [{"type": "command", "command": c} for c in commands]}]
+            self._write_user_settings(home, {"hooks": {"Stop": entries}, "statusLine": STATUS_LINE})
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}):
+                runtime_activation._merge_claude_settings(active, None)
+                actual = self._read_user_settings(home)["hooks"]
+                self.assertEqual([h["command"] for h in actual["Stop"][0]["hooks"]], commands)
+                named = runtime_activation._stale_claude_hook_events(active, actual, "global")
+                for command in commands:
+                    self.assertTrue(any(command in item for item in named), named)
+
+    def test_recorded_exact_retired_hook_is_removed_with_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active, home = self._fixture(tmp)
+            old = {"type": "command", "command": "sh /other/hooks/run-hook.sh old"}
+            different = {"type": "command", "command": "sh /other/hooks/run-hook.sh other"}
+            original = {"hooks": {"Stop": [{"matcher": "*", "hooks": [old, different]}]}, "statusLine": STATUS_LINE}
+            self._write_user_settings(home, original)
+            before = (home / "settings.json").read_bytes()
+            previous = {"managed_config": {"claude_hooks": {"Stop": [{"matcher": "*", "hooks": [old]}]}}}
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}):
+                runtime_activation._merge_claude_settings(active, previous)
+            self.assertEqual(self._read_user_settings(home)["hooks"]["Stop"][0]["hooks"], [different])
+            backups = list(home.glob("settings.json.pre-hearting-stale-hooks-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), before)
+
+    def test_dispatcher_requires_recorded_root_and_strict_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "old"; root.mkdir()
+            script = root / "hooks" / "run-hook.sh"
+            previous = {"agent_home": str(root)}
+            self.assertTrue(runtime_activation._recorded_old_dispatcher(f'sh "{script}" python3 old.py', previous))
+            for command in (f'env X=1 {script} old.py', f'python3 /foreign/hooks/run-hook.sh {script}',
+                            f'{script} old.py; echo user'):
+                self.assertFalse(runtime_activation._recorded_old_dispatcher(command, previous), command)
+            self.assertFalse(runtime_activation._recorded_old_dispatcher(str(script), {"source_root": str(root)}))
+            script.parent.mkdir(); script.write_text("owned")
+            self.assertFalse(runtime_activation._recorded_old_dispatcher(str(script), previous))
+
+    def test_unrecorded_command_with_different_environment_is_never_respelled(self):
+        source = [{"hooks": [{"command": "env MODE=hearting /old/hooks/check.sh --same"}]}]
+        user = [{"hooks": [{"command": "env MODE=user /old/hooks/check.sh --same"}]}]
+        result, changed = runtime_activation._respell_claude_managed_hooks(user, source)
+        self.assertFalse(changed)
+        self.assertEqual(result, user)
 
 
 class LeftArrowDefaultTests(unittest.TestCase):
@@ -946,7 +1004,8 @@ class RetiredHookMigrationTests(unittest.TestCase):
                     self.assertEqual(path.read_bytes(), before)
                     self.assertFalse(driver.install()["blocked"])
                     result = json.loads(path.read_text())
-                    self.assertEqual(result["hooks"]["SessionStart"][0]["hooks"], [user])
+                    self.assertEqual(result["hooks"]["SessionStart"][0]["hooks"],
+                                     owned + [user] if runtime == "claude" else [user])
                     self.assertEqual(result["hooks"]["UserPromptSubmit"], source["hooks"]["UserPromptSubmit"])
                     self.assertEqual(result["custom"], "keep")
                     once = path.read_bytes()
@@ -965,7 +1024,7 @@ class RetiredHookMigrationTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}):
                 runtime_activation._merge_claude_settings(source, None)
             result = helper._read_user_settings(home)
-            self.assertNotIn(command, [h for g in result["hooks"]["SessionStart"] for h in g["hooks"]])
+            self.assertIn(command, [h for g in result["hooks"]["SessionStart"] for h in g["hooks"]])
             self.assertEqual(result["hooks"]["UserPromptSubmit"], [{"hooks": [command]}])
             self.assertEqual(result["theme"], "keep")
 
@@ -996,7 +1055,8 @@ class RetiredHookMigrationTests(unittest.TestCase):
                     result = driver.install()
                     self.assertFalse(result["blocked"], result)
                     updated = json.loads(path.read_text())
-                    self.assertEqual(updated["hooks"]["PreToolUse"][0]["hooks"], [user])
+                    self.assertEqual(updated["hooks"]["PreToolUse"][0]["hooks"],
+                                     data["hooks"]["PreToolUse"][0]["hooks"] if runtime == "claude" else [user])
                     self.assertEqual(updated["hooks"]["PostToolUse"], data["hooks"]["PostToolUse"])
                     self.assertEqual(updated["permissions"], data["permissions"])
                     self.assertEqual(updated["custom"], data["custom"])
@@ -1013,7 +1073,7 @@ class RetiredHookMigrationTests(unittest.TestCase):
                 {"type": "command", "command": 'sh "$HOME/.claude/hooks/artifact-guard.sh"'}, user_hook]}]}})
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}):
                 runtime_activation._merge_claude_settings(source, None)
-            self.assertEqual(helper._read_user_settings(home)["hooks"]["PreToolUse"][0]["hooks"], [user_hook])
+            self.assertEqual(len(helper._read_user_settings(home)["hooks"]["PreToolUse"][0]["hooks"]), 2)
 
     def test_retired_commands_cover_both_config_root_spellings_and_preserve_foreign(self):
         import claude_settings_config as settings
@@ -1105,7 +1165,7 @@ class SessionEndMemorySyncRetirementTests(unittest.TestCase):
                 runtime_activation._merge_claude_settings(source, previous)
             self.assertCountEqual(
                 self._commands(helper._read_user_settings(home)),
-                [FLEET_END, "echo user-end", 'python3 "$HOME/bin/my-own-mem.py" sync'],
+                [FLEET_END, HERDR_END, "echo user-end", 'python3 "$HOME/bin/my-own-mem.py" sync'],
             )
 
     def test_install_without_a_manifest_retires_only_the_managed_sync(self):
@@ -1123,10 +1183,10 @@ class SessionEndMemorySyncRetirementTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(home)}):
                 runtime_activation._merge_claude_settings(source, None)
             got = self._commands(helper._read_user_settings(home))
-            self.assertNotIn(OLD_MEM_SYNC, got)
+            self.assertIn(OLD_MEM_SYNC, got)
             self.assertEqual(got.count(FLEET_END), 1)
-            self.assertEqual(got.count(HERDR_END), 0)
-            self.assertEqual(len(got), 1 + 1 + len(lookalikes), got)
+            self.assertEqual(got.count(HERDR_END), 1)
+            self.assertEqual(len(got), 1 + 1 + 1 + 1 + len(lookalikes), got)
             self.assertIn("echo user-end", got)
             for group in lookalikes:
                 self.assertIn(group["hooks"][0]["command"], got)

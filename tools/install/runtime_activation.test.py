@@ -2270,7 +2270,8 @@ class ClaudeHookGroupIdentityTest(unittest.TestCase):
                     settings = json.loads(config.read_text(encoding="utf-8"))
                     groups = settings["hooks"]["UserPromptSubmit"]
                     expected_tuned = self._with_command(
-                        self.PROJECTION, new_command, timeout=123, **{"async": True}
+                        self.PROJECTION, new_command if prior == "state" and spelling == "old" else current_command,
+                        timeout=123, **{"async": True}
                     )
                     self.assertEqual(groups, [
                         {"matcher": "*", "hooks": [expected_tuned, user_hook]},
@@ -2310,9 +2311,11 @@ class ClaudeHookGroupIdentityTest(unittest.TestCase):
                             self._with_command(self.PROJECTION, prior_command)
                         ]}]
                     }}})
+                    expected = (new_hook if prior_spelling == current_spelling
+                                else self._with_command(self.PROJECTION, current_command))
                     self.assertEqual(
                         json.loads(config.read_text())["hooks"]["UserPromptSubmit"],
-                        [{"matcher": "*", "hooks": [new_hook]}],
+                        [{"matcher": "*", "hooks": [expected]}],
                     )
 
     def test_unmerge_removes_both_spellings_but_preserves_user_hook(self):
@@ -2347,7 +2350,10 @@ class ClaudeHookGroupIdentityTest(unittest.TestCase):
                         activation._config_path = original
                     self.assertEqual(
                         json.loads(config.read_text())["hooks"]["UserPromptSubmit"],
-                        [{"matcher": "*", "hooks": [user_hook]}],
+                        [{"matcher": "*", "hooks": [
+                            *[self._with_command(self.PROJECTION, command, timeout=123)
+                              for command in commands if command != state_command],
+                            user_hook]}],
                     )
 
     def test_respelled_merge_is_idempotent_and_does_not_mutate_source(self):
@@ -4091,6 +4097,33 @@ def tearDownModule():
     if _TEST_HOME is not None:
         _TEST_HOME.cleanup()
         _TEST_HOME = None
+
+
+
+class ExactLinkOwnershipTest(unittest.TestCase):
+    def test_missing_activation_status_names_unrecorded_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp); (home / "skills").mkdir()
+            dest = home / "skills" / "mine"
+            dest.symlink_to("/arbitrary/user/target")
+            with mock.patch.object(activation.paths, "runtime_home", return_value=home), \
+                 mock.patch.object(activation, "duplicate_sources", return_value=[]):
+                status = activation._status_missing("opencode", "global")
+            self.assertIn("skills/mine", status["next_action"])
+            self.assertIn("not removed automatically", status["next_action"])
+
+    def test_unrecorded_desired_symlink_is_never_adopted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp); (home / "skills").mkdir()
+            dest = home / "skills" / "mine"
+            dest.symlink_to("/my-app/adapters/opencode/skills/gone")
+            wanted = [{"dest": str(dest), "source": str(home / "new"), "kind": "symlink"}]
+            with mock.patch.object(activation.paths, "runtime_home", return_value=home):
+                trusted, _ = activation._trusted_owned("opencode", {"owned_paths": []}, wanted, "global")
+                self.assertNotIn(str(dest), trusted)
+                with self.assertRaises(activation.ActivationError):
+                    activation._safe_existing_dest(dest, "symlink", trusted, [], home / "new", strict_unrecorded=True)
+                self.assertTrue(dest.is_symlink())
 
 
 if __name__ == "__main__":
