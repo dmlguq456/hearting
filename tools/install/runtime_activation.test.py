@@ -3996,6 +3996,7 @@ class NativeAgentRenderTest(unittest.TestCase):
         state["owned_paths"].append(activation._entry(
             targets["recorded-one.md"], recorded, "agent"))
         activation._atomic_json(activation._state_path("opencode"), state)
+        # destructive-ok: reason=make the old source tree this test created vanish so its links dangle; boundary=old_source inside this test's own temporary directory
         shutil.rmtree(old_source)
 
         status = activation.status("opencode")
