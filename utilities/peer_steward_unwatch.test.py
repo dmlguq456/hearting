@@ -3002,6 +3002,62 @@ class _Takeover:
         self.rearm()
         self.assertEqual((self.winners(), self.held(self.A), self.ts(self.A)), ({'x': self.A[1]}, {'x', 'y'}, f.TS))
 
+    def test_28_evicted_cell_stays_gone_when_the_taker_lets_go_before_the_rearm(self):
+        """(r2 P1) B took X over and let it go again before A's rearm/`steward on` runs: the
+        revive is still refused — B's settled watch arm survives its release, and a watch
+        armed before the takeover is no new choice of A's."""
+        path = f.peer_message.steward_marker_path(*self.A)
+        marker = json.loads(path.read_text())
+        del marker['targets']['x']
+        marker['targets']['y'] = {'harness': self.h, 'session_id': 'y', 'name': 'y', 'kind': 'watch', 'source': 'watch',
+                                  'ts': later(-30)}
+        path.write_text(json.dumps(marker))
+        self.panel(self.B, ('x', True))
+        self.panel(self.B, ('x', False))
+        self.rearm()
+        self.restore()
+        self.assertEqual((self.winners(), self.held(self.A)), ({}, {'y'}))
+
+    def test_29_a_claim_in_the_same_second_as_the_arm_is_not_older(self):
+        """(r2 P2) B's claim carries the same second as A's armed_ts: at second resolution the
+        two cannot be told apart, so the tie goes to the claim (as test_11's same-second rule)
+        and the pre-takeover watch does not revive its cell."""
+        path = f.peer_message.steward_marker_path(*self.A)
+        marker = json.loads(path.read_text())
+        del marker['targets']['x']
+        marker['targets']['y'] = {'harness': self.h, 'session_id': 'y', 'name': 'y', 'kind': 'watch', 'source': 'watch',
+                                  'ts': later(-30)}
+        path.write_text(json.dumps(marker))
+        with mock.patch.object(self.ps, '_utc_now', return_value=f.TS):
+            self.panel(self.B, ('x', True))
+        self.rearm()
+        self.restore()
+        self.assertEqual((self.winners(), self.held(self.A)), ({'x': self.B[1]}, {'y'}))
+
+    def test_30_a_takeover_landing_just_before_the_revive_grant_is_seen_under_its_lock(self):
+        """(r2 P3) B's claim lands between A's claim snapshot and A's grant: the revive check
+        runs again inside the grant's admit, under the lock that serializes B's grant, so the
+        late claim still refuses the cell."""
+        path = f.peer_message.steward_marker_path(*self.A)
+        marker = json.loads(path.read_text())
+        del marker['targets']['x']
+        marker['targets']['y'] = {'harness': self.h, 'session_id': 'y', 'name': 'y', 'kind': 'watch', 'source': 'watch',
+                                  'ts': later(-30)}
+        path.write_text(json.dumps(marker))
+        real_grant = self.ps.peer_message.grant_steward
+        done = []
+        def grant(*args, **kwargs):
+            if not done:
+                done.append(True)
+                real_grant(self.B[0], self.B[1],
+                           {'harness': self.h, 'session_id': 'x', 'name': 'x', 'pane': self.PANE},
+                           'watch', later(), source='watch', steward_seat=None)
+            return real_grant(*args, **kwargs)
+        with mock.patch.object(self.ps.peer_message, 'grant_steward', side_effect=grant):
+            self.rearm()
+        self.panel(self.B, ('x', False))
+        self.assertEqual((self.winners(), self.held(self.A)), ({}, {'y'}))
+
     def test_25_a_follow_its_holder_let_go_of_meanwhile_arms_nothing_beside_the_watch_it_found(self):
         """(rv-2220 A 🟡3) A's second-notice follow finds A's other open watch on X (armed after it looked), and under the grant
         lock A no longer names X (its entry went for the 32-entry limit meanwhile). The follow is refused right there: no

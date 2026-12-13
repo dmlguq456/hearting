@@ -10112,9 +10112,18 @@ def _entry_epoch(value):
 def _later_claims(actor):
     """Newest entry time per target other stewards hold or have held (released
     relations included): a takeover that already happened still counts after
-    the taker lets go, so a pre-takeover watch cannot resurrect its cell."""
+    the taker lets go, so a pre-takeover watch cannot resurrect its cell.
+
+    An ordinary release writes no relation record, so the taker's settled watch
+    arms are the surviving evidence: an ended watch keeps its arm (and its
+    armed time) in the watch root after its receipt, seatless takers included."""
     import dispatch_seat_handover as handover
     claims = {}
+
+    def offer(key, when):
+        if key and when is not None and (key not in claims or when > claims[key]):
+            claims[key] = when
+
     for relation in handover.resolved_steward_relations(include_released=True):
         holder = relation.get("holder") or {}
         if (holder.get("harness"), holder.get("sid")) == actor:
@@ -10122,14 +10131,21 @@ def _later_claims(actor):
         for target in relation.get("targets") or ():
             if not isinstance(target, dict):
                 continue
-            key = peer_message.usable_session_id(target.get("session_id")) or target.get("name")
-            when = _entry_epoch(target.get("ts"))
-            if key and when is not None and (key not in claims or when > claims[key]):
-                claims[key] = when
+            offer(peer_message.usable_session_id(target.get("session_id")) or target.get("name"),
+                  _entry_epoch(target.get("ts")))
+    for _watch_id, arm in _watch_entries(_watch_root()):
+        if not isinstance(arm, dict):
+            continue
+        steward = arm.get("steward") or {}
+        if (steward.get("harness"), steward.get("session_id")) == actor:
+            continue
+        agent = arm.get("agent") or {}
+        offer(peer_message.usable_session_id(agent.get("session_id")) or agent.get("name"),
+              _entry_epoch(arm.get("armed_ts")))
     return claims
 
 
-def _restore_watch_role(watch_id, arm, *, identity=None, _claims=None):
+def _restore_watch_role(watch_id, arm, *, identity=None):
     """Repair relation evidence only for the current exact watch recipient."""
     if not isinstance(arm, dict):
         return
@@ -10145,27 +10161,33 @@ def _restore_watch_role(watch_id, arm, *, identity=None, _claims=None):
     # and one lost meanwhile (the entry limit) comes back with its watch's: never newer than a claim since.
     # But a watch armed before another steward claimed the target (a panel takeover) must not
     # resurrect the lost cell once the taker lets go: only this steward's own new action on
-    # the target (a fresh watch/wait grant) makes the cell again.
+    # the target (a fresh watch/wait grant) makes the cell again. The claim check runs inside
+    # `admit`, under the grant lock that serializes the taker's grant, and ties go to the
+    # claim: at second resolution a same-second claim cannot be told from an older one.
     paths, key = _watch_paths(watch_id), peer_message.usable_session_id(agent.get("session_id")) or agent.get("name")
     armed = _entry_epoch(arm.get("armed_ts"))
-    if armed is not None:
-        claims = _claims if _claims is not None else _later_claims((harness, sid))
-        latest = claims.get(key)
-        if latest is not None and latest > armed:
-            return
+
+    def admit():
+        if _watch_ending(paths):
+            return False
+        if armed is not None:
+            latest = _later_claims((harness, sid)).get(key)
+            if latest is not None and latest >= armed:
+                return False
+        return [key]
+
     _mark_observed(agent["harness"], agent.get("session_id"), agent.get("name"),
                    from_identity=(sid, harness), pane=agent.get("pane"),
                    target_cwd=agent.get("cwd"), steward_seat=arm.get("steward_seat"),
-                   server=arm.get("server"), admit=lambda: not _watch_ending(paths) and [key],
+                   server=arm.get("server"), admit=admit,
                    chosen=arm.get("armed_ts"))
 
 
 def _restore_own_watch_roles(harness, sid):
-    claims = _later_claims((harness, sid))
     root = _watch_root()
     for watch_id, arm in _watch_entries(root):
         if not _watch_paths(watch_id, root).receipt.exists():
-            _restore_watch_role(watch_id, arm, identity=(sid, harness), _claims=claims)
+            _restore_watch_role(watch_id, arm, identity=(sid, harness))
 
 
 def _launch_entries_of(marker, target_harness, target_sid):
