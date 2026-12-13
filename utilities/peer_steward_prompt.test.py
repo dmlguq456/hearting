@@ -1809,6 +1809,65 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(sent, [])
         schedule.assert_called_once()
 
+    def test_opencode_prompt_with_attachment_leaves_row_pending_for_native_callback(self):
+        # An OpenCode recipient with a shell attachment still does not take the
+        # screen inject: the row stays pending for the plugin callback, no shell
+        # control runs, and the receipt/via name that path, not session-shell.
+        import session_shell
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sid-steward"
+        self._set_inventory([self._inventory_row(harness="opencode", sid="sid-oc")])
+        binding = {"harness": "opencode", "sid": "sid-oc", "host_pid": 1}
+        with mock.patch.object(peer_steward, "_current_session_identity",
+                               return_value=("sid-steward", "claude")), \
+             mock.patch.object(peer_steward, "_from_name", return_value="steward"), \
+             mock.patch.object(peer_steward, "_project_of", return_value="/fixture"), \
+             mock.patch.object(session_shell, "exact_binding", return_value=(binding, "")), \
+             mock.patch.object(session_shell, "control",
+                               side_effect=AssertionError("no shell control")) as control, \
+             mock.patch.object(peer_steward, "_read_screen",
+                               side_effect=AssertionError("no window screen is read")), \
+             mock.patch.object(peer_steward, "_herdr_prompt",
+                               side_effect=AssertionError("no window input")), \
+             mock.patch.object(peer_steward, "_schedule_message_obligation") as schedule, \
+             mock.patch("builtins.print") as printed:
+            args = peer_steward.build_parser().parse_args(
+                ["prompt", "child", "[steer] exact private recipient ref"])
+            rc = peer_steward.cmd_prompt(args)
+        line = printed.call_args[0][0]
+        self.assertEqual(rc, 0, line)
+        self.assertIn("prompted=queued", line)
+        self.assertIn("via=opencode-native", line)
+        self.assertNotIn("via=session-shell", line)
+        self.assertIn("reason=awaiting-native-callback", line)
+        control.assert_not_called()
+        record = self._all_records()[-1]
+        row = peer_steward.peer_message._read_pending(record["transfer_ref"])
+        self.assertEqual(row["state"], "pending")
+        self.assertEqual(record["delivery"]["receipt"],
+                         "native-callback:awaiting-native-callback")
+        schedule.assert_called_once()
+
+    def test_opencode_runner_pass_without_attachment_holds_for_the_native_callback(self):
+        # An OpenCode row with no shell attachment is also taken by the plugin's own callback, not by a
+        # window: the courier's pass must say that, never "outside the shell, type once in that window".
+        import session_shell
+        sender = {"harness": "claude", "session_id": "sid-steward", "name": "steward"}
+        recipient = {"harness": "opencode", "session_id": "sid-oc", "name": None}
+        _text, ref = peer_steward.peer_message.prepare_peer_message(
+            "runner pass for an OpenCode row", sender, recipient, defer=True)
+        row = peer_steward.peer_message._read_pending(ref)
+        duty = peer_steward._schedule_message_obligation(row, "child")
+        self.assertIsNotNone(duty)
+        store = peer_steward.peer_obligations.ObligationStore()
+        with mock.patch.object(session_shell, "exact_binding", return_value=(None, "attachment-unavailable")), \
+             mock.patch.object(session_shell, "control", side_effect=AssertionError("no shell control")), \
+             mock.patch("peer_steward_native.native_lifetime", return_value="live"):
+            peer_steward._resume_message_obligation(store.get(duty["id"]), store)
+        held = peer_steward.peer_message._read_pending(ref)
+        self.assertEqual(held["state"], "pending")
+        self.assertEqual((held.get("held") or {}).get("reason"), "awaiting-native-callback")
+        self.assertEqual(store.get(duty["id"])["observation"].get("reason"), "awaiting-native-callback")
+
     def test_prompt_foreground_proof_requires_sid_pid_birth_and_namespace(self):
         pid = 424242
         group = pid
@@ -2148,6 +2207,35 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
                 self.assertIn("ref=" + ref, queued)
                 self.assertEqual([p["clientUserMessageId"] for p in fixture.adds], ["delivery-peer-" + ref])
                 self.assertNotIn("thread/queue/start", [method for method, _params in fixture.calls])
+
+    def test_empty_codex_first_input_by_name_or_sid_adds_once(self):
+        import peer_request as pr
+        cases = (("name", "child", "prompt"), ("sid", None, "prompt"),
+                 ("tag", "[3e]", "prompt"), ("name-request", "child", "request"))
+        for index, (label, target, command) in enumerate(cases):
+            sid = f"01000013-0000-7000-8000-00000000003{index}"
+            body = f"first input through the {label} address (case {index})"
+            with self.subTest(address=label), self._empty_codex_window(sid) as fixture:
+                fixture.history_visible = False
+                if label == "tag":
+                    self._tags["3e"] = ("codex", sid)
+                address = f"codex:{sid}" if label == "sid" else target
+                _code, line = fixture.run(command, address, body)
+                if command == "prompt":
+                    self.assertIn("prompted=queued", line)
+                    ref = re.search(r"ref=([0-9a-f]{32})", line)[1]
+                else:
+                    self.assertIn("delivery=queued-not-delivered", line)
+                    request = re.search(r"request=(rq-[a-f0-9]+)", line)[1]
+                    ref = pr.load(request)["revisions"][0]["transfer_ref"]
+                self.assertEqual([p["clientUserMessageId"] for p in fixture.adds],
+                                   ["delivery-peer-" + ref], line)
+                methods = [method for method, _params in fixture.calls]
+                self.assertLess(methods.index("thread/turns/list"), methods.index("thread/read"))
+                self.assertLess(methods.index("thread/read"), methods.index("screen"))
+                self.assertLess(methods.index("screen"), methods.index("thread/queue/add"))
+                self.assertEqual(methods.count("screen"), 1)
+                self.assertNotIn("thread/queue/start", methods)
 
     def test_sidless_start_and_missing_request_show_the_same_window_address(self):
         pane = "w1:pX"
@@ -2663,7 +2751,8 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
         identity = resumed["intent"]["identity"]
         self.assertEqual((resumed["state"], identity["server"], identity["session_id"]),
                          ("pending", "selected", "oc-original"))
-        self.assertEqual(resumed["observation"]["reason"], "awaiting-native-receiver")
+        # OpenCode waits for its plugin callback: that is the courier's recorded reason for it.
+        self.assertEqual(resumed["observation"]["reason"], "awaiting-native-callback")
         pending = peer_steward.peer_message._read_pending(ref)
         self.assertEqual((pending["state"], pending["to"]["session_id"]), ("pending", "oc-original"))
 
@@ -3258,8 +3347,10 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
                     state_root=self.tmp_root, lock_fd=lock.fileno())), 0)
 
         self.assertEqual(len(waits), 4, "the actual runner completed four bounded passes")
-        transfer_lookup.assert_called_once_with(
-            "transfer-z-live", roots=[self.tmp_root], state_root=self.tmp_root)
+        # z's waiting transfer is read once on each pass after the one that sent it (12-11: a
+        # group that sends nothing is tried, not skipped for a pass), and never sent again.
+        self.assertEqual(transfer_lookup.call_args_list, [mock.call(
+            "transfer-z-live", roots=[self.tmp_root], state_root=self.tmp_root)] * 3)
         self.assertEqual(len(deliveries), 1, "queued fixture delivery is never sent twice")
         self.assertEqual(deliveries[0]["recipient"], ("claude", "sid-z-live"))
         self.assertIn("later notice: deliver through fixture courier", deliveries[0]["body"])
@@ -4915,15 +5006,20 @@ class PromptDraftGuardTest(_TmpRootMixin, unittest.TestCase):
         self.harness, self.sid = "codex", "thread-exact"
         accepted = []
         gates = []
-        def queue(ref, *, start_interrupted=False):
+        first_gates = []
+        def queue(ref, *, start_interrupted=False, **options):
             accepted.append(peer_steward.peer_message._read_pending(ref))
             gates.append(start_interrupted)
+            first_gates.append("before_first_add" in options)
             return {"status": "queued", "reason": "native-queue-accepted"}
         # The queue path never reads or types into the composer (setUp fails any
         # screen read). Without a shell host's input status there is no start evidence.
+        # The name address proves the seat's pane, so the first-input gate is armed;
+        # it only runs inside real delivery on a materialized refusal (never here).
         with mock.patch.object(peer_steward.peer_message, "deliver_pending_codex", side_effect=queue):
             self.assertEqual(self.prompt("[steer] exact queue"), 0)
         self.assertEqual(gates, [False])
+        self.assertEqual(first_gates, [True])
         self.assertEqual(len(accepted), 1)
         self.assertEqual(accepted[0]["to"]["session_id"], "thread-exact")
         self.assertEqual(accepted[0]["state"], "pending")
@@ -4965,6 +5061,28 @@ class F100cStewardModeTest(_TmpRootMixin, unittest.TestCase):
         with mock.patch("builtins.print") as print_mock:
             self.assertEqual(peer_steward.main(["steward", "off"]), 0)
         self.assertIn("steward=off", print_mock.call_args[0][0])
+        self.assertEqual(peer_steward.peer_message.read_steward_markers(), {})
+
+    def test_steward_off_failure_is_not_reported_as_off(self):
+        """A release that fails (`steward-release-relation-unresolved`) keeps the role and
+        must not print `steward=off`; the same off without the failure clears it."""
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "sid-steward"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(peer_steward.main(["steward", "on"]), 0)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(peer_steward.peer_message, "_release_role_relations",
+                               side_effect=RuntimeError("steward-release-relation-unresolved")), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = peer_steward.main(["steward", "off"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("steward=off", out.getvalue())
+        self.assertIn("steward=unchanged", out.getvalue())
+        self.assertIn("steward-release-relation-unresolved", err.getvalue())
+        self.assertIn(("claude", "sid-steward"), peer_steward.peer_message.read_steward_markers())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(peer_steward.main(["steward", "off"]), 0)
+        self.assertIn("steward=off", out.getvalue())
         self.assertEqual(peer_steward.peer_message.read_steward_markers(), {})
 
     def test_steward_on_without_identity_is_a_typed_failure(self):
@@ -6044,12 +6162,18 @@ class TidyDeferredPeerTest(_TmpRootMixin, unittest.TestCase):
                         self.assertEqual(self.clear.read_reservation(seat.key)["status"], "compacted")
                         wake.assert_called_once_with(store.root)
                     # The completed booking releases the claim; the existing courier
-                    # delivers once through the session's own carrier.
+                    # delivers once through the session's own carrier. OpenCode has
+                    # no shell carrier: its row stays pending for the plugin callback.
                     peer_steward._resume_message_obligation(store.get(duty["id"]), store)
-                    self.assertEqual(self.sent, [text])
-                    self.assertEqual(store.get(duty["id"])["state"], "complete")
-                    peer_steward._resume_message_obligation(store.get(duty["id"]), store)
-                    self.assertEqual(self.sent, [text])
+                    if harness == "opencode":
+                        self.assertEqual(self.sent, [])
+                        self.assertEqual(
+                            peer_steward.peer_message._read_pending(row["ref"])["state"], "pending")
+                    else:
+                        self.assertEqual(self.sent, [text])
+                        self.assertEqual(store.get(duty["id"])["state"], "complete")
+                        peer_steward._resume_message_obligation(store.get(duty["id"]), store)
+                        self.assertEqual(self.sent, [text])
 
     def test_compact_claim_defers_all_three_existing_carriers(self):
         for harness in ("claude", "codex", "opencode"):
@@ -6128,7 +6252,13 @@ class TidyDeferredPeerTest(_TmpRootMixin, unittest.TestCase):
                 row, text, recipient = self.pending(harness, "ordinary-" + harness, "w1:p-normal")
                 with self.transport(recipient, text, state="idle"):
                     self.submit(row, recipient, "idle")
-                self.assertEqual(self.sent, [text])
+                if harness == "opencode":
+                    # No shell inject for OpenCode: the row waits for its plugin callback.
+                    self.assertEqual(self.sent, [])
+                    self.assertEqual(
+                        peer_steward.peer_message._read_pending(row["ref"])["state"], "pending")
+                else:
+                    self.assertEqual(self.sent, [text])
         # After compaction a busy session (new input) takes nothing from its host.
         seat, req = self.booking("claude")
         req.update(status="compacted", finished=time.time(), clear_claim={"command": "compact"})

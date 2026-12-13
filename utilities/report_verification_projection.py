@@ -98,6 +98,44 @@ class ReadSnapshot:
         except (UnicodeError, ValueError, TypeError) as exc:
             raise ProjectionProblem("input-malformed") from exc
 
+    def json_stream(self, path: Path, limit: int = artifact_manifest.MAX_MANIFEST_BYTES) -> Any:
+        """A JSON document read whole from `path` under the writer's manifest bound.
+
+        Stat identity is checked like `read` (before/after must match, and the
+        stat is registered for `unchanged`). The document is parsed with the
+        standard parser: a manifest past `MAX_JSON_BYTES` verifies instead of
+        being turned away unread, and the remaining bound is the writer's own
+        manifest bound, checked on the size before reading."""
+        path = Path(path)
+        try:
+            before = path.lstat()
+        except OSError as exc:
+            raise ProjectionProblem("input-unreadable") from exc
+        if not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode):
+            raise ProjectionProblem("input-kind-invalid")
+        if before.st_size > limit:
+            raise ProjectionProblem("input-exceeds-read-bound")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if _stat_key(opened) != _stat_key(before):
+                    raise ProjectionProblem("input-changed-during-read")
+                try:
+                    document = json.load(stream)
+                except (ValueError, UnicodeError, RecursionError) as exc:
+                    raise ProjectionProblem("input-malformed") from exc
+                after = os.fstat(stream.fileno())
+        except ProjectionProblem:
+            raise
+        except OSError as exc:
+            raise ProjectionProblem("input-unreadable") from exc
+        if _stat_key(after) != _stat_key(before):
+            raise ProjectionProblem("input-changed-during-read")
+        self._stats[path] = _stat_key(before)
+        return document
+
     def unchanged(self) -> bool:
         for path, expected in self._stats.items():
             try:
@@ -580,8 +618,7 @@ def _resolve_source(source: Path, root: Path, jobs: Path | None,
         if cycle_dir is None or (cycle_dir / "artifacts" / "report").resolve(strict=True) != source:
             raise ProjectionProblem("report-cycle-path-mismatch")
         manifest_path = cycle_dir / "manifest.json"
-        raw_manifest = snapshot.read(manifest_path, MAX_JSON_BYTES)
-        document = json.loads(raw_manifest.decode("utf-8"))
+        document = snapshot.json_stream(manifest_path)
         if not isinstance(document, dict) or not artifact_manifest.validate(document).ok:
             raise ProjectionProblem("cycle-manifest-invalid")
         cycle = document.get("cycle")

@@ -1832,6 +1832,43 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
                 self.assertCountEqual(observations[-1].blockers,
                                       [(attempt, route["route_id"], reason) for attempt in attempts])
 
+    def test_retire_rechecks_bound_work_immediately_before_the_first_key(self):
+        # Work bound after the pre-loop readiness recheck but before the exit
+        # key must still stop the retire with no keys sent.
+        from uuid import uuid4
+        from dispatch_contract import ObservedAttemptLiveness
+        from route_identity import route_hash, route_id_from_hash
+
+        route = {"artifact_root": str(self.tmp_root), "nodes": [{"id": "execute", "terminal": True}]}
+        route["route_hash"] = route_hash(route)
+        route["route_id"] = route_id_from_hash(route["route_hash"])
+        route_path = self.tmp_root / (route["route_id"] + ".json")
+        route_path.write_text(json.dumps(route))
+        route_path.with_suffix(".outcome.json").write_text(
+            json.dumps({**route, "terminal_gate_proven": True}))
+        ready = peer_steward._pane_readiness
+        world = _RetireWorld()
+        attempt = f"att-retire-gap-{uuid4().hex}"
+        rows = (f"2026-12-02T00:00:00Z\topen\trepo\t-\tslug\tattempt_id={attempt},"
+                f"parent_sid={world.sid},parent_harness=codex,route_file={route_path},"
+                f"route_id={route['route_id']},route_hash={route['route_hash']},route_node=execute\n")
+        observations = []
+
+        def readiness(*args, **kwargs):
+            result = ready(*args, **kwargs)
+            observations.append(result)
+            if len(observations) == 2:
+                self.jobs_path.write_text(rows)
+            return result
+
+        liveness = ObservedAttemptLiveness("alive", "fixture", "live", "fixture")
+        with mock.patch.object(peer_steward, "_pane_readiness", side_effect=readiness), \
+                split_patch("dispatch_contract.observed_attempt_liveness", return_value=liveness):
+            rc, line = self.retire(world)
+        self.assertEqual(rc, 0, line)
+        self.assertEqual(world.actions(), [])
+        self.assertIn("reason=bound-registered-work-pending", line)
+
     def test_retire_uses_bounded_agent_wait_and_one_final_process_observation(self):
         world = _RetireWorld(harness="opencode", status="idle", exits=False)
         with mock.patch.object(peer_steward, "_OPENCODE_RETIRE_SECONDS", 0.01):
@@ -8984,6 +9021,49 @@ class DelayNoticeSettlementTest(_TmpRootMixin, unittest.TestCase):
         stored = peer_steward.peer_obligations.ObligationStore().get("delay-" + ref)
         self.assertTrue(stored["observation"]["transfer_ref"])
 
+    def test_self_watch_notice_gets_no_sender_delay_notice(self):
+        # A peer-watch receipt queued to the steward itself: sender == recipient.
+        # An overdue notice would be a second message about the same event to the
+        # same window, so it is skipped; the watch row itself stays pending for
+        # its own delivery and retry, unstamped.
+        pm = peer_steward.peer_message
+        steward_ep = {"harness": "claude", "session_id": "watch-steward", "name": None}
+        watch_id = "a" * 16
+        _text, ref = pm.prepare_peer_message(
+            "[peer-steward] watch_id=%s state=done target=x; exact watch receipt is available"
+            % watch_id,
+            steward_ep, steward_ep, defer=True, refs=["peer-watch:" + watch_id],
+            receipt="peer-steward-watch:" + watch_id)
+        pm._save_pending(dict(pm._read_pending(ref), created=time.time() - 7200))
+        with mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"):
+            self.assertIsNone(peer_steward._ensure_sender_delay_notice_if_due(
+                pm._read_pending(ref)))
+            self.assertIsNone(peer_steward._ensure_sender_delay_notice(pm._read_pending(ref)))
+        store = peer_steward.peer_obligations.ObligationStore()
+        self.assertEqual([d["id"] for d in store.list() if d["id"].startswith("delay-")], [])
+        after = pm._read_pending(ref)
+        self.assertEqual(after["state"], "pending")
+        self.assertNotIn("sender_notice_at", after)
+
+    def test_non_watch_self_message_and_watch_to_other_still_get_delay_notice(self):
+        # The skip is only the self watch receipt: a plain self-addressed message
+        # and a watch-referenced row addressed elsewhere keep the sender notice.
+        pm = peer_steward.peer_message
+        steward_ep = {"harness": "claude", "session_id": "watch-steward-2", "name": None}
+        other = {"harness": "codex", "session_id": "watch-other", "name": None}
+        cases = (
+            pm.prepare_peer_message("self note", steward_ep, steward_ep, defer=True)[1],
+            pm.prepare_peer_message(
+                "watch elsewhere", steward_ep, other, defer=True,
+                refs=["peer-watch:" + "b" * 16],
+                receipt="peer-steward-watch:" + "b" * 16)[1],
+        )
+        with mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"):
+            for ref in cases:
+                with self.subTest(ref=ref):
+                    duty = peer_steward._ensure_sender_delay_notice(pm._read_pending(ref))
+                    self.assertEqual(duty["id"], "delay-" + ref)
+
     def test_open_original_keeps_delay_notice_open(self):
         for state in ("pending", "unknown"):
             with self.subTest(original=state):
@@ -9293,8 +9373,31 @@ class ReceiverStateRetentionCycleTest(_TmpRootMixin, unittest.TestCase):
     def test_claude_form_open_holds_one_carrier_then_delivers_once(self):
         self._held_input_cycle("claude", "sid-child")
 
-    def test_opencode_form_open_holds_one_carrier_then_delivers_once(self):
-        self._held_input_cycle("opencode", "sid-opencode")
+    def test_opencode_row_waits_for_the_plugin_callback_with_one_carrier_and_is_never_typed(self):
+        # OpenCode takes no screen inject, open form or not: the row stays pending behind one carrier
+        # that names the plugin callback, and only the plugin's own receipt (here `_receive`) ends it.
+        pm = peer_steward.peer_message
+        harness, sid = "opencode", "sid-opencode"
+        with self._world(harness, sid, empty=False):
+            rc, line, ref = self._prompt(harness, sid)
+            self.assertEqual(rc, 0, line)
+            self.assertIn("reason=awaiting-native-callback", line)
+            self.assertEqual(self.sent, [])
+            self.assertEqual(pm._read_pending(ref)["state"], "pending")
+            duty = self._duty(ref)
+            self.assertIsNotNone(duty, "a verified endpoint keeps exactly one carrier")
+            self.assertEqual(duty["state"], "pending")
+            for empty in (False, True):       # even a window that frees up is not typed into
+                self.host.status["empty"] = empty
+                store = self._pass()
+                self.assertEqual(self.sent, [])
+                self.assertEqual(pm._read_pending(ref)["state"], "pending")
+                self.assertEqual(store.get("message-" + ref)["state"], "pending")
+                self.assertEqual(store.get("message-" + ref)["observation"]["reason"], "awaiting-native-callback")
+            self._receive(ref, harness, sid)
+            store = self._pass()
+            self.assertEqual(store.get("message-" + ref)["state"], "complete")
+            self.assertEqual(self.sent, [])
 
     # --- 5.3 Codex interrupted conversation + busy input -------------------------
     class _AppServer:

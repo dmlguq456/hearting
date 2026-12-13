@@ -111,6 +111,7 @@ from dispatch_contract import (  # noqa: E402
     parse_registry_metadata,
     process_identity_disposition,
     launched_attempt_identity,
+    reap_watcher_state,
     reconcile_attempt_terminal,
     residue_live_pids,
     resolve_attempt_cleanup,
@@ -125,11 +126,13 @@ from codex_dispatch_terminal import (  # noqa: E402
     REVIEW_BLOCKING_NOTE,
     review_blocking_handoff,
     inspect_terminal_attempt,
+    inspect_terminal_log,
     terminal_envelope_observed,
+    _escape_and_bound,
 )
 from dispatch_degradation import record_degradation  # noqa: E402
 from dispatch_attempt_policy import (  # noqa: E402
-    SAME_PROVIDER_REFUSAL, content_refusal, provider_failure_kind,
+    SAME_PROVIDER_REFUSAL, content_refusal, provider_failure_kind, readable_result,
 )
 from dispatch_supervisor_terminal import (  # noqa: E402
     classify_supervisor_log, missing_result_terminal,
@@ -1335,6 +1338,61 @@ def _child_note(jobs: str, child, key: str = "note") -> str | None:
         return None
 
 
+def _is_blocked_owner_row(row) -> bool:
+    """The blocked_owner_followup gate, without its corrections sub-gate."""
+    meta = getattr(row, "metadata", None) or {}
+    return (getattr(row, "status", None) == "done" and meta.get("worker_type") == "owner"
+            and meta.get("note") == "dead-worker-blocked")
+
+
+def _receipt_has_blocked_owner(jobs: str, children) -> bool:
+    """True when the receipt holds a done owner child that ended dead-worker-blocked.
+
+    A BLOCKED owner's notice body predates the blocker line and delivery
+    recovery matches already-sent bytes against completion_match_followups,
+    whose legacy variant omits that body; adding any blocker line would leave
+    no variant equal to what main delivered. The suppression is therefore
+    receipt-wide, not per child: a sibling's line in a mixed receipt (say a
+    BLOCKED frame next to the owner) would push the pre-line body out of the
+    current and ignore_answer variants just the same. Mirror
+    blocked_owner_followup's owner/note gate, without its corrections
+    sub-gate: answered or not, both pre-line bodies (the blocked-owner text
+    and the generic handle) must reproduce."""
+    if not jobs:
+        return False
+    for child in children or ():
+        # Only a child that would carry a blocker line can be that owner; an
+        # unreadable row is skipped, never allowed to fail the whole notice.
+        if child.get("required_action") != "inspect-done-failure":
+            continue
+        try:
+            if _is_blocked_owner_row(exact_attempt_row(Path(jobs), child["attempt_id"])):
+                return True
+        except Exception:  # advisory gate only, like _child_blocker_line
+            continue
+    return False
+
+
+def _child_blocker_line(jobs: str, child, *, suppress: bool = False) -> str:
+    """`Blocker reported by <attempt>: <why>`, the blocker line of a BLOCKED child's own final handoff, read
+    from its log as the next round's worker reads it and escaped/bounded like a PASS note; "" when none,
+    unreadable, or suppressed for the whole receipt (see _receipt_has_blocked_owner)."""
+    if suppress:
+        return ""
+    try:
+        row = exact_attempt_row(Path(jobs), child["attempt_id"])
+        meta = row.metadata
+        if _is_blocked_owner_row(row):
+            return ""
+        view = (inspect_terminal_log(meta.get("log_file")) or {}) if readable_result(meta) == "BLOCKED" else {}
+        blocker = str(view.get("blocker") or "").strip()
+        if view.get("verdict") != "BLOCKED" or blocker in {"", "-", "none"}:
+            return ""
+        return f"Blocker reported by {child['attempt_id']}: {_escape_and_bound(blocker)[0]}"
+    except Exception:  # advisory text only: an unreadable row or log keeps the notice as it was
+        return ""
+
+
 def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
     """`Next ready:` lines for an owner's depth-2 stage/review row that just finished; [] when unsure.
 
@@ -1554,7 +1612,10 @@ def blocked_owner_followup(row: ChildRow | None, *, jobs, agent_home=ROOT, ignor
 
 
 # Current body first. The remaining variants are only for exact delivery matching.
-COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_answer": True})
+# ``legacy_refusal_tail`` reproduces the body main delivered before the refused-review tail
+# changed: the provider line is present, but the tail is the pre-refusal wording.
+COMPLETION_MATCH_VARIANTS = ({}, {"include_provider_failure": False}, {"ignore_answer": True},
+                             {"legacy_refusal_tail": True})
 
 
 def completion_match_followups(receipt: dict, *, jobs: str, current: str | None = None) -> tuple[str, ...]:
@@ -1566,24 +1627,28 @@ def completion_match_followups(receipt: dict, *, jobs: str, current: str | None 
 
 
 def completion_followup_text(receipt: dict, *, jobs: str, include_provider_failure: bool = True,
-                             ignore_answer: bool = False) -> str:
+                             ignore_answer: bool = False, legacy_refusal_tail: bool = False) -> str:
     if not include_provider_failure:
         return _completion_work_followup(receipt, jobs=jobs, legacy=True)  # exact shipped body for replay matching
     lines = []
     refused = False
+    suppress_blocker_lines = _receipt_has_blocked_owner(jobs, receipt.get("children"))
     for child in receipt.get("children") or ():
         # The receipt keeps its delivery identity; the closed row holds the kind.
         if child.get("required_action") == "inspect-done-failure" and jobs:
             if kind := provider_failure_kind(_child_note(jobs, child, "provider_failure_kind")):
                 lines.append(f"Provider failure for {child['attempt_id']} was {kind}.")
                 refused = refused or content_refusal(kind)
+            elif blocker := _child_blocker_line(jobs, child, suppress=suppress_blocker_lines):
+                lines.append(blocker)
     if refused:
         lines.append(SAME_PROVIDER_REFUSAL)
-    lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer))
+    lines.append(_completion_work_followup(receipt, jobs=jobs, ignore_answer=ignore_answer, refused=refused,
+                                           legacy_refusal_tail=legacy_refusal_tail))
     return "\n".join(lines)
 
 
-def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False, ignore_answer: bool = False) -> str:
+def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False, ignore_answer: bool = False, refused: bool = False, legacy_refusal_tail: bool = False) -> str:
     if settled_parent_close(receipt.get("children")):
         return ("Parent-requested close has settled. No harvest, next-stage launch, "
                 "route restart, or manual finalization is required.")
@@ -1656,7 +1721,8 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
         remaining = [child for child in receipt["children"]
                      if work_commands.get(child["attempt_id"]) not in blocked_notes]
         return "\n".join(blocked_notes.values()) + ("\n" + _completion_work_followup(
-            {**receipt, "children": remaining}, jobs=jobs, ignore_answer=ignore_answer) if remaining else "")
+            {**receipt, "children": remaining}, jobs=jobs, ignore_answer=ignore_answer, refused=refused,
+            legacy_refusal_tail=legacy_refusal_tail) if remaining else "")
     gap_starts = _group_gap_starts(receipt, jobs)
     commands = list(dict.fromkeys(work_commands.get(child["attempt_id"]) or gap_starts.get(child["attempt_id"]) or
                 completion_harvest_command(child["attempt_id"], child["required_action"],
@@ -1678,7 +1744,11 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
                 + "Continue the existing work with its exact handle:\n"
                 + "\n".join(dict.fromkeys(command for command in commands if command))
                 + "\nThis reuses registered attempts and the shared outcome/cleanup controller. "
-                  "No replacement launch or manual workflow/cycle finalization is implied.")
+                + ("The handle runs this review once more on this route without the refused harness and model, "
+                   "or its receipt says why not and what to run (for a route pinned to that harness, how to move "
+                   "the pin). No manual workflow/cycle finalization is implied."
+                   if refused and not legacy_refusal_tail else
+                   "No replacement launch or manual workflow/cycle finalization is implied."))
     if work_commands:
         text = "\n".join(dict.fromkeys(command for command in commands if command))
         return ("\n".join(parked_notes) + ("\n" if parked_notes else "")
@@ -4903,6 +4973,18 @@ def _join_snapshot(
         time.sleep(interval)
 
 
+def _settle_lost_watcher(jobs: Path, row: ChildRow, previous=None) -> dict[str, object]:
+    """Take the last step of an open detached attempt whose post-exit watcher ended before
+    its receipt, as that watcher would: close it, and close a repeated refusal typed.
+    Any other row is left to its live watcher or a recovering join, unwritten."""
+    if row.status not in OPEN_STATES or reap_watcher_state(row.metadata) != "lost":
+        return {"attempt_id": row.attempt_id, "closed": False, "reason": "terminal-commit-pending"}
+    outcome = settle_finished_attempt(jobs, row, previous)
+    if outcome.get("closed") is False and str(outcome.get("reason") or "").startswith("completion-"):
+        outcome = settle_finished_attempt(jobs, row, (False, outcome["reason"]))
+    return outcome
+
+
 def join_selected_attempts(*, jobs: Path, expected_attempts: set[str],
                            timeout: float = 0.0, interval: float = 2.0,
                            recover: bool = True, observation_context=None,
@@ -4918,15 +5000,20 @@ def join_selected_attempts(*, jobs: Path, expected_attempts: set[str],
         return [exact_attempt_row(jobs, attempt, registry_append_only=registry_append_only)
                 for attempt in sorted(attempts)]
 
+    initial = refresh(expected_attempts)
+    # A read-only wait still takes a lost watcher's step: a person's session has no other settler.
+    lost_watcher = not recover and any(
+        row.status in OPEN_STATES and reap_watcher_state(row.metadata) == "lost" for row in initial)
     return _join_snapshot(
         jobs=jobs,
-        initial=refresh(expected_attempts), refresh=refresh,
+        initial=initial, refresh=refresh,
         identity={"selected_attempts": ",".join(sorted(expected_attempts))},
         interval=interval, timeout=timeout, liveness_command=None,
         liveness_probe_timeout=30.0, env=None,
         recovery=(lambda row: recover_receiptless_attempt(jobs, row)) if recover else None,
         observation_jobs=jobs if recover else None,
-        settlement=(lambda row, previous=None: settle_finished_attempt(jobs, row, previous)) if recover else None,
+        settlement=(lambda row, previous=None: settle_finished_attempt(jobs, row, previous)) if recover
+        else (lambda row, previous=None: _settle_lost_watcher(jobs, row, previous)) if lost_watcher else None,
         observation_context=observation_context,
         registry_append_only=registry_append_only,
         stop_when=stop_when,

@@ -195,17 +195,17 @@ const sentLines=b=>b.sent().map(r=>r.map(x=>x.text).join(''));
   const n={id:'n',revision:'r',answerable:true,questions:[{id:'q',question:'NEXT_Q',choices:['One']}]};
   const b=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
   b.update([a,n]);b.enter();b.input(Buffer.from('\x1b[B\r'));await tick();
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);
   // Its session has it within seconds: the line stays (it went here before), and the panel keeps asking for it.
   now+=5000;b.update([{...a,answerable:false,request_state:'received'},n]);
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);assert.deepEqual(b.references().map(x=>x.id),['a','n']);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);assert.deepEqual(b.references().map(x=>x.id),['a','n']);
   now+=60000;b.update([{...a,answerable:false,request_state:'applied'},n]);
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);
   // A next question comes: the line keeps its place first, the next question after it (the existing order).
   b.update([{...a,answerable:false,request_state:'applied'},n,{id:'m',revision:'r',answerable:true,questions:[{id:'q',question:'THIRD_Q',choices:['X']}]}]);
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);assert.match(JSON.stringify(b.summary()),/NEXT_Q/);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);assert.match(JSON.stringify(b.summary()),/NEXT_Q/);
   // Nine minutes after it was sent it still stands; past ten it goes at the next paint and the next update.
-  now+=(9*60-65)*1000;assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);
+  now+=(9*60-65)*1000;assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);
   now+=61000;assert.deepEqual(sentLines(b),[]);
   b.update([{...a,answerable:false,request_state:'applied'},n]);assert.deepEqual(b.references().map(x=>x.id),['n']);
   // A delivery that failed still brings the question back with its word.
@@ -228,9 +228,9 @@ const sentLines=b=>b.sent().map(r=>r.map(x=>x.text).join(''));
   const a={id:'a',revision:'r',answerable:true,questions:[{id:'q',question:'FIRST_Q',choices:['Alpha','Beta']}]};
   const b=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
   b.update([a]);b.enter();b.input(Buffer.from('\x1b[B\r'));await tick();
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);
   b.update([{...a,answerable:false,request_state:'received'}]);
-  assert.deepEqual(sentLines(b),['✓ answer sent · Beta']);
+  assert.deepEqual(sentLines(b),['✓ answer sent · Beta (FIRST_Q)']);
   // The clock goes an hour back: the sent moment is ahead of now, so the line has no age to keep it.
   now-=60*60*1000;
   assert.deepEqual(sentLines(b),[]);

@@ -267,11 +267,35 @@ def _attach_v2_shell_tasks(sess, observed, db, session_id, *, tree=None, kids=No
         observed_at = _shell_jobs.valid_epoch(
             updated_ms, milliseconds=isinstance(updated_ms, (int, float)) and not isinstance(updated_ms, bool))
         is_native_shell = native_record_kind == "session-message-shell"
-        native_status = str(native.get("native_status") or "unknown") if is_native_shell else "acknowledged"
+        # Foreground assistant shell: no background mark on the invocation, and
+        # the invocation itself is the execution (running, then completed/error).
+        # A background invocation completes at once while the shell runs on, so
+        # only the foreground kind may read its end from the invocation.
+        background_requested = native.get("background_requested")
+        if not isinstance(background_requested, bool):
+            inputs = native.get("input") if isinstance(native.get("input"), dict) else {}
+            background_requested = True if is_native_shell else inputs.get("background") is True
+        is_foreground = not is_native_shell and not background_requested
+        invocation_status = native.get("invocation_status") if not is_native_shell else None
+        invocation_key = str(invocation_status or "").lower()
+        if is_native_shell:
+            native_status = str(native.get("native_status") or "unknown")
+        elif is_foreground:
+            native_status = ("running" if invocation_key == "streaming" else
+                             invocation_key if invocation_key in ("running", "completed", "error")
+                             else "acknowledged")
+        else:
+            native_status = "acknowledged"
+        invocation_completed = (_shell_jobs.valid_epoch(
+            native.get("invocation_completed_at_ms"), milliseconds=True)
+            if not is_native_shell else None)
         completed_at = (_shell_jobs.valid_epoch(native.get("completed_at_ms"), milliseconds=True)
-                        if is_native_shell else None)
+                        if is_native_shell else
+                        invocation_completed if is_foreground and invocation_key in ("completed", "error")
+                        else None)
         exit_code = native.get("exit_code") if isinstance(native.get("exit_code"), int) \
-            and not isinstance(native.get("exit_code"), bool) else None
+            and not isinstance(native.get("exit_code"), bool) \
+            and (is_native_shell or is_foreground) else None
         locator = (_native_shell_output_locator(native_id, data_root=native_data_root)
                    if is_native_shell else None)
         output_path = locator.get("path") if isinstance(locator, dict) else None
@@ -279,14 +303,46 @@ def _attach_v2_shell_tasks(sess, observed, db, session_id, *, tree=None, kids=No
             native_status.lower() in {"completed", "complete", "exited", "failed", "error",
                                       "cancelled", "canceled", "stopped"}
             or completed_at is not None or exit_code is not None)
-        invocation_completed = (_shell_jobs.valid_epoch(
-            native.get("invocation_completed_at_ms"), milliseconds=True)
-            if not is_native_shell else None)
+        invocation_terminal = is_foreground and (
+            invocation_key in {"completed", "complete", "error", "failed"}
+            or completed_at is not None or exit_code is not None)
+        execution_terminal = native_terminal or invocation_terminal
         item = dict(previous)
         previous_terminal = _native_terminal(previous)
-        current_native_running = (is_native_shell and native_status.lower() == "running"
-                                  and not previous_terminal)
-        current_native_terminal = native_terminal or previous_terminal
+        current_native_running = (
+            (is_native_shell and native_status.lower() == "running"
+             or is_foreground and invocation_key in ("running", "streaming"))
+            and not previous_terminal)
+        current_native_terminal = execution_terminal or previous_terminal
+        if is_foreground:
+            background_state, background_source = "unknown", None
+            background_reason = "opencode-assistant-shell-not-background"
+        else:
+            background_state, background_reason = "confirmed", None
+            background_source = ("opencode.v2.session-message.background-true"
+                                 if is_native_shell else
+                                 "opencode.v2.assistant-shell.input-background-true")
+        if is_native_shell:
+            execution_source = "opencode.v2.session-message.exact-query"
+        elif is_foreground and (current_native_running or execution_terminal):
+            execution_source = "opencode.v2.assistant-shell.exact-query"
+        else:
+            execution_source = previous.get("current_execution_source")
+        if previous_terminal and not execution_terminal:
+            execution_reason = "native-terminal-cache-prevents-resurrection"
+        elif execution_terminal:
+            execution_reason = "native-terminal-row"
+        elif current_native_running:
+            execution_reason = None
+        elif is_native_shell:
+            execution_reason = "exact-native-row-is-not-running"
+        elif is_foreground:
+            execution_reason = "assistant-shell-invocation-not-running"
+        else:
+            execution_reason = previous.get("current_execution_reason")
+        process_reason = ("native-shell-terminal-record" if native_terminal else
+                          "assistant-shell-invocation-terminal-record" if invocation_terminal else
+                          "opencode-background-process-id-unobserved")
         item.update({
             "harness": "opencode", "session_id": session_id,
             "attempt_id": attempt_id,
@@ -294,10 +350,9 @@ def _attach_v2_shell_tasks(sess, observed, db, session_id, *, tree=None, kids=No
             "source_locator": os.path.realpath(db), "native_id": native_id,
             "native_id_kind": native_id_kind,
             "native_record_kind": native_record_kind,
-            "background_state": "confirmed",
-            "background_source": "opencode.v2.session-message.background-true"
-            if is_native_shell else "opencode.v2.assistant-shell.input-background-true",
-            "background_reason": None,
+            "background_state": background_state,
+            "background_source": background_source,
+            "background_reason": background_reason,
             "identity_link_state": "ambiguous-cross-namespace-id"
             if native_id in ambiguous_ids else "native-id-unlinked",
             "native_call_id": native.get("call_id"), "command": (native.get("input") or {}).get("command"),
@@ -313,27 +368,21 @@ def _attach_v2_shell_tasks(sess, observed, db, session_id, *, tree=None, kids=No
                 "running" if current_native_running else
                 "unknown" if is_native_shell else
                 previous.get("current_execution_state", "unknown")),
-            "current_execution_source": (
-                "opencode.v2.session-message.exact-query" if is_native_shell else
-                previous.get("current_execution_source")),
-            "current_execution_reason": (
-                "native-terminal-cache-prevents-resurrection" if previous_terminal and not native_terminal else
-                "native-terminal-row" if native_terminal else
-                None if current_native_running else
-                "exact-native-row-is-not-running" if is_native_shell else
-                previous.get("current_execution_reason")),
+            "current_execution_source": execution_source,
+            "current_execution_reason": execution_reason,
             "current_execution_at": (collection_at if current_native_running else
                                      None if is_native_shell or current_native_terminal else
                                      previous.get("current_execution_at")),
             "native_status": native_status,
-            "native_status_source": native.get("native_status_source"),
-            "invocation_status": native.get("invocation_status") if not is_native_shell else None,
+            "native_status_source": (
+                native.get("native_status_source") if not is_foreground else
+                "opencode.v2.assistant-shell.state.status"),
+            "invocation_status": invocation_status,
             "invocation_completed_at": invocation_completed,
             "completed_at": completed_at,
             "exit_code": exit_code,
-            "process_state": "dead" if native_terminal else "unknown",
-            "process_reason": ("native-shell-terminal-record" if native_terminal
-                               else "opencode-background-process-id-unobserved"),
+            "process_state": "dead" if execution_terminal else "unknown",
+            "process_reason": process_reason,
             "output_path": output_path,
             "output_coverage": "sampled" if output_path or native.get("native_output_observed")
             else "unavailable",
@@ -365,6 +414,16 @@ def _attach_v2_shell_tasks(sess, observed, db, session_id, *, tree=None, kids=No
     for item in state.get("jobs", {}).values():
         if str(item.get("native_id")) in ambiguous_ids:
             item["identity_link_state"] = "ambiguous-cross-namespace-id"
+    # Foreground shells are every shell call, not rare background tasks: drop
+    # the ones the panel would not show anyway (done past its afterglow), so
+    # they cannot crowd the retained background jobs out.
+    for job_key in list(state.get("jobs", {})):
+        item = state["jobs"][job_key]
+        if item.get("native_record_kind") != "assistant-shell-tool-part-foreground":
+            continue
+        done_at = _shell_jobs.valid_epoch(item.get("completed_at"))
+        if done_at is not None and collection_at - done_at > _shell_jobs.DONE_AFTERGLOW_MIN * 60:
+            del state["jobs"][job_key]
     while len(state["jobs"]) > _shell_jobs.MAX_RETAINED_TASKS:
         state["jobs"].popitem(last=False)
         state["overflow"] = True

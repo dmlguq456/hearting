@@ -361,6 +361,7 @@ EXPERIMENT_CHECKPOINT_KEY = re.compile(r"^experiment:[^:]+:checkpoint:")
 # may hold the same words, so every token after that phrase of this run is collected, number or not
 # (a token runs to the next space, `;`, `,`, `:` or the end), and `compute_run_exit` accepts only
 # the one case where all of them are whole integers of one value.
+# Field-less receipts only: a receipt carrying exit_code/host is judged by its fields, in any language.
 COMPUTE_RUN_EXIT = r"run {run_id} on [^\s;]+ ended with exit (?P<token>[^\s;,:]*)"
 WHOLE_INTEGER = re.compile(r"-?[0-9]+")
 
@@ -543,9 +544,24 @@ def notice_is_current(record: dict, *, jobs=None, notice_context=None) -> bool:
     if "answer_binding" in receipt:
         try:
             import human_wait_state as waits
-            waits.message_answer_body(receipt["answer_binding"], current=True)
+            binding = receipt["answer_binding"]
+            waits.message_answer_body(binding, current=True)
+            # The window the answer was bound to: proved changed refuses (keep_claim
+            # ends it and the question stands again); could-not-read only defers.
+            envelope = {key: binding[key]
+                        for key in ("harness", "session_id", "request_id", "question_id")}
+            envelope["turn_id"] = None
+            entry, known = waits._selected_lookup(envelope)
+            if not known or entry is None:
+                return True
+            return waits._answer_attachment_current(
+                entry.get("answer_attachment"), envelope) is not False
+        except OSError:
+            # One failed read only defers: the pre-send record is still pending, so
+            # retention cannot prune it, and the next pass reads it again. A proved
+            # end (ValueError/TypeError below) is the only refusal.
             return True
-        except (OSError, ValueError, TypeError):
+        except (ValueError, TypeError):
             return False
     if receipt["key"].startswith("steward-check:"):
         try:
@@ -553,7 +569,64 @@ def notice_is_current(record: dict, *, jobs=None, notice_context=None) -> bool:
             return bool(steward_check.notice_is_current(record))
         except Exception:  # noqa: BLE001 - unknown evidence stays recoverable
             return True
+    if receipt["key"].startswith(PANEL_KEY_PREFIX):
+        try:
+            return _panel_notice_current(record, receipt["key"], jobs)
+        except Exception:  # noqa: BLE001 - unknown evidence stays recoverable
+            return True
     return _run_notice_superseded(record, notice_context=notice_context) is not True
+
+
+# A steward panel notice (`session_shell._tell_runtime`, 12-11): what the person changed in the panel, told to a steward.
+# Its keys are one family per steward, `steward-panel:<harness>:<session>:<ns>:<n>`, and the newest of the family stands for
+# every older one not delivered yet: the panel writes it to say where the steward stands now when one still waits. An older
+# one is no longer current once a newer one exists, so a carrier never shows two of them, out of order, in one delivery.
+PANEL_KEY_PREFIX = "steward-panel:"
+_PANEL_KEY = re.compile(r"steward-panel:(?P<harness>[a-z]+):(?P<sid>[^:\s]+):(?P<stamp>[0-9]+):(?P<index>[0-9]+)")
+
+
+def panel_key(harness: str, session_id: str, stamp: int, index: int) -> str:
+    return f"{PANEL_KEY_PREFIX}{harness}:{session_id}:{int(stamp)}:{int(index)}"
+
+
+def _panel_order(key):
+    found = _PANEL_KEY.fullmatch(str(key or ""))
+    return (found["harness"], found["sid"], (int(found["stamp"]), int(found["index"]))) if found else None
+
+
+def panel_notices(harness: str, session_id: str, *, jobs=None, root=None) -> list:
+    """Every steward panel notice kept for this steward, oldest first: ``[(order, record)]``, whatever its state."""
+    root = Path(root) if root is not None else _registry(jobs).expanduser().resolve(strict=False).parent
+    found = []
+    for path in pending_delivery.record_directory(root, session_id).glob("delivery-*.json"):
+        if not re.fullmatch(r"delivery-[0-9a-f]{64}", path.stem):
+            continue
+        try:
+            record = pending_delivery.read(root, session_id, path.stem)
+        except (OSError, ValueError, pending_delivery.PendingDeliveryError):
+            continue
+        order = _panel_order(((record or {}).get("receipt") or {}).get("key"))
+        if order and order[:2] == (harness, session_id):
+            found.append((order[2], record))
+    return sorted(found, key=lambda item: item[0])
+
+
+def _record_root(record: dict, jobs=None) -> Path:
+    """The root a notice record was stored under (its own lineage names the registry), else this process's."""
+    for value in record.get("lineage") or ():
+        if isinstance(value, str) and value.startswith(LINEAGE_PREFIX):
+            stored = json.loads(value[len(LINEAGE_PREFIX):])
+            if isinstance(stored, dict) and isinstance(stored.get("jobs"), str) and Path(stored["jobs"]).is_absolute():
+                return Path(stored["jobs"]).parent
+    return _registry(jobs).expanduser().resolve(strict=False).parent
+
+
+def _panel_notice_current(record: dict, key: str, jobs=None) -> bool:
+    order = _panel_order(key)
+    if order is None:
+        return True
+    harness, session_id, mine = order
+    return not any(found > mine for found, _record in panel_notices(harness, session_id, root=_record_root(record, jobs)))
 
 
 def context(receipt: dict, delivery_id: str) -> dict:

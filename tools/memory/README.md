@@ -443,7 +443,9 @@ reinforcement intent without an operation ID stays open if the strength changed 
 cannot rule out a matching write. All tidy batches use the same writer. A change to a kept rule does not use the batch's ten new
 records. Times compare as UTC: in one session the harness's own clock orders its rows; across
 sessions and servers the order is only as good as their clocks agree. One `route:<id>` link of this
-session's own route fills a missing `field:`/`unit:` even among several routes.
+session's own route fills a missing `field:`/`unit:` even among several routes. Only stated
+labels and labels from that explicit link enter the key. The current route can supply delivery
+labels on the record without changing its identity when another session updates it.
 
 ```bash
 mem add durable preference "Put the date in the first column of every table." \

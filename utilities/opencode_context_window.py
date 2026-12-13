@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import secrets
 import sys
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -20,7 +22,31 @@ except ImportError:  # package import in focused unit tests
 
 
 class OpenCodeContextError(ValueError):
-    """The selected OpenCode model's effective native limit cannot be verified."""
+    """The selected OpenCode model's effective native limit cannot be verified.
+
+    `stage` names the preparation step that was running (version/before/after)
+    when the error was raised, from values the preparation flow already knows;
+    `timeout_like` marks a failure that was only a stall (the inspection
+    client did not answer in time), as opposed to a non-zero exit or a model
+    error. The dispatch row records both so a later reader can tell the cases
+    apart without the stdout receipt.
+
+    `probe_marker`/`probe_cleared` describe the timed-out probe's own marker
+    processes (see `_PROBE_MARKER_ENV`): `probe_cleared` is True only when the
+    failed probe's marked processes were confirmed gone, False when any were
+    still alive after the reap attempt, and None when no probe was involved.
+    A timeout retry may launch only on a confirmed-clear (or unknown, for
+    errors raised outside a real probe).
+    """
+
+    def __init__(self, *args: object, stage: str | None = None,
+                 timeout_like: bool = False, probe_marker: str | None = None,
+                 probe_cleared: bool | None = None) -> None:
+        super().__init__(*args)
+        self.stage = stage
+        self.timeout_like = timeout_like
+        self.probe_marker = probe_marker
+        self.probe_cleared = probe_cleared
 
 
 class OpenCodeInspectionUnavailable(OpenCodeContextError):
@@ -32,6 +58,18 @@ class OpenCodeInspectionUnavailable(OpenCodeContextError):
 # How long the installed runtime is given to answer each question before launch.
 VERSION_TIMEOUT_SECONDS = 5
 INSPECTION_TIMEOUT_SECONDS = 30
+# After TERM to a failed inspection client's own process group, how long its
+# members get to finish before the group is KILLed. Short on purpose: these
+# servers have been seen ignoring TERM for tens of seconds, and a failed
+# launch must not be made slower by the cleanup that bounds it.
+_GROUP_TERMINATE_GRACE_SECONDS = 2.0
+# Every inspection client gets this environment variable, in its own env copy
+# only, with a fresh random value per run. The client's `serve --stdio` child
+# inherits it, so a failed probe can find its own server in /proc even after
+# the server setsid'd out of the client's process group and the client's death
+# reparented it. The value is never written back to the caller's env, the
+# worker env, or any dispatch row, and no other probe shares it.
+_PROBE_MARKER_ENV = "HEARTING_INSPECTION_MARKER"
 
 
 def _integer_limit(limits: Mapping[str, object], key: str, *, required: bool) -> int | None:
@@ -60,12 +98,249 @@ def _json_objects(output: str):
             yield value
 
 
+def _signal_owned_group(pgid: int, sig: int) -> bool:
+    """Signal the inspection client's own group, and no other group.
+
+    `pgid` is the pid of the child this module spawned with
+    `start_new_session=True`, captured while it was the session leader, so
+    the group is ours by construction. The launcher's own group and pid 1
+    are refused outright, so a failed probe can never signal the launcher
+    itself or the shared service it does not own.
+    """
+    if pgid <= 1 or pgid == os.getpgrp():
+        return False
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return True
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _new_probe_marker() -> str:
+    return (f"hearting-inspection-{os.getpid()}-{time.time_ns()}"
+            f"-{secrets.token_hex(16)}")
+
+
+def _proc_state_and_start(pid: int) -> tuple[str, str] | None:
+    """(state, starttime) from /proc/<pid>/stat, or None when it is gone."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        tail = raw[raw.rfind(")") + 1:].split()
+        return tail[0], tail[19]
+    except (IndexError, ValueError):
+        return None
+
+
+def _marker_processes(marker: str) -> list[tuple[int, str]]:
+    """Live (pid, starttime) pairs whose environ carries this probe's marker.
+
+    Only an exact `NAME=value` entry matches, so a different probe's marker,
+    a worker's attempt tag, and every unrelated process are invisible here.
+    Processes whose environ cannot be read (another uid, or one that exited
+    mid-scan) are skipped: the processes a probe spawns run as this uid and
+    are dumpable, so their environ is readable.
+    """
+    wanted = f"{_PROBE_MARKER_ENV}={marker}".encode()
+    found: list[tuple[int, str]] = []
+    try:
+        entries = tuple(Path("/proc").iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid == os.getpid():
+            continue
+        identity = _proc_state_and_start(pid)
+        if identity is None or identity[0] in ("Z", "X"):
+            continue
+        try:
+            environ = (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        if wanted in environ.split(b"\0"):
+            found.append((pid, identity[1]))
+    return found
+
+
+def _marker_process_alive(pid: int, start: str) -> bool:
+    """True only while this exact (pid, starttime) is a live process."""
+    identity = _proc_state_and_start(pid)
+    return (identity is not None and identity[1] == start
+            and identity[0] not in ("Z", "X"))
+
+
+def _signal_marker_processes(marker: str, sig: int,
+                             known: list[tuple[int, str]] | tuple[tuple[int, str], ...] = ()
+                             ) -> list[tuple[int, str]]:
+    """Signal exactly this probe's marker processes, re-verified per pid.
+
+    The candidate set is a fresh /proc scan unioned with `known` (identities
+    captured by an earlier scan). Before any signal, each candidate's pid and
+    starttime are re-read and its environ must still carry the exact marker
+    entry, so a pid reused since the scan, or a process belonging to another
+    probe or window, is never signaled. Returns the (pid, starttime) pairs
+    actually signaled.
+    """
+    wanted = f"{_PROBE_MARKER_ENV}={marker}".encode()
+    candidates = dict(_marker_processes(marker))
+    for pid, start in known:
+        candidates.setdefault(pid, start)
+    signaled: list[tuple[int, str]] = []
+    for pid, start in candidates.items():
+        if pid <= 1 or pid == os.getpid():
+            continue
+        if not _marker_process_alive(pid, start):
+            continue
+        try:
+            environ = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            continue
+        if wanted not in environ.split(b"\0"):
+            continue
+        # Re-read the start time immediately before signaling: the environ
+        # check above proves the process is a marker carrier, this proves it
+        # is still the same process the scan captured.
+        if not _marker_process_alive(pid, start):
+            continue
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            continue
+        signaled.append((pid, start))
+    return signaled
+
+
+def _reap_process_group(proc: subprocess.Popen, marker: str) -> bool:
+    """TERM then KILL a failed client's group AND its marker processes.
+
+    Called only on failure paths (timeout, non-zero exit, exception); a
+    client that exited 0 keeps its normal shutdown and is never signaled.
+    The group TERM collects in-group grandchildren, but the real
+    `serve --stdio` is its own session leader (setsid): no group signal can
+    reach it, and once the client dies it reparents out of reach of any
+    descendant walk. The per-probe marker env it inherited is therefore
+    signaled by exact pid (after pid+start re-verification) alongside the
+    group. Returns True only when the client is reaped and no marker process
+    and no group member remains; a timeout retry is launched only then.
+    """
+    pgid = proc.pid
+    _signal_owned_group(pgid, signal.SIGTERM)
+    marked = _signal_marker_processes(marker, signal.SIGTERM)
+    deadline = time.monotonic() + _GROUP_TERMINATE_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        alive = [(pid, start) for pid, start in marked
+                 if _marker_process_alive(pid, start)]
+        if alive:
+            marked = alive
+        elif proc.poll() is not None and not _group_alive(pgid):
+            # One rescan for a marker child born while the group was dying.
+            fresh = _marker_processes(marker)
+            if not fresh:
+                return True
+            marked = _signal_marker_processes(marker, signal.SIGTERM, known=fresh)
+            if not marked:
+                marked = fresh
+            continue
+        time.sleep(0.02)
+    if (proc.poll() is None or _group_alive(pgid)
+            or any(_marker_process_alive(pid, start) for pid, start in marked)):
+        _signal_owned_group(pgid, signal.SIGKILL)
+        marked = _signal_marker_processes(marker, signal.SIGKILL, known=marked)
+        try:
+            proc.kill()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.wait(timeout=_GROUP_TERMINATE_GRACE_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    deadline = time.monotonic() + _GROUP_TERMINATE_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        alive = [(pid, start) for pid, start in marked
+                 if _marker_process_alive(pid, start)]
+        if alive:
+            marked = alive
+        elif proc.poll() is not None and not _group_alive(pgid):
+            fresh = _marker_processes(marker)
+            if not fresh:
+                return True
+            marked = _signal_marker_processes(marker, signal.SIGKILL, known=fresh)
+            if not marked:
+                marked = fresh
+            continue
+        time.sleep(0.02)
+    return (proc.poll() is not None and not _group_alive(pgid)
+            and not _marker_processes(marker))
+
+
+def _run_in_process_group(command: list[str], *, cwd: str, env: Mapping[str, str],
+                          timeout: float,
+                          probe_marker: str | None = None) -> subprocess.CompletedProcess:
+    """Run one inspection client in its own session and reap only its own.
+
+    `api --standalone` spawns its own `serve --stdio` server child. Owning
+    the client's process group collects grandchildren that stay in it, but
+    the server itself setsid's into its own session, so group signals alone
+    never reach it (review 🔴-1: confirmed live orphans). The unique marker
+    placed in this client's env copy is inherited by that server, and a
+    failure path signals exactly those marker pids after re-verification.
+    """
+    marker = probe_marker or _new_probe_marker()
+    child_env = dict(env)
+    child_env[_PROBE_MARKER_ENV] = marker
+    proc = subprocess.Popen(command, cwd=cwd, env=child_env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException as exc:
+        cleared = _reap_process_group(proc, marker)
+        # `communicate` after a timeout is not retried here (the group is
+        # gone); close its pipes instead of leaving them to the gc.
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except (AttributeError, OSError, ValueError):
+                pass
+        if isinstance(exc, subprocess.TimeoutExpired):
+            exc.probe_marker = marker  # type: ignore[attr-defined]
+            exc.probe_cleared = cleared  # type: ignore[attr-defined]
+        raise
+    if proc.returncode != 0:
+        _reap_process_group(proc, marker)
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
 def _run(command: list[str], *, cwd: str, env: Mapping[str, str]) -> str:
     try:
-        result = subprocess.run(command, cwd=cwd, env=dict(env), text=True,
-                                capture_output=True, timeout=INSPECTION_TIMEOUT_SECONDS, check=False)
+        result = _run_in_process_group(command, cwd=cwd, env=env,
+                                       timeout=INSPECTION_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        raise OpenCodeInspectionUnavailable(
+            f"cannot inspect installed OpenCode model limits: {exc}",
+            timeout_like=True,
+            probe_marker=getattr(exc, "probe_marker", None),
+            probe_cleared=getattr(exc, "probe_cleared", None)) from exc
     except (OSError, subprocess.SubprocessError) as exc:
-        raise OpenCodeInspectionUnavailable(f"cannot inspect installed OpenCode model limits: {exc}") from exc
+        raise OpenCodeInspectionUnavailable(
+            f"cannot inspect installed OpenCode model limits: {exc}") from exc
     if result.returncode != 0:
         raise OpenCodeInspectionUnavailable(
             f"installed OpenCode limit inspection exited {result.returncode}"
@@ -83,8 +358,8 @@ def _installed_command(command: str | None = None,
 
 def _installed_version(command: str, *, cwd: str, env: Mapping[str, str]) -> str | None:
     try:
-        result = subprocess.run([command, "--version"], cwd=cwd, env=dict(env), text=True,
-                                capture_output=True, timeout=VERSION_TIMEOUT_SECONDS, check=False)
+        result = _run_in_process_group([command, "--version"], cwd=cwd, env=env,
+                                       timeout=VERSION_TIMEOUT_SECONDS)
     except (OSError, subprocess.SubprocessError):
         return None
     if result.returncode != 0:
@@ -93,14 +368,22 @@ def _installed_version(command: str, *, cwd: str, env: Mapping[str, str]) -> str
     return ".".join(str(part) for part in parsed) if parsed else None
 
 
-def _resolved_config(*, cwd: str, env: Mapping[str, str], command: str) -> dict[str, object]:
-    output = _run([command, "debug", "config"], cwd=cwd, env=env)
+def _resolved_config(*, cwd: str, env: Mapping[str, str], command: str,
+                     stage: str | None = None) -> dict[str, object]:
+    try:
+        output = _run([command, "debug", "config"], cwd=cwd, env=env)
+    except OpenCodeContextError as exc:
+        if exc.stage is None:
+            exc.stage = stage
+        raise
     try:
         config = json.loads(output)
     except json.JSONDecodeError as exc:
-        raise OpenCodeContextError("installed OpenCode did not return resolved JSON config") from exc
+        raise OpenCodeContextError(
+            "installed OpenCode did not return resolved JSON config", stage=stage) from exc
     if not isinstance(config, dict):
-        raise OpenCodeContextError("installed OpenCode did not return a resolved JSON object")
+        raise OpenCodeContextError(
+            "installed OpenCode did not return a resolved JSON object", stage=stage)
     return config
 
 
@@ -133,16 +416,23 @@ def _minimum_limits(*sources: Mapping[str, int | None]) -> dict[str, int | None]
     return result
 
 
-def _api_json(path: str, *, cwd: str, env: Mapping[str, str], command: str) -> object:
+def _api_json(path: str, *, cwd: str, env: Mapping[str, str], command: str,
+              stage: str | None = None) -> object:
     # V2's normal API client attaches to the user's managed service. A client
     # environment change cannot reconfigure that already-running process.
     # Standalone gives this bounded config-resolution probe its own server
     # initialized from the exact environment that will be passed to the worker.
-    output = _run([command, "api", "--standalone", "GET", path], cwd=cwd, env=env)
+    try:
+        output = _run([command, "api", "--standalone", "GET", path], cwd=cwd, env=env)
+    except OpenCodeContextError as exc:
+        if exc.stage is None:
+            exc.stage = stage
+        raise
     try:
         return json.loads(output)
     except json.JSONDecodeError as exc:
-        raise OpenCodeContextError(f"OpenCode V2 API {path} did not return JSON") from exc
+        raise OpenCodeContextError(
+            f"OpenCode V2 API {path} did not return JSON", stage=stage) from exc
 
 
 def _v2_location(payload: Mapping[str, object], *, cwd: str) -> str:
@@ -215,16 +505,40 @@ def _v2_model_info(payload: object, *, cwd: str, model: str | None = None) -> di
 
 
 def _v2_snapshot(*, cwd: str, env: Mapping[str, str], command: str,
-                 model: str | None = None) -> dict[str, object]:
+                 model: str | None = None, stage: str = "before") -> dict[str, object]:
     path = "/api/model/default" if model is None else "/api/model"
+    # The timeout retry budget is per snapshot, declared outside the
+    # settlement loop below: an inner reset let one snapshot stall three
+    # times (timeout -> settlement re-read -> timeout -> timeout).
+    timeout_retry_used = False
     for attempt in range(2):
-        payload = _api_json(path, cwd=cwd, env=env, command=command)
+        payload = None
+        # A snapshot that only stalled is asked once more, and only once the
+        # failed probe's marker processes are confirmed gone (a setsid'd
+        # server that survived the reap must not be joined by a second one).
+        # A non-zero exit or a model error is a settled answer and is never
+        # retried. The settlement re-read below is a separate, model-level
+        # retry and does not renew this budget.
+        while True:
+            try:
+                payload = _api_json(path, cwd=cwd, env=env, command=command, stage=stage)
+                break
+            except OpenCodeContextError as exc:
+                if exc.stage is None:
+                    exc.stage = stage
+                if (exc.timeout_like and not timeout_retry_used
+                        and exc.probe_cleared is not False):
+                    timeout_retry_used = True
+                    continue
+                raise
         try:
             # Each `api --standalone` call owns a short-lived server process.
             # This is evidence about resolution of this exact config/location,
             # not a persistent server identity for a later `run` process.
             return _v2_model_info(payload, cwd=cwd, model=model)
         except OpenCodeContextError as exc:
+            if exc.stage is None:
+                exc.stage = stage
             first_snapshot = any(marker in str(exc) for marker in (
                 "default model is unavailable", "default model is malformed",
                 "model list is malformed", "missing or ambiguous",
@@ -234,7 +548,7 @@ def _v2_snapshot(*, cwd: str, env: Mapping[str, str], command: str,
             # V2 documents that a model snapshot can precede initial plugin
             # settlement. Re-read once; never poll indefinitely or invent a row.
             time.sleep(0.05)
-    raise OpenCodeContextError("OpenCode V2 model snapshot remained unavailable")
+    raise OpenCodeContextError("OpenCode V2 model snapshot remained unavailable", stage=stage)
 
 
 def _verify_final_limits(model: str, applied: Mapping[str, int | None],
@@ -247,12 +561,14 @@ def _verify_final_limits(model: str, applied: Mapping[str, int | None],
         actual = final[key]
         if actual is None:
             raise OpenCodeContextError(
-                f"final OpenCode model {model} limit.{key} is missing after context override"
+                f"final OpenCode model {model} limit.{key} is missing after context override",
+                stage="after",
             )
         if actual > cap:
             raise OpenCodeContextError(
                 f"final OpenCode model {model} limit.{key}={actual} exceeds applied cap {cap}; "
-                "a higher-priority managed setting overrides OPENCODE_CONFIG_CONTENT"
+                "a higher-priority managed setting overrides OPENCODE_CONFIG_CONTENT",
+                stage="after",
             )
 
 
@@ -545,13 +861,14 @@ def prepare_launch_context(*, model: str, context_window: str | int,
     if "OPENCODE_RUNTIME_VERSION" in env:
         parsed_version = opencode_runtime.parse_version(env["OPENCODE_RUNTIME_VERSION"])
         if parsed_version is None:
-            raise OpenCodeContextError("opencode-runtime-version-unavailable")
+            raise OpenCodeContextError("opencode-runtime-version-unavailable", stage="version")
         runtime_version = ".".join(str(part) for part in parsed_version)
     else:
         runtime_version = _installed_version(native_command, cwd=cwd, env=env)
         if runtime_version is None:
             # An unread version is not a V1 install: the V1 path cannot read a V2 model's limit.
-            raise OpenCodeInspectionUnavailable("installed OpenCode did not report its version")
+            raise OpenCodeInspectionUnavailable(
+                "installed OpenCode did not report its version", stage="version")
     version_parts = opencode_runtime.parse_version(runtime_version)
     is_v2 = bool(version_parts and opencode_runtime.is_v2(version=version_parts))
     if is_v2:
@@ -560,7 +877,7 @@ def prepare_launch_context(*, model: str, context_window: str | int,
                              else (model_variant or variant))
         before_info = _v2_snapshot(
             cwd=cwd, env=env, command=native_command,
-            model=None if model == "inherit" else model,
+            model=None if model == "inherit" else model, stage="before",
         )
         selected_model = (f"{before_info['providerID']}/{before_info['id']}"
                           if model == "inherit" else model)
@@ -579,11 +896,12 @@ def prepare_launch_context(*, model: str, context_window: str | int,
         final_env = {**env, "OPENCODE_CONFIG_CONTENT": updated}
         after_info = _v2_snapshot(
             cwd=cwd, env=final_env, command=native_command,
-            model=None if model == "inherit" else selected_model,
+            model=None if model == "inherit" else selected_model, stage="after",
         )
         if ((before_info["providerID"], before_info["id"], before_info["modelID"])
                 != (after_info["providerID"], after_info["id"], after_info["modelID"])):
-            raise OpenCodeContextError("OpenCode V2 selected model changed during context override")
+            raise OpenCodeContextError(
+                "OpenCode V2 selected model changed during context override", stage="after")
         final_limits = dict(after_info["limits"])
         _verify_final_limits(selected_model, applied, final_limits)
         compaction = {
@@ -619,29 +937,43 @@ def prepare_launch_context(*, model: str, context_window: str | int,
             "location_identity": str(Path(cwd).resolve(strict=True)),
             "config_identity": hashlib.sha256(updated.encode("utf-8")).hexdigest(),
         }
-    before_config = _resolved_config(cwd=cwd, env=env, command=native_command)
+    before_config = _resolved_config(cwd=cwd, env=env, command=native_command, stage="before")
     selected_model = before_config.get("model") if model == "inherit" else model
     if not isinstance(selected_model, str) or selected_model.count("/") < 1:
-        raise OpenCodeContextError("selected OpenCode model is not declared by resolved native config")
-    configured_limits = _model_limits(before_config, selected_model)
+        raise OpenCodeContextError(
+            "selected OpenCode model is not declared by resolved native config", stage="before")
+    try:
+        configured_limits = _model_limits(before_config, selected_model)
+    except OpenCodeContextError as exc:
+        if exc.stage is None:
+            exc.stage = "before"
+        raise
     try:
         catalog_limits = _native_limits(selected_model, env=env)
-    except OpenCodeContextError:
+    except OpenCodeContextError as exc:
         # Native custom models need no models.dev record. Their existing
         # context declaration is already the consumer's operating limit.
         if configured_limits["context"] is None:
+            if exc.stage is None:
+                exc.stage = "before"
             raise
         catalog_limits = {"context": None, "input": None, "output": None}
     limits = _minimum_limits(catalog_limits, configured_limits)
     updated, applied = apply_context_override(config_content, selected_model, context_window, limits)
     final_env = {**env, "OPENCODE_CONFIG_CONTENT": updated}
-    after_config = _resolved_config(cwd=cwd, env=final_env, command=native_command)
+    after_config = _resolved_config(cwd=cwd, env=final_env, command=native_command, stage="after")
     final_model = after_config.get("model")
     if model == "inherit" and final_model != selected_model:
         raise OpenCodeContextError(
-            f"final OpenCode model {final_model!r} differs from capped inherited model {selected_model!r}"
+            f"final OpenCode model {final_model!r} differs from capped inherited model {selected_model!r}",
+            stage="after",
         )
-    final_limits = _model_limits(after_config, selected_model)
+    try:
+        final_limits = _model_limits(after_config, selected_model)
+    except OpenCodeContextError as exc:
+        if exc.stage is None:
+            exc.stage = "after"
+        raise
     _verify_final_limits(selected_model, applied, final_limits)
     compaction = after_config.get("compaction") if isinstance(after_config, dict) else None
     compaction = compaction if isinstance(compaction, dict) else {}

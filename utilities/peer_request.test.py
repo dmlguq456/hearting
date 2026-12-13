@@ -431,6 +431,106 @@ class RevisionAndCancelTest(Fixture):
         self.assertIn("notice=not-needed", out)
         self.assertTrue(peer_message._request_withdrawn(peer_message._read_pending(ref)))
 
+    def _lifetime(self, ended):
+        """Patch the runtime's ended/live judgment for exactly the `ended` sessions."""
+        import peer_steward_native as native
+        return mock.patch.object(native, "native_lifetime",
+                                 lambda h, s: "ended" if (h, s) in ended else "live")
+
+    def _cancel_rows(self, request_id):
+        directory = pr.requests_dir().parent / "pending"
+        rows = []
+        for path in directory.glob("*.json"):
+            row = json.loads(path.read_text())
+            if (row.get("request") or {}).get("role") == "cancel" \
+                    and row["request"].get("id") == request_id:
+                rows.append(row)
+        return rows
+
+    def test_cancel_to_an_ended_session_queues_no_notice_and_says_why(self):
+        request_id, _ = self.new_request(title="t")
+        with self._lifetime({B}):
+            rc, out = self.request(A, request_id, cancel=True, reason="receiver gone")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("state=cancelled notice=no-receiver reason=recipient-session-ended", out)
+        record = pr.load(request_id)
+        self.assertEqual(record["state"], "cancelled")
+        self.assertIsNone(record["cancel"]["notice_ref"])
+        self.assertEqual(record["cancel"]["notice_skipped"], "no-receiver")
+        self.assertEqual(self._cancel_rows(request_id), [])
+
+    def test_cancel_to_a_live_session_still_sends_its_notice(self):
+        request_id, _ = self.new_request(title="t")
+        with self._lifetime(set()):
+            rc, out = self.request(A, request_id, cancel=True, reason="not needed")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("state=cancelled notice=queued-not-delivered", out)
+        self.assertEqual(len(self._cancel_rows(request_id)), 1)
+        self.assertEqual(self._cancel_rows(request_id)[0]["to"]["session_id"], B[1])
+
+    def test_cancel_whose_recipient_ended_but_successor_lives_notices_the_successor(self):
+        request_id, _ = self.new_request(title="t")
+        self.successors[B] = (B2[1], B2[0])
+        with self._lifetime({B}):
+            rc, out = self.request(A, request_id, cancel=True, reason="not needed")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("state=cancelled notice=queued-not-delivered", out)
+        rows = self._cancel_rows(request_id)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["to"]["session_id"], B2[1])
+
+    def _successor_unreadable_for_b(self, sid, *, harness=None, read_context=None):
+        """The lineage read fails exactly for B: unreadable, forked and unresolved
+        all surface from `session_successor` as OSError, and `follow` then leaves
+        the request on B. Every other session follows normally."""
+        if (harness, sid) == B:
+            raise OSError("handover-unreadable: fixture")
+        return self.successors.get((harness, sid), ("", ""))
+
+    def _patch_successor_unreadable_for_b(self):
+        import dispatch_seat_handover as handover
+        return mock.patch.object(handover, "session_successor", self._successor_unreadable_for_b)
+
+    def test_cancel_whose_successor_read_fails_queues_the_notice_despite_the_ended_original(self):
+        # A live successor may stand behind B while the ledger is unreadable at
+        # the cancel moment: the ended original alone must not drop the notice,
+        # because delivery re-follows the lineage to that successor.
+        request_id, _ = self.new_request(title="t")
+        with self._lifetime({B}), self._patch_successor_unreadable_for_b():
+            rc, out = self.request(A, request_id, cancel=True, reason="not needed")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("state=cancelled notice=queued-not-delivered", out)
+        self.assertNotIn("notice=no-receiver", out)
+        record = pr.load(request_id)
+        self.assertIsNotNone(record["cancel"]["notice_ref"])
+        self.assertNotIn("notice_skipped", record["cancel"])
+        rows = self._cancel_rows(request_id)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["to"]["session_id"], B[1])
+
+    def test_handed_cancel_whose_successor_read_fails_queues_the_notice_despite_the_ended_original(self):
+        # The `_notify_handed_cancel` call site: with the successor read confirmed
+        # absent and B ended the notice is skipped; the retry while the read
+        # fails queues it instead, and stamping the ref clears the earlier skip.
+        import peer_request_cmd as pc
+        self.hold = True
+        request_id, _ = self.new_request(title="t")
+        pr.cancel(request_id, reason="not needed")
+        me = {"harness": A[0], "session_id": A[1]}
+        with self._lifetime({B}):
+            pc._notify_handed_cancel(peer_steward, me, pr.load(request_id))
+        record = pr.load(request_id)
+        self.assertEqual(record["cancel"]["notice_skipped"], "no-receiver")
+        self.assertEqual(self._cancel_rows(request_id), [])
+        with self._lifetime({B}), self._patch_successor_unreadable_for_b():
+            pc._notify_handed_cancel(peer_steward, me, pr.load(request_id))
+        record = pr.load(request_id)
+        self.assertIsNotNone(record["cancel"]["notice_ref"])
+        self.assertNotIn("notice_skipped", record["cancel"])
+        rows = self._cancel_rows(request_id)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["to"]["session_id"], B[1])
+
     def test_cancel_is_the_requesters_alone_and_closed_requests_refuse(self):
         request_id, _ = self.new_request(title="t")
         rc, out = self.request(B, request_id, cancel=True)

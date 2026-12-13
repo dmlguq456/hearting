@@ -59,12 +59,12 @@ def _proc_evidence(pid, claimed_start=None, actual_start=None):
     alive = _alive(pid)
     if not alive or not claimed_start:
         return alive, None
+    from . import procscan
     if actual_start is None:
-        from . import procscan
         actual_start = procscan.read_proc_start(pid)
     if actual_start is None:
         return alive, None
-    return alive, str(actual_start) == str(claimed_start)
+    return alive, procscan.same_start(str(claimed_start), str(actual_start))
 
 
 def _activity_ms(sess):

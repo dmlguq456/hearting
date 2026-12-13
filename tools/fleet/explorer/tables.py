@@ -2465,7 +2465,9 @@ def _question_body(grid, question, private, state, x, right, bottom, y, open_ite
             cursor = grid.put(indent, y, mark, "hearting" if chosen else "dim", limit=right)
             # The number is the question's rose and bold, as `◑` and the popup's numbers are (11-17).
             cursor = grid.put(cursor + 1, y, f"{number}  ", "lvl_r", limit=right)
-            recommendation = ui_text("fleet.session_block.recommended") if spec.get("recommended") == number - 1 else ""
+            recommended = spec.get("recommended")      # a several-choice question may recommend several (12-11)
+            recommendation = ui_text("fleet.session_block.recommended") if (
+                recommended == number - 1 or isinstance(recommended, list) and number - 1 in recommended) else ""
             parts = question_label(label, recommendation, muted=not (selectable or chosen))
             if recommendation and cell_width(parts[-1][0]) < right - cursor:
                 suffix = parts[-1:]

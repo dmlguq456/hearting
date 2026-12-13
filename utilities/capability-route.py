@@ -1094,6 +1094,18 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
             intensity=intensity, field=field, graph=graph, route_plan=route_plan, signals=signals,
             execution_scope=execution_scope)
         capability_source = capability_source or "explicit"
+        if selection_pins and "owner" in selection_pins:
+            # A unit route has no owner: its one leg is a worker, so an owner pin (`--owner H`, the same
+            # statement as `--pin owner=H`) would seal unused and the work would run elsewhere than the
+            # caller believes. Refuse it by name and point at the worker pin instead of converting silently.
+            owner_pin = selection_pins["owner"] or {}
+            target = str(owner_pin.get("harness") or "")
+            if owner_pin.get("model"):
+                target += f":{owner_pin['model']}"
+            if owner_pin.get("effort"):
+                target += f"@{owner_pin['effort']}"
+            raise ValueError(f"compose-unit-conflict:--owner {owner_pin.get('harness') or ''} "
+                             f"(a unit route has no owner; pin the worker instead: --pin worker={target})")
     if route_plan is not None and field is None:
         # A frame proposal's leg may name its field; otherwise the proposed kind's default one.
         leg_field = route_plan["leg"].get("field")
@@ -1915,9 +1927,9 @@ def main():
     cp.add_argument("--owner",choices=("claude","codex","opencode"),help="explicit owner runtime; otherwise use normal selection (same as --pin owner=<harness>)")
     cp.add_argument("--pin",action="append",default=[],metavar="TARGET=HARNESS[:MODEL[@EFFORT]]",
                     help="choose the tool (and optionally model and effort) once; the route seals it for the owner, "
-                         "frame legs or depth-2 workers and every resume/replacement reuses it. TARGET is owner|frame|worker, "
+                         "frame legs or depth-2 workers and every resume/replacement reuses it. TARGET is owner|frame|worker|review, "
                          "e.g. --pin owner=opencode:<provider/model>@<effort> --pin worker=opencode. "
-                         "Top models are accepted for frame only (owner/worker keep the tool and drop the model with a warning)")
+                         "Top models are accepted for frame only (owner/worker/review keep the tool and drop the model with a warning)")
     cp.add_argument("--campaign-key", help="the work stream this route joins, creates, or reopens. "
                     "Defaults check this session's latest route in the same artifact root and the current "
                     "folder's sole active stream, skipping closed campaigns. A folder name or near spelling "
@@ -2363,7 +2375,8 @@ def main():
                     'Dirty edits remain in the original worktree. Read the evidence for original/prepared paths; '
                     'reapply only task-scoped changes when a new worktree was prepared, preserving user data.')
             started={**started, **compose_observations(route)}
-            print(json.dumps(started,ensure_ascii=False),flush=True)
+            from start_receipt import stdout_result
+            print(json.dumps(stdout_result(started),ensure_ascii=False),flush=True)
         # Bookkeeping runs after the work has started: the start does not depend on it (the sweep
         # never closes this route, and a cycle it seals is never the one this route begins or continues).
         _route_autoclose(artifact_root,"compose",route)
@@ -2523,7 +2536,8 @@ def main():
         if access_change is not None:
             result={**result,"access_change":access_change}
         result={**result, **compose_observations(route)}
-        print(json.dumps(result,ensure_ascii=False))
+        from start_receipt import stdout_result
+        print(json.dumps(stdout_result(result),ensure_ascii=False))
         from start_receipt import print_next_line
         print_next_line(result, jobs=jobs)
         return 0

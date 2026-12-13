@@ -3976,6 +3976,35 @@ class DispatchContractTest(unittest.TestCase):
    self.assertIn("continue resource stage host-run",caught.exception.next_action)
    self.assertNotIn("wait for node",caught.exception.next_action)
 
+ def test_not_current_predecessor_gets_the_same_human_step_as_missing(self):
+  # A predecessor marker that stands but is not current (either the generic
+  # not-current fallthrough or resource-stage-not-current) names the same
+  # human-run step as the no-marker case, instead of a bare wait.
+  with tempfile.TemporaryDirectory() as td:
+   base=Path(td)
+   route={"dispatch_contract_version":3,"route_id":"rt-resource-gate0003",
+          "route_hash":"sha256:"+"9"*64,"registry_digest":"sha256:"+"a"*64,
+          "nodes":[{"id":"host-run","depends_on":[],"kind":"resource-runner",
+                    "completion_gate":"resource-exit","continuation":{"kind":"supervised"}},
+                   {"id":"impl-review","depends_on":["host-run"],"kind":"review-worker",
+                    "completion_gate":"code-impl-review","dispatch_depth":2}]}
+   path=base/"route.json"; path.write_text(json.dumps(route),encoding="utf-8")
+   marker_dir=base/".dispatch"/"completion"/route["route_id"]
+   marker_dir.mkdir(parents=True,exist_ok=True)
+   (marker_dir/"host-run.json").write_text(json.dumps({"attempt_id":None,"registered_worker":False}),
+                                           encoding="utf-8")
+   jobs=base/"jobs.log"; jobs.write_text("",encoding="utf-8")
+   for currency in (D.GateCurrency("evidence-changed","fixture"),
+                    D.GateCurrency("resource-stage-not-current",D.RESOURCE_STAGE_UNSETTLED)):
+    with patch_split(D,"completion_marker_is_current",return_value=False), \
+         patch_split(D,"gate_currency",return_value=currency), \
+         patch_split(D,"_sibling_attempt_gate"):
+     with self.assertRaises(D.DispatchContractError) as caught:
+      D.completion_marker_gate(str(path),"impl-review","start",base,jobs,
+                               registry_lines=[],attempt_id="att-review-new")
+    self.assertIn("has no start command yet",caught.exception.next_action)
+    self.assertNotIn("wait for node",caught.exception.next_action)
+
  def _gate_ledger(self,base,route):
   import workflow_state as WS
   return WS.WorkflowLedger(route["route_id"],route["route_hash"],root=base/"workflow")
@@ -7775,8 +7804,8 @@ class ReviewSelfDispositionObserverTest(unittest.TestCase):
   fixture=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
   f=fixture.HistoricalReviewSelfDispositionTest();f.setUp();self.addCleanup(f.doCleanups)
   f.historical_fixture(legacy=True);marker=f.replay()
-  meta=fixture.R._find_attempt_row_metadata(f.jobs,"att-review-self")
-  proof=D._marker_bound_prepare_marker_proof(meta,"att-review-self")
+  meta=fixture.R._find_attempt_row_metadata(f.jobs,f.review_attempt_id)
+  proof=D._marker_bound_prepare_marker_proof(meta,f.review_attempt_id)
   self.assertIsNotNone(proof)
   self.assertEqual(proof.marker,marker)
   self.assertIn(str(f.directory/f"{f.node['id']}.1.json"),dict(proof.immutable_file_digests))
@@ -7785,7 +7814,7 @@ class ReviewSelfDispositionObserverTest(unittest.TestCase):
   self.assertEqual(proof.marker["review_independence"],"independent")
   origin=f.directory/f"{f.node['id']}.1.json"
   origin.write_bytes(origin.read_bytes()+b" ")
-  self.assertIsNone(D._marker_bound_prepare_marker_proof(meta,"att-review-self"))
+  self.assertIsNone(D._marker_bound_prepare_marker_proof(meta,f.review_attempt_id))
 
 
 class GitOptionalLocksEnvironmentTest(unittest.TestCase):

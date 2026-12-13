@@ -430,6 +430,15 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   choice or confirmation needs the person's answer, it is not put here:
   register it as a question, which stands on the question screens (the status document does not
   list it).
+
+  The decision seat is the question screens alone. When a job needs the person's answer, the
+  session that finds it runs `hearting run questions ask '…' --choice … --recommend N` (naming
+  the recommended choice), adds one note line to the job naming the question
+  (`question: S4:<id>`, by `hearting run backlog note`), and leaves the job at `state: waiting`.
+  When the answer comes back to that session, that session moves the job — `state: ready` when
+  the answer lets the work start, or closes it — and notes the chosen answer and the question id
+  on the job. `discuss` is only for a direction still being settled between sessions; it never
+  holds a decision waiting on the person. No new state, field or check carries this.
 - **`date:` line.** `YYYY-MM-DD`, the day the job came up; a date that does not exist or two
   different dates is no date (shown `—`).
 - **`priority:` line.** A session may assign 1 to work the person requested, 2 to defects that stop
@@ -468,6 +477,11 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   `갱신 YYYY-MM-DD HH:MM` (ASCII digits) with a date and time that exist; surrounding
   whitespace is ignored. The first line of that shape and a real time is the date; any other
   line, or `갱신 2026-13-45 99:99`, is no date.
+- **What is a job.** Work someone still has to do: a defect seen in use or reproduced on main, or
+  the person's request. A review's or root-cause report's remarks that block nothing (a verdict's
+  🟡, "later", side findings) stay in that verdict or report, where the next look at the same code
+  reads them; one becomes a job only once it is seen in use or the person asks for it (11-28, the
+  person, with the backlog at 158 lines: "42줄 내리고, 앞으로는 판정 기록에만").
 - **Who and when.** The session that puts a job off adds one line, at that moment, under its campaign
   (and refreshes `갱신`), with its `date:` line and its `kind:` line then, and an `area:` and a
   `state:` line where they are known (each left out when it is not known). A person writes it by hand.
@@ -499,6 +513,11 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   are never written; only the open `backlog.md` decides what is still open.
 - **Readers.** The panel's BACKLOG part, its board and the entrance only read it. It is written by
   `hearting run backlog add` (one job in this form, `utilities/backlog.py`) or by hand, which needs only this rule.
+- **Commands.** Beside `add`, the same tool edits one job block at a time, by exact title prefix
+  (exactly one match or nothing is written): `hearting run backlog close '<title prefix>' [--text '<decision and evidence>']`
+  (the block moves to `backlog-closed.md` with its `closed:` line), `hearting run backlog state '<title prefix>' <state> [--note '<text>']`,
+  and `hearting run backlog note '<title prefix>' '<text>'` (the next `noteN:` line). All share `add`'s lock,
+  `.backlog.md.bak` copy and whole-file swap, and no byte outside the edited block (and the `갱신` stamp) changes.
   All three read the jobs, their lines and their topics by this one rule (`utilities/backlog_items.py`)
   and count each kind (`FIX`, `TASK`, `NOTE`, `TBD`) and state the same. With a topic in the document
   the board opens grouped by topic (`o`; `k`, `a`, `d` the other groupings), an opened job's lines carry

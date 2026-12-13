@@ -978,13 +978,16 @@ def _cancel_locked(record, reason, now, *, deadline=False):
     _event(record, "cancelled")
 
 
-def set_cancel_notice(request_id, notice_ref, *, failed=""):
+def set_cancel_notice(request_id, notice_ref, *, failed="", skipped=""):
     with request_lock(request_id):
         record = _load_for_update(request_id)
         if record.get("cancel") is None:
             return record
         if notice_ref:
             record["cancel"]["notice_ref"] = notice_ref
+            record["cancel"].pop("notice_skipped", None)
+        if skipped:
+            record["cancel"]["notice_skipped"] = clean(skipped, 120)
         if failed:
             _event(record, "cancel_notice_failed", reason=clean(failed, 120))
         _store(record)
@@ -1274,7 +1277,8 @@ def render_line(record, role, *, revision=None, label="", report=None, body_line
 
 # What a held row waits for, in the person's words: the receiving host's `hold` (session_shell._hold)
 # and a window outside the shell. The last two are the words a sent answer uses (session_block).
-_HOLD_WORDS = {"busy": ("peer.delivery.hold_busy",), "form": ("peer.delivery.hold_form",),
+_HOLD_WORDS = {"awaiting-native-callback": ("peer.delivery.hold_awaiting_native_callback",),
+               "busy": ("peer.delivery.hold_busy",), "form": ("peer.delivery.hold_form",),
                "draft": ("peer.delivery.hold_draft",), "paste": ("peer.delivery.hold_paste",),
                "unsettled": ("peer.delivery.hold_unsettled",), "screen-large": ("peer.delivery.hold_screen_large",),
                "old-shell-large": ("peer.delivery.hold_old_shell_large",),
@@ -1353,7 +1357,8 @@ def describe(record, *, rows=None, now=None):
             report["n"], report["kind"], report["revision"], str(report["late"]).lower(),
             elapsed_text(report.get("elapsed") or 0), report.get("result", ""), report.get("remaining", "")))
     if record.get("cancel"):
-        lines.append("cancelled reason=%s" % record["cancel"].get("reason", ""))
+        lines.append("cancelled reason=%s%s" % (record["cancel"].get("reason", ""),
+                                                 " notice=no-receiver" if record["cancel"].get("notice_skipped") else ""))
         if record["cancel"].get("summary"):
             lines.extend(record["cancel"]["summary"].splitlines())
     for entry in _sending(record):

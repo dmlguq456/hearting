@@ -583,7 +583,7 @@ def _current_identity(sess, home, record, pane_claim=None):
     claims = {}
     record_sid = (record or {}).get("sessionId")
     claimed_start = (record or {}).get("procStart")
-    if record_sid and (claimed_start is None or str(claimed_start) == str(sess.proc_start)):
+    if record_sid and (claimed_start is None or procscan.same_start(str(claimed_start), str(sess.proc_start))):
         claims["registry"] = record_sid
     for sid in _tap_sids_by_pid(home, sess.pid, sess.proc_start):
         claims["tap:" + sid] = sid
@@ -599,7 +599,7 @@ def _current_identity(sess, home, record, pane_claim=None):
         if pane_sid:
             claims["pane"] = pane_sid
     native_current = bool(record_sid and sess.proc_start and claimed_start is not None
-                          and str(claimed_start) == str(sess.proc_start)
+                          and procscan.same_start(str(claimed_start), str(sess.proc_start))
                           and str((record or {}).get("pid")) == str(sess.pid))
     cwd = (record or {}).get("cwd") if native_current else None
     cwd = cwd or sess.cwd

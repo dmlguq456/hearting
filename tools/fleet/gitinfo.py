@@ -41,6 +41,28 @@ def resolve_gitdir(cwd):
     return cached(("gitdir", os.path.abspath(cwd)), lambda: _resolve_gitdir(cwd))
 
 
+def _linked_common_dir(linked):
+    """The common git dir of a linked worktree's gitdir.
+
+    The linked gitdir's ``commondir`` file names it (usually ``../..``);
+    cutting the path at the first ``/worktrees/`` instead misresolves when an
+    ancestor folder is itself named ``worktrees`` (``~/worktrees/proj``), so
+    fall back to the last ``/.git/worktrees/`` segment only.
+    """
+    try:
+        with open(os.path.join(linked, "commondir"), encoding="utf-8") as fh:
+            common = fh.read().strip()
+        if common:
+            if not os.path.isabs(common):
+                common = os.path.join(linked, common)
+            return os.path.realpath(common)
+    except OSError:
+        pass
+    marker = os.sep + ".git" + os.sep + "worktrees" + os.sep
+    cut = linked.rfind(marker)
+    return linked[:cut] + os.sep + ".git" if cut >= 0 else linked
+
+
 def _resolve_gitdir(cwd):
     directory = os.path.abspath(cwd)
     for _ in range(30):
@@ -60,8 +82,7 @@ def _resolve_gitdir(cwd):
                 if not os.path.isabs(target):
                     target = os.path.join(directory, target)
                 linked = os.path.realpath(target)
-                main = linked.split(os.sep + "worktrees" + os.sep, 1)[0]
-                return linked, main
+                return linked, _linked_common_dir(linked)
             except (OSError, IndexError):
                 return None, None
         parent = os.path.dirname(directory)

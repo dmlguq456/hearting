@@ -386,6 +386,34 @@ class F51GitTelemetryTest(unittest.TestCase):
                                 self.assertEqual(render._group_key_session(session, observations), "home-app")
                                 self.assertEqual(render._group_key_job(job, display_snapshot=observations), "home-app")
 
+    def test_linked_worktree_under_a_worktrees_ancestor_resolves_to_its_common_dir(self):
+        # A clone living under a folder itself named `worktrees`
+        # (~/worktrees/proj): cutting the linked gitdir at the first
+        # `/worktrees/` would resolve the common dir to an ancestor, so the
+        # main checkout and its linked worktree look like different
+        # repositories. The linked gitdir's commondir file names the common
+        # dir; without it, cut at the last `/.git/worktrees/` segment.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "worktrees", "proj")
+            os.makedirs(root)
+            self._make_repo(root, configure_upstream=False)
+            linked = os.path.join(tmp, "linked-out")
+            self._run_git(root, "worktree", "add", "-q", "-b", "topic-x", linked)
+            main = os.path.realpath(os.path.join(root, ".git"))
+            self.assertEqual(gitinfo.resolve_gitdir(root)[1], main)
+            self.assertEqual(gitinfo.resolve_gitdir(linked)[1], main)
+            self.assertEqual(project_of(linked), project_of(root))
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, ".git", "worktrees", "linked"))
+            with open(os.path.join(root, ".git", "worktrees", "linked", "HEAD"), "w") as fh:
+                fh.write("ref: refs/heads/topic\n")
+            linked = os.path.join(root, "checked-out")
+            os.mkdir(linked)
+            with open(os.path.join(linked, ".git"), "w") as fh:
+                fh.write("gitdir: ../.git/worktrees/linked\n")
+            self.assertEqual(gitinfo.resolve_gitdir(linked)[1],
+                             os.path.realpath(os.path.join(root, ".git")))
+
     def test_project_path_fallback_keeps_worktree_precedence(self):
         cases = (("/x/home-app/.worktrees/foo", "home-app"),
                  ("/x/home-app-wt/foo", "home-app"),

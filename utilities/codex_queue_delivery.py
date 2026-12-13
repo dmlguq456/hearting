@@ -506,13 +506,15 @@ def native_completion_body(storage_key: str, records: list[dict], receipt: dict,
 
 
 def native_batch_unit_body(root: Path, storage_key: str, records: list[dict], *,
-                           include_provider_failure: bool = True, ignore_answer: bool = False) -> str:
+                           include_provider_failure: bool = True, ignore_answer: bool = False,
+                           legacy_refusal_tail: bool = False) -> str:
     """Render one producer-identical sibling batch unit."""
     import dispatch_session_sweep as sweep
     members = sorted(records, key=lambda record: record["delivery_id"])
     return sweep.delivery_context([(root, [
         {**record, "attempts": 0, sweep.STORAGE_KEY: storage_key} for record in members])],
-        include_provider_failure=include_provider_failure, ignore_answer=ignore_answer)
+        include_provider_failure=include_provider_failure, ignore_answer=ignore_answer,
+        legacy_refusal_tail=legacy_refusal_tail)
 
 
 def native_batch_unit_bodies(root: Path, storage_key: str, records: list[dict]) -> list[str]:
@@ -539,10 +541,19 @@ def prior_followup_text(current: str) -> str | None:
 def native_completion_bodies(storage_key: str, records: list[dict], receipt: dict,
                              followups: tuple[str, ...]) -> list[str]:
     """Render the current body first, followed by exact previously shipped forms."""
-    current, legacy, unanswered = followups
-    followups = dict.fromkeys((current, legacy, prior_followup_text(current), prior_followup_text(legacy), unanswered))
+    # ``followups`` carries one entry per completion-match variant plus its recognised
+    # prior wordings; the variant count grows whenever a shipped wording changes, so
+    # accept however many there are (the first is the current body).
+    expanded: list[str] = []
+    for followup in followups:
+        if followup is None:
+            continue
+        expanded.append(followup)
+        prior = prior_followup_text(followup)
+        if prior is not None:
+            expanded.append(prior)
     return [native_completion_body(storage_key, records, receipt, followup)
-            for followup in followups if followup is not None]
+            for followup in dict.fromkeys(expanded)]
 
 
 def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict | list[dict],

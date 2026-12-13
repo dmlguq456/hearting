@@ -1183,6 +1183,27 @@ class NormalizeReceiptStageAdvanceNegotiationTest(unittest.TestCase):
             **extra,
         )
 
+    def test_forged_ready_deferred_child_is_rejected(self):
+        receipt = self._raw_receipt()
+        receipt["children"][0].update(
+            {
+                "readiness": "ready",
+                "reason": "completion-deferred",
+                "required_action": "complete-deferred",
+            }
+        )
+        with self.assertRaisesRegex(
+            self.module.CompletionError, "join-receipt-child-contract-invalid"
+        ):
+            self.module.normalize_receipt(
+                receipt,
+                jobs=self.jobs,
+                parent_attempt_id=PARENT,
+                parent_session_id=None,
+                delivery_parent_id=PARENT,
+                attempts={"att-child"},
+            )
+
     def test_normalize_preserves_deferred_and_rejects_ordinary_projection_errors(self):
         with mock.patch.object(self.module, "wait_for_delivery_projection", side_effect=self.module.CompletionDeferred("termination-pending")):
             with self.assertRaises(self.module.CompletionDeferred):
@@ -3696,6 +3717,81 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
                         value = module.pending_delivery.read(self.root, SESSION, path.stem)
                         self.assertEqual(value["state"], "rejected")
                         self.assertEqual(value["expiry_reason"], "supervision-resolved")
+
+    def steward_check_notice(self, sid):
+        """A real steward-check notice: duty vouches for its exact delivery id."""
+        import peer_obligations
+        import session_notice
+        import steward_check
+        module = load_completion_module()
+        index = len(list(self.root.glob("rt-canonical-*.json")))
+        meta = self.parent_row(sid, harness="codex", index=index)
+        store = peer_obligations.ObligationStore()
+        duty = steward_check.register("codex", sid, now=1000.0, store=store, ensure_runner=False)
+        self.assertIsNotNone(duty)
+        key = steward_check._notice_key("codex", sid, duty["observation"]["epoch"], 0)
+        with mock.patch.object(peer_obligations, "ensure_normal_runner", return_value=False), \
+             mock.patch.object(peer_obligations, "request_dispatch_reconciliation", return_value=False):
+            record = session_notice.notify(
+                "codex", sid, key=key, subject="steward-check",
+                text="steward check is due", required_action="run-steward-check",
+                jobs=self.jobs,
+                lineage={"kind": "attempt-parent", "harness": "codex",
+                         "session_id": sid, "attempt_id": meta["attempt_id"]})
+        self.assertEqual(record["delivery_id"], steward_check._delivery_id(key))
+        store.update(duty["id"], observation={
+            **store.get(duty["id"])["observation"], "phase": "notified",
+            "notice_delivery_id": record["delivery_id"]})
+        import dispatch_seat_handover as handover
+        handover._LINEAGE_GRAPH_CACHE.clear()
+        args = SimpleNamespace(jobs=self.jobs, parent_session_id=sid,
+            sealed_batch_id="private-batch", queue_socket=self.root / "private.sock", interval=0.1)
+        watcher = module.NoticeWatcher(args, {meta["attempt_id"]}, None)
+        path = module.pending_delivery.record_path(self.root, sid, record["delivery_id"])
+        return module, watcher, path, sid, record
+
+    def test_steward_check_notice_current_at_queue_add_is_delivered(self):
+        import session_notice
+        import steward_check
+        module, watcher, path, sid, record = self.steward_check_notice("watcher-steward-current")
+        role = {"held": True, "reason": None, "successor": None}
+        writes = []
+        def send(*_args, **kwargs):
+            kwargs["before_add"]()
+            writes.append(kwargs)
+            return {"status": "consumed", "turn_id": "exact-original"}
+        with mock.patch.object(steward_check, "_role_held", side_effect=lambda _h, _s: dict(role)), \
+             mock.patch.object(module.codex_queue_delivery, "send_at_least_once", side_effect=send), \
+             mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]), \
+             mock.patch.object(module.codex_queue_delivery, "_known_consumed",
+                 return_value={"id": "exact-original", "status": "completed"}):
+            self.assertTrue(session_notice.notice_is_current(record))
+            watcher._one(path, storage_key=sid)
+        self.assertEqual(len(writes), 1, list(watcher.errors))
+        stored = module.pending_delivery.read(self.root, sid, record["delivery_id"])
+        self.assertEqual(stored["state"], "acked")
+
+    def test_steward_check_notice_no_longer_current_at_queue_add_is_rejected(self):
+        import session_notice
+        import steward_check
+        module, watcher, path, sid, record = self.steward_check_notice("watcher-steward-stale")
+        role = {"held": False, "reason": "role-released", "successor": None}
+        writes = []
+        def send(*_args, **kwargs):
+            kwargs["before_add"]()
+            writes.append(kwargs)
+            return {"status": "consumed", "turn_id": "exact-original"}
+        with mock.patch.object(steward_check, "_role_held", side_effect=lambda _h, _s: dict(role)), \
+             mock.patch.object(module.codex_queue_delivery, "send_at_least_once", side_effect=send), \
+             mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]), \
+             mock.patch.object(module.codex_queue_delivery, "_known_consumed",
+                 return_value={"id": "exact-original", "status": "completed"}):
+            self.assertFalse(session_notice.notice_is_current(record))
+            watcher._one(path, storage_key=sid)
+        self.assertEqual(writes, [])
+        stored = module.pending_delivery.read(self.root, sid, record["delivery_id"])
+        self.assertEqual(stored["state"], "rejected")
+        self.assertEqual(stored["expiry_reason"], "notice-obligation-resolved")
 
 if __name__ == "__main__":
     unittest.main()

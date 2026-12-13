@@ -32,7 +32,7 @@ from stage_session_contract import load_manifest
 from dispatch_contract_base import (
     _route_module, agent_home_equivalent, attempt_row_never_started, ATTEMPT_SCHEMA_VERSION,
     AttemptReadiness, DispatchContractError, owner_closure_shape, parse_registry_metadata,
-    route_state_next_action, row_is_subsession,
+    review_input_producer_id, route_state_next_action, row_is_subsession,
 )
 
 from dispatch_contract_roots import (
@@ -500,6 +500,41 @@ def evidence_digest(evidence):
     return digest.hexdigest()
 
 
+def _review_input_revision_action(route_file, dep_node, marker, marker_path):
+    """The `revise` line for a review whose input changed after its PASS.
+
+    The revision targets the producer node whose evidence changed (the
+    review marker's provenance names it), with that producer's current
+    evidence path; revising it tombstones the downstream review marker so
+    the next start reruns the review on the new input. The author attempt
+    is the producer evidence-change history's recording attempt when one
+    was recorded as an attempt id; otherwise the shared guidance keeps its
+    placeholder. None when no producer is known.
+    """
+    producer = review_input_producer_id(dep_node, marker)
+    if producer is None:
+        return None
+    producer_path = marker_path.parent / f"{producer}.json"
+    evidence = None
+    try:
+        producer_marker = json.loads(producer_path.read_text(encoding="utf-8"))
+        record = producer_marker.get("evidence") if isinstance(producer_marker, dict) else None
+        if isinstance(record, dict) and isinstance(record.get("path"), str):
+            evidence = record["path"]
+    except (OSError, ValueError):
+        pass
+    author = None
+    for row in reversed(evidence_change_history(producer_path, producer)):
+        observed_by = row.get("observed_by")
+        if isinstance(observed_by, str) and re.fullmatch(r"att-[A-Za-z0-9._:-]+", observed_by):
+            author = observed_by
+            break
+    return route_state_next_action(
+        "review-input-content-changed", producer,
+        str(route_file) if route_file else None, producer,
+        evidence=evidence, producer=producer, author_attempt_id=author)
+
+
 def completion_marker_gate(
     route_file: str | None,
     route_node: str | None,
@@ -612,12 +647,16 @@ def completion_marker_gate(
                 raise DispatchContractError(
                     "completion-marker-integrity-broken",
                     f"{dep}:{currency.state}:{currency.reason}",
+                    next_action=(_review_input_revision_action(route_file, dep_node, marker, marker_path)
+                                if currency.reason == "review-input-content-changed" else None),
                 )
             missing.append(dep)
             if currency.state == "resource-stage-not-current":
-                resource_actions[dep] = resource_stage_next_action(currency, dep)
+                action = resource_stage_next_action(currency, dep)
+                step = _resource_human_step(route, dep, route_file, jobs)
+                resource_actions[dep] = action + (f"; {step}" if step else "")
             else:
-                _resource_predecessor_action(route, dep, resource_actions)
+                _resource_predecessor_action(route, dep, resource_actions, route_file, jobs)
             continue
         markers[dep] = marker
         proceeding.append((dep_node, marker_path, marker))
@@ -964,42 +1003,24 @@ REVIEW_SELF_PROVENANCE_BLOCKER = (
 def _review_report_hash_receipt(command, report, evidence):
     """Recognize a public hash read, without executing or retaining shell text.
 
-    Support a literal sha256sum argv and the historical report-append command:
-    literal F assignment, installed write preflight, one heredoc append, then
-    sha256sum. No general shell expansion, arbitrary stdout or script execution
-    can stand in for a registered byte receipt.
+    One literal sha256sum argv naming the report and the evidence (optionally
+    wrapped in a shell -lc/-c); nothing else can stand in for a registered byte
+    receipt. The historical heredoc append form (write preflight, cat >> $F,
+    sha256sum) is no longer recognized: its writer retired with the write
+    gates, and no surviving record reaches this check in that form.
     """
     tokens = shlex.split(command)
     if len(tokens) == 3 and tokens[1] in {"-lc", "-c"}:
         if Path(tokens[0]).name not in {"sh", "bash", "zsh"}:
             return False
         command = tokens[2]
-    lines = command.splitlines()
-    variable = None
-    if len(lines) > 1:
-        # The actual append receipt uses an unquoted EOF body; inspect only
-        # its command structure. Never evaluate the body or copy its preimage.
-        lexer = shlex.shlex(lines[0], posix=True, punctuation_chars=";<>")
-        lexer.whitespace_split = True
-        first = list(lexer)
-        if (len(first) != 12 or not first[0].startswith("F=")
-                or first[1] != ";" or not first[2].endswith("/adapters/codex/bin/preflight.sh")
-                or first[3:5] != ["write", "$F"] or first[6:] != [";", "cat", ">>", "$F", "<<", "EOF"]):
-            return False
-        variable = first[0][2:]
-        if (not variable or any(c in variable for c in "$`\n")
-                or Path(variable).resolve() != report.resolve()):
-            return False
-        # Only a single heredoc followed by one hash command is supported.
-        if lines[-2] != "EOF" or "EOF" in lines[1:-2]:
-            return False
-        command = lines[-1]
+    if "\n" in command:
+        return False
     argv = shlex.split(command)
     if len(argv) != 3 or argv[0] != "sha256sum":
         return False
-    args = [variable if arg == "$F" and variable else arg for arg in argv[1:]]
-    return (all(Path(arg).is_absolute() and not any(c in arg for c in "$`\n") for arg in args)
-            and [Path(arg).resolve() for arg in args] == [report.resolve(), evidence.resolve()])
+    return (all(Path(arg).is_absolute() and not any(c in arg for c in "$`\n") for arg in argv[1:])
+            and [Path(arg).resolve() for arg in argv[1:]] == [report.resolve(), evidence.resolve()])
 
 
 def review_self_blocked_basis(route, node, prior, metadata, terminal, *, jobs):
@@ -1495,14 +1516,20 @@ RESOURCE_STAGE_UNSETTLED = "resource-stage-unsettled"
 RESOURCE_STAGE_UNOBSERVABLE = "resource-stage-unobservable"
 
 
-def _resource_predecessor_action(route, dep: str, actions: dict, route_file=None, jobs=None) -> None:
-    """A resource predecessor with no current marker is continued, never waited on."""
+def _resource_human_step(route, dep: str, route_file=None, jobs=None) -> str:
+    """The human-run step for one predecessor node, or "" without a route file."""
     node = next((row for row in route.get("nodes", []) if row.get("id") == dep), None)
     try:
         import worker_bootstrap as wb
-        step = wb.human_run_step(route, route_file, node, jobs) if route_file else ""
+        return wb.human_run_step(route, route_file, node, jobs) if route_file else ""
     except Exception:  # advisory text only: the refusal itself is unchanged
-        step = ""
+        return ""
+
+
+def _resource_predecessor_action(route, dep: str, actions: dict, route_file=None, jobs=None) -> None:
+    """A resource predecessor with no current marker is continued, never waited on."""
+    node = next((row for row in route.get("nodes", []) if row.get("id") == dep), None)
+    step = _resource_human_step(route, dep, route_file, jobs)
     if node is not None and node.get("kind") == "resource-runner":
         actions[dep] = resource_stage_next_action(
             GateCurrency("resource-stage-not-current", RESOURCE_STAGE_UNSETTLED), dep) + (f"; {step}" if step else "")

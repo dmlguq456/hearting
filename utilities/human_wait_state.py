@@ -327,6 +327,143 @@ def _read_questions_file(path):
         return None
 
 
+_QUESTIONS_OWNER_PREFIX = re.compile(
+    rb'^\s*\{\s*"schema_version"\s*:\s*1\s*,\s*"source"\s*:\s*"S4-questions"\s*,'
+    rb'\s*"harness"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"session_id"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_QUESTIONS_OWNER_PREFIX_BYTES = 64 * 1024
+
+
+def _questions_file_owner(path, size):
+    """The ``(harness, session_id)`` a questions file claims, or None when it cannot be told.
+
+    The writer emits both fields at the head of the object, so a bounded prefix decides the
+    owner at any file size; below the old read cap a whole parse decides files written any
+    other way. Raises OSError when the file cannot be read at all."""
+    with open(path, "rb") as stream:
+        prefix = stream.read(min(size, _QUESTIONS_OWNER_PREFIX_BYTES))
+    match = _QUESTIONS_OWNER_PREFIX.match(prefix)
+    if match:
+        try:
+            owner = (json.loads(b'"' + match.group(1) + b'"'),
+                     json.loads(b'"' + match.group(2) + b'"'))
+        except ValueError:
+            owner = None
+        if owner is not None and all(isinstance(part, str) and part for part in owner):
+            return owner
+    if size > _CACHE_MAX_BYTES:
+        return None
+    with open(path, "rb") as stream:
+        raw = stream.read(_CACHE_MAX_BYTES + 1)
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return None
+    if isinstance(value, dict):
+        owner = (value.get("harness"), value.get("session_id"))
+        if all(isinstance(part, str) and part for part in owner):
+            return owner
+    return None
+
+
+def _quarantine_broken_questions_file(path):
+    """Move this session's own unreadable questions file aside and say so in one line.
+
+    The caller holds ``_cache_write_lock`` — the lock every writer of this file takes — so
+    the judgement, the kept name and the move are one step; right before the address is
+    removed the file is proved again to be the same (dev, inode) still unreadable, and the
+    kept name is claimed exclusively (a link, never an overwrite of an earlier kept file;
+    where hard links are unsupported, an exclusive empty placeholder claimed the same way
+    and the move is a replace onto it instead).
+    Returns the kept path, or None when the file is absent, still readable, another
+    session's, its owner cannot be told at this size, or it could not be read at all (one
+    failed read proves nothing and must not discard a store). The kept file is never
+    deleted or rewritten; the address is left absent so the next writer starts a fresh
+    empty store."""
+    if _read_questions_file(path) is not None:
+        return None
+    try:
+        meta = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(meta.st_mode) or Path(path).is_symlink():
+        return None
+    identified = (meta.st_dev, meta.st_ino)
+    try:
+        owner = _questions_file_owner(path, meta.st_size)
+    except OSError:
+        return None
+    if owner is not None and Path(path).name != _questions_path(*owner).name:
+        return None  # another session's file at this address: not ours to move
+    if owner is None and meta.st_size > _CACHE_MAX_BYTES:
+        return None  # the owner cannot be told to the end at this size: leave it alone
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    kept = None
+    placeholder = False
+    claimed = identified
+    suffix = 1
+    while kept is None:
+        name = (path.name + ".broken-" + stamp if suffix == 1
+                else "%s.broken-%s-%d" % (path.name, stamp, suffix))
+        candidate = path.with_name(name)
+        try:
+            os.link(path, candidate)
+        except FileExistsError:
+            suffix += 1
+            continue
+        except OSError:
+            # This filesystem has no hard links (sshfs/FUSE, FAT, some NAS/CIFS):
+            # claim the name exclusively with an empty placeholder instead — the
+            # same suffix retry, so an earlier kept file is still never overwritten
+            # — and move onto it with os.replace below, under this same lock.
+            try:
+                fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                suffix += 1
+                continue
+            except OSError:
+                return None
+            try:
+                held_meta = os.fstat(fd)
+                claimed = (held_meta.st_dev, held_meta.st_ino)
+            except OSError:
+                pass  # the claim check below then refuses: fail closed, path intact
+            finally:
+                os.close(fd)
+            placeholder = True
+        kept = candidate
+    still_judged = False
+    if _read_questions_file(path) is None:
+        try:
+            current = os.lstat(path)
+            kept_meta = os.lstat(kept)
+            still_judged = ((current.st_dev, current.st_ino) == identified
+                            and (kept_meta.st_dev, kept_meta.st_ino) == claimed)
+        except OSError:
+            still_judged = False
+    if not still_judged:
+        # Drop the name claimed above. A link's name was just created by that link
+        # alone; a placeholder is dropped only while it is still the placeholder
+        # claimed above, never a file since put at that name by someone else.
+        with suppress(OSError):
+            if not placeholder:
+                os.unlink(kept)
+            else:
+                kept_meta = os.lstat(kept)
+                if (kept_meta.st_dev, kept_meta.st_ino) == claimed:
+                    os.unlink(kept)
+        return None
+    try:
+        if placeholder:
+            os.replace(path, kept)
+        else:
+            os.unlink(path)
+    except OSError:
+        return None
+    print("questions: unreadable question file %s kept aside as %s; "
+          "continuing with a fresh empty store" % (path.name, kept.name), file=sys.stderr)
+    return kept
+
+
 def _question_files():
     try:
         return sorted(state_root().glob("*" + _QUESTIONS_SUFFIX))
@@ -377,7 +514,10 @@ def _write_message(signal, fresh=None):
     with _cache_write_lock():
         rows = _read_questions_file(path)
         if rows is None:
-            raise OSError("question-storage-unreadable")
+            _quarantine_broken_questions_file(path)
+            rows = _read_questions_file(path)
+            if rows is None:
+                raise OSError("question-storage-unreadable")
         added = fresh() if fresh else [signal]
         if not added:
             return
@@ -401,11 +541,12 @@ def _write_message(signal, fresh=None):
 
 def _question_key(record):
     """What makes two message questions the same: text up to line endings and edge spaces,
-    choice values in order, answer form and secrecy (not the recommendation or choice words)."""
+    choice values in order, answer form, secrecy and whether several may be chosen (`multi`; a
+    record without it, as every earlier one, takes one) — not the recommendation or choice words."""
     question = record["detail"]["questions"][0]
     text = str(question.get("question") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     return (text, tuple(question.get("choices") or ()), bool(question.get("is_other")),
-            bool(question.get("is_secret")))
+            bool(question.get("is_secret")), question.get("multi") is True)
 
 
 def _seat_signal_paths(seat_key, signal_id=None):
@@ -814,21 +955,35 @@ def _message_choice_descriptions(choices, descriptions):
 
 def _message_detail(item):
     """One question's record ``detail`` (``register_message``'s arguments in a dict), or ValueError
-    naming what does not fit: text, choices, recommendation, descriptions or size."""
+    naming what does not fit: text, choices, recommendation, descriptions or size.
+
+    12-11 (the person: "복수선택 옵션도 가능하게"): ``multi`` (several may be chosen) needs choices and
+    is kept as ``multi: true``; such a question may recommend several (a list of choice indexes, kept
+    as one index when it is one). A question that takes one is written exactly as before."""
     text, choices, recommended = item.get("text"), item.get("choices", ()), item.get("recommended")
+    multi = item.get("multi") is True
     if not isinstance(text, str) or not text.strip():
         raise ValueError("question-text-empty")
     if (not isinstance(choices, (list, tuple)) or len(choices) > 8
             or any(not isinstance(choice, str) or not choice.strip() for choice in choices)
             or len(set(choices)) != len(choices)):
         raise ValueError("question-choices-invalid")
-    if recommended is not None and (type(recommended) is not int
-                                    or not 0 <= recommended < len(choices)):
+    if multi and not choices:
+        raise ValueError("question-multi-needs-choices")
+    if multi and isinstance(recommended, (list, tuple)):
+        if (not recommended or len(set(recommended)) != len(recommended)
+                or any(type(at) is not int or not 0 <= at < len(choices) for at in recommended)):
+            raise ValueError("question-recommendation-invalid")
+        recommended = sorted(recommended) if len(recommended) > 1 else recommended[0]
+    elif recommended is not None and (type(recommended) is not int
+                                      or not 0 <= recommended < len(choices)):
         raise ValueError("question-recommendation-invalid")
     described = _message_choice_descriptions(list(choices), item.get("descriptions"))
     question = {"id": "message-response", "question": text, "choices": list(choices),
                 "recommended": recommended, "is_secret": bool(item.get("secret")), "is_other": True,
                 "required": True}
+    if multi:
+        question["multi"] = True
     if described:
         question["choice_descriptions"] = described
     detail = {"questions": [question]}
@@ -839,7 +994,7 @@ def _message_detail(item):
 
 def register_message(harness, session_id, seat, text, *, sequence, choices=(),
                      recommended=None, secret=False, cwd=None, incarnation=None, replace=None,
-                     descriptions=None):
+                     descriptions=None, multi=False):
     """Register one explicit question on the caller's current prompt, without waiting.
 
     A different question is added beside this session's other open ones under its own id; it
@@ -848,10 +1003,12 @@ def register_message(harness, session_id, seat, text, *, sequence, choices=(),
     session's question file is the registration; an answer record is made when an answer or
     draft comes. ``replace`` is accepted and has no effect (an earlier release replaced).
     `descriptions` (`{choice value: words}`, optional) are the words the board draws under those
-    choices (`choice_descriptions`); they count toward the record's size and are never part of an answer."""
+    choices (`choice_descriptions`); they count toward the record's size and are never part of an answer.
+    `multi`: several of the choices may be chosen (``_message_detail``)."""
     return register_messages(harness, session_id, seat, [
         {"text": text, "choices": choices, "recommended": recommended, "secret": secret,
-         "descriptions": descriptions}], sequence=sequence, cwd=cwd, incarnation=incarnation)[0]
+         "descriptions": descriptions, "multi": bool(multi)}], sequence=sequence, cwd=cwd,
+        incarnation=incarnation)[0]
 
 
 def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, incarnation=None,
@@ -859,7 +1016,7 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
     """Register several questions at once on the caller's current prompt: their records, in order.
 
     ``items`` hold ``register_message``'s question arguments (``text``, ``choices``,
-    ``recommended``, ``secret``, ``descriptions``) and may add ``same``: more ``_question_key``
+    ``recommended``, ``secret``, ``descriptions``, ``multi``) and may add ``same``: more ``_question_key``
     values that are that question (an earlier release's text of it). One item that does not fit
     fails them all before anything is written. Then each item is this very registration again
     (its record, ended or not; with ``open_only`` the oldest same one open comes first and an
@@ -924,6 +1081,10 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
             raise ValueError("question-prompt-changed")
         read = message_questions(harness, session_id, seat.key)
         if read[1] != "ok":
+            with _cache_write_lock():
+                _quarantine_broken_questions_file(_questions_path(harness, session_id))
+            read = message_questions(harness, session_id, seat.key)
+        if read[1] != "ok":
             raise ValueError("question-storage-unreadable")
         if fresh(read):                 # none new: what was read is the answer, without the store lock
             _write_message(values[0], fresh)
@@ -947,9 +1108,19 @@ def close_message(harness, session_id, seat_key, item_id):
     Only that id becomes ``cancelled``, under its seat lock, and a draft of it goes with it. One
     already answered or closed returns that end state; one whose chosen answer is on its way, or
     whose answer record cannot be read, stays for that answer's own receipt (``submitted``).
-    No other question or draft is touched."""
+    No other question or draft is touched. The caller must hold neither this seat's
+    seat lock nor ``_cache_write_lock`` (both are non-reentrant flocks)."""
     import session_tidy as tidy
     rows, state = message_questions(harness, session_id, seat_key)
+    if state != "ok":
+        if seat_key:
+            with tidy.seat_lock(seat_key):
+                with _cache_write_lock():
+                    _quarantine_broken_questions_file(_questions_path(harness, session_id))
+        else:
+            with _cache_write_lock():
+                _quarantine_broken_questions_file(_questions_path(harness, session_id))
+        rows, state = message_questions(harness, session_id, seat_key)
     if state != "ok":
         raise ValueError("question-storage-unreadable")
     if item_id not in rows:
@@ -988,20 +1159,29 @@ def _message_source(envelope, *, display_reads=None):
     return signal
 
 
-def _message_incarnation_current(signal, *, read_context=None):
-    """Whether the asking session still holds its seat.
+def _message_incarnation_state(signal, *, read_context=None):
+    """True (still holds its seat), False (another session proved to hold it),
+    or None (the lineage could not be read this once: not a proved end).
 
     The question belongs to its session id: the same session in a new process (a native
     resume, a restart, a compaction) still answers it, and the answer goes to that session as
     it is now (the exact-SID courier keeps its own process proof). Only another session that
-    took the seat (a confirmed handover) or an unreadable lineage ends it here (11-14). The
-    recorded process stays part of the question's identity, not of its currency.
+    took the seat (a confirmed handover) proves the end here (11-14); an unreadable lineage
+    (one torn ledger anywhere fails the common observation) only defers. The recorded
+    process stays part of the question's identity, not of its currency.
     """
     from dispatch_seat_handover import resolve_recipient
     resolved = resolve_recipient("provenance", session=signal["session_id"], harness=signal["harness"],
                                  read_context=read_context)
-    return not (resolved.state == "unreadable" or resolved.session_id != signal["session_id"]
+    if resolved.state == "unreadable":
+        return None
+    return not (resolved.session_id != signal["session_id"]
                 or resolved.harness != signal["harness"])
+
+
+def _message_incarnation_current(signal, *, read_context=None):
+    """The boolean seat check for fail-closed gates: only a proved current holds."""
+    return _message_incarnation_state(signal, read_context=read_context) is True
 
 
 def _message_answer_error(text):
@@ -1012,18 +1192,66 @@ def _message_answer_error(text):
     return None
 
 
+def _message_picked(portable):
+    """A several-choice answer's choice numbers (1-based, in choice order), or None for any other answer.
+
+    ``_message_several`` writes them, with the line the asking session reads, beside the values."""
+    picked = portable.get("picked") if isinstance(portable, dict) else None
+    numbers = picked.get("numbers") if isinstance(picked, dict) else None
+    if (isinstance(numbers, list) and numbers and numbers == sorted(set(numbers))
+            and all(type(number) is int and 1 <= number <= 8 for number in numbers)
+            and isinstance(picked.get("line"), str) and picked["line"].strip()):
+        return numbers
+    return None
+
+
 def _message_answer_values(portable):
+    """The answer's values: a choice or words, a choice and a note; a several-choice answer (12-11) its
+    choices and at most one note."""
     answers = portable.get("answers") if isinstance(portable, dict) else None
     values = answers.get("message-response") if isinstance(answers, dict) else None
-    if not isinstance(values, list) or not 1 <= len(values) <= 2 or any(not isinstance(v, str) for v in values):
+    picked = _message_picked(portable)
+    least, most = (len(picked), len(picked) + 1) if picked else (1, 2)
+    if not isinstance(values, list) or not least <= len(values) <= most or any(not isinstance(v, str) for v in values):
         return None
     return values
+
+
+def _message_several(question, portable):
+    """``(portable, None)`` as it is sent, or ``(None, reason)``.
+
+    A question that takes one is answered as before. One where several may be chosen (``multi``) takes
+    its choices in any order, each once, and at most one note (the words beside them): they are kept in
+    choice order with ``picked`` (their numbers and the line the session reads, ``고른 것: 1. … · 3. …``,
+    in the person's language at sending, kept so the answer's bytes never change after). Words alone
+    are an answer in words, as before."""
+    if not (isinstance(question, dict) and question.get("multi") is True and question.get("choices")):
+        return portable, None
+    choices = list(question["choices"])
+    values = ((portable.get("answers") or {}).get("message-response")
+              if isinstance(portable, dict) and isinstance(portable.get("answers"), dict) else None)
+    if not isinstance(values, list) or not values or any(not isinstance(value, str) for value in values):
+        return None, "message-answer-empty"
+    picked = sorted({choices.index(value) for value in values if value in choices})
+    words = [value for value in values if value not in choices]
+    if len(words) > 1:
+        return None, "message-answer-one-note"
+    if not picked:
+        return portable, None
+    word = ui_translator()("questions.picked")
+    line = word + ": " + " · ".join("%d. %s" % (at + 1, choices[at]) for at in picked)
+    return {"answers": {"message-response": [choices[at] for at in picked] + words},
+            "picked": {"numbers": [at + 1 for at in picked], "line": line}}, None
 
 
 def _message_body(portable, *, bound_bytes=None):
     values = _message_answer_values(portable)
     if values is None:
         return None
+    numbers = _message_picked(portable)
+    if numbers:
+        # The chosen ones on one line, then the note as it was written.
+        return "\n".join([portable["picked"]["line"], *values[len(numbers):]])
     if len(values) == 1:
         value = values[0]
         # Older claims may bind the unwrapped bytes. The caller still verifies their digest.
@@ -1054,14 +1282,35 @@ def message_binding_valid(binding):
                     for key in ("body_id", "body_sha256")))
 
 
+def _signal_file_unreadable(path):
+    """Whether ``path`` is there but cannot be read, as opposed to absent or ended."""
+    if path is None:
+        return True
+    if getattr(path, "question_id", None) is not None:
+        return _read_questions_file(Path(path)) is None
+    return os.path.lexists(path) and _read_signal_file(path) is None
+
+
 def message_answer_body(binding, *, current=False):
-    """Resolve an action-bound private body; no caller-provided path is ever read."""
+    """Resolve an action-bound private body; no caller-provided path is ever read.
+
+    A store that is present but cannot be read raises OSError, never the ValueError a
+    proved-absent or proved-changed body raises: one failed read is not an end."""
     if not message_binding_valid(binding):
         raise ValueError("message-answer-binding-invalid")
-    projection = _read_cache_file() or {}
+    projection = _read_cache_file()
+    if projection is None:
+        try:
+            os.lstat(_cache_path())
+        except FileNotFoundError:
+            projection = {}
+        except OSError:
+            raise OSError("message-answer-storage-unreadable") from None
+        else:
+            raise OSError("message-answer-storage-unreadable")
     overlay = projection.get("selected_responses", {})
     if not _valid_selected_overlay(overlay):
-        raise ValueError("message-answer-storage-invalid")
+        raise OSError("message-answer-storage-unreadable")
     entry = overlay.get(binding["body_id"]) or {}
     identity = entry.get("identity") or {}
     text = _message_body(entry.get("response"), bound_bytes=binding["body_bytes"])
@@ -1073,26 +1322,38 @@ def message_answer_body(binding, *, current=False):
             or len(text.encode("utf-8")) != binding["body_bytes"]):
         raise ValueError("message-answer-body-missing-or-changed")
     if current:
-        signal = _read(_signal_path(binding))
+        signal_path = _signal_path(binding)
+        signal = _read(signal_path)
+        if not signal and _signal_file_unreadable(signal_path):
+            raise OSError("message-answer-storage-unreadable")
         if (not signal or signal.get("id") != binding["request_id"]
                 or signal.get("harness") != binding["harness"]
                 or signal.get("session_id") != binding["session_id"]
                 or signal.get("sequence") != binding["sequence"]
-                or signal.get("lifecycle") != "open"
-                or not _message_incarnation_current(signal)):
+                or signal.get("lifecycle") != "open"):
+            raise ValueError("message-question-no-longer-current")
+        incarnation = _message_incarnation_state(signal)
+        if incarnation is None:
+            # One failed lineage read only defers, exactly like the unreadable
+            # signal file above: the pending answer is preserved, not refused.
+            raise OSError("message-answer-storage-unreadable")
+        if incarnation is False:
             raise ValueError("message-question-no-longer-current")
     return text
 
 
 def _answer_attachment_current(attachment, envelope):
+    """True / False / None as ``session_shell.answer_attachment_current``: proved
+    current, proved changed, or could not be read this once."""
     if attachment is None:
         return True  # Ordinary full-SID questions/queue keep their own contract.
     if not isinstance(attachment, dict):
         return False
+    if attachment.get("harness") != envelope.get("harness") \
+            or attachment.get("sid") != envelope.get("session_id"):
+        return False
     from session_shell import answer_attachment_current
-    return bool(attachment.get("harness") == envelope.get("harness")
-                and attachment.get("sid") == envelope.get("session_id")
-                and answer_attachment_current(attachment))
+    return answer_attachment_current(attachment)
 
 
 def message_answer_submission_current(binding):
@@ -1189,8 +1450,13 @@ def _publish_registered(signals):
         pass
 
 
-def _complete_message_locked(signal, text, actor, *, sequence, action_id=None, verified=False, answer_values=()):
-    """Source seat lock held; completion is independent of the transport claim."""
+def _complete_message_locked(signal, text, actor, *, sequence, action_id=None, verified=False, answer_values=(),
+                             chosen=0):
+    """Source seat lock held; completion is independent of the transport claim.
+
+    ``chosen``: the first values are that many choices of a several-choice question (12-11); the
+    record then keeps them all (``answers``; ``answer`` reads them joined) and a value after them as
+    its ``note``."""
     if (not isinstance(text, str) or not text.strip() or signal.get("lifecycle") != "open"
             or sequence < signal["sequence"]
             or not verified and not _message_incarnation_current(signal)):
@@ -1204,9 +1470,15 @@ def _complete_message_locked(signal, text, actor, *, sequence, action_id=None, v
     completion = {"actor": actor, "action_id": action_id, "at": time.time(),
                   "answer_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
     if not signal["detail"]["questions"][0].get("is_secret"):
-        completion["answer"] = answer_values[0] if answer_values else text
-        if len(answer_values) == 2:
-            completion["note"] = answer_values[1]
+        if chosen and answer_values:
+            completion["answers"] = list(answer_values[:chosen])
+            completion["answer"] = " · ".join(completion["answers"])
+            if len(answer_values) > chosen:
+                completion["note"] = answer_values[chosen]
+        else:
+            completion["answer"] = answer_values[0] if answer_values else text
+            if len(answer_values) == 2:
+                completion["note"] = answer_values[1]
     signal.update(lifecycle="answered", completion=completion)
     _write_message(signal)
     _settle_published_wait(signal["id"])
@@ -1261,7 +1533,8 @@ def complete_message_answer(receipt, recipient):
             if verified:
                 _complete_message_locked(signal, text, "fleet", sequence=binding["sequence"],
                                          action_id=binding["action_id"], verified=True,
-                                         answer_values=_message_answer_values(entry["response"]))
+                                         answer_values=_message_answer_values(entry["response"]),
+                                         chosen=len(_message_picked(entry["response"]) or ()))
                 entry = _selected_entry(envelope) or entry
         won = bool(exact and (signal.get("completion") or {}).get("action_id") == binding["action_id"])
         status = "applied" if won else (
@@ -1285,7 +1558,7 @@ def _queue_message_decision(signal):
         import tidy_decisions as decisions
         question = signal["detail"]["questions"][0]
         saved = decisions.save_pending(decisions.make_payload(
-            question["question"], [completion["answer"]], options=question["choices"],
+            question["question"], completion.get("answers") or [completion["answer"]], options=question["choices"],
             note=completion.get("note", ""), cwd=signal.get("cwd"),
             origin={"kind": "message-question", "harness": signal["harness"],
                                          "session_id": signal["session_id"], "request_id": signal["id"]}))
@@ -1322,6 +1595,10 @@ def flush_message_decisions():
 def _submit_message(envelope, portable, action_id, *, answer_attachment=None):
     import session_tidy as tidy
     import session_notice as notice
+    questions = (envelope.get("detail") or {}).get("questions") if isinstance(envelope.get("detail"), dict) else None
+    portable, error = _message_several(questions[0] if isinstance(questions, list) and questions else None, portable)
+    if error:
+        return _selected_invalid_response(envelope, error)
     text = _message_body(portable)
     error = _message_answer_error(text)
     if error:
@@ -1329,7 +1606,12 @@ def _submit_message(envelope, portable, action_id, *, answer_attachment=None):
     native = envelope["native_ref"]
     with tidy.seat_lock(native["seat_key"]):
         signal = _message_source(envelope)
-        if not signal or signal.get("lifecycle") != "open" or not _message_incarnation_current(signal):
+        if not signal or signal.get("lifecycle") != "open":
+            return _selected_fallback(envelope, "message-question-no-longer-current")
+        incarnation = _message_incarnation_state(signal)
+        if incarnation is None:
+            return _selected_fallback(envelope, "message-question-incarnation-unreadable")
+        if incarnation is False:
             return _selected_fallback(envelope, "message-question-no-longer-current")
         options = {"answer_attachment": answer_attachment} if answer_attachment is not None else {}
         claimed, entry = _claim_selected_action(envelope, action_id, portable, **options)
@@ -1432,6 +1714,9 @@ def open_signal(harness: str, session_id: str, seat_key: str, text: str, *,
 
 
 _PROMPT_CHOICE_NUMBER = re.compile(r"([0-9]{1,2})\s*번?")
+# Several choice numbers typed at once (12-11): `1,3`, `1 3`, `1, 3번`, `1번 3번`.
+_PROMPT_CHOICE_NUMBERS = re.compile(r"[0-9]{1,2}\s*번?(?:\s*[,，、]\s*|\s+)[0-9]{1,2}\s*번?"
+                                    r"(?:(?:\s*[,，、]\s*|\s+)[0-9]{1,2}\s*번?)*")
 
 
 def _prompt_choice_key(text):
@@ -1444,18 +1729,29 @@ def message_prompt_answer(signal, text):
     Deterministic and closed when unsure: a question without choices takes the
     whole input; one with choices takes only one in-range choice number ("2",
     "2번", "2.") or a choice's own wording (edge spaces, case, final period).
+    One where several may be chosen (12-11) also takes several in-range numbers
+    ("1,3", "1 3", "1, 3번") and gives the list of those choices (one alone too).
     Anything else is an ordinary prompt and leaves the question open."""
     if not isinstance(text, str) or not text.strip():
         return None
-    choices = signal["detail"]["questions"][0].get("choices") or []
+    question = signal["detail"]["questions"][0]
+    choices = question.get("choices") or []
     if not choices:
         return text
     key = _prompt_choice_key(text)
+    several = question.get("multi") is True
+    if several and _PROMPT_CHOICE_NUMBERS.fullmatch(key):
+        numbers = {int(number) for number in re.findall(r"[0-9]{1,2}", key)}
+        if all(1 <= number <= len(choices) for number in numbers):
+            return [choices[number - 1] for number in sorted(numbers)]
+        return None
     picked = {index for index, choice in enumerate(choices) if _prompt_choice_key(choice) == key}
     number = _PROMPT_CHOICE_NUMBER.fullmatch(key)
     if number and 1 <= int(number.group(1)) <= len(choices):
         picked.add(int(number.group(1)) - 1)
-    return choices[picked.pop()] if len(picked) == 1 else None
+    if len(picked) != 1:
+        return None
+    return [choices[picked.pop()]] if several else choices[picked.pop()]
 
 
 def message_answer_pending(signal):
@@ -1506,6 +1802,9 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
             return opened is not None
         unanswered = [row for row in opened if not message_answer_pending(row)]
         answer = message_prompt_answer(unanswered[0], answer) if len(unanswered) == 1 else None
+        if isinstance(answer, list):        # the choices of a several-choice question, typed by number
+            return _complete_message_locked(unanswered[0], " · ".join(answer), "direct", sequence=sequence,
+                                            answer_values=answer, chosen=len(answer))
         return answer is not None and _complete_message_locked(unanswered[0], answer, "direct",
                                                                sequence=sequence)
     except (OSError, ValueError, TypeError):
@@ -1687,6 +1986,9 @@ def _valid_shells(value):
 
 
 _RESOURCE_HOSTS, _RESOURCE_GPUS = 8, 16
+# 12-11 (the design's "GPU 값을 읽지 못한 호스트는 `?` 칸 대신 그 까닭 한 마디"): why a host's GPU values were not read: it could not be reached
+# (`host`), its driver and library do not match (`driver`, the probe's `nvml-driver-mismatch`), or its GPUs were not observed otherwise (`gpu`).
+_RESOURCE_UNREAD = ("host", "driver", "gpu")
 
 
 def _valid_resources(value):
@@ -1707,7 +2009,10 @@ def _valid_resources(value):
                     and isinstance(gpu.get("users"), list) and len(gpu["users"]) <= 4 and all(text(u) for u in gpu["users"])):
                 return {}
             gpus.append({name: gpu[name] for name in ("i", "busy", "util", "used", "total", "users")})
-        kept.append({"name": host["name"], "self": host.get("self") is True, "cpu": host.get("cpu"), "mem": host.get("mem"), "gpus": gpus})
+        # (12-11: a reason this release does not know, from a newer producer, is left out for that host alone: its values still draw.)
+        unread = host.get("unread") if host.get("unread") in _RESOURCE_UNREAD else None
+        kept.append({"name": host["name"], "self": host.get("self") is True, "cpu": host.get("cpu"), "mem": host.get("mem"), "gpus": gpus,
+                     **({"unread": unread} if unread else {})})
     observed = value.get("observed_at")
     return {"observed_at": float(observed), "hosts": kept} if kept and isinstance(observed, (int, float)) and not isinstance(observed, bool) else {}
 
@@ -1724,7 +2029,8 @@ RESOURCE_SAMPLE_S = 60.0
 RESOURCE_WANT_S, _RESOURCE_WANT_TOUCH_S = 90.0, 20.0
 _RESOURCE_SHARED_MAX = 1 << 20
 # `on` is set by the resident producer's own loop alone: a refresh anywhere else (a test, a one-shot) reads no host.
-_resources = {"started": 0.0, "at": 0.0, "snapshot": None, "thread": None, "on": False}
+# `view` is the last `resources` view the loop published (12-11: a pass that publishes none carries it on).
+_resources = {"started": 0.0, "at": 0.0, "snapshot": None, "thread": None, "on": False, "view": None}
 
 
 def note_resources_wanted(now=None):
@@ -1758,12 +2064,17 @@ def _resources_wanted(now):
     return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and 0 <= now - info.st_mtime < RESOURCE_WANT_S
 
 
-def share_resource_sample(snapshot):
+def _good_resource_sample(snapshot):
+    """Whether a host sample holds hosts (a probe's error or a payload of another shape is no sample)."""
+    return isinstance(snapshot, dict) and not snapshot.get("error") and isinstance(snapshot.get("hosts"), list)
+
+
+def share_resource_sample(snapshot, at=None):
     """Leave a host sample Fleet took for the producer (it reads a sample younger than ``RESOURCE_SAMPLE_S`` instead of its own probe)."""
-    if not isinstance(snapshot, dict) or snapshot.get("error") or not isinstance(snapshot.get("hosts"), list):
+    if not _good_resource_sample(snapshot):
         return
     try:
-        _write(state_root() / "resource-sample.json", {"at": time.time(), "snapshot": snapshot})
+        _write(state_root() / "resource-sample.json", {"at": time.time() if at is None else at, "snapshot": snapshot})
     except (OSError, TypeError, ValueError):
         pass
 
@@ -1795,9 +2106,17 @@ def _resource_sample(now):
         _resources["started"] = now
 
         def run():
+            # 12-11: the collector's own bound (`COLLECT_TIMEOUT`, which covers its parallel 20 s host probes; 20 s here cut a slow
+            # round short), and only a sample that holds hosts replaces the last one: a late or failed round keeps the last good
+            # sample (it ages out as before) instead of leaving the panel nothing. It is left beside the cache as Fleet's is, so a
+            # producer that starts again (a new release) draws from it at once.
             try:
                 from tools.fleet.collectors import compute_hosts
-                _resources.update(snapshot=compute_hosts.collect(timeout=20.0), at=time.time())
+                snapshot = compute_hosts.collect(timeout=compute_hosts.COLLECT_TIMEOUT)
+                if _good_resource_sample(snapshot):
+                    at = time.time()
+                    _resources.update(snapshot=snapshot, at=at)
+                    share_resource_sample(snapshot, at)
             except Exception:
                 pass
         _resources["thread"] = threading.Thread(target=run, name="resource-sample", daemon=True)
@@ -1817,6 +2136,16 @@ def resources_view(snapshot, sampled_at, index):
         return {}
     from tools.fleet.explorer.live import _host_records
     _labels, compute = _host_records({"compute_hosts": snapshot}, index)
+    # 12-11: why a host's GPU values were not read (`_RESOURCE_UNREAD`), from the host's own block (the records keep no reason).
+    unread = {}
+    for block in snapshot["hosts"]:
+        if not isinstance(block, dict) or not isinstance(block.get("host"), str):
+            continue
+        status = block.get("gpu_status")
+        if block.get("reachable") is False:
+            unread[block["host"]] = "host"
+        elif isinstance(status, dict):
+            unread[block["host"]] = "driver" if status.get("code") == "nvml-driver-mismatch" else "gpu"
     hosts = []
     for name, base, cpu, mem, _swap, gpus in compute[:_RESOURCE_HOSTS]:
         hosts.append({"name": _clipped(name, 32), "self": bool(base),
@@ -1824,7 +2153,8 @@ def resources_view(snapshot, sampled_at, index):
                       "mem": round(mem[0] * 100 / mem[1]) if mem and mem[1] else None,
                       "gpus": [{"i": int(g[0]), "busy": g[1] == "working", "util": g[4], "used": g[5], "total": g[6],
                                 "users": [_clipped(t, 32) for t in g[7][:4]]}
-                               for g in gpus[:_RESOURCE_GPUS] if g[0] is not None]})
+                               for g in gpus[:_RESOURCE_GPUS] if g[0] is not None],
+                      **({"unread": unread[name]} if name in unread else {})})
     return _valid_resources({"observed_at": sampled_at, "hosts": hosts})
 
 
@@ -2441,11 +2771,103 @@ def _release_unsubmitted_selected_action(envelope, action_id, result):
                 or entry.get("source_terminal") or entry.get("transport_settled")):
             return False
         entry = dict(entry, state="open", result=result, updated_at=time.time())
-        for name in ("action_id", "answer_attachment"):
+        for name in ("action_id", "answer_attachment", "message_binding"):
             entry.pop(name, None)
         overlay[key] = entry
         projection["selected_responses"] = overlay
         return _write_cache_value(_republish_answer_marks(projection))
+
+
+def _codex_action_unreceived(envelope, entry):
+    """Whether the Codex gateway provably never applied this entry's action:
+    its saved request is still `open` at the saved gateway epoch. Anything
+    else (applied/submitted/retired, a replaced epoch, an unreachable gateway)
+    may have arrived and keeps the claim."""
+    native = envelope.get("native_ref") if isinstance(envelope.get("native_ref"), dict) else {}
+    saved_ref = native.get("request") if isinstance(native.get("request"), dict) else None
+    path = native.get("control_path") or native.get("path")
+    epoch = native.get("epoch")
+    if not saved_ref or not path or epoch is None:
+        return False
+    result = _codex_control_request(path, {
+        "schema_version": 1, "op": "interaction-detail", "ref": saved_ref})
+    request = result.get("request") if isinstance(result, dict) else None
+    if (not isinstance(request, dict)
+            or request.get("session_id") != saved_ref.get("session_id")
+            or not _same_request_id(request.get("request_id"), saved_ref.get("request_id"))
+            or request.get("turn_id") != saved_ref.get("turn_id")):
+        return False
+    # The gateway's open envelope carries no epoch keys at all: it answers
+    # `open` only for the exact pending ref at its own current epoch (a stale
+    # ref epoch gets the expired envelope), so the epoch to compare is the
+    # one saved in the ref/native_ref at claim time. An epoch the response
+    # does carry must still match — the older contract at the read path
+    # above treats a present-but-different epoch as not current.
+    if saved_ref.get("epoch") != epoch:
+        return False
+    request_epoch = request.get("connection_epoch", request.get("gateway_epoch", request.get("epoch")))
+    if request_epoch is not None and request_epoch != epoch:
+        return False
+    return request.get("state") == "open"
+
+
+def _pending_action_rejected(envelope, entry):
+    """Whether this exact message answer's pending delivery ended undelivered
+    (`rejected`: the courier refused it at its gate before any handover)."""
+    binding = entry.get("message_binding")
+    action_id = entry.get("action_id")
+    if not isinstance(binding, dict) or not action_id:
+        return False
+    try:
+        from dispatch_contract import resolve_agent_home, resolve_dispatch_state_root
+        import dispatch_pending_delivery as pending
+        root = resolve_dispatch_state_root(resolve_agent_home())
+        directory = pending.record_directory(root, envelope["session_id"])
+        for path in sorted(directory.glob("*.json")):
+            record = pending.read(root, envelope["session_id"], path.name[:-len(".json")])
+            receipt = record.get("receipt") if isinstance(record, dict) else None
+            answer_binding = receipt.get("answer_binding") if isinstance(receipt, dict) else None
+            if (isinstance(answer_binding, dict)
+                    and answer_binding.get("action_id") == action_id
+                    and answer_binding == binding):
+                return record.get("state") == "rejected"
+    except Exception:
+        return False
+    return False
+
+
+def _release_proved_changed_claim(envelope):
+    """Atomically release a still-`submitted` claim whose answer window has
+    provably changed and whose delivery provably never arrived, so the
+    question can be answered again. Unknown (one failed read), a received or
+    applied answer, and any delivery that may still arrive keep the claim.
+
+    The proof is read outside the cache lock; the release re-checks the exact
+    action under it. On the Codex path an old in-flight reply can still land
+    between proof and claim and win the gateway's single-consume race: the
+    new reply is then refused (never applied twice) and the entry surfaces
+    with that transport result instead of the old claim — the request itself
+    is settled by the old reply, so nothing is left stuck answerable."""
+    entry = _selected_entry(envelope)
+    if not entry or entry.get("state") != "submitted":
+        return False
+    if _answer_attachment_current(entry.get("answer_attachment"), envelope) is not False:
+        return False
+    action_id = entry.get("action_id")
+    if not action_id:
+        return False
+    native = envelope.get("native_ref") if isinstance(envelope.get("native_ref"), dict) else {}
+    if native.get("transport") == "codex-managed-control":
+        if not _codex_action_unreceived(envelope, entry):
+            return False
+    elif entry.get("message_binding"):
+        if not _pending_action_rejected(envelope, entry):
+            return False
+    else:
+        return False
+    return _release_unsubmitted_selected_action(
+        envelope, action_id,
+        {"status": "window-changed", "reason": "answer-window-changed"})
 
 
 def _proc_start_ticks(pid):
@@ -4264,7 +4686,8 @@ def _workflow_selected_transport(base, *, display_reads=None):
         signal = _message_source(base, display_reads=display_reads)
         if signal is None:
             return {"state": "unknown", "reason": "message-question-no-longer-current"}
-        current = _message_incarnation_current(signal, read_context=display_reads.lineage if display_reads else None)
+        incarnation = _message_incarnation_state(signal, read_context=display_reads.lineage if display_reads else None)
+        current = incarnation is True
         state = {"open": "open", "cancelled": "cancelled"}.get(signal.get("lifecycle"), "applied")
         entry = _selected_entry(base, display_reads=display_reads)
         if signal.get("completion") and entry and entry.get("action_id"):
@@ -4273,7 +4696,8 @@ def _workflow_selected_transport(base, *, display_reads=None):
                 "request_id": signal["id"], "turn_id": None, "question_id": "message-response",
                 "detail": signal["detail"], "support": current and signal.get("lifecycle") == "open",
                 "result": entry.get("result") if entry else None,
-                "reason": None if current else "message-session-incarnation-changed",
+                "reason": (None if current else "message-session-incarnation-unreadable"
+                           if incarnation is None else "message-session-incarnation-changed"),
                 "native_ref": _message_ref(signal)}
     if source == "S4":
         signal = next((value for value in read_signals(display_reads=display_reads)
@@ -5138,6 +5562,8 @@ def submit_selected_response(ref, response, *, action_id=None, answer_attachment
             or identity.get("route_id") != base.get("route_id")):
         return _selected_fallback(base, "exact-request-turn-binding-required")
     current = read_selected_request(ref)
+    if current.get("state") == "submitted" and _release_proved_changed_claim(current):
+        current = read_selected_request(ref)
     current_identity = _selected_identity(current)
     if (current.get("state") != "open" or current.get("support", {}).get("supported") is not True
             or current_identity != identity
@@ -5621,6 +6047,23 @@ def _bounded(value):
     return dict(list(value.items())[:_SESSION_DOERS]) if isinstance(value, dict) else {}
 
 
+def _answer_waits(jobs_paths):
+    """One answer-wait observation for the panel refresh.
+
+    A lineage generation that changed mid-observation (another session's ledger
+    landed during the read) fails the whole pass with
+    `lineage-observation-changed`; observe once more, in place, so registered
+    questions do not vanish for a pass. A second such failure, and every other
+    failure, propagates exactly as before."""
+    import human_gate_observation
+    try:
+        return human_gate_observation.read_answer_waits(jobs_paths=jobs_paths)
+    except OSError as exc:
+        if str(exc) != "lineage-observation-changed":
+            raise
+        return human_gate_observation.read_answer_waits(jobs_paths=jobs_paths)
+
+
 def _refresh_cache() -> bool:
     """Run one observational refresh. Caller owns the single-flight lock."""
     try:
@@ -5628,9 +6071,7 @@ def _refresh_cache() -> bool:
         if project_root not in sys.path:
             sys.path.insert(0, project_root)
         from tools.fleet.collectors import dispatch
-        import human_gate_observation
-        result = human_gate_observation.read_answer_waits(
-            jobs_paths=dispatch.human_gate_registry_paths())
+        result = _answer_waits(dispatch.human_gate_registry_paths())
         demands = _route_demands()
         result["route_sessions"] = demands
         result["route_status"] = {}
@@ -5675,6 +6116,14 @@ def _refresh_cache() -> bool:
                         result["resources"] = resources_view(sample, sampled_at, records[0][1])
             except Exception:
                 pass  # route observation failure must not discard answer waits
+            # 12-11 (the person: "resources도 떴다가 사라졌다가 그러네 애초에"): a pass that could not read the displayed sessions whole
+            # (`all_new` false) or failed on the way publishes the last RESOURCES view as it was, instead of none: the section does not drop
+            # out for that pass. Its sample keeps its own time, so the panel's age bound still ends a view no pass renews.
+            if _resources["on"] and _resources_wanted(time.time()):
+                if result.get("resources"):
+                    _resources["view"] = result["resources"]
+                elif _resources.get("view"):
+                    result["resources"] = _resources["view"]
         if not publish_cache(result):
             failure = {"items": [], "complete": False, "observed_at": time.time(),
                        "health": [{"source": "producer", "state": "unknown"}]}

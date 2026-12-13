@@ -642,13 +642,15 @@ print(json.dumps({"state":result["state"],"action_id":result.get("action_id"),"d
         retried, _ = self.f.ask(text="added beside a damaged answer record")
         self.assertEqual((added["id"], added["since"]), (retried["id"], retried["since"]))
         self.assertEqual(state._selected_entry(envelope)["draft"], "private draft")
-        # An unreadable question file is unknown, not empty: nothing registers over it.
+        # An unreadable question file is unknown, not empty: a write keeps it aside
+        # (timestamped, byte-identical) and registers into a fresh store beside it.
         source = state._questions_path(signal["harness"], signal["session_id"])
         kept = source.read_bytes()
         source.write_text("{damaged")
-        with self.assertRaisesRegex(ValueError, "question-storage-unreadable"):
-            self.f.ask(text="cannot write over unknown questions")
-        self.assertEqual(source.read_text(), "{damaged")
+        added, _ = self.f.ask(text="over a damaged question file")
+        self.assertEqual([p.read_bytes() for p in
+                          sorted(source.parent.glob(source.name + ".broken-*"))], [b"{damaged"])
+        self.assertEqual(sorted(state._read_questions_file(source)), [added["id"]])
         source.write_bytes(kept)
         self.assertEqual(state._read(state._signal_path(signal))["lifecycle"], "open")
 

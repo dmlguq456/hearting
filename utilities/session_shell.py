@@ -144,6 +144,75 @@ def save_display_policy(settings, environ=None):
     return {key: value[key] for key in DISPLAY_DEFAULTS}
 
 
+# Fleet's own settings that also fit the panel ⚙ rows (cycle/step): the allocation
+# strategy and its integer bounds, and the steward loop's two integers. They keep
+# Fleet's storage (the user dispatch-defaults.yaml) and Fleet's readers; this op is
+# only another writer through dispatch_settings, validated by dispatch-defaults.
+FLEET_SETTINGS = ("allocation_strategy", "allocation_window", "allocation_gate",
+                  "allocation_exponent", "steward_interval", "steward_max")
+_FLEET_DISPATCH_KEYS = {"allocation_strategy": ("allocation", "strategy"),
+                        "allocation_window": ("allocation", "window"),
+                        "allocation_gate": ("allocation", "usage_gate_used_percent"),
+                        "allocation_exponent": ("allocation", "usage_headroom_exponent"),
+                        "steward_interval": ("steward", "check_interval_seconds"),
+                        "steward_max": ("steward", "max_supervisors_per_repo")}
+
+
+def _fleet_settings_module():
+    install = str(Path(__file__).resolve().parents[1] / "tools/install")
+    if install not in sys.path:
+        sys.path.insert(0, install)
+    import dispatch_settings
+    return dispatch_settings
+
+
+def fleet_settings_values(environ=None):
+    """The panel names for Fleet's applied allocation/steward values (Fleet's readers)."""
+    settings = _fleet_settings_module()
+    module = settings._defaults_module()
+    policy, _ignored, _warnings = module.load_with_ignored(
+        module.default_config_path(environ), module.default_topology_path())
+    allocation = module.query_allocation(policy)
+    steward = module.query_steward_policy(policy)
+    return {"allocation_strategy": allocation.get("strategy"),
+            "allocation_window": allocation.get("window"),
+            "allocation_gate": allocation.get("usage_gate_used_percent"),
+            "allocation_exponent": allocation.get("usage_headroom_exponent"),
+            "steward_interval": steward.get("check_interval_seconds"),
+            "steward_max": steward.get("max_supervisors_per_repo")}
+
+
+def fleet_settings_apply(updates, environ=None):
+    """Write the panel's Fleet items through dispatch_settings, then read them back."""
+    if not isinstance(updates, dict) or not updates or not set(updates) <= set(FLEET_SETTINGS):
+        raise ValueError("invalid fleet settings")
+    settings = _fleet_settings_module()
+    module = settings._defaults_module()
+    ranges = {"allocation_window": (3, 300), "allocation_gate": (0, 100),
+              "allocation_exponent": (1, 4),
+              "steward_interval": module.STEWARD_CHECK_INTERVAL_RANGE,
+              "steward_max": module.STEWARD_MAX_SUPERVISORS_RANGE}
+    by_section = {"allocation": {}, "steward": {}}
+    for key, value in updates.items():
+        section, dispatch_key = _FLEET_DISPATCH_KEYS[key]
+        if key == "allocation_strategy":
+            if value not in module.ALLOCATION_STRATEGIES:
+                raise ValueError("invalid fleet settings")
+        elif type(value) is not int or not ranges[key][0] <= value <= ranges[key][1]:
+            raise ValueError("invalid fleet settings")
+        by_section[section][dispatch_key] = value
+    path = settings.config_path(environ)
+    # Validate both sections' candidates before writing either: a file with no
+    # steward block must fail here, not after allocation already landed.
+    for section, section_updates in by_section.items():
+        if section_updates:
+            settings.set_allocation(section_updates, config=path, section=section, dry_run=True)
+    for section, section_updates in by_section.items():
+        if section_updates:
+            settings.set_allocation(section_updates, config=path, section=section)
+    return fleet_settings_values(environ)
+
+
 def process(pid: int) -> dict | None:
     """Fresh identity (Linux /proc, macOS libproc); unknown is never a live attachment."""
     if type(pid) is not int or pid <= 1:
@@ -608,6 +677,43 @@ def _old_host_screen_large(binding):
     return len(json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()) + 1 > _OLD_HOST_REQUEST_BYTES
 
 
+def _held_detail(step, answer):
+    """What a refusal of this window read (``held`` beside its hold word): the step that refused
+    (``status`` or ``inject``), the host's ``state`` and ``empty``, and an inject's own refusal."""
+    detail = {"step": step}
+    if isinstance(answer.get("state"), str) and len(answer["state"]) <= 16:
+        detail["state"] = answer["state"]
+    if isinstance(answer.get("empty"), bool):
+        detail["empty"] = answer["empty"]
+    if isinstance(answer.get("refused"), str) and 0 < len(answer["refused"]) <= 32:
+        detail["refused"] = answer["refused"]
+    if not answer.get("ok", True) and isinstance(answer.get("reason"), str) and step == "status":
+        detail["refused"] = answer["reason"][:32]
+    return detail
+
+
+def _wake_courier(harness, sid):
+    """Wake the existing runner for this session's waiting message (a host's ``courier-wake``).
+
+    Only a message still ``pending`` for this exact session wakes it, and only a live runner
+    (the one its duty keeps) is woken: nothing is sent or started here."""
+    try:
+        rows = _peer_message().pending_messages({"harness": harness, "session_id": sid})
+        if not any((row or {}).get("state") == "pending" for row in rows):
+            return False
+        import peer_obligations
+        import shared_readiness
+        return bool(shared_readiness.wake_runner(peer_obligations.ObligationStore().root))
+    except Exception:  # noqa: BLE001 - a wake is an acceleration; the courier still retries
+        return False
+
+
+def peer_text_row(row) -> bool:
+    """A peer's own text (no runtime producer): the only row an OpenCode plugin callback takes over
+    from the screen. A courier-sent row (answer, notice) carries a ``producer_binding``."""
+    return not (isinstance(row, dict) and row.get("producer_binding") is not None)
+
+
 def deliver_pending(ref: str, harness: str, sid: str) -> dict:
     """Use the existing peer claim once; socket acceptance is not a receipt."""
     if harness not in ("claude", "opencode"):
@@ -620,17 +726,36 @@ def deliver_pending(ref: str, harness: str, sid: str) -> dict:
         row = None
     if row and peer._request_withdrawn(row):
         return {"ok": False, "reason": "request-withdrawn", "not_started": True}
+    if harness == "opencode" and peer_text_row(row):
+        # OpenCode peer rows reach the session through its plugin callback
+        # (`pendingPeerDelivery`: promptAsync plus exact-history ACK), not by
+        # typing into its screen: a paste there is cancelled by selection and
+        # callback changes, leaving only the text in the composer while the row
+        # sits queued until the next submission. Leave the row pending for the
+        # plugin path; Claude keeps the screen inject below. A runtime row (a
+        # question's answer, a notice: it carries a `producer_binding`) stays on
+        # the courier's own path below, with its bundle, order, bytes and receipt.
+        return {"ok": False, "reason": "awaiting-native-callback", "hold": "awaiting-native-callback",
+                "not_started": True}
     binding, reason = exact_binding(harness, sid)
     if binding is None:
         return {"ok": False, "reason": reason, "not_started": True}
-    before = control(binding, "status")
+    # `courier`: this reading is a delivery's; a host that turns it away wakes the courier
+    # again once the window is free (an older host ignores the word).
+    before = control(binding, "status", courier=True)
     if not before.get("ok") or before.get("state") != "idle" or not before.get("empty"):
-        return {"ok": False, "reason": "not-idle-empty", "hold": _hold(binding, before), "not_started": True}
+        return {"ok": False, "reason": "not-idle-empty", "hold": _hold(binding, before), "not_started": True,
+                "held": _held_detail("status", before)}
     recipient = {"harness": harness, "session_id": sid}
     reserved = peer.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
     if reserved is None:
         return {"ok": False, "reason": "peer-delivery-already-claimed", "not_started": True}
     result = control(binding, "inject", ref=ref, claim=reserved["rpc_claim"], epoch=before.get("epoch"))
+    if result.get("not_started") is True and result.get("reason") in ("not-idle-empty", "input-changed"):
+        # The host's own inject check turned it away after a free reading: say so, with its word
+        # (an older host names none), so this refusal is told apart from the reading's.
+        result = {**result, "hold": str(result.get("hold") or "unobserved"),
+                  "held": _held_detail("inject", result)}
     if result.get("not_started") is True:
         if not peer.release_unstarted_pending_write(reserved, receipt="session-shell-not-started"):
             peer.release_pending_herdr_claim(reserved, receipt="session-shell-not-started")
@@ -701,7 +826,13 @@ def _codex_selected_root(binding):
 
 
 def _codex_current_root(pid, birth, sid):
-    """Current native proof, or the same attachment's stable native selection."""
+    """Current native proof, or the same attachment's stable native selection.
+
+    True is proved current, False proved a different (or no longer the same) root,
+    and None means no root could be observed this once: the native lookup saw
+    nothing and no stable selection proved one either. Callers that only need
+    permission treat None exactly as False; only a caller deciding refuse-or-defer
+    tells them apart."""
     from fleet.collectors import codex
     before = process(pid)
     if before is None or before["start"] != str(birth):
@@ -713,12 +844,18 @@ def _codex_current_root(pid, birth, sid):
                 if row["native_pid"] == pid and row["native_start"] == str(birth)]
     if len(attached) > 1:
         return False
+    proved = False
     if attached:
         selected = _codex_selected_root(attached[0])
         if selected is not None:
+            proved = True
             current = selected.get("selected_sid")
     after = process(pid)
-    return bool(current == sid and after and after["start"] == before["start"])
+    if not after or after["start"] != before["start"]:
+        return False
+    if current == sid:
+        return True
+    return False if proved or current is not None else None
 
 
 def answer_attachment_shape(value):
@@ -738,13 +875,24 @@ def answer_attachment_shape(value):
 
 
 def answer_attachment_current(value):
-    """The same attachment and current root immediately before an answer effect."""
+    """The same attachment and current root immediately before an answer effect.
+
+    Three values: True (proved current), False (proved changed or different), and
+    None (could not be read this once: a lookup raised, or the published attachment
+    itself could not be read). Permission callers treat None as not current, as
+    before; refusing a delivery is reserved for the proved False."""
     try:
-        return bool(answer_attachment_shape(value) and valid_binding(value)
-            and read_binding(binding_path("codex", value["host_pid"])) == value
-            and _codex_current_root(value["native_pid"], value["native_start"], value["sid"]))
+        if not answer_attachment_shape(value) or not valid_binding(value):
+            return False
+        try:
+            published = read_binding(binding_path("codex", value["host_pid"]), raise_unread=True)
+        except OSError:
+            return None
+        if published != value:
+            return False
+        return _codex_current_root(value["native_pid"], value["native_start"], value["sid"])
     except Exception:
-        return False
+        return None
 
 
 def _lifecycle_owner(harness: str, sid: str, env: dict):
@@ -1300,7 +1448,9 @@ def block_labels(editor: int) -> dict:
     labels = {key: ui_text("fleet.session_block." + key) for key in (
         *states, "choose", "choose_write", "writing", "writing_choices", "secret_writing_choices", "send", "navigate", "navigate_write",
         "text", "changed", "complete", "busy", "empty", "full", "more", "more_choose", "more_down",
-        "more_page", "more_choices", "sent", "questions", "paste_stalled", "pasting")}
+        "more_page", "more_choices", "sent", "questions", "paste_stalled", "pasting",
+        # 12-11: a question where several may be chosen (`{count}`: how many are on, filled by the editor).
+        "multi_choose", "multi_choose_on")}
     # A sent answer this window has not taken because its screen is too large to read (host `lastHold`).
     labels["hold_screen_large"] = ui_text("peer.delivery.hold_screen_large")
     # 11-28: each waiting question's row leads with the folded strip's word (`◑답 대기`, `◑ to answer`).
@@ -1339,7 +1489,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     from fleet.config import ui_text
     from fleet.session_view import observe
     from fleet.session_work import observe as observe_work, open_count, recent_memory, shown_records
-    from fleet.session_panel import MEMORY_ITEMS, presentation, request_rows, resource_rows, usage_rows
+    from fleet.session_panel import MEMORY_ITEMS, presentation, request_rows, resource_rows, resource_summary, usage_rows
     from fleet.session_line import peer_message_rows
     read_sid, read_pid, read_start, parked = _panel_read_target(harness, sid, native_pid, native_start)
     display_reads = human_wait_state.PanelQuestionReads(PeerReadContext())
@@ -1355,8 +1505,11 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
                                                       read_context=display_reads.lineage)
     if side and expanded:
         human_wait_state.note_resources_wanted()
-    seat = session_tidy.resolve_seat(harness, env={}, sid=sid)
-    display = session_tidy.prompt_display(seat, harness, sid)
+    try:
+        seat = session_tidy.resolve_seat(harness, env={}, sid=sid)
+    except session_tidy.FolderUnnamed:
+        seat = None  # 12-11: no folder to name, no project seat; its received and tidy lines are none
+    display = session_tidy.prompt_display(seat, harness, sid) if seat is not None else {}
     received = display.get("received") or []
     peers = ["⇄ " + _plain(row.get("sender") or row.get("sender_harness") or "peer")
              + " · " + _plain(row.get("text"), 160) for row in received[-2:]]
@@ -1469,7 +1622,8 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # A result line (a continue that was not sent) otherwise waits for the next hook,
     # which in a cleared window is the person's next input. Display only. Its own
     # field: Claude's `notice` below is the native status row's segments.
-    notice, notice_paths, notice_level = session_tidy.waiting_notice_display(seat, harness, sid, with_level=True)
+    notice, notice_paths, notice_level = (session_tidy.waiting_notice_display(seat, harness, sid, with_level=True)
+                                          if seat is not None else ("", [], ""))
     # 11-16 (the person: "알림이 알림이 아니라 경고 같아서"): a line the writer marked as work that ended well
     # (`done`) shows quietly (`tidy_quiet`: dim, no `⚠`), its inner words left out of the panel's line; the line
     # the session receives stays whole. What leaves the person something to do keeps the caution look.
@@ -1561,10 +1715,18 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     panel["peers"] = peer_groups((view.get("session_peers") or {}).get(harness + "\0" + read_sid), tag, harness)
     # 11-18: the RESOURCES section (the compute hosts' CPU, memory and GPU use and the numbers of the sessions that hold a GPU): the
     # sample the shared producer already took, in the cache read above (no read of its own).
+    # (12-11: a host whose GPU values were not read carries its one word why, `note`; `resources_summary` is the one row the section keeps
+    # where the panel has no room for its hosts.)
+    # 12-11: the sample's age is counted at the producer's pass that carried it (the projection's `observed_at`), not at this read: a
+    # projection is only shown while it is fresh (`cached_view`, or a late producer's `late_route_view`), so RESOURCES no longer goes
+    # before the rest of it while the producer is slow to write the next one.
+    observed = view.get("observed_at")
+    sampled_now = observed if isinstance(observed, (int, float)) and not isinstance(observed, bool) else time.time()
     panel["resources"] = [{"host": styled(row["host"]), "stats": [styled(item) for item in row["stats"]],
                            "gpus": [{name: styled(parts) for name, parts in gpu.items()} for gpu in row["gpus"]],
-                           "brief": [styled(item) for item in row["brief"]]}
-                          for row in resource_rows(view.get("resources"), time.time())]
+                           "brief": [styled(item) for item in row["brief"]], **({"note": styled(row["note"])} if row.get("note") else {})}
+                          for row in resource_rows(view.get("resources"), sampled_now)]
+    panel["resources_summary"] = styled(resource_summary(view.get("resources"), sampled_now)) if panel["resources"] else []
     for request in panel["requests"]:
         # Painted as a route's doer is: the same harness, model and effort keys.
         request["paint"] = route_paint(request)
@@ -1604,8 +1766,9 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
                                                        detail_lines=["".join(p["text"] for p in row) for row in panel["status"]])
         if config_path:
             watched.append(config_path)
-    watched.extend((str(human_wait_state._cache_path()),
-                    str(session_tidy._prompt_seq_path(session_tidy.session_seat(seat, harness, sid)))))
+    watched.append(str(human_wait_state._cache_path()))
+    if seat is not None:
+        watched.append(str(session_tidy._prompt_seq_path(session_tidy.session_seat(seat, harness, sid))))
     # Spec rule 26 and the 11-12 rule 6: the runtime's own turn record, read with the
     # session above (its files are watched), for the host's own display of this session's
     # state. Display only: it never stands for input readiness.
@@ -1769,8 +1932,12 @@ def _panel_steward(binding, request):
             moved[want].append((h, s, results[-1]["tag"]))
     # Piece E: the steward and each target taken or let go are told what changed; a notice not registered changes no relation.
     role = "" if before["steward"] == after["steward"] else "on" if after["steward"] else "off"
-    lost = _steward_notices(steward, harness, sid, moved[True], moved[False], role)
-    lost = _tell(steward, taken_over, "steward-panel") or lost
+    lost = _steward_notices(steward, harness, sid, moved[True], moved[False], role,
+                            held=[(row["harness"], row["sid"], row.get("tag")) for row in after["rows"] if row["held"]],
+                            steward_on=bool(after["steward"]))
+    # Each earlier steward's notice is written here, just before it is told (`_takeover_notice`): one waiting for it then is
+    # one this notice stands for (12-11, rv-2310 a2).
+    lost = _tell_runtime([_takeover_notice(*moved_away) for moved_away in taken_over]) or lost
     note = reasons.get("off", "") if step == "off" else "" if after["steward"] else reasons.get("on", "")
     # 12-09: a release the role's state refused is said once (the role is a newer session's; its /clear is not confirmed yet),
     # and a notice not registered on its own (``lost``), never in place of another reason.
@@ -1786,14 +1953,19 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
     """Scene 4 (12-08): a panel SAVE (never a CLI `watch`) takes over each target it newly checks (``chosen``), on the list's own
     screen rows (``screen``): another same-repository steward's claim there no newer than this one's (Fleet's claim table: no worker's
     wait for its launcher) is let go ``before=`` it, judged under the grant lock while this one's claim (``taker=``) still stands
-    there. ``[(harness, sid, notice)]``: one per steward shown. ``seen`` (12-09, the panel's lines), filled when given:
+    there. ``[(steward shown, [targets], me, the screen's rows)]``: one per steward shown, its notice written at the save's end
+    (`_takeover_notice`). ``seen`` (12-09, the panel's lines), filled when given:
     ``{target: {"took-over" | "newer": {steward shown: None}}}``, each release that let that steward go or that it kept, chosen
-    again since (``newer``: an entry of its since; ``rewatched``: a watch it armed since)."""
+    again since (``newer``: an entry of its since; ``rewatched``: a watch it armed since). A claim an entry makes under an
+    old ID of a target's row (a person's /clear, before its first prompt or since its lineage left that window) is on that
+    row (`join_old_ids`, 12-11)."""
     from fleet.collectors import steward as fleet
-    from fleet.config import ui_text
-    from fleet.session_tags import assigned_tag
-    table, me, told = {}, (harness, sid), {}
-    fleet.role_targets(harness, sid, sessions=screen, include_native=True, _claims=table)
+    table, me, told, joined = {}, (harness, sid), {}, screen
+    markers, relations = fleet.read_markers(), fleet.read_relations()  # one read for the join and the claims
+    with contextlib.suppress(Exception):  # unread, the screen's own join (as before)
+        joined = fleet.join_old_ids(screen, markers, relations)
+    fleet.role_targets(harness, sid, markers=markers, sessions=joined, include_native=True, _relations=relations,
+                       _claims=table)
     for target in chosen:
         claims = table.get(target, ())
         mine = max((claim for claim in claims if claim[1] == me), key=lambda claim: claim[0], default=None)
@@ -1804,31 +1976,166 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
                 told.setdefault(shown, {})[target] = None
             if seen is not None and (answer.get("marker") == "removed" or answer.get("reason") in ("newer", "rewatched")):
                 seen.setdefault(target, {}).setdefault("took-over" if answer.get("marker") == "removed" else "newer", {})[shown] = None
-    name = lambda h, s: ("[%s] " % tag if (tag := assigned_tag(h, s)) else "") + "%s:%s" % (h, s)  # noqa: E731
-    return [(*shown, ui_text("peer.steward_panel.taken_over", steward=name(*me), targets=", ".join(name(*t) for t in targets)))
-            for shown, targets in told.items()]
+    return [(shown, list(targets), me, joined) for shown, targets in told.items()]
 
 
-def _steward_notices(steward, harness, sid, taken, released, role):
-    """Piece E (12-07): what a SAVE or TURN OFF changed (``taken``/``released``: ``(harness, sid, tag)``; ``role``: ``on``, ``off``
-    or ``""``), told once to the steward and once to each target by harness and session id through `peer-steward prompt`'s own
-    path: sealed and recorded, its pending row handed to the delivery duty, held while a person types there, an identical
-    pending notice reused. True when one was not registered."""
+def _takeover_notice(shown, targets, me, joined):
+    """The Hearting notice to a steward a takeover let go (``shown``): the person moved ``targets`` to ``me``. One of its panel
+    notices still waiting as this is written, this one stands for it and says where it stands now: its role and the sessions
+    it supervises (Fleet's own reads, after the releases)."""
+    from fleet.collectors import steward as fleet
     from fleet.config import ui_text
+    held = on = None
+    if _panel_waiting(*shown):
+        with contextlib.suppress(Exception):   # (unread: told as a plain takeover)
+            held = [(str(row.get("harness") or "").lower(), row["session_id"]) for row in fleet.role_targets(
+                *shown, sessions=joined, include_native=True) if row.get("session_id")]
+            on = bool(fleet.role_flag(*shown, sessions=joined))
+    return _panel_notice(*shown, ui_text, lambda names, name: ui_text(
+        "peer.steward_panel.taken_over", steward=name(*me), targets=names(targets)), held=held, on=on)
+
+
+def _notice_name(harness, sid, title=True, tag=None):
+    """A session as a panel notice names it: Fleet's number (``tag``: the one the popup's list showed, else Fleet's now), its
+    harness and session id (the address to act on), and, when ``title``, the short summary its pane header shows
+    (`herdr_projection.session_title`), clipped: ``[bf] claude:<id> "summary"``."""
     from fleet.session_tags import assigned_tag
-    name = lambda h, s, tag=None: ("[%s] " % tag if tag else "") + "%s:%s" % (h, s)
-    parts = [ui_text("peer.steward_panel." + role)] if role else []
-    parts += [ui_text("peer.steward_panel." + key, targets=", ".join(name(*row) for row in rows))
-              for key, rows in (("took", taken), ("let_go", released)) if rows]
-    notices = [(harness, sid, ui_text("peer.steward_panel.steward", changes="; ".join(parts)))] if parts else []
-    notices += [(h, s, ui_text("peer.steward_panel.target_" + key, steward=name(harness, sid, assigned_tag(harness, sid))))
-                for key, rows in (("took", taken), ("let_go", released)) for h, s, _tag in rows]
-    return _tell(steward, notices, "steward-panel")
+    tag, summary = tag or assigned_tag(harness, sid), ""
+    if title:
+        with contextlib.suppress(Exception):   # (no summary read: the number and address alone)
+            from fleet.herdr_projection import session_title
+            from fleet.session_handle import clip_cells
+            summary = clip_cells(" ".join(str(session_title(harness, sid) or "").replace('"', "'").split()), 24).strip()
+    return ("[%s] " % tag if tag else "") + "%s:%s" % (harness, sid) + (' "%s"' % summary if summary else "")
+
+
+def _notice_self(harness, sid):
+    """The session told, naming itself: its number alone, or its address when it has none."""
+    from fleet.session_tags import assigned_tag
+    tag = assigned_tag(harness, sid)
+    return "[%s]" % tag if tag else "%s:%s" % (harness, sid)
+
+
+def _notice_names(rows, ui_text, shown=6, title=True, name=None):
+    """``rows`` (``(harness, sid[, tag])``) named in one line: the first ``shown``, then how many more; none shown, how many.
+    ``name(harness, sid, title, tag)``: a session's name (a caller fitting one notice names each session once)."""
+    if not shown:
+        return ui_text("peer.steward_panel.count", count=len(rows))
+    name = name or (lambda h, s, t, tag=None: _notice_name(h, s, t, tag=tag))
+    names = [name(row[0], row[1], title, row[2] if len(row) > 2 else None) for row in rows[:shown]]
+    rest = len(rows) - len(names)
+    return ui_text("peer.steward_panel.more", shown=", ".join(names), count=rest) if rest > 0 else ", ".join(names)
+
+
+def _panel_waiting(harness, sid):
+    """Whether a panel notice to this steward still waits for it (12-11): the next one then stands for it."""
+    import dispatch_pending_delivery as pending
+    import session_notice
+    try:
+        return any(record.get("state") in pending.OPEN_STATES for _order, record in session_notice.panel_notices(harness, sid))
+    except Exception:  # noqa: BLE001 -- unread: told as before (the carriers still show only the newest)
+        return False
+
+
+def _panel_notice(harness, sid, ui_text, build, *, taken=False, held=None, on=None):
+    """One Hearting notice to a steward, ``(harness, sid, subject, text, required_action)``. ``build(names, name)`` gives its
+    words, naming lists with ``names(rows)`` and one session with ``name(harness, sid)``; ``taken``: whether it took any.
+    ``held`` (the sessions it supervises now) and ``on`` (its role) are given when a panel notice of its still waits, which
+    this one stands for (`session_notice.notice_is_current`): the text then says them too, ``on`` unless the words said the
+    role already. Its next step, when it supervises any (or took some), is its last sentence and rides as `run-steward-check`.
+    The text is the first that the notice's receipt takes whole (`session_notice.validate`: six names a list with their
+    summaries, then fewer, then without summaries, then a count), so it is never cut and its next step always stays. Each
+    session is named once (its number and summary are read once), however many tries the fitting takes."""
+    import session_notice
+    subject, key = ui_text("peer.steward_panel.subject"), session_notice.panel_key(harness, sid, 10 ** 19, 99)
+    known = {}
+
+    def name(h, s, title, tag=None):
+        if (h, s, title, tag) not in known:
+            known[(h, s, title, tag)] = _notice_name(h, s, title, tag=tag)
+        return known[(h, s, title, tag)]
+    action = "run-steward-check" if taken or held else "read-notice"
+    text = ""
+    for title, counts in ((True, range(6, 0, -1)), (False, range(6, -1, -1))):
+        for count in counts:
+            names = lambda rows: _notice_names(rows, ui_text, count, title, name)  # noqa: E731
+            parts = [build(names, lambda h, s: name(h, s, title))]
+            if held is not None:
+                if on is not None:
+                    parts.append(ui_text("peer.steward_panel." + ("on" if on else "off")))
+                parts.append(ui_text("peer.steward_panel.held", targets=names(held)) if held
+                             else ui_text("peer.steward_panel.held_none"))
+            if action == "run-steward-check":
+                parts.append(ui_text("peer.steward_panel.next"))
+            text = " ".join(" ".join(parts).split())
+            try:
+                session_notice.validate({"schema_version": 1, "kind": session_notice.KIND, "subject": subject, "text": text,
+                                         "required_action": action, "key": key})
+                return harness, sid, subject, text, action
+            except ValueError:
+                continue
+    return harness, sid, subject, text, action
+
+
+def _steward_notices(steward, harness, sid, taken, released, role, held=(), steward_on=None):
+    """Piece E (12-07): what a SAVE or TURN OFF changed (``taken``/``released``: ``(harness, sid, tag)``; ``role``: ``on``, ``off``
+    or ``""``; ``held``: the targets it supervises now; ``steward_on``: its role now), told once to each target and once to the
+    steward. 12-11: the person did it, so each sentence names the person as its subject and this session or the target as its
+    object, never a bare `took [bf]` a steward can read as [bf] taking it. Each target is told first, by its steward through
+    `peer-steward prompt`'s own path (`_tell`): sealed and recorded, its pending row handed to the delivery duty, held while a
+    person types there, an identical pending notice reused, its reply address the steward. The steward is told then, as a
+    Hearting notice (`_panel_notice`, `_tell_runtime`: sent by Hearting's runtime, not by this window's own session, with the
+    check to run next when it was given targets), written just before it is told: one of its panel notices waiting then
+    (another panel's takeover included), this one stands for it and says where it stands now. True when one was not
+    registered."""
+    from fleet.config import ui_text
+    me = _notice_name(harness, sid)   # (named once for every target's notice)
+    notices = [(h, s, ui_text("peer.steward_panel.target_" + key, steward=me))
+               for key, rows in (("took", taken), ("let_go", released)) for h, s, _tag in rows]
+    # The targets first: this save hands each its notice itself (into an idle, empty window at once), before the steward's
+    # notice wakes the courier, which would otherwise race this save for the same window.
+    lost = _tell(steward, notices, "steward-panel")
+    told = []
+    if role or taken or released:
+        waiting = _panel_waiting(harness, sid)   # (read here, after the targets' seconds: rv-2310 a2)
+
+        def build(names, _name):
+            parts = [ui_text("peer.steward_panel." + role)] if role else []
+            parts += [ui_text("peer.steward_panel." + key, targets=names(rows))
+                      for key, rows in (("took", taken), ("let_go", released)) if rows]
+            return ui_text("peer.steward_panel.steward", me=_notice_self(harness, sid), changes=" ".join(parts))
+        told.append(_panel_notice(harness, sid, ui_text, build, taken=bool(taken), held=list(held) if waiting else None,
+                                  on=None if role else steward_on))
+    return _tell_runtime(told) or lost
+
+
+def _tell_runtime(notices):
+    """Each ``(harness, sid, subject, text, required_action)`` told once as a Hearting notice (`session_notice.notify`, the path
+    a person's answer and the periodic steward check take): its sender is Hearting's runtime (`runtime-from: … Hearting
+    runtime`), never the session whose panel was used, so a steward told of its own window's change does not read it as its
+    own echo; its ``required_action`` rides beside the text. Each is one of its steward's panel family
+    (`session_notice.panel_key`): the newest stands for any older one not delivered yet. True when one was not registered: a
+    notice whose record was kept before a later step failed still reaches its session (recovery rebuilds its duty)."""
+    import time
+    import session_notice
+    lost, stamp = False, time.time_ns()
+    for index, (h, s, subject, text, action) in enumerate(notices):
+        key = session_notice.panel_key(h, s, stamp, index)
+        try:
+            record = session_notice.notify(h, s, key=key, subject=subject, text=text, required_action=action)
+        except Exception:  # noqa: BLE001 -- whatever fails here, what was saved stands; the panel says a notice is missing
+            try:
+                record = next((found for _order, found in session_notice.panel_notices(h, s)
+                               if (found.get("receipt") or {}).get("key") == key), None)
+            except Exception:  # noqa: BLE001
+                record = None
+        lost = lost or not record
+    return lost
 
 
 def _tell(steward, notices, ref):
     """Each ``(harness, sid, body)`` told once through `peer-steward prompt`'s own path (sealed, recorded, handed to the delivery
-    duty, held while a person types there); True when one was not registered."""
+    duty, held while a person types there); True when one was not registered for that very session (`_registered`)."""
     import contextlib
     import io
     lost = False
@@ -1837,8 +2144,26 @@ def _tell(steward, notices, ref):
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()), contextlib.suppress(Exception, SystemExit):
             steward.cmd_prompt(steward.build_parser().parse_args(["prompt", "%s:%s" % (h, s), body, "--ref", ref]),
                                resolved_recipient={"harness": h, "session_id": s})
-        lost = lost or " ref=" not in out.getvalue()   # `prompted=… ref=<ref>`: sealed, and kept until its session takes it
+        lost = not _registered(steward, out.getvalue(), h, s) or lost
     return lost
+
+
+def _registered(steward, out, harness, sid):
+    """Whether `prompt`'s line ``out`` kept the notice for this very session until it takes it: `prompted=true` (taken) or
+    `queued` (its row pending for it), or `unverified` with its row still addressed to it (a carrier's unclear answer, which its
+    courier tries again). 12-11: a target whose window now shows another session (`target-identity-changed`) or whose session
+    two windows claim (`attachment-ambiguous`) gets a retained refusal sealed to no session, which never reaches it: not kept."""
+    found = re.search(r"\bprompted=(\w+)\b[^\n]*\bref=(\S+)", out)
+    if not found or found[1] not in ("true", "queued", "unverified"):
+        return False
+    if found[1] != "unverified":
+        return True
+    try:
+        peer = steward.peer_message
+        row = peer._read_pending(found[2])
+        return bool(row) and peer._same_transfer_session(row.get("bound_to") or row.get("to"), {"harness": harness, "session_id": sid})
+    except Exception:  # noqa: BLE001 -- a row unread is not one kept for it
+        return False
 
 
 def _panel_board(binding, request):
@@ -1846,13 +2171,15 @@ def _panel_board(binding, request):
     and the person's copy of it beside the board; ``save`` writes the copy's text only over the board it was read from (``sign``),
     else answers ``changed`` and writes nothing (the copy stays). A save tells each steward of the project once, by the steward
     popup's path, the changed lines alone (``stewards``: how many, in every save's answer; ``changed``: how many lines). An agent's
-    own edit is a file edit and tells no one."""
+    own edit is a file edit and tells no one. 12-10 (sian SIAN-PANEL-BOARD-SKIM-1209 §3.6, part 3): ``line`` is the popup's `a`, `c`,
+    `x` and `u` on one line (``session_board.line_edit``: the command's own line edits), each write told to each steward once, that
+    one line (what was done, its part and words); ``note`` is the one line the popup says over its list."""
     import contextlib
     import io
     import time
     named = _status_request({"cwd": request.get("cwd"), "routes": []})
     step = request.get("step")
-    if named is None or step not in ("open", "save"):
+    if named is None or step not in ("open", "save", "line"):
         return {"ok": False, "reason": "invalid-board"}
     registry_root()
     from fleet import session_board, session_panel, session_status
@@ -1861,6 +2188,19 @@ def _panel_board(binding, request):
         return {"ok": False, "reason": "no-status"}
     if step == "open":
         return session_board.open_board(root)
+    if step == "line":
+        done = session_board.line_edit(root, named[0], request.get("line"))
+        if not done.get("ok") or done["what"] == "open":
+            return {**done, **({} if done.get("ok") else {"note": session_board.line_note(done)})}
+        # (written: each steward is told this one line, once; a refusal or a line changed meanwhile tells no one)
+        stewards, lost = session_panel.board_stewards(named[0]), False
+        if stewards:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                steward = _peer_message("peer-steward.py")
+            steward._current_session_identity = lambda: (binding["sid"], binding["harness"])
+            lost = _tell(steward, [(h, s, session_board.line_notice(done)) for h, s in stewards], "board-panel")
+        return {**done, "changed": len(done.get("changed") or []), "stewards": len(stewards), "lost": lost,
+                "note": session_board.line_note(done, len(stewards), lost)}
     text = session_board.read_copy(root, request.get("copy"))
     if text is None:
         return {"ok": False, "reason": "invalid-board"}
@@ -1997,6 +2337,8 @@ def popup_rows(grid, *, colors=256, no_color=False):
 
 POPUP_ANSWER_BYTES = 60 * 1024    # what a table's answer may weigh: the host reads 64 KB of one, and an answer past it is no table
 BACKLOG_ANSWER_BYTES = 200 * 1024   # what the backlog's list answer may weigh (its titles only; the host reads 256 KiB of an answer): 500 titles stand whole
+HOST_ANSWER_BYTES = 256 * 1024      # what the host reads of one answer (host.cjs `readAction`)
+BOARD_RIDE_BYTES = 16 * 1024        # kept free under it for what rides on the board's list past its weighing (`measure`, about 5 KB)
 
 
 def _popup_table(kind, rows, styles, hits, total, *, colors, no_color, **extra):
@@ -2247,7 +2589,15 @@ def _status_popup(binding, request, columns, colors, no_color, kind="status"):
             # (12-09: the memo board's list is of a board of 48 KiB at most, and holds the whole words of every item it cut: it may weigh
             # what the backlog's may)
             listed = {**result, "list": entries_of(listing)}
-            if weight(listed) <= (BACKLOG_ANSWER_BYTES if board else POPUP_ANSWER_BYTES):
+            if board:
+                # (12-10, the review of #2242 B 🔴2: the board's list is weighed as it was before its line keys, without what points them
+                # at a part's head and at an item's detail lines (a head's `key`, `check`), which ride past the weighing within what the
+                # host reads; a board so long that they would not fit is listed as before, its heads and those items then not for `c`)
+                bare = {**listed, "list": [{k: v for k, v in e.items() if k != "check" and not (k == "key" and str(v).startswith("h:"))}
+                                           for e in listed["list"]]}
+                if weight(bare) <= BACKLOG_ANSWER_BYTES:
+                    return listed if weight(listed) <= HOST_ANSWER_BYTES - BOARD_RIDE_BYTES else bare
+            elif weight(listed) <= POPUP_ANSWER_BYTES:
                 return listed
         forget()
     runs = lay(rows + (later() if later else []))
@@ -2379,7 +2729,13 @@ def _panel_popup(binding, request):
     colors, no_color = _paint_mode()
     harness, sid = binding["harness"], binding["sid"]
     if kind in ("status", "backlog", "board"):
-        return _status_popup(binding, request, columns, colors, no_color, kind)
+        answer = _status_popup(binding, request, columns, colors, no_color, kind)
+        if kind == "board" and request.get("part") == "list" and request.get("measure") is True and answer.get("ok"):
+            # (12-10: what the board's input line counts and drops by, the backend's own, asked once and kept by the host; it rides on
+            # the list's answer past its weighing, so a list that fits stands whatever it adds: the review of #2242 🔴2)
+            from fleet import session_board
+            answer = {**answer, "measure": session_board.measure()}
+        return answer
     if kind == "now":
         return _now_popup(binding, request, columns, colors, no_color)
     opened = request.get("open") if isinstance(request.get("open"), str) and len(request["open"]) <= 64 else ""
@@ -2454,7 +2810,7 @@ def _input_readiness(binding, request):
         # takes input as at `idle`, so a waiting message goes in (11-16: held for that shell's life).
         # Only this delivery reading counts it so; tidy and Fleet read the record themselves.
         idle = bool(record and record.get("pid") == binding["native_pid"]
-                    and str(record.get("procStart")) == binding["native_start"]
+                    and process_row.same_start(str(record.get("procStart")), binding["native_start"])
                     and record.get("sessionId") == binding["sid"] and record.get("status") in ("idle", "shell"))
     return {"ok": True, "idle": idle, "ready": idle and reason is None and valid_binding(binding),
             "reason": reason or (None if idle else "native-idle-unobserved")}
@@ -2463,7 +2819,7 @@ def _input_readiness(binding, request):
 def _backend_operation(request: dict) -> dict:
     op = request.get("op")
     binding = request.get("binding") or {}
-    if op in {"display-settings", "display-bootstrap", "display-model"}:
+    if op in {"display-settings", "display-bootstrap", "display-model", "fleet-settings"}:
         # Local display preferences need no SID, but still only our live parent.
         host = process(binding.get("host_pid"))
         if not host or host["pid"] != os.getppid() or host["start"] != binding.get("host_start"):
@@ -2504,6 +2860,16 @@ def _backend_operation(request: dict) -> dict:
                                for key in PANEL_STYLE_KEYS}
             panel.update(colors=colors, no_color=no_color)
             return {"ok": True, "panel": panel}
+        if op == "fleet-settings":
+            try:
+                if request.get("action") == "write":
+                    return {"ok": True, "fleet": fleet_settings_apply(request.get("settings"))}
+                return {"ok": True, "fleet": fleet_settings_values()}
+            except Exception:
+                # DefaultsConfigError (a malformed user policy) is a plain Exception
+                # subclass in dispatch-defaults; it must land here as unavailable,
+                # not escape to the backend loop's generic catch.
+                return {"ok": False, "reason": "fleet-settings-unavailable"}
         try:
             return {"ok": True, "settings": save_display_policy(request.get("settings"))}
         except (OSError, ValueError, TypeError):
@@ -2564,6 +2930,8 @@ def _backend_operation(request: dict) -> dict:
         return _panel_board(binding, request)
     if op == "readiness":
         return _input_readiness(binding, request)
+    if op == "courier-wake":
+        return {"ok": True, "woke": _wake_courier(harness, sid)}
     if op == "payload":
         readiness = _input_readiness(binding, request)
         if not readiness.get("ready"):
@@ -2578,6 +2946,18 @@ def _backend_operation(request: dict) -> dict:
         owner = process(claim.get("pid"))
         if not owner or owner["start"] != claim.get("start"):
             return {"ok": False, "reason": "claimant-unavailable"}
+        # Fix the late-delivery header on the row before sending, so this payload and
+        # every retry/reuse of the row carry the same text.
+        try:
+            with peer.pending_lock(request.get("ref")):
+                current = peer._read_pending(request.get("ref"))
+                if current and current.get("rpc_claim") == claim:
+                    fixed = peer._fix_delay_header(current)
+                    if fixed != current:
+                        peer._save_pending(fixed)
+                    row = fixed
+        except (BlockingIOError, OSError, ValueError, TypeError):
+            pass
         text = peer.pasted_text(row)
         if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 32768
                 or any(ord(c) < 32 and c not in "\n\t" or ord(c) == 127 for c in text)):

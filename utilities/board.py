@@ -24,9 +24,6 @@ from fleet import session_board as S  # noqa: E402
 from fleet.config import ui_text as t  # noqa: E402
 
 VIEW_WIDTH = 2 + 2 + S.LINE_CELLS + 2      # the row's lead (`  · `), a 60-cell line and ` ›`
-REASONS = {"one-line": "board.run.one_line", "link": "board.run.link", "not-read": "board.run.not_read", "busy": "board.run.busy",
-           "board-big": "board.run.big", "changed": "board.run.changed", "control": "board.run.control",
-           "board-unwritten": "board.run.unwritten"}
 
 
 def _root():
@@ -54,7 +51,13 @@ def view(root):
         return 0
     rows = [_text(row) for entry in S.board_entries(parts, VIEW_WIDTH, line=S.LINE_CELLS) if entry.get("when") != "open"
             for row in entry["rows"]]
-    if os.stat(path).st_size > S.TEXT_LIMIT:
+    try:
+        big = os.stat(path).st_size > S.TEXT_LIMIT
+    except OSError as exc:
+        # (12-10, the review of #2239 🟡4: a board that could not be read is said so, never "could not write")
+        print(t("board.run.unreadable", path=path) + " (%s)" % exc)
+        return 1
+    if big:
         rows.append("… 48 KiB")
     print("\n".join(rows).rstrip("\n"))
     print("")
@@ -64,12 +67,7 @@ def view(root):
 
 
 def _refused(answer):
-    reason = answer.get("reason")
-    if reason == "too-long":
-        return t("board.run.long", cells=answer["cells"], limit=S.LINE_CELLS)
-    if reason == "board-unreadable":
-        return t("board.run.unreadable", path=answer.get("path", "")) + " · " + t("board.run.nothing")
-    return t(REASONS.get(reason, "board.run.busy"), link=answer.get("link", ""), path=answer.get("path", ""), char=answer.get("char", ""))
+    return S.refusal(answer)        # (the popup's line keys say the same words, 12-10)
 
 
 def _said(answer, first):
@@ -147,7 +145,8 @@ def main(argv=None):
     try:
         return {"add": add, "done": done}[args.command](root, args) if args.command else view(root)
     except OSError as exc:
-        print(t("board.run.unwritten", path=S.board_path(root)) + " (%s)" % exc)
+        # (12-10, the review of #2239 🟡4: showing the board writes nothing, so what failed there is a read)
+        print(t("board.run.unwritten" if args.command else "board.run.unreadable", path=S.board_path(root)) + " (%s)" % exc)
         return 1
 
 

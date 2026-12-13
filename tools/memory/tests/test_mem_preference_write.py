@@ -258,6 +258,93 @@ class PreferenceWriteTest(unittest.TestCase):
             self.assertEqual((row["tags"], row["source"]), ([], None))  # no origin: no key and no said time
             self.assertFalse(any(link.startswith("evidence:session:") for link in row["links"]))
 
+    def test_a_worker_cannot_forge_ground_with_a_caller_link(self):
+        # A worker (depth 2) has no session of its own to vouch with: a caller-supplied
+        # evidence:/approval: link is not ground from a worker, so the origin tag drops
+        # and the write stays unkeyed instead of minting a direct/observed key record.
+        direct = self.add("--tags", "preference-origin:direct", "--links", "evidence:session:claude:fake-session",
+                          body="A worker forged this ground.", AGENT_DISPATCH_DEPTH="2")
+        self.assertIn("origin not kept", direct.stderr)
+        observed = self.add("--tags", "preference-origin:observed", "--links", "approval:question:fake",
+                            body="A worker forged this approval.", AGENT_DISPATCH_DEPTH="2")
+        self.assertIn("origin not kept", observed.stderr)
+        for row in self.active().values():
+            self.assertEqual((row["tags"], row["source"]), ([], None))
+            self.assertFalse(any(link.startswith(("evidence:", "approval:")) for link in row["links"]))
+
+    def test_a_manual_observed_write_carries_no_session_evidence_link(self):
+        # The session evidence link is the ground of a rule the user said (direct);
+        # an approved observation carries only its approval link.
+        self.add("--tags", "preference-origin:observed", "--links", "approval:question:q-1",
+                 body="Observed with approval only.")
+        (row,) = self.active().values()
+        self.assertEqual(len(said_tags(row)), 1)
+        self.assertEqual(row["tags"], ["preference-origin:observed", *said_tags(row)])
+        self.assertEqual(row["links"], ["approval:question:q-1"])
+
+    def test_the_same_command_from_sessions_on_other_routes_finds_one_record(self):
+        # The key is made of what the caller stated (topics, an explicit route link);
+        # the ambient label of the session's current route is stored with the record
+        # but never enters the key, so a retry from another route/session finds it.
+        self.route("docs")
+        self.add("--source", "amb1", "--tags", "preference-origin:direct", scope="project")
+        other_env = {session_env()[self.harness][0]: "sess-other"}
+        self.route("code", session="sess-other")
+        self.add("--source", "amb1", "--tags", "preference-origin:direct", scope="project", **other_env)
+        (rid, row), = self.active().items()
+        self.assertTrue(row["source"].startswith("pref:"), row)
+        self.assertEqual(row["topics"], ["field:docs"])
+        replay = self.tidy([self.pref_action(source_key="amb1")], "b-amb", f"[user] {SAID}")
+        self.assertEqual((replay["added"], replay["preference_updated"], replay["skipped"][0]["reason"]),
+                         ([], [], "preference-order-unknown"))
+        self.assertEqual(self.active(), {rid: row})
+        self.add("--source", "amb1", "--tags", "preference-origin:direct", scope="project",
+                 body=LAST, **other_env)
+        self.assertEqual(list(self.active()), [rid])
+        self.assertEqual((self.active()[rid]["body"], self.active()[rid]["topics"]), (LAST, ["field:docs"]))
+
+    def test_subject_only_correction_does_not_promote_inferred_labels_to_the_key(self):
+        docs = self.route("docs")
+        self.correction(docs, "unit:editorial/write", "att-owner1")
+        for n, explicit in enumerate(([], ["--topic", "field:docs"], ["--topic", "unit:editorial/write"])):
+            with self.subTest(explicit=explicit):
+                subject = f"amb-{n}"
+                self.add("--source", subject, "--tags", "preference-origin:direct", *explicit,
+                         scope="project", body=f"{RULE} {n}")
+                rid = self.id_of(f"{RULE} {n}")
+                before = self.active()[rid]
+                self.assertEqual(before["topics"], ["field:docs", "unit:editorial/write"])
+                action = {**self.pref_action(body=LAST, quote=SAID_LAST, source_key=subject),
+                          "kind": "supersede", "old_id": rid}
+                result = self.tidy([action], f"b-amb-{n}", convo(("user", SAID_LAST, FUTURE)))
+                self.assertEqual((result["added"], result["preference_updated"]), ([], [rid]))
+                self.assertEqual(self.active()[rid]["topics"], before["topics"])
+                self.mem("tidy-undo", f"b-amb-{n}")
+                self.assertEqual(self.active()[rid], before)
+
+    def test_manual_correction_retains_the_unit_from_the_first_delivery(self):
+        docs = self.route("docs")
+        self.correction(docs, "unit:editorial/write", "att-owner1")
+        fields = ("--source", "amb-docs", "--topic", "field:docs", "--tags", "preference-origin:direct")
+        self.add(*fields, scope="project")
+        (rid,) = self.active()
+        self.add(*fields, scope="project", body=LAST, **{session_env()[self.harness][0]: "elsewhere"})
+        self.assertEqual(list(self.active()), [rid])
+        self.assertEqual(self.active()[rid]["body"], LAST)
+        self.assertEqual(self.active()[rid]["topics"], ["field:docs", "unit:editorial/write"])
+
+    def test_reapplying_an_undone_preference_batch_preserves_the_address_and_replaces_the_journal(self):
+        actions = [self.pref_action(source_key="reapply")]
+        text = convo(("user", SAID, T1))
+        (rid,) = self.tidy(actions, "reapply", text)["added"]
+        before = self.active()[rid]
+        self.mem("tidy-undo", "reapply")
+        self.assertEqual(self.record(rid)[0], "superseded")
+        self.assertEqual(self.tidy(actions, "reapply", text)["added"], [rid])
+        self.assertEqual(self.active(), {rid: before})
+        self.mem("tidy-undo", "reapply")
+        self.assertEqual(self.record(rid)[0], "superseded")
+
     def test_a_route_link_fills_a_missing_kind_only_from_this_sessions_route(self):
         code = self.route("code")
         docs = self.route("docs")
@@ -636,14 +723,16 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(later["preference_updated"], [rid])
         self.add("--source", "strasse", "--tags", "preference-origin:direct", scope="project", body=OTHER_RULE)
         self.assertEqual(list(self.rows()), [rid])
-        self.mem("add", "durable", "decision", "A table rule a person chose instead.", "--scope", "project")
-        self.mem("supersede", rid, "--by", self.id_of("A table rule a person chose instead."))
+        self.add("--source", "other", "--tags", "preference-origin:direct", scope="project",
+                 body="A table rule a person chose instead.")
+        other = self.id_of("A table rule a person chose instead.")
+        self.mem("supersede", rid, "--by", other)
         retired = self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="STRASSE")], "b2",
                             convo(("user", SAID_LAST, FUTURE)))
         self.assertEqual(retired["skipped"][0]["reason"], "preference-retired")  # a person took it out of use
         self.assertEqual(self.record(rid)[0], "superseded")
         self.add("--source", "Straße", "--tags", "preference-origin:direct", scope="project", body=LAST)
-        self.assertEqual((list(self.rows()), self.record(rid)[:2]), ([rid], ("active", LAST)))
+        self.assertEqual((set(self.rows()), self.record(rid)[:2]), ({rid, other}, ("active", LAST)))
 
     def test_a_supersede_naming_another_audience_writes_that_audiences_rule(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1", topics=["field:code"])], "b1",
@@ -691,7 +780,8 @@ class PreferenceWriteTest(unittest.TestCase):
                            convo(("user", SAID_LAST, T2), ("user", "captions", T2)))
         self.assertEqual((len(result["added"]), result["preference_updated"], result["discarded_over_budget"]),
                          (10, [rid], 1))
-        self.mem("add", "durable", "decision", "A table rule a person chose instead.", "--scope", "project")
+        self.add("--source", "other", "--tags", "preference-origin:direct", scope="project",
+                 body="A table rule a person chose instead.")
         retire = ("real = mem.write_preference\n"
                   "def wrap(*a, **k):\n"
                   "    subprocess.run([sys.executable, mem_path, 'supersede', RID, '--by', BY], check=True,\n"
@@ -1074,6 +1164,68 @@ class PreferenceWriteTest(unittest.TestCase):
         row = self.active()[rid]
         self.assertEqual(row["tags"], ["preference-origin:observed"])
         self.assertTrue(row["links"][0].startswith("approval:codex:sess-tidy-1#"))
+
+    # -- tidy supersede cannot downgrade an origin ----------------------------
+
+    def test_tidy_supersede_body_observed_cannot_replace_direct(self):
+        text = f"[user] {SAID}\n[user] 표는 이름 열로 시작해도 된다"
+        (rid,) = self.tidy([self.pref_action(source_key="s1", topics=["field:docs"])], "b1", text)["added"]
+        action = {**self.pref_action(body="Reports start with the name column.", origin="observed",
+                                     quote="표는 이름 열로 시작해도 된다", topics=["field:docs"]),
+                  "kind": "supersede", "old_id": rid}
+        result = self.tidy([action], "b2", text)
+        self.assertEqual(result["superseded"], [])
+        self.assertEqual(list(self.active()), [rid])  # the observed replacement is not left in use
+        row = self.active()[rid]
+        self.assertEqual((row["body"], row["tags"]), (RULE, ["preference-origin:direct"]))
+        self.assertEqual(result["preference_updated"], [])
+        self.assertEqual(result["skipped"][0]["reason"], "preference-kept")
+
+    def test_tidy_supersede_new_ref_observed_cannot_replace_direct(self):
+        text = f"[user] {SAID}\n[user] 표는 이름 열로 시작해도 된다"
+        (rid,) = self.tidy([self.pref_action(source_key="s1", topics=["field:docs"])], "b1", text)["added"]
+        add = self.pref_action(body="Reports start with the name column.", origin="observed",
+                               quote="표는 이름 열로 시작해도 된다", new_ref="n1")
+        result = self.tidy([add, {"kind": "supersede", "old_id": rid, "new_ref": "n1"}], "b2", text)
+        self.assertEqual(result["superseded"], [])
+        (new_id,) = result["added"]  # the new_ref record itself stays a separate rule
+        self.assertEqual(self.active()[rid]["tags"], ["preference-origin:direct"])
+        self.assertEqual(self.active()[new_id]["tags"], ["preference-origin:observed"])
+        self.assertEqual(result["rejected"][0]["reason"], "preference-keyed")
+        self.assertEqual(self.active()[rid]["body"], RULE)
+
+    def test_tidy_supersede_direct_can_replace_observed(self):
+        text = convo(("user", "보고는 한 줄 답으로 시작해", T1), ("user", SAID, T2))
+        observed = self.pref_action(body="Reports usually open with a one-line answer.", origin="observed",
+                                    quote="보고는 한 줄 답으로 시작해")
+        (old,) = self.tidy([observed], "b1", text)["added"]
+        action = {**self.pref_action(body="Reports open with a one-line answer.", origin="direct", quote=SAID),
+                  "kind": "supersede", "old_id": old}
+        result = self.tidy([action], "b2", text)
+        self.assertEqual((result["superseded"], result["added"], result["preference_updated"]), ([], [], [old]))
+        self.assertEqual(list(self.active()), [old])
+        self.assertEqual(self.active()[old]["tags"], ["preference-origin:direct", "preference-said:" + T2])
+        self.assertEqual(self.active()[old]["body"], action["body"])
+        self.mem("tidy-undo", "b2")
+        self.assertEqual(self.active()[old]["body"], observed["body"])
+        self.assertEqual(self.active()[old]["tags"], ["preference-origin:observed", "preference-said:" + T1])
+
+    def test_manual_supersede_observed_cannot_replace_direct(self):
+        (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", f"[user] {SAID}")["added"]
+        self.add("--tags", "preference-origin:observed", "--links", "approval:question:q-1",
+                 scope="project", body="Tables usually start with a name column.")
+        (observed_id,) = [one for one, row in self.active().items()
+                          if "preference-origin:observed" in row["tags"]]
+        done = self.mem("supersede", rid, "--by", observed_id, ok=False)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("origin downgrade", done.stdout)
+        self.assertEqual(self.rows()[rid]["status"], "active")
+        self.mem("add", "durable", "decision", "No preference origin here.", "--scope", "project")
+        plain = self.id_of("No preference origin here.")
+        refused = self.mem("supersede", rid, "--by", plain, ok=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("origin downgrade", refused.stdout)
+        self.assertEqual(self.active()[rid]["body"], RULE)
 
     def test_undo_retires_a_tidy_rule_and_a_new_write_brings_back_its_id(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", f"[user] {SAID}")["added"]

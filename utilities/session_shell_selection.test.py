@@ -139,7 +139,8 @@ class ResumedSelectionTests(unittest.TestCase):
         self.select_resumed()
         first = self.observe(self.fx.binding, 'native-selection')
         repaint = dict(ok=True, native_frame={**first['native_frame'], 'revision': 10})
-        for native, expected in ((None, False), (self.old, False), (self.resumed, True)):
+        # No native proof observed after a repaint is unknown (None), not a proved change.
+        for native, expected in ((None, None), (self.old, False), (self.resumed, True)):
             self.fx.selected = native
             with self.subTest(native=native), \
                     mock.patch.object(shell, 'control', side_effect=[first, repaint]):
@@ -263,12 +264,12 @@ const fs=require('node:fs'),vm=require('node:vm'),a=require('node:assert/strict'
 const source=fs.readFileSync(process.argv[1],'utf8');
 const begin=source.indexOf('async function lifecycle(req)');
 const body=source.slice(begin,source.indexOf('async function request(req)',begin));
-const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+source.slice(source.indexOf('async function refreshReadiness()'),source.indexOf('function observeReport(data)'));
+const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(source.match(/^const MOUSE_KEY=.*/m)||[''])[0]+'\n'+source.slice(source.indexOf('async function refreshReadiness()'),source.indexOf('function observeReport(data)'));
 const row={pid:10,start:'s'},noop=()=>{};
 const c={performance,processRow:()=>row,rootNative:{pid:10,start:'s'},descends:()=>true,sameTerminal:()=>true,token:'t',harness:'claude',sequence:0,
  nativeFooter:null,paintedCommon:[],nativeContext:undefined,sid:'',nativeSelected:{},displayValues:{},panelModel:{},panelSections:undefined,panelLines:[],
  projectionKey:'',footer:'',footerSegments:[],routeDetail:false,routeScroll:0,selection:0,native:null,state:'unknown',nativeTurn:'',turnMark:0,
- seenTurn:null,turnRecord:'',formSeen:false,eventMark:0,clock:0,empty:false,submitted:-1,lastEnter:-1,typed:0,KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},block:{leave:noop,update:noop},publishNativeDisplay:noop,
+ seenTurn:null,turnRecord:'',formSeen:false,eventMark:0,clock:0,empty:false,submitted:-1,lastEnter:-1,typed:0,moused:0,KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},block:{leave:noop,update:noop},publishNativeDisplay:noop,
  queueDisplay:noop,currentDelivery:null,releaseHeld:noop,setImmediate:noop,projection:noop,heldStop:noop,resetLatency:noop,
  epoch:0,nativeEpoch:0,unselected:null,routePopup:null,routePage:0,upgradeNote:'',keyTail:'',paste:false,relay:false,screenRevision:0,screenSnapshot:()=>'',queueProjection:noop,
  source:op=>Promise.resolve(op==='readiness'?{ok:true,ready:true}:{})};
@@ -318,7 +319,7 @@ const fs=require('node:fs'),a=require('node:assert/strict');
 const src=fs.readFileSync(process.argv[1],'utf8');
 const block=src.slice(src.indexOf("let nativeTurn = ''"),src.indexOf('let nativeEpoch = 0'));
 function world(h){
-  return new Function('uid',`
+  return new Function('uid','processRows',`
   let harness=${JSON.stringify(h)},state='unknown',sid='s1',relay=false,ended=false,selection=0,screenRevision=0;
   function queueDisplay(){}function schedule(){}function screenSnapshot(){return 'snap'+screenRevision;}
   let reply=null;async function source(op,x){return reply(op,x);}
@@ -332,7 +333,8 @@ function world(h){
     eventMark=++clock;if(state==='blocked'&&was!=='blocked')formSeen=false;}
   const record=fields=>{current={pid:1,procStart:'7',sessionId:'s1',...fields};readTurnRecord();};
   return {hook,record,reading:turn=>noteTurn(turn,++clock),shown:()=>shownState(),observeForm,setReply:f=>{reply=f;},
-    bump:()=>{screenRevision++;},get state(){return state;}};`)(process.getuid());
+    bump:()=>{screenRevision++;},get state(){return state;}};`)(process.getuid(),
+    require(require('node:path').join(require('node:path').dirname(process.argv[1]),'process-row.cjs')));
 }
 const tick=()=>new Promise(r=>setTimeout(r,5));
 (async()=>{

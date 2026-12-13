@@ -74,7 +74,7 @@ from dispatch_allocation import (  # noqa: E402
 )
 import subdivision_batch_admission as SUBDIVISION_ADMISSION  # noqa: E402
 from route_authority import (  # noqa: E402
-    batch_gap_death, decide_continuation, route_in_force, sealed_pin_harness, selection_pin_rows,
+    batch_gap_death, decide_continuation, route_in_force, sealed_pin_harness, selection_pin_rows, selection_pin, node_pin_worker_type,
 )
 
 CAPACITY_SPEC = importlib.util.spec_from_file_location(
@@ -986,9 +986,8 @@ def _pair_model_proposals(assignments, *, route=None, source_root=ROOT, jobs=Non
     (left, left_adapter, _, _), (right, right_adapter, _, _) = assignments
     if left_adapter != right_adapter:
         return {}, {"reason": "distinct-harness"}
-    pins = selection_pin_rows(route) if isinstance(route, dict) else {}
-    worker_pin = pins.get("worker") if isinstance(pins, dict) else None
-    if isinstance(worker_pin, dict) and worker_pin.get("model"):
+    worker_pins = [selection_pin(route, worker_type=node_pin_worker_type(node)) for node in (left, right)]
+    if any(isinstance(pin, dict) and pin.get("model") for pin in worker_pins):
         return {}, {"reason": "explicit-model"}
     try:
         from model_config import resolve_config
@@ -1058,11 +1057,12 @@ def assign_harnesses(
     # candidates (policy, usage limit, checked tuple) still include the pinned harness gets only that
     # one. A pin the leg cannot use leaves the leg's candidates alone. `dispatch-node` applies the
     # same rule at launch, so the two always agree on the harness.
-    worker_pin = sealed_pin_harness(route, worker_type="stage")
     pinned_legs: set[int] = set()
+    pin_by_leg = {}
     enabled = None
     pool = None  # v1/v2 declared ordering, not an enabled-harness ceiling
     for node in nodes:
+        worker_pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node))
         choices = []
         # Scoped to this node only, so a later node's failure detail cannot
         # report an earlier (possibly already-succeeded) node's exclusions as
@@ -1130,6 +1130,7 @@ def assign_harnesses(
         if worker_pin and any(choice[0] == worker_pin for choice in choices):
             choices = [choice for choice in choices if choice[0] == worker_pin]
             pinned_legs.add(len(options))
+            pin_by_leg[len(options)] = worker_pin
         if not choices:
             detail = f"node={node.get('id', '-')}"
             codes = _exclusion_codes(node_exclusions)
@@ -1158,7 +1159,7 @@ def assign_harnesses(
             index for index, node in enumerate(nodes)
             if node.get("leg_class") == "peer"
         ]
-        if any(index in pinned_legs for index in peer_indices) and worker_pin not in quality_peer:
+        if any(index in pinned_legs and pin_by_leg[index] not in quality_peer for index in peer_indices):
             # The user's own pin chose a family outside the quality-peer set: a recorded
             # degradation of the sole gate, never a refusal (the stage fallback does the same).
             sole_gate = "degraded"
@@ -1196,7 +1197,7 @@ def assign_harnesses(
     degradation_cause = ""
     distinct_reason = None
     if len(nodes) == 2:
-        if worker_pin and pinned_legs:
+        if pinned_legs:
             distinct_reason = "explicit-worker-pin"
         else:
             distinct = [rows for rows in combinations if rows[0][0] != rows[1][0]]
@@ -1347,8 +1348,8 @@ def assign_harnesses(
             within_band_gate = (sum(gated),
                 -sum(float(CAPACITY.raw_headroom(capacity, row[0])) for row in rows) if all(gated) else 0.0)
         diversity_order = (0 if len(rows) == 2 and rows[0][0] != rows[1][0]
-                           and not (worker_pin and pinned_legs) else
-                           1 if len(rows) == 2 and not (worker_pin and pinned_legs) else 0)
+                           and not pinned_legs else
+                           1 if len(rows) == 2 and not pinned_legs else 0)
         # A leg closing its own blocking review goes back to that reviewer's harness (CONVENTIONS §1.1).
         closure_misses = sum(1 for node, row in zip(nodes, rows)
                              if (closure_harnesses or {}).get(str(node.get("id")), row[0]) != row[0])
@@ -1371,9 +1372,9 @@ def assign_harnesses(
         "quality_peer_families": sorted(quality_peer) if quality_peer is not None else None,
         "sole_gate": sole_gate,
         "harness_diversity": ({"reason": distinct_reason} if distinct_reason else
-                              {"reason": "automatic-distinct"} if len(nodes) == 2 and not (worker_pin and pinned_legs) else None),
+                              {"reason": "automatic-distinct"} if len(nodes) == 2 and not pinned_legs else None),
         "independence_axes": (["persona"] if distinct_reason else
-                              ["persona", "harness"] if len(nodes) == 2 and not (worker_pin and pinned_legs)
+                              ["persona", "harness"] if len(nodes) == 2 and not pinned_legs
                               else ["persona"]),
         "family_exclusions": {
             adapter: sorted(reasons)
@@ -1400,7 +1401,7 @@ def assign_harnesses(
 
     chosen = min(combinations, key=score)
     if len(nodes) == 2:
-        if worker_pin and pinned_legs:
+        if pinned_legs:
             diagnostics["harness_diversity"] = {"reason": "explicit-worker-pin"}
             diagnostics["independence_axes"] = ["persona"]
         elif chosen[0][0] != chosen[1][0]:
@@ -3884,10 +3885,10 @@ def main(argv: list[str] | None = None) -> int:
             enabled = DISPATCH_NODE.current_launch_harnesses()
         except DISPATCH_NODE.DispatchNodeError as exc:
             return fail(exc.reason, 65, admitted=0, spawned=0, detail=str(exc.fields))
-        pin = sealed_pin_harness(route, worker_type="stage")
         policy_note = False
         for leg in pending_legs:
             node = next(n for n in nodes if n["id"] == leg["node"])
+            pin = sealed_pin_harness(route, worker_type=node_pin_worker_type(node))
             admitted_pin = DISPATCH_NODE.ROUTE_AUTHORITY.harness_admitted(route, pin, node=node)
             if ((pin and pin not in enabled and not admitted_pin)
                     or (leg["adapter"] not in enabled

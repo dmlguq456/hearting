@@ -95,6 +95,35 @@ class RunnerWaitSignalTest(unittest.TestCase):
             self.assertIsNone(peer_steward._owner_scan_proofs(context, ()))
         self.assertIsNone(peer_steward._owner_scan_proofs(object(), (("k", 1),)))   # no metrics: never raises
 
+    def test_the_watch_publish_pass_shares_one_process_table_walk_and_only_if_it_reads(self):
+        # Publishing readiness is observe-only; each pane's bound-work liveness otherwise
+        # walked /proc (~1,400 pids) by itself, 407 panes per pass on the operating state.
+        # An idle pass (nothing to read) must still walk nothing.
+        import dispatch_contract_process as proc
+        walks = []
+        real_scan = proc.scan_process_table
+
+        def counted_scan():
+            walks.append(1)
+            return real_scan()
+
+        self.assertIsNone(proc._PROCESS_TABLE_SCAN.get())
+        with mock.patch.object(proc, "scan_process_table", side_effect=counted_scan):
+            with peer_steward._observation_process_scope():
+                self.assertIsNotNone(proc._PROCESS_TABLE_SCAN.get())
+                self.assertEqual(walks, [], "a pass that observes nothing walks nothing")
+                for index in range(3):
+                    proc.attempt_tagged_descendants({"attempt_id": f"att-none-{index}"})
+                    proc.process_group_observation(2 ** 22 + index)
+                self.assertEqual(len(walks), 1, "every read of the pass shares one walk")
+                with peer_steward._observation_process_scope():      # nested: joins, no second walk
+                    proc.attempt_tagged_descendants({"attempt_id": "att-none-nested"})
+                self.assertEqual(len(walks), 1)
+            self.assertIsNone(proc._PROCESS_TABLE_SCAN.get(), "the walk is dropped when the pass ends")
+            with peer_steward._observation_process_scope():
+                pass
+            self.assertEqual(len(walks), 1, "an unused scope costs no walk")
+
 
 class LifecycleBindingTest(unittest.TestCase):
     def setUp(self):

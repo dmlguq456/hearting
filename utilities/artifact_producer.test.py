@@ -2119,6 +2119,112 @@ class FinalizeTest(ProducerTestBase):
         self.assertEqual(ctx.exception.code, "output-invalid")
         self.assertIn("file-outside-artifacts:stray.md", ctx.exception.detail)
 
+    def test_completed_finalize_moves_a_root_report_into_artifacts_and_records_it(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result)
+        cycle = Path(result["cycle_dir"])
+        data = b"root report body\n"
+        (cycle / "report.md").write_bytes(data)
+        self.close(route, route_file)
+        outcome = P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(outcome["status"], "sealed")
+        self.assertFalse((cycle / "report.md").exists())
+        self.assertEqual((cycle / "artifacts" / "report.md").read_bytes(), data)
+        moves = [{"from": "report.md", "to": "artifacts/report.md",
+                  "sha256": "sha256:" + hashlib.sha256(data).hexdigest(), "bytes": len(data)}]
+        self.assertEqual(outcome["root_report_moves"], moves)
+        record = P.read_cycle_record(self.root, result["cycle_id"])
+        self.assertEqual(record["root_report_moves"], moves)
+
+    def test_completed_finalize_refuses_a_root_report_whose_target_exists(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result, "report.md", b"already inside\n")
+        cycle = Path(result["cycle_dir"])
+        (cycle / "report.md").write_bytes(b"root copy\n")
+        self.close(route, route_file)
+        with self.assertRaises(P.ProducerError) as ctx:
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        # The refusal reuses the deterministic `output-invalid` form and names both copies.
+        self.assertEqual(ctx.exception.code, "output-invalid")
+        self.assertIn("root-report-target-exists:report.md", ctx.exception.detail)
+        self.assertIn("root-report-target-exists:artifacts/report.md", ctx.exception.detail)
+        self.assertEqual((cycle / "report.md").read_bytes(), b"root copy\n")
+        self.assertEqual((cycle / "artifacts" / "report.md").read_bytes(), b"already inside\n")
+
+    def test_root_report_target_check_ignores_case_and_normalization(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result, "report.md", b"already inside\n")
+        cycle = Path(result["cycle_dir"])
+        (cycle / "Report.md").write_bytes(b"root copy\n")
+        self.close(route, route_file)
+        with self.assertRaises(P.ProducerError) as ctx:
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(ctx.exception.code, "output-invalid")
+        self.assertIn("root-report-target-exists:Report.md", ctx.exception.detail)
+        self.assertIn("root-report-target-exists:artifacts/report.md", ctx.exception.detail)
+        self.assertEqual((cycle / "Report.md").read_bytes(), b"root copy\n")
+        self.assertFalse((cycle / "artifacts" / "Report.md").exists())
+
+    def test_a_refused_seal_leaves_the_root_report_and_the_record_as_they_were(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result)
+        cycle = Path(result["cycle_dir"])
+        (cycle / "report.md").write_bytes(b"root report body\n")
+        (cycle / "notes.md").write_text("stray\n", encoding="utf-8")
+        self.close(route, route_file)
+        with self.assertRaises(P.ProducerError) as ctx:
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(ctx.exception.code, "output-invalid")
+        self.assertEqual((cycle / "report.md").read_bytes(), b"root report body\n")
+        self.assertFalse((cycle / "artifacts" / "report.md").exists())
+        self.assertNotIn("root_report_moves", P.read_cycle_record(self.root, result["cycle_id"]))
+        (cycle / "notes.md").unlink()   # a person removes the stray file; the next close judges again
+        outcome = P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(outcome["status"], "sealed")
+        self.assertEqual([row["from"] for row in outcome["root_report_moves"]], ["report.md"])
+        self.assertEqual([row["from"] for row in P.read_cycle_record(
+            self.root, result["cycle_id"])["root_report_moves"]], ["report.md"])
+
+    def test_the_moved_root_report_old_path_resolves_to_the_new_one(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result)
+        cycle = Path(result["cycle_dir"])
+        (cycle / "report.md").write_bytes(b"root report body\n")
+        self.close(route, route_file)
+        old = cycle / "report.md"
+        self.assertEqual(P.resolve_placed_output(old), old)   # still where the worker wrote it
+        outcome = P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(outcome["status"], "sealed")
+        self.assertEqual(P.resolve_placed_output(old), cycle / "artifacts" / "report.md")
+        # A name the seal did not move stays unresolved, and a retry keeps the record and the result.
+        self.assertEqual(P.resolve_placed_output(cycle / "other.md"), cycle / "other.md")
+        again = P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(again["status"], "already-sealed")
+        self.assertEqual([row["from"] for row in again["root_report_moves"]], ["report.md"])
+        self.assertEqual(P.resolve_placed_output(old), cycle / "artifacts" / "report.md")
+        proof = P.placed_output_proof(old, route_id=route["route_id"], route_hash=route["route_hash"])
+        self.assertIsNotNone(proof)
+        self.assertEqual(proof["destination"], str(cycle / "artifacts" / "report.md"))
+
+    def test_completed_finalize_still_rejects_a_non_report_root_file(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result)
+        cycle = Path(result["cycle_dir"])
+        (cycle / "notes.md").write_text("notes\n", encoding="utf-8")
+        self.close(route, route_file)
+        with self.assertRaises(P.ProducerError) as ctx:
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(ctx.exception.code, "output-invalid")
+        self.assertIn("file-outside-artifacts:notes.md", ctx.exception.detail)
+        self.assertTrue((cycle / "notes.md").is_file())
+        self.assertFalse((cycle / "artifacts" / "notes.md").exists())
+
     def test_every_intensity_shares_one_lifecycle(self):
         self.activate()
         for intensity in ("direct", "quick", "standard"):
@@ -5965,6 +6071,30 @@ class TerminalTransactionIntegrationTest(ProducerTestBase):
             request=terminal.TerminalCommitRequest(route_file,owner,jobs,self.root)
             return route,route_file,jobs,owner,result,artifact,request
 
+    def _prepare_quick_root_report(self, harness="claude", slug="root-report-fixture"):
+        """A quick (owner-terminal) route whose report sits directly under the cycle folder."""
+        import dispatch_terminal_commit as terminal
+        self.activate()
+        route=R.compose_route(capability="autopilot-code",capability_mode="dev",shape="solo",graph=None,slug=slug,
+            cwd=R.ROOT,artifact_root=self.root,intensity="quick",frameless=True,unassigned=True,
+            registered_headless_evidence=registered_headless())
+        route_file=Path(L.admit_runtime_route(self.root,route).route_file)
+        jobs=Path(self._tmp.name)/"jobs.log"
+        owner="att-root-report-owner"
+        owner_meta=dict(attempt_id=owner,worker_type="owner",unit="_kernel/owner",dispatch_depth="1",
+            registered_worker="1",harness=harness,owner_route_file=str(route_file),
+            owner_route_id=route["route_id"],owner_route_hash=route["route_hash"])
+        jobs.write_text(f"2026-09-08T00:00:00Z\topen\t{route['cwd']}\t{route['cwd']}\towner\t"
+                        +",".join(f"{k}={v}" for k,v in owner_meta.items())+"\n")
+        with mock.patch.dict(os.environ,{"AGENT_DISPATCH_JOBS":str(jobs)}):
+            result=P.begin(self.root,route_file=route_file,capability="autopilot-code",intensity="quick",
+                           jobs=jobs,owner_attempt_id=owner)
+        cycle=Path(result["cycle_dir"])
+        self.write_output(result,rel="plans/fixture/plan.md",data=b"fixture plan\n")
+        report=cycle/"report.md"
+        report.write_bytes(b"verified fixture report\n")
+        return route,route_file,jobs,owner,result,report,terminal.TerminalCommitRequest(route_file,owner,jobs,self.root)
+
     def test_spec_owner_settlement_uses_native_executor_evidence_for_all_harnesses(self):
         import dispatch_terminal_commit as terminal
         from dispatch_completion_join import exact_attempt_row, join_selected_attempts
@@ -6872,6 +7002,43 @@ class ParallelOwnerStartTest(ProducerTestBase):
         campaigns = [row for row in P._campaigns_by_key(self.root, "w3-parallel")]
         self.assertEqual(len(campaigns), 1)  # the starts that arrived together joined one campaign
         self.assertEqual(sorted(campaigns[0]["cycles"]), sorted(cycles))
+
+    def test_same_name_parallel_starts_reserve_distinct_cycles_and_folders(self):
+        self.activate()
+        starts, rows = [], []
+        for index in range(2):
+            route, route_file = self.route("quick", slug="same-parallel-name",
+                                           gate_source=f"same-parallel-{index}",
+                                           campaign_key="same-parallel-campaign")
+            node = route["nodes"][0]
+            attempt = f"att-same-parallel-{index}"
+            metadata = dict(attempt_id=attempt, worker_type="owner", dispatch_depth="1",
+                registered_worker="1", harness="codex", capability="autopilot-code",
+                capability_mode="dev", intensity="quick", route_file=str(route_file),
+                route_id=route["route_id"], route_hash=route["route_hash"], route_node=node["id"],
+                registry_digest=route["registry_digest"], completion_gate=node["completion_gate"],
+                write_scope=";".join(node["write_scope"]))
+            rows.append("2026-11-02T00:50:00Z\topen\t" + str(R.ROOT) + "\t" + str(R.ROOT)
+                        + f"\towner-{index}\t" + ",".join(f"{k}={v}" for k, v in metadata.items()) + "\n")
+            starts.append((route_file, attempt))
+        self.jobs.write_text("".join(rows), encoding="utf-8")
+        start_at = time.time() + 1.0
+        procs = [subprocess.Popen(
+            [sys.executable, "-c", _PARALLEL_OWNER_START, str(Path(P.__file__).resolve().parent),
+             str(route_file), str(self.jobs), attempt, str(start_at)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for route_file, attempt in starts]
+        cycles = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=P.OWNER_LAUNCH_ADMISSION_WAIT_SECONDS)
+            self.assertEqual(proc.returncode, 0, err[-3000:])
+            result = json.loads(out.strip().splitlines()[-1])
+            self.assertEqual(result["cycle"], result["bound"])
+            cycles.append(result["cycle"])
+        self.assertEqual(len(set(cycles)), 2)
+        records = [P.read_cycle_record(self.root, cycle) for cycle in cycles]
+        self.assertEqual(len({record["locator"] for record in records}), 2)
+        self.assertEqual({record["campaign_id"] for record in records},
+                         {records[0]["campaign_id"]})
 
 
 class OwnerLaunchBindingTest(ProducerTestBase):

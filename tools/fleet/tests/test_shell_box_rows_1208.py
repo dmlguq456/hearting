@@ -110,6 +110,24 @@ class ShellBoxRowsTests(unittest.TestCase):
             "item": {"type": "CommandExecution", "id": "exec-1", "command": ["/bin/zsh", "-lc", command], "exit_code": code,
                      "status": status, "source": "unified_exec_startup", "process_id": "4242", "aggregated_output": "API_KEY=zzz"}}}
 
+    def test_cold_catchup_first_tick_codex_running(self):
+        # 12-10 cold read: a cell started near byte 0 must still surface on the
+        # first tick behind 8 MiB of later history (no tail-only read).
+        path = self.root / "rollout-cold.jsonl"
+        t0 = NOW - 300
+        self.write(path, [
+            self.codex_call("exec", "c-1", t0), self.codex_output("c-1", t0 + 10, "Script running with cell ID 3")])
+        prefix = b'{"type":"other","pad":"'
+        pad_line = prefix + b"x" * (8192 - len(prefix) - len(b'"}\n')) + b'"}\n'
+        with open(path, "ab") as stream:
+            stream.write(pad_line * 1024)
+        jobs = shell_jobs.read_codex_jobs(str(path), session_id="thr-a", now=NOW)
+        rows = shell_jobs.panel_shell_rows(jobs, now=NOW)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["state"], rows[0]["cell"]), ("running", "3"))
+        source_key = ("codex", str(path), "thr-a", None)
+        self.assertEqual(shell_jobs.source_status(str(path), source_key)["state"], "observed")
+
     def test_codex_exec_cell_runs_takes_its_command_and_ends_on_its_wait(self):
         path = self.root / "rollout.jsonl"
         t0 = NOW - 300

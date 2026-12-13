@@ -266,6 +266,26 @@
    "en": "Verdict: {verdict}",
    "ko": "판정: {verdict}"
   },
+  "compute-run.ended": {
+   "en": "run {run_id} on {host} ended with exit {code}",
+   "ko": "실행 {run_id} · 호스트 {host} · 종료 코드 {code}"
+  },
+  "compute-run.named": {
+   "en": "{name}: ",
+   "ko": "{name}: "
+  },
+  "compute-run.read_with": {
+   "en": "; read it with: compute-hosts tail {run_id}",
+   "ko": "; 확인은 compute-hosts tail {run_id}"
+  },
+  "compute-run.started_by": {
+   "en": "; started by attempt {attempt_id} in route {route_id}",
+   "ko": "; 시도 {attempt_id} · 경로 {route_id}에서 시작"
+  },
+  "compute-run.stopped": {
+   "en": " ({stop})",
+   "ko": " (사유: {stop})"
+  },
   "compute.device_access": {
    "en": "device access observed",
    "ko": "장치 접근 확인"
@@ -985,6 +1005,54 @@
   "fleet.board.hidden": {
    "en": "hidden items {n}",
    "ko": "숨은 항목 {n}"
+  },
+  "fleet.board.line.added": {
+   "en": "added",
+   "ko": "넣음"
+  },
+  "fleet.board.line.bytes": {
+   "en": "this line holds bytes that are not UTF-8, so c does not write it · edit the board whole with e",
+   "ko": "이 줄에는 UTF-8이 아닌 바이트가 있어 c로 고치지 않음 · e로 통째로 고치세요"
+  },
+  "fleet.board.line.changed": {
+   "en": "changed",
+   "ko": "고침"
+  },
+  "fleet.board.line.conflict": {
+   "en": "that line changed meanwhile · read again",
+   "ko": "그 줄이 그 사이 바뀜 · 다시 읽음"
+  },
+  "fleet.board.line.conflict_change": {
+   "en": "that line changed meanwhile · read again · Enter puts these words in as a new line · Esc stop",
+   "ko": "그 줄이 그 사이 바뀜 · 다시 읽음 · Enter는 새 줄로 넣음 · Esc 그만"
+  },
+  "fleet.board.line.dropped": {
+   "en": "done: {text}",
+   "ko": "끝냄: {text}"
+  },
+  "fleet.board.line.lost": {
+   "en": "a notice was not queued",
+   "ko": "알림을 등록하지 못함"
+  },
+  "fleet.board.line.no_undo": {
+   "en": "nothing to undo",
+   "ko": "되돌릴 것이 없음"
+  },
+  "fleet.board.line.part_gone": {
+   "en": "that part changed meanwhile, nothing put in · read again · Esc, then choose the part again",
+   "ko": "그 칸이 그 사이 바뀌어 넣지 않음 · 다시 읽음 · Esc 뒤 칸을 다시 고르세요"
+  },
+  "fleet.board.line.told": {
+   "en": "told {n} steward(s)",
+   "ko": "감독 {n}에게 알림"
+  },
+  "fleet.board.line.undo_key": {
+   "en": "u undo",
+   "ko": "u 되돌림"
+  },
+  "fleet.board.line.undone": {
+   "en": "undone",
+   "ko": "되돌림"
   },
   "fleet.board.more": {
    "en": "+{n} more",
@@ -1714,6 +1782,22 @@
    "en": "more · focus and PgUp/PgDn to read",
    "ko": "더 있음 · 포커스 후 PgUp/PgDn 읽기"
   },
+  "fleet.session_block.multi": {
+   "en": "several",
+   "ko": "여러 개"
+  },
+  "fleet.session_block.multi_brief": {
+   "en": "several · of {count}",
+   "ko": "여러 개 · {count}개 중"
+  },
+  "fleet.session_block.multi_choose": {
+   "en": "Space/1-9 toggle · Enter send · ↑↓ move · type a note",
+   "ko": "Space·숫자 켜고 끄기 · Enter 보내기 · ↑↓ 옮기기 · 글자로 메모"
+  },
+  "fleet.session_block.multi_choose_on": {
+   "en": "Space/1-9 toggle · Enter send {count} · ↑↓ move · type a note",
+   "ko": "Space·숫자 켜고 끄기 · Enter {count}개 보내기 · ↑↓ 옮기기 · 글자로 메모"
+  },
   "fleet.session_block.narrow_navigate_write": {
    "en": "Tab next · Esc back",
    "ko": "Tab 다음 · Esc 뒤로"
@@ -1865,6 +1949,10 @@
   "fleet.session_panel.board_busy": {
    "en": "not saved: another write holds the board · your text: {path}",
    "ko": "저장 안 함: 다른 쓰기가 판을 쥐고 있음 · 고친 글: {path}"
+  },
+  "fleet.session_panel.board_cells": {
+   "en": "{n}/{limit} cells",
+   "ko": "{n}/{limit}칸"
   },
   "fleet.session_panel.board_changed": {
    "en": "not saved: the board changed meanwhile · your text: {path}",
@@ -2203,8 +2291,12 @@
    "ko": "↑↓ · Enter 열기 · k/a/d/o 묶음 · t 상태 · / 찾기 · Home/End"
   },
   "fleet.session_panel.popup_board": {
-   "en": "e edit · q questions",
-   "ko": "e 고치기 · q 질문판"
+   "en": "a add · c change · x done · e whole board · q questions",
+   "ko": "a 더하기 · c 고치기 · x 끝냄 · e 통째로 · q 질문판"
+  },
+  "fleet.session_panel.popup_board_line": {
+   "en": "Enter put in · Esc stop · ←→ between letters · up to {cells} cells",
+   "ko": "Enter 넣기 · Esc 그만 · ←→ 글자 사이 · {cells}칸까지"
   },
   "fleet.session_panel.popup_fold": {
    "en": "p fold panel",
@@ -2357,6 +2449,22 @@
   "fleet.session_panel.request_unseen_answer": {
    "en": "answer {state}",
    "ko": "답 {state}"
+  },
+  "fleet.session_panel.resources_in_use": {
+   "en": "in use",
+   "ko": "쓰는 중"
+  },
+  "fleet.session_panel.resources_unreachable": {
+   "en": "unreachable",
+   "ko": "연결 못 함"
+  },
+  "fleet.session_panel.resources_unread": {
+   "en": "unreadable",
+   "ko": "읽기 못 함"
+  },
+  "fleet.session_panel.resources_unread_driver": {
+   "en": "unreadable (driver)",
+   "ko": "읽기 못 함(드라이버)"
   },
   "fleet.session_panel.results": {
    "en": "Results & connected work",
@@ -2922,9 +3030,33 @@
    "en": "tier {sealed}→{actual}",
    "ko": "등급 {sealed}→{actual}"
   },
+  "peer.board.line": {
+   "en": "[Board] The person wrote one line of the project board in the panel ({path}): {what} · {part} · {text}",
+   "ko": "[메모판] 사용자가 패널에서 프로젝트 판의 한 줄을 고쳤습니다({path}): {what} · {part} · {text}"
+  },
+  "peer.board.line_add": {
+   "en": "added",
+   "ko": "더함"
+  },
+  "peer.board.line_change": {
+   "en": "changed",
+   "ko": "고침"
+  },
+  "peer.board.line_drop": {
+   "en": "done",
+   "ko": "끝냄"
+  },
+  "peer.board.line_undo": {
+   "en": "undone",
+   "ko": "되돌림"
+  },
   "peer.board.user_edit": {
    "en": "[Board] The person edited the project board in the panel ({path}). Changed lines:\n{lines}",
    "ko": "[메모판] 사용자가 패널에서 프로젝트 판을 고쳤습니다({path}). 바뀐 줄:\n{lines}"
+  },
+  "peer.delivery.hold_awaiting_native_callback": {
+   "en": "OpenCode takes it through its plugin callback · not by typing into the screen",
+   "ko": "OpenCode는 플러그인 콜백으로 받음 · 화면 입력 아님"
   },
   "peer.delivery.hold_busy": {
    "en": "a turn is running · it goes in when the turn ends",
@@ -2986,41 +3118,69 @@
    "en": "awaiting delivery",
    "ko": "전달 대기"
   },
+  "peer.steward_panel.count": {
+   "en": "{count} session(s)",
+   "ko": "세션 {count}개"
+  },
+  "peer.steward_panel.held": {
+   "en": "The sessions this session supervises now: {targets}.",
+   "ko": "지금 이 세션이 감독하는 세션: {targets}."
+  },
+  "peer.steward_panel.held_none": {
+   "en": "This session supervises no session now.",
+   "ko": "지금 이 세션이 감독하는 세션은 없습니다."
+  },
   "peer.steward_panel.let_go": {
-   "en": "let go of {targets}",
-   "ko": "내려놓음 {targets}"
+   "en": "This session no longer supervises {targets}.",
+   "ko": "이 세션은 이제 감독하지 않습니다: {targets}."
+  },
+  "peer.steward_panel.more": {
+   "en": "{shown} and {count} more",
+   "ko": "{shown} 외 {count}개"
+  },
+  "peer.steward_panel.next": {
+   "en": "Next: run `peer-steward steward check` once now, read the state of the sessions this session supervises, and send each the instruction it needs.",
+   "ko": "다음: 지금 `peer-steward steward check`를 한 번 돌려 맡은 세션의 상태를 보고, 세션마다 필요한 지시를 보내세요."
   },
   "peer.steward_panel.off": {
-   "en": "supervision off",
-   "ko": "감독 끔"
+   "en": "This session is no longer a steward.",
+   "ko": "이 세션은 이제 감독이 아닙니다."
   },
   "peer.steward_panel.on": {
-   "en": "supervision on",
-   "ko": "감독 켬"
+   "en": "This session is a steward now.",
+   "ko": "이 세션은 이제 감독입니다."
   },
   "peer.steward_panel.steward": {
-   "en": "[Supervision] Changed in the panel: {changes}.",
-   "ko": "[감독 지정] 패널에서 감독을 바꿨습니다: {changes}."
+   "en": "The person changed, in the panel, which sessions this session ({me}) supervises. {changes}",
+   "ko": "사람이 패널에서 이 세션({me})이 감독하는 세션을 바꿨습니다. {changes}"
+  },
+  "peer.steward_panel.subject": {
+   "en": "Supervision",
+   "ko": "감독 지정"
   },
   "peer.steward_panel.taken_over": {
-   "en": "[Supervision] Session {steward} took over {targets} in the panel: {steward} supervises {targets} now.",
-   "ko": "[감독 지정] {steward} 세션이 패널에서 {targets}을(를) 넘겨받았습니다. 이제 {targets}은(는) {steward} 세션이 맡습니다."
+   "en": "The person moved {targets} from this session's supervision to session {steward} in the panel. This session no longer instructs the sessions moved.",
+   "ko": "사람이 패널에서 이 세션이 감독하던 세션의 감독을 {steward} 세션으로 옮겼습니다: {targets}. 이 세션은 이제 옮겨 간 세션에 지시하지 않습니다."
   },
   "peer.steward_panel.target_let_go": {
-   "en": "[Supervision] Session {steward} no longer supervises this session (let go in the panel).",
-   "ko": "[감독 지정] {steward} 세션이 이 세션을 내려놓았습니다(패널에서 해제)."
+   "en": "[Supervision] The person, in the panel, removed session {steward} as the steward of this session. That session no longer instructs this session.",
+   "ko": "[감독 지정] 사람이 패널에서 {steward} 세션에게 맡겼던 이 세션의 감독을 거두었습니다. 이제 그 세션은 이 세션에 지시하지 않습니다."
   },
   "peer.steward_panel.target_took": {
-   "en": "[Supervision] Session {steward} now supervises this session (set in the panel).",
-   "ko": "[감독 지정] {steward} 세션이 이 세션을 맡았습니다(패널에서 지정)."
+   "en": "[Supervision] The person, in the panel, made session {steward} the steward of this session. That session sends this session its instructions now.",
+   "ko": "[감독 지정] 사람이 패널에서 이 세션의 감독을 {steward} 세션에게 맡겼습니다. 이제 그 세션이 이 세션에 지시를 보냅니다."
   },
   "peer.steward_panel.took": {
-   "en": "now supervising {targets}",
-   "ko": "맡음 {targets}"
+   "en": "This session now supervises {targets}.",
+   "ko": "이제 이 세션이 감독합니다: {targets}."
   },
   "questions.no_choices_hint": {
    "en": "Registered without choices. From the next question, when the answer can be picked, give two or more with --choice (mark the recommended one with --recommend).",
    "ko": "선지 없이 등록했습니다. 다음 질문부터, 고를 수 있는 답이면 --choice 둘 이상(권장은 --recommend)으로 등록하세요."
+  },
+  "questions.picked": {
+   "en": "Chosen",
+   "ko": "고른 것"
   },
   "questions.registered": {
    "en": "Waiting for your answer. Reply in Fleet or in this session.",
@@ -3767,16 +3927,20 @@
    "ko": "[정리] /compact 입력에 실패했습니다({why}). 필요하면 /compact 하세요.{kept}"
   },
   "tidy.clear.idle_not_sent": {
-   "en": "[tidy] The automatic idle tidy request was not sent ({why}). Nothing was typed into this window; it is tried again after the next input from a person once the conditions hold. {terms}",
-   "ko": "[정리] 자동 유휴 정리 요청을 보내지 않았습니다({why}). 이 창에는 아무것도 입력하지 않았고, 다음 사람 입력 뒤 조건이 맞으면 다시 시도합니다. {terms}"
+   "en": "Idle tidy: skipped ({why})",
+   "ko": "쉬는 동안 정리: 건너뜀({why})"
   },
   "tidy.clear.idle_sent_unverified": {
-   "en": "[tidy] The automatic idle tidy request was sent, but the window switch was not confirmed ({why}). {terms}",
-   "ko": "[정리] 자동 유휴 정리 요청은 보냈지만 창 전환을 확인하지 못했습니다({why}). {terms}"
+   "en": "Idle tidy: compaction not confirmed",
+   "ko": "쉬는 동안 정리: 압축을 확인하지 못함"
   },
   "tidy.clear.kept": {
    "en": " The card is saved; this session receives it on its next turn after a compaction.",
    "ko": " 카드는 저장돼 있어 압축 뒤 이 세션의 다음 차례에 실립니다."
+  },
+  "tidy.clear.screen_outside_shell": {
+   "en": "this seat is outside the Hearting shell and its screen could not be read",
+   "ko": "하팅 셸 밖 자리라 화면을 읽지 못했습니다"
   },
   "tidy.clear.skipped": {
    "en": "[tidy] /compact was not typed automatically ({why}). Run /compact if needed.{kept}",
@@ -4034,6 +4198,14 @@
    "en": "the screen was not idle",
    "ko": "화면이 쉬는 중이 아니었습니다"
   },
+  "tidy.idle_wait.route-active": {
+   "en": "a registered route was open",
+   "ko": "열린 route가 있었습니다"
+  },
+  "tidy.idle_wait.route-observation-unavailable": {
+   "en": "whether a registered route was open could not be checked",
+   "ko": "열린 route가 있는지 확인하지 못했습니다"
+  },
   "tidy.idle_wait.screen-unknown": {
    "en": "the screen could not be read",
    "ko": "화면을 읽지 못했습니다"
@@ -4241,6 +4413,18 @@
   "wait.title": {
    "en": "◑ answer needed",
    "ko": "◑답 필요"
+  },
+  "work_start.replacement_wait.admission_busy": {
+   "en": "The replacement did not start: the artifact admission lock stayed busy; nothing ran and nothing failed. Run resume_command again later (after about a minute) and it starts the replacement.",
+   "ko": "대체가 시작되지 않았습니다: 산출물 등록 잠금이 계속 점유되어 있습니다. 아무것도 실행되지 않았고 실패도 아닙니다. 약 1분 뒤 resume_command를 다시 실행하면 대체가 시작됩니다."
+  },
+  "work_start.replacement_wait.handover_unreadable": {
+   "en": "The replacement did not start: the seat lineage could not be read, so nothing was changed. Run the same command again when it can be read.",
+   "ko": "대체가 시작되지 않았습니다: 좌석 계보를 읽을 수 없어 아무것도 변경되지 않았습니다. 읽을 수 있게 되면 같은 명령을 다시 실행하세요."
+  },
+  "work_start.replacement_wait.uncommitted": {
+   "en": "The worktree it inherits has {count} uncommitted change(s).",
+   "ko": "이어받을 작업 폴더에 커밋되지 않은 변경이 {count}건 있습니다."
   }
  }
 }

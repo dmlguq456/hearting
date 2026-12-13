@@ -406,7 +406,7 @@ def _native_session(pid, harness, *, codex_observation=None):
             from fleet import session_registry
             record = claude.read_registry(pid) or {}
             live = _process(pid)
-            if live and str(record.get("procStart") or "") == live[5]:
+            if live and process_row.same_start(str(record.get("procStart") or ""), live[5]):
                 # A parked frontend still names its original conversation.
                 if session_registry.holds_parked_job(record):
                     return ""

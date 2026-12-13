@@ -54,17 +54,29 @@ def _parse(text):
 
 def assigned_tag(harness, sid):
     """Read a confirmed snapshot row without allocation, discovery or locking."""
+    return assigned_tags()(harness, sid)
+
+
+def assigned_tags():
+    """``assigned_tag`` for many sessions from one read of the snapshot (12-11: a pass that looks up several sessions reads the
+    file once): a function of ``(harness, sid)`` that answers the confirmed row's tag or None."""
     try:
         rows = _read(_path())
-        row = rows.get((harness, sid))
-        if row is None:
-            return None
-        # Until normal allocation repairs a legacy collision, only its oldest
-        # owner is addressable. A reader never publishes two owners of a tag.
-        owner = min((r for r in rows.values() if r["tag"] == row["tag"]), key=_order)
-        return row["tag"] if owner is row else None
     except (OSError, ValueError, TypeError):
-        return None
+        rows = {}
+
+    def tag(harness, sid):
+        try:
+            row = rows.get((harness, sid))
+            if row is None:
+                return None
+            # Until normal allocation repairs a legacy collision, only its oldest
+            # owner is addressable. A reader never publishes two owners of a tag.
+            owner = min((r for r in rows.values() if r["tag"] == row["tag"]), key=_order)
+            return row["tag"] if owner is row else None
+        except (ValueError, TypeError):
+            return None
+    return tag
 
 
 def _order(row):
@@ -104,7 +116,7 @@ def _inventory(sessions):
     from .session_handle import _claude_tag_candidate, derived_tag
     from .collectors.herdr import list_agents
     from . import session_registry
-    from .collectors.procscan import read_proc_start
+    from .collectors.procscan import read_proc_start, same_start
     live = {}
     claude_processes = {}
     viewers = _parked(sessions)
@@ -137,7 +149,7 @@ def _inventory(sessions):
                 continue
             if harness != "claude" and record.get("procStart") is None:
                 continue
-            if record.get("procStart") is not None and str(record["procStart"]) != str(start):
+            if record.get("procStart") is not None and not same_start(str(record["procStart"]), str(start)):
                 continue
             sid = record.get("sessionId")
             if not isinstance(sid, str) or not sid:

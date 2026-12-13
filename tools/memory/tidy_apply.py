@@ -478,6 +478,13 @@ class Batch:
             mem.preference_source("project", self.pkey, old_topics, "")
         if action.get("source_key"):
             named = mem.preference_source("project", self.pkey, given, action["source_key"])
+            if named != source and not action.get("topics"):
+                # A manual write may have stored a field and/or unit from the session
+                # for delivery. Only the exact original key proves the subject matches.
+                for implicit in (("field:",), ("unit:",), ("field:", "unit:")):
+                    stated = [t for t in old_topics if not t.strip().casefold().startswith(implicit)]
+                    if mem.preference_source("project", self.pkey, stated, action["source_key"]) == source:
+                        return old_id, ""
         elif audience:
             named = source
         else:
@@ -688,8 +695,8 @@ class Batch:
 
     def _retire_created(self, rid: str) -> None:
         marker = _marker(self.mem, self.batch_id, self.pkey, self.cwd)
-        if marker:
-            _quiet(self.mem.supersede, rid, marker)
+        if marker:  # a takedown by the undo marker, not a replacement preference
+            _quiet(self.mem.supersede, rid, marker, allow_origin_downgrade=True)
 
     def _reinforce(self, index: int, rid: str) -> None:
         mem = self.mem
@@ -748,11 +755,20 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
     if not BATCH_RE.match(batch_id):
         raise ApplyError(f"invalid batch_id: {batch_id!r}")
     directory = st.ensure_dir(run_dir(batch_id))
+    prior_journal = Journal.load(directory)
+    was_undone = prior_journal is not None and bool(prior_journal.doc.get("undone"))
     prior = st.read_json(directory / "result.json")
-    if isinstance(prior, dict) and prior.get("batch_id") == batch_id:
+    # A fully applied batch that was undone applies again under the same name:
+    # its records are out of use, so the fresh run is a real apply and its
+    # journal replaces the old one, so a second undo undoes this run. A batch
+    # that stopped halfway is still never replayed (a reinforce must not run
+    # twice); every other prior result keeps the already-applied return.
+    reapply = was_undone and not (isinstance(prior, dict) and prior.get("batch_id") == batch_id
+                                  and prior.get("status") not in (None, "applied"))
+    if isinstance(prior, dict) and prior.get("batch_id") == batch_id and not reapply:
         prior["already_applied"] = True
         return prior
-    interrupted = Journal.load(directory)
+    interrupted = None if reapply else prior_journal
     if interrupted is not None and interrupted.doc.get("ops"):
         result = {"schema_version": SCHEMA, "batch_id": batch_id, "status": "partial",
                   "failure": st._ui_translator()("tidy.apply.interrupted"), "added": [], "choice_added": [],
@@ -1299,7 +1315,7 @@ def _takedown(mem, rid: str, marker: str, op: dict, chain=()) -> tuple:
         return True, ""
     guard = ((lambda c: not _matches_journal_write(c, op)) if op["op"] == "add"
              else (lambda c: not _matches_action(mem, c, op, rid, op["after"]["new"], chain)))
-    return _quiet(mem.supersede, rid, marker, guard=guard)
+    return _quiet(mem.supersede, rid, marker, guard=guard, allow_origin_downgrade=True)
 
 
 def undo_batch(mem, batch_id: str) -> tuple:

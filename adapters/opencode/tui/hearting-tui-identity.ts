@@ -7,9 +7,12 @@
 // identity report, no peer write, no client calls. It only asks the shared pane
 // projector for this TUI's own header when the selection moves and on idle. Routes without
 // a selected session (home, custom, unknown) and teardown remove the record,
-// so a blank home never claims an identity. Teardown is also the TUI's exit:
-// it clears the selected session's Fleet wait, as Claude's SessionEnd and
-// Codex's TUI-exit watcher (utilities/codex_tui_exit.py) do.
+// so a blank home never claims an identity. Teardown clears the selected
+// session's Fleet wait and record, but dispose also runs for plugin
+// deactivation/hot reload while this process lives on, so the steward end
+// receipt is written only later, by the detached watcher
+// (utilities/opencode_tui_exit.py), after this actual process exits —
+// through the hook's SessionEnd path, as Codex's TUI-exit watcher does.
 //
 // Plain JS (no type annotations) so the regression fixture can execute it
 // outside the TUI host; Bun loads it as a target-only module.
@@ -111,6 +114,9 @@ function clearExitWait(mem) {
   // through the existing hook, which owns the record (fleet.interaction). It
   // runs to completion here because the process exits right after teardown,
   // and only when tools/fleet/interaction.py sidecar_path names a wait.
+  // The steward end receipt is NOT written here: dispose also runs on
+  // plugin deactivation/hot reload while the process lives on (see
+  // watchTuiExit), so the receipt waits for the actual process exit.
   const sid = cleanSid(String(mem.last || "").replace(/^S:/, ""))
   if (!sid || !/^[A-Za-z0-9_.-]+$/.test(sid)) return
   const env = process.env
@@ -127,6 +133,30 @@ function clearExitWait(mem) {
       spawnSync("python3", [hook, "clear", "--harness", "opencode"], {
         input: JSON.stringify({ session_id: sid, scope: "session" }),
         stdio: ["pipe", "ignore", "ignore"], timeout: 3000 })
+    } catch {}
+    return
+  }
+}
+
+function watchTuiExit(mem) {
+  // Dispose also runs for plugin deactivation/hot reload while this process
+  // lives on, so it must not write the steward end receipt itself. It only
+  // arms the detached watcher (utilities/opencode_tui_exit.py), which writes
+  // the receipt through the hook's SessionEnd path after this exact
+  // (pid, start) is gone. The watcher holds one lock per session, so
+  // repeated dispose/activate cycles never accumulate watchers.
+  const sid = cleanSid(String(mem.last || "").replace(/^S:/, ""))
+  if (!sid || !/^[A-Za-z0-9_.-]+$/.test(sid)) return
+  const own = ownLifecycle()
+  if (!own) return
+  for (const root of heartingRoots()) {
+    const script = path.join(root, "utilities", "opencode_tui_exit.py")
+    if (!existsSync(script)) continue
+    try {
+      const child = spawn("python3", [script, "watch", sid, String(own.pid), own.start],
+        { detached: true, stdio: "ignore" })
+      child.on("error", () => {})
+      child.unref?.()
     } catch {}
     return
   }
@@ -329,6 +359,7 @@ async function tui(api) {
     }
     clearRecord()
     clearExitWait(mem)
+    watchTuiExit(mem)
   }
   try {
     api.lifecycle.onDispose(done)
@@ -376,6 +407,7 @@ function setup(api) {
     }
     clearRecord()
     clearExitWait(mem)
+    watchTuiExit(mem)
   }
   try {
     api.lifecycle.onDispose(done)

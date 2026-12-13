@@ -400,7 +400,8 @@ def _native_turn_mark(harness, pid, session_id):
             from fleet.collectors import claude
             record = claude.read_registry(pid) or {}
             live = pane_ownership._process(pid)
-            if (not live or str(record.get("procStart") or "") != live[5]
+            from process_row import same_start
+            if (not live or not same_start(str(record.get("procStart") or ""), live[5])
                     or record.get("sessionId") != session_id):
                 return "unknown", None
             return {"busy": "working", "idle": "idle", "waiting": "blocked"}.get(

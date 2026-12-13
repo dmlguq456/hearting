@@ -147,6 +147,28 @@ const HUES={dark:{217:210},light:{253:237,252:238,150:22,186:58,217:88,116:23,20
   208:130,99:55,43:29,69:26,214:130,205:162,180:94,38:24}};
 const LINES=new Set(['frame','route','messages']);
 function face(theme,background){return theme==='light'?'light':background==='light'||background==='dark'?background:'';}
+// The ground a native painted itself (host.cjs samples its screen cells):
+// panel/strip cells that would otherwise keep the terminal's own background
+// stand on it, and shade/veil steps derive from it instead of the face's
+// fixed steps. Popup earth tones never take it. A shade steps the sampled
+// color darker ('light' shade) or lighter ('medium'); the veil lifts a dark
+// ground (or lowers a light one) so what stands behind a popup still dims.
+function groundRgb(color){const m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(color||''));return m?m.slice(1).map(x=>parseInt(x,16)):null;}
+function to256(rgb){
+  let best=16,bd=Infinity;const steps=[0,95,135,175,215,255];
+  for(let n=16;n<256;n++){
+    const c=n>=232?[8+10*(n-232),8+10*(n-232),8+10*(n-232)]:[steps[Math.floor((n-16)/36)],steps[Math.floor((n-16)/6)%6],steps[(n-16)%6]];
+    const d=(c[0]-rgb[0])**2+(c[1]-rgb[1])**2+(c[2]-rgb[2])**2;
+    if(d<bd){bd=d;best=n;}}
+  return best;
+}
+function groundTone(color,key,colors){
+  const rgb=groundRgb(color);if(!rgb)return undefined;
+  const lum=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2];
+  const scale=key==='light'?0.9:key==='medium'?1.1:key==='veil'?(lum>=128?0.82:1.65):1;
+  const scaled=rgb.map(v=>Math.max(0,Math.min(255,Math.round(v*scale))));
+  return colors>256?'#'+scaled.map(v=>v.toString(16).padStart(2,'0')).join(''):to256(scaled);
+}
 // A moving frame cell's color: an arc or lit-frame shade from its face's ramp (0 the brightest); a wave
 // at `level` (0..1) between its face's two ends in 24-bit color, else on its ramp (the dimmest first);
 // the head rule's light step (1 the dimmest .. 5); a waiting step from its face's 256-color reds, or in
@@ -168,7 +190,7 @@ function orbitTone(part,F,colors,harness=''){
   }
   return F.breath[Math.max(0,Math.min(F.breath.length-1,k))];
 }
-function appearance(rows,configuration={},{colors=256,noColor=false,background='',harness=''}={}){
+function appearance(rows,configuration={},{colors=256,noColor=false,background='',harness='',ground=''}={}){
   const cfg={...defaults,...configuration},theme=['terminal','light','mono'].includes(cfg.theme)?cfg.theme:'terminal';
   if(noColor)return rows;
   const known=face(theme,background),full=colors>=256;
@@ -230,11 +252,17 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
       // its zone's (11-27).
       else if((role==='kind'||role==='zone-rule')&&foreground!==null){/* kept as it is */}
       else if(foreground===null||dim||role==='secondary'){foreground=foreground===null&&!dim&&role!=='secondary'?F.body:F.secondary;dim=false;}
-      return {...part,foreground,dim,bold,background:F[shade]};
+      const gt=ground?groundTone(ground,shade,colors):undefined;
+      return {...part,foreground,dim,bold,background:gt!==undefined?gt:F[shade]};
     }
     // A declared light terminal: secondary text takes its color instead of a dim default.
     if(theme==='light'&&foreground===null&&dim){foreground=F.secondary;dim=false;}
-    return {...part,foreground,dim,bold};
+    const done={...part,foreground,dim,bold};
+    // Cells with no ground of their own stand on the native's painted ground
+    // where the host sampled one (opencode); everywhere else they keep the
+    // terminal's own, exactly as before.
+    if(ground&&done.background===undefined){const gt=groundTone(ground,'ground',colors);if(gt!==undefined)done.background=gt;}
+    return done;
   }));
 }
 // A combining mark or joined emoji stays with the character it belongs to.
@@ -244,10 +272,18 @@ const graphemes=s=>SEGMENTER&&JOINS.test(s)?Array.from(SEGMENTER.segment(s),x=>x
 // Spec rule 49 (d): the narrow-width judgment is one constant (native-display's NATIVE_MIN), so
 // the editor has no `threshold`; `side_min_columns` stays in `defaults` only so a saved policy
 // keeps its keys.
-const fields=['layout','position','side_width','narrow','auxiliary','bottom_rows','theme','shade','route_line','worker_box','rule_motion'];
-const names=['layout','position','width','narrow','auxiliary','height','theme','shade','route_line','worker_box','rule_motion'];
+const fields=['layout','position','side_width','narrow','auxiliary','bottom_rows','theme','shade','route_line','worker_box','rule_motion',
+  'allocation_strategy','allocation_window','allocation_gate','allocation_exponent','steward_interval','steward_max'];
+const names=['layout','position','width','narrow','auxiliary','height','theme','shade','route_line','worker_box','rule_motion',
+  'strategy','window','usage gate','headroom','steward check','supervisors'];
 const OPTIONS={layout:['side','bottom'],position:['right','left'],narrow:['bottom','compact'],auxiliary:['summary','detail'],
-  theme:['terminal','light','mono'],shade:['none','light','medium'],route_line:['time','model'],worker_box:['closed','open','none'],rule_motion:['rule','border','scanners','off']};
+  theme:['terminal','light','mono'],shade:['none','light','medium'],route_line:['time','model'],worker_box:['closed','open','none'],rule_motion:['rule','border','scanners','off'],
+  allocation_strategy:['capacity-aware','balanced','least-recent-attempts']};
+// Fleet's allocation/steward values as shipped (profiles/dispatch-defaults.yaml), shown
+// until the backend's fleet-settings read answers; the host replaces them with the
+// applied values Fleet MODELS reads. Ranges are dispatch-defaults' own.
+const fleetDefaults={allocation_strategy:'balanced',allocation_window:30,allocation_gate:85,
+  allocation_exponent:2,steward_interval:7200,steward_max:2};
 const APPEARANCE_KEYS=['position','theme','shade'];
 // The session's own state, as Fleet's session row judges and draws it
 // (render_cells `_LIVE_GLYPH`/`_state_key`): a working session spins.
@@ -328,10 +364,12 @@ function scanNext(tick,n){
   return t+1;
 }
 function change(value,key,step){
-  const options=OPTIONS;
-  if(options[key]){const list=options[key];return {...value,[key]:list[(list.indexOf(value[key])+step+list.length)%list.length]};}
-  const bounds={side_width:[32,80,1],bottom_rows:[8,20,1],side_min_columns:[80,1000,10]},[lo,hi,n]=bounds[key];
-  return {...value,[key]:Math.max(lo,Math.min(hi,value[key]+step*n))};
+  const options=OPTIONS,present=value[key]??fleetDefaults[key];
+  if(options[key]){const list=options[key];return {...value,[key]:list[(list.indexOf(present)+step+list.length)%list.length]};}
+  const bounds={side_width:[32,80,1],bottom_rows:[8,20,1],side_min_columns:[80,1000,10],
+    allocation_window:[3,300,1],allocation_gate:[0,100,1],allocation_exponent:[1,4,1],
+    steward_interval:[600,86400,600],steward_max:[1,8,1]},[lo,hi,n]=bounds[key];
+  return {...value,[key]:Math.max(lo,Math.min(hi,present+step*n))};
 }
 // 11-30: the route box's request zone shows this many requests at most (the rest fold to `+N`).
 const REQUEST_KEEP=3;
@@ -370,7 +408,7 @@ function tabView(tab,model,on){
   // live in the requests tab, and the tab row's `요청 N` tells of the ones to answer.
   return {...view,model:{...base,requests:[],messages:[],memory_items:[],memory:[]}};
 }
-function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',folded=false,resourcesOpen=false,tab='work'},fromTab=false){
+function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',ground='',folded=false,resourcesOpen=false,tab='work'},fromTab=false){
   // Spec rule 49 (c): a folded panel is the strip under the native area, in every placement.
   folded=folded===true&&!settings;
   const view=tabView(tab,model,!!side&&!folded&&!settings);model=view.model;
@@ -587,14 +625,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     for(const sp of spans)if(sp.left<limit())hits.push({row:0,left:sp.left,right:Math.min(sp.right,limit()-1),action:sp.action});
     hits.push({row:0,left:0,right:width-1,action:'unfold'});
     const shown=new Set(body);
-    const painted=appearance(out,{...cfg,shade:'none'},{colors:model.colors??256,noColor:model.no_color===true,background,harness});
+    const painted=appearance(out,{...cfg,shade:'none'},{colors:model.colors??256,noColor:model.no_color===true,background,harness,ground});
     const spins=out.map((r,i)=>r.some(part=>part.spin)?i:-1).filter(i=>i>=0);
     const groupsPainted=['head',...(groups.some(g=>g.parts.some(p=>p.text==='CTX '))?['context']:[]),...(body.some(part=>quotaParts.has(part))?['quota']:[]),
       ...(wait.length&&body.some(p=>wait.includes(p))?['wait']:[]),...(groups.some(g=>g.route)?['route']:[])];
     const color=own&&own[1]!=='g_work_off'?own[1]:'dim';
     // The wait's cells, swapped by the host between the two reds on Fleet's beat (only those cells).
     const cells=blinkCells(out,measure,clean,0,1);
-    const look={...cfg,shade:'none'},paint={colors:model.colors??256,noColor:model.no_color===true,background,harness};
+    const look={...cfg,shade:'none'},paint={colors:model.colors??256,noColor:model.no_color===true,background,harness,ground};
     const motion=cells.length?{cells,at:tick=>appearance([cells.map(c=>({...c.blink,text:c.ch,blinkTone:blinkTone(tick)}))],look,paint)[0],
       next:tick=>blinkNext(tick)}:null;
     return {rows:painted,hits,color,groups:[...new Set(groupsPainted)],animated:spins.length>0||!!motion,spins,motion,folded:true};
@@ -692,7 +730,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     add(line(t('settings_title','Hearting shell settings'),'loc_repo'));
     const start=Math.max(0,settings.index-Math.max(0,height-7));
     for(let i=start;i<fields.length&&content.length<height-4;i++){
-      const key=fields[i],value=settings.value[key],v=typeof value==='string'?t((APPEARANCE_KEYS.includes(key)?key+'_':'')+value,value):value;
+      const key=fields[i],value=settings.value[key]??fleetDefaults[key],v=typeof value==='string'?t((APPEARANCE_KEYS.includes(key)?key+'_':'')+value,value):value;
       // 11-27 (the eight marks): the setting this screen is on leads with `▶`, the place every list marks.
       const prefix=`${i===settings.index?'▶':' '} ${t(names[i],names[i])}  `,left=2+measure(prefix);
       hits.push({row:content.length+1,left,right:left+1,action:'setting:'+i+':down'});
@@ -2376,8 +2414,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // number, all of it `dim` (the producer paints it so; the host row no longer counts them). The values are the sample the shared producer
     // already took. Short of cells on a host row the name is cut with `…` first (12 cells at least; 12-01, the values stand before the name does), then the values go: MEM, then CPU;
     // short of cells for one GPU's group the memory goes first, then the use, and the session's number stays (who holds the GPU is what the
-    // section is for). Short of rows it gives way before everything else: the GPU rows (from the last), the host rows (from the last; the name
-    // row goes with the last of them), so USAGE and the sections above it stand as they did without it.
+    // section is for). Short of rows it gives way before everything else: the GPU rows (from the last), the host rows (from the last), so USAGE
+    // and the sections above it stand as they did without it; 12-11: the name row then stays as the one-row summary (`resourceHead`), the
+    // last of the content to go, so the section no longer comes and goes with the other sections' rows.
     // 11-19 (the person, on v4.59.6's panel: "가로로 길어지면 RESOURCE에 게이지도 넣어주면 좋고"): where the width allows, a GPU's group has a
     // memory gauge (Fleet's VRAM gauge: `GPU0  93% ━━━━━━━━─ 21/24G [3b]`) right before its memory number. The rows come first (the person,
     // 11-18: the section took too many), so the gauge is only what the width has left over: it stands only when the rows are as many as
@@ -2386,7 +2425,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // the gauge at each width (`gauge4` … `gauge10`, the fill and the color are its); the panel only picks one. Not in the forms without
     // the memory, and not on the host rows.
     const resourceData=Array.isArray(model.resources)?model.resources.filter(h=>h&&typeof h==='object'&&Array.isArray(h.host)).slice(0,8):[];
-    let resHosts=resourceData.length,resGpus=Infinity;
+    // 12-11 (the person: "resources도 떴다가 사라졌다가 그러네 애초에"; the design's "한 줄 요약은 끝까지 남김"): the backend's one-row summary
+    // (`GPU 3/10 쓰는 중 · [0f]`, `resources_summary`) the head carries once no host row is left (`resourceHead`); `resSummary` is whether it stands.
+    const resourceSummary=resourceData.length?painted(model.resources_summary).filter(p=>p&&typeof p==='object'):[];
+    let resHosts=resourceData.length,resGpus=Infinity,resSummary=true;
     // 11-19 (the person: "그리고 GPU 표시를 행과 열 간격을 맞춰."): one grid for the whole section, from every host's values. The host rows: the name
     // column as wide as the longest name, each stat (`CPU`, `MEM`) a column with its value right-aligned to the widest. The GPU groups: all the same
     // width, the label left-aligned, the use and the memory right-aligned, the session numbers left-aligned after them (blank where a GPU has none, so
@@ -2460,6 +2502,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // The host's GPU rows: `perRow` groups each (the section's), two cells in, two cells between.
     const resourceGpuRows=h=>{
       const gpus=painted(h.gpus);
+      // 12-11 (the design: "GPU 값을 읽지 못한 호스트는 `?` 칸 대신 그 까닭 한 마디"): a host whose GPU values were not read has, in its GPUs'
+      // place, its one word why (and the sessions that hold its GPUs where the sample knows them) on the row under it (`note`).
+      if(!gpus.length&&painted(h.note).length)return [cut([text('  '),...painted(h.note)],inner)];
       const rows=[];
       for(let i=0;i<gpus.length;i+=grid.perRow){
         const row=gpus.slice(i,i+grid.perRow).flatMap((g,j,all)=>[text('  '),...resourceGpuGroup(g,j===all.length-1)]);
@@ -2530,8 +2575,12 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const resourceBriefRow=h=>{
       const name=painted(h.host);
       if(size(name)>inner)return cut(name,inner);
-      const out=[...name];
-      for(const field of painted(h.brief).filter(x=>Array.isArray(x)&&x.length).map(painted).filter(f=>f.length)){
+      const fields=painted(h.brief).filter(x=>Array.isArray(x)&&x.length).map(painted).filter(f=>f.length);
+      // 12-11: a host whose GPU values were not read (`note`) stands in the folded grid's name column, its one word why where the other hosts'
+      // first group starts (`mpwav    읽기 못 함(드라이버)`), where that fits; a host with no GPU keeps its row as it was.
+      const col=painted(h.note).length&&briefGrid&&fields.length&&briefGrid.nameCol+2+size(fields[0])<=inner?briefGrid.nameCol+1:0;
+      const out=col?leftIn(cut(name,briefGrid.nameCol),col):[...name];
+      for(const field of fields){
         if(size(out)+1+size(field)>inner)break;
         out.push(text(' '),...field);
       }
@@ -2546,8 +2595,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       });
       return out;
     };
-    const resourceHead=()=>sectionHead([],'RESOURCES',[],[[]],false);
-    const resourceCount=()=>side&&resHosts>0?1+resourceLines().length:0;
+    // (12-11: with no host row left, the head carries the summary two cells after the name, cut with `…` where the row is shorter.)
+    const resourceHead=()=>{
+      if(resHosts>0||!resourceSummary.length)return sectionHead([],'RESOURCES',[],[[]],false);
+      const after=[text(' '),...resourceSummary];
+      return sectionHead([],'RESOURCES',after,[[]],false,false,[cut(after,inner-size([text('RESOURCES')])-1)]);
+    };
+    const resourceCount=()=>!side?0:resHosts>0?1+resourceLines().length:resSummary&&resourceSummary.length?1:0;
     const resourceGpuTotal=()=>resourceFolded?0:resourceData.reduce((n,h)=>n+resourceGpuRows(h).length,0);
     // (12-08: folded, the rows the shown hosts' groups went onto, beyond each host's first.)
     const resourceMore=()=>resourceData.slice(0,resHosts).reduce((n,h)=>n+resourceBriefRows(h).length-1,0);
@@ -2597,12 +2651,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       }
     };
     const lowest=['MEM','MESSAGES','BACKLOG','STATUS'];
-    // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows.
+    // RESOURCES gives way first (it is the newest and the least needed of the bottom's sections): the GPU rows, then the host rows. (12-11: its
+    // head then carries the one-row summary, which stays to the end: it goes last of the content, before 5h/7d only.)
     const choices=()=>JSON.stringify([keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent,take,kept,
-      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo]);
+      keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead,keepLine,keepRouteRule,keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary]);
     // The give-back's restore: the way back to a state `choices()` recorded.
     const restore=json=>{const v=JSON.parse(json);[keepSpacers,keepMulti,keepMetaGap,keepGit,keepOptional,keepQuota,titles,keepGuide,keepSent]=v;
-      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo]=v.slice(22,30);};
+      Object.assign(take,v[9]);Object.assign(kept,v[10]);[keepNow,keepWorkers,keepPlace,twoRows,routeLimit,messageOne,keepFootRule,keepQuestionBox,keepUsageHead]=v.slice(11,20);keepLine.splice(0,keepLine.length,...v[20]);keepRouteRule=v[21];[keepBoxEnd,resHosts,resGpus,keepCalled,keepExtra,keepHeld,memTwo,msgTwo,resSummary]=v.slice(22,31);};
     resGpus=resourceGpuTotal();
     const ladder=()=>{
     give(()=>side&&resHosts>0&&resGpus>0,()=>{resGpus--;},()=>{resGpus++;});
@@ -2652,7 +2707,23 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>anyWorkers&&keepWorkers&&!keepNow,()=>{keepWorkers=false;},()=>{keepWorkers=true;},'route');
     give(()=>keepPlace,()=>{keepPlace=false;},()=>{keepPlace=true;},'route');
     give(()=>twoRows,()=>{twoRows=false;},()=>{twoRows=true;},'route');
-    give(()=>routeLimit>1,()=>{routeLimit--;},()=>{routeLimit++;});
+    // routeLimit in one calculation, not one give() per route: each step's need() re-ran
+    // routeWindows over every route, so fitting grew with the square of the route count.
+    // need() only shrinks as routeLimit falls (window sums slide), so the limit the loop
+    // reached is the largest fitting one; find it by binary search and record the same
+    // give-back entries. In the tabs frame pass routeLimit is a middle step whose give()
+    // restored on its first try, so it is skipped here too.
+    if(routeLimit>1&&!(view.tabs&&!middlePhase)){
+      const startLimit=routeLimit,fits=limit=>{routeLimit=limit;return need()<=budget;};
+      if(!fits(startLimit)){
+        let finalLimit=1;
+        if(fits(1)){let lo=1,hi=startLimit;
+          while(hi-lo>1){const mid=(lo+hi)>>1;if(fits(mid))lo=mid;else hi=mid;}
+          finalLimit=lo;}
+        for(let i=startLimit-finalLimit;i>0;i--)gave.push({undo:()=>{routeLimit++;},family:null});
+        routeLimit=finalLimit;
+      }
+    }
     give(()=>kept.ROUTE&&routeRule(),()=>{keepRouteRule=false;},()=>{keepRouteRule=true;});
     give(()=>keepGit,()=>{keepGit=false;},()=>{keepGit=true;});
     // 11-20 (the person: "NOW·QUESTIONS·ROUTE가 MESSAGES·MEM보다 먼저 자리를 받게"): MESSAGES and MEM give their last rows (their
@@ -2671,6 +2742,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>kept.ROUTE,()=>{kept.ROUTE=false;},()=>{kept.ROUTE=true;});
     give(()=>keepOptional,()=>{keepOptional=false;},()=>{keepOptional=true;});
     give(()=>keepSent&&sentRows.length>0,()=>{keepSent=false;},()=>{keepSent=true;});
+    // (12-11: RESOURCES' one-row summary, kept while anything else above could give a row.)
+    give(()=>side&&resHosts===0&&resSummary&&resourceSummary.length>0,()=>{resSummary=false;},()=>{resSummary=true;});
     // (11-16: this window's own usage row beside the buttons costs no row, so it stays while no other usage row is left to give.)
     give(()=>keepQuota&&(!usageOn||footRule()>0),()=>{keepQuota=false;},()=>{keepQuota=true;});
     };
@@ -2936,7 +3009,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   for(let i=0;i<count-2;i++)rows.push(frameRow(content[i]||[],i+1));
   rows.push(moving?joined([border(H-1,0,'└'),border(H-1,1,'─'),...foot.parts,...borderRun(H-1,2+foot.used,W-2),border(H-1,W-1,'┘')]):
     [frameText('└─'),...foot.parts,frameText('─'.repeat(Math.max(0,width-3-foot.used))+'┘')]);
-  const painted=appearance(rows,cfg,{colors:borderColors,noColor:model.no_color===true,background,harness});
+  const painted=appearance(rows,cfg,{colors:borderColors,noColor:model.no_color===true,background,harness,ground});
   // The rows whose spinner cells turn between paints (the host swaps only those cells).
   const spins=rows.map((row,i)=>row.some(part=>part.spin)?i:-1).filter(i=>i>=0&&i<count);
   // Only a blinking part needs the one-second repaint (a spinner and the frame turn on their own).
@@ -2964,7 +3037,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   if(waitBlinks)cells.push(...blinkCells(rows,measure,clean,1,count-1));
   const blinked=cells.length>framed;
   const motion=cells.length?{cells,
-    at:tick=>appearance([cells.map(c=>c.blink?{...c.blink,text:c.ch,blinkTone:blinkTone(tick)}:c.rule!==undefined?ruleLook(c.rule,tick,ruleLen):borderCell(place(c.row,c.col),c.ch,tick))],cfg,{colors:borderColors,noColor:model.no_color===true,background,harness})[0],
+    at:tick=>appearance([cells.map(c=>c.blink?{...c.blink,text:c.ch,blinkTone:blinkTone(tick)}:c.rule!==undefined?ruleLook(c.rule,tick,ruleLen):borderCell(place(c.row,c.col),c.ch,tick))],cfg,{colors:borderColors,noColor:model.no_color===true,background,harness,ground})[0],
     next:tick=>Math.min(blinked?blinkNext(tick):Infinity,framed?frameNext(tick):Infinity)}:null;
   function frameNext(tick){const local=borderTick(tick),shift=Math.trunc(tick)-local;
       if(ruleMoving){const r=ruleTick(tick);return Math.trunc(tick)+scanNext(r,ruleLen)-r;}
@@ -2982,7 +3055,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
 // (` · ` stands between them); a piece wider than a row breaks at its spaces, a word wider than a
 // row ends in `…`. Short of `rows`, the pieces before the last go first, from the end backward, so
 // the closing key (the last piece) stays. Every popup's key line is this one rule.
-function keyRows(pieces,inner,{rows=Infinity,cellWidth}={}){
+function keyRows(pieces,inner,{rows=Infinity,cellWidth,keep=null}={}){
   const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
   const room=Math.max(1,inner);
   const word=w=>{if(measure(w)<=room)return w;let t='',u=0;for(const c of w){const n=measure(c);if(u+n>room-1)break;t+=c;u+=n;}return t+'…';};
@@ -2999,7 +3072,8 @@ function keyRows(pieces,inner,{rows=Infinity,cellWidth}={}){
   }
   const list=pieces.map(x=>String(x).trim()).filter(Boolean);
   let out=pack(list);
-  while(out.length>rows&&list.length>1){list.splice(list.length-2,1);out=pack(list);}
+  // (12-10: a piece `keep` names goes after every other, the memo board's `a` `c` `x`)
+  while(out.length>rows&&list.length>1){let at=list.length-2;while(keep&&at>=0&&keep(list[at]))at--;list.splice(at>=0?at:list.length-2,1);out=pack(list);}
   return rows>0?out.slice(-rows):[];
 }
 // 11-15 (popup design, 공통): one frame for every popup (the questions now; the routes, LAB and
@@ -3130,9 +3204,11 @@ function popup({cols,rows,band=0,kind='text',title=[],body=[],sections=[],curren
 // native's rows, the panel, the strip; no other color, no background): its face's `veil` (an
 // unknown face the dark one's). Null where the panel shows no hue (mono, eight colors, NO_COLOR):
 // nothing is veiled there and the popup's frame is bright instead.
-function veil(configuration={},{colors=256,noColor=false,background=''}={}){
+function veil(configuration={},{colors=256,noColor=false,background='',ground=''}={}){
   const theme={...defaults,...configuration}.theme;
-  return noColor||!(colors>=256)||theme==='mono'?null:FACES[face(theme,background)||'dark'].veil;
+  if(noColor||!(colors>=256)||theme==='mono')return null;
+  if(ground){const gt=groundTone(ground,'veil',colors);if(gt!==undefined)return gt;}
+  return FACES[face(theme,background)||'dark'].veil;
 }
 // 11-16 (the person: "블록 안에서 구분선을 하나 긋고, 양식을 맞추자. [6c] claude opus 5.5 xhigh 이런식으로"): one peer request's
 // rows, drawn here alone for the route box (beside the native area and under it) and the MESSAGES popup. Its head reads
@@ -3587,7 +3663,7 @@ function stageWordOf(shape){return /^staged/.test(shape)?'staged':/^(|unknown|fr
 function stageLeadOf(r){const word=stageWordOf(String((r&&r.shape)||''));return word==='staged'?'':word;}
 function stageLinedOf(r){const shape=String((r&&r.shape)||''),n=Array.isArray(r&&r.stages)?r.stages.length:0;
   return shape!=='framed'&&(/^staged/.test(shape)?n>0:n>1);}
-module.exports={render,tabs:TABS,keyRows,defaults,fields,change,appearance,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,veil,
+module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,veil,
   RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,PEAK:WAVE_PEAK,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
   BORDER:{LIT:BORDER_LIT,ARC:BORDER_ARC,LAP:BORDER_LAP,SHADES:BORDER_SHADES,BREATHE:BORDER_BREATHE,BREATHE_STEPS:BORDER_BREATHE_STEPS,BREATHE_STEPS_256:BORDER_BREATHE_STEPS_256}};
 module.exports.routesBody=routesBody;

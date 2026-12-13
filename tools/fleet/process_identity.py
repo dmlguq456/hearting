@@ -177,7 +177,7 @@ def finalize_process_roles(sessions, jobs):
     for s in sessions:
         native = session_registry.read(s.harness, s.pid)
         proven = bool(native and native.get("sessionId") and s.proc_start
-                      and str(native.get("procStart") or "") == s.proc_start)
+                      and procscan.same_start(str(native.get("procStart") or ""), s.proc_start))
         evidence = s.session_identity_evidence or {}
         if s.harness == "claude":
             observed = procscan.claude_process_identity.observe_process(s.pid)

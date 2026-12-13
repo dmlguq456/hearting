@@ -226,15 +226,16 @@ class AnswerMultilineTest(unittest.TestCase):
         self.node(r"""
 (async()=>{
  const x=make();await x.send(['\x1b[200~1. 첫째\r2. 둘째\r3. 셋째\x1b[201~']);await x.enter();
- const lines=x.b.sent().map(r=>r.map(p=>p.text).join(''));assert.equal(lines.length,1);assert.equal(lines[0],'✓ answer sent · 1. 첫째 2. 둘째 3. 셋째');
+ const lines=x.b.sent().map(r=>r.map(p=>p.text).join(''));assert.equal(lines.length,1);assert.equal(lines[0],'✓ answer sent · 1. 첫째 2. 둘째 3. 셋째 (Synthetic…)');
 })().catch(e=>{console.error(e);process.exit(1)});
 """)
 
     def test_the_popup_takes_pastes_marked_while_it_has_the_keys(self):
         # host.cjs: bracketed paste stays on in the outer terminal while the question popup takes the keys, even if
-        # the native turned it off, so a pasted line break never reaches the popup as Enter.
+        # the native turned it off, so a pasted line break never reaches the popup as Enter (12-10: and while the memo board's input
+        # line stands).
         source = (SHELL / "host.cjs").read_text(encoding="utf-8")
-        self.assertIn("[2004,m.bracketedPasteMode||owning&&block.focused]", source)
+        self.assertIn("[2004,m.bracketedPasteMode||owning&&(block.focused||boardTyping())]", source)
 
 
 class PrivateTmuxScenesTest(unittest.TestCase):

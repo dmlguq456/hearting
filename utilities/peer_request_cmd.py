@@ -478,11 +478,38 @@ def _abort_handed_request(request_id, entry):
         pr.cancel(request_id)
 
 
+def _recipient_ended(recipient):
+    """True only when no receiver stands behind ``recipient`` any more.
+
+    Two proofs, both required: the lineage read confirms there is no successor
+    (`session_successor` answers `("", "")`; an unreadable, forked or otherwise
+    unresolved read raises instead -- `follow` left the request on the original
+    session in exactly that case, so an ended original alone never proves the
+    successor a `/clear` may have left behind is gone), and the runtime's own
+    proof says the session ended (`peer_steward_native.native_lifetime`: the
+    steward end receipt / process proof, herdr rows and the native census).
+    Anything else -- a successor stands there, a read fails, live or unknown --
+    queues the notice as before; at delivery the pending row re-follows the
+    lineage and reaches a successor readable by then."""
+    try:
+        import dispatch_seat_handover as handover
+        if handover.session_successor(recipient.get("session_id"),
+                                      harness=recipient.get("harness")) != ("", ""):
+            return False
+        from peer_steward_native import native_lifetime
+        return native_lifetime(recipient.get("harness"), recipient.get("session_id")) == "ended"
+    except Exception:  # noqa: BLE001 -- unconfirmed successor or proof queues the notice (the safe side)
+        return False
+
+
 def _notify_handed_cancel(steward, me, record):
     request_id, cancel = record["id"], record["cancel"]
     if cancel["notice_ref"] or _handed_over(steward, record):
         return
     recipient = pr.current_recipient(record)
+    if _recipient_ended(recipient):
+        pr.set_cancel_notice(request_id, "", skipped="no-receiver")
+        return
     revision = record["revisions"][-1]["n"] if record["revisions"] else 1
     body = "요청 %s 취소: %s" % (request_id, cancel["reason"] or record["title"])
     _send(steward, _label(steward, recipient), body, recipient, pr.request_seal(request_id, revision, "cancel"),
@@ -733,6 +760,14 @@ def _cancel(args, steward, me):
         print("%s state=cancelled notice=not-needed" % head)
         return 0
     recipient = pr.current_recipient(record)
+    if _recipient_ended(recipient):
+        # No receiver stands behind this address any more (a confirmed
+        # successor would already be `recipient`): queueing the notice would
+        # leave it waiting in front of a closed session. The cancel itself is
+        # recorded; the reply says why no notice follows.
+        pr.set_cancel_notice(request_id, "", skipped="no-receiver")
+        print("%s state=cancelled notice=no-receiver reason=recipient-session-ended" % head)
+        return 0
     revision = record["revisions"][-1]["n"] if record["revisions"] else 1
     body = "요청 %s 취소: %s" % (request_id, reason or record.get("title", ""))
     line = pr.render_line(record, "cancel")

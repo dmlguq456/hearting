@@ -10,7 +10,14 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import time
+
+# The start judgment beside this file, also when it is loaded by its path alone. Appended:
+# never shadows a caller's.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
+from process_row import same_start  # noqa: E402
 
 
 def tap_claim_index(home: str | os.PathLike, *, strict: bool = False) -> dict[tuple[str, str], set[str]]:
@@ -248,7 +255,7 @@ def _native_session_observation(home: Path, pid: str, start: str) -> tuple[str |
     recorded_pid = row.get("pid")
     recorded_start = row.get("procStart", row.get("proc_start"))
     sid = row.get("sessionId")
-    if (str(recorded_pid) != pid or str(recorded_start or "") != start
+    if (str(recorded_pid) != pid or not same_start(str(recorded_start or ""), start)
             or not isinstance(sid, str) or not sid):
         return None, False
     return sid, True
@@ -669,7 +676,7 @@ _SUPERVISOR_JOB_FILES = frozenset({"pins.json"})
 def _supervisor_lock_names(home: Path, pid: str, start: str) -> bool:
     lock = _bounded_json(home / "daemon.lock", 65536)
     return (isinstance(lock, dict) and str(lock.get("pid")) == pid
-            and str(lock.get("procStart") or "") == start)
+            and same_start(str(lock.get("procStart") or ""), start))
 
 
 def _supervisor_sessions(home: Path, pid: str, start: str) -> set[str] | None:

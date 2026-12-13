@@ -304,6 +304,10 @@ const cellsOf=y=>{const line=term.buffer.active.getLine(y),out=[];for(let x=0;x<
 const screen=async()=>{await whole();return Array.from({length:rows},(_,y)=>cellsOf(y).join('').trimEnd());};
 const at=async needle=>{await whole();for(let y=0;y<rows;y++){const c=cellsOf(y),where=[];let text='';
   c.forEach((ch,x)=>{for(const _ of ch)where.push(x);text+=ch;});const m=needle instanceof RegExp?needle.exec(text):null,i=needle instanceof RegExp?(m?m.index:-1):text.indexOf(needle);if(i>=0)return {x:where[i],y};}return null;};
+// A press aims at the layout the host will hit-test when it reads the press, which may be one redraw
+// past the screen scanned here (after a popup closes the panel settles a few rows lower within a
+// frame or two): take the spot only once two scans a poll apart agree, never a transient row.
+const stillAt=async needle=>{let spot=await at(needle);for(let i=0;i<400&&spot;i++){await sleep(50);const next=await at(needle);if(next&&next.x===spot.x&&next.y===spot.y)return spot;spot=next;}return spot;};
 const until=async(test,what,ms=20000)=>{const began=Date.now();while(Date.now()-began<ms){const s=await screen();if(test(s))return {s,ms:Date.now()-began};await sleep(25);}
   throw Error('never '+what+'\n'+(await screen()).join('\n'));};
 const has=word=>s=>s.some(line=>word instanceof RegExp?word.test(line):line.includes(word));
@@ -332,8 +336,8 @@ const rename=async title=>{const cache=JSON.parse(fs.readFileSync(cfg.cache,'utf
 // 12-01: STATUS, BACKLOG and MEM live in the records tab, MESSAGES in the requests tab: a press on the tab's name, on the tab row under NOW.
 // 12-02: the names follow the screen language (`Work │ Requests │ Records` on an English one): the press finds the name in either.
 const TAB_EN={'작업':'Work','요청':'Requests','기록':'Records'};
-const tab=async name=>{await until(has(/(작업|Work)( \d+)? │ (요청|Requests).*│ (기록|Records)/),'the tab row');const spot=name==='작업'?await at(/(작업|Work)( \d+)? │/):await at(new RegExp('│ ('+name+'|'+TAB_EN[name]+')'));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
-const opened=async()=>{const spot=await at('STATUS');await press(spot.x+2,spot.y,0);};
+const tab=async name=>{await until(has(/(작업|Work)( \d+)? │ (요청|Requests).*│ (기록|Records)/),'the tab row');const spot=name==='작업'?await stillAt(/(작업|Work)( \d+)? │/):await stillAt(new RegExp('│ ('+name+'|'+TAB_EN[name]+')'));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
+const opened=async()=>{const spot=await stillAt('STATUS');await press(spot.x+2,spot.y,0);};
 // (closed: the popup's top line is gone; a box whose bottom line went first is not closed yet)
 const close=async()=>{await key('\x1b',300);await until(s=>!s.some(l=>l.includes('╭─')&&l.includes('✕ ─╮')),'closed');};
 const edit=(from,to)=>fs.writeFileSync(cfg.doc,fs.readFileSync(cfg.doc,'utf8').replace(from,to));
@@ -521,15 +525,26 @@ const checks={};
     checks.rows=panel.filter(l=>l.includes('MEMREC')).length;
     // (12-02: a record on up to two rows: the long one's second row ends in `…`, its end not there.)
     {const i=panel.findIndex(l=>l.includes('MEMREC_ONE'));checks.row_cut=i>=0&&(panel[i+1]||'').includes('…')&&!panel.some(l=>l.includes('MEMREC_ONE_END'));}
-    const spot=await at('MEMREC_TWO');await press(spot.x,spot.y,0);
-    let r=await until(popupHas('MEM'),'the MEM popup');
+    // The records tab is still settling when its MEM head first stands (the
+    // sections above it are still arriving), so a press aimed at one scan can
+    // land on the STATUS head a few rows up after the next repaint — the CI
+    // flake that opened STATUS instead of MEM. Aim at a spot two scans agree
+    // on, and if a wrong popup still opened, close it and aim again (bounded:
+    // a deterministic misroute still fails).
+    let r=null;
+    for(let attempt=0;attempt<3&&!r;attempt++){
+      const spot=await stillAt('MEMREC_TWO');await press(spot.x,spot.y,0);
+      try{r=await until(popupHas('MEM'),'the MEM popup',3000);}catch{if(attempt<2)await close();}
+    }
+    if(!r)throw Error('never the MEM popup\n'+(await screen()).join('\n'));
     const b=box(r.s);checks.title=b.rows[0];checks.foot=b.rows.at(-1);
     checks.whole=popupHas('MEMREC_ONE_END')(r.s);checks.second=popupHas('MEMREC_TWO second record')(r.s);
     // (Both records fit the popup, so it stands at its top: the first row is the newest record's head.)
     checks.first_row=body(r.s)[0];
     await close();
-    // The head opens it too; ←→ walk the sections (MEM is the last).
-    const head=await at(/MEM +› │/);await press(head.x+2,head.y,0);
+    // The head opens it too; ←→ walk the sections (MEM is the last). The panel is still settling
+    // from the close above, so the press waits for the head's row to stand twice (stillAt).
+    const head=await stillAt(/MEM +› │/);await press(head.x+2,head.y,0);
     r=await until(popupHas('MEMREC_ONE_END'),'the MEM popup from its head');checks.head_first=body(r.s)[0];
     await key('\x1b[D',300);r=await until(s=>{const b=box(s);return !!b&&b.rows[0].includes('MESSAGES')||!!b&&!b.rows[0].includes('MEM');},'a section before MEM');
     await key('\x1b[C',300);r=await until(popupHas('MEMREC_ONE_END'),'MEM again by →');checks.walk=true;
@@ -545,6 +560,37 @@ finally{try{child.write('\x1b');child.write('\x15');}catch{}await sleep(300);try
 def route_row(rid, title):
     return {'id': rid, 'title': title, 'state': 'working', 'worker_stage': 'one-shot', 'shape': 'one-shot-owner',
             'stages': [{'name': 'one-shot', 'st': 'active'}], 'harness': 'claude', 'model': 'Opus 5.5', 'effort': 'high'}
+
+
+class PanelPaintTargetsTest(unittest.TestCase):
+    def test_press_uses_the_panel_on_screen_while_new_layout_is_prepared(self):
+        # Hold displayLines' callback: the new layout exists but no new frame has been painted.
+        script = r"""
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const src=fs.readFileSync(process.argv[1],'utf8');
+const cut=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
+const code=cut('function panelContent(){','function height(){')+
+  cut('function rebuildDisplay() {','async function blockAction(')+
+  cut('function panelMouse(code,x,y,release){','function displayReporter(');
+const calls=[],shown=[{row:3,left:1,right:20,action:'popup:MEM'}],
+  next=[{row:3,left:1,right:20,action:'popup:STATUS'}];
+let held;
+const c={panelHits:shown,panelHitsPlacement:'same',placement:()=> 'same',
+ panelViewNow:()=>({rows:['new layout'],hits:next}),routeArea:null,routeScroll:0,
+ popupNow:()=>null,relay:false,ended:false,fleetView:false,schedule(){},height:()=>10,
+ rebuilding:false,rebuildPending:false,deliveryNote:()=>null,expanded:true,
+ displayLines:(lines,height,done)=>{held=done;},
+ geometry:()=>({side:true,folded:false,left:false,panelColumn:0}),panelRow:()=>0,panelColumns:()=>40,
+ paste:false,dragging:false,settings:null,terminal:{modes:{mouseTrackingMode:'none'}},
+ panelAction:action=>calls.push(action)};
+vm.createContext(c);vm.runInContext(code,c);
+c.rebuildDisplay();assert.equal(typeof held,'function');
+c.panelMouse(0,3,4,false);
+assert.deepStrictEqual(calls,['popup:MEM'],'press must target the layout still on screen');
+"""
+        result = subprocess.run(['node', '-e', script, str(ROOT / 'utilities/session-shell/host.cjs')],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class PtyTest(unittest.TestCase):

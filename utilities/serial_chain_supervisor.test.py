@@ -28,6 +28,10 @@ ROOT = Path(__file__).resolve().parents[1]
 import sys
 import time
 sys.path.insert(0, str(ROOT / "utilities"))
+sys.path.insert(0, str(ROOT / "tools"))
+from fixture_processes import unique_attempt_id  # noqa: E402
+
+PARENT_ATTEMPT = unique_attempt_id("att-parent")
 
 import dispatch_completion_join as JOIN  # noqa: E402
 import dispatch_subsession_advance as ADVANCE  # noqa: E402
@@ -152,7 +156,7 @@ def _real_chain_fixture(harness, supervisor_module, count: int):
             "attempt_schema_version": "2", "dispatch_depth": "2",
             "transport": "headless", "execution_surface": "registered-headless",
             "registered_worker": "1", "harness": session["adapter"],
-            "attempt_id": session["attempt_id"], "parent_attempt_id": "att-parent",
+            "attempt_id": session["attempt_id"], "parent_attempt_id": PARENT_ATTEMPT,
             "parent": "owner", "parent_sid": "parent-session",
             "parent_cwd": str(base), "session_chain_id": manifest["chain_id"],
             "subsession_id": session["subsession_id"],
@@ -209,7 +213,7 @@ def _run_real_supervisor_flow(
                 "2026-09-10T00:00:30Z\topen\t/repo\t" + str(harness.base)
                 + "\tsibling\tattempt_schema_version=2,dispatch_depth=2,transport=headless,"
                 "execution_surface=registered-headless,registered_worker=1,launch_started=1,"
-                "attempt_id=att-sibling,parent_attempt_id=att-parent,"
+                f"attempt_id=att-sibling,parent_attempt_id={PARENT_ATTEMPT},"
                 f"route_id={route['route_id']},route_hash={route['route_hash']}\n"
             )
             harness.jobs.write_text(harness.jobs.read_text(encoding="utf-8") + sibling, encoding="utf-8")
@@ -265,13 +269,13 @@ def _run_real_supervisor_flow(
         ]
         if terminal:
             import dispatch_terminal_commit as TERMINAL
-            slot = TERMINAL.terminal_slot(harness.artifact_root, route["route_id"], "att-parent")
+            slot = TERMINAL.terminal_slot(harness.artifact_root, route["route_id"], PARENT_ATTEMPT)
             slot.mkdir(parents=True, exist_ok=True)
             envelope = "artifact: -\nverdict: PASS\nblocker: none\n"
 
             def settle(*unused):
                 (slot / "terminal-commit.json").write_text(json.dumps({
-                    "state": "owner-envelope-sealed", "owner_attempt_id": "att-parent",
+                    "state": "owner-envelope-sealed", "owner_attempt_id": PARENT_ATTEMPT,
                     "route_hash": route["route_hash"], "terminal_commit_id": "mixed-fixture",
                 }), encoding="utf-8")
                 return TERMINAL.TerminalCommitResult("completed", None, None, ("report",), envelope)
@@ -300,7 +304,7 @@ def _run_real_supervisor_flow(
                 command += ["--route-id", route["route_id"], "--route-hash", route["route_hash"]]
             env = {**os.environ, "FAKE_TRACE": str(harness.trace),
                    "AGENT_ARTIFACT_ROOT": str(harness.artifact_root),
-                   "AGENT_DISPATCH_ATTEMPT_ID": "att-parent"}
+                   "AGENT_DISPATCH_ATTEMPT_ID": PARENT_ATTEMPT}
             output = io.StringIO()
             with mock.patch.dict(os.environ, env, clear=True), \
                  mock.patch.object(supervisor_module.sys, "stdin", io.StringIO("initial assignment")), \
@@ -424,7 +428,7 @@ class ClaudeSerialChainFlowTest(RealSerialChainFlowMixin, SerialChainFlowMixin, 
         self.assertTrue(all(command[command.index("--parent") + 1] == "owner" for command in start_commands))
         for command, env in calls:
             self.assertEqual(command[command.index("--parent") + 1], "owner")
-            self.assertEqual(env["AGENT_DISPATCH_ATTEMPT_ID"], "att-parent")
+            self.assertEqual(env["AGENT_DISPATCH_ATTEMPT_ID"], PARENT_ATTEMPT)
         self.assertEqual(census["runtime_joins"], 1)
         self.assertEqual(census["subsession_advances"], 2)
         events = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
@@ -513,7 +517,7 @@ class SupervisorEdgeAcceptanceTest(unittest.TestCase):
             "launch_outcome=never-launched,launch_started=0,"
             "classifier_source=subsession-chain-refusal-v1,failure_class=cancelled,"
             "note=subsession-chain-advance-refused,attempt_id=att-refused,"
-            "parent_attempt_id=att-parent\n"
+            f"parent_attempt_id={PARENT_ATTEMPT}\n"
         )
 
     def test_refusal_settled_only_with_and_without_runtime_wait_never_joins(self):
@@ -678,7 +682,7 @@ class ProveSerialChainTest(unittest.TestCase):
             # The proof must read one lock-held snapshot and ignore only the
             # torn final append, not discard the complete chain.
             harness.jobs.write_text(harness.jobs.read_text(encoding="utf-8") + "torn-final", encoding="utf-8")
-            proof = ADVANCE.prove_serial_chain(harness.jobs, manifest["chain_id"], parent_attempt_id="att-parent")
+            proof = ADVANCE.prove_serial_chain(harness.jobs, manifest["chain_id"], parent_attempt_id=PARENT_ATTEMPT)
             self.assertIsInstance(proof, ADVANCE.ProvenSerialChain)
             self.assertEqual(tuple(proof.rows_by_index), (1, 2, 3))
 
@@ -694,7 +698,7 @@ class ProveSerialChainTest(unittest.TestCase):
             # failure as the gap retry it is (OPERATIONS §5.10).
             harness.jobs.write_text(
                 planned_rows.replace("subsession_purpose=planned", "subsession_purpose=gap-retry"), encoding="utf-8")
-            proof = ADVANCE.prove_serial_chain(harness.jobs, manifest["chain_id"], parent_attempt_id="att-parent")
+            proof = ADVANCE.prove_serial_chain(harness.jobs, manifest["chain_id"], parent_attempt_id=PARENT_ATTEMPT)
             self.assertIsInstance(proof, ADVANCE.ProvenSerialChain)
             source = Path(manifest["_manifest_path"])
             raw = json.loads(source.read_text(encoding="utf-8"))
@@ -703,7 +707,7 @@ class ProveSerialChainTest(unittest.TestCase):
             source.write_text(json.dumps(raw), encoding="utf-8")
             CHAIN.persist_chain_manifest(harness.jobs, load_manifest(source, route=route, node=route["nodes"][0]))
             harness.jobs.write_text(planned_rows, encoding="utf-8")
-            proof = ADVANCE.prove_serial_chain(harness.jobs, manifest["chain_id"], parent_attempt_id="att-parent")
+            proof = ADVANCE.prove_serial_chain(harness.jobs, manifest["chain_id"], parent_attempt_id=PARENT_ATTEMPT)
             self.assertEqual(proof, ADVANCE.ChainProofRefusal("serial-chain-row-metadata-mismatch"))
 
 
@@ -722,7 +726,7 @@ class SerialChainFrontierTest(unittest.TestCase):
                 for index in (1, 2, 3)
             ]
             frontiers = ADVANCE.serial_chain_frontiers(
-                harness.jobs, "att-parent", rows, {row.attempt_id for row in rows}
+                harness.jobs, PARENT_ATTEMPT, rows, {row.attempt_id for row in rows}
             )
             self.assertEqual(len(frontiers), 1)
             self.assertEqual(frontiers[0].frontier_index, 1)

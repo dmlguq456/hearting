@@ -17,6 +17,8 @@ _UTILITIES = str(Path(__file__).resolve().parents[3] / "utilities")
 if _UTILITIES not in sys.path:
     sys.path.insert(0, _UTILITIES)
 import claude_process_identity  # noqa: E402
+# Whether a start Claude Code wrote down names a process start: Fleet reads the one judgment here.
+from process_row import same_start  # noqa: E402,F401
 from runtime_observation import observe_once, observation_scope_active  # noqa: E402
 
 HARNESSES = ("claude", "codex", "opencode")

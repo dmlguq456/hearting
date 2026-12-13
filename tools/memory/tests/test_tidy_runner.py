@@ -419,7 +419,10 @@ class IdleBackgroundCardRunTest(RunnerCase):
         import tidy_transcripts as tt
         sid = "hidden-memory"
         original = "2026-11-06 user: preserve the original goal and spec/project/prd.md"
-        self.transcript(sid, [claude_row("user", original, str(self.cwd))])
+        envelope = '<cross-session-message from="uds:/run/user/1000/cc-socks/4242.sock" from-name="peer-a">{}</cross-session-message>'
+        # A row of the person's words and another session's envelope, in the read part and in the unread tail.
+        mixed_old, mixed_new = "옛 저장 방식은 내가 정한다\n" + envelope.format("옛 약속"), "새 저장 방식도 내가 정한다\n" + envelope.format("새 약속")
+        self.transcript(sid, [claude_row("user", original, str(self.cwd)), claude_row("user", mixed_old, str(self.cwd))])
         with self.iso.patched_environ(self.env()):
             old = tt.read_pending("claude", sid, str(self.projects / f"{sid}.jsonl"))
             tt.mark_applied("claude", sid, old)
@@ -427,6 +430,7 @@ class IdleBackgroundCardRunTest(RunnerCase):
             f.write(json.dumps(claude_row("user", "New approved storage decision", str(self.cwd))) + "\n")
             f.write(json.dumps(claude_row("user", "내일 보고하겠습니다\n\n(peer-from: codex [d4] 감독 ; ref=" + "a" * 32 + ")",
                                           str(self.cwd))) + "\n")
+            f.write(json.dumps(claude_row("user", mixed_new, str(self.cwd))) + "\n")
         previous = "## 원래 목표\n" + original + "\n## 사용자 원문\n" + ("Keep this dated requirement exactly.\n" * 400) + "FULL-HISTORY-END"
         body = "\n\n".join("## " + field + "\n" + (original if i == 0 else "none")
                                for i, field in enumerate(row["label"] for row in st.card_format.fields()))
@@ -447,6 +451,12 @@ class IdleBackgroundCardRunTest(RunnerCase):
             self.assertTrue(data["idle_card"]["append_caller_session_text"])
             text += next(row["text"] for row in data["sessions"] if row["sid"] == sid)
             self.assertEqual((text.count("[peer] 내일 보고하겠습니다"), text.count("[user] 내일 보고하겠습니다")), (1, 0))
+            # A mixed row reads alike in the whole conversation and in the shared unread tail (PR #2001 review Δ6).
+            for mine, promise in (("옛 저장 방식은 내가 정한다", "옛 약속"), ("새 저장 방식도 내가 정한다", "새 약속")):
+                self.assertEqual((text.count("[user] " + mine), text.count("[peer] " + envelope.format(promise)),
+                                  text.count(promise)), (1, 1, 1))
+            self.assertIn("[user] 새 저장 방식도 내가 정한다\n[peer] " + envelope.format("새 약속"),
+                          next(row["text"] for row in data["sessions"] if row["sid"] == sid))
             self.assertIn(original, text)
             self.assertNotIn(original, data["sessions"][0]["text"])
             self.assertEqual(len(self.calls()), 1)

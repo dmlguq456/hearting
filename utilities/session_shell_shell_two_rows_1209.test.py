@@ -132,6 +132,8 @@ class ShellTwoRowsTests(unittest.TestCase):
             self.assertEqual(kind({"harness": "codex", "native_record_kind": record}), word)
         self.assertEqual(kind({"harness": "opencode", "native_record_kind": "session-message-shell"}), "shell")
         self.assertEqual(kind({"harness": "opencode", "native_record_kind": "assistant-shell-tool-part"}), "background")
+        self.assertEqual(kind({"harness": "opencode",
+                               "native_record_kind": "assistant-shell-tool-part-foreground"}), "shell")
         for unknown in ({"harness": "codex", "native_record_kind": "codex.other"}, {"harness": "opencode"}, {"harness": "gemini"}, {}):
             self.assertIsNone(kind(unknown))
         row = shell_jobs.panel_shell_rows([shell_jobs.normalize_job({

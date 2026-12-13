@@ -718,7 +718,7 @@ def _grew_by_one(then: Place, now: Place, name: str) -> bool:
 
 
 def _rows_after_own_cycle(root: Path, campaign_path: Path, prior: _PlanScans,
-                          added: Optional[Path]) -> Optional[Rows]:
+                          added: Optional[Path], changed: Optional[Path] = None) -> Optional[Rows]:
     """``scan_campaign(root, campaign_path)``, answered from the begin's own
     precheck scan of this campaign plus the one cycle folder it added since,
     or ``None`` when that cannot be shown; the caller then scans as before
@@ -746,8 +746,11 @@ def _rows_after_own_cycle(root: Path, campaign_path: Path, prior: _PlanScans,
         return None
     if added is not None and campaign_path not in prior.places:
         return None
+    changed_path = Path(changed).resolve() if changed is not None else None
     try:
         for path, (read, then) in prior.places.items():   # the same reads the scan made, again
+            if changed_path is not None and Path(path).resolve() == changed_path:
+                continue  # the caller's own changed cycle folder: its row is re-read below
             now = read()
             if (not _grew_by_one(then, now, added.name) if added is not None and path == campaign_path
                     else now != then):
@@ -758,7 +761,38 @@ def _rows_after_own_cycle(root: Path, campaign_path: Path, prior: _PlanScans,
     if added is None:
         if cycles != prior_cycles:
             return None
-        return {identifier: dict(row) for identifier, row in prior.rows.items()}
+        rows = {identifier: dict(row) for identifier, row in prior.rows.items()}
+        if changed_path is None:
+            return rows
+        # The finalize shape: the caller sealed one existing cycle of this
+        # campaign since the precheck. Re-read only that cycle's row (its
+        # record and manifest now say sealed); every other row stands.
+        campaign_id = campaign["campaign_id"]
+        try:
+            changed_rel = changed_path.relative_to(Path(root).resolve()).as_posix()
+        except ValueError:
+            return None
+        matches = [identifier for identifier, row in rows.items()
+                   if identifier != campaign_id and row.get("path") == changed_rel]
+        if len(matches) != 1:
+            return None
+        changed_id = matches[0]
+        if changed_path.parent == campaign_path:
+            layout = "readable"
+        elif changed_path.parent == campaign_path / "cycles":
+            layout = "legacy-id"
+        else:
+            layout = "request-execution"
+        try:
+            if _cycle_entry_id(root, campaign, campaign_id, changed_path, layout) != changed_id:
+                return None
+            del rows[changed_id]
+            _add_cycle_row(root, _row_adder(root, rows, campaign_id), campaign_path,
+                           changed_id, changed_path, _campaign_title(campaign))
+        except (LocatorError, OSError, ValueError):
+            return None
+        _settle_campaign_start(rows, campaign_id)
+        return rows
     legacy = prior.places.get(campaign_path / "cycles", (None, ("absent",)))[1]   # read again unchanged
     if (added.parent != campaign_path
             or not isinstance(prior_cycles, list) or not isinstance(cycles, list)
@@ -1181,7 +1215,7 @@ def _lenient_rebuild(root: Path, touched: Sequence[str]) -> Tuple[Rows, Dict[str
 
 
 def _plan_update(root: Path, campaign_ids: Iterable[str], *, prior: Optional[_PlanScans] = None,
-                 added: Optional[Path] = None, keep: bool = False,
+                 added: Optional[Path] = None, changed: Optional[Path] = None, keep: bool = False,
                  ) -> Tuple[Rows, Dict[str, str], str, Tuple[str, ...], Tuple[Dict[str, str], ...],
                             Optional[_PlanScans]]:
     root = Path(root).resolve()
@@ -1235,7 +1269,7 @@ def _plan_update(root: Path, campaign_ids: Iterable[str], *, prior: Optional[_Pl
             rescanned.append(rel)
             continue
         try:
-            part = (_rows_after_own_cycle(root, campaign_path, prior, added)
+            part = (_rows_after_own_cycle(root, campaign_path, prior, added, changed)
                     if prior is not None and rel == prior.rel else None)
             if part is None and rel == keep_rel:
                 part, kept = _scan_to_hand_over(root, campaign_path, rel, index)
@@ -1279,16 +1313,16 @@ def prepare_index_update(root: Path, campaign_ids: Iterable[str], *, hand_over: 
     conflict on the touched campaign is refused before any byte changes.
 
     With ``hand_over`` (a begin), the result also carries, in process only,
-    its scan of the one touched campaign; the same caller passes it to
-    `update_indexes(prepared=...)` under the same admission lock instead of
-    scanning that campaign twice."""
+    its scan of the one touched campaign. A begin can prepare outside the
+    admission lock, then recheck its selected campaign under the lock and pass
+    the scan to `update_indexes`, which verifies the index and opened folders."""
 
     _rows, _mapping, status, rescanned, skipped, scans = _plan_update(root, campaign_ids, keep=hand_over)
     return IndexUpdate(status=status, rescanned=rescanned, skipped=skipped, scans=scans)
 
 
 def update_indexes(root: Path, campaign_ids: Iterable[str], *, prepared: Optional[IndexUpdate] = None,
-                   added: Optional[Path] = None) -> IndexUpdate:
+                   added: Optional[Path] = None, changed: Optional[Path] = None) -> IndexUpdate:
     """Recompute and persist just the touched campaigns' rows.
 
     Requires the caller to already hold the producer-admission flock for
@@ -1296,8 +1330,9 @@ def update_indexes(root: Path, campaign_ids: Iterable[str], *, prepared: Optiona
     other writer, exactly like `rebuild_indexes`.
 
     ``prepared`` is this caller's own `prepare_index_update(hand_over=True)`
-    result, made under the same lock hold; ``added`` is the one cycle folder
-    the caller created since. Together they let the campaign that precheck
+    result; ``added`` is the one cycle folder
+    the caller created since, and ``changed`` the one existing cycle folder
+    it sealed since. Together they let the campaign that precheck
     handed over be answered from it; whenever that cannot be shown equal to
     a fresh scan (`_rows_after_own_cycle`), the campaign is scanned again.
     """
@@ -1311,8 +1346,11 @@ def update_indexes(root: Path, campaign_ids: Iterable[str], *, prepared: Optiona
     dispatch_lock_order.assert_held("producer-admission", "locator-update-indexes")
     if added is not None:
         added = Path(added).parent.resolve() / Path(added).name
+    if changed is not None:
+        changed = Path(changed).parent.resolve() / Path(changed).name
     rows, mapping, status, rescanned, skipped, _scans = _plan_update(
-        root, campaign_ids, prior=prepared.scans if prepared is not None else None, added=added)
+        root, campaign_ids, prior=prepared.scans if prepared is not None else None, added=added,
+        changed=changed)
     json_bytes, md_bytes = render_indexes(mapping, rows)
     wrote = _write_index_pair(root, json_bytes, md_bytes)
     if not wrote:

@@ -5048,7 +5048,8 @@ class ReplacementTest(unittest.TestCase):
 
 
 class RowsMemoTest(unittest.TestCase):
-    """The rows memo answers like a fresh parse without keeping a split copy of each line."""
+    """The rows memo parses each registry generation once, answers like a fresh parse,
+    and hands out copies a caller cannot use to pollute the cached generation."""
 
     LINES = ("t\tdone\t/r\t/w\tslug-a\tattempt_id=att-a,harness=codex",
              "malformed row",
@@ -5065,8 +5066,27 @@ class RowsMemoTest(unittest.TestCase):
         self.assertEqual(R._rows(self.LINES), expected)
         key, cached = R._ROWS_MEMO
         self.assertEqual(key, self.LINES)
-        self.assertEqual({aid: index for aid, (index, _meta) in cached.items()},
-                         {"att-a": 0, "att-b": 2})
+        self.assertEqual(cached, expected)
+
+    def test_repeated_rows_for_one_generation_parse_once(self):
+        # One deliver pass asks for the same generation again and again (the
+        # claim disposition, its projection, each recovery state): only the
+        # first ask parses, whether the lines arrive as the same tuple object
+        # or as an equal fresh list, and a changed generation parses again.
+        real_parse = R._parse_rows
+        calls = []
+        def counting(lines, **kwargs):
+            calls.append(lines)
+            return real_parse(lines, **kwargs)
+        with mock.patch.object(R, "_parse_rows", side_effect=counting):
+            first = R._rows(self.LINES)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(R._rows(self.LINES), first)
+            self.assertEqual(R._rows(list(self.LINES)), first)
+            self.assertEqual(len(calls), 1)
+            changed = self.LINES + ("t\tdone\t/r\t/w\tslug-d\tattempt_id=att-d",)
+            self.assertIn("att-d", R._rows(changed))
+            self.assertEqual(len(calls), 2)
 
     def test_a_changed_registry_is_parsed_again_and_duplicates_stay_ambiguous(self):
         R._rows(self.LINES)
@@ -6491,6 +6511,58 @@ class FrameTopCapacityTest(unittest.TestCase):
         self.assertEqual(death,('launch-exit-2',''))
         fields,meta=self.rows()['att-source']
         self.assertEqual((meta['note'],meta.get('failure_class')),('dead-launch-exit-2',None))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),'runtime')
+
+    def _first_call_end_harness(self,harness,rows):
+        """A launched top frame of `harness` whose first model call is refused, in its
+        recorded raw/direct log shape; the row starts open as the wrapper registers it."""
+        import dispatch_wrapper_common as C
+        from route_authority import scan_anchored_death
+        log=self.root/f'frame.att-source.{harness}.jsonl'
+        meta={**self.meta,'harness':harness,'launch_started':'1','log_file':str(log)}
+        for key in ('note','failure_class'):meta.pop(key)
+        self.write(meta,status='open')
+        lines=[json.dumps(row) for row in rows]
+        self.assertIsNone(scan_anchored_death('\n'.join(lines)))  # the short-line watch cannot see these
+        proc=subprocess.Popen([sys.executable,'-c','import sys;open(sys.argv[1],"a").write(sys.argv[2]);sys.exit(1)',
+                               str(log),'\n'.join(lines)+'\n'])
+        death=C.watch_early_death(proc,log,5,jobs=self.jobs,attempt_id='att-source')
+        self.assertTrue(C.close_job_row(self.jobs,'task',str(self.root),*death,'att-source',materialize=mock.Mock()))
+        return death
+
+    def test_a_codex_raw_exec_first_call_limit_is_a_capacity_death(self):
+        message=("You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit "
+                 "https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 3:05 PM.")
+        death=self._first_call_end_harness('codex',[
+            {'type':'thread.started','thread_id':'t'},{'type':'turn.started'},
+            {'type':'error','message':message},{'type':'turn.failed','error':{'message':message}}])
+        self.assertEqual(death[0],'capacity')
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((fields[1],meta['note'],meta['failure_class']),('done','dead-capacity','capacity'))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),R.FRAME_CAPACITY)
+
+    def test_an_opencode_direct_first_call_limit_is_a_capacity_death(self):
+        death=self._first_call_end_harness('opencode',[
+            {'type':'error','timestamp':1,'sessionID':'ses_x','error':{'name':'APIError','data':{
+                'message':'Rate limit exceeded: you have reached the usage limit for this model, try again later.',
+                'statusCode':429,'isRetryable':True,
+                'responseBody':'{"error":{"code":"rate_limit_exceeded"}} '+'x'*120}}}])
+        self.assertEqual(death[0],'capacity')
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((fields[1],meta['note'],meta['failure_class']),('done','dead-capacity','capacity'))
+        self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),R.FRAME_CAPACITY)
+
+    def test_a_codex_raw_exec_overload_without_limit_evidence_is_a_runtime_death(self):
+        # The bare overload sentence with no limit wording and no status is
+        # transient congestion, not an account limit: the first-call death
+        # stays runtime instead of taking the capacity replacement road.
+        message="Selected model is at capacity. Please try a different model."
+        death=self._first_call_end_harness('codex',[
+            {'type':'thread.started','thread_id':'t'},{'type':'turn.started'},
+            {'type':'error','message':message},{'type':'turn.failed','error':{'message':message}}])
+        self.assertEqual(death,('launch-exit-1',''))
+        fields,meta=self.rows()['att-source']
+        self.assertEqual((fields[1],meta['note'],meta.get('failure_class')),('done','dead-launch-exit-1',None))
         self.assertEqual(R.death_kind(fields,meta,jobs=self.jobs),'runtime')
 
     def test_a_waiting_hold_is_not_a_death_and_writes_nothing(self):

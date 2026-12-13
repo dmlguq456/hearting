@@ -137,6 +137,55 @@ class SupervisorExitedSettlementTest(unittest.TestCase):
             work.kill()
             work.wait()
 
+    def test_heartings_own_entrance_refresher_left_running_is_not_the_workers_residue(self):
+        """A real artifact-entrance refresher spawned from a tagged process, blocked
+        mid-refresh, is Hearting's own cleanup helper -- not a process the worker
+        started -- so it must not make the settled PASS read as still running."""
+        import artifact_entrance as entrance
+        self.jobs.write_text(row(ATT_OWNER, status="done", **{k: v for k, v in self.owner("claude").items()}))
+        receipt = self.receipt(ATT_OWNER)
+        root = Path(self.temp.name) / "artifact-root"
+        root.mkdir()
+        release, started = Path(self.temp.name) / "release", Path(self.temp.name) / "started"
+        injected = ("import time\noriginal = e.refresh\n"
+                    "def slow(root, cycle_id=None):\n"
+                    f"    Path({str(started)!r}).touch()\n"
+                    "    deadline = time.monotonic() + 30\n"
+                    f"    while not Path({str(release)!r}).exists():\n"
+                    "        if time.monotonic() > deadline: raise RuntimeError('fixture deadline')\n"
+                    "        time.sleep(0.01)\n"
+                    "    return original(root, cycle_id=cycle_id)\n"
+                    "e.refresh = slow\n")
+        children = []
+        popen = subprocess.Popen
+
+        def spawn(args, **kwargs):
+            args = list(args)
+            args[2] = args[2].replace("e._refresh_requested(", f"exec({injected!r}); e._refresh_requested(")
+            child = popen(args, **kwargs)
+            children.append(child)
+            return child
+
+        try:
+            with mock.patch.dict(os.environ, {"AGENT_DISPATCH_ATTEMPT_ID": ATT_OWNER}), \
+                    mock.patch.object(entrance, "in_test_process", return_value=False), \
+                    mock.patch.object(entrance.subprocess, "Popen", side_effect=spawn):
+                entrance.request_refresh(root)
+            deadline = time.monotonic() + 5
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(started.exists())
+            self.assertEqual(supervision.settling_after_pass(receipt), [])
+            self.assertNotIn("a process it started is still running", supervision.render_text(receipt))
+        finally:
+            release.touch()
+            for child in children:
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+
     def test_a_real_stop_or_unknown_evidence_keeps_the_attention_notice(self):
         cases = {
             "blocked-owner": ("done", {"failure_class": "blocked", "note": "dead-worker-blocked"}, "quiescent"),
@@ -1232,6 +1281,17 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
         self.assertEqual(joins, 0)
         materialize.assert_not_called()
 
+    def test_final_settlement_with_a_quiet_budget_still_ends_at_once_for_a_conflict(self):
+        self._notice_rows()
+        self._conflicted_child()
+        stop = mock.Mock(return_value="")
+        with mock.patch.object(supervision.time, "sleep"):
+            supervision.wait_for_child_settlement(
+                jobs=self.jobs, attempts={"att-child"}, parent_attempt_id=ATT_OWNER,
+                join=lambda _monitored: {"state": "timeout"}, reconcile=lambda _monitored: None,
+                emit=lambda _event: None, stop=stop)
+        stop.assert_not_called()
+
     def test_owned_rows_select_owner_and_children_and_keep_the_duplicate_refusal(self):
         self._notice_rows()
         with self.jobs.open("a", encoding="utf-8") as handle:
@@ -1447,6 +1507,34 @@ class ConfirmedExecutionNoticeTest(unittest.TestCase):
         self._enter(self._patched(self._live()))
         self.assertTrue(self._pending("supervisor-exited"))
         self.assertTrue(self._pending("closure-blocked"))
+
+    def _owner_pending(self, *, process_state, failure_class):
+        # The 12-13 incident shape: the owner's row has no verdict yet (its PASS is
+        # still being recorded), its log already classifies pass, and the completion
+        # read still says pending. Only the evidence decides whether the
+        # supervisor-exited notice is still pending.
+        from types import SimpleNamespace
+        log = self.root / "owner.log"
+        log.write_text("{}\n", encoding="utf-8")
+        meta = dict(self.owner_meta, log_file=str(log), workflow_completion="runtime-v1", harness="claude")
+        self.jobs.write_text(row(ATT_OWNER, status="done", **meta))
+        decision = SimpleNamespace(action="complete", reason="settled", outcome="succeeded")
+        proof = SimpleNamespace(process_state=process_state)
+        with mock.patch.object(supervision, "_settlement_decision", return_value=(proof, decision)), \
+                mock.patch("dispatch_supervisor_terminal.classify_supervisor_log",
+                           return_value=SimpleNamespace(failure_class=failure_class)), \
+                mock.patch("dispatch_terminal_commit.owner_completion_pending", return_value=True):
+            return supervision._pending(supervision._rows(self.jobs, {ATT_OWNER}), [ATT_OWNER],
+                                        self.jobs, "supervisor-exited")
+
+    def test_a_normal_end_proved_by_its_log_is_not_supervisor_exited_pending(self):
+        self.assertFalse(self._owner_pending(process_state="quiescent", failure_class="pass"))
+
+    def test_an_owner_gone_without_a_pass_log_stays_supervisor_exited_pending(self):
+        self.assertTrue(self._owner_pending(process_state="quiescent", failure_class="fail"))
+
+    def test_a_pass_log_with_a_live_process_stays_supervisor_exited_pending(self):
+        self.assertTrue(self._owner_pending(process_state="live", failure_class="pass"))
 
     def test_owner_waiting_on_a_live_child_counts_the_childs_execution_as_its_progress(self):
         self._rows()
@@ -2408,6 +2496,150 @@ class OpenRouteCountTest(unittest.TestCase):
                           ("empty", b""), ("one malformed row", b"missing columns\n")):
             with self.subTest(name):
                 self.assertIsNone(self.count("", raw=raw))
+
+
+class QuietOwnerStopTest(unittest.TestCase):
+    """12-01: a supervisor's wait on children whose end is never proven ends after one quiet
+    `--join-timeout`; a live, unverifiable or legitimately waiting child never runs that clock."""
+
+    BUDGET = 100.0
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.jobs = Path(self.temp.name) / "jobs.log"
+        self.now = 0.0
+
+    def write(self, *children):
+        self.jobs.write_text(row(ATT_OWNER, dispatch_depth="1", parent_attempt_id="-", worker_type="owner")
+                             + "".join(children))
+
+    @staticmethod
+    def stuck(attempt="att-stuck", **extra):
+        """Its process is gone and its row stays open: the terminal commit keeps being refused."""
+        return row(attempt, launch_started="1", launch_outcome="reaped-before-publish", **extra)
+
+    def stop(self, **kwargs):
+        return supervision.quiet_owner_stop(self.jobs, ATT_OWNER, self.BUDGET, clock=lambda: self.now, **kwargs)
+
+    def expiry(self, stop, times):
+        """The clock value at which the check raised, with its reason; None if it never did."""
+        for at in times:
+            self.now = at
+            try:
+                self.assertEqual(stop(), "")
+            except supervision.WaitExpired as expired:
+                return at, str(expired)
+        return None
+
+    def test_a_child_that_never_settles_ends_the_wait_after_one_quiet_budget(self):
+        self.write(self.stuck())
+        before = self.jobs.read_bytes()
+        self.assertEqual(self.expiry(self.stop(), [0, 50, 99.9, 100, 101]),
+                         (100, "watch-deadline:att-stuck"))
+        self.assertEqual(self.jobs.read_bytes(), before)  # judging writes nothing
+        self.assertTrue(issubclass(supervision.WaitExpired, supervision.StopWaiting))
+
+    def test_a_live_child_never_runs_the_clock_and_a_live_moment_restarts_it(self):
+        live = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: (live.kill(), live.wait()))
+        raw = Path(f"/proc/{live.pid}/stat").read_text()
+        start = raw[raw.rfind(")") + 2:].split()[19]
+        self.write(row("att-live", launch_started="1", pid=str(live.pid), pid_start=start, pgid=str(live.pid)))
+        self.assertIsNone(self.expiry(self.stop(), [0, 100, 1000, 10000]))
+        self.write(self.stuck())
+        states = iter(["quiescent", "live", "quiescent", "quiescent", "quiescent"])
+        with mock.patch.object(supervision, "_settlement_decision",
+                               side_effect=lambda *_a: (types.SimpleNamespace(process_state=next(states)), None)):
+            self.assertEqual(self.expiry(self.stop(), [0, 90, 120, 200, 220]),
+                             (220, "watch-deadline:att-stuck"))
+
+    def test_a_change_in_which_children_are_unsettled_restarts_the_clock(self):
+        self.write(self.stuck("att-first"))
+        stop = self.stop()
+        self.assertIsNone(self.expiry(stop, [0, 60]))
+        self.write(self.stuck("att-second"))  # the first settled; another stopped later
+        self.assertEqual(self.expiry(stop, [100, 199, 200]), (200, "watch-deadline:att-second"))
+
+    def test_an_unverifiable_child_never_runs_the_clock(self):
+        self.write(self.stuck(), row("att-unknown", launch_started="1", pid="99999998", pid_start="1"))
+        self.assertIsNone(self.expiry(self.stop(), [0, 100, 1000, 10000]))
+
+    def test_an_undelivered_or_unreadable_resource_never_runs_the_clock(self):
+        self.write(self.stuck())
+        self.assertIsNone(self.expiry(self.stop(holds=lambda: True), [0, 100, 1000]))
+        def unreadable():
+            raise OSError("resource registry unreadable")
+        self.assertIsNone(self.expiry(self.stop(holds=unreadable), [0, 100, 1000]))
+        self.assertIsNotNone(self.expiry(self.stop(holds=lambda: False), [0, 100]))
+
+    def test_a_usage_limit_pause_never_runs_the_clock_until_its_successor_launched(self):
+        capacity = row("att-capacity", status="done", worker_type="owner", launch_started="1",
+                       note="dead-capacity", failure_class="capacity", launch_outcome="reaped-before-publish")
+        self.write(self.stuck(), capacity)
+        self.assertIsNone(self.expiry(self.stop(), [0, 100, 1000, 10000]))
+        resumed = row("att-capacity-2", status="done", worker_type="owner", launch_started="1",
+                      replacement_original_attempt_id="att-capacity", failure_class="pass",
+                      note="completed-supervisor", launch_outcome="never-launched")
+        self.write(self.stuck(), capacity, resumed)
+        self.assertEqual(self.expiry(self.stop(), [0, 100]), (100, "watch-deadline:att-stuck"))
+
+    def test_a_child_waiting_for_a_persons_answer_at_a_gate_never_runs_the_clock(self):
+        import dispatch_replacement
+        blocked = row("att-gated", status="done", worker_type="owner", launch_started="1",
+                      note="dead-worker-blocked", failure_class="blocked", launch_outcome="reaped-before-publish")
+        self.write(self.stuck(), blocked)
+        gate = {"gate": "decision-review", "status": "raised", "epoch": 1}
+        with mock.patch.object(dispatch_replacement, "owner_parked_gate",
+                               side_effect=lambda _jobs, aid, **_kw: gate if aid == "att-gated" else None):
+            self.assertIsNone(self.expiry(self.stop(), [0, 100, 1000, 10000]))
+        with mock.patch.object(dispatch_replacement, "owner_parked_gate", return_value=None):
+            self.assertIsNotNone(self.expiry(self.stop(), [0, 100]))  # an ended BLOCKED alone is no wait
+
+    def test_a_pass_proposal_waiting_for_a_persons_answer_at_a_gate_never_runs_the_clock(self):
+        import dispatch_replacement
+        proposal = row("att-proposal", status="done", worker_type="owner", launch_started="1",
+                       note="completed-supervisor", failure_class="pass",
+                       workflow_completion="runtime-v1", launch_outcome="reaped-before-publish")
+        self.write(self.stuck(), proposal)
+        gate = {"gate": "decision-review", "status": "raised", "epoch": 1}
+        with mock.patch.object(dispatch_replacement, "owner_parked_gate",
+                               side_effect=lambda _jobs, aid, **_kw: gate if aid == "att-proposal" else None):
+            self.assertIsNone(self.expiry(self.stop(), [0, 100, 1000, 10000]))
+        with mock.patch.object(dispatch_replacement, "owner_parked_gate", return_value=None):
+            self.assertIsNotNone(self.expiry(self.stop(), [0, 100]))  # a proposal no gate holds is no wait
+
+    def test_a_start_waiting_for_its_slot_never_runs_the_clock_but_a_chain_successor_does_not_hold_it(self):
+        self.write(self.stuck(), row("att-unstarted", launch_started="0", launch_claimed="0"))
+        self.assertIsNone(self.expiry(self.stop(), [0, 100, 1000, 10000]))
+        self.write(self.stuck(), row("att-chain-2", launch_claimed="0", session_chain_id="ssc-1",
+                                     subsession_mode="serial", subsession_index="2"))
+        self.assertEqual(self.expiry(self.stop(), [0, 100]), (100, "watch-deadline:att-stuck"))
+
+    def test_failed_join_rounds_reach_the_same_budget(self):
+        self.write(self.stuck())
+        stop = self.stop()
+        join = mock.Mock(side_effect=ValueError("join-process-failed"))
+        def sleep(seconds):
+            self.now += seconds
+        with mock.patch.object(supervision.time, "sleep", side_effect=sleep), \
+             self.assertRaises(supervision.WaitExpired) as expired:
+            supervision.wait_for_batch(join=join, attempts={"att-stuck"}, jobs=self.jobs,
+                                       parent_attempt_id=ATT_OWNER, stop_check=stop, on_observer_error=stop)
+        self.assertEqual(str(expired.exception), "watch-deadline:att-stuck")
+        self.assertGreaterEqual(self.now, self.BUDGET)
+        self.assertEqual(join.call_count, 5)  # 30-second backoff rounds: 0, 30, 60, 90, 120
+
+    def test_final_settlement_ends_after_the_budget(self):
+        self.write(self.stuck())
+        def sleep(seconds):
+            self.now += 40
+        with mock.patch.object(supervision.time, "sleep", side_effect=sleep), \
+             self.assertRaises(supervision.WaitExpired):
+            supervision.wait_for_child_settlement(
+                jobs=self.jobs, attempts={"att-stuck"}, parent_attempt_id=ATT_OWNER,
+                join=lambda _monitored: {"state": "timeout"}, reconcile=lambda _monitored: None,
+                emit=lambda _event: None, stop=self.stop())
 
 if __name__ == "__main__":
     unittest.main()

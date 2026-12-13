@@ -11,7 +11,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools/memory/tests"), str(ROOT)]
-from tidy_isolation import isolated_env
+from tidy_isolation import _safe_path, isolated_env
 import session_tidy as st
 import session_tidy_clear as clear
 from tools.fleet.collectors import prompt_inputs
@@ -61,7 +61,21 @@ class PromptDisplayTests(unittest.TestCase):
         self.addCleanup(self.iso.cleanup)
         self.cwd = self.iso.root / "project"
         self.cwd.mkdir()
-        self.env = self.iso.patched_environ({"HEARTING_TIDY_TEST_ROOT": str(self.iso.root)})
+        # Registering a signal notifies in-process (human_wait_state.open_signal ->
+        # _notify_item -> shutil.which("herdr")). Keep that lookup on a fake at the
+        # front of PATH, never the real binary.
+        fake_bin = self.iso.root / "bin"
+        fake_bin.mkdir()
+        fake_herdr = fake_bin / "herdr"
+        fake_herdr.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + str(self.iso.root / "herdr.calls") + "'\n"
+            "case \" $* \" in *\" notification show \"*) "
+            "printf '%s\\n' '{\"result\":{\"shown\":true,\"type\":\"notification_show\"}}';; "
+            "*) printf '%s\\n' '{}';; esac\n", encoding="utf-8")
+        fake_herdr.chmod(0o755)
+        self.env = self.iso.patched_environ({
+            "HEARTING_TIDY_TEST_ROOT": str(self.iso.root),
+            "PATH": str(fake_bin) + os.pathsep + _safe_path(os.environ.get("PATH", ""))})
         self.env.__enter__()
         self.addCleanup(self.env.__exit__, None, None, None)
         self.helper = mock.patch.object(clear, "_start_helper")

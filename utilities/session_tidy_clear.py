@@ -123,12 +123,20 @@ NO_CARD_REASONS = frozenset({"card-taken", "idle-card-not-accepted"})
 CONTINUE_QUIET = frozenset({"new-input", "draft", "card-changed", "handed-off", "no-card", "superseded", "off",
                             "card-taken"})
 # Idle skips that spend no request and leave the user-work interval open: an open registered route,
-# or the person's own screen at the due time (writing in the input box, an open question or
-# selection form). The session's next turn end books again; the person chose this for those two
-# screen reasons on 11-20 ("다시 예약한다"). Every send still passes the same checks, so the draft
-# and the question stay as they are. A box that cannot be read and the shell's own screens keep
-# the earlier rule.
-IDLE_REBOOK_REASONS = frozenset({"route-active", "route-observation-unavailable", "draft", "form-open"})
+# the person's own screen at the due time (writing in the input box, an open question or
+# selection form), a box or screen that could not be read at that look, the shell's own editor
+# screens, and a session that stayed busy through the whole window. The session's next turn end
+# books again (the person chose the screen reasons on 11-20, "다시 예약한다"; DESIGN-TIDY-RETRY-
+# REASONS-1213 widened the unreadable/busy ones the same way). Every send still passes the same
+# checks, so the draft and the question stay as they are. A screen too large to read and the
+# person's own pane states (copy mode, synchronized panes, input off) keep the earlier rule.
+IDLE_REBOOK_REASONS = frozenset({"route-active", "route-observation-unavailable", "draft", "form-open",
+                                 "draft-unknown", "shell-editor-open", "screen-unknown",
+                                 "shell-no-answer"})
+
+
+def _idle_rebookable(reason):
+    return reason in IDLE_REBOOK_REASONS or str(reason or "").startswith("not-idle-")
 
 
 # ---------------------------------------------------------------------------
@@ -736,7 +744,7 @@ def observe_idle_event(harness: str, sid: str, cwd: str, *, event_id: str, provi
                 if (existing and existing.get("origin") == "idle"
                         and existing.get("harness") == harness and existing.get("sid") == sid
                         and generation <= int((existing.get("idle") or {}).get("user_generation", 0))
-                        and existing.get("reason") not in IDLE_REBOOK_REASONS):
+                        and not _idle_rebookable(existing.get("reason"))):
                     return "booking=skipped reason=not-rearmed"
                 card = st.read_latest_card(seat)
                 card_generation = int(card.get("generation", 0) or 0) if card else 0
@@ -2366,10 +2374,18 @@ def _reason_text(reason: str, t) -> str:
         return REASON_TEXT.get(reason, reason)
 
 
-def _notice_text(outcome: str, reason: str, harness: str = "") -> str:
+def _seat_reason_text(reason: str, t, seat_kind: str = "") -> str:
+    """``_reason_text``, naming the seat when a native seat outside the Hearting shell
+    could not have its screen read (11-20 §5.2: that read is what fails there)."""
+    if reason == "screen-unknown" and seat_kind == "native":
+        return t("tidy.clear.screen_outside_shell")
+    return _reason_text(reason, t)
+
+
+def _notice_text(outcome: str, reason: str, harness: str = "", seat_kind: str = "") -> str:
     """The one result line when the booked /compact did not happen or was not confirmed."""
     t = st._ui_translator()
-    why = _reason_text(reason, t)
+    why = _seat_reason_text(reason, t, seat_kind)
     kept = "" if reason in NO_CARD_REASONS else t("tidy.clear.kept")
     if outcome == "unverified":
         return t("tidy.clear.unverified", kept=kept)
@@ -2388,13 +2404,26 @@ _IDLE_WAIT_TEXT = {
     "shell-screen-large": "화면이 너무 커서 입력창을 읽지 못했습니다",
     "expired": "보낼 수 있는 때가 예약 시간 안에 오지 않았습니다",
 }
-# Not-sent reasons the person caused (typing, a new card): no line for these.
-_IDLE_QUIET = frozenset({"new-input", "draft", "card-changed", "superseded", "off"})
+# Skips the person caused (typing, a new card) or that another compaction made unnecessary
+# (the hook's cancel of that same compaction is silent too): no line for these.
+_IDLE_QUIET = frozenset({"new-input", "draft", "card-changed", "superseded", "off",
+                         "compacted", "below-threshold"})
 
 
-def _idle_notice_text(req: dict, reason: str) -> str:
-    """Skipped, cancelled and unconfirmed idle work is silent."""
-    return ""
+def _idle_notice_text(req: dict, outcome: str, reason: str) -> str:
+    """The one plain line an idle booking leaves when it ends without a compaction
+    (11-30): none for a cancel or a quiet reason, the reason for any other skip."""
+    if outcome == "cancelled" or reason in _IDLE_QUIET:
+        return ""
+    t = st._ui_translator()
+    if outcome != "skipped":
+        return t("tidy.clear.idle_sent_unverified")
+    kind = str((req.get("seat") or {}).get("kind") or "")
+    why = t("tidy.idle_wait.not_idle") if reason.startswith("not-idle-") else ""
+    if not why and not (reason == "screen-unknown" and kind == "native"):
+        with contextlib.suppress(KeyError):
+            why = t("tidy.idle_wait." + reason)
+    return t("tidy.clear.idle_not_sent", why=why or _seat_reason_text(reason, t, kind))
 
 
 def _continue_notice_text(outcome: str, reason: str, prompt_text: str = CONTINUE_TEXT) -> str:
@@ -2472,16 +2501,23 @@ def _finish(seat_key: str, nonce: str, outcome: str, reason: str = "", *, observ
                             author_harness=req["harness"], author_sid=req["sid"],
                             notice_id="idle:" + nonce)
             _wake_peer_inputs(req)
+        else:
+            # The same human-only idle line; its own id, so a later compaction's line still shows.
+            with contextlib.suppress(BaseException):
+                notice = _idle_notice_text(req, outcome, reason)
+                if notice:
+                    st.write_notice(_booked_seat(req, seat_key), notice,
+                                    author_harness=req["harness"], author_sid=req["sid"],
+                                    notice_id=f"idle:{nonce}:{outcome}")
         return True
     if outcome not in ("cleared", "cancelled") and not (reason == "target-changed" and req.get("observed")):
         # (A person who cleared the window themselves already has the card in the new session.)
         with contextlib.suppress(BaseException):
-            if req.get("origin") == "idle":
-                notice = _idle_notice_text(req, reason)
-            elif req.get("origin") == "compact":
+            if req.get("origin") == "compact":
                 notice = st._ui_translator()("tidy.clear.auto_unverified")
             else:
-                notice = _notice_text(outcome, reason, str(req.get("harness") or ""))
+                notice = _notice_text(outcome, reason, str(req.get("harness") or ""),
+                                      str((req.get("seat") or {}).get("kind") or ""))
             if notice:
                 st.write_notice(_booked_seat(req, seat_key), notice,
                                 author_harness=str(req.get("harness") or ""), author_sid=str(req.get("sid") or ""))

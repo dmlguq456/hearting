@@ -46,6 +46,7 @@ import threading
 
 import contextlib
 import copy
+import datetime
 from dataclasses import dataclass, replace
 import hashlib
 import importlib.util
@@ -1136,8 +1137,120 @@ def _role_actor(relation: dict, harness: str, sid: str) -> bool:
                for field in ("origin", "holder"))
 
 
+def _release_selection(candidates, harness: str, sid: str):
+    """The one relation a release by ``(harness, sid)`` can mean, or None.
+
+    One rule shared by recording a release and by folding release rows back:
+    a uniquely held relation (holder is the actor) wins; otherwise a sole
+    actor candidate that is a confirmed multi-hop successor of the actor
+    (lineage of at least two edges starting at the actor). A direct
+    successor the actor merely originated is not selectable: binding it
+    would release the successor's role, and a resumed actor's own held role
+    beside it is the marker relation this rule must not lose.
+    """
+    actor = {"harness": harness, "sid": sid}
+    held = [relation for relation in candidates if relation.get("holder") == actor]
+    if len(held) == 1:
+        return held[0]
+    if not held and len(candidates) == 1:
+        candidate = candidates[0]
+        lineage = candidate.get("lineage") or []
+        # A confirmed multi-hop successor: a continuous chain from the actor
+        # to the candidate's holder, every edge carrying its snapshot.
+        if (len(lineage) >= 2 and candidate.get("origin") == actor
+                and (candidate.get("holder") or {}).get("harness") == harness):
+            sid_now, continuous = sid, True
+            for edge in lineage:
+                if (not isinstance(edge, dict) or edge.get("from") != sid_now
+                        or not edge.get("to") or not edge.get("snapshot_id")):
+                    continuous = False
+                    break
+                sid_now = edge["to"]
+            if continuous and sid_now == (candidate.get("holder") or {}).get("sid"):
+                return candidate
+    return None
+
+
+def _entry_epoch(value) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.isdigit():
+        return float(value)
+    try:
+        return datetime.datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _target_key(target) -> Optional[str]:
+    if not isinstance(target, dict):
+        return None
+    return target.get("session_id") or target.get("name") or None
+
+
+def _trim_handed_targets(states: dict, relation_times: dict, source=None) -> dict:
+    """Drop handed-over targets a rewritten origin marker merely carried over.
+
+    A marker rewritten by its handed-over origin (a resumed old ID granted
+    again) carries a new digest, so the successor relation no longer
+    supersedes it wholesale and the handed targets resurrect as a ghost
+    relation. An entry merely carried over (not newer than the handover)
+    stays handed; an entry written after the handover — the origin
+    explicitly supervising that target again — is kept. `source` defaults
+    to `states` itself; release matching passes the whole canonical ledger
+    because the successor relation lives under the old generation while the
+    rewritten marker lives under the new one."""
+    # Keyed by origin identity and target only — never seat_key: a grant in
+    # another window rewrites the marker's seat_key to that window, and the
+    # trim must still find the handover. The handed time is the LAST time
+    # the origin handed this target over (`max`): with several handovers in
+    # one generation only the final successor's relation survives
+    # `_current_roles`, and every fold must agree with that one time.
+    handed: dict = {}
+    for identity, relation in (source or states).items():
+        lineage = relation.get("lineage") or []
+        if not lineage:
+            continue
+        origin = relation.get("origin") or {}
+        first = lineage[0] if isinstance(lineage[0], dict) else {}
+        when = relation_times.get(identity)
+        if when is None or first.get("from") != origin.get("sid"):
+            continue
+        for target in relation.get("targets") or ():
+            target_key = _target_key(target)
+            if target_key:
+                key = (origin.get("harness"), origin.get("sid"), target_key)
+                handed[key] = max(when, handed.get(key, when))
+    if not handed:
+        return states
+    trimmed = {}
+    for identity, relation in states.items():
+        if relation.get("lineage"):
+            trimmed[identity] = relation
+            continue
+        holder = relation.get("holder") or {}
+        kept = []
+        for target in relation.get("targets") or ():
+            target_key = _target_key(target)
+            when = handed.get((holder.get("harness"), holder.get("sid"),
+                               target_key)) if target_key else None
+            entry_ts = _entry_epoch(target.get("ts")) if when is not None else None
+            # Second-resolution comparison on both sides (entry stamps are
+            # whole seconds, ledger rows carry fractional seconds); an
+            # unparsable stamp on a handed target reads as carried over.
+            if when is None or (entry_ts is not None and int(entry_ts) > int(when)):
+                kept.append(target)
+        trimmed[identity] = (relation if len(kept) == len(relation.get("targets") or ())
+                             else {**relation, "targets": kept})
+    return trimmed
+
+
 def _role_states(seat_key: Optional[str] = None, *, rows=None, marker_relations=()) -> tuple[dict, set]:
     states, released = {}, set()
+    relation_times: dict = {}
     canonical = {}
     for relation in marker_relations:
         identity = (_role_identity(relation), "marker")
@@ -1158,22 +1271,68 @@ def _role_states(seat_key: Optional[str] = None, *, rows=None, marker_relations=
                               sort_keys=True, separators=(",", ":"))
             identity = (_role_identity(item), edge)
             states[identity] = item
+            row_ts = row.get("ts")
+            if isinstance(row_ts, (int, float)) and not isinstance(row_ts, bool):
+                relation_times[identity] = min(row_ts, relation_times.get(identity, row_ts))
             if key == item["seat_key"]:
                 canonical.setdefault(key, {})[identity] = item
         if (row.get("event") == "steward-release" and row.get("generation")
                 and row.get("seat_key", key) == key):
-            # Old release rows have no full payload. Bind them to the unique
-            # actor-compatible relation at this point in their canonical ledger.
+            # A release row written with the matched role identity binds
+            # exactly that relation, wherever it lives in the ledger (marker
+            # included); if it is nowhere to be found, nothing binds. Rows
+            # without the payload keep the selection rule below.
+            payload_identity = row.get("role_identity") if isinstance(row.get("role_identity"), str) else ""
+            if payload_identity:
+                whole = {identity: relation for identity, relation in canonical.get(key, {}).items()
+                         if str(relation.get("generation")) == str(row["generation"])}
+                # The payload was written from the resolved (handed-trimmed)
+                # relation, so match it against both the ledger relation and
+                # its trimmed form; older rows carry the untrimmed identity.
+                # Both sides go through `_current_roles` first, exactly as
+                # the record-time resolved projection did, so the trim keeps
+                # the same handed time whichever ledger shape is folded.
+                trimmed_whole = _trim_handed_targets(
+                    _current_roles(whole), relation_times,
+                    source=_current_roles(canonical.get(key, {})))
+                released.update(identity for identity, relation in whole.items()
+                                if _role_actor(relation, row.get("harness"), row.get("sid"))
+                                and payload_identity in (
+                                    _role_identity(relation),
+                                    _role_identity(trimmed_whole[identity])
+                                    if identity in trimmed_whole else ""))
+                continue
+            # Old release rows have no full payload. Bind them with the same
+            # selection rule record_steward_release writes by.
             history = {identity: relation for identity, relation in canonical.get(key, {}).items()
                        if identity[1] != "marker"
                        and str(relation.get("generation")) == str(row["generation"])}
             basis = history or {identity: relation for identity, relation in canonical.get(key, {}).items()
                                 if str(relation.get("generation")) == str(row["generation"])}
-            candidates = {identity: relation for identity, relation in _current_roles(basis).items()
+            candidates = {identity: relation
+                          for identity, relation in _current_roles(basis).items()
                           if _role_actor(relation, row.get("harness"), row.get("sid"))}
-            if len(candidates) == 1:
-                released.update(candidates)
-    return _current_roles(states), released
+            selected = _release_selection(list(candidates.values()), row.get("harness"), row.get("sid"))
+            if selected is not None:
+                released.update(identity for identity, relation in candidates.items()
+                                if relation is selected)
+            elif history:
+                # The held role may live only on its marker, which the history
+                # basis excludes; bind it when it is the unique held candidate
+                # there (its marker may already be gone, then nothing binds
+                # and the predecessor stays open for its holder).
+                whole = {identity: relation for identity, relation in canonical.get(key, {}).items()
+                         if str(relation.get("generation")) == str(row["generation"])}
+                whole_candidates = {identity: relation
+                                    for identity, relation in _current_roles(whole).items()
+                                    if _role_actor(relation, row.get("harness"), row.get("sid"))}
+                selected_whole = _release_selection(list(whole_candidates.values()),
+                                                    row.get("harness"), row.get("sid"))
+                if selected_whole is not None and selected_whole.get("holder") == {
+                        "harness": row.get("harness"), "sid": row.get("sid")}:
+                    released.update(identity for identity, relation in whole_candidates.items()
+                                    if relation is selected_whole)
+    return _trim_handed_targets(_current_roles(states), relation_times), released
 
 
 def steward_marker_generation(marker: dict) -> str:
@@ -1199,11 +1358,13 @@ def _marker_relation(harness: str, sid: str, marker: dict, evidence: list[dict],
 
 
 def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str] = None, *,
-                                seat_key: Optional[str] = None, include_released: bool = False) -> list[dict]:
+                                seat_key: Optional[str] = None, include_released: bool = False,
+                                strict: bool = False) -> list[dict]:
     """Resolve valid original role evidence to its confirmed current same-seat holder.
 
     This is a read-only projection. It never creates or copies a marker. Ordinary
     handover rows and session aliases are not role evidence.
+    (``strict``: a failed read raises instead of reading as an empty ledger.)
     """
     try:
         pm = _peer_message()
@@ -1249,6 +1410,8 @@ def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str]
             marker_relations.append(relation)
         states, releases = _role_states(rows=rows, marker_relations=marker_relations)
     except Exception:  # noqa: BLE001 - unknown authority is never a new role
+        if strict:
+            raise
         return []
     out = []
     for identity, saved in sorted(states.items()):
@@ -1398,7 +1561,10 @@ def resolved_watch_references(harness: Optional[str] = None, sid: Optional[str] 
         except OSError:
             continue
         for path in paths:
-            if path.name.endswith((".receipt.json", ".ack.json", ".observation.json")) or path.is_symlink():
+            # A dotfile here is an atomic-write temp (`.tmp-*.json`, an observation or receipt in
+            # flight): its partial identity must never seed this watch's reference ahead of its arm
+            # (`_watch_entries` skips dotfiles the same way, or the two listings disagree).
+            if path.name.startswith(".") or path.name.endswith((".receipt.json", ".ack.json", ".observation.json")) or path.is_symlink():
                 continue
             arm = _st().read_json(path)
             if not isinstance(arm, dict) or not arm.get("watch_id"):
@@ -1783,13 +1949,24 @@ def record_steward_release(seat, harness: str, sid: str, generation: str, now=No
         return False
     current = [row for row in resolved_steward_relations(seat_key=seat.key, include_released=True)
                if str(row.get("generation")) == str(generation) and _role_actor(row, harness, sid)]
+    selected = _release_selection(current, harness, sid)
     if relation is not None:
-        if (len(current) != 1 or not (
-                _role_identity(current[0]) == _role_identity(relation)
-                or _role_follows(relation, current[0]))):
+        matched = [row for row in current
+                   if _role_identity(row) == _role_identity(relation)
+                   or _role_follows(relation, row)]
+        # Write the row only when the relation this call matched is the very
+        # relation the shared selection rule picks; otherwise the fold would
+        # bind a different role (or none) while answering True.
+        if len(matched) != 1 or selected is None or _role_identity(selected) != _role_identity(matched[0]):
             return False
-    elif len(current) > 1:
-        return False
+        current = matched
+    elif selected is None:
+        if current:
+            return False
+        # No candidate at all: the legacy bare-row check below may still
+        # prove an already-recorded physical-only release.
+    else:
+        current = [selected]
     if current and current[0].get("released"):
         return True
     # Preserve the legacy physical-only writer. A bare old release is not
@@ -1806,6 +1983,9 @@ def record_steward_release(seat, harness: str, sid: str, generation: str, now=No
         "ts": _st().now_epoch() if now is None else now,
         "harness": harness, "sid": sid, "event": "steward-release",
         "seat_key": seat.key, "generation": generation,
+        # The relation this release matched, so the fold binds exactly it
+        # (readers that do not know the field ignore it).
+        **({"role_identity": _role_identity(current[0])} if current else {}),
     })
     return True
 
@@ -2550,6 +2730,42 @@ def _route_open(jobs, meta: dict) -> bool:
         return False
 
 
+def _route_closed(jobs, meta: dict) -> bool:
+    """Whether this row's exact route is proven closed by its outcome sidecar.
+    Unlike _route_open, an unreadable/mismatched file proves nothing, so an
+    open row keeps its display unless closure is verified; an owner follows
+    its verified lifecycle past a closed anchor generation."""
+    route, digest, _ = route_identity(meta)
+    filename = meta.get("owner_route_file") or meta.get("route_file")
+    if not filename:
+        return False
+
+    def verified_outcome(name, rid, dig) -> bool:
+        try:
+            path = Path(name)
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return (isinstance(value, dict) and value.get("route_id") == rid
+                    and value.get("route_hash") == dig
+                    and os.path.lexists(path.with_suffix(".outcome.json")))
+        except Exception:  # noqa: BLE001 - unproven closure
+            return False
+
+    if not verified_outcome(filename, route, digest):
+        return False
+    if meta.get("worker_type") == "owner" and meta.get("owner_route_file"):
+        try:
+            from owner_route_binding import resolve_owner_route_lifecycle
+            binding, status = resolve_owner_route_lifecycle(
+                jobs, owner_attempt_id=meta["attempt_id"])
+        except Exception:  # noqa: BLE001 - the verified anchor closure stands
+            binding, status = None, ""
+        if binding is not None and binding.route_file != filename and status in {
+                "owner-route-launch-binding", "owner-route-post-launch-attachment",
+                "owner-route-advance-current"}:
+            return verified_outcome(binding.route_file, binding.route_id, binding.route_hash)
+    return True
+
+
 def _logical_key(binding: dict) -> tuple:
     """The stable logical-job key shared by all attempt and parent bindings."""
     return (_jobs_key(binding.get("jobs") or ""), str(binding.get("route") or ""),
@@ -3240,9 +3456,11 @@ def resume_line(seat, harness: str, sid: str) -> str:
                     continue
                 # A finished attempt is shown only while its notice is owed and its route is
                 # still open: a closed route has nothing to resume, whatever record lingers.
+                # An open attempt is dropped likewise once its route is proven closed.
                 # An unreadable lineage (unknown) is not shown as this session's work yet.
                 if owns(meta, sid, jobs) is not True or (status == "done" and not (
-                        _delivery_open(jobs, meta) and _route_open(jobs, meta))):
+                        _delivery_open(jobs, meta) and _route_open(jobs, meta))) \
+                        or (status in OPEN_ROW_STATUSES and _route_closed(jobs, meta)):
                     continue
                 shown.setdefault((jobs, route_identity(meta)[0]), meta.get("route_file", ""))
         # The resume command differs only by its route, so it is written once per registry

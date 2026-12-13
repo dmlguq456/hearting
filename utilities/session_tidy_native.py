@@ -21,6 +21,7 @@ import time
 import unicodedata
 
 from pane_ownership import _caller_runtime, _process
+from process_row import same_start
 try:  # ends a detached child with the test that started it; no-op outside tests
     from detached_lifetime import bind as end_with_test
 except ImportError:  # a partial tree without it (e.g. a fixture release): no record
@@ -39,7 +40,7 @@ def live(target):
         if path.is_symlink() or path.stat().st_uid != os.getuid() or path.stat().st_size > 65536:
             return None
         record = json.loads(path.read_text())
-        if (record.get("pid") != pid or str(record.get("procStart")) != before[5]
+        if (record.get("pid") != pid or not same_start(str(record.get("procStart")), before[5])
                 or record.get("kind") != "bg" or record.get("jobId") != target["job"]
                 or not record.get("sessionId") or _process(pid) != before):
             return None

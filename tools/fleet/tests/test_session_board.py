@@ -336,9 +336,10 @@ class Notices(RealPrompt, Folder):
         for row in rows:
             self.assertTrue(row["text"].startswith(body + "\n\n(peer-from: claude "), row["text"])
             self.assertNotIn("판 시안", row["text"])        # an unchanged line is not told
-        # Each harness's own carrier: Claude idle and empty takes it at once, OpenCode with a draft holds it, Codex's thread queue.
+        # Each harness's own carrier: Claude idle and empty takes it at once, OpenCode waits for its plugin
+        # (no window status, screen or input), Codex's thread queue.
         self.assertEqual([asked[1] for asked in ends.asked if asked[0] == A], ["status", "inject"])
-        self.assertEqual([asked[1] for asked in ends.asked if asked[0] == B], ["status"])
+        self.assertEqual([asked[1] for asked in ends.asked if asked[0] == B], [])
         self.assertEqual(len(ends.queued), 1)
         self.assertEqual(list((self.root / ".runtime" / "board-copies").iterdir()), [])      # (the saved copy is gone)
         # A changed line is one whatever it reads: a rule `---` taken out alone, `-- …` taken out, `++ …` put in.

@@ -276,7 +276,13 @@ def watch(args: argparse.Namespace) -> int:
         )
         if group_is_residue and descendants.state == "populated":
             basis = residue_terminal_basis(fields, metadata)
-            if basis and time.monotonic() - drain_started >= args.residue_grace:
+            # The leader is already proven gone (this loop only runs after it
+            # ended): its tagged survivors are residue even before any
+            # terminal row/envelope exists, so the reap may proceed on that
+            # evidence alone. Sealing a residue receipt below still requires
+            # the original terminal basis.
+            leader_gone = process_start_ticks(args.pid) != args.pid_start
+            if (basis or leader_gone) and time.monotonic() - drain_started >= args.residue_grace:
                 from route_parent_close import reap_terminal_descendants
                 reap_terminal_descendants(args.jobs, fields)
                 group = process_group_observation(args.pgid)
@@ -287,6 +293,12 @@ def watch(args: argparse.Namespace) -> int:
                 group_live = {pid for pid, _start, state in group.members if state != "Z"}
                 # An unverifiable rescan is looked at again like the scan at the top of the loop, so the receipt follows.
                 if group.state == "unverifiable" or descendants.state != "populated" or not group_live <= tagged_pids:
+                    time.sleep(drain_interval)
+                    continue
+                if not basis:
+                    # Reaped on leader-gone evidence but survivors remain:
+                    # look again instead of sealing a residue receipt that
+                    # has no terminal basis.
                     time.sleep(drain_interval)
                     continue
                 members = list(descendants.members)

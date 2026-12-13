@@ -20,6 +20,8 @@ from types import SimpleNamespace
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "utilities"))
+sys.path.insert(0, str(PROJECT_ROOT / "tools"))
+from fixture_processes import unique_attempt_id  # noqa: E402
 import dispatch_contract as D
 import artifact_lifecycle as L
 import artifact_producer as P
@@ -395,7 +397,7 @@ class ReviewOutputWrapperBoundaryTest(unittest.TestCase):
             "PATH": os.environ.get("PATH", ""), "HOME": str(self.base / "home"),
             "AGENT_HOME": str(PROJECT_ROOT), "AGENT_ARTIFACT_ROOT": str(self.root),
             "AGENT_DISPATCH_JOBS": str(jobs), "AGENT_DISPATCH_CHILD": "1",
-            "AGENT_DISPATCH_ATTEMPT_ID": "att-parent-fixture",
+            "AGENT_DISPATCH_ATTEMPT_ID": unique_attempt_id("att-parent-fixture"),
             "OPENCODE_CONFIG_CONTENT": "{}", "XDG_STATE_HOME": str(self.base / "state"),
         }
         if with_cycle:

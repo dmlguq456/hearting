@@ -53,6 +53,19 @@ def git_branch_cells(width):
     return 32 if int(width) >= 60 else 20
 
 
+def _merged_flag(git):
+    """``💀merged · 이미 main에 들어감``: the word carries its meaning in one line (the
+    person's 11-16 "무슨 의미지?" and the 12-13 decision) — this folder's branch is
+    already in the default branch. The repo's own default-branch name stands when the
+    observation carries a usable one, `main` otherwise. Display words only; the
+    merged/branch_done judgement in `_git_words` below is unchanged."""
+    name = git.get("default_branch")
+    if not (isinstance(name, str) and name and len(name) <= 64
+            and all(char > " " and char != "\x7f" for char in name)):
+        name = "main"
+    return "💀merged · 이미 " + name + "에 들어감"
+
+
 def _git_words(values, *, branch_cells=32):
     """The Git observation's words: the branch (cut to ``branch_cells``), its warning, whether it
     is up to date (spec E9 rule 40 (c): ``✓`` when ahead and behind are both known to be 0, else
@@ -63,7 +76,7 @@ def _git_words(values, *, branch_cells=32):
     if git and git.get("repo") != 0:
         operation = git.get("operation")
         flag = "⚠️" + operation if operation in {"merge", "rebase", "cherry-pick"} else (
-            "💀merged" if operation == "none" and (git.get("merged") == 1 or git.get("branch_done") == 1) else "")
+            _merged_flag(git) if operation == "none" and (git.get("merged") == 1 or git.get("branch_done") == 1) else "")
         if operation is None or operation == "unknown":
             flag = "⚠️?"
         words["flag"] = flag
@@ -418,7 +431,7 @@ def claude_native_statusline(callback, environ):
     values = claude_fields(callback)
     sid = callback.get("session_id") or ""
     git = {}
-    for key in ("repo", "operation", "merged", "branch_done", "extra_worktrees", "ahead", "behind",
+    for key in ("repo", "operation", "merged", "branch_done", "default_branch", "extra_worktrees", "ahead", "behind",
                 "dirty", "observation", "observed_label"):
         raw = environ.get("git_" + key)
         git[key] = None if raw in (None, "unknown") else int(raw) if raw.isdigit() else raw
@@ -432,10 +445,10 @@ def claude_native_statusline(callback, environ):
     record = None
     pid = environ.get("HEARTING_STATUS_DISPLAY_PID", "")
     if pid.isdigit() and int(pid) > 1:
-        from .collectors.procscan import read_proc_start
+        from .collectors.procscan import read_proc_start, same_start
         before = read_proc_start(int(pid))
         record = session_registry.read("claude", int(pid))
-        if (not record or str(record.get("procStart")) != before or read_proc_start(int(pid)) != before):
+        if (not record or not same_start(str(record.get("procStart")), before) or read_proc_start(int(pid)) != before):
             record = None
     state = "unknown"
     if record and record.get("sessionId") == sid:
@@ -520,7 +533,7 @@ def _record_claude_rows(environ, sid, rows):
 
 
 _CLAUDE_DISPLAY_FIELDS=('S_SESSION_DISPLAY','git_repo','git_branch','git_operation','git_merged',
-    'git_branch_done','git_extra_worktrees','git_ahead','git_behind','git_dirty',
+    'git_branch_done','git_default_branch','git_extra_worktrees','git_ahead','git_behind','git_dirty',
     'git_observation','git_observed_label','git_jobs')
 
 

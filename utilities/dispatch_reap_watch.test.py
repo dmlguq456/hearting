@@ -229,19 +229,7 @@ class DispatchReapWatchTest(unittest.TestCase):
             base = Path(td)
             jobs = base / "jobs.log"
             attempt = unique_attempt_id("att-detached-reap-watch")
-            script = (
-                "import os,subprocess,sys,time\n"
-                "env=dict(os.environ,AGENT_DISPATCH_ATTEMPT_ID=sys.argv[1])\n"
-                "subprocess.Popen(['sleep','0.45'],env=env,start_new_session=True)\n"
-                "time.sleep(0.04)\n"
-            )
-            env = dict(os.environ, AGENT_DISPATCH_ATTEMPT_ID=attempt)
-            worker = subprocess.Popen(
-                [sys.executable, "-c", script, attempt],
-                env=env,
-                start_new_session=True,
-            )
-            identity = D.process_launch_identity(worker.pid)
+            identity = self._tagged_residue_worker(attempt, hold=True)
             metadata = ",".join(
                 f"{key}={value}"
                 for key, value in {
@@ -261,16 +249,17 @@ class DispatchReapWatchTest(unittest.TestCase):
                     str(WATCH),
                     "--jobs", str(jobs),
                     "--attempt-id", attempt,
-                    "--pid", str(worker.pid),
+                    "--pid", identity["pid"],
                     "--pid-start", identity["pid_start"],
                     "--pgid", identity["pgid"],
                     "--interval", "0.02",
                 ]
             )
-            worker.wait(timeout=5)
-            time.sleep(0.08)
+            self.addCleanup(lambda: watcher.poll() is None and (watcher.kill(), watcher.wait(5)))
+            time.sleep(0.3)
             self.assertIsNone(watcher.poll(), "watcher ignored escaped descendant")
-            self.assertEqual(watcher.wait(timeout=10), 0)
+            self._release_residue()
+            self.assertEqual(watcher.wait(timeout=60), 0)
             row = jobs.read_text(encoding="utf-8")
             self.assertIn("launch_outcome=governed-process-group-drained", row)
             self.assertIn(f"group_reap_proof={D.GROUP_REAP_PROOF}", row)
@@ -317,13 +306,17 @@ class DispatchReapWatchTest(unittest.TestCase):
             self.assertIn(f"group_reap_proof={D.GROUP_REAP_PROOF}", row)
             self.assertIn(f"attempt_descendant_proof={D.ATTEMPT_DESCENDANT_PROOF}", row)
 
-    def _tagged_residue_worker(self, attempt, residue_seconds="30", *, resource=False, ignore_term=False):
-        """Spawn a worker that leaves one tagged, re-setsid'd survivor behind."""
+    def _tagged_residue_worker(self, attempt, residue_seconds="30", *, resource=False, ignore_term=False, hold=False):
+        """Spawn a worker that leaves one tagged, re-setsid'd survivor behind.
+
+        ``hold=True`` makes the survivor a ``cat`` on the worker's stdin pipe: it
+        lives until the test calls ``_release_residue`` (or the test ends), with
+        no wall-clock assumption about how long the watcher takes to start."""
 
         script = (
             "import os,subprocess,sys,time\n"
             "env=dict(os.environ,AGENT_DISPATCH_ATTEMPT_ID=sys.argv[1])\n"
-            "subprocess.Popen(['sleep',sys.argv[2]],env=env,start_new_session=True)\n"
+            "subprocess.Popen(['cat'] if sys.argv[3]=='hold' else ['sleep',sys.argv[2]],env=env,start_new_session=True)\n"
             "time.sleep(0.04)\n"
         )
         if ignore_term:
@@ -333,13 +326,17 @@ class DispatchReapWatchTest(unittest.TestCase):
                       "assert p.stdout.readline()==b'ready\\n'\n"
                       "p.stdout.close()\n")
         worker = subprocess.Popen(
-            [sys.executable, "-c", script, attempt, residue_seconds],
+            [sys.executable, "-c", script, attempt, residue_seconds, "hold" if hold else "timed"],
             env=dict(os.environ, AGENT_DISPATCH_ATTEMPT_ID=attempt,
                      **({'HEARTING_RESOURCE_RUN_ID': 'preserved-training'} if resource else {})),
             start_new_session=True,
+            stdin=subprocess.PIPE if hold else None,
         )
         identity = D.process_launch_identity(worker.pid)
         worker.wait(timeout=5)
+        if hold:
+            self._residue_hold = worker.stdin
+            self.addCleanup(self._release_residue)
 
         def reap_residue():
             probe = D.attempt_tagged_descendants({"attempt_id": attempt, **identity})
@@ -351,6 +348,13 @@ class DispatchReapWatchTest(unittest.TestCase):
 
         self.addCleanup(reap_residue)
         return identity
+
+    def _release_residue(self):
+        """Close the pipe a ``hold=True`` survivor reads, letting it exit."""
+
+        hold = getattr(self, "_residue_hold", None)
+        if hold is not None and not hold.closed:
+            hold.close()
 
     def test_terminal_tagged_residue_is_reaped_and_cleanup_settles(self):
         """H7 (rt-8561efa2 / att-e72e08e0): a worker-spawned background process
@@ -510,6 +514,95 @@ class DispatchReapWatchTest(unittest.TestCase):
             self.assertEqual(D.attempt_tagged_descendants({'attempt_id': unique_attempt_id('att-unrelated-cleanup'), **other}).state, 'populated')
             self.assertEqual(self._row_metadata(jobs)['failure_class'], 'pass')
             self.assertEqual(self._row_metadata(jobs)['note'], 'completed-supervisor')
+
+    def test_pidless_never_launched_cleanup_reaps_tagged_residue_preserves_running_worker(self):
+        # SHELL rt-03e90752 / att-3a69: the pre-launch OpenCode inspection
+        # timed out, so the launcher closed the row never-launched with no
+        # pid recorded, while the probe's setsid `opencode serve --stdio`
+        # child (tagged with the attempt id, TERM-ignoring) survived. The
+        # terminal cleanup must drain that exact residue boundedly, and must
+        # not touch a different attempt's still-running worker.
+        with tempfile.TemporaryDirectory() as td:
+            jobs = Path(td) / 'jobs.log'
+            attempt = unique_attempt_id('att-pidless-probe-residue')
+            self._tagged_residue_worker(attempt, ignore_term=True)
+            running_attempt = unique_attempt_id('att-still-running')
+            running = subprocess.Popen(
+                ['sleep', '30'], start_new_session=True,
+                env=dict(os.environ, AGENT_DISPATCH_ATTEMPT_ID=running_attempt))
+            self.addCleanup(
+                lambda: (running.kill(), running.wait()) if running.poll() is None else None)
+            metadata = ','.join(f'{key}={value}' for key, value in {
+                'attempt_id': attempt, 'launch_claimed': '0',
+                'launch_outcome': 'never-launched',
+                'note': 'dead-opencode-runtime-inspection-failed',
+            }.items())
+            jobs.write_text(
+                f'2026-12-10T00:00:00Z\tdone\t/repo\t/wt\tworker\t{CURRENT},{metadata}\n')
+            before = jobs.read_bytes()
+            self.assertEqual(
+                D.resolve_attempt_cleanup(jobs, attempt)['reason'],
+                'attempt-descendant-live')
+            self.assertEqual(jobs.read_bytes(), before)
+            started = time.monotonic()
+            result = D.resolve_attempt_cleanup(jobs, attempt, apply=True)
+            self.assertLess(time.monotonic() - started, 8.0)
+            self.assertTrue(result['settled'], result)
+            self.assertEqual(
+                D.attempt_tagged_descendants(self._row_metadata(jobs)).state, 'empty')
+            self.assertIsNone(running.poll(), 'running worker was signalled')
+            self.assertEqual(
+                D.attempt_tagged_descendants({'attempt_id': running_attempt}).state,
+                'populated')
+            meta = self._row_metadata(jobs)
+            self.assertEqual(meta['note'], 'dead-opencode-runtime-inspection-failed')
+            self.assertEqual(meta['launch_claimed'], '0')
+            self.assertNotIn('pid', meta)
+
+    def test_leader_gone_open_row_reaps_tagged_setsid_survivor(self):
+        # The leader process is gone (its helper already exited) and the row is
+        # still open with no terminal envelope: the tagged setsid survivor is
+        # residue of a dead writer, so the reap must collect it instead of
+        # waiting forever for a terminal basis that will never arrive.
+        import route_parent_close as CLOSE
+        with tempfile.TemporaryDirectory() as td:
+            jobs = Path(td) / 'jobs.log'
+            attempt = unique_attempt_id('att-leader-gone-residue')
+            identity = self._tagged_residue_worker(attempt, ignore_term=True)
+            self.assertEqual(
+                D.attempt_tagged_descendants({'attempt_id': attempt, **identity}).state,
+                'populated')
+            metadata = ','.join(f'{key}={value}' for key, value in {
+                **identity, 'attempt_id': attempt, 'launch_lifecycle': 'detached',
+                'pid_scope': 'namespace-local',
+            }.items())
+            fields = ['2026-10-09T00:00:00Z', 'running', '/repo', '/wt', 'worker',
+                      f'{CURRENT},{metadata}']
+            jobs.write_text('\t'.join(fields) + '\n')
+            CLOSE.reap_terminal_descendants(jobs, fields)
+            self.assertEqual(
+                D.attempt_tagged_descendants({'attempt_id': attempt, **identity}).state,
+                'empty')
+
+    def test_pidless_cleanup_preserves_resource_tagged_residue_unsettled(self):
+        # The pid-less branch keeps the resource policy: a survivor carrying
+        # a resource-run tag is not agent residue, so cleanup stays unsettled
+        # and nothing is signalled.
+        with tempfile.TemporaryDirectory() as td:
+            jobs = Path(td) / 'jobs.log'
+            attempt = unique_attempt_id('att-pidless-resource-residue')
+            self._tagged_residue_worker(attempt, resource=True)
+            metadata = ','.join(f'{key}={value}' for key, value in {
+                'attempt_id': attempt, 'launch_claimed': '0',
+                'launch_outcome': 'never-launched',
+                'note': 'dead-opencode-runtime-inspection-failed',
+            }.items())
+            jobs.write_text(
+                f'2026-12-10T00:00:00Z\tdone\t/repo\t/wt\tworker\t{CURRENT},{metadata}\n')
+            result = D.resolve_attempt_cleanup(jobs, attempt, apply=True)
+            self.assertFalse(result['settled'], result)
+            self.assertEqual(
+                D.attempt_tagged_descendants({'attempt_id': attempt}).state, 'populated')
 
     def test_terminal_cleanup_never_signals_live_leader_or_foreign_namespace(self):
         from unittest import mock
@@ -676,7 +769,7 @@ class DispatchReapWatchTest(unittest.TestCase):
             base = Path(td)
             jobs = base / "jobs.log"
             attempt = unique_attempt_id("att-tagged-residue-open")
-            identity = self._tagged_residue_worker(attempt, residue_seconds="1.2")
+            identity = self._tagged_residue_worker(attempt, hold=True)
             metadata = ",".join(
                 f"{key}={value}"
                 for key, value in {
@@ -703,11 +796,15 @@ class DispatchReapWatchTest(unittest.TestCase):
                     "--residue-grace", "0.1",
                 ]
             )
+            self.addCleanup(lambda: watcher.poll() is None and (watcher.kill(), watcher.wait(5)))
+            # The survivor stays alive until released below, so this holds on any
+            # runner speed: a watcher that exits now has given up on a live tag.
             time.sleep(0.6)
             self.assertIsNone(
                 watcher.poll(), "open row without terminal evidence must keep waiting"
             )
-            self.assertEqual(watcher.wait(timeout=10), 0)
+            self._release_residue()
+            self.assertEqual(watcher.wait(timeout=60), 0)
             row = jobs.read_text(encoding="utf-8")
             self.assertIn(f"attempt_descendant_proof={D.ATTEMPT_DESCENDANT_PROOF}", row)
             self.assertNotIn("attempt_descendant_residue=", row)

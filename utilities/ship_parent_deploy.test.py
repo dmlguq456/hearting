@@ -850,7 +850,7 @@ class ExactSelfDispositionAdmissionTest(unittest.TestCase):
         origin.write_bytes(before)
         lines=f.jobs.read_text().splitlines()
         for i,line in enumerate(lines):
-            if f.d.parse_registry_metadata(line.split("\t")[5]).get("attempt_id")=="att-review-self":
+            if f.d.parse_registry_metadata(line.split("\t")[5]).get("attempt_id")==f.f.review_attempt_id:
                 lines[i]+=",failure_class=fail"
         f.jobs.write_text("\n".join(lines)+"\n")
         with self.assertRaisesRegex(ValueError,"reviews-pending"):

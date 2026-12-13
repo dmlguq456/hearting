@@ -138,6 +138,29 @@ class QueueDeliveryTest(unittest.TestCase):
                          separators=(",", ":"), ensure_ascii=False) + "\nfollow up\n" +
                          recipient.receipt_marker(record, THREAD))
 
+    def test_native_completion_bodies_accepts_every_match_variant(self):
+        # The match variants grow whenever a shipped wording changes; every one of them (current
+        # first) must stay a candidate body instead of failing an exact-count unpack.
+        import dispatch_pending_delivery as pending
+
+        record = {
+            "delivery_id": "delivery-variants-test", "recipient_kind": "codex-native-queue",
+            "recipient_digest": pending.recipient_digest(THREAD), "attempt_ids": ["att-one"],
+            "receipt": {"kind": "completion", "children": []}, "receipt_digest": "0" * 64,
+            "row_revisions": {}, "session_generation": "", "session_generation_supported": "0",
+        }
+        record["receipt_digest"] = pending._canonical_receipt_digest(record["receipt"])
+        followups = ("current follow-up", "legacy follow-up", "unanswered follow-up",
+                     "Provider failure for att-one was cyberPolicy.\n"
+                     "Retrying with the same harness and model is likely to return the same refusal.")
+        bodies = QUEUE.native_completion_bodies(THREAD, [record], record["receipt"], followups)
+        for followup in followups:
+            self.assertIn(QUEUE.native_completion_body(THREAD, [record], record["receipt"], followup),
+                          bodies)
+        self.assertEqual(bodies[0],
+                         QUEUE.native_completion_body(THREAD, [record], record["receipt"], followups[0]))
+        self.assertEqual(QUEUE.native_completion_bodies(THREAD, [record], record["receipt"], ()), [])
+
     def test_producer_variants_match_pre_refactor_byte_formulas(self):
         import dispatch_pending_delivery as pending
         import dispatch_recipient_receipt as recipient

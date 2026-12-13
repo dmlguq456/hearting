@@ -17,6 +17,10 @@ surface; it never answers on the person's behalf.
 ``hearting run questions close ID`` withdraws one of this session's own questions: only that
 id closes, every other question and draft stays.
 
+``hearting run questions ask TEXT --choice A --choice B --multi`` lets several be chosen
+(12-11): ``answer ID --choice 1 --choice 3`` sends them, as the panel's popup and Fleet do,
+and so do several numbers typed in the session ("1,3", "1 3").
+
 ``hearting run questions answer ID ...`` sends the person's chosen answer through the
 same selected-request path Fleet uses (``human_wait_state.submit_selected_response``):
 S2 releases the route gate, S3 continues the blocked owner with a correction, S1 Codex
@@ -40,6 +44,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import human_wait_state as HWS  # noqa: E402
 
 _CACHE_WAIT_SECONDS = 15.0
+# The values of a sent answer its panel line shows: every one a several-choice answer can hold
+# (eight choices and a note, 12-11; four before).
+SENT_SHOWN = 9
 _DELIVERED = {"applied", "received", "submitted"}
 _KIND_LABEL = {"S1": "native question", "S2": "human gate", "S3": "blocked owner",
                "S4": "marked question"}
@@ -89,12 +96,30 @@ def _registered(envelope):
         envelope.get("native_ref") or {}).get("transport") == "hearting-message-answer"
 
 
+def _recommended(value, count):
+    """A question's recommended choice index (0-based) or None; a several-choice question's several, a
+    list (12-11). Anything out of range is no recommendation."""
+    if type(value) is int:
+        return value if 0 <= value < count else None
+    if (isinstance(value, list) and value and len(set(value)) == len(value)
+            and all(type(at) is int and 0 <= at < count for at in value)):
+        return list(value)
+    return None
+
+
+def recommended_at(question, index):
+    """Whether choice ``index`` (0-based) is recommended: the one, or one of a several-choice question's."""
+    value = question.get("recommended") if isinstance(question, dict) else None
+    return value == index if type(value) is int else isinstance(value, list) and index in value
+
+
 def questions_of(envelope):
     """``[{id, question, choices, recommended}]`` from one selected request envelope.
 
     A registered question (``questions ask``) takes words beside its choices, as ``[value, text]`` or text
     alone (11-22): a native form keeps the schema's own ``is_other``. A question whose choices say
-    something under their names also has ``descriptions`` (one per choice, ``""`` for none)."""
+    something under their names also has ``descriptions`` (one per choice, ``""`` for none). One where
+    several may be chosen (12-11) has ``multi: true`` and may recommend several (``recommended`` a list)."""
     registered = _registered(envelope)
     detail = envelope.get("detail") if isinstance(envelope, dict) else None
     listed = detail.get("questions") if isinstance(detail, dict) else None
@@ -105,16 +130,19 @@ def questions_of(envelope):
                 continue
             choices = question.get("choices") if isinstance(question.get("choices"), list) else []
             recommended = question.get("recommended")
+            several = registered and question.get("multi") is True and bool(choices)
             row = {"id": str(question["id"]), "question": str(question.get("question") or ""),
                    "choices": choices,
-                   "recommended": recommended if type(recommended) is int
-                   and 0 <= recommended < len(choices) else None,
+                   "recommended": _recommended(recommended, len(choices)) if several else
+                   recommended if type(recommended) is int and 0 <= recommended < len(choices) else None,
                    "free_text": bool(question.get("is_other", registered or not choices)) and not (
                        choices and (envelope.get("native_ref") or {}).get("transport") == "opencode-http-v2"
                        and question.get("field_type") != "multiselect"),
                    "secret": bool(question.get("is_secret"))}
             # 11-27 (design 가): each choice's words under its name, for the board to draw; only where one
             # has any, so a question without them reads exactly as before. Never part of an answer.
+            if several:
+                row["multi"] = True
             described = HWS.choice_descriptions(question)
             if any(described):
                 row["descriptions"] = described
@@ -189,7 +217,7 @@ def describe(item, *, now, detail=True, read_selected=None):
                   ["•••" if qid in secret else str(value)
                    for qid, listed in (sent["answers"] if isinstance(sent.get("answers"), dict) else {}).items()
                    if isinstance(listed, list)
-                   for value in listed][:4])
+                   for value in listed][:SENT_SHOWN])
         row["sent"] = [value[:200] for value in values]
     return row
 
@@ -239,9 +267,11 @@ def render(board, rows, folded):
             continuation = " " * len(prefix)
             lines.extend(continuation + line for line in body_lines[1:])
             described = question.get("descriptions") or ()
+            if question.get("multi"):
+                lines.append(continuation + "(several may be chosen)")
             for number, choice in enumerate(question["choices"], 1):
                 mark = ("  (" + recommended_label + ")"
-                        if question["recommended"] == number - 1 else "")
+                        if recommended_at(question, number - 1) else "")
                 lines.append("      %d) %s%s" % (number, _choice_label(choice), mark))
                 # The choice's words, under its name as the board draws them (a relay keeps them).
                 if number <= len(described) and described[number - 1]:
@@ -252,6 +282,8 @@ def render(board, rows, folded):
                 how = "--decision approve|reject|defer"
             elif len(listed) > 1:
                 how = "--choice N per question"
+            elif listed and listed[0].get("multi") and not listed[0].get("secret"):
+                how = "--choice N [--choice N ...] | --text-file FILE"
             elif listed and listed[0]["choices"] and not listed[0].get("secret"):
                 how = "--choice N | --text-file FILE"
             else:
@@ -347,8 +379,18 @@ def build_response(envelope, *, choices=(), text=None, decision=None, answers=No
         return {"answers": {questions[0]["id"]: [text]}}, None
     if not choices:
         return None, "give --choice, --text, --text-file or --answers-file"
+    if len(questions) == 1 and questions[0].get("multi") and len(choices) > 1:
+        # Several of one question's choices (12-11): each once, sent in the question's order.
+        question = questions[0]
+        for number in choices:
+            if not 1 <= number <= len(question["choices"]):
+                return None, "choice %d is outside 1..%d for %s" % (
+                    number, len(question["choices"]), question["id"])
+        return {"answers": {question["id"]: [_choice_value(question["choices"][number - 1])
+                                             for number in sorted(set(choices))]}}, None
     if len(choices) != len(questions):
-        return None, "give one --choice per question (%d)" % len(questions)
+        return None, "give one --choice per question (%d)" % len(questions) + (
+            "; several only for a question where several may be chosen" if len(questions) == 1 else "")
     out = {}
     for question, number in zip(questions, choices):
         if not 1 <= number <= len(question["choices"]):
@@ -507,10 +549,13 @@ def _ask(args):
         from fleet.process_identity import current_launch_context
         launch = current_launch_context(harness, sid)
         incarnation = ({key: launch[key] for key in ("pid", "proc_start")} if launch else None)
+        recommended = [number - 1 for number in args.recommend or ()]
+        if len(recommended) > 1 and not args.multi:
+            raise ValueError("give one --recommend; several only with --multi")
         value = HWS.register_message(harness, sid, seat, text,
             sequence=tidy.read_prompt_seq(seat), choices=args.choice or (),
-            recommended=args.recommend - 1 if args.recommend is not None else None,
-            secret=args.secret, incarnation=incarnation,
+            recommended=recommended if len(recommended) > 1 else recommended[0] if recommended else None,
+            secret=args.secret, incarnation=incarnation, multi=args.multi,
             descriptions=_choice_description_args(args.choice or (), args.choice_description or ()))
     except (OSError, ValueError, RuntimeError) as exc:
         print("questions: " + str(exc), file=sys.stderr)
@@ -544,7 +589,10 @@ def main(argv=None):
                      help="one choice the person can pick (repeat); list what is to be chosen here, not in the text")
     ask.add_argument("--choice-description", action="append", metavar="N=WORDS",
                      help="words shown under choice N (1-based; repeat; optional)")
-    ask.add_argument("--recommend", type=int)
+    ask.add_argument("--recommend", type=int, action="append",
+                     help="the recommended choice's number (1-based; with --multi, repeat for several)")
+    ask.add_argument("--multi", action="store_true",
+                     help="several of the choices may be chosen (needs --choice)")
     ask.add_argument("--secret", action="store_true")
     ask.add_argument("--json", action="store_true")
     answer = sub.add_parser("answer", allow_abbrev=False,
@@ -560,7 +608,8 @@ def main(argv=None):
     answer.add_argument("id", help="the full question id from the list")
     picked = answer.add_mutually_exclusive_group(required=True)
     picked.add_argument("--choice", type=int, action="append",
-                        help="1-based choice number; repeat once per question in list order")
+                        help="1-based choice number; repeat once per question in list order, "
+                        "or for each one chosen where several may be chosen")
     picked.add_argument("--text", help="free-text answer for a single question "
                         "(use --text-file for anything private)")
     picked.add_argument("--text-file", help="file holding the free-text answer")

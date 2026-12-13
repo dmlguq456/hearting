@@ -83,6 +83,9 @@ DELIVER_BUDGET_SECONDS = 6.0
 # 10 s prompt hook; no new work starts after it. Rendering and ACK of what the
 # pass already holds run after it, so the remaining 4 s is their reserve under
 # load (HOOK-LATENCY 7-4; 8 s left 2 s and was decided down on 2026-11-04).
+# The OpenCode carrier's `deliver` is the exception: its helper runs under a
+# 30 s limit (hearting-guards.js carrierCommand), so the expectations rebuild
+# and the claim pass each get this budget there (about 12 s in all).
 ACTION_BUDGET_SECONDS = 6.0
 STORAGE_KEY = "_storage_key"     # added to a returned copy only: the directory a record is stored under
 
@@ -853,6 +856,12 @@ def sweep_deliver(
             continue
         if select is not None and not select(current):
             continue
+        # The budget stops a pass only after it has claimed something: the
+        # first record is attempted even when the budget is already spent
+        # reaching it (expectations, settled or held records ahead), so a
+        # pass under repeated load still makes minimal progress. Records
+        # not reached stay pending for the next pass; which records claim
+        # when reached is unchanged.
         if claimed and over_budget():
             break
         storage_key = current[STORAGE_KEY]
@@ -1227,7 +1236,8 @@ def _legacy_opencode_completion_body(text: str, roots: list[Path], records: list
         {False: _LEGACY_RUNTIME_V1_FOLLOWUP})
 
 
-def _followup(root: Path, record: dict, *, include_provider_failure: bool = True, ignore_answer: bool = False) -> str:
+def _followup(root: Path, record: dict, *, include_provider_failure: bool = True, ignore_answer: bool = False,
+              legacy_refusal_tail: bool = False) -> str:
     """The exact next handle for one completion record (the queue carrier's text); never raises."""
     receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
     if receipt.get("kind") in {"supervision", "notice"} or not isinstance(receipt.get("children"), list):
@@ -1238,7 +1248,7 @@ def _followup(root: Path, record: dict, *, include_provider_failure: bool = True
         if jobs is None:
             return ""
         return completion_followup_text(receipt, jobs=str(jobs), include_provider_failure=include_provider_failure,
-                                        ignore_answer=ignore_answer)
+                                        ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail)
     except Exception:  # noqa: BLE001 -- the bounded receipt line still reaches the parent
         return ""
 
@@ -1563,7 +1573,7 @@ def _notice_layout(notice_records: list[tuple[Path, dict]]) -> dict:
 
 
 def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True,
-                     ignore_answer: bool = False) -> str:
+                     ignore_answer: bool = False, legacy_refusal_tail: bool = False) -> str:
     """The one text a parent receives for its delivered records, whichever runtime carries it.
 
     ``batches`` pairs each state root with the records claimed there. Gate notices are
@@ -1607,7 +1617,8 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
                 continue
             text = bound_text(root, record)
             lines.append((str(record.get("delivery_id", "")), text))
-            follow = _followup(root, record, include_provider_failure=include_provider_failure, ignore_answer=ignore_answer)
+            follow = _followup(root, record, include_provider_failure=include_provider_failure,
+                               ignore_answer=ignore_answer, legacy_refusal_tail=legacy_refusal_tail)
             if follow and follow not in followups:
                 followups.append(follow)
     blocks: list[str] = []
@@ -1664,12 +1675,12 @@ def _answer_line(body: str, t) -> str:
 SECRET_ANSWER_LINE = "•••"  # the panel's own one-line form of a secret value (questions.py)
 
 
-def _answered_question_secret(binding) -> bool:
-    """Whether the question this answer belongs to was asked as a secret one.
+def _answered_question_info(binding):
+    """``(secret, head)`` for the question this answer belongs to, from its recorded signal.
 
-    Read from the question's own recorded signal (its ``is_secret``, the same field the panel line
-    and the answer record follow). Anything not plainly ``False`` (the signal gone, unreadable, of
-    another request, or without the field) counts as secret: a doubtful answer is hidden."""
+    ``head`` is that question's short first text for the window line's parenthesis, cut at a
+    fixed width; it is ``None`` exactly when the answer is hidden (secret or not plainly
+    readable as ordinary), so a doubtful question never shows its text either."""
     try:
         import human_wait_state as waits
         path = waits._signal_path(binding)
@@ -1677,10 +1688,23 @@ def _answered_question_secret(binding) -> bool:
         if (not signal or signal.get("id") != binding.get("request_id")
                 or signal.get("harness") != binding.get("harness")
                 or signal.get("session_id") != binding.get("session_id")):
-            return True
-        return signal["detail"]["questions"][0].get("is_secret") is not False
+            return True, None
+        first = signal["detail"]["questions"][0]
+        if first.get("is_secret") is not False:
+            return True, None
+        text = " ".join(str(first.get("question") or (signal.get("detail") or {}).get("title") or "").split())
+        return False, (text[:24].rstrip() + "…" if len(text) > 24 else text) or None
     except Exception:  # noqa: BLE001 -- not readable: hide
-        return True
+        return True, None
+
+
+def _answered_question_secret(binding) -> bool:
+    """Whether the question this answer belongs to was asked as a secret one.
+
+    Read from the question's own recorded signal (its ``is_secret``, the same field the panel line
+    and the answer record follow). Anything not plainly ``False`` (the signal gone, unreadable, of
+    another request, or without the field) counts as secret: a doubtful answer is hidden."""
+    return _answered_question_info(binding)[0]
 
 
 def delivery_holds_secret_answer(batches: list[tuple[Path, list[dict]]]) -> bool:
@@ -1728,8 +1752,13 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
                             return None
                         binding = receipt["answer_binding"]
                         # A secret question's answer never reaches the person's window line.
-                        shown = (SECRET_ANSWER_LINE if _answered_question_secret(binding)
+                        secret = _answered_question_secret(binding)
+                        shown = (SECRET_ANSWER_LINE if secret
                                  else _answer_line(waits.message_answer_body(binding), t))
+                        if not secret:
+                            question_head = _answered_question_info(binding)[1]
+                            if question_head:
+                                shown = f"{shown} ({question_head})"
                         answers.append((ident, t("delivery_line.answered", answer=shown)))
                         continue
                     lines = [work_intent.completion_line(summary, t)
@@ -2194,7 +2223,8 @@ def _opencode_prior_delivery_bodies(rendered: str, members: list[tuple[Path, dic
 
 
 def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
-                                    session_id: str, messages=None, *, notice_context=None) -> list[dict]:
+                                    session_id: str, messages=None, *, notice_context=None,
+                                    deadline_ns: int | None = None) -> list[dict]:
     """Rebuild only batches named by native markers and verify their exact body.
 
     Markers select candidate records; the rendered body and each current immutable
@@ -2219,8 +2249,14 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
         native_rows.append((text, markers))
         candidate_ids.update(delivery_id for delivery_id, _digest in markers)
 
+    if not candidate_ids:
+        # No marker named a batch: the discovery below would only repeat the
+        # claim pass's own enumeration, at full lineage cost, on every tick.
+        return []
+
     for root in roots:
-        records, _count = addressed_records(root, recipient_kind, session_id, read_context=read_context)
+        records, _count = addressed_records(root, recipient_kind, session_id,
+                                            read_context=read_context, deadline_ns=deadline_ns)
         for record in records:
             delivery_id = record.get("delivery_id")
             if delivery_id in candidate_ids:
@@ -2229,7 +2265,8 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
     # Open records are already enumerated above. Look up only marker-selected
     # terminal records so an ACKed member can validate the old complete batch.
     harness = _recipient_harness(recipient_kind)
-    recipients = storage_recipients(session_id, harness=harness, read_context=read_context)
+    recipients = storage_recipients(session_id, harness=harness, read_context=read_context,
+                                    deadline_ns=deadline_ns)
     for delivery_id in candidate_ids - by_id.keys():
         for root in roots:
             for storage, allowed in recipients:
@@ -2298,9 +2335,11 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
             # Before failure kinds were rendered, the same immutable receipt was sent
             # with this exact body. Compare whole messages under the existing bindings.
             from dispatch_completion_join import COMPLETION_MATCH_VARIANTS
-            previous, unanswered = (delivery_context(batches, **options)
-                                    for options in COMPLETION_MATCH_VARIANTS[1:])
-            if native_text not in (previous, unanswered) and native_text not in _opencode_prior_delivery_bodies(previous, selected):
+            prior_variants = tuple(delivery_context(batches, **options)
+                                   for options in COMPLETION_MATCH_VARIANTS[1:])
+            # prior_variants[0] is the no-provider-line legacy body the prior-delivery
+            # derivations below are built from; every variant is an exact match candidate.
+            if native_text not in prior_variants and native_text not in _opencode_prior_delivery_bodies(prior_variants[0], selected):
                 continue
         candidate = _opencode_expected_message(native_text, identities)
         key = (candidate["text"], tuple(candidate["bindings"]))
@@ -2827,7 +2866,8 @@ def main(argv: list[str] | None = None) -> int:
                 if expected["bindings"]:
                     expected_messages.append(expected)
             expected_messages.extend(_opencode_delivery_expectations(
-                roots, args.recipient_kind, args.session, handed.get("messages"), notice_context=notice_context))
+                roots, args.recipient_kind, args.session, handed.get("messages"), notice_context=notice_context,
+                deadline_ns=deadline_ns))
         else:
             supplied = handed.get("expected_native_messages")
             if isinstance(supplied, list):
@@ -2953,8 +2993,19 @@ def main(argv: list[str] | None = None) -> int:
             native_evidence = (opencode_messages_evidence(
                 handed.get("messages"), args.session,
                 _opencode_delivery_expectations(roots, args.recipient_kind, args.session,
-                                                handed.get("messages"), notice_context=notice_context))
+                                                handed.get("messages"), notice_context=notice_context,
+                                                deadline_ns=deadline_ns))
                                if args.action == "deliver" else None)
+            # The expectations rebuild above is preparation, not the claim pass:
+            # under load it can spend the action budget before discovery starts,
+            # and every tick then claimed nothing (measured 2026-12-13: OpenCode
+            # runtime notices waited ~2 days behind `nothing-claimed` ticks).
+            # The claim pass gets its own budget measured from here.
+            # Only the OpenCode carrier calls `deliver` under its 30 s limit; any
+            # other caller keeps the single pass-wide deadline.
+            sweep_deadline_ns = (time.monotonic_ns() + int(ACTION_BUDGET_SECONDS * 1_000_000_000)
+                                 if args.action == "deliver" and args.recipient_kind == "opencode-turn"
+                                 else deadline_ns)
             for root in roots:
                 if args.action == "activate":
                     records = activate(root, args.recipient_kind, args.session,
@@ -2964,7 +3015,7 @@ def main(argv: list[str] | None = None) -> int:
                     records, _entries = sweep_deliver(
                         root, args.recipient_kind, args.session,
                         native_evidence=native_evidence, notice_context=notice_context,
-                        deadline_ns=deadline_ns)
+                        deadline_ns=sweep_deadline_ns)
                 if records:
                     batches.append((root, records))
             import session_notice

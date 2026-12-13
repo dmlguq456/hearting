@@ -1619,10 +1619,70 @@ def sealed_config_may_exist(route, route_file, output_dir) -> bool:
         return True
 
 
+def _sealed_manifest_candidates(route, route_file, output_dir):
+    """The manifest files in the `<slug>/_internal/configs` spots `sealed_config_may_exist` looks at.
+
+    Any listing failure beyond a missing spot yields no candidates, so the caller
+    keeps its may-exist line instead of guessing from a partial list."""
+    try:
+        import artifact_context, contextlib, dataclasses  # noqa: E401
+        context = artifact_context.resolve_context(environ={}, route=route, route_file=route_file)
+        paths = [Path(output_dir) / "experiments"]
+        for item in route["nodes"]:
+            with contextlib.suppress(artifact_context.ArtifactContextError):
+                paths.append(dataclasses.replace(context, node=item).resolve_output("config-seal", leaf="experiments").path)
+        candidates = []
+        seen = set()
+        for path in paths:
+            if str(path) in seen:
+                continue
+            seen.add(str(path))
+            with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                for slug in os.listdir(path):
+                    configs = Path(path) / slug / "_internal" / "configs"
+                    with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                        for entry in sorted(os.listdir(configs)):
+                            if entry.endswith(".manifest.json"):
+                                candidates.append(configs / entry)
+        return candidates
+    except Exception:
+        return []
+
+
+def _matching_sealed_manifest(route, route_file, output_dir, attestation):
+    """The one sealed manifest the runner's own comparison accepts for this attestation, or None.
+
+    None covers zero matches and several alike: the guidance then keeps its
+    may-exist line rather than guess between manifests."""
+    candidates = _sealed_manifest_candidates(route, route_file, output_dir)
+    if not candidates:
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("worker_resource_runner", _REPO_ROOT / "utilities/resource-runner.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        check = runner.check_sealed_manifest_attestation
+    except Exception:
+        return None
+    matches = []
+    for candidate in candidates:
+        try:
+            manifest = json.loads(candidate.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("run_id"), str):
+                continue
+            check(manifest, attestation)
+        except Exception:
+            continue
+        matches.append((candidate, manifest))
+    return matches[0] if len(matches) == 1 else None
+
+
 def resource_start_command(route, route_file, node, output_dir) -> tuple[str, str]:
     """`(command, note)`: the exact `resource-runner.py start`, only `<approved command>` left, when this route's
     cycle is bound, its declared smoke attestation passes the runner's `verify` with an execution environment, no
-    sealed config may exist, and the registry holds no run of this node as the runner matches it; else `("", why)`."""
+    sealed config may exist — or exactly one sealed manifest matches this attestation by the runner's own
+    comparison — and the registry holds no run of this node as the runner matches it; else `("", why)`."""
     import importlib.util
     from resource_run_registry import route_registry_path
     if not output_dir or not route.get("cwd"):
@@ -1644,13 +1704,19 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
             return "", f"it needs a new smoke — {attestation} records no execution environment"
     except Exception:
         return "", f"it needs a verified smoke attestation — {attestation}"
-    if "config_sha256" in data:
-        return "", ("a sealed config manifest may exist — if so, pass its run id as `--run-id` and add "
-                    "`--config-manifest <that manifest>`")
-    if sealed_config_may_exist(route, route_file, output_dir):
-        return "", ("if a sealed config manifest exists, make the smoke again bound to that manifest, then start "
-                    "with its run id as `--run-id` and `--config-manifest <that manifest>`")
-    registry, run_id = route_registry_path(output_dir), f"{route['route_id']}-{node['id']}"
+    matched = _matching_sealed_manifest(route, route_file, output_dir, data)
+    if matched is None:
+        if "config_sha256" in data:
+            return "", ("a sealed config manifest may exist — if so, pass its run id as `--run-id` and add "
+                        "`--config-manifest <that manifest>`")
+        if sealed_config_may_exist(route, route_file, output_dir):
+            return "", ("if a sealed config manifest exists, make the smoke again bound to that manifest, then start "
+                        "with its run id as `--run-id` and `--config-manifest <that manifest>`")
+        manifest_path, run_id = None, f"{route['route_id']}-{node['id']}"
+    else:
+        manifest_path, manifest = matched
+        run_id = manifest["run_id"]
+    registry = route_registry_path(output_dir)
     runner = ["python3", entrypoint(_REPO_ROOT, "utilities/resource-runner.py"), "--registry", str(registry)]
     try:
         runs = json.loads(registry.read_text(encoding="utf-8"))["runs"] if registry.exists() else {}
@@ -1664,9 +1730,12 @@ def resource_start_command(route, route_file, node, output_dir) -> tuple[str, st
         return "", (f"this route node already has {', '.join(f'run {r} ({s})' for r, s in held.items())} in "
                     f"{registry} — read it with `{shlex.join([*runner, 'status', '--run-id', next(iter(held))])}`; "
                     "start nothing new")
-    return (shlex.join([*runner, "start", "--run-id", run_id, "--cwd", str(route["cwd"]), "--log",
-                        str(Path(output_dir) / "logs" / f"{run_id}.log"), "--route", str(route_file), "--node",
-                        str(node["id"]), "--smoke-attestation", str(attestation)]) + " -- <approved command>",
+    argv = [*runner, "start", "--run-id", run_id, "--cwd", str(route["cwd"]), "--log",
+            str(Path(output_dir) / "logs" / f"{run_id}.log"), "--route", str(route_file), "--node",
+            str(node["id"]), "--smoke-attestation", str(attestation)]
+    if manifest_path is not None:
+        argv += ["--config-manifest", str(manifest_path)]
+    return (shlex.join(argv) + " -- <approved command>",
             "replace only `<approved command>` with the approved payload command")
 
 
@@ -2704,6 +2773,8 @@ def worker_ending_prompt(*, supervised_owner: bool = False) -> str:
     wait = (
         "End an intermediate child-registration or resource-wait turn only with the "
         "standalone line `runtime_wait: registered-children`, without a three-line handoff. "
+        "That line must be your entire message — no receipt, summary, or other text before "
+        "or after it. Never write a completion receipt; the runtime supplies it. "
         if supervised_owner else ""
     )
     # State both ends: "nothing after it" alone allowed a summary before the
@@ -2718,7 +2789,9 @@ def supervised_owner_prompt() -> str:
     return (
         "Runtime-owned completion join: launch the current batch through its checked dispatch surface. "
         "A start receipt proves launch with registered=1, started=1, child_spawned=1. "
-        "Yield with `runtime_wait: registered-children`; the runtime waits and resumes this owner "
+        "Yield exactly `runtime_wait: registered-children` as your entire message — no receipt, "
+        "summary, or other text before or after it. Never write a completion receipt; the runtime "
+        "supplies it. The runtime waits and resumes this owner "
         "after model children, the exact route-bound resource, or the route's parent deploy request. For a resource, use the normal "
         "runner receipt confirming payload_spawned and supervisor_alive, then yield instead of "
         "waiting for training inside a Bash turn. Resource exit is not verification PASS. "

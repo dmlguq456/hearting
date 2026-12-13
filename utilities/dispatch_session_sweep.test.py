@@ -46,6 +46,7 @@ def _load(name: str, path: Path):
 
 
 PD = _load("dispatch_pending_delivery", HERE / "dispatch_pending_delivery.py")
+PM = _load("peer_message_rearm", HERE / "peer-message.py")
 SWEEP = _load("dispatch_session_sweep", HERE / "dispatch_session_sweep.py")
 HOOK = _load("dispatch_session_sweep_hook", ROOT / "hooks/dispatch-session-sweep.py")
 REQUEST_RECONNECT = SWEEP.request_obligation_reconciliation
@@ -481,6 +482,28 @@ def _provider_failure_row(attempt):
             "harness=codex,note=dead-runtime-error,failure_class=runtime")
 
 
+# The refusal tail d94e5730d introduced, and the tail main delivered before it (47729d417).
+_REFUSED_TAIL_NEW = ("The handle runs this review once more on this route without the refused harness "
+                     "and model, or its receipt says why not and what to run (for a route pinned to "
+                     "that harness, how to move the pin). No manual workflow/cycle finalization is implied.")
+_REFUSED_TAIL_OLD = "No replacement launch or manual workflow/cycle finalization is implied."
+
+
+def _refused_unit_leg_row(root, attempt, **extra):
+    """A unit leg row whose end renders the refused-review follow-up (provider line + refusal tail)."""
+    from route_identity import route_hash, route_id_from_hash
+    route = {"work_request": {"text": "review", "owner_harness": "codex"}}
+    route["route_hash"] = route_hash(route)
+    route["route_id"] = route_id_from_hash(route["route_hash"])
+    route_path = Path(root) / "unit-route.json"
+    route_path.write_text(json.dumps(route))
+    fields = {"dispatch_depth": "1", "worker_type": "worker", "workflow_completion": "runtime-v1",
+              "route_file": str(route_path), "route_id": route["route_id"],
+              "route_hash": route["route_hash"], "provider_failure_kind": "cyberPolicy", **extra}
+    return _provider_failure_row(attempt) + "," + ",".join(
+        f"{key}={value}" for key, value in fields.items())
+
+
 def _receipt(**overrides):
     base = {
         "schema_version": 2,
@@ -625,7 +648,10 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
         self.assertEqual(again, [])
 
     def test_records_past_the_prompt_budget_stay_pending_for_the_next_prompt(self):
-        # Claude cancels a prompt hook at 10 s; a slow sweep hands out what it reached instead.
+        # Claude cancels a prompt hook at 10 s. Even when the budget is already
+        # spent before the first claim, the first record is still attempted so
+        # a pass under repeated load always makes minimal progress; records
+        # past the budget stay pending for the next pass.
         self._seed()
         later = "delivery-" + "b" * 32
         child = "att-0000000000000000000000000000cccc"
@@ -1033,6 +1059,45 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
                 self.assertEqual(queue, [])
                 self.assertEqual(calls[-1], ("thread/queue/delete", {
                     "threadId": "sess-owner", "queuedSubmissionId": "old-body"}))
+
+    def test_ack_retires_refused_unit_leg_body_with_the_old_tail(self):
+        # The body main delivered at 47729d417 ("Provider failure ... cyberPolicy." with the old
+        # tail) must still be a retire candidate now that the tail wording changed.
+        import codex_queue_delivery as delivery
+        from dispatch_completion_join import completion_followup_text
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        jobs = self.root / "jobs.log"
+        attempt = "att-refused-unit-leg"
+        receipt = {"kind": "completion", "job_registry": str(jobs), "children": [{
+            "attempt_id": attempt, "status": "done", "reason": "terminal-failure-or-unclosed",
+            "required_action": "inspect-done-failure", "delivery_classification": "attention",
+        }]}
+        record = PD.create(
+            root=self.root, recipient_kind="codex-native-queue", recipient_key="sess-owner",
+            delivery_id="delivery-refused-unit", session_generation="",
+            session_generation_supported="0", attempt_ids=[attempt],
+            parent_attempt_id="att-parent", route_id="rt-unit", route_node="unit",
+            receipt=receipt, receipt_digest=PD._canonical_receipt_digest(receipt),
+            row_revisions={attempt: "revision"})
+        jobs.write_text(_refused_unit_leg_row(self.root, attempt) + "\n")
+        record = PD.claim(self.root, "sess-owner", record["delivery_id"],
+                          claim_owner="refused-unit-test", lease_seconds=30.0,
+                          jobs=jobs)
+        current_followup = completion_followup_text(receipt, jobs=str(jobs))
+        self.assertIn(f"Provider failure for {attempt} was cyberPolicy.", current_followup)
+        self.assertIn(_REFUSED_TAIL_NEW, current_followup)
+        delivered_followup = current_followup.replace(_REFUSED_TAIL_NEW, _REFUSED_TAIL_OLD)
+        self.assertNotEqual(delivered_followup, current_followup)
+        body = delivery.native_completion_body("sess-owner", [record], receipt, delivered_followup)
+        client_id = delivery.native_client_message_id("sess-owner", [record["delivery_id"]])
+        queue = [{"id": "refused-old-body", "clientUserMessageId": client_id,
+                  "input": [{"type": "text", "text": body}]}]
+        count, calls = self._ack_native_with_fake_queue([record], queue)
+        self.assertEqual(count, 1)
+        self.assertEqual(queue, [])
+        self.assertEqual(calls[-1], ("thread/queue/delete", {
+            "threadId": "sess-owner", "queuedSubmissionId": "refused-old-body"}))
 
     def test_ack_retirement_failures_preserve_ack_count_state_and_acknowledger(self):
         import codex_queue_delivery as delivery
@@ -2654,6 +2719,44 @@ for (let i = 0; i < 100 && !prompts.length; i++) await new Promise(r => setTimeo
             ]), 0)
         return json.loads(output.getvalue())
 
+    def test_expectations_without_markers_skip_discovery(self):
+        # No marker named a batch: expectations must not re-run the claim
+        # pass's discovery (measured 2026-12-13: that unbounded re-run ate
+        # the action budget on every tick and starved OpenCode delivery).
+        with mock.patch.object(SWEEP, "addressed_records",
+                               side_effect=AssertionError("discovery ran without markers")):
+            self.assertEqual(SWEEP._opencode_delivery_expectations(
+                [self.root], "opencode-turn", self.SID, []), [])
+            self.assertEqual(SWEEP._opencode_delivery_expectations(
+                [self.root], "opencode-turn", self.SID,
+                [{"role": "user", "parts": [{"type": "text", "text": "plain prompt"}]}]), [])
+
+    def test_deliver_claim_pass_gets_a_fresh_budget_after_expectations(self):
+        # The expectations rebuild may consume the whole action budget under
+        # load; the claim pass must still claim in the same tick.
+        self.seed_turn()
+        clock = [time.monotonic_ns()]
+        original = SWEEP._opencode_delivery_expectations
+
+        def slow_expectations(*args, **kwargs):
+            result = original(*args, **kwargs)
+            clock[0] += int((SWEEP.ACTION_BUDGET_SECONDS + 30) * 1_000_000_000)
+            return result
+
+        output = io.StringIO()
+        with mock.patch.object(SWEEP, "_state_roots", return_value=[self.root]), \
+                mock.patch.object(SWEEP, "_opencode_delivery_expectations", slow_expectations), \
+                mock.patch.object(SWEEP.time, "monotonic_ns", side_effect=lambda: clock[0]), \
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"messages": []}))), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(SWEEP.main([
+                "deliver", "--recipient-kind", "opencode-turn", "--session", self.SID,
+            ]), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual([item["delivery_id"] for item in result["records"]],
+                         ["delivery-" + "a" * 32])
+        self.assertEqual(self.state(), "claimed")
+
     def test_v2_plugin_delivers_one_turn_and_settles_without_resend(self):
         """The V2 translation layer carries one opencode-turn record through the native
         prompt shape, settles it from session.context, and does not send it again."""
@@ -2836,6 +2939,203 @@ try {
         self.assertEqual(len(result["prompts"]), int(scenario == "success"))
         if scenario == "success":
             self.assertNotIn("prompt", result["prompts"][0])
+
+    def test_v2_service_arms_a_resting_root_session_with_an_owed_record_without_a_tool_run(self):
+        # The service (`opencode serve --service`) has no TUI selection and no argv session id, and a
+        # resting session raises no event: the carrier must find the session itself. Measured
+        # 2026-12-11: a completion sat 56 minutes until a tool ran in the window.
+        self.v2_service_rearm_case("root")
+
+    def test_v2_service_rearm_arms_only_this_directory_root_sessions_that_are_owed(self):
+        self.v2_service_rearm_case("mixed")
+
+    def test_v2_service_rearm_finds_an_owed_record_behind_many_settled_ones(self):
+        # A scope keeps its settled records for days (66 in one scope on 2026-12-11), and the owed
+        # one may come after any number of them in directory order: none of them may hide it.
+        self.v2_service_rearm_case("crowded")
+
+    def test_v2_service_rearm_leaves_everything_as_it_was_when_the_list_fails(self):
+        self.v2_service_rearm_case("unavailable")
+
+    def test_v2_service_rearm_delivers_a_pending_peer_row_to_a_resting_root_by_timer_alone(self):
+        # The peer 글 version of the resting-session gap: the shell inject is off for OpenCode, so
+        # its row waits for the plugin callback - which a session that only rests (no event, no
+        # tool run since setup) must still reach through the rearm look and the timer pass.
+        self.v2_service_rearm_case("peer")
+
+    def test_v2_service_rearm_delivers_a_lineage_row_to_the_resting_successor_by_timer_alone(self):
+        # A row sealed to A and followed by lineage to the successor B: B rests (no event, no tool),
+        # A is still listed. The row names A, so only the lineage rule can arm B; the helper pass later
+        # names B the exact recipient, and A is never prompted.
+        self.v2_service_rearm_case("lineage")
+
+    def test_v2_service_rearm_delivers_a_lineage_row_to_the_successor_when_the_origin_is_archived(self):
+        self.v2_service_rearm_case("lineage-archived")
+
+    def v2_service_rearm_case(self, scenario):
+        owed = {"ses-oc-parent": "delivery-" + "a" * 32}
+        peer_rows = {}
+        if scenario == "peer":
+            # No completion record is owed to anyone: only pending peer rows are. The parent's row
+            # must arm it; child/worker/foreign rows (and rows for sessions not listed at all, which
+            # the look still has to pass over) must not.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            targets = [self.SID, "ses-oc-child", "ses-oc-worker", "ses-oc-foreign", "ses-oc-hidden-child",
+                       *("ses-oc-other-%d" % number for number in range(8))]
+            self.root.mkdir(parents=True, exist_ok=True)
+            for sid in targets:
+                _text, ref = PM.prepare_peer_message("peer body for " + sid, sender,
+                                                     {"harness": "opencode", "session_id": sid, "name": None},
+                                                     defer=True)
+                peer_rows[sid] = ref
+            owed = {}
+        if scenario.startswith("lineage"):
+            # Only the pending row is owed: sealed to A (`ses-oc-before`), its confirmed successor is
+            # B (`ses-oc-parent`, self.SID) by a clear-succession in the pane ledger.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            sessions = Path(os.environ["XDG_STATE_HOME"]) / "hearting" / "session-tidy" / "sessions"
+            sessions.mkdir(parents=True, exist_ok=True)
+            (sessions / "pane-lineage.jsonl").write_text(json.dumps({
+                "event": "succession", "source": "tidy-clear", "harness": "opencode",
+                "from": "ses-oc-before", "sid": self.SID}) + "\n", encoding="utf-8")
+            self.root.mkdir(parents=True, exist_ok=True)
+            _text, lineage_ref = PM.prepare_peer_message(
+                "lineage peer body", sender, {"harness": "opencode", "session_id": "ses-oc-before", "name": None},
+                defer=True, refs=["peer-request:rq-abc123:1:request"])
+            self.assertEqual(PM._read_pending(lineage_ref)["refs"], ["peer-request:rq-abc123:1:request"])
+            self.assertEqual(PM.pending_delivery_recipient(PM._read_pending(lineage_ref))["session_id"], self.SID)
+            owed = {}
+        if scenario == "mixed":
+            owed.update({"ses-oc-child": "delivery-" + "c" * 32, "ses-oc-worker": "delivery-" + "d" * 32,
+                         "ses-oc-foreign": "delivery-" + "e" * 32, "ses-oc-hidden-child": "delivery-" + "f" * 32})
+        if scenario == "crowded":
+            for number in range(1, 121):
+                settled = f"delivery-{number:032x}"
+                self._seed(self.SID, recipient_kind="opencode-turn", delivery_id=settled)
+                PD.claim(self.root, self.SID, settled, claim_owner="fixture", lease_seconds=30)
+                PD.ack(self.root, self.SID, settled, acked_by="fixture")
+        for sid, delivery_id in owed.items():
+            self._seed(sid, recipient_kind="opencode-turn", delivery_id=delivery_id)
+        plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
+        js = r'''
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+const plugin = (await import(pathToFileURL(PLUGIN))).default;
+const prompts = [], logs = [], contextRows = [];
+const hooks = new Map();
+const here = process.cwd();
+// The service's own argv names no session: it starts with `serve`.
+const argv = carrierFs.readFileSync("/proc/self/cmdline", "utf8").split("\0").slice(0, -1);
+assert.deepEqual(argv.slice(-2), ["serve", "--service"], "the process is shaped as the service");
+const table = {
+  "ses-oc-parent": { title: "Main work" },
+  "ses-oc-sleeper": { title: "No record here" },
+  "ses-oc-child": { title: "child", parentID: "ses-oc-parent" },
+  "ses-oc-worker": { title: "hearting-worker-att-0000000000000000000000000000bbbb" },
+  "ses-oc-foreign": { title: "elsewhere", directory: process.env.HOME },
+  "ses-oc-hidden-child": { title: "child the list does not mark", parentID: "ses-oc-parent" },
+  ...(SCENARIO.startsWith("lineage") ? { "ses-oc-before": { title: "Before the clear" } } : {}),
+};
+const row = (sid) => ({ id: sid, projectID: "fixture", agent: "build", title: table[sid].title,
+  ...(table[sid].parentID ? { parentID: table[sid].parentID } : {}),
+  time: { created: 1, updated: 1, ...(SCENARIO === "lineage-archived" && sid === "ses-oc-before" ? { archived: 2 } : {}) }, location: { directory: table[sid].directory || here } });
+const ctx = {
+  location: { directory: here, project: { id: "fixture" } },
+  app: { log: async (entry) => { logs.push(entry.body); } },
+  session: {
+    list: async (query) => {
+      assert.equal(query.directory, here);
+      if (SCENARIO === "unavailable") throw new Error("list refused");
+      const listed = (SCENARIO === "mixed" || SCENARIO === "peer") ? Object.keys(table)
+        : SCENARIO.startsWith("lineage") ? ["ses-oc-before", "ses-oc-parent"]
+        : ["ses-oc-parent", "ses-oc-sleeper"];
+      return { data: listed.map((sid) => { const r = row(sid);
+        if (sid === "ses-oc-hidden-child") delete r.parentID; return r; }), cursor: {} };
+    },
+    get: async ({ sessionID: sid }) => row(sid),
+    wait: async () => {},
+    prompt: async (request) => {
+      prompts.push(request);
+      contextRows.push({ id: "msg_" + prompts.length, time: { created: Date.now() },
+                         type: "user", text: request.text, sessionID: request.sessionID });
+    },
+    context: async ({ sessionID }) => contextRows.filter((row) => row.sessionID === sessionID),
+    hook: async (name, fn) => hooks.set("session." + name, fn),
+  },
+  tool: { hook: async (name, fn) => hooks.set("tool." + name, fn) },
+  shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
+  event: { subscribe: async function* ({ signal }) {
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  } },
+  permission: { hook: async (name, fn) => hooks.set("permission." + name, fn) },
+};
+const cleanup = await plugin.setup(ctx);
+const carrierLog = (stage, reason) => logs.some((r) =>
+  r?.service === "hearting-completion-carrier" && r.extra?.stage === stage && r.extra?.reason === reason);
+try {
+  // No tool run and no session event: only the carrier's own look can arm the resting session.
+  if (SCENARIO.startsWith("lineage")) {
+    // Only the carrier's own look can arm the resting successor: wait until it has.
+    const armedLog = (sid) => logs.some((r) => r?.extra?.stage === "env" && r.extra.sessionID === sid);
+    for (let i = 0; i < 300 && !armedLog("ses-oc-parent"); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(armedLog("ses-oc-parent"), JSON.stringify(logs));
+  } else if (SCENARIO === "peer") {
+    // The timer itself must bring the pending peer row in and, on a later tick, receive it.
+    for (let i = 0; i < 300 && !prompts.length; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(prompts.length, JSON.stringify(logs));
+  } else {
+    const awaited = SCENARIO === "unavailable" ? ["skip", "rearm-list-unavailable"] : ["settle", "native-receipt"];
+    for (let i = 0; i < 300 && !carrierLog(...awaited); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(carrierLog(...awaited), JSON.stringify(logs));
+  }
+  // Give any wrongly armed session a further tick to show itself.
+  await new Promise((resolve) => setTimeout(resolve, 6500));
+  const armed = logs.filter((r) => r?.extra?.stage === "env").map((r) => r.extra.sessionID);
+  console.log(JSON.stringify({ prompts, armed }));
+} finally { await cleanup(); }
+'''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario))
+        js = self.admitted_plugin_script(js, selection=False)
+        run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
+                             env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        result = json.loads(run.stdout.strip().splitlines()[-1])
+        if scenario == "unavailable":
+            # A failed list arms nothing and costs nothing else: the record waits as before.
+            self.assertEqual((result["prompts"], result["armed"]), ([], []))
+            self.assertEqual(PD.read(self.root, self.SID, owed[self.SID])["state"], "pending")
+            return
+        if scenario.startswith("lineage"):
+            # The look arms the resting successor B (the exact recipient the helper binding names), and
+            # A, the sealed original, is never prompted, archived or not. The row stays owed until the
+            # helper pass hands it to B; nothing else is armed.
+            self.assertIn(self.SID, result["armed"])
+            self.assertNotIn("ses-oc-before", [item["sessionID"] for item in result["prompts"]])
+            self.assertEqual(PM._read_pending(lineage_ref)["state"], "pending")
+            return
+        if scenario == "peer":
+            self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+            self.assertEqual(result["armed"], [self.SID])
+            parent_row = PM._read_pending(peer_rows[self.SID])
+            self.assertEqual(parent_row["state"], "received", parent_row)
+            self.assertTrue(parent_row.get("actual_message_id"), parent_row)
+            for sid, ref in peer_rows.items():
+                if sid != self.SID:
+                    self.assertEqual(PM._read_pending(ref)["state"], "pending", sid)
+            return
+        self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+        self.assertEqual(result["armed"], [self.SID])
+        self.assertEqual(PD.read(self.root, self.SID, owed[self.SID])["state"], "acked")
+        for sid, delivery_id in owed.items():
+            if sid != self.SID:
+                self.assertEqual(PD.read(self.root, sid, delivery_id)["state"], "pending", sid)
 
     def test_the_sweep_steps_claim_render_and_settle_one_record(self):
         self.seed_turn()
@@ -3254,6 +3554,42 @@ console.log(JSON.stringify({prompts, logs}));
         final = PD.read(self.root, self.SID, did)
         self.assertEqual((final["state"], final["attempts"]), ("acked", 1))
 
+    def test_refused_unit_leg_body_with_the_old_tail_is_acked_by_the_opencode_sweep(self):
+        # The body main delivered at 47729d417 for a refused unit leg (provider line with the old
+        # tail) must still validate as an already-delivered/OpenCode body and ACK, not redeliver.
+        receipt = _receipt()
+        attempt = "att-refused-unit-leg"
+        receipt["children"][0].update(
+            attempt_id=attempt, status="done", reason="terminal-failure-or-unclosed",
+            required_action="inspect-done-failure", delivery_classification="attention")
+        did = "delivery-" + "b" * 32
+        self.seed_turn(receipt=receipt, attempt_ids=[attempt], delivery_id=did,
+                       row_revisions={attempt: "deadbeef"})
+        record = self._mark_sent_ambiguous(did)
+        batch = [(self.root, [{**record, SWEEP.STORAGE_KEY: self.SID}])]
+        jobs = self.root / "jobs.log"
+        jobs.write_text(_refused_unit_leg_row(
+            self.root, attempt, parent_sid=self.SID, parent_harness="opencode",
+            parent_completion_delivery="opencode-turn", delivery_id=did) + "\n")
+        current = SWEEP.delivery_context(batch)
+        self.assertIn(f"Provider failure for {attempt} was cyberPolicy.", current)
+        self.assertIn(_REFUSED_TAIL_NEW, current)
+        delivered = current.replace(_REFUSED_TAIL_NEW, _REFUSED_TAIL_OLD)
+        self.assertNotEqual(delivered, current)
+
+        def native(text, session=self.SID):
+            return [{"info": {"sessionID": session, "role": "user"},
+                     "parts": [{"type": "text", "text": text}]}]
+
+        matches = SWEEP._opencode_delivery_expectations(
+            [self.root], "opencode-turn", self.SID, native(delivered))
+        self.assertEqual([match["text"] for match in matches], [delivered])
+        self._expire_ambiguous([did])
+        result = self.deliver_in_process(messages=native(delivered))
+        self.assertEqual((result["text"], result["records"]), ("", []))
+        final = PD.read(self.root, self.SID, did)
+        self.assertEqual((final["state"], final["attempts"]), ("acked", 1))
+
     def test_claim_change_between_deliver_and_settle_without_receipt_never_sends(self):
         self.seed_turn()
         result = self.run_plugin(self.IDLE_THEN_WAIT, claim_change=True)
@@ -3590,7 +3926,9 @@ console.log(JSON.stringify({prompts, logs}));
         import route_parent_close
         import work_intent
         from types import SimpleNamespace
-        owner = SimpleNamespace(metadata={"dispatch_depth": "1", "worker_type": "owner",
+        # status="done": a real row always carries it, and the receipt-wide blocker-line
+        # suppression (#2324) reads it for every child before rendering.
+        owner = SimpleNamespace(status="done", metadata={"dispatch_depth": "1", "worker_type": "owner",
                                           "workflow_completion": "runtime-v1"})
         summary = ("[완료 요약] autopilot-code · route rt-example\n의도: 받는 창에 찍히는 글을 줄인다\n"
                    "결과: 끝남 — 실패·못 한 것 있음(아래)\n비용: 걸린 시간 12m 30s · 토큰 알 수 없음\n산출물: 없음")
@@ -3630,7 +3968,9 @@ console.log(JSON.stringify({prompts, logs}));
         import route_parent_close
         import work_intent
         from types import SimpleNamespace
-        owner = SimpleNamespace(metadata={"dispatch_depth": "1", "worker_type": "owner",
+        # status="done": a real row always carries it, and the receipt-wide blocker-line
+        # suppression (#2324) reads it for every child before rendering.
+        owner = SimpleNamespace(status="done", metadata={"dispatch_depth": "1", "worker_type": "owner",
                                           "workflow_completion": "runtime-v1"})
         summary = "[완료 요약] autopilot-code · route rt-example\n결과: 완료\n산출물: 없음"
         for case, sealed, frozen in (("no-summary", None, _FROZEN_PREVIOUS_RUNTIME_V1_FOLLOWUP),
@@ -4217,6 +4557,31 @@ console.log(JSON.stringify({carrierEnv: out.env.AGENT_PARENT_COMPLETION_CARRIER}
             with self.subTest(mode=mode):
                 js_env = self.run_plugin_env(script, mode)
                 self.assertEqual(js_env, expected)
+
+    def test_deliver_helper_gets_30s_while_other_actions_keep_10s_and_ticks_cannot_overlap(self):
+        # The deliver action runs the whole sweep entry (expectations plus the
+        # budgeted claim pass), measured at 6.4-9.2 s on an unloaded machine and
+        # past the old flat 10 s bound whenever the host is loaded (stage-1
+        # measurement, 2026-12-11). Only deliver gets 30 s; every other carrier
+        # action keeps its 10 s bound. The longer bound cannot stack helper
+        # calls for one session: the interval tick (5 s), the idle callback and
+        # the in-turn leg all enter through the one `busy` set, which deliver()
+        # checks and then claims with no await in between, and releases only in
+        # its finally after the helper promise settles -- so a tick that fires
+        # while a deliver is in flight logs delivery-in-flight and spawns
+        # nothing. No second in-flight marker is needed.
+        source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
+        carrier = source[source.index("function carrierCommand"):
+                         source.index("function createCompletionCarrier")]
+        self.assertRegex(carrier, r'action === "deliver" \? 30000 : 10000')
+        self.assertIn("timeout: timeoutMs", carrier)
+        self.assertIn("}, timeoutMs)", carrier)
+        deliver = source[source.index("async function deliver(sid"):]
+        deliver = deliver[:deliver.index("    return {")]
+        self.assertLess(deliver.index("busy.has(sid)"), deliver.index("busy.add(sid)"))
+        self.assertLess(deliver.index("busy.add(sid)"), deliver.index('command("deliver"'))
+        self.assertLess(deliver.index('command("deliver"'), deliver.index("busy.delete(sid)"))
+        self.assertIn("deliver(id)", source[source.index("setInterval("):])
 
     def run_plugin_env(self, script, mode):
         js = r'''
