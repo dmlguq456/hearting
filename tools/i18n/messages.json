@@ -4326,9 +4326,17 @@
    "en": "already undone",
    "ko": "이미 되돌렸습니다"
   },
+  "tidy.undo.already_back": {
+   "en": "already as before the batch, nothing written: {records}",
+   "ko": "이미 묶음 전 상태라 쓰지 않음: {records}"
+  },
   "tidy.undo.changed": {
    "en": "record {record} changed after the batch was applied",
    "ko": "{record} 기록이 묶음 적용 뒤에 바뀌었습니다"
+  },
+  "tidy.undo.conflict": {
+   "en": "record {record} has unresolved sync variants; settle them with mem resolve, then run undo again",
+   "ko": "{record} 기록에 풀리지 않은 동기화 변형이 있습니다. mem resolve로 정한 뒤 다시 되돌리세요"
   },
   "tidy.undo.done": {
    "en": "{count} undone, nothing deleted",
@@ -4358,18 +4366,6 @@
    "en": "could not restore {record}: {error}",
    "ko": "{record} 되살리기 실패: {error}"
   },
-  "tidy.undo.already_back": {
-   "en": "already as before the batch, nothing written: {records}",
-   "ko": "이미 묶음 전 상태라 쓰지 않음: {records}"
-  },
-  "tidy.undo.conflict": {
-   "en": "record {record} has unresolved sync variants; settle them with mem resolve, then run undo again",
-   "ko": "{record} 기록에 풀리지 않은 동기화 변형이 있습니다. mem resolve로 정한 뒤 다시 되돌리세요"
-  },
-  "tidy.undo.unknown_state": {
-   "en": "record {record}: this batch's journal does not say what it wrote, so undo left everything as it is",
-   "ko": "{record} 기록: 이 묶음의 기록에 무엇을 썼는지가 없어 되돌리지 않았습니다"
-  },
   "tidy.undo.stopped": {
    "en": "undo stopped ({count} undone) — {failure}; run mem tidy-undo {batch} again",
    "ko": "되돌리기 중 멈춤 ({count}건 되돌림) — {failure}; 다시 mem tidy-undo {batch}"
@@ -4377,6 +4373,10 @@
   "tidy.undo.takedown_failed": {
    "en": "could not take {record} out of use: {error}",
    "ko": "{record} 내리기 실패: {error}"
+  },
+  "tidy.undo.unknown_state": {
+   "en": "record {record}: this batch's journal does not say what it wrote, so undo left everything as it is",
+   "ko": "{record} 기록: 이 묶음의 기록에 무엇을 썼는지가 없어 되돌리지 않았습니다"
   },
   "viewer.busy": {
    "en": "Port {port} is already in use by another service or root. Try hearting view --port 0 for a free port.",

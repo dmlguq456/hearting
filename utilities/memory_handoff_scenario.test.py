@@ -6,17 +6,19 @@ A wrapper refusal is evidence, not an invented delivered prompt.
 """
 from __future__ import annotations
 
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import uuid
@@ -646,7 +648,9 @@ def run_compare(raw: Path, output: Path, scratch: Path, baseline: str, persisten
             temp_runtime.mkdir()
             command = [sys.executable, '-B', Path(__file__).resolve(), '--mode', 'replay',
                        '--raw-dir', raw / name, '--output', output / name, '--runtime-dir', temp_runtime]
-            run_env = {**env, 'SCENARIO_SOURCE_ROOT': str(tree)}
+            # Both children continue inside this comparison's isolated test run.
+            run_env = {**env, 'SCENARIO_SOURCE_ROOT': str(tree),
+                       'HEARTING_TEST_ISOLATED': os.environ['HEARTING_TEST_ISOLATED']}
             result = subprocess.run([str(x) for x in command], env=run_env, text=True,
                                     capture_output=True, timeout=600)
             run_path = raw / (name + '-replay-command.json')
