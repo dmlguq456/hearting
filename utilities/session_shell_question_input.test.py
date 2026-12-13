@@ -130,7 +130,7 @@ const words=rows=>rows.map(r=>r.map(p=>p.text).join('')).join('\n');
 const cases={
  visible:async create=>{const x=setup(create);assert(x.rows().some(r=>r.map(p=>p.text).join('')==='› '));},
  letters:async create=>{for(const first of ['r','w','f','p','t','한','!']){const x=setup(create);assert.deepEqual((await x.send(first+'note\r'))?.answers.q,[first+'note']);assert.deepEqual(x.actions,[]);}},
- mixed:async create=>{const x=setup(create);assert.deepEqual((await x.send('2hello\r'))?.answers.q,['v2','hello']);assert(words(x.b.sent()).includes('Second, hello'));},
+ mixed:async create=>{const x=setup(create);assert.deepEqual((await x.send('2hello\r'))?.answers.q,['v2','hello']);assert(words(x.b.sent()).includes('Second, hello (Synthetic…)'),'one question head, once, after its values');},
  down_digits:async create=>{const x=setup(create);assert.deepEqual((await x.send('2\x1b[B123\r'))?.answers.q,['v2','123']);},
  up_retains:async create=>{const x=setup(create);assert.deepEqual((await x.send('note\x1b[A2\r'))?.answers.q,['v2','note']);},
  click:async create=>{const x=setup(create);x.b.write();assert.deepEqual((await x.send('12\r'))?.answers.q,['12']);},
