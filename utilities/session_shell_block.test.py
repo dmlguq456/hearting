@@ -247,7 +247,7 @@ let now=Date.now();Date.now=()=>now;
  b.update([a,n]);b.enter();b.input(Buffer.from('\x1b[B\r\r'));await tick();
  assert.deepEqual(sent,[{question_id:'a',revision:'r',answers:{q:['Beta']}}],'a second Enter sends nothing');
  assert.equal(b.focused,false);
- assert.deepEqual(lines(b),['✓ answer sent · Beta']);
+ assert.deepEqual(lines(b),['✓ answer sent · Beta (FIRST_Q)']);
  assert(!shown(b).includes('FIRST_Q')&&shown(b).includes('NEXT_Q'),shown(b));
  // The lone Esc a person presses right after answering (to leave the block, as before) is
  // taken by the shell, never the native's interrupt of a running turn; only that first one.
@@ -258,17 +258,17 @@ let now=Date.now();Date.now=()=>now;
  b.leave();
  // The backend's record says the same; the line stays while it travels.
  b.update([{...a,answerable:false,request_state:'submitted',sent:['Beta']},n]);
- assert.deepEqual(lines(b),['✓ answer sent · Beta']);assert(!shown(b).includes('FIRST_Q'));
+ assert.deepEqual(lines(b),['✓ answer sent · Beta (FIRST_Q)']);assert(!shown(b).includes('FIRST_Q'));
  assert.deepEqual(b.references().map(x=>x.id),['a','n']);
  // Its session has it: the line stays for 10 minutes, then goes and the panel stops asking for it.
  b.update([{...a,answerable:false,request_state:'received'},n]);
- assert.deepEqual(lines(b),['✓ answer sent · Beta']);assert.deepEqual(b.references().map(x=>x.id),['a','n']);
+ assert.deepEqual(lines(b),['✓ answer sent · Beta (FIRST_Q)']);assert.deepEqual(b.references().map(x=>x.id),['a','n']);
  now+=10*60*1000+1000;b.update([{...a,answerable:false,request_state:'received'},n]);
  assert.deepEqual(lines(b),[]);assert.deepEqual(b.references().map(x=>x.id),['n']);
  // Sent from elsewhere (Fleet, the CLI): the backend's own words for it.
  const f=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
  f.update([{...a,answerable:false,request_state:'submitted',sent:['Alpha']}]);
- assert.deepEqual(lines(f),['✓ answer sent · Alpha']);assert.deepEqual(f.detail(),[]);
+ assert.deepEqual(lines(f),['✓ answer sent · Alpha (FIRST_Q)']);assert.deepEqual(f.detail(),[]);
  // A secret stays hidden on the line.
  const s=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
  s.update([{id:'s',revision:'r',answerable:true,questions:[{id:'q',question:'Secret?',secret:true}]}]);
@@ -308,9 +308,9 @@ const lines=b=>b.sent().map(r=>r.map(x=>x.text).join(''));
  const a={id:'a',revision:'r',answerable:true,questions:[{id:'q',question:'Q?',choices:[{label:'Alpha label',value:'Alpha'},'Beta']}]};
  const b=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
  b.update([a]);b.enter();b.input(Buffer.from('2\r'));await tick();
- assert.deepEqual(lines(b),['✓ answer sent · Beta']);
+ assert.deepEqual(lines(b),['✓ answer sent · Beta (Q?)']);
  b.update([{...a,answerable:false,request_state:'submitted',sent:['Alpha']}]);
- assert.deepEqual(lines(b),['✓ answer sent · Alpha label']);
+ assert.deepEqual(lines(b),['✓ answer sent · Alpha label (Q?)']);
  console.log('PASS');
 })().catch(error=>{console.error(error.stack);process.exitCode=1;});
 """
@@ -336,20 +336,25 @@ let now=Date.now();Date.now=()=>now;
  b.update([a],'',{styles,labels:{sent:'✓ 답 보냄'}});
  assert.equal(b.summary().answerable,true);
  b.enter();b.input(Buffer.from('2\r'));await tick();
- assert.deepEqual(look(b),[[['✓ 답 보냄',150,false],[' · ',-1,true],['Beta',253,false]]]);
+ assert.deepEqual(look(b),[[['✓ 답 보냄',150,false],[' · ',-1,true],['Beta (Q?)',253,false]]]);
  assert.equal(b.summary(),null);
  // Sent from elsewhere (Fleet, another window): the same line from the record's words.
  const f=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
  f.update([{...a,answerable:false,request_state:'submitted',sent:['Alpha']}],'',{styles,labels:{sent:'✓ 답 보냄'}});
- assert.deepEqual(look(f),[[['✓ 답 보냄',150,false],[' · ',-1,true],['Alpha',253,false]]]);
+ assert.deepEqual(look(f),[[['✓ 답 보냄',150,false],[' · ',-1,true],['Alpha (Q?)',253,false]]]);
  f.update([{...a,answerable:false,request_state:'received',sent:['Alpha']}],'',{styles,labels:{sent:'✓ 답 보냄'}});
- assert.deepEqual(look(f),[[['✓ 답 보냄',150,false],[' · ',-1,true],['Alpha',253,false]]]);
+ assert.deepEqual(look(f),[[['✓ 답 보냄',150,false],[' · ',-1,true],['Alpha (Q?)',253,false]]]);
  now+=10*60*1000+1000;f.update([{...a,answerable:false,request_state:'received',sent:['Alpha']}],'',{styles,labels:{sent:'✓ 답 보냄'}});assert.deepEqual(look(f),[]);
  // A secret stays hidden, in the same colors.
  const s=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
  s.update([{id:'s',revision:'r',answerable:true,questions:[{id:'q',question:'Secret?',secret:true}]}],'',{styles,labels:{sent:'✓ 답 보냄'}});
  s.enter();s.input(Buffer.from('FAKE_SECRET\r'));await tick();
  assert.deepEqual(look(s),[[['✓ 답 보냄',150,false],[' · ',-1,true],['•••',253,false]]]);
+ // Several questions in one sent item: each answer keeps its own question head, cut at ten.
+ const m=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
+ m.update([{id:'m',revision:'r',answerable:false,request_state:'submitted',sent:['A1','A2'],questions:[{id:'q1',question:'첫째 질문은 무엇인가요?',choices:['A1','B1']},{id:'q2',question:'둘째?',choices:['A2','B2']}]}],'',{styles,labels:{sent:'✓ 답 보냄'}});
+ m.update([{id:'m',revision:'r',answerable:false,request_state:'received',sent:['A1','A2'],questions:[{id:'q1',question:'첫째 질문은 무엇인가요?',choices:['A1','B1']},{id:'q2',question:'둘째?',choices:['A2','B2']}]}],'',{styles,labels:{sent:'✓ 답 보냄'}});
+ assert.deepEqual(look(m),[[['✓ 답 보냄',150,false],[' · ',-1,true],['A1 (첫째 질문은 무엇인…), A2 (둘째?)',253,false]]]);
  // A wait answered elsewhere is summarized but never one a press answers here; beside an open one,
  // the open one is summarized.
  const w=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});

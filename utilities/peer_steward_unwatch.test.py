@@ -898,6 +898,60 @@ class OldIdAfterClearTest(f.GrantFixture):
         self.assertEqual(self.marker_path.read_bytes(), before)
         self.assertEqual((self.receipts(), self.settled('a1')), ([], []))
 
+    def test_same_window_resumed_old_id_off_releases_its_own_role(self):
+        # A1 handed its role to A2, then the same window resumes A1 (same
+        # seat, same native session) and A1 watches z there — its own new
+        # role. `steward off` from that same window must release A1's own
+        # role, not fail relation-unresolved over the handed-over generation.
+        self.hand_over()
+        self.watch('z', self.seat)
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2', 'z': 'a1'})
+        self.assertEqual(self.off('a1'), (0, ['released', 'steward=off harness=claude session_id=a1']))
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2'})
+
+    def test_two_hop_resumed_old_id_off_releases_only_its_own_role(self):
+        # A1 -> A2 -> A3, then A1 resumed in the same window watches z and
+        # turns steward off: only A1's own z role may release; A3's role
+        # (x, y) must stay open (round-2 review symptom C).
+        self.hand_over()
+        self.snapshot('a2', 'a3')
+        self.commit(new='a3')
+        self.watch('z', self.seat)
+        self.assertEqual(self.winners(), {'x': 'a3', 'y': 'a3', 'z': 'a1'})
+        self.assertEqual(self.off('a1'), (0, ['released', 'steward=off harness=claude session_id=a1']))
+        self.assertEqual(self.open_roles(), [('a3', ('x', 'y'))])
+        self.assertEqual(self.winners(), {'x': 'a3', 'y': 'a3'})
+
+    def test_release_without_relation_picks_the_held_role_only_when_unique(self):
+        # Direct record_steward_release without a relation: the shared
+        # selection rule picks the actor's held role when it is unique, and
+        # refuses when held candidates are ambiguous.
+        self.hand_over()
+        self.watch('z', self.seat)
+        generation = self.ho.steward_marker_generation(
+            __import__('json').loads(self.marker_path.read_text()))
+        with self.tidy.seat_lock(self.seat.key):
+            self.assertTrue(self.ho.record_steward_release(
+                self.seat, 'claude', 'a1', generation))
+        self.assertEqual(self.open_roles(), [('a2', ('x', 'y'))])
+        me = {'harness': 'claude', 'sid': 'a1'}
+        other = {'harness': 'claude', 'sid': 'a2'}
+        held = {'holder': me, 'origin': me, 'lineage': []}
+        held2 = {'holder': me, 'origin': me, 'lineage': [], 'targets': ['other']}
+        predecessor = {'holder': other, 'origin': me, 'lineage': [{'from': 'a1', 'to': 'a2'}]}
+        multi_hop = {'holder': {'harness': 'claude', 'sid': 'a3'}, 'origin': me,
+                     'lineage': [{'from': 'a1', 'to': 'a2', 'snapshot_id': 's1'},
+                                 {'from': 'a2', 'to': 'a3', 'snapshot_id': 's2'}]}
+        broken_hop = {'holder': {'harness': 'claude', 'sid': 'a3'}, 'origin': me,
+                      'lineage': [{'from': 'a1', 'to': 'a2', 'snapshot_id': 's1'},
+                                  {'from': 'a9', 'to': 'a3', 'snapshot_id': 's2'}]}
+        self.assertIs(self.ho._release_selection([held, predecessor], 'claude', 'a1'), held)
+        self.assertIsNone(self.ho._release_selection([held, held2], 'claude', 'a1'))
+        self.assertIsNone(self.ho._release_selection([predecessor], 'claude', 'a1'))
+        self.assertIs(self.ho._release_selection([multi_hop], 'claude', 'a1'), multi_hop)
+        self.assertIsNone(self.ho._release_selection([broken_hop], 'claude', 'a1'))
+
     def test_old_id_unwatch_changes_nothing_and_revives_no_holder(self):
         self.hand_over()
         before = self.marker_path.read_bytes()

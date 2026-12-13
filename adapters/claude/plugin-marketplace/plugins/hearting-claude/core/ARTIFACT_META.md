@@ -504,6 +504,11 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   are never written; only the open `backlog.md` decides what is still open.
 - **Readers.** The panel's BACKLOG part, its board and the entrance only read it. It is written by
   `hearting run backlog add` (one job in this form, `utilities/backlog.py`) or by hand, which needs only this rule.
+- **Commands.** Beside `add`, the same tool edits one job block at a time, by exact title prefix
+  (exactly one match or nothing is written): `hearting run backlog close '<title prefix>' [--text '<decision and evidence>']`
+  (the block moves to `backlog-closed.md` with its `closed:` line), `hearting run backlog state '<title prefix>' <state> [--note '<text>']`,
+  and `hearting run backlog note '<title prefix>' '<text>'` (the next `noteN:` line). All share `add`'s lock,
+  `.backlog.md.bak` copy and whole-file swap, and no byte outside the edited block (and the `갱신` stamp) changes.
   All three read the jobs, their lines and their topics by this one rule (`utilities/backlog_items.py`)
   and count each kind (`FIX`, `TASK`, `NOTE`, `TBD`) and state the same. With a topic in the document
   the board opens grouped by topic (`o`; `k`, `a`, `d` the other groupings), an opened job's lines carry

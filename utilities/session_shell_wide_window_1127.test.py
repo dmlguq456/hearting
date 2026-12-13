@@ -244,8 +244,8 @@ let hold='screen-large';
 const block=create({changed(){},answer:async()=>({state:'submitted'}),action(){},hold:()=>hold});
 const sent={id:'sent',revision:'r0',answerable:false,request_state:'submitted',sent:['A'],questions:[{id:'q',question:'Q',choices:['A']}]};
 block.update([sent],'',{labels:{hold_screen_large:'TOO-LARGE'}});
-assert.deepEqual(block.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · A · TOO-LARGE']);
-hold='';assert.deepEqual(block.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · A']);
+assert.deepEqual(block.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · A (Q) · TOO-LARGE']);
+hold='';assert.deepEqual(block.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · A (Q)']);
 """
         import subprocess
         done = subprocess.run(["node", "-e", code, str(ROOT / "utilities/session-shell/block-input.cjs")],

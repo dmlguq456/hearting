@@ -46,7 +46,7 @@ class QuestionAnswerLine(unittest.TestCase):
                 signal, envelope = self.f.ask(harness, "line-" + harness)
                 self.f.submit(envelope, "네, 그렇게 하세요")
                 calls, ref, row = self.f.courier(signal)
-                self.assertEqual(calls, ["↳ 질문에 답함: 네, 그렇게 하세요"])
+                self.assertEqual(calls, ["↳ 질문에 답함: 네, 그렇게 하세요 (PRIVATE-QUESTION-SENTINE…)"])
                 shown = calls[0]
                 for noise in ("HEARTING_RECEIPT", "runtime-from", "request=S4:", "ref=", "sid=", "pane=",
                               "Hearting notice", "required_action"):
@@ -82,14 +82,14 @@ class QuestionAnswerLine(unittest.TestCase):
         first, first_envelope = self.f.ask("claude", "same-line", text="첫 질문")
         self.f.submit(first_envelope, "네")
         calls, ref1, _row1 = self.f.courier(first)
-        self.assertEqual(calls, ["↳ 질문에 답함: 네"])
+        self.assertEqual(calls, ["↳ 질문에 답함: 네 (첫 질문)"])
         self.f.consume(first, calls[0])
         self.assertEqual(self.source(first)["completion"]["action_id"], "fixture-action")
         self.assertEqual(self.f.peer._read_pending(ref1)["state"], "received")
         second, second_envelope = self.f.ask("claude", "same-line", text="둘째 질문")
         self.f.submit(second_envelope, "네")
         calls, ref2, _row2 = self.f.courier(second)
-        self.assertEqual(calls, ["↳ 질문에 답함: 네"])
+        self.assertEqual(calls, ["↳ 질문에 답함: 네 (둘째 질문)"])
         self.assertNotEqual(ref1, ref2)
         self.assertEqual(self.f.peer._read_pending(ref2)["state"], "queued")
         recipient = {"harness": "claude", "session_id": "same-line"}
@@ -115,7 +115,7 @@ class QuestionAnswerLine(unittest.TestCase):
         plain, plain_envelope = self.f.ask("claude", "line-plain", text="토큰?")
         self.f.submit(plain_envelope, "공개 답")
         calls, _ref, _row = self.f.courier(plain)
-        self.assertEqual(calls, ["↳ 질문에 답함: 공개 답"])
+        self.assertEqual(calls, ["↳ 질문에 답함: 공개 답 (토큰?)"])
         context = self.f.consume(plain, calls[0])
         self.assertIn("공개 답", context)
         self.assertNotIn(SECRET_NOTE, context)
@@ -125,7 +125,7 @@ class QuestionAnswerLine(unittest.TestCase):
         signal, envelope = self.f.ask("claude", "line-unreadable", text="질문")
         self.f.submit(envelope, "SECRET-SENTINEL-VALUE")
         record = self.f.record(signal)
-        self.assertEqual(sweep.delivery_display_text([(self.f.root, [record])]), "↳ 질문에 답함: SECRET-SENTINEL-VALUE")
+        self.assertEqual(sweep.delivery_display_text([(self.f.root, [record])]), "↳ 질문에 답함: SECRET-SENTINEL-VALUE (질문)")
         self.assertFalse(sweep.delivery_holds_secret_answer([(self.f.root, [record])]))
         source = self.source(signal)
         for label, change in (("source gone", lambda: None),
@@ -210,7 +210,7 @@ class QuestionAnswerLine(unittest.TestCase):
             first, first_envelope = self.f.ask(harness, sid, text="첫 질문", secret=secret)
             self.f.submit(first_envelope, answer)
             calls, first_ref, _row = self.f.courier(first)
-            self.assertEqual(calls, ["↳ 질문에 답함: " + ("•••" if secret else answer)])
+            self.assertEqual(calls, ["↳ 질문에 답함: " + ("•••" if secret else answer + " (첫 질문)")])
             self.assertEqual(self.f.peer._read_pending(first_ref)["state"], "queued")
             store = peer_obligations.ObligationStore(self.f.root)
             for duty in store.list(kinds={"run-notice"}):
@@ -242,7 +242,11 @@ class QuestionAnswerLine(unittest.TestCase):
                 patch.stop()
         self.assertEqual(len(calls), 1, calls)
         transfer = self.f.peer._read_transfer_record(ref)
-        self.assertNotIn("display", transfer)   # the full form's case: no one-line form was sealed
+        # The full form's case: no one-line form was sealed — except an ordinary
+        # same-line-waiting second answer, whose line now differs by its question
+        # head, so it seals its own one-line form (secret lines stay identical).
+        if secret or case != "same-line-waiting":
+            self.assertNotIn("display", transfer)
         return signal, calls[0], ref, transfer, self.f.bodies[-1]
 
     def assert_pointer(self, signal, window, ref, body, secret="SECRET-SENTINEL-VALUE"):
@@ -791,6 +795,8 @@ class QuestionAnswerLine(unittest.TestCase):
     def test_an_ordinary_answers_full_form_is_unchanged(self):
         for harness, case in self.CASES:
             with self.subTest(harness=harness, case=case):
+                if case == "same-line-waiting":
+                    continue  # heads differ now: the second ordinary answer seals its own line form
                 signal, window, ref, transfer, body = self.deliver(harness, case, "공개 답", False)
                 self.assertNotIn("body_ref", transfer)
                 self.assertEqual(window, body + "\n\n(runtime-from: runtime [?] Hearting runtime ; ref=" + ref + ")")

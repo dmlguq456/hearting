@@ -112,6 +112,53 @@ console.log(JSON.stringify({checked:out.checked,line:out.line,chosenGap:out.chos
 """
 
 
+class NativeBackgroundFaceTest(unittest.TestCase):
+    def test_native_background_face_from_sampled_cells(self):
+        script = r"""
+const assert=require('node:assert/strict'),path=require('node:path');
+const {bgFace,bgColor,majorityBgFace,majorityBgColor}=require(path.join(process.argv[1],'succession.cjs'));
+const pv=require(path.join(process.argv[1],'panel-view.cjs'));
+assert.equal(bgFace('48;2;30;30;46'),'dark');
+assert.equal(bgFace('48;2;245;243;238'),'light');
+assert.equal(bgFace('48;5;235'),'dark');
+assert.equal(bgFace('48;5;255'),'light');
+assert.equal(bgFace('48;5;220'),'light');   // palette cube (255,215,135)-ish: bright
+assert.equal(bgFace('48;5;236'),'dark');
+assert.equal(bgFace('49'),'');
+assert.equal(bgFace('48;5;3'),'');          // system palette: not judged
+assert.equal(majorityBgFace(['48;2;30;30;46','48;2;245;245;245','48;2;30;30;46','49']),'dark');
+assert.equal(majorityBgFace(['49','48;5;3']),'');
+assert.equal(majorityBgFace([]),'');
+assert.equal(bgColor('48;2;30;30;46'),'#1e1e2e');
+assert.equal(bgColor('48;5;220'),'#ffd700');
+assert.equal(bgColor('48;5;235'),'#262626');
+assert.equal(bgColor('49'),'');
+assert.equal(bgColor('48;5;3'),'');
+assert.equal(majorityBgColor(['48;2;30;30;46','48;5;235','48;2;30;30;46','49']),'#1e1e2e');
+assert.equal(majorityBgColor([]),'');
+// The panel stands on the sampled ground itself; shade/veil steps derive from it.
+const gt=pv.groundTone;
+assert.equal(gt('#1e1e2e','ground',1<<24),'#1e1e2e');
+assert.equal(gt('#1e1e2e','light',1<<24),'#1b1b29');
+assert.equal(gt('#1e1e2e','medium',1<<24),'#212133');
+assert.equal(gt('#1e1e2e','veil',1<<24),'#32324c');
+assert.equal(gt('#f5f3ee','veil',1<<24),'#c9c7c3');
+assert.equal(gt('','ground',1<<24),undefined);
+const ap=pv.appearance;
+const plain=ap([[{text:'x'}]],{},{colors:1<<24,background:'dark',ground:'#1e1e2e'});
+assert.equal(plain[0][0].background,'#1e1e2e');
+const shaded=ap([[{text:'x'}]],{shade:'medium'},{colors:1<<24,background:'dark',ground:'#1e1e2e'});
+assert.equal(shaded[0][0].background,'#212133');
+const ungrounded=ap([[{text:'x'}]],{},{colors:1<<24,background:'dark'});
+assert.equal(ungrounded[0][0].background,undefined);
+const kept=ap([[{text:'x',background:52}]],{},{colors:1<<24,background:'dark',ground:'#1e1e2e'});
+assert.equal(kept[0][0].background,52);
+console.log('bgface ok');
+"""
+        result = subprocess.run(["node", "-e", script, str(SHELL)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 class PopupGroundTest(unittest.TestCase):
     def test_the_popup_ground_each_face_and_color_count_and_every_word_reads_on_it(self):
         result = subprocess.run(["node", "-e", SCRIPT, str(SHELL)], capture_output=True, text=True, timeout=60)
