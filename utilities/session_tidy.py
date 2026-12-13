@@ -2860,13 +2860,11 @@ def annotate_memory_changes(memory: dict, project: str) -> Optional[dict]:
         if not project or (memory.get("project") and memory["project"] != project):
             return None
         refs = memory.get("refs") or []
-        ids = [r.get("id") for r in refs if isinstance(r, dict)]
-        visible = mem.reference_snapshot(ids, project=project, labels=None, main_session=True, strict=True)
         # Legacy cards lack a digest. A sentinel permits checking a replacement
         # chain, but must never manufacture an update for an unchanged record.
         comparison = [dict(r, body_sha256=r.get("body_sha256") or "0" * 64)
                       for r in refs if isinstance(r, dict)]
-        changes = mem.reference_updates(comparison, project=project, labels=None, main_session=True)
+        visible, changes = mem.reference_view(comparison, project=project, labels=None, main_session=True)
         baselined = {r.get("id") for r in refs if isinstance(r, dict) and r.get("body_sha256")}
         changes = [change for change in changes if change.get("to") or change.get("id") in baselined]
         annotations = {}

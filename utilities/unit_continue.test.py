@@ -582,6 +582,12 @@ class MemoryChangesPromptTest(unittest.TestCase):
         with mock.patch.object(self.mem, "DB", self.store / "gone.db"):
             self.assertEqual(self.prompt(), self.prompt(current=""))
 
+    def test_failed_reference_comparison_omits_resume_change_and_footer(self):
+        self.record(body="표 v2")
+        self.archive(FIRST, self.saved_prompt([("A", "표 v1")]))
+        with mock.patch.object(self.mem, "reference_updates", side_effect=OSError("read failed")):
+            self.assertEqual(self.prompt(), self.prompt(current=""))
+
     def test_owner_requests_and_replacements_use_the_same_resume_comparison(self):
         self.record(body="표 v2")
         self.archive(FIRST, self.saved_prompt([("A", "표 v1")]), worker_type="owner", unit="_kernel/owner",

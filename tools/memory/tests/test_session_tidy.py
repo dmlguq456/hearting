@@ -3397,6 +3397,33 @@ class MemoryLayerTest(TidyCase):
             later = st.run_hook("claude", "prompt", "sid-next", cwd=str(self.cwd))
             self.assertIn("- mem-0 [새] 기억 0 제목", later)
 
+    def test_failed_change_lookup_never_discloses_legacy_or_replacement_and_keeps_receipt(self):
+        self.card("sid-A", "카드 본문")
+        with self.library():
+            mem = runner.td.load_mem()
+            project = mem.project_key(self.cwd)
+            with contextlib.closing(mem.get_con()) as con:
+                con.executemany("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline) "
+                                "VALUES(?,'durable','project','preference',?,'body',?)",
+                                [(rid, project, rid + ' title') for rid in ('old', 'replacement')])
+                con.execute("UPDATE records SET status='superseded',superseded_by='replacement' WHERE id='old'")
+                con.commit()
+            refs = [{"id": "mem-0", "kind": "새", "headline": "기억 0 제목"},
+                    {"id": "old", "kind": "새", "headline": "old title"}]
+            self.update(refs=refs, batch="failure", status="applied", project=project)
+            self.confirmed_handover("claude", "sid-A", "sid-next")
+            with mock.patch.object(mem, "reference_updates", side_effect=sqlite3.OperationalError("read failed")):
+                got = st.run_hook("claude", "start", "sid-next", source="clear", cwd=str(self.cwd))
+            self.assertIn("카드 본문", got)
+            for secret in ("[참고할 기억]", "mem-0", "기억 0 제목", "old title", "replacement"):
+                self.assertNotIn(secret, got)
+            seat = st.resolve_seat("claude", str(self.cwd), sid="sid-A")
+            consumed = st.read_json(st._consumed_path(st.session_seat(seat, "claude", "sid-A"))) or {}
+            self.assertNotIn("memory_revision", consumed)
+            later = st.run_hook("claude", "prompt", "sid-next", cwd=str(self.cwd))
+            self.assertIn("- mem-0 [새] 기억 0 제목", later)
+            self.assertIn("- old → replacement [이후 대체] replacement title", later)
+
     def test_only_memory_refs_changes_and_the_same_batch_result_is_a_no_op(self):
         self.card("sid-A", "카드 본문")
         before = self.read()
@@ -8759,6 +8786,36 @@ class CompactionPositionTest(TidyCase):
 
 
 class ReferenceSnapshotTest(TidyCase):
+    def test_reference_view_keeps_visibility_and_changes_in_one_wal_snapshot(self):
+        from test_tidy_apply import load_fresh_mem
+        with self.library():
+            mem = load_fresh_mem("mem_reference_concurrent")
+            with contextlib.closing(mem.get_con()) as writer:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.executemany("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline) "
+                                   "VALUES(?,'durable','project','preference','p',?,?)",
+                                   [("changed", "v2", "changed title"), ("old", "v1", "old title"),
+                                    ("replacement", "v2", "replacement title")])
+                writer.execute("UPDATE records SET status='superseded',superseded_by='replacement' WHERE id='old'")
+                writer.commit()
+                refs = [{"id": "changed", "body_sha256": mem.reference_digest("v1")},
+                        {"id": "old", "body_sha256": "0" * 64}]
+                snapshot = mem.reference_snapshot
+
+                def restrict_after_snapshot(*args, **kwargs):
+                    result = snapshot(*args, **kwargs)
+                    writer.execute("UPDATE records SET injection_flag=1 WHERE id IN ('changed','replacement')")
+                    writer.commit()
+                    return result
+
+                with mock.patch.object(mem, "reference_snapshot", side_effect=restrict_after_snapshot):
+                    visible, changes = mem.reference_view(refs, project="p", labels=None, main_session=True)
+                self.assertEqual(set(visible), {"changed"})
+                self.assertEqual([(c["id"], c.get("to"), c["body"]) for c in changes],
+                                 [("changed", None, "v2"), ("old", "replacement", "v2")])
+                visible, changes = mem.reference_view(refs, project="p", labels=None, main_session=True)
+                self.assertEqual((visible, changes), ({}, []))
+
     def test_readonly_snapshot_requires_matching_recipient_and_content_fingerprint(self):
         from test_tidy_apply import load_fresh_mem
         with self.library():

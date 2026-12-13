@@ -3289,7 +3289,8 @@ def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree,
             return ""
         project = mem.project_key(worktree)
         refs = [{"id": rid, "body_sha256": digest} for rid, digest in baselines.items()]
-        changes = mem.reference_updates(refs, project=project, labels=labels, owner_field_only=owner_field_only)
+        visible, changes = mem.reference_view(refs, project=project, labels=labels,
+                                              owner_field_only=owner_field_only)
         lines, reported = [], {}
         for change, line in mem.reference_change_lines(changes):
             lines.append(line)
@@ -3299,7 +3300,6 @@ def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree,
             return ""
         # A footer is part of the prompt too. Do not copy IDs that are no longer visible.
         # A visible change dropped by the budget keeps its old baseline for the next turn.
-        visible = mem.reference_snapshot(baselines, project=project, labels=labels, owner_field_only=owner_field_only)
         deferred = {change["id"] for change in changes}
         baseline = {rid: digest for rid, digest in baselines.items() if rid in visible or rid in deferred}
         baseline.update(reported)

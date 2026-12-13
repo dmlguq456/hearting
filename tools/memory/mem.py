@@ -2634,7 +2634,8 @@ def _reference_headline(headline):
     return " ".join(str(headline or "").split())[:120]
 
 
-def reference_snapshot(ids, *, project, labels, main_session=False, strict=False, owner_field_only=False):
+def reference_snapshot(ids, *, project, labels, main_session=False, strict=False, owner_field_only=False,
+                       _connection=None):
     """Read eligible referenced records in one bounded, read-only snapshot.
 
     Unlike selection, an unknown recipient axis is not evidence of authority to
@@ -2649,10 +2650,12 @@ def reference_snapshot(ids, *, project, labels, main_session=False, strict=False
         return {}
     con = None
     try:
-        con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-        deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
-        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
-        con.execute("BEGIN")
+        con = _connection
+        if con is None:
+            con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+            deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
+            con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+            con.execute("BEGIN")
         if not ids:
             con.execute("SELECT id FROM records LIMIT 1").fetchall()
             return {}
@@ -2679,11 +2682,12 @@ def reference_snapshot(ids, *, project, labels, main_session=False, strict=False
             raise
         return {}
     finally:
-        if con is not None:
+        if con is not None and _connection is None:
             con.close()
 
 
-def reference_updates(refs, *, project, labels, main_session=False, owner_field_only=False):
+def reference_updates(refs, *, project, labels, main_session=False, owner_field_only=False,
+                      strict=False, _connection=None):
     """Return proven body changes or fully visible replacement chains.
 
     The whole comparison uses one read transaction. A replacement is reported
@@ -2691,14 +2695,20 @@ def reference_updates(refs, *, project, labels, main_session=False, owner_field_
     this recipient. An unreadable or ambiguous hop makes the entire chain silent.
     """
     refs = [ref for ref in refs if isinstance(ref, dict) and isinstance(ref.get("id"), str)][:32]
-    if not refs or not project or (labels is None and not main_session) or not DB.is_file():
+    if not project or (labels is None and not main_session) or not DB.is_file():
+        if strict:
+            raise OSError("reference updates unavailable")
+        return []
+    if not refs:
         return []
     con = None
     try:
-        con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-        deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
-        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
-        con.execute("BEGIN")
+        con = _connection
+        if con is None:
+            con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+            deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
+            con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+            con.execute("BEGIN")
         known = _bootstrap_known(labels, project)
         conflicts = ("AND NOT EXISTS (SELECT 1 FROM sync_conflicts c "
                      "WHERE c.record_id=r.id AND c.resolved_by IS NULL) "
@@ -2776,10 +2786,31 @@ def reference_updates(refs, *, project, labels, main_session=False, owner_field_
                 break
         return changes
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, sync_v2.SyncInvariantError):
+        if strict:
+            raise
         return []
     finally:
-        if con is not None:
+        if con is not None and _connection is None:
             con.close()
+
+
+def reference_view(refs, *, project, labels, main_session=False, owner_field_only=False):
+    """Read current visibility and changes from the same fail-closed SQLite snapshot."""
+    refs = [ref for ref in refs if isinstance(ref, dict) and isinstance(ref.get("id"), str)][:32]
+    if not project or (labels is None and not main_session) or not DB.is_file():
+        raise OSError("reference view unavailable")
+    con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+    try:
+        deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
+        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        con.execute("BEGIN")
+        options = dict(project=project, labels=labels, main_session=main_session,
+                       owner_field_only=owner_field_only, strict=True, _connection=con)
+        visible = reference_snapshot([ref["id"] for ref in refs], **options)
+        changes = reference_updates(refs, **options)
+        return visible, changes
+    finally:
+        con.close()
 
 
 def reference_change_lines(changes, *, titles_only=False):
