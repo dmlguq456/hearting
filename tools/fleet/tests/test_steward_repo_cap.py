@@ -474,6 +474,12 @@ class _ProcessFixture(_RepoFixture):
         path.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid}}) + "\n")
         return path
 
+    def compressed_rollout(self, sid, day="28"):
+        path = self.codex_home / "sessions" / "2026" / "10" / day / f"rollout-2026-10-{day}T00-00-00-{sid}.jsonl.zst"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"zstd-bytes-the-test-never-reads")
+        return path
+
     def codex_holding(self, sid):
         path = self.rollout(sid)
         proc, _ = self.spawn("codex", "import time; f = open(%r); print('ready', flush=True); "
@@ -558,6 +564,24 @@ class SessionLivenessCodexTest(_ProcessFixture, unittest.TestCase):
         self.rollout(CODEX_X, day="27")
         self.assertEqual(self.state("codex", CODEX_X), "ended")
         self.rollout(CODEX_X, day="28")
+        self.assertEqual(self.state("codex", CODEX_X), "unknown")
+
+    def test_c10_compressed_only_rollout_nobody_holds_is_ended(self):
+        # Codex compresses idle rollouts to .jsonl.zst: presence must see the
+        # compressed file, or every compressed (resumable) thread reads unknown
+        # forever and its stale marker keeps the check duty.
+        self.compressed_rollout(CODEX_X)
+        self.assertEqual(self.state("codex", CODEX_X), "ended")
+
+    def test_c11_plain_and_compressed_same_stem_is_one_rollout(self):
+        # The moment mid-compression, both forms of one rollout stand: one rollout.
+        self.rollout(CODEX_X)
+        self.compressed_rollout(CODEX_X)
+        self.assertEqual(self.state("codex", CODEX_X), "ended")
+
+    def test_c12_two_different_compressed_rollouts_is_unknown(self):
+        self.compressed_rollout(CODEX_X, day="27")
+        self.compressed_rollout(CODEX_X, day="28")
         self.assertEqual(self.state("codex", CODEX_X), "unknown")
 
     def test_c5_unreadable_fd_table_or_process_list_is_unknown(self):

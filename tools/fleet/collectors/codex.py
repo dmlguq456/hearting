@@ -1299,6 +1299,43 @@ def exact_rollout_for_session_id(session_id, homes=None):
     return paths.pop() if len(paths) == 1 else None
 
 
+def rollout_exists_for_session_id(session_id, homes=None):
+    """Whether exactly one rollout (plain or Codex-compressed) carries this sid.
+
+    Presence only, for the steward end proof: Codex compresses idle rollouts to
+    ``.jsonl.zst``, which ``exact_rollout_for_session_id`` cannot open or see, so a
+    compressed-only thread read as absent there. A plain file and its compressed
+    twin share one stem (the compression moment) and count once; two different
+    rollout stems fail closed (False) exactly as duplicates do for the exact path.
+    Returns paths for nothing; callers that read rollout JSON keep using
+    ``exact_rollout_for_session_id`` unchanged.
+    """
+    if not isinstance(session_id, str) or _sid("rollout-x-%s.jsonl" % session_id) != session_id:
+        return False
+    raw_homes = list(homes) if homes is not None else [_home()]
+    stems = set()
+    seen_homes = set()
+    for raw_home in raw_homes:
+        if not isinstance(raw_home, (str, bytes, os.PathLike)):
+            continue
+        home = os.path.realpath(os.path.expanduser(os.fspath(raw_home)))
+        if home in seen_homes:
+            continue
+        seen_homes.add(home)
+        root = os.path.join(home, "sessions")
+        for suffix in (".jsonl", ".jsonl.zst"):
+            pattern = "rollout-*-%s%s" % (session_id, suffix)
+            for path in glob.glob(os.path.join(root, "*", "*", "*", pattern)):
+                real = os.path.realpath(path)
+                stems.add(real[:-len(suffix)] if real.endswith(suffix) else real)
+            for path in glob.glob(os.path.join(root, pattern)):
+                real = os.path.realpath(path)
+                stems.add(real[:-len(suffix)] if real.endswith(suffix) else real)
+        if len(stems) > 1:
+            return False
+    return len(stems) == 1
+
+
 def _is_subagent(meta):
     source = meta.get("source")
     return (
