@@ -147,6 +147,28 @@ const HUES={dark:{217:210},light:{253:237,252:238,150:22,186:58,217:88,116:23,20
   208:130,99:55,43:29,69:26,214:130,205:162,180:94,38:24}};
 const LINES=new Set(['frame','route','messages']);
 function face(theme,background){return theme==='light'?'light':background==='light'||background==='dark'?background:'';}
+// The ground a native painted itself (host.cjs samples its screen cells):
+// panel/strip cells that would otherwise keep the terminal's own background
+// stand on it, and shade/veil steps derive from it instead of the face's
+// fixed steps. Popup earth tones never take it. A shade steps the sampled
+// color darker ('light' shade) or lighter ('medium'); the veil lifts a dark
+// ground (or lowers a light one) so what stands behind a popup still dims.
+function groundRgb(color){const m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(color||''));return m?m.slice(1).map(x=>parseInt(x,16)):null;}
+function to256(rgb){
+  let best=16,bd=Infinity;const steps=[0,95,135,175,215,255];
+  for(let n=16;n<256;n++){
+    const c=n>=232?[8+10*(n-232),8+10*(n-232),8+10*(n-232)]:[steps[Math.floor((n-16)/36)],steps[Math.floor((n-16)/6)%6],steps[(n-16)%6]];
+    const d=(c[0]-rgb[0])**2+(c[1]-rgb[1])**2+(c[2]-rgb[2])**2;
+    if(d<bd){bd=d;best=n;}}
+  return best;
+}
+function groundTone(color,key,colors){
+  const rgb=groundRgb(color);if(!rgb)return undefined;
+  const lum=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2];
+  const scale=key==='light'?0.9:key==='medium'?1.1:key==='veil'?(lum>=128?0.82:1.65):1;
+  const scaled=rgb.map(v=>Math.max(0,Math.min(255,Math.round(v*scale))));
+  return colors>256?'#'+scaled.map(v=>v.toString(16).padStart(2,'0')).join(''):to256(scaled);
+}
 // A moving frame cell's color: an arc or lit-frame shade from its face's ramp (0 the brightest); a wave
 // at `level` (0..1) between its face's two ends in 24-bit color, else on its ramp (the dimmest first);
 // the head rule's light step (1 the dimmest .. 5); a waiting step from its face's 256-color reds, or in
@@ -168,7 +190,7 @@ function orbitTone(part,F,colors,harness=''){
   }
   return F.breath[Math.max(0,Math.min(F.breath.length-1,k))];
 }
-function appearance(rows,configuration={},{colors=256,noColor=false,background='',harness=''}={}){
+function appearance(rows,configuration={},{colors=256,noColor=false,background='',harness='',ground=''}={}){
   const cfg={...defaults,...configuration},theme=['terminal','light','mono'].includes(cfg.theme)?cfg.theme:'terminal';
   if(noColor)return rows;
   const known=face(theme,background),full=colors>=256;
@@ -230,11 +252,17 @@ function appearance(rows,configuration={},{colors=256,noColor=false,background='
       // its zone's (11-27).
       else if((role==='kind'||role==='zone-rule')&&foreground!==null){/* kept as it is */}
       else if(foreground===null||dim||role==='secondary'){foreground=foreground===null&&!dim&&role!=='secondary'?F.body:F.secondary;dim=false;}
-      return {...part,foreground,dim,bold,background:F[shade]};
+      const gt=ground?groundTone(ground,shade,colors):undefined;
+      return {...part,foreground,dim,bold,background:gt!==undefined?gt:F[shade]};
     }
     // A declared light terminal: secondary text takes its color instead of a dim default.
     if(theme==='light'&&foreground===null&&dim){foreground=F.secondary;dim=false;}
-    return {...part,foreground,dim,bold};
+    const done={...part,foreground,dim,bold};
+    // Cells with no ground of their own stand on the native's painted ground
+    // where the host sampled one (opencode); everywhere else they keep the
+    // terminal's own, exactly as before.
+    if(ground&&done.background===undefined){const gt=groundTone(ground,'ground',colors);if(gt!==undefined)done.background=gt;}
+    return done;
   }));
 }
 // A combining mark or joined emoji stays with the character it belongs to.
@@ -370,7 +398,7 @@ function tabView(tab,model,on){
   // live in the requests tab, and the tab row's `요청 N` tells of the ones to answer.
   return {...view,model:{...base,requests:[],messages:[],memory_items:[],memory:[]}};
 }
-function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',folded=false,resourcesOpen=false,tab='work'},fromTab=false){
+function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',ground='',folded=false,resourcesOpen=false,tab='work'},fromTab=false){
   // Spec rule 49 (c): a folded panel is the strip under the native area, in every placement.
   folded=folded===true&&!settings;
   const view=tabView(tab,model,!!side&&!folded&&!settings);model=view.model;
@@ -587,14 +615,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     for(const sp of spans)if(sp.left<limit())hits.push({row:0,left:sp.left,right:Math.min(sp.right,limit()-1),action:sp.action});
     hits.push({row:0,left:0,right:width-1,action:'unfold'});
     const shown=new Set(body);
-    const painted=appearance(out,{...cfg,shade:'none'},{colors:model.colors??256,noColor:model.no_color===true,background,harness});
+    const painted=appearance(out,{...cfg,shade:'none'},{colors:model.colors??256,noColor:model.no_color===true,background,harness,ground});
     const spins=out.map((r,i)=>r.some(part=>part.spin)?i:-1).filter(i=>i>=0);
     const groupsPainted=['head',...(groups.some(g=>g.parts.some(p=>p.text==='CTX '))?['context']:[]),...(body.some(part=>quotaParts.has(part))?['quota']:[]),
       ...(wait.length&&body.some(p=>wait.includes(p))?['wait']:[]),...(groups.some(g=>g.route)?['route']:[])];
     const color=own&&own[1]!=='g_work_off'?own[1]:'dim';
     // The wait's cells, swapped by the host between the two reds on Fleet's beat (only those cells).
     const cells=blinkCells(out,measure,clean,0,1);
-    const look={...cfg,shade:'none'},paint={colors:model.colors??256,noColor:model.no_color===true,background,harness};
+    const look={...cfg,shade:'none'},paint={colors:model.colors??256,noColor:model.no_color===true,background,harness,ground};
     const motion=cells.length?{cells,at:tick=>appearance([cells.map(c=>({...c.blink,text:c.ch,blinkTone:blinkTone(tick)}))],look,paint)[0],
       next:tick=>blinkNext(tick)}:null;
     return {rows:painted,hits,color,groups:[...new Set(groupsPainted)],animated:spins.length>0||!!motion,spins,motion,folded:true};
@@ -2955,7 +2983,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   for(let i=0;i<count-2;i++)rows.push(frameRow(content[i]||[],i+1));
   rows.push(moving?joined([border(H-1,0,'└'),border(H-1,1,'─'),...foot.parts,...borderRun(H-1,2+foot.used,W-2),border(H-1,W-1,'┘')]):
     [frameText('└─'),...foot.parts,frameText('─'.repeat(Math.max(0,width-3-foot.used))+'┘')]);
-  const painted=appearance(rows,cfg,{colors:borderColors,noColor:model.no_color===true,background,harness});
+  const painted=appearance(rows,cfg,{colors:borderColors,noColor:model.no_color===true,background,harness,ground});
   // The rows whose spinner cells turn between paints (the host swaps only those cells).
   const spins=rows.map((row,i)=>row.some(part=>part.spin)?i:-1).filter(i=>i>=0&&i<count);
   // Only a blinking part needs the one-second repaint (a spinner and the frame turn on their own).
@@ -2983,7 +3011,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   if(waitBlinks)cells.push(...blinkCells(rows,measure,clean,1,count-1));
   const blinked=cells.length>framed;
   const motion=cells.length?{cells,
-    at:tick=>appearance([cells.map(c=>c.blink?{...c.blink,text:c.ch,blinkTone:blinkTone(tick)}:c.rule!==undefined?ruleLook(c.rule,tick,ruleLen):borderCell(place(c.row,c.col),c.ch,tick))],cfg,{colors:borderColors,noColor:model.no_color===true,background,harness})[0],
+    at:tick=>appearance([cells.map(c=>c.blink?{...c.blink,text:c.ch,blinkTone:blinkTone(tick)}:c.rule!==undefined?ruleLook(c.rule,tick,ruleLen):borderCell(place(c.row,c.col),c.ch,tick))],cfg,{colors:borderColors,noColor:model.no_color===true,background,harness,ground})[0],
     next:tick=>Math.min(blinked?blinkNext(tick):Infinity,framed?frameNext(tick):Infinity)}:null;
   function frameNext(tick){const local=borderTick(tick),shift=Math.trunc(tick)-local;
       if(ruleMoving){const r=ruleTick(tick);return Math.trunc(tick)+scanNext(r,ruleLen)-r;}
@@ -3150,9 +3178,11 @@ function popup({cols,rows,band=0,kind='text',title=[],body=[],sections=[],curren
 // native's rows, the panel, the strip; no other color, no background): its face's `veil` (an
 // unknown face the dark one's). Null where the panel shows no hue (mono, eight colors, NO_COLOR):
 // nothing is veiled there and the popup's frame is bright instead.
-function veil(configuration={},{colors=256,noColor=false,background=''}={}){
+function veil(configuration={},{colors=256,noColor=false,background='',ground=''}={}){
   const theme={...defaults,...configuration}.theme;
-  return noColor||!(colors>=256)||theme==='mono'?null:FACES[face(theme,background)||'dark'].veil;
+  if(noColor||!(colors>=256)||theme==='mono')return null;
+  if(ground){const gt=groundTone(ground,'veil',colors);if(gt!==undefined)return gt;}
+  return FACES[face(theme,background)||'dark'].veil;
 }
 // 11-16 (the person: "블록 안에서 구분선을 하나 긋고, 양식을 맞추자. [6c] claude opus 5.5 xhigh 이런식으로"): one peer request's
 // rows, drawn here alone for the route box (beside the native area and under it) and the MESSAGES popup. Its head reads
@@ -3607,7 +3637,7 @@ function stageWordOf(shape){return /^staged/.test(shape)?'staged':/^(|unknown|fr
 function stageLeadOf(r){const word=stageWordOf(String((r&&r.shape)||''));return word==='staged'?'':word;}
 function stageLinedOf(r){const shape=String((r&&r.shape)||''),n=Array.isArray(r&&r.stages)?r.stages.length:0;
   return shape!=='framed'&&(/^staged/.test(shape)?n>0:n>1);}
-module.exports={render,tabs:TABS,keyRows,defaults,fields,change,appearance,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,veil,
+module.exports={render,tabs:TABS,keyRows,defaults,fields,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,veil,
   RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,PEAK:WAVE_PEAK,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
   BORDER:{LIT:BORDER_LIT,ARC:BORDER_ARC,LAP:BORDER_LAP,SHADES:BORDER_SHADES,BREATHE:BORDER_BREATHE,BREATHE_STEPS:BORDER_BREATHE_STEPS,BREATHE_STEPS_256:BORDER_BREATHE_STEPS_256}};
 module.exports.routesBody=routesBody;

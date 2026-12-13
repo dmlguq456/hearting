@@ -598,7 +598,7 @@ function panelViewNow(){
   const model=stale?{...panelModel,stale}:panelModel;
   return panelView.render({width:panelColumns(),height:maxHeight(),side:geometry().side,
     model,native:displayValues,state:shown,sid,harness,frame:spinFrame(),since:motionSince(shown),sections:panelSections,configuration:displayConfiguration,
-    settings,routeScroll,focused:block.focused,cwd:process.cwd(),cellWidth,background:panelBackground(),folded:!expanded,resourcesOpen,tab:panelTab,
+    settings,routeScroll,focused:block.focused,cwd:process.cwd(),cellWidth,background:panelBackground(),ground:panelGroundColor(),folded:!expanded,resourcesOpen,tab:panelTab,
     brief:()=>block.summary(),sent:()=>block.sent()});
 }
 // One beat for everything that runs (Fleet's 100 ms spinner frame and its
@@ -1725,7 +1725,7 @@ function covered(y,x){const r=popupRect;return !!r&&y>=r.top&&y<r.top+r.height&&
 // at the frames it would have come at. Lifting or laying the veil writes every row whole once. Mono,
 // eight colors and NO_COLOR veil nothing (the popup's frame is bright there instead).
 let veiledFrame=null;
-function veilTone(){return popupLayer&&!fleetView&&!relay?panelView.veil(displayConfiguration,{colors:panelModel.colors??256,noColor:panelModel.no_color===true,background:panelBackground()}):null;}
+function veilTone(){return popupLayer&&!fleetView&&!relay?panelView.veil(displayConfiguration,{colors:panelModel.colors??256,noColor:panelModel.no_color===true,background:panelBackground(),ground:panelGroundColor()}):null;}
 // A serialized row in the veil: every SGR is the gray (a concealed cell stays concealed).
 function veilRow(row,tone){
   return String(row).replace(/\x1b\[([0-9;:]*)m/g,(_,list)=>{
@@ -1764,10 +1764,10 @@ const terminalBackground=(()=>{const value=String(process.env.COLORFGBG||''),bg=
 // screen's own painted cells instead (sampled once per screen revision);
 // Claude/Codex keep the terminal's word, and an unsampled screen falls back
 // to it exactly as before.
-let sampledBackground='',sampledRevision=-1;
-function panelBackground(){
-  if(harness!=='opencode')return terminalBackground;
-  if(screenRevision===sampledRevision)return sampledBackground||terminalBackground;
+let sampledColor='',sampledRevision=-1;
+function sampleGroundColor(){
+  if(harness!=='opencode')return '';
+  if(screenRevision===sampledRevision)return sampledColor;
   sampledRevision=screenRevision;
   const samples=[];
   try{
@@ -1777,9 +1777,20 @@ function panelBackground(){
     for(const y of [0,Math.max(0,rows-1),Math.floor(rows/2)])
       for(const x of [0,Math.max(0,cols-1),Math.floor(cols/2)])at(x,y);
   }catch{}
-  sampledBackground=succession.majorityBgFace(samples);
-  return sampledBackground||terminalBackground;
+  sampledColor=succession.majorityBgColor(samples);
+  return sampledColor;
 }
+function panelBackground(){
+  if(harness!=='opencode')return terminalBackground;
+  const hex=sampleGroundColor();
+  if(!hex)return terminalBackground;
+  const [r,g,b]=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16));
+  return succession.bgFace(`48;2;${r};${g};${b}`)||terminalBackground;
+}
+// The sampled color itself, for the places that stood on the terminal's own
+// background (the panel, the folded strip, shade and veil steps). Popup
+// earth tones never take it.
+function panelGroundColor(){return sampleGroundColor();}
 // #1586 review follow-up 5: the press targets carry the placement they were drawn for; a press
 // while the panel is being drawn for another placement (folding or opening) is dropped.
 let panelHitsPlacement='';

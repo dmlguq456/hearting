@@ -248,6 +248,9 @@ const frameLooks=()=>{const all=looks(),out=[];for(let y=0;y<rows;y++){const c=c
     // and a popup opened before it brings the fallback key words, a messages popup before its read none.
     await until(s=>has('READY_'+cfg.harness)(s)&&has('REPO')(s),'the native and the panel');
     await resize(90,24);frames.folded=await until(s=>has('READY_'+cfg.harness)(s)&&!has('REPO')(s),'the panel folded');await sleep(300);
+    if(cfg.paint_bg){let found=-1;for(let y=0;y<rows&&found===-1;y++){if(!frames.folded[y]||!frames.folded[y].includes('▴'))continue;
+      const line=term.buffer.active.getLine(y);for(let x=0;x<cols;x++){const c=line?.getCell(x);
+        if(c&&c.isBgRGB()){found='#'+c.getBgColor().toString(16).padStart(6,'0');break;}}}checks.strip_bg=found;}
     await key('\x1d',0);frames.popup=await until(has('p 패널 펼치기'),'the popup naming `p`');
     await key('p',0);frames.opened=await until(s=>has('REPO')(s)&&!box(s),'the panel opened by `p`');
     await key('\x1d',0);await until(s=>!!box(s),'the popup again');await key('r',0);frames.read=await until(s=>has('✉')(s)&&has('MESSAGES')(s),'the messages popup');
@@ -644,6 +647,17 @@ class SessionShellPopupTest(unittest.TestCase):
 
     def test_ground_opencode(self):
         self.ground('opencode')
+
+    def test_strip_stands_on_the_opencode_painted_ground(self):
+        # A dark-but-different painted native ground (30;30;46) under a dark
+        # terminal: the folded strip's cells take the painted color for
+        # opencode, while claude keeps the terminal's own (no painted ground).
+        got = self.popup('opencode', 'empty', colorterm='truecolor', colorfgbg='0;0',
+                         paint_bg='30;30;46')['checks']
+        self.assertEqual(got['strip_bg'], '#1e1e2e')
+        got = self.popup('claude', 'empty', colorterm='truecolor', colorfgbg='0;0',
+                         paint_bg='30;30;46')['checks']
+        self.assertEqual(got['strip_bg'], -1)
 
     def test_ground_opencode_native_light_bg_overrides_terminal_dark(self):
         # OpenCode paints its own (light) background while COLORFGBG says dark:

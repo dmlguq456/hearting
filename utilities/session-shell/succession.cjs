@@ -28,11 +28,12 @@ function color(c,bg) {
   return bg?'49':'39';
 }
 
-// The face (light/dark) of one background SGR string, or '' when the palette
-// cannot tell (default background, or a system color whose RGB the terminal
-// owns). OpenCode paints its theme background on its cells; sampled there it
-// names the ground the panel must stand on, whatever COLORFGBG claims.
-function bgFace(sgr) {
+// The canonical color ('#rrggbb') of one background SGR string, or '' when
+// the palette cannot tell (default background, or a system color whose RGB
+// the terminal owns). OpenCode paints its theme background on its cells;
+// sampled there it names the ground the panel must stand on, whatever
+// COLORFGBG claims.
+function bgColor(sgr) {
   const s=String(sgr||'');
   let rgb=null;
   const direct=/^48;2;(\d+);(\d+);(\d+)$/.exec(s);
@@ -45,7 +46,13 @@ function bgFace(sgr) {
     else if(n>=16){const steps=[0,95,135,175,215,255],v=n-16;rgb=[steps[Math.floor(v/36)],steps[Math.floor(v/6)%6],steps[v%6]];}
     else return '';
   }
-  const [r,g,b]=rgb;
+  return '#'+rgb.map(x=>Math.max(0,Math.min(255,x)).toString(16).padStart(2,'0')).join('');
+}
+
+function bgFace(sgr) {
+  const hex=bgColor(sgr);
+  if(!hex)return '';
+  const [r,g,b]=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16));
   return 0.299*r+0.587*g+0.114*b>=128?'light':'dark';
 }
 
@@ -54,6 +61,14 @@ function majorityBgFace(sgrs) {
   for(const sgr of sgrs||[]){const f=bgFace(sgr);if(f)counts.set(f,(counts.get(f)||0)+1);}
   let best='',n=0;
   for(const [f,count] of counts)if(count>n){best=f;n=count;}
+  return best;
+}
+
+function majorityBgColor(sgrs) {
+  const counts=new Map();
+  for(const sgr of sgrs||[]){const c=bgColor(sgr);if(c)counts.set(c,(counts.get(c)||0)+1);}
+  let best='',n=0;
+  for(const [c,count] of counts)if(count>n){best=c;n=count;}
   return best;
 }
 // The bytes the outer terminal receives for one VT row; the seed uses the same text. `mark` is a
@@ -178,4 +193,4 @@ function validate(seed) {
   return null;
 }
 
-module.exports={SCHEMA,cellAttr,color,bgFace,majorityBgFace,serialize,capture,restore,grid,validate};
+module.exports={SCHEMA,cellAttr,color,bgColor,bgFace,majorityBgFace,majorityBgColor,serialize,capture,restore,grid,validate};
