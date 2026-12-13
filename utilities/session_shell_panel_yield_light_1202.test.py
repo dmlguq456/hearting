@@ -169,6 +169,12 @@ HEIGHTS = range(14, 61)
 # The forms without tabs: the bottom layout, the folded strip, the settings screen.
 FORMS = [{"side": False, "height": h} for h in (6, 8, 12, 20)] + [{"folded": True, "height": 40}, {"side": False, "folded": True, "height": 10},
                                                                   {"height": 30, "settings": 2}]
+# The settings screen gained Fleet's allocation/steward rows after the before
+# renderer, so its cases pin the new screen's digest by width instead of the old
+# bytes (the pin still catches unintended changes to the existing eleven rows'
+# order, labels and button positions). Re-pin only when that screen changes on purpose.
+PINNED_SETTINGS_DIGESTS = {36: "ad4be862be527b2b58f047d666f5ddb7c6483fd8b5655a2e8ab458f02d948a85",
+                           90: "534a216bf027caba0f0970e933135a9efbcc8b2415e2ee68f284f49b5282d358"}
 _DRAWS = {}
 
 
@@ -194,6 +200,10 @@ class YieldMadeLight(unittest.TestCase):
         self.assertEqual(len(cases), sum(map(len, WIDTHS.values())) * len(HEIGHTS) * len(TABS) + 2 * 2 * len(FORMS) * 4)
         for case, was, now in zip(cases, before, after):
             where = {k: case[k] for k in ("width", "height", "tab", "side", "folded", "settings") if k in case}
+            if "settings" in case:
+                for draw in now:
+                    self.assertEqual(draw["digest"], PINNED_SETTINGS_DIGESTS[case["width"]], ("settings pinned", where))
+                continue
             self.assertEqual(now[0]["digest"], was[0]["digest"], ("first draw", where))
             self.assertEqual(now[1]["digest"], was[1]["digest"], ("the same screen again on another beat", where))
 
