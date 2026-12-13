@@ -46,6 +46,7 @@ import threading
 
 import contextlib
 import copy
+import datetime
 from dataclasses import dataclass, replace
 import hashlib
 import importlib.util
@@ -1170,8 +1171,66 @@ def _release_selection(candidates, harness: str, sid: str):
     return None
 
 
+def _entry_epoch(value) -> Optional[float]:
+    try:
+        return datetime.datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _trim_handed_targets(states: dict, relation_times: dict, source=None) -> dict:
+    """Drop handed-over targets a rewritten origin marker merely carried over.
+
+    A marker rewritten by its handed-over origin (a resumed old ID granted
+    again) carries a new digest, so the successor relation no longer
+    supersedes it wholesale and the handed targets resurrect as a ghost
+    relation. An entry merely carried over (not newer than the handover)
+    stays handed; an entry written after the handover — the origin
+    explicitly supervising that target again — is kept. `source` defaults
+    to `states` itself; release matching passes the whole canonical ledger
+    because the successor relation lives under the old generation while the
+    rewritten marker lives under the new one."""
+    handed: dict = {}
+    for identity, relation in (source or states).items():
+        lineage = relation.get("lineage") or []
+        if not lineage:
+            continue
+        origin = relation.get("origin") or {}
+        first = lineage[0] if isinstance(lineage[0], dict) else {}
+        when = relation_times.get(identity)
+        if when is None or first.get("from") != origin.get("sid"):
+            continue
+        for target in relation.get("targets") or ():
+            target_sid = target.get("session_id") if isinstance(target, dict) else None
+            if target_sid:
+                key = (relation.get("seat_key"), origin.get("harness"),
+                       origin.get("sid"), target_sid)
+                handed[key] = min(when, handed.get(key, when))
+    if not handed:
+        return states
+    trimmed = {}
+    for identity, relation in states.items():
+        if relation.get("lineage"):
+            trimmed[identity] = relation
+            continue
+        holder = relation.get("holder") or {}
+        kept = []
+        for target in relation.get("targets") or ():
+            target_sid = target.get("session_id") if isinstance(target, dict) else None
+            when = handed.get((relation.get("seat_key"), holder.get("harness"),
+                               holder.get("sid"), target_sid)) if target_sid else None
+            entry_ts = _entry_epoch(target.get("ts")) if when is not None else None
+            if when is None or entry_ts is None or entry_ts > when:
+                kept.append(target)
+        trimmed[identity] = (relation if len(kept) == len(relation.get("targets") or ())
+                             else {**relation, "targets": kept})
+    return trimmed
+
+
 def _role_states(seat_key: Optional[str] = None, *, rows=None, marker_relations=()) -> tuple[dict, set]:
     states, released = {}, set()
+    relation_times: dict = {}
     canonical = {}
     for relation in marker_relations:
         identity = (_role_identity(relation), "marker")
@@ -1192,6 +1251,9 @@ def _role_states(seat_key: Optional[str] = None, *, rows=None, marker_relations=
                               sort_keys=True, separators=(",", ":"))
             identity = (_role_identity(item), edge)
             states[identity] = item
+            row_ts = row.get("ts")
+            if isinstance(row_ts, (int, float)) and not isinstance(row_ts, bool):
+                relation_times[identity] = min(row_ts, relation_times.get(identity, row_ts))
             if key == item["seat_key"]:
                 canonical.setdefault(key, {})[identity] = item
         if (row.get("event") == "steward-release" and row.get("generation")
@@ -1204,9 +1266,16 @@ def _role_states(seat_key: Optional[str] = None, *, rows=None, marker_relations=
             if payload_identity:
                 whole = {identity: relation for identity, relation in canonical.get(key, {}).items()
                          if str(relation.get("generation")) == str(row["generation"])}
+                # The payload was written from the resolved (handed-trimmed)
+                # relation, so match it against both the ledger relation and
+                # its trimmed form; older rows carry the untrimmed identity.
+                trimmed_whole = _trim_handed_targets(
+                    whole, relation_times, source=canonical.get(key, {}))
                 released.update(identity for identity, relation in whole.items()
-                                if _role_identity(relation) == payload_identity
-                                and _role_actor(relation, row.get("harness"), row.get("sid")))
+                                if _role_actor(relation, row.get("harness"), row.get("sid"))
+                                and payload_identity in (
+                                    _role_identity(relation),
+                                    _role_identity(trimmed_whole[identity])))
                 continue
             # Old release rows have no full payload. Bind them with the same
             # selection rule record_steward_release writes by.
@@ -1238,7 +1307,7 @@ def _role_states(seat_key: Optional[str] = None, *, rows=None, marker_relations=
                         "harness": row.get("harness"), "sid": row.get("sid")}:
                     released.update(identity for identity, relation in whole_candidates.items()
                                     if relation is selected_whole)
-    return _current_roles(states), released
+    return _trim_handed_targets(_current_roles(states), relation_times), released
 
 
 def steward_marker_generation(marker: dict) -> str:

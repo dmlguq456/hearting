@@ -888,6 +888,40 @@ class OldIdAfterClearTest(f.GrantFixture):
     def settled(self, sid):
         return [c for c in self.check.calls if c[0] == 'settle_session' and c[1][1] == sid]
 
+    def test_resumed_old_id_new_grant_does_not_reclaim_handed_targets(self):
+        # A1 handed (x, y) to A2, then resumed in another window and granted
+        # again (watch z, then steward on): the handed targets stay A2's.
+        self.resumed()
+        self.run_as('a1', self.ps.cmd_steward, SimpleNamespace(state='on'))
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2', 'z': 'a1'})
+        roles = sorted((r['holder']['sid'],
+                        tuple(sorted(t['session_id'] for t in r['targets']
+                                     if t['session_id'])))
+                       for r in self.ho.resolved_steward_relations())
+        self.assertEqual(roles, [('a1', ('z',)), ('a2', ('x', 'y'))])
+
+    def test_same_window_resumed_old_id_new_grant_does_not_reclaim_handed_targets(self):
+        self.hand_over()
+        self.watch('z', self.seat)
+        self.run_as('a1', self.ps.cmd_steward, SimpleNamespace(state='on'))
+        self.assertEqual(self.winners(), {'x': 'a2', 'y': 'a2', 'z': 'a1'})
+        roles = sorted((r['holder']['sid'],
+                        tuple(sorted(t['session_id'] for t in r['targets']
+                                     if t['session_id'])))
+                       for r in self.ho.resolved_steward_relations())
+        self.assertEqual(roles, [('a1', ('z',)), ('a2', ('x', 'y'))])
+
+    def test_resumed_old_id_explicit_new_watch_reclaims_that_target(self):
+        # The one way back: a new action by the old ID naming the target
+        # again (entry written after the handover) reclaims just that target.
+        self.resumed()
+        agent = {'harness': 'codex', 'session_id': 'x', 'name': 'x', 'pane': '%x'}
+        result = f.peer_message.grant_steward(
+            'claude', 'a1', agent, 'watch', '2027-01-01T00:00:00Z',
+            source='watch', steward_seat=self.seat2)
+        self.assertTrue(result['written'], result)
+        self.assertEqual(self.winners(), {'x': 'a1', 'y': 'a2', 'z': 'a1'})
+
     def test_old_id_off_leaves_the_holders_role_and_targets(self):
         self.hand_over()
         before = self.marker_path.read_bytes()
