@@ -57,6 +57,22 @@ class DraftTest(unittest.TestCase):
         self.assertIn("- Intent: " + " ".join(intent.split()) + "\n", WI.prompt_block(route))
         self.assertIn("- Not doing: 넷째 항목\n", WI.prompt_block(route))
 
+    def test_not_doing_overflow_uses_its_own_more_key(self):
+        # The card's two overflow counts (parallel legs, not-doing items) each
+        # carry their own label key; sharing one key coupled their wording.
+        seen = []
+
+        def spy(key, **fields):
+            seen.append(key)
+            return WI._KO_LABELS[key].format(**fields) if key in WI._KO_LABELS else key
+
+        route = {"route_id": "rt-cccccccccccccccc", "artifact_root": "/nonexistent",
+                 "work_request": {"text": "의도: 일을 한다.\n안 할 것: 하나; 둘; 셋; 넷째 항목\n\nBody.",
+                                  "owner_harness": None}}
+        WI.card_lines(route, t=spy)
+        self.assertIn("route.intent.more", seen)
+        self.assertNotIn("route.card.split_more", seen)
+
     def test_a_why_line_is_read_between_the_other_lines_and_is_never_required(self):
         # A label the reader does not know ends the header, so `왜:` has to be one it knows: the
         # lines written after it still count.

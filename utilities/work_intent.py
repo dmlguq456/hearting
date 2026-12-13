@@ -424,6 +424,7 @@ _KO_LABELS = {
     "route.intent.done": "완료 {done}",
     "route.intent.original": "원문 \"{original}\"",
     "route.card.split_more": "; 외 {count}개(route·owner 지시문에 전부)",
+    "route.intent.more": "; 외 {count}개(route·owner 지시문에 전부)",
 }
 
 
@@ -447,7 +448,7 @@ def card_lines(route, *, original=None, t=None) -> list[str]:
     if value.get("not_doing"):                                    # three; the rest are counted
         items, more = value["not_doing"][:3], len(value["not_doing"]) - 3
         extra.append(label("route.intent.not_doing", items="; ".join(_line(item, 80) for item in items)
-                           + (label("route.card.split_more", count=more) if more > 0 else "")))
+                           + (label("route.intent.more", count=more) if more > 0 else "")))
     if value.get("done"):
         extra.append(label("route.intent.done", done=_line(value["done"], 100)))
     if extra:

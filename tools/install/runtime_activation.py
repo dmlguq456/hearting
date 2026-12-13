@@ -1381,28 +1381,57 @@ def _native_harness_target(runtime: str, candidate: Path) -> bool:
     return projector.native_harness_target(runtime, candidate)
 
 
+def _link_text_is_harness_shaped(runtime: str, candidate: Path) -> bool:
+    """Whether a dangling link's own text names a harness tree.
+
+    Only for links whose target root is already gone, so the manifest check in
+    `_native_harness_target` cannot see them: the readlink text of an older
+    installer's link still carries the canonical adapters/<runtime>/ or
+    <runtime>_setting/ segment. Naming evidence only — discovery names such
+    links, it never proves a user did not make them."""
+    try:
+        text = os.readlink(candidate)
+    except OSError:
+        return False
+    segments = (f"/adapters/{runtime}/", f"/{runtime}_setting/")
+    return any(segment in text for segment in segments)
+
+
 def _discovered_harness_links(runtime: str, scope: str = "global") -> set[Path]:
     """Find bounded native links left by this or an older harness installer."""
     home = paths.runtime_home(runtime, scope)
     patterns = {
         "codex": ("skills/*", "agents/*.toml", "agent-modes/*/*.md"),
         "claude": ("skills/*", "agents/*.md", "agent-modes/*/*.md"),
-        "opencode": ("skills/*", "agents/*.md", "commands/*.md"),
+        # The singular agent/ and command/ trees are the current OpenCode
+        # projection dirs (projector._OPENCODE_TABLE); the plural spellings and
+        # the root agent-* leaves are what older installers left. All of them
+        # must be visible or status reads fresh over stale leftovers.
+        "opencode": ("skills/*", "agents/*.md", "commands/*.md",
+                     "agent/*/*.md", "agent/*.md", "command/*.md",
+                     "agent-*", "agent-*/*.md"),
     }[runtime]
     found: set[Path] = set()
     for pattern in patterns:
         for candidate in home.glob(pattern):
-            if candidate.is_symlink() and _native_harness_target(runtime, candidate):
+            if candidate.is_symlink() and (
+                    _native_harness_target(runtime, candidate)
+                    or _link_text_is_harness_shaped(runtime, candidate)):
                 found.add(candidate)
     return found
 
 
 def _unexpected_harness_links(
-    runtime: str, desired: List[dict], scope: str = "global"
+    runtime: str, desired: List[dict], scope: str = "global",
+    recorded: Iterable[str] = (),
 ) -> List[Path]:
+    # A recorded dest is activation's own bookkeeping (status reads its
+    # staleness as missing and refresh removes it); counting it here too
+    # would report the same leftover twice, as a duplicate.
     desired_paths = {Path(item["dest"]) for item in desired}
+    recorded_paths = {Path(dest) for dest in recorded if dest}
     return sorted(
-        _discovered_harness_links(runtime, scope) - desired_paths,
+        _discovered_harness_links(runtime, scope) - desired_paths - recorded_paths,
         key=lambda item: str(item),
     )
 
@@ -1749,56 +1778,38 @@ def _claude_hook_group_identity(item) -> str:
     return json.dumps(normalized, sort_keys=True)
 
 
-def _respell_claude_managed_hooks(entries: list, source_entries: list) -> tuple[list, bool]:
-    """Update commands only for source-owned event/matcher/command identities."""
-    source_commands = {}
-    for source_group in source_entries:
-        if not isinstance(source_group, dict):
-            continue
-        source_hooks = source_group.get("hooks")
-        if not isinstance(source_hooks, list):
-            continue
-        matcher = source_group.get("matcher")
-        for source_hook in source_hooks:
-            if not isinstance(source_hook, dict):
-                continue
-            command = source_hook.get("command")
-            if not isinstance(command, str):
-                continue
-            identity = json.dumps([
-                matcher, _normalize_claude_hook_command(command)
-            ])
-            source_commands[identity] = command
+def _recorded_hook_keys(entries):
+    """Event-local identities: the exact matcher and command previously recorded."""
+    return {(group.get("matcher"), hook.get("command"))
+            for group in entries if isinstance(group, dict) and isinstance(group.get("hooks"), list)
+            for hook in group["hooks"] if isinstance(hook, dict)
+            and isinstance(hook.get("command"), str)}
 
-    updated_entries = []
+
+def _respell_claude_managed_hooks(entries: list, source_entries: list, *,
+                                  recorded=(), **_unused) -> tuple[list, bool]:
+    """Only a recorded exact command may change its equivalent config spelling."""
+    source = {(g.get("matcher"), _normalize_claude_hook_command(h.get("command"))): h.get("command")
+              for g in source_entries if isinstance(g, dict)
+              for h in g.get("hooks", []) if isinstance(h, dict)
+              and isinstance(h.get("command"), str)}
+    import copy
+    result = copy.deepcopy(entries)
     changed = False
-    for group in entries:
+    for group in result:
         if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
-            updated_entries.append(group)
             continue
-        matcher = group.get("matcher")
-        updated_hooks = []
-        group_changed = False
         for hook in group["hooks"]:
             if not isinstance(hook, dict) or not isinstance(hook.get("command"), str):
-                updated_hooks.append(hook)
                 continue
             command = hook["command"]
-            identity = json.dumps([
-                matcher, _normalize_claude_hook_command(command)
-            ])
-            source_command = source_commands.get(identity)
-            if source_command is not None and command != source_command:
-                updated_hooks.append(dict(hook, command=source_command))
-                group_changed = True
-            else:
-                updated_hooks.append(hook)
-        if group_changed:
-            updated_entries.append(dict(group, hooks=updated_hooks))
-            changed = True
-        else:
-            updated_entries.append(group)
-    return (updated_entries if changed else entries), changed
+            if (group.get("matcher"), command) not in recorded:
+                continue
+            replacement = source.get((group.get("matcher"), _normalize_claude_hook_command(command)))
+            if replacement is not None and replacement != command:
+                hook["command"] = replacement
+                changed = True
+    return (result if changed else entries), changed
 
 
 def _hook_keys(item) -> List[str]:
@@ -1844,6 +1855,65 @@ def _without_hooks(entries: list, drop: set) -> list:
         elif hooks:
             kept.append(dict(item, hooks=hooks))
     return kept
+
+
+def _recorded_old_dispatcher(command, previous):
+    """Missing run-hook under a root explicitly recorded by the prior install."""
+    import shlex
+    if not isinstance(previous, dict) or not isinstance(command, str):
+        return False
+    # Avoid treating shell expansions, wrappers, pipelines or arguments as executable paths.
+    if re.search(r"[\n\r$`;&|<>\\]", command):
+        return False
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return False
+    if parts and parts[0] == "sh":
+        parts = parts[1:]
+    if not parts or not Path(parts[0]).is_absolute():
+        return False
+    # The roots the prior activation state really records (see the state written
+    # by activate: `active_root` is the runtime root, `source_root` the tree it
+    # was activated from); nothing is inferred from paths or manifests.
+    for key in ("active_root", "source_root"):
+        root = previous.get(key)
+        if isinstance(root, str) and Path(root).is_absolute():
+            script = Path(root) / "hooks" / "run-hook.sh"
+            if parts[0] == str(script):
+                try:
+                    script.stat()
+                except FileNotFoundError:
+                    return True
+                except OSError:
+                    return False
+    return False
+
+
+def _stale_claude_hook_events(active_root: Path, actual_hooks: dict, scope: str) -> List[str]:
+    """Name unrecognized hook commands; their shape is a hint, never deletion authority."""
+    try:
+        source = _read_json_object(_claude_hook_source(active_root), "Claude hook source")
+    except ActivationError:
+        return []
+    expected = source.get("hooks") or {}
+    found = []
+    for event, groups in actual_hooks.items():
+        if not isinstance(groups, list):
+            continue
+        source_keys = _recorded_hook_keys(expected.get(event, []))
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            for hook in group.get("hooks", []):
+                command = hook.get("command") if isinstance(hook, dict) else None
+                normalized = (group.get("matcher"), _normalize_claude_hook_command(command))
+                normalized_source = {(matcher, _normalize_claude_hook_command(cmd))
+                                     for matcher, cmd in source_keys}
+                if (isinstance(command, str) and "/hooks/" in command
+                        and normalized not in normalized_source):
+                    found.append(f"{event}: {command}")
+    return found
 
 
 def _merge_claude_settings_once(
@@ -1909,45 +1979,83 @@ def _merge_claude_settings_once(
     hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise ActivationError(f"Claude settings hooks is not an object: {config}")
-    from claude_settings_config import remove_retired_hooks
-    changed = remove_retired_hooks(data)
+    changed = False
     added = 0
-    previous_hooks = {}
-    if previous:
-        previous_hooks = previous.get("managed_config", {}).get("claude_hooks", {})
-        if not previous_hooks and previous.get("active_root"):
-            try:
-                old_source = _read_json_object(
-                    _claude_hook_source(Path(previous["active_root"])),
-                    "previous Claude hook source",
-                )
-                previous_hooks = old_source.get("hooks", {})
-            except ActivationError:
-                previous_hooks = {}
-    if isinstance(previous_hooks, dict):
-        for event, old_entries in previous_hooks.items():
-            current = hooks.get(event)
-            if not isinstance(current, list) or not isinstance(old_entries, list):
+    previous_hooks = (previous or {}).get("managed_config", {}).get("claude_hooks", {})
+    if not isinstance(previous_hooks, dict):
+        previous_hooks = {}
+    stale_hook_events = []
+    for event, groups in list(hooks.items()):
+        if not isinstance(groups, list):
+            continue
+        old_groups = previous_hooks.get(event, [])
+        new_groups = source_hooks.get(event, [])
+        recorded = _recorded_hook_keys(old_groups)
+        desired = _recorded_hook_keys(new_groups)
+        previous_by_key = {(g.get("matcher"), h.get("command")): h
+                           for g in old_groups if isinstance(g, dict)
+                           and isinstance(g.get("hooks"), list)
+                           for h in g["hooks"] if isinstance(h, dict)
+                           and isinstance(h.get("command"), str)}
+        desired_by_key = {(g.get("matcher"), _normalize_claude_hook_command(h.get("command"))): h
+                          for g in new_groups if isinstance(g, dict)
+                          and isinstance(g.get("hooks"), list)
+                          for h in g["hooks"] if isinstance(h, dict)
+                          and isinstance(h.get("command"), str)}
+        remaining = []
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                remaining.append(group)
                 continue
-            old = {_claude_hook_group_identity(item) for item in old_entries}
-            # A hook the user tuned keeps its values while the release still
-            # ships it; once the release drops it, the tuned copy goes too
-            # instead of pointing at a script that no longer exists.
-            retired = _event_hook_keys(old_entries) - _event_hook_keys(source_hooks.get(event))
-            kept = _without_hooks(
-                [item for item in current if _claude_hook_group_identity(item) not in old],
-                retired,
-            )
-            if kept != current:
-                hooks[event] = kept
-                changed = True
+            kept = []
+            for hook in group["hooks"]:
+                command = hook.get("command") if isinstance(hook, dict) else None
+                identity = (group.get("matcher"), command)
+                equivalent = (group.get("matcher"), _normalize_claude_hook_command(command))
+                desired_equivalent = {(matcher, _normalize_claude_hook_command(cmd))
+                                      for matcher, cmd in desired}
+                drop = isinstance(command, str) and identity not in desired and (
+                    (identity in recorded and equivalent not in desired_equivalent)
+                    or _recorded_old_dispatcher(command, previous))
+                if drop:
+                    stale_hook_events.append(event)
+                else:
+                    replacement = desired_by_key.get(equivalent)
+                    if (isinstance(command, str) and identity in recorded
+                            and hook == previous_by_key.get(identity)
+                            and replacement is not None and hook != replacement):
+                        stale_hook_events.append(event)
+                        kept.append(dict(replacement))
+                    else:
+                        kept.append(hook)
+            if kept == group["hooks"]:
+                remaining.append(group)
+            elif kept:
+                remaining.append(dict(group, hooks=kept))
+        if remaining:
+            hooks[event] = remaining
+        else:
+            hooks.pop(event, None)
+    stale_hook_events = list(dict.fromkeys(stale_hook_events))
+    stale_hook_backup = None
+    if stale_hook_events:
+        changed = True
+        if original is not None:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-%fZ")
+            stale_hook_backup = config.with_name(f"{config.name}.pre-hearting-stale-hooks-{stamp}")
+            try:
+                with stale_hook_backup.open("xb") as handle:
+                    handle.write(original)
+            except OSError as exc:
+                raise ActivationError(f"stale hook cleanup aborted: cannot back up {config} ({exc})") from exc
     for event, entries in source_hooks.items():
         if not isinstance(entries, list):
             raise ActivationError(f"Claude hook source event is not a list: {event}")
         current = hooks.setdefault(event, [])
         if not isinstance(current, list):
             raise ActivationError(f"Claude settings hook event is not a list: {event}")
-        current, respelled = _respell_claude_managed_hooks(current, entries)
+        current, respelled = _respell_claude_managed_hooks(
+            current, entries, recorded=_recorded_hook_keys(previous_hooks.get(event, [])), scope=scope)
         if respelled:
             hooks[event] = current
             changed = True
@@ -2073,8 +2181,12 @@ def _merge_claude_settings_once(
 
     has_claude_v11 = herdr_integration.version_marker(
         active_root / "hooks/herdr-agent-state.sh", "claude", 11)
+    existing_start = _event_hook_keys(hooks.get("SessionStart", []))
+    herdr_key = _event_hook_keys([{"matcher": "*", "hooks": [
+        {"command": herdr_integration.CLAUDE_SESSION_COMMAND}]}])
     changed = herdr_integration.migrate_hook_data(
-        data, "claude", register=has_claude_v11) or changed
+        data, "claude", register=has_claude_v11 and not (existing_start & herdr_key),
+        remove_existing=False) or changed
     def build_result():
         context_previous = context_before if context_present else None
         report_lines = []
@@ -2094,10 +2206,17 @@ def _merge_claude_settings_once(
             record = _native_key_record(previous, "claude", context_present, context_before,
                                        str(context_window), extra={"env_present": env_container_present})
             native_context["claude"]["keys"][f"env.{context_key}"] = record
+        if stale_hook_events:
+            named = ", ".join(f"hooks.{event}" for event in stale_hook_events)
+            backup_note = (f"; pre-cleanup settings kept at {stale_hook_backup}"
+                           if stale_hook_backup else "")
+            report_lines.append(
+                f"removed stale hearting hook registrations ({named}) whose files are gone{backup_note}")
         return {
             "kind": "claude-settings-merged",
             "path": str(config),
             "added": added,
+            "stale_hooks_removed": list(stale_hook_events),
             "managed_hooks": source_hooks,
             "managed_values": managed_values,
             "conflicts": conflicts,
@@ -2174,6 +2293,9 @@ def _claude_settings_health(
         if not _hook_command_files_present(actual, scope):
             missing = True
 
+    stale_hook_events = _stale_claude_hook_events(
+        active_root, actual if isinstance(actual, dict) else {}, scope)
+
     try:
         desired_values = _claude_managed_values(source)
     except ActivationError:
@@ -2205,6 +2327,8 @@ def _claude_settings_health(
     statusline = paths.runtime_home("claude", scope) / "statusline.sh"
     if not statusline.is_file() or not os.access(statusline, os.X_OK):
         missing = True
+    conflicts.extend(f"hooks.{event}" for event in stale_hook_events
+                     if f"hooks.{event}" not in conflicts)
     return missing, conflicts
 
 
@@ -3269,12 +3393,14 @@ def _herdr_integration_id(path: Path) -> Optional[str]:
 
 def _safe_existing_dest(
     dest: Path, kind: str, owned: set, allowed_link_roots: Sequence[Path],
-    source: Optional[Path] = None,
+    source: Optional[Path] = None, *, strict_unrecorded: bool = False,
 ) -> None:
     if not (dest.exists() or dest.is_symlink()):
         return
     if str(dest) in owned:
         return
+    if strict_unrecorded and dest.is_symlink():
+        raise ActivationError(f"unrecorded destination symlink: {dest} -> {os.readlink(dest)}")
     if dest.as_posix().endswith(tuple("/" + leaf for leaf in projector.OPENCODE_GUARD_LEAVES)):
         # Guard ownership is exact. A link elsewhere under the same source root
         # cannot authorize replacement or retirement of this plugin ID.
@@ -3509,7 +3635,7 @@ def _journal_dest_allowed(runtime: str, dest: Path, scope: str) -> bool:
     containers = {
         "codex": {"skills", "agents"},
         "claude": {"skills", "agents", "commands", "hooks"},
-        "opencode": {"skills", "agents", "commands"},
+        "opencode": {"skills", "agents", "commands", "agent", "command"},
     }[runtime]
     try:
         relative = dest.relative_to(home)
@@ -3517,6 +3643,16 @@ def _journal_dest_allowed(runtime: str, dest: Path, scope: str) -> bool:
         return False
     if len(relative.parts) == 2 and relative.parts[0] in containers:
         return True
+    if runtime == "opencode":
+        # The singular trees the current projection writes (agent/<group>/*.md)
+        # and the root agent-* leaves older installers projected sit beside the
+        # plural containers above; a journal record for either shape must stay
+        # recoverable.
+        if len(relative.parts) == 3 and relative.parts[0] == "agent" \
+                and relative.parts[2].endswith(".md"):
+            return True
+        if len(relative.parts) == 1 and relative.parts[0].startswith("agent-"):
+            return True
     if (
         runtime in {"codex", "claude"}
         and len(relative.parts) == 3
@@ -3601,20 +3737,19 @@ def _trusted_owned(
 ) -> tuple[set, dict]:
     """Treat activation.json as untrusted input before using deletion paths."""
     # Profile activation adopts only links that resolve to a canonical harness
-    # manifest, and only where it projects (to replace them); uninstall takes
-    # every such link an older installer left. A path activation no longer
-    # wants is Hearting's only on its exact record below: a link with no
-    # record, or one repointed elsewhere in an earlier root, stays the user's.
+    # manifest, and only where it projects (to replace them). Discovered links
+    # with no record are notification-only (status names them): an installer-
+    # made link and a user-made link to the same target cannot be told apart,
+    # so neither refresh nor uninstall deletes them. Deletion authority comes
+    # only from the exact record loop below — a path activation no longer
+    # wants is Hearting's only when its recorded source still matches the
+    # link's readlink exactly; a repointed link stays the user's.
     home = paths.runtime_home(runtime, scope)
     wanted = {item["dest"] for item in desired}
-    trusted = {
+    trusted = (set() if runtime == "opencode" else {
         str(path) for path in _discovered_harness_links(runtime, scope)
-        if (uninstall or str(path) in wanted)
-        and (runtime != "opencode" or not projector.opencode_guard_leaf(path, home))
-    }
-    if runtime == "opencode":
-        trusted.update(item["dest"] for item in desired if item.get("guard")
-                       and projector.opencode_guard_owned(item, home, scope))
+        if str(path) in wanted
+    })
     if not state:
         return trusted, {}
     allowed = set(wanted)
@@ -3645,19 +3780,17 @@ def _trusted_owned(
             continue
 
         matches = False
+        exact_record = False
         if item.get("kind") == "symlink" and dest.is_symlink():
             try:
                 current_target = os.readlink(dest)
-                matches = current_target == item.get("source")
-                if (not matches and value in wanted and _journal_dest_allowed(runtime, dest, scope)
-                        and not (runtime == "opencode" and projector.opencode_guard_leaf(dest, home))):
+                matches = exact_record = current_target == item.get("source")
+                if (runtime != "opencode" and not matches and value in wanted
+                        and _journal_dest_allowed(runtime, dest, scope)):
                     raw_target = Path(current_target)
                     target = raw_target if raw_target.is_absolute() else dest.parent / raw_target
-                    resolved_target = target.resolve(strict=False)
-                    matches = any(
-                        resolved_target.is_relative_to(root.resolve(strict=False))
-                        for root in roots
-                    )
+                    matches = any(target.resolve(strict=False).is_relative_to(root.resolve(strict=False))
+                                  for root in roots)
             except (OSError, RuntimeError, ValueError):
                 matches = False
         elif item.get("kind") == "render" and not dest.is_symlink() and dest.is_file():
@@ -3689,7 +3822,11 @@ def _trusted_owned(
             except (OSError, RuntimeError):
                 matches = False
 
-        if matches and (value in allowed or _journal_dest_allowed(runtime, dest, scope)):
+        # An exact record match is activation's own link, unchanged: it stays
+        # trusted (and removable when unwanted) even when its root is gone and
+        # `_linked_entries` above could not enumerate it into `allowed`.
+        if matches and (exact_record or value in allowed
+                        or _journal_dest_allowed(runtime, dest, scope)):
             trusted.add(value)
         else:
             trusted.discard(value)
@@ -3704,8 +3841,8 @@ def _trusted_owned(
     return trusted, user_changed
 
 
-def _opencode_legacy_guard_transfer(desired: List[dict], owned: set, scope: str):
-    """Retire only exact legacy hashes for guards this activation adopts."""
+def _opencode_legacy_guard_transfer(desired: List[dict], user_changed: dict, scope: str):
+    """Match the legacy receipt independently of the newer activation record."""
     home = paths.runtime_home("opencode", scope)
     path = manifest._manifest_path("opencode", scope)
     try:
@@ -3716,15 +3853,41 @@ def _opencode_legacy_guard_transfer(desired: List[dict], owned: set, scope: str)
         return None
     guards = {}
     for item in desired:
-        if not item.get("guard") or item.get("preserve") or item["dest"] not in owned:
+        if not item.get("guard") or item["dest"] in user_changed:
             continue
         dest = Path(item["dest"])
         relative = dest.relative_to(home).as_posix()
         current = safe_fs.capture_state(dest)
         if current.kind == "file" and current.digest == data["files"].get(relative):
             guards[item["dest"]] = current
-            del data["files"][relative]
+            if not item.get("preserve"):
+                del data["files"][relative]
     return (path, data, state, guards) if guards else None
+
+
+def _opencode_legacy_links(guards, desired, scope):
+    """The legacy driver records the rendered guard, whose import pins its source root.
+
+    Only that installer's exact link pairs can accompany a first handover.
+    Never infer a target from a shared directory or from activation's new bundle.
+    """
+    plan = projector.plan(["opencode"], scope=scope)["opencode"]
+    module = paths.agent_home() / "adapters/opencode/plugins/hearting-guards.js"
+    if not any(entry.get("guard") and entry["dest"] in guards
+               and entry.get("dependencies") == [str(module)]
+               and entry.get("content_sha256") == guards[entry["dest"]].digest for entry in plan):
+        return {}
+    wanted = {entry["dest"] for entry in desired if entry["kind"] == "symlink"}
+    links = {}
+    for entry in plan:
+        if entry["action"] != "symlink" or entry["dest"] not in wanted or entry.get("guard"):
+            continue
+        dest = Path(entry["dest"])
+        if dest.is_symlink():
+            current = safe_fs.capture_state(dest)
+            if current.link_target == entry["source"]:
+                links[str(dest)] = current
+    return links
 
 
 # destructive-ok: reason=discard the active runtime transaction after commit or exact rollback; boundary=one UUID transaction root created below runtime harness state
@@ -3748,8 +3911,14 @@ def _apply_transaction(
     for value in rewrite_owned:  # an edited Hearting file whose edit is already kept aside
         owned.add(value)
         user_changed.pop(value, None)
-    legacy_transfer = (_opencode_legacy_guard_transfer(desired, owned, scope)
+    legacy_transfer = (_opencode_legacy_guard_transfer(desired, user_changed, scope)
                        if runtime == "opencode" else None)
+    legacy_links = {}
+    if legacy_transfer:
+        owned.update(legacy_transfer[3])
+        if previous is None:
+            legacy_links = _opencode_legacy_links(legacy_transfer[3], desired, scope)
+            owned.update(legacy_links)
     desired_by_dest = {entry["dest"]: entry for entry in desired}
     removal = [Path(item) for item in owned if item not in desired_by_dest]
     removal.extend(Path(item) for item in user_changed if item not in desired_by_dest)
@@ -3791,7 +3960,9 @@ def _apply_transaction(
             if safe_fs.PathState.from_public(record["preimage"]) != expected_manifest:
                 raise ActivationError(f"concurrent-successor: legacy manifest changed: {manifest_path}")
 
-        for dest in removal + [Path(item["dest"]) for item in desired]:
+        # Check the receipt's guard before considering any accompanying links.
+        ordered = sorted(desired, key=lambda item: not item.get("guard"))
+        for dest in removal + [Path(item["dest"]) for item in ordered]:
             key = str(dest)
             if key in seen:
                 continue
@@ -3814,8 +3985,11 @@ def _apply_transaction(
             kind = desired_by_dest.get(key, {}).get("kind", "remove")
             source = desired_by_dest.get(key, {}).get("source")
             _safe_existing_dest(dest, kind, owned, allowed_link_roots,
-                                Path(source) if source else None)
+                                Path(source) if source else None,
+                                strict_unrecorded=(runtime == "opencode"))
             record = _snapshot_record(dest, backup_root, len(snapshots))
+            if key in legacy_links and safe_fs.PathState.from_public(record["preimage"]) != legacy_links[key]:
+                raise ActivationError(f"concurrent-successor: legacy link changed: {dest}")
             if legacy_transfer and key in legacy_transfer[3]:
                 if safe_fs.PathState.from_public(record["preimage"]) != legacy_transfer[3][key]:
                     raise ActivationError(f"concurrent-successor: legacy guard changed: {dest}")
@@ -3903,7 +4077,7 @@ def _apply_transaction(
                 except (OSError, safe_fs.SafetyError) as exc:
                     raise ActivationError(str(exc)) from exc
             else:
-                current = safe_fs.capture_state(dest)
+                current = legacy_links.get(str(dest)) or safe_fs.capture_state(dest)
                 try:
                     auth = safe_fs.authority(
                         dest,
@@ -3933,7 +4107,7 @@ def _apply_transaction(
                 raise ActivationError(f"injected failure after operation {operation_count}")
 
         owned_entries = changed + preserved
-        if legacy_transfer:
+        if legacy_transfer and any(not desired_by_dest[key].get("preserve") for key in legacy_transfer[3]):
             manifest_path, transferred, expected_manifest, _ = legacy_transfer
             auth = safe_fs.authority(
                 manifest_path, owner="runtime-activation:legacy-guard-handover",
@@ -4710,6 +4884,29 @@ def _edited_render_lines(runtime: str, previous: Optional[dict], desired: List[d
 
 def _status_missing(runtime: str, scope: str) -> dict:
     config_path = paths.runtime_home(runtime, scope) / "agent-config" / "models.conf"
+    named = []
+    if runtime == "opencode":
+        home = paths.runtime_home(runtime, scope)
+        patterns = ("skills/*", "agents/*.md", "commands/*.md", "agent/*/*.md",
+                    "agent/*.md", "command/*.md", "agent-*", "agent-*/*.md")
+        candidates = {path for pattern in patterns for path in home.glob(pattern)
+                      if path.is_symlink()}
+        named = [str(path.relative_to(home)) for path in sorted(candidates)]
+    elif runtime == "claude":
+        try:
+            config = _read_json_object(_config_path("claude", scope, "settings.json"), "Claude settings")
+            hooks = config.get("hooks", {})
+            for event, groups in hooks.items() if isinstance(hooks, dict) else ():
+                for group in groups if isinstance(groups, list) else ():
+                    for hook in group.get("hooks", []) if isinstance(group, dict) else ():
+                        command = hook.get("command") if isinstance(hook, dict) else None
+                        if isinstance(command, str) and "/hooks/" in command:
+                            named.append(f"settings.json:hooks.{event}: {command}")
+        except (ActivationError, OSError, TypeError):
+            pass
+    next_action = ("review unrecorded items (" + ", ".join(named)
+                   + "); not removed automatically without a Hearting record") if named else (
+                       f"harness runtime activate --runtime {runtime}")
     return {
         "runtime": runtime,
         "mode": None,
@@ -4731,7 +4928,7 @@ def _status_missing(runtime: str, scope: str) -> dict:
         "session_action": SESSION_ACTIONS[runtime],
         "external_dependencies": [],
         "session_consistency": "not-active",
-        "next_action": f"harness runtime activate --runtime {runtime}",
+        "next_action": next_action,
     }
 
 
@@ -4759,8 +4956,15 @@ def status(runtime: str, scope: str = "global") -> dict:
         )
         digest = _projection_digest(entries)
         missing, stale = _entries_healthy(entries)
-        unexpected = _unexpected_harness_links(runtime, entries, scope)
-        _, changed_owned_items = _trusted_owned(runtime, state, entries, scope)
+        unexpected = _unexpected_harness_links(
+            runtime, entries, scope,
+            recorded={item.get("dest") for item in state.get("owned_paths", [])})
+        trusted, changed_owned_items = _trusted_owned(runtime, state, entries, scope)
+        if runtime == "opencode":
+            unexpected = sorted(set(unexpected) | {
+                Path(item["dest"]) for item in entries
+                if Path(item["dest"]).is_symlink() and item["dest"] not in trusted
+            }, key=str)
         user_changed_items = _preservable_user_changes(
             state, entries, changed_owned_items
         )
@@ -4835,7 +5039,13 @@ def status(runtime: str, scope: str = "global") -> dict:
     duplicates.extend(f"config-conflict:{item}" for item in config_conflicts)
     if duplicates:
         freshness = "duplicate"
-        if config_conflicts and user_changed:
+        unrecorded_hooks = [item for item in config_conflicts if item.startswith("hooks.")]
+        if unexpected or (runtime == "claude" and unrecorded_hooks):
+            named = [str(path.relative_to(runtime_home)) for path in unexpected]
+            named.extend(f"settings.json:{item}" for item in unrecorded_hooks)
+            next_action = ("review unrecorded items (" + ", ".join(named)
+                           + "); not removed automatically without a Hearting record")
+        elif config_conflicts and user_changed:
             label = "Claude settings" if runtime == "claude" else f"{runtime.capitalize()} config"
             conflict_paths = ",".join(config_conflicts)
             next_action = (
@@ -4850,15 +5060,23 @@ def status(runtime: str, scope: str = "global") -> dict:
             )
         elif config_conflicts:
             label = "Claude settings" if runtime == "claude" else f"{runtime.capitalize()} config"
-            next_action = (
-                f"resolve {label} conflicts ({','.join(config_conflicts)}), "
-                f"then harness runtime refresh --runtime {runtime}"
-            )
+            if runtime == "claude" and all(
+                    item.startswith("hooks.") for item in config_conflicts):
+                named = ", ".join(f"settings.json:{item}" for item in config_conflicts)
+                next_action = (
+                    f"review unrecorded hook registrations ({named}); "
+                    "not removed automatically without a Hearting record"
+                )
+            else:
+                next_action = (
+                    f"resolve {label} conflicts ({','.join(config_conflicts)}), "
+                    f"then harness runtime refresh --runtime {runtime}"
+                )
         elif unexpected and len(duplicates) == len(unexpected):
             next_action = (  # activation removes only what it recorded, so it leaves these in place
-                "review links to Hearting files that no activation recorded ("
+                "review unrecorded links ("
                 f"{', '.join(str(path.relative_to(runtime_home)) for path in unexpected)}); "
-                "remove the ones you did not make"
+                "not removed automatically without a Hearting record"
             )
         else:
             next_action = (
@@ -5017,7 +5235,19 @@ def _unmerge_claude_settings_file_once(
             current = hooks.get(event)
             if not isinstance(current, list) or not isinstance(entries, list):
                 continue
-            kept = _without_hooks(current, _event_hook_keys(entries))
+            recorded = _recorded_hook_keys(entries)
+            kept = []
+            for group in current:
+                if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                    kept.append(group)
+                    continue
+                selected = [hook for hook in group["hooks"] if not (
+                    isinstance(hook, dict)
+                    and (group.get("matcher"), hook.get("command")) in recorded)]
+                if len(selected) == len(group["hooks"]):
+                    kept.append(group)
+                elif selected:
+                    kept.append(dict(group, hooks=selected))
             if kept != current:
                 changed = True
                 if kept:

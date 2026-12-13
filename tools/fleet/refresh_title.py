@@ -587,12 +587,17 @@ def read_origin(transcript, harness="claude", latest=False):
 
 
 def read_prompt_anchor(prompt_path):
-    """Extract only the outer Assignment payload from one exact prompt path."""
+    """Extract only the outer Assignment payload from one exact prompt path.
+
+    The scan bound is the transcript path's MAX_SCAN, not the 64 KiB head
+    window: a long task text pushes the envelope's ending past 64 KiB, and
+    the strict single-Assignment/single-ending check then read the anchor as
+    empty even though the envelope is well-formed."""
     if not prompt_path:
         return ""
     try:
         with open(prompt_path, "rb") as handle:
-            raw = handle.read(ANCHOR_SCAN_CAP).decode("utf-8", "replace")
+            raw = handle.read(MAX_SCAN).decode("utf-8", "replace")
     except OSError:
         return ""
     return _assignment_text(raw)

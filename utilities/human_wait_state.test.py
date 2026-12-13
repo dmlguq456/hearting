@@ -1111,6 +1111,35 @@ class _OpenCodeHTTPConsumer:
             raise AssertionError("owned HTTP consumer did not stop")
 
 
+class ListenerLiteralTest(unittest.TestCase):
+    """R3 review: the listener address is the literal a request is pinned to."""
+
+    def listen(self, host):
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(sock.close)
+        try:
+            sock.bind((host, 0))
+        except OSError as exc:
+            self.skipTest(f"cannot bind {host}: {exc}")
+        sock.listen(1)
+        return sock.getsockname()[1]
+
+    def test_another_loopback_address_is_not_read_as_127_0_0_1(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("reads /proc")
+        self.listen("127.0.0.2")
+        self.assertIsNone(state._proc_listening_sockets(os.getpid()))
+
+    def test_127_0_0_1_listener_keeps_its_literal(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("reads /proc")
+        port = self.listen("127.0.0.1")
+        listener = state._proc_listening_sockets(os.getpid())
+        self.assertIsNotNone(listener)
+        self.assertEqual(listener[:2], (port, "127.0.0.1"))
+
+
 class SelectedQuestionActionsTest(unittest.TestCase):
     """Strict isolated tests for selected private detail and one-shot native replies."""
 
@@ -3396,6 +3425,337 @@ class OpenCodeV2EndpointIdentityTest(unittest.TestCase):
         self.assertEqual(len([call for call in self.api.calls if call[0] == "POST"]), 1,
                          (first, second, self.api.calls))
 
+
+
+class OpenCodeServiceEndpointTest(unittest.TestCase):
+    """Shared `opencode serve --service` fallback: parent and child sessions."""
+
+    def setUp(self):
+        self.parent_sid = "ses_parent001"
+        self.child_sid = "ses_child0001"
+        self.frontend_pid = 4242
+        self.server_pid = 5252
+        self.url = "http://127.0.0.1:4096"
+        self.password = "fixture-password-value"
+        self.proc_starts = {self.frontend_pid: "420", self.server_pid: "520"}
+        self.proc_uids = {self.frontend_pid: os.getuid(), self.server_pid: os.getuid()}
+        self.argv = {self.frontend_pid: ["opencode"],
+                     self.server_pid: ["opencode", "serve", "--service"]}
+        self.listeners = {self.server_pid: (4096, "127.0.0.1", ("7001",))}
+        self.connected_addrs = {(self.frontend_pid, "127.0.0.1", 4096)}
+        self.selection = {self.frontend_pid: (self.parent_sid, "opencode-tui-selection")}
+        self.selection_true_calls = None
+        self.selection_calls = 0
+        self.generation_value = ("fixture-generation", 1)
+        self.generation_now = self.generation_value
+        self.session_detail_id = {}
+        self.form = None
+        self.parents = {self.child_sid: self.parent_sid}
+        self.record = {"id": "svc-fixture-1", "version": "2.0.32", "url": self.url,
+                       "pid": self.server_pid, "password": self.password}
+        self.http_calls = []
+        self.http_endpoints = []
+        self.real_http = state._opencode_http
+        self.real_connected = getattr(state, "_proc_connected_to_server", None)
+        project_root = str(Path(__file__).resolve().parents[1])
+        if project_root not in sys.path:
+            sys.path.insert(0, project_root)
+        from tools.fleet.collectors import opencode as collector
+        proc_path = Path("/proc")
+        real_iterdir = Path.iterdir
+
+        def fake_iterdir(path):
+            if path == proc_path:
+                return iter([Path(f"/proc/{self.frontend_pid}"),
+                             Path(f"/proc/{self.server_pid}")])
+            return real_iterdir(path)
+
+        patches = [
+            mock.patch.object(Path, "iterdir", fake_iterdir),
+            mock.patch.object(state, "_proc_uid", side_effect=self._proc_uid),
+            mock.patch.object(state, "_proc_start_ticks", side_effect=self._proc_start),
+            mock.patch.object(state, "_proc_argv", side_effect=self._proc_argv),
+            mock.patch.object(state, "_proc_listening_sockets", side_effect=self._listener),
+            mock.patch.object(state, "_proc_connected_to_server", side_effect=self._connected, create=True),
+            mock.patch.object(state, "_service_record", side_effect=self._record),
+            mock.patch.object(state, "_opencode_http", side_effect=self._http),
+            mock.patch.object(collector, "session_of_process", side_effect=self._selection),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _proc_uid(self, pid):
+        return self.proc_uids.get(int(pid))
+
+    def _proc_start(self, pid):
+        return self.proc_starts.get(int(pid))
+
+    def _proc_argv(self, pid):
+        return list(self.argv.get(int(pid), []))
+
+    def _listener(self, pid):
+        return self.listeners.get(int(pid))
+
+    def _connected(self, pid, server_pid, host, port):
+        return (int(server_pid) == self.server_pid
+                and (int(pid), host, port) in self.connected_addrs)
+
+    def _record(self):
+        if self.record is None:
+            return None, None, None
+        return self.record, self.generation_value, lambda: self.generation_now
+
+    def _selection(self, pid):
+        self.selection_calls += 1
+        if (self.selection_true_calls is not None
+                and self.selection_calls > self.selection_true_calls):
+            return "ses_switched", "opencode-tui-selection"
+        return self.selection.get(int(pid), (None, ""))
+
+    def _http(self, endpoint, method, path, payload=None):
+        self.http_calls.append((method, path))
+        self.http_endpoints.append((method, path, dict(endpoint)))
+        if method == "GET" and path == "/api/info":
+            return {"status": 200, "body": {
+                "version": "2.0.32", "pid": self.server_pid, "urls": [self.url],
+                "paths": {"tmp": "/tmp/opencode-fixture"}}}
+        if method == "GET" and path == f"/api/session/{self.child_sid}/form":
+            if self.form is not None:
+                return {"status": 200, "body": {"data": [self.form]}}
+            return {"status": 404, "reason": "fixture-not-found"}
+        if method == "GET" and path == f"/api/session/{self.child_sid}/form/frm_1":
+            if self.form is not None:
+                return {"status": 200, "body": {"data": self.form}}
+            return {"status": 404, "reason": "fixture-not-found"}
+        if method == "GET" and path.startswith("/api/session/"):
+            sid = path[len("/api/session/"):]
+            if sid in self.parents or sid == self.parent_sid:
+                return {"status": 200, "body": {"data": {
+                    "id": self.session_detail_id.get(sid, sid),
+                    "parentID": self.parents.get(sid)}}}
+        return {"status": 404, "reason": "fixture-not-found"}
+
+    def test_service_parent_session_gets_endpoint(self):
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertTrue(endpoint["service"])
+        self.assertEqual(endpoint["frontend_pid"], self.frontend_pid)
+        self.assertEqual(endpoint["server_pid"], self.server_pid)
+        self.assertEqual(endpoint["url"], self.url)
+        info_probes = [ep for _m, p, ep in self.http_endpoints if p == "/api/info"]
+        self.assertTrue(info_probes)
+        for probe in info_probes:
+            self.assertEqual(probe.get("server_pid"), self.server_pid)
+            self.assertEqual(probe.get("service_file_generation"),
+                             ["fixture-generation", "1"])
+
+    def test_service_child_session_follows_parent_id(self):
+        endpoint = state._opencode_endpoint(self.child_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertEqual(endpoint["frontend_pid"], self.frontend_pid)
+        self.assertIn(("GET", f"/api/session/{self.child_sid}"), self.http_calls)
+
+    def test_service_candidate_rejects_wrong_pid_no_connection_no_password_foreign_uid(self):
+        with self.subTest("record pid is not the serving pid"):
+            self.record = {**self.record, "pid": 9999}
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.record = {"id": "svc-fixture-1", "version": "2.0.32", "url": self.url,
+                       "pid": self.server_pid, "password": self.password}
+        with self.subTest("TUI has no established connection to the service port"):
+            self.connected_addrs = set()
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+            self.assertIsNone(state._opencode_endpoint(self.child_sid))
+        self.connected_addrs = {(self.frontend_pid, "127.0.0.1", 4096)}
+        with self.subTest("service record carries no password"):
+            self.record = {k: v for k, v in self.record.items() if k != "password"}
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.record = {"id": "svc-fixture-1", "version": "2.0.32", "url": self.url,
+                       "pid": self.server_pid, "password": self.password}
+        with self.subTest("server pid runs under a foreign uid"):
+            self.proc_uids[self.server_pid] = os.getuid() + 999
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.proc_uids[self.server_pid] = os.getuid()
+        with self.subTest("server argv is not serve --service"):
+            self.argv[self.server_pid] = ["opencode", "serve"]
+            self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+
+    def test_password_stays_out_of_endpoint_and_ride_only_on_the_wire_header(self):
+        import base64
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertNotIn("password", endpoint)
+        self.assertNotIn(self.password, json.dumps(endpoint))
+        self.assertNotIn(self.password, endpoint["generation"])
+        # A different service id is a different server instance (generation moves).
+        self.record = {**self.record, "id": "svc-fixture-2"}
+        replaced = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(replaced)
+        self.assertNotEqual(replaced["generation"], endpoint["generation"])
+        # The wire call reads the password fresh and keeps it out of the URL.
+        captured = {}
+
+        class FakeResponse:
+            status = 200
+
+            def read(self, _limit):
+                return b"{}"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class FakeOpener:
+            def __init__(self):
+                self.opens = 0
+
+            def open(self, request, timeout=None):
+                self.opens += 1
+                captured["url"] = request.full_url
+                captured["auth"] = request.get_header("Authorization")
+                return FakeResponse()
+
+        with mock.patch.object(state.urllib.request, "build_opener",
+                               return_value=FakeOpener()):
+            result = self.real_http(endpoint, "GET", f"/api/session/{self.parent_sid}")
+        self.assertEqual(result["status"], 200)
+        expected = "Basic " + base64.b64encode(
+            ("opencode:" + self.password).encode()).decode("ascii")
+        self.assertEqual(captured["auth"], expected)
+        self.assertNotIn(self.password, captured["url"])
+        # Once the fresh record no longer is this endpoint's server, the
+        # request is not sent at all (and no header rides on anything).
+        self.record = {**self.record, "url": "http://127.0.0.1:4097"}
+        second_opener = FakeOpener()
+        with mock.patch.object(state.urllib.request, "build_opener",
+                               return_value=second_opener):
+            refused = self.real_http(endpoint, "POST", f"/api/session/{self.parent_sid}/form/frm_1/reply",
+                                     {"answer": {}})
+        self.assertEqual(second_opener.opens, 0)
+        self.assertEqual(refused, {"status": 0, "reason": "opencode-server-replaced"})
+
+
+    def test_service_url_mismatch_is_rejected_before_any_info_call(self):
+        self.record = {**self.record, "url": "http://127.0.0.1:4097"}
+        self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.assertNotIn(("GET", "/api/info"), self.http_calls)
+        self.record = {**self.record, "url": "http://[::1]:4096"}
+        self.http_calls.clear()
+        self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+        self.assertNotIn(("GET", "/api/info"), self.http_calls)
+
+    def test_service_requires_connection_to_the_listener_host_itself(self):
+        self.connected_addrs = {(self.frontend_pid, "::1", 4096)}
+        self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+
+    def test_service_selection_flip_before_finalize_is_rejected(self):
+        self.selection_true_calls = 2
+        self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+
+    def test_service_file_generation_race_is_rejected(self):
+        self.generation_now = ("fixture-generation", 2)
+        self.assertIsNone(state._opencode_endpoint(self.parent_sid))
+
+    def test_service_parent_response_id_must_match_the_request(self):
+        self.session_detail_id = {self.child_sid: "ses_other999"}
+        self.assertIsNone(state._opencode_endpoint(self.child_sid))
+
+    def test_service_password_rotation_moves_the_generation(self):
+        first = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(first)
+        self.record = {**self.record, "password": "rotated-password-value"}
+        self.generation_value = ("fixture-generation", 2)
+        self.generation_now = self.generation_value
+        second = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(second)
+        self.assertNotEqual(second["generation"], first["generation"])
+        self.assertNotIn("rotated-password-value", json.dumps(second))
+
+    def test_service_child_flow_reads_until_just_before_post(self):
+        self.form = {
+            "id": "frm_1", "sessionID": self.child_sid, "title": "Question title",
+            "metadata": {"messageID": "msg_1"},
+            "fields": [{"type": "multiselect", "key": "choice", "title": "Pick a color",
+                        "description": "Choose the color for the task", "required": True,
+                        "options": [{"value": "red", "label": "Red"},
+                                    {"value": "blue", "label": "Blue"}],
+                        "minItems": 1, "maxItems": 1, "custom": False}],
+            "state": {"status": "pending"}}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp, "HOME": tmp,
+                                             "FLEET_INTERACTION_STATE_DIR": str(Path(tmp) / "interactions")}), \
+                mock.patch.object(state, "_request_producer"):
+            now = time.time()
+            item_id = f"S1:opencode:{self.child_sid}:{int(now * 1000)}"
+            item = {"id": item_id, "source": "S1", "kind": "decision",
+                    "question": None, "choices": [], "route_id": None,
+                    "attempt_id": None, "gate_id": None, "since": now,
+                    "stale": False,
+                    "owner": {"harness": "opencode", "session_id": self.child_sid},
+                    "attribution": "exact"}
+            self.assertTrue(state.publish_cache({"items": [item], "complete": True,
+                                                 "observed_at": time.time(), "health": []}))
+            selected = state.read_selected_request(
+                {"id": item_id, "harness": "opencode", "session_id": self.child_sid})
+        self.assertTrue(selected["support"]["supported"], selected)
+        self.assertNotIn(self.password, json.dumps(selected.get("native_ref")))
+        self.assertFalse([call for call in self.http_calls if call[0] == "POST"])
+
+
+    def test_service_localhost_url_is_pinned_to_the_listener_literal(self):
+        self.record = {**self.record, "url": "http://localhost:4096"}
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.assertEqual(endpoint["url"], "http://127.0.0.1:4096")
+        info_probes = [ep for _m, p, ep in self.http_endpoints if p == "/api/info"]
+        self.assertTrue(info_probes)
+        for probe in info_probes:
+            self.assertEqual(probe.get("url"), "http://127.0.0.1:4096")
+
+    def test_service_credential_failure_never_sends_the_post(self):
+        endpoint = state._opencode_endpoint(self.parent_sid)
+        self.assertIsNotNone(endpoint)
+        self.generation_value = ("fixture-generation", 2)
+        self.generation_now = self.generation_value
+        opens = []
+
+        class CountingOpener:
+            def open(self, request, timeout=None):
+                opens.append(request.full_url)
+                raise AssertionError("request must not be sent")
+
+        with mock.patch.object(state.urllib.request, "build_opener",
+                               return_value=CountingOpener()):
+            refused = self.real_http(
+                endpoint, "POST", f"/api/session/{self.parent_sid}/form/frm_1/reply",
+                {"answer": {"choice": ["red"]}})
+        self.assertEqual(opens, [])
+        self.assertEqual(refused, {"status": 0, "reason": "opencode-server-replaced"})
+
+    def test_connected_to_server_requires_the_servers_own_socket(self):
+        import socket as socket_module
+        listener = socket_module.socket(socket_module.AF_INET, socket_module.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        client = socket_module.create_connection(("127.0.0.1", port))
+        accepted, _addr = listener.accept()
+        try:
+            mine = os.getpid()
+            self.assertTrue(self.real_connected(mine, mine, "127.0.0.1", port))
+            self.assertFalse(self.real_connected(mine, mine, "127.0.0.1", port + 1))
+            other = subprocess.Popen(["sleep", "30"])
+            try:
+                self.assertFalse(self.real_connected(mine, other.pid, "127.0.0.1", port))
+            finally:
+                other.terminate()
+                other.wait(timeout=10)
+        finally:
+            client.close()
+            accepted.close()
+            listener.close()
 
 
 class WorkflowOwnerPersonContextTest(unittest.TestCase):

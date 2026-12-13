@@ -1100,6 +1100,13 @@ class TmuxSurface:
             # native runtime and session behind it (the pane's seat).
             harness, pid = seat["harness"], seat["native_pid"]
             session_id = "" if seat["sid"] == "-" else seat["sid"]  # "-": no session selected
+            if seat["sid"] == "-" and harness == "claude":
+                # Claude's seat is '-' only until its start hook reaches the host: its own
+                # record names the session meanwhile, and without one there is no agent yet,
+                # as before the seat was published at start (a start waits for its session).
+                session_id = _process_session(harness, pid, pane, self)
+                if not session_id:
+                    return {"error": {"code": "agent_not_found"}}
         else:
             harness, pid = found
             session_id = _process_session(harness, pid, pane, self)

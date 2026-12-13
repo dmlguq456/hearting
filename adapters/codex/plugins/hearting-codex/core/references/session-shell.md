@@ -15,8 +15,14 @@ session; retire, session tidy and agent discovery use that join once instead of
 re-proving it per step. Draft, form and footer judgments read the native screen
 the host parses, not the framed pane, and the host's lifecycle state stands in
 where a runtime keeps no turn record of its own. The seat is exiting, not gone,
-until its PTY owner leaves the pane. When OpenCode returns to its home route the
-seat stays published as session `-`, which no session lookup can match.
+until its PTY owner leaves the pane. A native that starts with no session (OpenCode
+on its home route, a new Codex before its first message, Claude until its start
+hook) is published at once as session `-`, which no session lookup can match; the
+start hook replaces it, and when OpenCode returns to its home route the seat is `-`
+again. A Codex or Claude `-` seat claims no session: the native's own record still
+names one, window readers (handoff, watch, retire) read it as with no seat, only a
+footer that names a thread decides for it, and a new Codex's first input joins this
+seat (its native must be the thread's owner, its own screen is read).
 Protections stay: an empty composer and idle turn before any input, Codex input
 only to the thread the TUI currently selects, Claude's own record naming the
 attachment's session, and no seat for a service or registered worker.

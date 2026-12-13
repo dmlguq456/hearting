@@ -68,11 +68,16 @@ def compute_output_refusal(reason):
     return "resource-compute-output-mismatch"
 
 
-def gpu_payload_environment(environment, lease):
-    """Use the lease's exact session for GPU payloads; leave CPU paths untouched."""
-    if not lease:
-        return environment
-    return gpu_leases.launcher_session_environment(environment, owner=lease.get("owner"))
+def gpu_payload_environment(environment, lease, jobs=None):
+    """Give the payload lineage one launcher session alias.
+
+    A lease names its exact owner. Without one (a CPU payload, or one that picks its
+    own GPUs), a registered attempt still hands its route parent to the payload, its
+    GPU children, and any ssh client it starts, never its own headless session.
+    """
+    if lease:
+        return gpu_leases.launcher_session_environment(environment, owner=lease.get("owner"))
+    return gpu_leases.registered_session_environment(environment, jobs=jobs)
 
 
 def locked_update(path, fn):
@@ -1065,7 +1070,7 @@ def start_verified(registry, args, route, route_file, placeholder, *,
         environment.update(gpu_env)
         environment.update(HEARTING_RESOURCE_RUN_ID=args.run_id, HEARTING_RESOURCE_REGISTRY=str(registry.resolve()))
         environment.update(AGENT_RESOURCE_SENTINEL=str(sentinel), AGENT_RESOURCE_LAUNCH_FD=str(wait_read))
-        environment = gpu_payload_environment(environment, gpu_lease)
+        environment = gpu_payload_environment(environment, gpu_lease, jobs=jobs)
         try:
             with open(log, "ab", buffering=0) as output:
                 proc = end_with_test(subprocess.Popen(launch_argv, cwd=placeholder["cwd"], env=environment,
@@ -2767,7 +2772,7 @@ def _main(argv=None, *, controller=None):
         environment={**os.environ,**progress_environment(placeholder),"AGENT_RESOURCE_SENTINEL":str(sentinel),
                      "HEARTING_RESOURCE_RUN_ID": args.run_id, "HEARTING_RESOURCE_REGISTRY": str(registry.resolve()),
                      "HEARTING_GPU_LEASE_RELEASE": "", **gpu_env, "AGENT_RESOURCE_LAUNCH_FD": str(wait_read)}
-        environment = gpu_payload_environment(environment, gpu_lease)
+        environment = gpu_payload_environment(environment, gpu_lease, jobs=args.jobs)
         out=open(log,"ab",buffering=0)
         try:
             proc=end_with_test(subprocess.Popen(launch_argv,cwd=cwd,env=environment,pass_fds=(wait_read,),stdout=out,stderr=subprocess.STDOUT,start_new_session=True))

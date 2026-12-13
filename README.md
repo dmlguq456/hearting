@@ -305,7 +305,8 @@ worktree of the project. Planned work uses one cycle folder in
 requests; small direct changes and automatic turn records go to one daily
 journal per campaign (`journals/YYYY-MM-DD.md`). A saved record does not mean
 tests passed. `hearting reports` lists recent results, `hearting open <number
-or words>` opens one, and `hearting view` serves a local viewer. Do not delete
+or words>` opens one, and `hearting view` serves a local viewer;
+`hearting show <page>` is how agents hand you an HTML page. Do not delete
 `.agent_reports/` to unblock a task; the next stage reads the evidence it
 holds.
 

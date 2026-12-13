@@ -172,6 +172,13 @@ class ViewerServer(ThreadingHTTPServer):
 class ViewerHandler(BaseHTTPRequestHandler):
     server_version = 'HeartingViewer'
     sys_version = ''
+    # Serving policy. `hearting view` keeps all three; `hearting show`
+    # (page_delivery.py) serves pages handed to the person and relaxes them:
+    # a forwarded local port may differ from the server port, and a mockup's
+    # fetch() and module scripts need its own origin, not a sandbox.
+    host_any_port = False
+    content_sandbox = True
+    render_markdown_files = True
 
     def log_message(self, format, *args):
         pass
@@ -189,14 +196,19 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
     def _host_ok(self):
         hosts = self.headers.get_all('Host', [])
+        if len(hosts) != 1: return False
+        if self.host_any_port:
+            # The name decides (DNS rebinding sends another name); the port may
+            # be whatever local port a forwarder such as VS Code chose.
+            return re.fullmatch(r'(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?', hosts[0], re.IGNORECASE) is not None
         port = self.server.server_address[1]
-        return len(hosts) == 1 and hosts[0] in (f'127.0.0.1:{port}', f'localhost:{port}')
+        return hosts[0] in (f'127.0.0.1:{port}', f'localhost:{port}')
 
     def _respond(self, data, content_type='text/html; charset=utf-8', status=200, sandbox=True):
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(data)))
-        if sandbox: self.send_header('Content-Security-Policy', 'sandbox allow-scripts allow-popups')
+        if sandbox and self.content_sandbox: self.send_header('Content-Security-Policy', 'sandbox allow-scripts allow-popups')
         self.end_headers()
         if self.command != 'HEAD': self.wfile.write(data)
 
@@ -255,7 +267,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         size = len(payload) if payload is not None else os.fstat(fd).st_size
         name = parts[-1].lower()
         raw = parse_qs(query).get('raw') == ['1']
-        markdown = name.endswith(('.md', '.markdown')) and not raw
+        markdown = self.render_markdown_files and name.endswith(('.md', '.markdown')) and not raw
         if markdown:
             if size > MAX_MARKDOWN:
                 content = '<p>' + html.escape(self.server.t('viewer.too_large')) + '</p>'
@@ -289,7 +301,7 @@ class ViewerHandler(BaseHTTPRequestHandler):
         # Any file may be interpreted as a document, including XML with an
         # XSL stylesheet and MIME types supplied by the host's mime database.
         # A response-wide policy avoids an incomplete active-MIME allowlist.
-        self.send_header('Content-Security-Policy', 'sandbox allow-scripts allow-popups')
+        if self.content_sandbox: self.send_header('Content-Security-Policy', 'sandbox allow-scripts allow-popups')
         self.end_headers()
         if self.command == 'HEAD': return
         if payload is not None:

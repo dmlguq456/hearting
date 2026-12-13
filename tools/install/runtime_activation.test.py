@@ -575,9 +575,11 @@ class OpenCodeGuardDiscoveryTest(unittest.TestCase):
         self.remove(self.js)
         self.assertEqual(activation.duplicate_sources("opencode"), [])
 
-    def test_packaged_uninstall_leaves_no_broken_installer_link(self):
-        # An older installer's link into an earlier packaged bundle, with no activation record (review
-        # R2 🔴1): refresh leaves it; uninstall removes it with the bundles it deletes.
+    def test_packaged_uninstall_leaves_an_unrecorded_link_named_not_removed(self):
+        # An older installer's link into an earlier packaged bundle, with no activation record:
+        # refresh names it and leaves it; uninstall still leaves it (stale-leftovers
+        # review 🔴4) — deletion authority is the exact record match only, even
+        # though the bundles directory itself is retired with the activation.
         report = self.run_activation("packaged")
         older = Path(report["active_root"]).parent.parent / "older" / "source"
         target = older / "adapters/opencode/agents/handmade/handmade.md"
@@ -588,9 +590,9 @@ class OpenCodeGuardDiscoveryTest(unittest.TestCase):
         left.symlink_to(target)
         self.assertIn("unmanaged-extra:agents/handmade.md", activation.refresh("opencode")["duplicate_sources"])
         self.assertTrue(left.is_symlink() and left.exists())
-        self.assertIn(str(left), activation.deactivate("opencode")["removed"])
+        self.assertNotIn(str(left), activation.deactivate("opencode")["removed"])
         self.assertFalse(older.exists())
-        self.assertFalse(left.exists() or left.is_symlink(), left)
+        self.assertTrue(left.is_symlink(), left)
 
 
 class ManagedCopyProjectionHealthTest(unittest.TestCase):
@@ -2268,7 +2270,8 @@ class ClaudeHookGroupIdentityTest(unittest.TestCase):
                     settings = json.loads(config.read_text(encoding="utf-8"))
                     groups = settings["hooks"]["UserPromptSubmit"]
                     expected_tuned = self._with_command(
-                        self.PROJECTION, new_command, timeout=123, **{"async": True}
+                        self.PROJECTION, new_command if prior == "state" and spelling == "old" else current_command,
+                        timeout=123, **{"async": True}
                     )
                     self.assertEqual(groups, [
                         {"matcher": "*", "hooks": [expected_tuned, user_hook]},
@@ -2308,9 +2311,11 @@ class ClaudeHookGroupIdentityTest(unittest.TestCase):
                             self._with_command(self.PROJECTION, prior_command)
                         ]}]
                     }}})
+                    expected = (new_hook if prior_spelling == current_spelling
+                                else self._with_command(self.PROJECTION, current_command))
                     self.assertEqual(
                         json.loads(config.read_text())["hooks"]["UserPromptSubmit"],
-                        [{"matcher": "*", "hooks": [new_hook]}],
+                        [{"matcher": "*", "hooks": [expected]}],
                     )
 
     def test_unmerge_removes_both_spellings_but_preserves_user_hook(self):
@@ -2345,7 +2350,10 @@ class ClaudeHookGroupIdentityTest(unittest.TestCase):
                         activation._config_path = original
                     self.assertEqual(
                         json.loads(config.read_text())["hooks"]["UserPromptSubmit"],
-                        [{"matcher": "*", "hooks": [user_hook]}],
+                        [{"matcher": "*", "hooks": [
+                            *[self._with_command(self.PROJECTION, command, timeout=123)
+                              for command in commands if command != state_command],
+                            user_hook]}],
                     )
 
     def test_respelled_merge_is_idempotent_and_does_not_mutate_source(self):
@@ -3900,10 +3908,12 @@ class NativeAgentRenderTest(unittest.TestCase):
                                  sorted(f"{name}{self.EXT[runtime]}" for name in self.CATALOG))
                 activation.deactivate(runtime)
 
-    def test_a_link_no_activation_recorded_stays_on_refresh_and_leaves_with_uninstall(self):
-        # An older installer's links (review R2 🔴1): refresh names them and leaves them; uninstall
-        # removes them as main does, also the one into an earlier packaged bundle it deletes, so no
-        # broken link stays. A recorded link the user pointed at another shipped file stays theirs.
+    def test_a_link_no_activation_recorded_stays_on_refresh_and_uninstall(self):
+        # An older installer's links (review R2 🔴1, stale-leftovers review 🔴4):
+        # refresh and uninstall both name them and leave them — installer-made
+        # and user-made links to the same target cannot be told apart, so only
+        # a recorded link whose readlink still matches its record is removed.
+        # A recorded link the user pointed at another shipped file stays theirs.
         old_source = self.root / "older-release"
         old_source.mkdir()
         (old_source / "harness-manifest.json").write_text("{}\n", encoding="utf-8")
@@ -3931,18 +3941,80 @@ class NativeAgentRenderTest(unittest.TestCase):
                 self.assertEqual(status["freshness"], "duplicate")
                 for name in ("handmade", "bundled"):
                     self.assertIn(f"unmanaged-extra:agents/{links[name].name}", status["duplicate_sources"])
+                shaped = self.home(runtime) / "skills" / f"mine-{runtime}"
+                shaped.symlink_to(f"/my-app/adapters/{runtime}/skills/gone")
                 report = activation.refresh(runtime)
                 self.assertTrue(all(link.is_symlink() and link.exists() for link in links.values()), links)
+                self.assertTrue(shaped.is_symlink(), shaped)
                 self.assertEqual(report["preserved"], [str(links["relinked"])])
                 result = activation.deactivate(runtime)
                 for name in ("handmade", "bundled"):
-                    self.assertFalse(links[name].exists() or links[name].is_symlink(), links[name])
-                    self.assertIn(str(links[name]), result["removed"])
+                    self.assertTrue(links[name].is_symlink(), links[name])
+                    self.assertNotIn(str(links[name]), result["removed"])
+                self.assertTrue(shaped.is_symlink(), shaped)
+                self.assertNotIn(str(shaped), result["removed"])
                 self.assertFalse(bundle.exists())
                 self.assertEqual(result["preserved"], [str(links["relinked"])])
                 self.assertTrue(links["relinked"].is_symlink() and links["relinked"].exists())
-                # destructive-ok: reason=the user removes the kept link before the next runtime; boundary=one agent leaf this test created in its private runtime home
+                # destructive-ok: reason=the user removes the kept links before the next runtime; boundary=the agent leaves this test created in its private runtime home
                 links["relinked"].unlink()
+                shaped.unlink()
+
+    def test_stale_opencode_links_in_singular_trees_are_named_and_recorded_ones_removed(self):
+        # An older installer's OpenCode links sit in the singular agent/ and
+        # command/ trees the discovery patterns used to miss, so status read
+        # fresh over them. They are named now; the recorded one is removed by
+        # refresh even after its root is gone, unrecorded ones stay (named,
+        # on refresh and uninstall alike), and the user's own link is never
+        # touched.
+        activation.activate("opencode", "linked", str(REPO_ROOT))
+        home = self.home("opencode")
+        old_source = self.root / "older-release"
+        targets = {}
+        for rel in ("adapters/opencode/agents/stale-one.md",
+                    "adapters/opencode/commands/stale-cmd.md",
+                    "adapters/opencode/agents/recorded-one.md"):
+            target = old_source / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"old {target.name}\n", encoding="utf-8")
+            targets[target.name] = target
+        (old_source / "harness-manifest.json").write_text("{}\n", encoding="utf-8")
+
+        def plant(relative, target):
+            dest = home / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.symlink_to(target)
+            return dest
+
+        stale_agent = plant("agent/stale-one.md", targets["stale-one.md"])
+        stale_command = plant("command/stale-cmd.md", targets["stale-cmd.md"])
+        recorded = plant("agent/recorded-one.md", targets["recorded-one.md"])
+        mine_file = self.root / "mine.md"
+        mine_file.write_text("mine\n", encoding="utf-8")
+        mine = plant("agent/mine.md", mine_file)
+        state = activation._load_json(activation._state_path("opencode"))
+        state["owned_paths"].append(activation._entry(
+            targets["recorded-one.md"], recorded, "agent"))
+        activation._atomic_json(activation._state_path("opencode"), state)
+        # destructive-ok: reason=make the old source tree this test created vanish so its links dangle; boundary=old_source inside this test's own temporary directory
+        shutil.rmtree(old_source)
+
+        status = activation.status("opencode")
+        self.assertEqual(status["freshness"], "duplicate", status)
+        self.assertIn("unmanaged-extra:agent/stale-one.md", status["duplicate_sources"])
+        self.assertIn("unmanaged-extra:command/stale-cmd.md", status["duplicate_sources"])
+        self.assertNotIn("unmanaged-extra:agent/mine.md", status["duplicate_sources"])
+        self.assertIn("agent/stale-one.md", status["next_action"], status["next_action"])
+
+        activation.refresh("opencode")
+        self.assertFalse(recorded.exists() or recorded.is_symlink(), recorded)
+        self.assertTrue(stale_agent.is_symlink(), stale_agent)
+        self.assertTrue(stale_command.is_symlink(), stale_command)
+        self.assertEqual(Path(os.readlink(mine)), mine_file)
+        # destructive-ok: reason=the user removes the fixture's own planted leaves; boundary=three agent leaves this test created in its private runtime home
+        for leaf in (stale_agent, stale_command, mine):
+            leaf.unlink()
+        activation.deactivate("opencode")
 
     def test_a_link_no_activation_recorded_alone_is_named(self):
         old_source = self.root / "older-release"
@@ -4026,6 +4098,33 @@ def tearDownModule():
     if _TEST_HOME is not None:
         _TEST_HOME.cleanup()
         _TEST_HOME = None
+
+
+
+class ExactLinkOwnershipTest(unittest.TestCase):
+    def test_missing_activation_status_names_unrecorded_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp); (home / "skills").mkdir()
+            dest = home / "skills" / "mine"
+            dest.symlink_to("/arbitrary/user/target")
+            with mock.patch.object(activation.paths, "runtime_home", return_value=home), \
+                 mock.patch.object(activation, "duplicate_sources", return_value=[]):
+                status = activation._status_missing("opencode", "global")
+            self.assertIn("skills/mine", status["next_action"])
+            self.assertIn("not removed automatically", status["next_action"])
+
+    def test_unrecorded_desired_symlink_is_never_adopted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp); (home / "skills").mkdir()
+            dest = home / "skills" / "mine"
+            dest.symlink_to("/my-app/adapters/opencode/skills/gone")
+            wanted = [{"dest": str(dest), "source": str(home / "new"), "kind": "symlink"}]
+            with mock.patch.object(activation.paths, "runtime_home", return_value=home):
+                trusted, _ = activation._trusted_owned("opencode", {"owned_paths": []}, wanted, "global")
+                self.assertNotIn(str(dest), trusted)
+                with self.assertRaises(activation.ActivationError):
+                    activation._safe_existing_dest(dest, "symlink", trusted, [], home / "new", strict_unrecorded=True)
+                self.assertTrue(dest.is_symlink())
 
 
 if __name__ == "__main__":

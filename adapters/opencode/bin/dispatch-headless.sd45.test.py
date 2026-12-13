@@ -333,6 +333,14 @@ class OpenCodeSupervisedOwner(unittest.TestCase):
     def command(self, **overrides):
         return WH.shell_command(self.args(**overrides), Path("/tmp/p.txt"), Path("/tmp/l.log"))
 
+    def test_one_shot_prompt_rides_stdin_not_an_argv_slot(self):
+        # A prompt pasted into one argv string dies at the kernel's 128 KiB
+        # per-string limit (a long task text failed to launch at all);
+        # `opencode run` with no message reads the prompt from stdin.
+        command = self.command(dispatch_depth=2)
+        self.assertIn("< /tmp/p.txt", command)
+        self.assertNotIn("$(cat", command)
+
     def test_selection_covers_bound_and_quick_depth_one_owners_only(self):
         binding = types.SimpleNamespace(route_file="/tmp/b.json", route_id="rt-b", route_hash="sha256:b")
         self.assertTrue(WH._supervised_owner(self.args()))
