@@ -10101,7 +10101,35 @@ def _herdr_error_reason(payload, rc):
     return f"herdr-exit-{rc}"
 
 
-def _restore_watch_role(watch_id, arm, *, identity=None):
+def _entry_epoch(value):
+    try:
+        return datetime.datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _later_claims(actor):
+    """Newest entry time per target other stewards hold or have held (released
+    relations included): a takeover that already happened still counts after
+    the taker lets go, so a pre-takeover watch cannot resurrect its cell."""
+    import dispatch_seat_handover as handover
+    claims = {}
+    for relation in handover.resolved_steward_relations(include_released=True):
+        holder = relation.get("holder") or {}
+        if (holder.get("harness"), holder.get("sid")) == actor:
+            continue
+        for target in relation.get("targets") or ():
+            if not isinstance(target, dict):
+                continue
+            key = peer_message.usable_session_id(target.get("session_id")) or target.get("name")
+            when = _entry_epoch(target.get("ts"))
+            if key and when is not None and (key not in claims or when > claims[key]):
+                claims[key] = when
+    return claims
+
+
+def _restore_watch_role(watch_id, arm, *, identity=None, _claims=None):
     """Repair relation evidence only for the current exact watch recipient."""
     if not isinstance(arm, dict):
         return
@@ -10115,7 +10143,16 @@ def _restore_watch_role(watch_id, arm, *, identity=None):
     # Checked under the grant lock, so a release landing at any point is never undone. A re-arm
     # (the rewake hook's, `steward on`'s) is no new choice: its entry keeps the time it was chosen,
     # and one lost meanwhile (the entry limit) comes back with its watch's: never newer than a claim since.
+    # But a watch armed before another steward claimed the target (a panel takeover) must not
+    # resurrect the lost cell once the taker lets go: only this steward's own new action on
+    # the target (a fresh watch/wait grant) makes the cell again.
     paths, key = _watch_paths(watch_id), peer_message.usable_session_id(agent.get("session_id")) or agent.get("name")
+    armed = _entry_epoch(arm.get("armed_ts"))
+    if armed is not None:
+        claims = _claims if _claims is not None else _later_claims((harness, sid))
+        latest = claims.get(key)
+        if latest is not None and latest > armed:
+            return
     _mark_observed(agent["harness"], agent.get("session_id"), agent.get("name"),
                    from_identity=(sid, harness), pane=agent.get("pane"),
                    target_cwd=agent.get("cwd"), steward_seat=arm.get("steward_seat"),
@@ -10124,10 +10161,11 @@ def _restore_watch_role(watch_id, arm, *, identity=None):
 
 
 def _restore_own_watch_roles(harness, sid):
+    claims = _later_claims((harness, sid))
     root = _watch_root()
     for watch_id, arm in _watch_entries(root):
         if not _watch_paths(watch_id, root).receipt.exists():
-            _restore_watch_role(watch_id, arm, identity=(sid, harness))
+            _restore_watch_role(watch_id, arm, identity=(sid, harness), _claims=claims)
 
 
 def _launch_entries_of(marker, target_harness, target_sid):

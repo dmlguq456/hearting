@@ -2955,11 +2955,11 @@ class _Takeover:
         self.assertEqual((self.winners(), self.held((harness, a2)), self.told_to((harness, a2))), ({'x': a2}, {'x'}, []))
         self.assertIn((a2, 'x'), self.watching())
 
-    def test_24_a_lost_entrys_rearm_after_the_takeover_comes_back_with_its_watchs_time(self):
-        """(rv-2220 A 🟡1, N6) A's X entry was let go for the 32-entry limit (room again since) while A's watch on X stays
-        open, so B's SAVE finds no claim of A's to take over. A's watcher dies and the rewake re-arms it: X comes back to A
-        with the time A's watch was armed, older than B's claim, so the screen stays B's and nobody is told. Likewise for
-        `steward on`; neither makes a new choice of X."""
+    def test_24_a_lost_entrys_rearm_after_the_takeover_does_not_come_back(self):
+        """(rv-2220 A 🟡1, N6; 12-13 slot-revive fix) A's X entry was let go for the 32-entry limit (room again since) while A's watch on X stays
+        open, so B's SAVE finds no claim of A's to take over. A's watcher dies and the rewake re-arms it: the revive is
+        refused — the watch was armed before B's claim, and a cell revived with its old time would resurface as A's
+        once B lets go. Likewise for `steward on`; neither makes a new choice of X."""
         path = f.peer_message.steward_marker_path(*self.A)
         marker = json.loads(path.read_text())
         del marker['targets']['x']
@@ -2972,7 +2972,35 @@ class _Takeover:
                          ({'x': self.B[1]}, {'y'}, sorted([(self.A[1], 'x'), (self.B[1], 'x')])))
         for again in (self.rearm, self.restore):
             again()
-            self.assertEqual((self.winners(), self.held(self.A), self.ts(self.A), self.told), ({'x': self.B[1]}, {'x', 'y'}, f.TS, told))
+            self.assertEqual((self.winners(), self.held(self.A), self.told), ({'x': self.B[1]}, {'y'}, told))
+
+    def test_26_evicted_cell_revived_after_takeover_stays_gone_when_taker_lets_go(self):
+        """(12-13) A's X entry was let go for the 32-entry limit while A's watch on X stays
+        open; B takes X over in the panel, A's rearm/`steward on` runs, then B lets X go:
+        X is nobody's — the revive of the pre-takeover watch is no new choice of A's."""
+        path = f.peer_message.steward_marker_path(*self.A)
+        marker = json.loads(path.read_text())
+        del marker['targets']['x']
+        marker['targets']['y'] = {'harness': self.h, 'session_id': 'y', 'name': 'y', 'kind': 'watch', 'source': 'watch',
+                                  'ts': later(-30)}
+        path.write_text(json.dumps(marker))
+        self.panel(self.B, ('x', True))
+        self.rearm()
+        self.restore()
+        self.panel(self.B, ('x', False))
+        self.assertEqual((self.winners(), self.held(self.A)), ({}, {'y'}))
+
+    def test_27_lost_entry_rearms_back_with_its_watchs_time_without_a_takeover(self):
+        """(12-13) The normal revive (#2229) with no takeover in between: A's X entry let go
+        for the limit comes back on rearm with its watch's time, exactly as before."""
+        path = f.peer_message.steward_marker_path(*self.A)
+        marker = json.loads(path.read_text())
+        del marker['targets']['x']
+        marker['targets']['y'] = {'harness': self.h, 'session_id': 'y', 'name': 'y', 'kind': 'watch', 'source': 'watch',
+                                  'ts': later(-30)}
+        path.write_text(json.dumps(marker))
+        self.rearm()
+        self.assertEqual((self.winners(), self.held(self.A), self.ts(self.A)), ({'x': self.A[1]}, {'x', 'y'}, f.TS))
 
     def test_25_a_follow_its_holder_let_go_of_meanwhile_arms_nothing_beside_the_watch_it_found(self):
         """(rv-2220 A 🟡3) A's second-notice follow finds A's other open watch on X (armed after it looked), and under the grant
