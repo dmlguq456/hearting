@@ -4497,6 +4497,23 @@ def _write_caller_card(args) -> tuple[Optional[tuple[Seat, str, str]], str, str]
     if caller is None:
         return None, "card=none reason=no-seat", cwd
     seat, harness, sid = caller
+    if getattr(args, "edit", False):
+        # Edit mode: the input carries only the sections that changed; they
+        # replace their counterparts in the previous card and every other
+        # section keeps its previous bytes. No previous card (or an unreadable
+        # one) falls back to writing the input as the whole card, as before.
+        previous = read_latest_card(seat)
+        previous_body = previous.get("body") if isinstance(previous, dict) else None
+        source_history = previous.get("source_history") if isinstance(previous, dict) else None
+        if isinstance(source_history, str) and source_history:
+            try:
+                full = json.loads(Path(source_history).read_text(encoding="utf-8"))
+                if isinstance(full, dict) and isinstance(full.get("body"), str):
+                    previous_body = full["body"]
+            except (OSError, ValueError):
+                pass
+        if isinstance(previous_body, str) and previous_body.strip():
+            body = card_format.merge_card_sections(previous_body, body)
     card = write_session_card(seat, harness, sid, body, cwd=cwd)
     advice = card_name_advice(card.get("body", "") if isinstance(card, dict) else "", cwd)
     return caller, f"card={card_text_path(seat)} seat={seat.key}" + ("\n" + advice if advice else ""), cwd
@@ -4903,6 +4920,9 @@ def build_parser() -> argparse.ArgumentParser:
     card.add_argument("--cwd")
     card.add_argument("--file")
     card.add_argument("--text")
+    card.add_argument("--edit", action="store_true",
+                      help="input carries only the sections that changed; they replace their "
+                           "counterparts in the previous card (no previous card: write as new)")
     card.set_defaults(func=cmd_card)
     hook = sub.add_parser("hook", help="record the session; print the card/notice it is due")
     hook.add_argument("--harness", required=True)
@@ -4934,6 +4954,9 @@ def build_parser() -> argparse.ArgumentParser:
     tidy.add_argument("--cwd")
     tidy.add_argument("--file")
     tidy.add_argument("--text")
+    tidy.add_argument("--edit", action="store_true",
+                      help="input carries only the sections that changed; they replace their "
+                           "counterparts in the previous card (no previous card: write as new)")
     tidy.add_argument("--no-clear", action="store_true", help="as enqueue --no-clear (정리만)")
     tidy.add_argument("--no-continue", action="store_true", help="as enqueue --no-continue (정리하고 끝)")
     tidy.add_argument("--handoff", metavar="TARGET", help="then deliver the card to this peer (인계)")
