@@ -387,7 +387,8 @@ def _finalize(
             # `_commit_sealed` below reseals from this local copy; refresh it
             # so the binding write just made is not clobbered back to stale.
             record = read_cycle_record(root, cycle_id)
-        artifact_locator.prepare_index_update(root, [record["campaign_id"]])
+        prepared_index = artifact_locator.prepare_index_update(
+            root, [record["campaign_id"]], hand_over=True)
         adopted_root_outputs: List[str] = []
         if adopt_root_outputs and state != "abandoned":
             raise ProducerError("root-output-adoption-requires-abandoned")
@@ -604,7 +605,7 @@ def _finalize(
         try:
             _write_journal(root, cycle_id, state="published", manifest_digest=digest, cycle_path=cycle_path)
             # The admission lock has been held since `index` was read, so it is still current.
-            _commit_sealed(root, record, document, digest, now=now, index=index,
+            _commit_sealed(root, record, document, digest, now=now, index=index, prepared=prepared_index,
                            excluded_count=len(excluded_hidden) + len(excluded_symlinks),
                            excluded_roots=prescan.excluded_roots if prescan else ())
         except BaseException as exc:
@@ -1123,8 +1124,10 @@ def _recover_locked(root: Path, *, now: Optional[float] = None,
             if document is not None and artifact_manifest.manifest_digest(document) == journal.get("manifest_digest"):
                 _raise_if_recovery_fenced(root, cycle_id, now=now)
                 try:
-                    artifact_locator.prepare_index_update(root, [record["campaign_id"]])
-                    _commit_sealed(root, record, document, journal["manifest_digest"], now=now)
+                    prepared_index = artifact_locator.prepare_index_update(
+                        root, [record["campaign_id"]], hand_over=True)
+                    _commit_sealed(root, record, document, journal["manifest_digest"], now=now,
+                                   prepared=prepared_index)
                 except (artifact_locator.LocatorError, ProducerError) as exc:
                     if not _is_recoverable_locator_defect(exc) or record["campaign_id"] == target_campaign_id:
                         raise
@@ -1142,8 +1145,10 @@ def _recover_locked(root: Path, *, now: Optional[float] = None,
                 if original is not None:
                     _raise_if_recovery_fenced(root, cycle_id, now=now)
                     try:
-                        artifact_locator.prepare_index_update(root, [record["campaign_id"]])
-                        _commit_sealed(root, record, original, journal["manifest_digest"], now=now)
+                        prepared_index = artifact_locator.prepare_index_update(
+                            root, [record["campaign_id"]], hand_over=True)
+                        _commit_sealed(root, record, original, journal["manifest_digest"], now=now,
+                                       prepared=prepared_index)
                     except (artifact_locator.LocatorError, ProducerError) as exc:
                         if not _is_recoverable_locator_defect(exc) or record["campaign_id"] == target_campaign_id:
                             raise
@@ -1207,8 +1212,10 @@ def _recover_locked(root: Path, *, now: Optional[float] = None,
                         if not valid:
                             result["open"].append(record["cycle_id"])
                             continue
-                    artifact_locator.prepare_index_update(root, [record["campaign_id"]])
-                    _commit_sealed(root, record, document, artifact_manifest.manifest_digest(document), now=now)
+                    prepared_index = artifact_locator.prepare_index_update(
+                        root, [record["campaign_id"]], hand_over=True)
+                    _commit_sealed(root, record, document, artifact_manifest.manifest_digest(document), now=now,
+                                   prepared=prepared_index)
                     result["rolled_forward"].append(record["cycle_id"])
                     continue
         except (artifact_locator.LocatorError, ProducerError) as exc:

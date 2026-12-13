@@ -1508,6 +1508,34 @@ class ConfirmedExecutionNoticeTest(unittest.TestCase):
         self.assertTrue(self._pending("supervisor-exited"))
         self.assertTrue(self._pending("closure-blocked"))
 
+    def _owner_pending(self, *, process_state, failure_class):
+        # The 12-13 incident shape: the owner's row has no verdict yet (its PASS is
+        # still being recorded), its log already classifies pass, and the completion
+        # read still says pending. Only the evidence decides whether the
+        # supervisor-exited notice is still pending.
+        from types import SimpleNamespace
+        log = self.root / "owner.log"
+        log.write_text("{}\n", encoding="utf-8")
+        meta = dict(self.owner_meta, log_file=str(log), workflow_completion="runtime-v1", harness="claude")
+        self.jobs.write_text(row(ATT_OWNER, status="done", **meta))
+        decision = SimpleNamespace(action="complete", reason="settled", outcome="succeeded")
+        proof = SimpleNamespace(process_state=process_state)
+        with mock.patch.object(supervision, "_settlement_decision", return_value=(proof, decision)), \
+                mock.patch("dispatch_supervisor_terminal.classify_supervisor_log",
+                           return_value=SimpleNamespace(failure_class=failure_class)), \
+                mock.patch("dispatch_terminal_commit.owner_completion_pending", return_value=True):
+            return supervision._pending(supervision._rows(self.jobs, {ATT_OWNER}), [ATT_OWNER],
+                                        self.jobs, "supervisor-exited")
+
+    def test_a_normal_end_proved_by_its_log_is_not_supervisor_exited_pending(self):
+        self.assertFalse(self._owner_pending(process_state="quiescent", failure_class="pass"))
+
+    def test_an_owner_gone_without_a_pass_log_stays_supervisor_exited_pending(self):
+        self.assertTrue(self._owner_pending(process_state="quiescent", failure_class="fail"))
+
+    def test_a_pass_log_with_a_live_process_stays_supervisor_exited_pending(self):
+        self.assertTrue(self._owner_pending(process_state="live", failure_class="pass"))
+
     def test_owner_waiting_on_a_live_child_counts_the_childs_execution_as_its_progress(self):
         self._rows()
         self.executions[ATT_OWNER] = contract.AttemptExecutionObservation(

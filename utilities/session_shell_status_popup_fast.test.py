@@ -336,8 +336,8 @@ const rename=async title=>{const cache=JSON.parse(fs.readFileSync(cfg.cache,'utf
 // 12-01: STATUS, BACKLOG and MEM live in the records tab, MESSAGES in the requests tab: a press on the tab's name, on the tab row under NOW.
 // 12-02: the names follow the screen language (`Work │ Requests │ Records` on an English one): the press finds the name in either.
 const TAB_EN={'작업':'Work','요청':'Requests','기록':'Records'};
-const tab=async name=>{await until(has(/(작업|Work)( \d+)? │ (요청|Requests).*│ (기록|Records)/),'the tab row');const spot=name==='작업'?await at(/(작업|Work)( \d+)? │/):await at(new RegExp('│ ('+name+'|'+TAB_EN[name]+')'));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
-const opened=async()=>{const spot=await at('STATUS');await press(spot.x+2,spot.y,0);};
+const tab=async name=>{await until(has(/(작업|Work)( \d+)? │ (요청|Requests).*│ (기록|Records)/),'the tab row');const spot=name==='작업'?await stillAt(/(작업|Work)( \d+)? │/):await stillAt(new RegExp('│ ('+name+'|'+TAB_EN[name]+')'));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
+const opened=async()=>{const spot=await stillAt('STATUS');await press(spot.x+2,spot.y,0);};
 // (closed: the popup's top line is gone; a box whose bottom line went first is not closed yet)
 const close=async()=>{await key('\x1b',300);await until(s=>!s.some(l=>l.includes('╭─')&&l.includes('✕ ─╮')),'closed');};
 const edit=(from,to)=>fs.writeFileSync(cfg.doc,fs.readFileSync(cfg.doc,'utf8').replace(from,to));
@@ -525,8 +525,18 @@ const checks={};
     checks.rows=panel.filter(l=>l.includes('MEMREC')).length;
     // (12-02: a record on up to two rows: the long one's second row ends in `…`, its end not there.)
     {const i=panel.findIndex(l=>l.includes('MEMREC_ONE'));checks.row_cut=i>=0&&(panel[i+1]||'').includes('…')&&!panel.some(l=>l.includes('MEMREC_ONE_END'));}
-    const spot=await at('MEMREC_TWO');await press(spot.x,spot.y,0);
-    let r=await until(popupHas('MEM'),'the MEM popup');
+    // The records tab is still settling when its MEM head first stands (the
+    // sections above it are still arriving), so a press aimed at one scan can
+    // land on the STATUS head a few rows up after the next repaint — the CI
+    // flake that opened STATUS instead of MEM. Aim at a spot two scans agree
+    // on, and if a wrong popup still opened, close it and aim again (bounded:
+    // a deterministic misroute still fails).
+    let r=null;
+    for(let attempt=0;attempt<3&&!r;attempt++){
+      const spot=await stillAt('MEMREC_TWO');await press(spot.x,spot.y,0);
+      try{r=await until(popupHas('MEM'),'the MEM popup',3000);}catch{if(attempt<2)await close();}
+    }
+    if(!r)throw Error('never the MEM popup\n'+(await screen()).join('\n'));
     const b=box(r.s);checks.title=b.rows[0];checks.foot=b.rows.at(-1);
     checks.whole=popupHas('MEMREC_ONE_END')(r.s);checks.second=popupHas('MEMREC_TWO second record')(r.s);
     // (Both records fit the popup, so it stands at its top: the first row is the newest record's head.)
