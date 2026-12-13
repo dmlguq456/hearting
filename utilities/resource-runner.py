@@ -2362,6 +2362,26 @@ def settle_queued_validation_failure(controller, error):
         return failed
 
 
+def check_sealed_manifest_attestation(manifest, attestation):
+    """The sealed manifest against the smoke attestation, in the runner's own order.
+
+    Raises ValueError carrying the refusal text `main` prints through `fail`
+    (exit 65); the start guidance catches it to tell a match from a mismatch
+    without leaving its own process. `attestation` is the parsed smoke document,
+    or None when there is none to compare (the manifest then stands alone).
+    """
+    if attestation is not None and attestation.get("config_sha256") != manifest.get("snapshot_sha256"):
+        raise ValueError("config provenance does not match smoke attestation")
+    if attestation is not None and attestation.get("config_source_sha256") != manifest.get("source_sha256"):
+        raise ValueError("config source provenance does not match smoke attestation")
+    try:
+        attested_source = Path(attestation.get("config_source_path", "")).resolve(strict=False) if attestation else None
+    except (OSError, ValueError):
+        attested_source = None
+    if attestation is not None and attested_source != Path(manifest["source_path"]).resolve(strict=False):
+        raise ValueError("config source path does not match smoke attestation")
+
+
 def main(argv=None, *, controller=None):
     try:
         return _main(argv, controller=controller)
@@ -2650,16 +2670,10 @@ def _main(argv=None, *, controller=None):
                 if not (m and m["base"] == manifest_run_id):
                     fail("run id does not match sealed manifest")
             attestation = json.loads(Path(args.smoke_attestation).read_text()) if args.smoke_attestation else None
-            if attestation is not None and attestation.get("config_sha256") != manifest.get("snapshot_sha256"):
-                fail("config provenance does not match smoke attestation")
-            if attestation is not None and attestation.get("config_source_sha256") != manifest.get("source_sha256"):
-                fail("config source provenance does not match smoke attestation")
             try:
-                attested_source = Path(attestation.get("config_source_path", "")).resolve(strict=False) if attestation else None
-            except (OSError, ValueError):
-                attested_source = None
-            if attestation is not None and attested_source != Path(manifest["source_path"]).resolve(strict=False):
-                fail("config source path does not match smoke attestation")
+                check_sealed_manifest_attestation(manifest, attestation)
+            except ValueError as exc:
+                fail(str(exc))
             provenance = {"config_ref": manifest["config_ref"], "config_sha256": manifest["snapshot_sha256"],
                           "source_commit": manifest["source_commit"], "source_dirty": manifest["source_dirty"],
                           "source_git_state": manifest.get("source_git_state", "unknown-no-git"),

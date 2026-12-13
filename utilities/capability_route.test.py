@@ -7302,7 +7302,7 @@ class ReviewIndependenceTest(InlineStageCompletionRecipeTest):
 class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
  """Isolated real publication/currentness/readiness; no live runtime writes."""
 
- def historical_fixture(self,harness="codex",legacy=False,ship=False,provenance_blocked=False,append_hash=False,evidence_changes=None,historical_home=None,report_prefix=""):
+ def historical_fixture(self,harness="codex",legacy=False,ship=False,provenance_blocked=False,evidence_changes=None,historical_home=None,report_prefix=""):
   self.review_attempt_id=unique_attempt_id("att-review-self")
   repo=self.base/"repo"; repo.mkdir()
   subprocess.run(["git","init","-q",str(repo)],check=True)
@@ -7493,10 +7493,6 @@ class HistoricalReviewSelfDispositionTest(InlineStageCompletionRecipeTest):
   if provenance_blocked:
    import hashlib
    command=shlex.join(["sha256sum",str(report),str(evidence)])
-   if append_hash and not historical_home:
-    command=(f"F={shlex.quote(str(report))}; $AGENT_HOME/adapters/codex/bin/preflight.sh write $F {meta['attempt_id']}; cat >> $F <<EOF\n"
-             "public receipt text\nEOF\n"+shlex.join(["sha256sum","$F",str(evidence)]))
-    command=shlex.join(["/bin/zsh","-lc",command])
    hash_stdout="\n".join(hashlib.sha256(p.read_bytes()).hexdigest()+"  "+str(p) for p in (report,evidence))+"\n"
    if historical_home:
     hashed=subprocess.run(["sha256sum",str(report),str(evidence)],text=True,capture_output=True,check=True)
