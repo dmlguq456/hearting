@@ -83,7 +83,12 @@ class PreferenceExchangeTest(unittest.TestCase):
         return env
 
     def mem(self, name, *args, ok=True, remote=False, cwd=None):
-        done = subprocess.run([sys.executable, str(MEM), *args], cwd=cwd or self.project, env=self.env(name, remote),
+        env = self.env(name, remote)
+        if args[:3] == ("add", "durable", "preference"):
+            sys.path.insert(0, str(MEMORY_DIR.parents[1] / "utilities"))
+            from harness_capabilities import session_env
+            env[session_env()["codex"][0]] = f"preference-author-{name}"
+        done = subprocess.run([sys.executable, str(MEM), *args], cwd=cwd or self.project, env=env,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
         if ok:
             self.assertEqual(done.returncode, 0, done.stderr + done.stdout)

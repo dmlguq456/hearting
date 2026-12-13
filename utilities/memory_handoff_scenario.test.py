@@ -225,7 +225,14 @@ def run_replay(raw: Path, output: Path, scratch: Path, persistent: bool):
         return result, ev
 
     def mem(name, *args, cwd=repo, required=True):
-        return call(name, [sys.executable, '-B', ROOT / 'tools/memory/mem.py', *args], cwd, required=required)
+        # Only the initial manual preference comes from an interactive caller.
+        extra = None
+        if args[:3] == ('add', 'durable', 'preference'):
+            sys.path.insert(0, str(ROOT / 'utilities'))
+            from harness_capabilities import session_env
+            extra = {session_env()['codex'][0]: 'scenario-preference-author'}
+        return call(name, [sys.executable, '-B', ROOT / 'tools/memory/mem.py', *args], cwd,
+                    extra=extra, required=required)
 
     def row(step, path, harness, route, node, attempt, generation, evidence, kind, verdict, **detail):
         rows.append({'step': step, 'path': path, 'harness': harness, 'route': route, 'node': node,
@@ -242,9 +249,11 @@ def run_replay(raw: Path, output: Path, scratch: Path, persistent: bool):
     rid = match.group(1)
     import sqlite3
     with sqlite3.connect(scratch / 'store/memory.db') as con:
-        project = con.execute('SELECT cwd_origin FROM records WHERE id=?', (rid,)).fetchone()
-    if not project or project[0] != 'id:scenario-docs':
+        project, key, tags = con.execute('SELECT cwd_origin, source, tags FROM records WHERE id=?', (rid,)).fetchone()
+    if project != 'id:scenario-docs':
         raise AssertionError(f'wrong project: {project}')
+    if not (key or '').startswith('pref:') or 'preference-origin:direct' not in json.loads(tags):
+        raise AssertionError('the initial write did not establish a direct preference key')
     row('01 저장', '직접', 'common', '-', '-', '-', 1, ev, 'cli', '관측')
     stable_add, stable_evidence = mem('01-add-stable', 'add', 'durable', 'convention',
                                       'Keep headings concise.', '--scope', 'project', '--source', 'scenario-stable')
@@ -582,7 +591,7 @@ print(repr(a)); print(len(a.encode())); print(repr(b)); print('list_line_lost=',
     lines = ''.join(json.dumps(item, ensure_ascii=False) + '\n' for item in rows)
     save('steps.jsonl', lines)
     runner_data = Path(__file__).read_bytes()
-    summary = {'run_id': run_id, 'record_id': rid, 'project_key': project[0], 'mode': 'replay',
+    summary = {'run_id': run_id, 'record_id': rid, 'project_key': project, 'mode': 'replay',
                'source_sha': source_sha, 'rows': rows, 'failures': failures,
                'runner_sha256': digest(runner_data), 'runner_bytes': len(runner_data),
                'limitations': ['readiness is synthetic, not evidence of native model availability',

@@ -1417,8 +1417,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     had = _normalize_capsule_list(old)  # a kind the record had, or the caller gave, is not filled in
                     if upsert is not None:
                         # Preserve the delivery audience of this preference across sessions.
-                        normalized = _merge_auto_topics(normalized, [t for t in had if
-                            t.casefold().startswith(("field:", "unit:"))])
+                        prior_labels = [t for t in had if t.casefold().startswith(("field:", "unit:"))]
+                        normalized = _merge_auto_topics(normalized, prior_labels)
                     lacking = _merge_auto_topics(had, auto_topics)[len(had):]
                     normalized = _normalize_capsule_list(_merge_auto_topics(normalized, lacking))
                 if idx == 1:  # entities slot: merge in deterministic extraction
@@ -10352,13 +10352,16 @@ def _cli_main():
         links = [l for l in args.links.split(",") if l]
         labels = _labels_module()
         main_evidence = labels.main_session() if labels is not None else None
+        # A worker can inherit a native ID without a dispatch depth.
+        if args.tier == "durable" and args.type == "preference" and not _exchange_main_session():
+            main_evidence = None
         if main_evidence is None:
             # A worker has no session of its own to vouch with: a caller-carried
             # evidence:/approval: link is not ground from here (the origin tag then
             # drops in write_preference and the write stays unkeyed).
             links = [item for item in links if not item.startswith(("evidence:", "approval:"))]
         common = dict(cwd_origin=args.cwd_origin, tags=tags, links=links, topics=args.topic,
-                      auto_topics=_work_labels(args.tier, args.type, links),
+                      auto_topics=_work_labels(args.tier, args.type, links) if main_evidence else [],
                       requires_consume=args.requires_consume, journal_action="add",
                       headline=args.headline, aliases=args.alias, entities=args.entity,
                       artifact_refs=args.artifact_ref)

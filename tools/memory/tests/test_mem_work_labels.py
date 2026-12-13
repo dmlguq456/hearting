@@ -427,6 +427,7 @@ class WorkLabelsTest(unittest.TestCase):
         self.route("code")
         self.assertEqual(self.add(AGENT_DISPATCH_DEPTH="1")[1], [])
         self.assertEqual(self.add(AGENT_DISPATCH_DEPTH="2")[1], [])
+        self.assertEqual(self.add(AGENT_SESSION_ROLE="worker")[1], [])
 
 
 class CorrectionLabelsTest(unittest.TestCase):

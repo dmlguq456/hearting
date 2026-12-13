@@ -268,6 +268,9 @@ class PreferenceWriteTest(unittest.TestCase):
         observed = self.add("--tags", "preference-origin:observed", "--links", "approval:question:fake",
                             body="A worker forged this approval.", AGENT_DISPATCH_DEPTH="2")
         self.assertIn("origin not kept", observed.stderr)
+        inherited = self.add("--tags", "preference-origin:direct", "--links", "evidence:session:claude:other",
+                             body="The inherited session cannot vouch for a worker.", AGENT_SESSION_ROLE="worker")
+        self.assertIn("origin not kept", inherited.stderr)
         for row in self.active().values():
             self.assertEqual((row["tags"], row["source"]), ([], None))
             self.assertFalse(any(link.startswith(("evidence:", "approval:")) for link in row["links"]))
