@@ -464,6 +464,17 @@ class EvidenceRowsTest(unittest.TestCase):
             A._archive(root, jobs, [old], NOW)
             self.assertEqual(A.evidence_rows(jobs), ([live], [old]))
 
+    def test_caller_holding_registry_lock_can_read_without_relocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); jobs = root / "jobs.log"; live = row("att-live")
+            jobs.write_text(live + "\n")
+            with open(f"{jobs}.lock", "a") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (root / A.LOCK_NAME).open("a") as archive_lock:
+                    fcntl.flock(archive_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(A.evidence_rows_locked(jobs, [live]), ([live], []))
+                with self.assertRaises(A.ArchiveReadUnknown): A.evidence_rows(jobs)
+
     def test_invalid_archive_or_busy_lock_is_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); jobs = root / "jobs.log"; jobs.write_text(row("att-live") + "\n")

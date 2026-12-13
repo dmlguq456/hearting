@@ -540,44 +540,47 @@ class ArchiveReadUnknown(OSError):
     """A complete, stable registry and archive could not be observed."""
 
 
-def evidence_rows(jobs):
-    """Read live and archived rows together, or raise when evidence is uncertain.
-
-    Archive writers take the archive lock before the registry lock. Taking both
-    without waiting prevents observing the gap between archive and live rewrite.
-    Unlike historical lookup, malformed or unreadable archive data is not absence.
-    """
-    jobs = Path(jobs).expanduser().resolve(strict=False)
-    root = jobs.parent
+def evidence_rows_locked(jobs, live):
+    """Read archive with caller's registry AND archive locks held, with its live snapshot."""
+    root = Path(jobs).expanduser().resolve(strict=False).parent
     try:
-        with open(root / LOCK_NAME, "a") as archive_lock:
-            fcntl.flock(archive_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with open(f"{jobs}.lock", "a") as registry_lock:
-                fcntl.flock(registry_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        archive = root / "archive"
+        try:
+            with os.scandir(archive) as entries:
+                segments = sorted(Path(entry.path) for entry in entries
+                                  if entry.name.startswith(SEGMENT_PREFIX))
+        except FileNotFoundError:
+            segments = []
+        archived = []
+        for segment in segments:
+            data = (segment / "rows.jsonl").read_bytes()
+            if data and not data.endswith(b"\n"):
+                raise ArchiveReadUnknown("archive-torn")
+            for line in data.splitlines():
+                item = json.loads(line)
+                raw = item.get("raw") if isinstance(item, dict) else None
+                if not isinstance(raw, str) or len(raw.split("\t")) != 6:
+                    raise ArchiveReadUnknown("archive-invalid-row")
+                archived.append(raw)
+        return list(live), archived
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ArchiveReadUnknown("evidence-unavailable") from exc
+
+
+def evidence_rows(jobs):
+    """Read both stores together; lock contention is unknown, never absence."""
+    jobs = Path(jobs).expanduser().resolve(strict=False)
+    try:
+        with open(f"{jobs}.lock", "a") as registry_lock:
+            fcntl.flock(registry_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Writers acquire archive first; never wait with registry held.
+            with open(jobs.parent / LOCK_NAME, "a") as archive_lock:
+                fcntl.flock(archive_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 live = _read_lines(jobs)
                 if live is None:
                     raise ArchiveReadUnknown("registry-not-whole")
-                archive = root / "archive"
-                archived = []
-                try:
-                    with os.scandir(archive) as entries:
-                        segments = sorted(Path(entry.path) for entry in entries
-                                          if entry.name.startswith(SEGMENT_PREFIX))
-                except FileNotFoundError:
-                    segments = []
-                for segment in segments:
-                    path = segment / "rows.jsonl"
-                    data = path.read_bytes()
-                    if data and not data.endswith(b"\n"):
-                        raise ArchiveReadUnknown("archive-torn")
-                    for line in data.splitlines():
-                        item = json.loads(line)
-                        raw = item.get("raw") if isinstance(item, dict) else None
-                        if not isinstance(raw, str) or len(raw.split("\t")) != 6:
-                            raise ArchiveReadUnknown("archive-invalid-row")
-                        archived.append(raw)
-                return live, archived
-    except (OSError, ValueError, UnicodeError) as exc:
+                return evidence_rows_locked(jobs, live)
+    except OSError as exc:
         raise ArchiveReadUnknown("evidence-unavailable") from exc
 
 
