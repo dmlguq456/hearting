@@ -1172,11 +1172,23 @@ def _release_selection(candidates, harness: str, sid: str):
 
 
 def _entry_epoch(value) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.isdigit():
+        return float(value)
     try:
         return datetime.datetime.fromisoformat(
             str(value).replace("Z", "+00:00")).timestamp()
     except (TypeError, ValueError):
         return None
+
+
+def _target_key(target) -> Optional[str]:
+    if not isinstance(target, dict):
+        return None
+    return target.get("session_id") or target.get("name") or None
 
 
 def _trim_handed_targets(states: dict, relation_times: dict, source=None) -> dict:
@@ -1191,6 +1203,12 @@ def _trim_handed_targets(states: dict, relation_times: dict, source=None) -> dic
     to `states` itself; release matching passes the whole canonical ledger
     because the successor relation lives under the old generation while the
     rewritten marker lives under the new one."""
+    # Keyed by origin identity and target only — never seat_key: a grant in
+    # another window rewrites the marker's seat_key to that window, and the
+    # trim must still find the handover. The handed time is the LAST time
+    # the origin handed this target over (`max`): with several handovers in
+    # one generation only the final successor's relation survives
+    # `_current_roles`, and every fold must agree with that one time.
     handed: dict = {}
     for identity, relation in (source or states).items():
         lineage = relation.get("lineage") or []
@@ -1202,11 +1220,10 @@ def _trim_handed_targets(states: dict, relation_times: dict, source=None) -> dic
         if when is None or first.get("from") != origin.get("sid"):
             continue
         for target in relation.get("targets") or ():
-            target_sid = target.get("session_id") if isinstance(target, dict) else None
-            if target_sid:
-                key = (relation.get("seat_key"), origin.get("harness"),
-                       origin.get("sid"), target_sid)
-                handed[key] = min(when, handed.get(key, when))
+            target_key = _target_key(target)
+            if target_key:
+                key = (origin.get("harness"), origin.get("sid"), target_key)
+                handed[key] = max(when, handed.get(key, when))
     if not handed:
         return states
     trimmed = {}
@@ -1217,11 +1234,14 @@ def _trim_handed_targets(states: dict, relation_times: dict, source=None) -> dic
         holder = relation.get("holder") or {}
         kept = []
         for target in relation.get("targets") or ():
-            target_sid = target.get("session_id") if isinstance(target, dict) else None
-            when = handed.get((relation.get("seat_key"), holder.get("harness"),
-                               holder.get("sid"), target_sid)) if target_sid else None
+            target_key = _target_key(target)
+            when = handed.get((holder.get("harness"), holder.get("sid"),
+                               target_key)) if target_key else None
             entry_ts = _entry_epoch(target.get("ts")) if when is not None else None
-            if when is None or entry_ts is None or entry_ts > when:
+            # Second-resolution comparison on both sides (entry stamps are
+            # whole seconds, ledger rows carry fractional seconds); an
+            # unparsable stamp on a handed target reads as carried over.
+            if when is None or (entry_ts is not None and int(entry_ts) > int(when)):
                 kept.append(target)
         trimmed[identity] = (relation if len(kept) == len(relation.get("targets") or ())
                              else {**relation, "targets": kept})
@@ -1269,13 +1289,18 @@ def _role_states(seat_key: Optional[str] = None, *, rows=None, marker_relations=
                 # The payload was written from the resolved (handed-trimmed)
                 # relation, so match it against both the ledger relation and
                 # its trimmed form; older rows carry the untrimmed identity.
+                # Both sides go through `_current_roles` first, exactly as
+                # the record-time resolved projection did, so the trim keeps
+                # the same handed time whichever ledger shape is folded.
                 trimmed_whole = _trim_handed_targets(
-                    whole, relation_times, source=canonical.get(key, {}))
+                    _current_roles(whole), relation_times,
+                    source=_current_roles(canonical.get(key, {})))
                 released.update(identity for identity, relation in whole.items()
                                 if _role_actor(relation, row.get("harness"), row.get("sid"))
                                 and payload_identity in (
                                     _role_identity(relation),
-                                    _role_identity(trimmed_whole[identity])))
+                                    _role_identity(trimmed_whole[identity])
+                                    if identity in trimmed_whole else ""))
                 continue
             # Old release rows have no full payload. Bind them with the same
             # selection rule record_steward_release writes by.
