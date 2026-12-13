@@ -352,6 +352,44 @@ class WideWindowDeliveryTest(AnswerReachesIdleShellTest):
             with self.subTest(case=name), self.window("claude", size, "keeps-" + name, ARI_NATIVE_FILL="dense") as rig:
                 self.keeps(rig, keys, marker, hold, name)
 
+    def test_a_rule_line_draft_typed_into_the_window_is_held(self):
+        # Designer A (2026-12-14): a draft whose second row is a run of ─
+        # looks like the composer's closing rule by layout alone. The host
+        # saw the keys typed after the last submit, so the reading is
+        # unknown (hold `draft`) and nothing is injected over the draft.
+        size = SIZES[-1]
+        with self.window("claude", size, "rule-draft", ARI_NATIVE_FILL="dense") as rig:
+            self.keeps(rig, "\x1b[200~\n────────────────\x1b[201~",
+                       "─".encode(), "draft", "rule-draft")
+
+    def test_cursor_only_keys_leave_an_empty_window_deliverable(self):
+        # R2 (2026-12-14): Left/Right/Home/End and Ctrl-A/E move the caret
+        # without changing composer text, so they never set the touched
+        # frontier -- an empty composer stays deliverable after them.
+        size = SIZES[-1]
+        with self.window("claude", size, "cursor-only", ARI_NATIVE_FILL="dense") as rig:
+            rig.type("\x1b[C\x1b[D\x1b[H\x1b[F\x01\x05")
+            rig.wait(lambda: rig.status().get("empty") is True, "the empty composer never read empty")
+            body = "PEER-AFTER-CURSOR-ONLY"
+            ref = self.send("claude", body)
+            self.assertTrue(self.deliver("claude", ref)[-1].get("ok"))
+            rig.wait(lambda: any(body in row["prompt"] for row in rig.prompts()), "the native never took it")
+
+    def test_word_erase_keys_settle_the_touched_frontier(self):
+        # R2: Alt-Backspace erases (the fake native takes the DEL as a
+        # Backspace); a draft erased with it leaves the composer empty for
+        # the ordinary layout judgment again, not held forever.
+        size = SIZES[-1]
+        with self.window("claude", size, "alt-bs-erase", ARI_NATIVE_FILL="dense") as rig:
+            rig.type("ab")
+            rig.wait_for(b"ab", "the draft never painted")
+            rig.type("\x1b\x7f\x1b\x7f")
+            rig.wait(lambda: rig.status().get("empty") is True, "the erased composer never read empty")
+            body = "PEER-AFTER-ERASE"
+            ref = self.send("claude", body)
+            self.assertTrue(self.deliver("claude", ref)[-1].get("ok"))
+            rig.wait(lambda: any(body in row["prompt"] for row in rig.prompts()), "the native never took it")
+
     def test_a_key_typed_into_the_window_leaves_its_screen_answer_a_screen(self):
         # Review 1127 (fix 2) 🔴3: retire types a dialog's choice into the window and reads the screen
         # again; that key never turns the screen answer into anything but the screen.

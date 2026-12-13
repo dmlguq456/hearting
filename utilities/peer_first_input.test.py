@@ -687,6 +687,20 @@ class ComposerAndConnectionTest(Fixture):
                 self.assertEqual(pm._read_pending(ref)["state"], "pending")
                 self.assert_adds()
 
+    def test_touched_layout_guess_empty_is_unknown_not_empty(self):
+        # Designer A (2026-12-14): a draft row that mimics Claude's closing
+        # rule (or Codex's arrow-only box) reads empty by layout -- but when
+        # the host saw keys typed after the last submit, that guess is
+        # unknown, never empty. Untouched, the ordinary judgment stands.
+        lines = steward._screen_lines
+        rule_draft = lines("❯\n────────────────\nstill in draft")
+        self.assertEqual(steward._draft_state("claude", rule_draft), "empty")
+        self.assertEqual(steward._draft_state("claude", rule_draft, touched=True), "unknown")
+        self.assertEqual(steward._screen_ready("claude", rule_draft, touched=True), "draft-unknown")
+        self.assertEqual(steward._draft_state("codex", lines("›\n")), "empty")
+        self.assertEqual(steward._draft_state("codex", lines("›\n"), touched=True), "unknown")
+        self.assertEqual(steward._screen_ready("codex", lines("›\n"), touched=True), "draft-unknown")
+
     def test_03_empty_composer_admits_first_add_and_ordinary_layout_judgment_is_unchanged(self):
         lines = steward._screen_lines
         self.assertEqual(steward._draft_state("codex", lines("›\n")), "empty")
