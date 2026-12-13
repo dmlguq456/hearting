@@ -503,14 +503,50 @@ class HumanRunStepCommandTest(unittest.TestCase):
         self.assertEqual(refused.returncode, 65, refused.stdout + refused.stderr)
         self.assertIn("config provenance does not match smoke attestation", refused.stderr)
         # In the line's order: the smoke again bound to the manifest, then its run id and `--config-manifest`.
+        # The manifest is now the exactly-one match, so the line is the exact start command itself.
         self.attest(attestation, manifest_path)
         self.assertEqual(json.loads(attestation.read_text())["config_sha256"], manifest["snapshot_sha256"])
-        self.assertEqual(W.human_run_step(route, path, node),
-                         "full-run has no start command yet: a sealed config manifest may exist — if so, pass its run id "
-                         "as `--run-id` and add `--config-manifest <that manifest>`")
-        row = self.run_to_end(start, self.owner_env(route, path), registry, run_id, log)
+        command = self.command_in(W.human_run_step(route, path, node))
+        self.assert_argv(command, self.expected_argv(route, path, out, run_id, attestation),
+                         manifest=str(manifest_path))
+        row = self.run_to_end(command, self.owner_env(route, path), registry, run_id, log)
         self.assertEqual((row["config_sha256"], row["config_ref"], row["source_commit"]),
                          (manifest["snapshot_sha256"], manifest["config_ref"], manifest["source_commit"]))
+
+    MAYBE_SEALED_BOUND = ("full-run has no start command yet: a sealed config manifest may exist — if so, pass its run id "
+                         "as `--run-id` and add `--config-manifest <that manifest>`")
+
+    def test_a_second_matching_manifest_keeps_the_may_exist_line(self):
+        # Two manifests match the attestation equally: never guess between them.
+        route, path = self.compose("autopilot-lab", "setup")
+        out, node = self.cycle_output(route), self.node(route, "full-run")
+        manifest, manifest_path = self.seal(route, path)
+        attestation = out / "reviews" / "smoke-attestation.json"
+        self.attest(attestation, manifest_path)
+        second = manifest_path.parent.parent.parent.parent / "other-run" / "_internal" / "configs" / manifest_path.name
+        second.parent.mkdir(parents=True)
+        second.write_bytes(manifest_path.read_bytes())
+        try:
+            self.assertEqual(W.human_run_step(route, path, node), self.MAYBE_SEALED_BOUND)
+        finally:
+            shutil.rmtree(second.parent.parent.parent)
+
+    def test_a_same_hash_manifest_from_another_source_path_keeps_the_may_exist_line(self):
+        # The runner's own comparison refuses a manifest whose source path differs from the
+        # attestation's, however equal the hashes: the guidance keeps its one line.
+        route, path = self.compose("autopilot-lab", "setup")
+        out, node = self.cycle_output(route), self.node(route, "full-run")
+        manifest, manifest_path = self.seal(route, path)
+        attestation = out / "reviews" / "smoke-attestation.json"
+        self.attest(attestation, manifest_path)
+        original = manifest_path.read_bytes()
+        moved = json.loads(original)
+        moved["source_path"] = str(self.repo / "configs" / "other.yaml")
+        manifest_path.write_text(json.dumps(moved))
+        try:
+            self.assertEqual(W.human_run_step(route, path, node), self.MAYBE_SEALED_BOUND)
+        finally:
+            manifest_path.write_bytes(original)
 
     def test_a_host_payload_node_keeps_main_wording(self):
         route, path = self.compose_graph("host-run,metrics,report", "host-eval")
