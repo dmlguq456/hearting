@@ -295,8 +295,8 @@ bash "$(sh ~/.local/share/hearting/current/utilities/agent-home.sh)/adapters/cla
    (`CLAUDE.md`, `statusline.sh`) are absent or pointer-text on
    Windows, and `~/.claude/CLAUDE.md` never loads. The installer copies each from
    its single source of truth (`adapters/claude/<name>`) into the runtime home
-   when the target is missing or a pointer — the Windows equivalent of the Linux
-   `ln -sfn` step.
+   when the target is missing or a pointer — the Windows equivalent of the
+   installer's Linux symlink step.
 
 The installer also restores the per-machine memory DB from the git-tracked
 `dump.jsonl` mirror when it is missing (`mem import`).
@@ -354,15 +354,9 @@ collectors and optional enrichment features may still depend on runtime-specific
 state or providers. The public `fleet` launcher opens Explorer; `fleet-monitor`
 keeps the group/process monitor, and `fleet2` remains an Explorer compatibility
 alias for existing scripts. Direct `fleet.py` defaults to the group/process
-monitor. Install the three PATH names with:
-
-```bash
-export AGENT_HOME="$HOME/hearting"
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$AGENT_HOME/tools/fleet/fleet.sh" "$HOME/.local/bin/fleet"   # needs ~/.local/bin on PATH
-ln -sfn "$AGENT_HOME/tools/fleet/fleet-monitor.sh" "$HOME/.local/bin/fleet-monitor"
-ln -sfn "$AGENT_HOME/tools/fleet/fleet2.sh" "$HOME/.local/bin/fleet2"
-```
+monitor. The installer places the three PATH names (`fleet`, `fleet-monitor`,
+and `fleet2`) in `~/.local/bin` (that directory needs to be on `PATH`); do not
+hand-link them. `harness verify` checks the installed launchers.
 
 No install step at all still works — run `bash "$AGENT_HOME/tools/fleet/fleet.sh"`,
 `bash "$AGENT_HOME/tools/fleet/fleet-monitor.sh"`, or the compatibility
