@@ -1432,6 +1432,21 @@ def _settlement_decision(status: str, meta: dict):
     return proof, decision
 
 
+def _normal_end_proved(meta: dict, proof) -> bool:
+    """The attempt's own log already proves a normal end, only its recording lags.
+
+    The settled proof is quiescent (no live process of the attempt remains) and
+    the exact log classifies pass. Anything unreadable is not evidence: the
+    caller keeps the notice exactly as before."""
+    if getattr(proof, "process_state", None) != "quiescent":
+        return False
+    try:
+        from dispatch_supervisor_terminal import classify_supervisor_log
+        return classify_supervisor_log(meta.get("log_file"), meta.get("harness") or "unknown").failure_class == "pass"
+    except Exception:  # noqa: BLE001 -- unproven is unproven
+        return False
+
+
 def _pending(rows: dict, attempts: list[str], jobs: Path, reason=None, *, notice_context=None) -> bool:
     import route_parent_close
     attempts = [aid for aid in attempts if aid not in rows or not route_parent_close.row_requested(rows[aid][1], jobs)]
@@ -1477,6 +1492,11 @@ def _pending(rows: dict, attempts: list[str], jobs: Path, reason=None, *, notice
             continue  # 대기(확인된 실행): the existing controller keeps observing; nobody is asked.
         if decision.action in {"wait", "recover", "reconcile", "inspect-conflict"}:
             return True
+        if reason == "supervisor-exited" and _normal_end_proved(meta, _proof):
+            # The attempt ended normally and only its completion recording lags
+            # (the verdict reaches the row after the log and the drain already
+            # prove the end): the completion notice, not this warning, is next.
+            continue
         # A supervisor-exited notice may be only a lagging route-settlement
         # signal. Once that exact route is closed, do not keep it alive solely
         # because the workflow ledger is still flushing; closure-blocked remains

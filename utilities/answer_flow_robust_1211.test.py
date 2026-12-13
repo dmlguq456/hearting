@@ -23,6 +23,7 @@ import contextlib
 import errno
 import io
 import json
+import threading
 import unittest
 from unittest import mock
 
@@ -347,6 +348,137 @@ class ChangedWindowTest(unittest.TestCase):
         with mock.patch.object(session_shell, "answer_attachment_current", return_value=None):
             self.assertTrue(session_notice.notice_is_current(self.record),
                             "one unread window only defers; the pending record is preserved")
+
+    def _reject_pending(self):
+        claimed = pending.claim(self.f.root, self.signal["session_id"], self.record["delivery_id"],
+                                claim_owner="window-test", lease_seconds=30,
+                                require_generation_proof=False, jobs=self.f.jobs)
+        pending.reject_claimed(self.f.root, self.signal["session_id"], self.record["delivery_id"],
+                               claim_owner="window-test", reason="notice-obligation-resolved")
+        return claimed
+
+    def test_proved_changed_window_releases_the_claim_and_the_new_answer_goes_once(self):
+        self._reject_pending()
+        answers = iter([False, True, True])
+        with mock.patch.object(session_shell, "answer_attachment_current",
+                               side_effect=lambda _attachment: next(answers)):
+            result = waits.submit_selected_response(
+                self.envelope, {"answers": {"message-response": ["Second answer"]}},
+                action_id="window-action-2", answer_attachment=self.binding)
+        self.assertEqual(result["state"], "submitted", result)
+        entry = waits._selected_entry(self.envelope)
+        self.assertEqual(entry["action_id"], "window-action-2")
+        # The old action's delivery stays ended-undelivered; exactly the new
+        # action carries a live pending record.
+        directory = pending.record_directory(self.f.root, self.signal["session_id"])
+        records = [pending.read(self.f.root, self.signal["session_id"], path.name[:-len(".json")])
+                   for path in sorted(directory.glob("*.json"))]
+        by_action = {(r["receipt"]["answer_binding"]["action_id"]): r["state"] for r in records
+                     if isinstance(r.get("receipt"), dict) and "answer_binding" in r["receipt"]}
+        self.assertEqual(by_action["window-action"], "rejected")
+        self.assertIn(by_action["window-action-2"], pending.OPEN_STATES)
+
+    def test_unknown_window_read_keeps_the_submitted_claim(self):
+        self._reject_pending()
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=None):
+            result = waits.submit_selected_response(
+                self.envelope, {"answers": {"message-response": ["Second answer"]}},
+                action_id="window-action-2", answer_attachment=self.binding)
+        self.assertEqual(result["state"], "submitted", result)
+        self.assertEqual(waits._selected_entry(self.envelope)["action_id"], "window-action")
+
+    def test_a_delivery_that_may_still_arrive_keeps_the_claim(self):
+        # Proved change alone is not enough while the pending record is still
+        # open: it may still arrive, so the claim is not released.
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=False):
+            result = waits.submit_selected_response(
+                self.envelope, {"answers": {"message-response": ["Second answer"]}},
+                action_id="window-action-2", answer_attachment=self.binding)
+        self.assertEqual(result["state"], "submitted", result)
+        self.assertEqual(waits._selected_entry(self.envelope)["action_id"], "window-action")
+
+    def test_two_panels_releasing_the_same_claim_release_it_once(self):
+        self._reject_pending()
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=False):
+            self.assertTrue(waits._release_proved_changed_claim(self.envelope))
+            self.assertFalse(waits._release_proved_changed_claim(self.envelope))
+        entry = waits._selected_entry(self.envelope)
+        self.assertEqual(entry["state"], "open")
+        self.assertNotIn("message_binding", entry)
+        key = waits._selected_entry_key(waits._selected_identity(self.envelope))
+        self.assertEqual(waits._answers_in_transit({key: entry}), set())
+
+    def test_two_panels_racing_the_release_release_it_once(self):
+        # Both proofs are in flight together (barrier inside the proof read);
+        # the cache lock then admits exactly one release.
+        self._reject_pending()
+        real_proof = waits._pending_action_rejected
+        barrier = threading.Barrier(2)
+
+        def gated(envelope, entry):
+            result = real_proof(envelope, entry)
+            barrier.wait(timeout=10)
+            return result
+
+        results = []
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=False), \
+             mock.patch.object(waits, "_pending_action_rejected", gated):
+            threads = [threading.Thread(
+                target=lambda: results.append(waits._release_proved_changed_claim(self.envelope)))
+                for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=15)
+        self.assertEqual(sorted(results), [False, True])
+        entry = waits._selected_entry(self.envelope)
+        self.assertEqual(entry["state"], "open")
+        self.assertNotIn("action_id", entry)
+        self.assertNotIn("message_binding", entry)
+        key = waits._selected_entry_key(waits._selected_identity(self.envelope))
+        self.assertEqual(waits._answers_in_transit({key: entry}), set())
+
+    def _codex_managed_release_attempt(self, *, ref_epoch=7, gateway_state="open", response_epoch=None):
+        entry = waits._selected_entry(self.envelope)
+        self.assertEqual(entry["state"], "submitted", entry)
+        ref = {"session_id": self.envelope["session_id"],
+               "request_id": self.envelope["request_id"],
+               "turn_id": self.envelope.get("turn_id"), "epoch": ref_epoch}
+        envelope = {**self.envelope, "native_ref": {
+            "transport": "codex-managed-control", "pid": 4242, "proc_start": "1",
+            "control_path": "/nonexistent.sock", "epoch": 7, "request": ref}}
+        self.assertTrue(waits._store_selected_entry(envelope, entry))
+        request = {"v": 1, "harness": "codex", "session_id": ref["session_id"],
+                   "request_id": ref["request_id"], "turn_id": ref["turn_id"],
+                   "kind": "question", "detail": {}, "state": gateway_state,
+                   "support": {}, "actions": ["answer"]}
+        if response_epoch is not None:
+            request["epoch"] = response_epoch
+        with mock.patch.object(session_shell, "answer_attachment_current", return_value=False), \
+             mock.patch.object(waits, "_codex_control_request",
+                               return_value={"request": request}):
+            released = waits._release_proved_changed_claim(envelope)
+        return released, waits._selected_entry(envelope)
+
+    def test_codex_managed_gateway_open_without_epoch_keys_releases(self):
+        # The real gateway open envelope carries no epoch keys: the saved ref
+        # epoch is the comparison (an expired envelope is what a stale ref gets).
+        released, entry = self._codex_managed_release_attempt()
+        self.assertTrue(released)
+        self.assertEqual(entry["state"], "open")
+        self.assertNotIn("action_id", entry)
+        self.assertNotIn("message_binding", entry)
+        key = waits._selected_entry_key(waits._selected_identity(self.envelope))
+        self.assertEqual(waits._answers_in_transit({key: entry}), set())
+
+    def test_codex_managed_stale_saved_ref_or_expired_envelope_keeps_claim(self):
+        for kwargs in ({"ref_epoch": 6}, {"gateway_state": "expired"},
+                       {"response_epoch": 99}):
+            with self.subTest(**kwargs):
+                released, entry = self._codex_managed_release_attempt(**kwargs)
+                self.assertFalse(released)
+                self.assertEqual(entry["state"], "submitted")
+                self.assertIn("action_id", entry)
 
     def test_submission_permission_is_false_for_both_changed_and_unknown(self):
         binding = self.record["receipt"]["answer_binding"]

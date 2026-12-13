@@ -652,9 +652,11 @@ def completion_marker_gate(
                 )
             missing.append(dep)
             if currency.state == "resource-stage-not-current":
-                resource_actions[dep] = resource_stage_next_action(currency, dep)
+                action = resource_stage_next_action(currency, dep)
+                step = _resource_human_step(route, dep, route_file, jobs)
+                resource_actions[dep] = action + (f"; {step}" if step else "")
             else:
-                _resource_predecessor_action(route, dep, resource_actions)
+                _resource_predecessor_action(route, dep, resource_actions, route_file, jobs)
             continue
         markers[dep] = marker
         proceeding.append((dep_node, marker_path, marker))
@@ -1514,14 +1516,20 @@ RESOURCE_STAGE_UNSETTLED = "resource-stage-unsettled"
 RESOURCE_STAGE_UNOBSERVABLE = "resource-stage-unobservable"
 
 
-def _resource_predecessor_action(route, dep: str, actions: dict, route_file=None, jobs=None) -> None:
-    """A resource predecessor with no current marker is continued, never waited on."""
+def _resource_human_step(route, dep: str, route_file=None, jobs=None) -> str:
+    """The human-run step for one predecessor node, or "" without a route file."""
     node = next((row for row in route.get("nodes", []) if row.get("id") == dep), None)
     try:
         import worker_bootstrap as wb
-        step = wb.human_run_step(route, route_file, node, jobs) if route_file else ""
+        return wb.human_run_step(route, route_file, node, jobs) if route_file else ""
     except Exception:  # advisory text only: the refusal itself is unchanged
-        step = ""
+        return ""
+
+
+def _resource_predecessor_action(route, dep: str, actions: dict, route_file=None, jobs=None) -> None:
+    """A resource predecessor with no current marker is continued, never waited on."""
+    node = next((row for row in route.get("nodes", []) if row.get("id") == dep), None)
+    step = _resource_human_step(route, dep, route_file, jobs)
     if node is not None and node.get("kind") == "resource-runner":
         actions[dep] = resource_stage_next_action(
             GateCurrency("resource-stage-not-current", RESOURCE_STAGE_UNSETTLED), dep) + (f"; {step}" if step else "")
