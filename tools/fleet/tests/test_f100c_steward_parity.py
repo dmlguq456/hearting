@@ -435,21 +435,55 @@ class StewardCollectorTest(unittest.TestCase):
         self.assertEqual(local.steward_parents[0]["session_id"], "self")
         self.assertIsNone(foreign.steward_parents)
 
+    def test_started_target_in_nongit_folder_shows_without_stealing_same_repo_target(self):
+        # The reported case: a supervisor in a known repository starts a
+        # session in a folder with no repository (cwd=None under the mock
+        # repository key); the exact-id start claim shows.
+        parent = Session(harness="codex", pid=1, session_id="self", cwd="/x")
+        started = Session(harness="claude", pid=2, session_id="started-target", cwd=None)
+        markers = {("codex", "self"): {"session_id": "self", "targets": {
+            "started-target": {"harness": "claude", "session_id": "started-target",
+                               "kind": "start", "source": "start", "ts": "1"}}}}
+        steward.enrich([parent, started], markers=markers)
+        self.assertEqual([t["session_id"] for t in parent.steward_targets or []],
+                         ["started-target"])
+        self.assertEqual(started.steward_parents[0]["session_id"], "self")
+        # A newer foreign claim must not steal a same-repository supervisor's
+        # target: cross-repository exact claims only fill empty targets.
+        keeper = Session(harness="codex", pid=3, session_id="keeper", cwd="/x")
+        local_target = Session(harness="claude", pid=4, session_id="local-target", cwd="/x")
+        foreign = Session(harness="codex", pid=5, session_id="foreign", cwd="/foreign")
+        markers = {
+            ("codex", "keeper"): {"session_id": "keeper", "targets": {
+                "local-target": {"harness": "claude", "session_id": "local-target",
+                                 "kind": "watch", "source": "watch", "ts": "1"}}},
+            ("codex", "foreign"): {"session_id": "foreign", "targets": {
+                "local-target": {"harness": "claude", "session_id": "local-target",
+                                 "kind": "watch", "source": "watch", "ts": "9"}}},
+        }
+        steward.enrich([keeper, foreign, local_target], markers=markers)
+        self.assertEqual([t["session_id"] for t in keeper.steward_targets or []],
+                         ["local-target"])
+        self.assertFalse(foreign.steward_targets)
+        self.assertEqual(local_target.steward_parents[0]["session_id"], "keeper")
+
     def test_foreign_only_holder_shows_no_flag_in_fleet_or_pane_title(self):
         # W7 [b6]: a marker plus an unreleased holder relation whose targets all live in
-        # another repository is communication, not a role. Fleet and the pane title
+        # another known repository is communication, not a role. Fleet and the pane title
         # (live and runner-published reads) agree on no flag; a same-repository target
         # in the same shape flags on both, so the agreement is not vacuous.
         for harness in ("claude", "codex", "opencode"):
-            for target_cwd, expected in (("/foreign", False), ("/x", True)):
-                with self.subTest(harness=harness, target_cwd=target_cwd):
+            for target_cwd, source, expected in (("/foreign", "watch", False),
+                                                 ("/foreign", "explicit", False),
+                                                 ("/x", "watch", True)):
+                with self.subTest(harness=harness, target_cwd=target_cwd, source=source):
                     holder = Session(harness=harness, pid=1, session_id="holder", cwd="/x")
                     targets = [Session(harness="claude", pid=2 + index, session_id=sid,
                                        cwd=target_cwd)
                                for index, sid in enumerate(("t1", "t2"))]
                     claims = {target.session_id: {
                         "harness": "claude", "session_id": target.session_id,
-                        "name": target.session_id, "kind": "watch", "source": "watch"}
+                        "name": target.session_id, "kind": source, "source": source}
                         for target in targets}
                     markers = {(harness, "holder"): {"session_id": "holder",
                                                      "targets": claims}}
@@ -544,6 +578,9 @@ class StewardCollectorTest(unittest.TestCase):
                 self.assertEqual([entry["session_id"] for entry in successor.steward_targets],
                                  ["target"])
                 self.assertEqual(target_session.steward_parents[0]["session_id"], "successor")
+                # A holder in another known repository stays communication: its
+                # exact target is not a role here (the 12-01 fill applies only
+                # to targets in folders with no repository).
                 self.assertFalse(foreign_parent.steward)
                 self.assertIsNone(foreign_target.steward_parents)
                 self.assertTrue(all(not row.steward for row in fillers))

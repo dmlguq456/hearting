@@ -56,7 +56,7 @@ function fixture({width=44,height=50,side=true,lang='en',extra=false}={}){
   const ctx={Buffer,block,panelModel,panelView:view,cellWidth:cells,SECTIONS:['QUESTIONS'],panelSections:null,
     settings:undefined,table:null,epoch:0,empty:false,actionLines:[],currentDelivery:null,expanded:true,relay:false,
     fleetView:null,paste:false,keyTail:'',stale:null,displayValues:{},sid:'s',harness:'claude',routeScroll:0,panelTab:'work',
-    displayConfiguration:{rule_motion:'off'},terminalBackground:'',resourcesOpen:false,
+    displayConfiguration:{rule_motion:'off'},terminalBackground:'',panelBackground:()=>'',panelGroundColor:()=>'',resourcesOpen:false,
     shownState:()=>'idle',motionSince:()=>0,spinFrame:()=>0,geometry:()=>({side}),
     panelColumns:()=>width,maxHeight:()=>height,process:{cwd:()=>dir},
     resetTableInput(){},heldStop(){},queueDisplay(){},popupShown:()=>block.focused,sections:()=>['QUESTIONS'],
