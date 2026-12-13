@@ -278,7 +278,7 @@ const MOUSE_KEY=/^\x1b\[<[\d;]*[Mm]$/;
 const KEY_QUIET_MS = 2000;
 let last = [], nativeLast = [], nativeGap = [], footer = '', footerSegments = [], footerLast = '\0', panelRows = [], panelLines = [], projectionKey = '';
 let sourceError, fleetView,blockCursor;
-const deliveries = new Map(), calls = new Map(), watchers = new Map(), displayVTs = new Set();
+const deliveries = new Map(), calls = new Map(), watchers = new Map(), displayVTs = new Set(), retireKeys = new Set();
 let callID = 0, projecting = false, projectionPending = false;
 let actionWorker;
 let nativeContext;
@@ -2914,6 +2914,30 @@ async function request(req) {
   }
   if(req.op==='panel'&&relay)return {ok:false,reason:'display-unavailable'};
   if(req.op==='panel'){foldByHand(req.expanded!==true);applyLayout();return {ok:true,...status()};}
+  // Retire's first exit key, checked and sent in this one turn: the readiness
+  // reading settles first (as `status` does), then the check and the writes
+  // run with no await between them, so input typed meanwhile cannot slip in
+  // as it can between a separate status read and a pane key-send.
+  if(req.op==='retire-keys'){
+    if(typeof req.ref!=='string'||req.ref.length>128)return {ok:false,reason:'peer-ref-unavailable',not_started:true};
+    if(retireKeys.has(req.ref))return {ok:true,duplicate:true,sent:0};
+    await refreshReadiness();
+    const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode;
+    if(!safe())return refused(req);
+    const keys=Array.isArray(req.keys)?req.keys:[];
+    const bytes=[];let valid=keys.length>0;
+    for(const k of keys){
+      if(k?.op==='send-text'&&typeof k.value==='string'&&k.value.length<=1024)bytes.push(k.value);
+      else if(k?.op==='send-keys'&&k.value==='ctrl+d')bytes.push('\x04');
+      else if(k?.op==='send-keys'&&k.value==='enter')bytes.push('\r');
+      else valid=false;
+    }
+    if(!valid)return {ok:false,reason:'invalid-key',not_started:true};
+    for(const b of bytes)child.write(b);
+    retireKeys.add(req.ref);
+    if(retireKeys.size>=128)retireKeys.delete(retireKeys.keys().next().value);
+    return {ok:true,sent:bytes.length};
+  }
   if(req.op!=='inject'||harness==='codex')return {ok:false,reason:'unsupported-operation',not_started:true};
   if(!running||succeeding)return refused(req,succeeding?'succeeding':'not-running');
   if(typeof req.ref!=='string'||req.ref.length>128)return {ok:false,reason:'peer-ref-unavailable',not_started:true};

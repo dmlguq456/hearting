@@ -1214,6 +1214,37 @@ def _start_shell_identity(pane):
     return (info["shell_pid"], start) if start else None
 
 
+def _retire_first_key_via_host(seat, duty_id, operation, value, epoch):
+    """Send retire's first key through the host's atomic check-and-send.
+
+    Returns ``("sent", None)`` when the host checked and sent it in one turn,
+    ``("fallback", None)`` when this host cannot do it (an older host without
+    the op, or one that never started the request) so the caller sends over
+    the pane as before, and ``("stop", reason)`` when the host refused (the
+    retire stays pending with that reason, nothing sent).
+    """
+    import session_shell
+    answer = session_shell.control(
+        seat, "retire-keys", ref=f"retire:{duty_id}", epoch=epoch,
+        keys=[{"op": operation, "value": value}])
+    if not isinstance(answer, dict):
+        return "stop", "exit-send-unknown"
+    if answer.get("ok") is True:
+        return "sent", None
+    reason = answer.get("reason")
+    if reason == "unsupported-operation" or (
+            reason == "control-unavailable" and answer.get("not_started") is True):
+        return "fallback", None
+    if reason == "control-unavailable":
+        return "stop", "exit-send-unknown"
+    word = answer.get("refused") or reason
+    stop = {"epoch": "target-changed", "attachment": "foreground-changed",
+            "relay": "foreground-unverified", "ended": "target-changed",
+            "succeeding": "target-changed",
+            "not-running": "foreground-unverified"}.get(word, "draft-unknown")
+    return "stop", stop
+
+
 def _pane_send(pane, operation, value):
     """One retire keystroke (`send-text` text or `send-keys` key) to ``pane``; True when accepted.
 
@@ -3321,6 +3352,22 @@ def cmd_retire(args):
                 if readiness.state != "ready":
                     return finish(_retire_send_stopped(store, duty_id, readiness.reason, sent),
                                   pending=True, blockers=readiness.blockers)
+            if index == 0 and seat is not None:
+                # The first key goes through the host's atomic check-and-send
+                # when the seat has a host: its empty/idle check and the send
+                # share one write boundary, so input landing after the last
+                # readiness look above still holds the retire. An older host
+                # without the op falls back to the pane send below.
+                via, stop = _retire_first_key_via_host(
+                    seat, duty_id, operation, value, seen.get("epoch"))
+                if via == "sent":
+                    sent = 1
+                    continue
+                if via == "stop":
+                    if stop == "exit-send-unknown":
+                        _retire_send_stopped(store, duty_id, stop, sent, unknown=True)
+                        return finish(stop, pending=True)
+                    return finish(_retire_send_stopped(store, duty_id, stop, sent), pending=True)
             if not _pane_send(pane, operation, value):
                 # tmux refused the first keystroke itself: nothing reached the pane,
                 # so the exit was not requested after all. Anything later stays unknown.
