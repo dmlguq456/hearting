@@ -1003,26 +1003,33 @@ def _lab_summary(observation: dict, notified) -> tuple[str, str, dict]:
     return line, names, {**dict.fromkeys(ids, 1), **overflow}
 
 
-def _preboot_unfinished(jobs=None):
-    """``(interrupted, unknown)`` among the registry's open attempts.
+def _preboot_unfinished(session_id):
+    """``(interrupted, unknown)`` among this session's own open attempts.
 
-    Interrupted means the attempt's retained governor identity proves a previous
-    kernel boot (`previous_boot_evidence`, the same proof quiescence settles on):
-    work started before this boot and never finished. An open attempt with no
-    retained identity counts as unknown — its boot is never invented. An
-    unreadable registry reads as ([], 0): the check goes on without it."""
+    Only attempts parented by this session count (the same parent rule
+    `open_route_count` uses): another steward's interrupted work is not offered
+    here, and its mere presence must not keep every check awake. Interrupted
+    means the retained governor identity proves a previous kernel boot
+    (`previous_boot_evidence`, the same proof quiescence settles on). An open
+    attempt with no retained identity counts as unknown — its boot is never
+    invented. Reads the cached registry generation (`_registry_view`), never a
+    fresh whole-registry parse; an unreadable view reads as ([], 0)."""
     try:
-        if jobs is None:
-            import session_notice
-            jobs = session_notice._registry(None)
-        from dispatch_supervision import _rows
+        view = _registry_view()
+        if view is None or view.completeness_reason or not view.record_count:
+            return [], 0
         from resource_run_registry import previous_boot_evidence, recorded_governor_identity
-        rows = _rows(Path(jobs))
     except Exception:  # noqa: BLE001 - an unknown registry invents no bundle
         return [], 0
-    interrupted, unknown = [], 0
-    for aid, (status, meta) in rows.items():
-        if status == "done":
+    interrupted, unknown, seen = [], 0, set()
+    for record in view.completion_parent_records(session_id):
+        meta = record.completion_metadata()
+        aid = meta.get("attempt_id")
+        if not aid or aid in seen:
+            continue
+        seen.add(aid)
+        last = view.handover_attempt(aid)
+        if last and last[0] == "done":
             continue
         try:
             identity = recorded_governor_identity(meta)
@@ -1111,7 +1118,7 @@ def _observe_role(harness: str, session_id: str) -> dict:
     work, decisions = _open_work(harness, session_id, observation, [
         t["session_id"] for t in targets if t.get("session_id") and not t.get("unresolved")])
     lab = _observe_lab(cwds)
-    interrupted, unknown = _preboot_unfinished()
+    interrupted, unknown = _preboot_unfinished(session_id)
     bundle = {"attempts": interrupted, "unknown": unknown} if interrupted else None
     return {"targets": targets, "pending_messages": pending,
             "open_work": work, "user_decisions": decisions, "lab": lab,
@@ -1279,7 +1286,8 @@ def next_actions(observation: dict, waiting_since=None, now: float | None = None
         extra = f" · unknown boot {unknown}" if unknown else ""
         route_file = next((a.get("route_file") for a in attempts if a.get("route_file")), "")
         resume = (f" → resume: capability-route.py start --route {route_file}"
-                  if route_file else " → resume from its route")
+                  f" · close instead: capability-route.py close --route {route_file}"
+                  if route_file else " → resume or close from its route")
         actions.insert(0, f"interrupted by reboot ({len(attempts)}): {shown}{more}{extra}{resume}")
     return actions
 

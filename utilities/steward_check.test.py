@@ -929,16 +929,27 @@ class StewardCheckPrebootUnfinishedTest(CheckBase):
     """Work started before the current boot and never finished, in one bundle line."""
 
     def _bundle(self, rows, identities):
+        # A fake cached registry view: parent-filtered records, latest row per attempt.
+        # `dispatch_supervision._rows` (the whole-registry re-read) must stay unused.
         import resource_run_registry as registry
-        with mock.patch.object(registry, "recorded_governor_identity",
-                               side_effect=lambda meta: identities.get(meta.get("attempt_id"))), \
+        records = [SimpleNamespace(status=status, completion_metadata=lambda m=meta: dict(m))
+                   for status, meta in rows.values()]
+        view = SimpleNamespace(
+            completeness_reason=None, record_count=len(records),
+            completion_parent_records=lambda sid: tuple(
+                r for r in records if r.completion_metadata().get("parent_sid") == sid),
+            handover_attempt=lambda aid: rows.get(aid))
+        with mock.patch.object(SC, "_registry_view", return_value=view), \
+                mock.patch.object(registry, "recorded_governor_identity",
+                                  side_effect=lambda meta: identities.get(meta.get("attempt_id"))), \
                 mock.patch.object(registry, "previous_boot_evidence",
                                   side_effect=lambda ident: {"previous_boot_id": "old"} if ident == "old-boot" else None), \
-                mock.patch("dispatch_supervision._rows", return_value=rows):
-            return SC._preboot_unfinished(Path("jobs.log"))
+                mock.patch("dispatch_supervision._rows", side_effect=AssertionError("whole-registry re-read")):
+            return SC._preboot_unfinished(SID)
 
     def _meta(self, aid, **extra):
-        return {"attempt_id": aid, "route_id": "rt-" + aid[4:], "route_file": f"/routes/{aid}.json", **extra}
+        return {"attempt_id": aid, "parent_sid": SID, "route_id": "rt-" + aid[4:],
+                "route_file": f"/routes/{aid}.json", **extra}
 
     def test_an_old_boot_open_attempt_is_the_interrupted_one(self):
         rows = {"att-old": ("open", self._meta("att-old"))}
@@ -962,6 +973,13 @@ class StewardCheckPrebootUnfinishedTest(CheckBase):
         interrupted, unknown = self._bundle(rows, {})
         self.assertEqual((interrupted, unknown), ([], 1))
 
+    def test_another_sessions_interrupted_attempt_is_not_this_check_bundle(self):
+        rows = {"att-old": ("open", self._meta("att-old"))}
+        rows["att-other"] = ("open", self._meta("att-other", parent_sid="sid-other"))
+        interrupted, unknown = self._bundle(rows, {"att-old": "old-boot", "att-other": "old-boot"})
+        self.assertEqual([item["attempt_id"] for item in interrupted], ["att-old"])
+        self.assertEqual(unknown, 0)
+
     def test_the_bundle_line_appears_only_when_something_was_interrupted(self):
         base = {"targets": [], "pending_messages": 0, "open_work": [], "user_decisions": []}
         bundle = {"attempts": [{"attempt_id": "att-old", "route_id": "rt-old",
@@ -971,6 +989,7 @@ class StewardCheckPrebootUnfinishedTest(CheckBase):
         self.assertIn("att-old", line)
         self.assertIn("unknown boot 2", line)
         self.assertIn("capability-route.py start --route /routes/att-old.json", line)
+        self.assertIn("capability-route.py close --route /routes/att-old.json", line)
         self.assertTrue(SC._remaining({**base, "preboot_unfinished": bundle}))
         self.assertFalse(SC._remaining({**base, "preboot_unfinished": None}))
 
