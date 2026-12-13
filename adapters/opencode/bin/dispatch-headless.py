@@ -914,13 +914,17 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
                  if getattr(args, "session_plan", None) is not None
                  and args.session_plan.kind == "resumed" else None),
     )
-    prompt_arg = f'"$(cat -- {shlex.quote(os.path.abspath(prompt_path))})"'
+    # The prompt rides stdin, not an argv slot: `opencode run` with no message
+    # reads stdin as the message, and a single argv string dies at the kernel's
+    # 128 KiB per-string limit — a long task text failed to launch at all
+    # (measured failing band ~103-153 KB).
     # V2 dropped `--dir`: the worker's Location is its process cwd, and a worker left
     # in the caller's directory edits there and sees the worktree as an outside path.
     enter = (f"cd -- {shlex.quote(frame_repository.native_worktree(args.worktree))} && "
              if args.worktree and "--dir" not in cmd else "")
     log = shlex.quote(os.path.abspath(log_path))
-    run = enter + " ".join(shlex.quote(x) for x in cmd) + f" {prompt_arg} >> {log} 2>&1"
+    run = (enter + " ".join(shlex.quote(x) for x in cmd)
+           + f" < {shlex.quote(os.path.abspath(prompt_path))} >> {log} 2>&1")
     if not opencode_runtime.is_v2():
         return run
     # V2 ends its stream at the final text with no stop event; close the run with the

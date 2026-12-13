@@ -3626,6 +3626,10 @@
    "en": "; {count} more (all in the route and owner instructions)",
    "ko": "; 외 {count}개(route·owner 지시문에 전부)"
   },
+  "route.intent.more": {
+   "en": "; {count} more (all in the route and owner instructions)",
+   "ko": "; 외 {count}개(route·owner 지시문에 전부)"
+  },
   "route.card.start_approval": {
    "en": "Start approval {approval} ({part})",
    "ko": "시작 승인 {approval} ({part})"
