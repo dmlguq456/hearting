@@ -95,6 +95,18 @@ class RunnerWaitSignalTest(unittest.TestCase):
             self.assertIsNone(peer_steward._owner_scan_proofs(context, ()))
         self.assertIsNone(peer_steward._owner_scan_proofs(object(), (("k", 1),)))   # no metrics: never raises
 
+    def test_the_watch_publish_pass_shares_one_process_table_walk(self):
+        # Publishing readiness is observe-only; each pane's bound-work liveness otherwise
+        # walked /proc (~1,400 pids) by itself, 407 panes per pass on the operating state.
+        from dispatch_contract_process import _PROCESS_TABLE_SCAN
+        self.assertIsNone(_PROCESS_TABLE_SCAN.get())
+        with peer_steward._observation_process_scope():
+            self.assertIsNotNone(_PROCESS_TABLE_SCAN.get())
+            with peer_steward._observation_process_scope():      # nested: joins, no second walk
+                inner = _PROCESS_TABLE_SCAN.get()
+            self.assertIs(inner, _PROCESS_TABLE_SCAN.get())
+        self.assertIsNone(_PROCESS_TABLE_SCAN.get(), "the walk is dropped when the pass ends")
+
 
 class LifecycleBindingTest(unittest.TestCase):
     def setUp(self):
