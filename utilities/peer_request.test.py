@@ -894,109 +894,60 @@ class LockOrderTest(Fixture):
         self.assertTrue(peer_request_withdrawn(
             peer_message._read_pending(notice_ref)))
 
-    def test_reply_after_reask_restarts_the_clock(self):
+    def test_reply_resets_reask_without_moving_the_activity_time(self):
         request_id, _ = self.new_request()
         base = pr.load(request_id)["updated"]
-        self._age_record(request_id, updated=base - 4 * 86400)
+        self._age_record(request_id, updated=base - 3 * 86400)
         self.assertEqual(pr.maintain(now=base)["reasked"], 1)
         rc, out = self.report(B, request_id, result="half done", partial=True)
         self.assertEqual(rc, 0, out)
-        counts = pr.maintain(now=base + 2 * 86400 + 3600)
-        self.assertEqual(counts["expired"], 0, counts)
-        self.assertEqual(pr.load(request_id)["state"], "partial")
+        replied = pr.load(request_id)["updated"]
+        self.assertEqual(pr.maintain(now=replied + 2 * 86400)["expired"], 0)
+        fresh = pr.load(request_id)
+        self.assertEqual((fresh["state"], fresh["updated"]), ("partial", replied))
+        self.assertNotIn("reask", fresh)
+        self.assertEqual(pr.maintain(now=replied + 3 * 86400)["reasked"], 1)
 
-    def test_ended_recipient_expires_without_reask(self):
-        import peer_steward_native
+    def test_delayed_maintenance_reasks_from_the_revision_time(self):
         request_id, _ = self.new_request()
         base = pr.load(request_id)["updated"]
-        self._age_record(request_id, updated=base - 1 * 86400)
-        import dispatch_seat_handover as handover
-        sys.path.insert(0, str(_HERE.parent / "tools"))
-        import fleet.collectors.steward as fleet_steward
-        self.patch(peer_steward_native, "native_lifetime", lambda *a, **k: "ended")
-        self.patch(handover, "chain_end", lambda h, sid: (sid, "self"))
-        self.patch(fleet_steward, "session_liveness", lambda *a, **k: "ended")
-        counts = pr.maintain(now=base)
-        self.assertEqual((counts["reasked"], counts["expired"]), (0, 1), counts)
-        expired = pr.load(request_id)
-        self.assertEqual(expired["state"], "cancelled")
-        self.assertIn("받는 세션 종료", expired["cancel"]["reason"])
+        self.assertEqual(pr.maintain(now=base + 3 * 86400)["reasked"], 1)
+        rc, out = self.request(A, request_id, "revised", rev="v2")
+        self.assertEqual(rc, 0, out)
+        revised = pr.load(request_id)["updated"]
+        self.assertEqual(pr.maintain(now=revised + 4 * 86400)["reasked"], 1)
+        self.assertEqual(pr.load(request_id)["reask"]["revisions"], 2)
 
+    def test_ended_recipient_uses_the_same_clock(self):
+        request_id, _ = self.new_request()
+        base = pr.load(request_id)["updated"]
+        with mock.patch("peer_steward_native.native_lifetime", return_value="ended") as lifetime:
+            self.assertEqual(pr.maintain(now=base + 1)["expired"], 0)
+            lifetime.assert_not_called()
+            self.successors[B] = (B2[1], B2[0])
+            self.assertEqual(pr.maintain(now=base + 3 * 86400)["reasked"], 1)
+        ref = pr.load(request_id)["reask"]["ref"]
+        self.assertEqual(peer_message._read_pending(ref)["to"]["session_id"], B2[1])
 
     def test_claim_survives_crash_and_is_never_sent_again(self):
         request_id, _ = self.new_request()
         base = pr.load(request_id)["updated"]
         record = self._age_record(request_id, updated=base - 4 * 86400)
-        with mock.patch.object(pr, "_recipient_ended", return_value=False), \
-             mock.patch.object(pr, "_age_send", side_effect=RuntimeError("crash")):
+        with mock.patch.object(pr, "_age_send", side_effect=RuntimeError("crash")):
             with self.assertRaises(RuntimeError):
-                pr._age_pass(record, base, {})
-        claim = pr.load(request_id)["reask"]
-        self.assertNotIn("ref", claim)
-        with mock.patch.object(pr, "_recipient_ended", return_value=False), \
-             mock.patch.object(pr, "_age_send") as send:
-            self.assertIsNone(pr._age_pass(pr.load(request_id), base + 1, {}))
+                pr._age_pass(record, base)
+        self.assertNotIn("ref", pr.load(request_id)["reask"])
+        with mock.patch.object(pr, "_age_send") as send:
+            self.assertIsNone(pr._age_pass(record, base + 1))
             send.assert_not_called()
 
-    def test_report_arriving_during_lifetime_check_prevents_expiry(self):
-        request_id, _ = self.new_request()
-        record = pr.load(request_id); base = record["updated"]
-        def proof(_record, _cache):
-            rc, out = self.report(B, request_id, result="progress", partial=True)
-            self.assertEqual(rc, 0, out)
-            return True
-        with mock.patch.object(pr, "_recipient_ended", side_effect=proof):
-            self.assertIsNone(pr._age_pass(record, base, {}))
-        self.assertEqual(pr.load(request_id)["state"], "partial")
-
-    def test_report_after_expiry_observation_restarts_clock_without_losing_report(self):
-        request_id, _ = self.new_request()
-        base = pr.load(request_id)["updated"]
-        self._age_record(request_id, updated=base - 4 * 86400)
-        with mock.patch.object(pr, "_recipient_ended", return_value=False):
-            self.assertEqual(pr.maintain(now=base)["reasked"], 1)
-        stale = pr.load(request_id)
-        def proof(_record, _cache):
-            rc, out = self.report(B, request_id, result="arrived", partial=True)
-            self.assertEqual(rc, 0, out)
-            return False
-        with mock.patch.object(pr, "_recipient_ended", side_effect=proof):
-            self.assertIsNone(pr._age_pass(stale, base + 2 * 86400 + 1, {}))
-        fresh = pr.load(request_id)
-        self.assertEqual(fresh["state"], "partial")
-        self.assertNotIn("reask", fresh)
-        self.assertTrue(fresh["reports"])
-
-    def test_unresolved_successor_never_expires_immediately(self):
-        import dispatch_seat_handover as handover
-        request_id, _ = self.new_request()
-        record = pr.load(request_id)
-        with mock.patch.object(handover, "chain_end", return_value=(B[1], "unresolved")):
-            self.assertFalse(pr._recipient_ended(record, {}))
-            self.assertIsNone(pr._age_pass(record, record["updated"] + 1, {}))
-        self.assertEqual(pr.load(request_id)["state"], "open")
-
-    def test_report_reset_allows_second_reask_cycle(self):
-        request_id, _ = self.new_request()
-        base = pr.load(request_id)["updated"]
-        self._age_record(request_id, updated=base - 4 * 86400)
-        with mock.patch.object(pr, "_recipient_ended", return_value=False):
-            self.assertEqual(pr.maintain(now=base)["reasked"], 1)
-            rc, out = self.report(B, request_id, result="progress", partial=True)
-            self.assertEqual(rc, 0, out)
-            pr.maintain(now=base + 1)
-            self.assertNotIn("reask", pr.load(request_id))
-            self._age_record(request_id, updated=base - 4 * 86400)
-            self.assertEqual(pr.maintain(now=base + 2)["reasked"], 1)
-
     def test_expiry_skips_notice_to_ended_requester(self):
-        import peer_request_cmd
         request_id, _ = self.new_request()
-        record = pr.load(request_id); base = record["updated"]
-        with mock.patch.object(pr, "_recipient_ended", return_value=True), \
-             mock.patch.object(peer_request_cmd, "_recipient_ended", return_value=True), \
+        base = pr.load(request_id)["updated"]
+        self.assertEqual(pr.maintain(now=base + 3 * 86400)["reasked"], 1)
+        with mock.patch("peer_request_cmd._recipient_ended", return_value=True), \
              mock.patch.object(pr, "_age_send") as send:
-            self.assertEqual(pr._age_pass(record, base, {}), "expired")
+            self.assertEqual(pr.maintain(now=base + 5 * 86400)["expired"], 1)
             send.assert_not_called()
         self.assertEqual(pr.load(request_id)["cancel"]["notice_skipped"], "no-receiver")
 

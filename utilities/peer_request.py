@@ -1182,32 +1182,9 @@ def prune(now=None, *, examine=64):
     return removed
 
 
-# Age contract (user decision 2026-12-14, DESIGN-REQUEST-CONTRACT-AGE-1214):
-# an open request with no activity for 3 days is re-asked once; after 2 more
-# days without a reply it expires through the existing cancel path. A recipient
-# proven ended (and no successor) expires at once, without the re-ask.
+# One clock for open and partial requests, including those whose recipient retired.
 REASK_AFTER_SECONDS = 3 * 86400
 EXPIRE_AFTER_REASK_SECONDS = 2 * 86400
-
-
-def _recipient_ended(record, cache):
-    recipient = record["recipient"]
-    key = (recipient["harness"], recipient["session_id"])
-    if key not in cache:
-        try:
-            import dispatch_seat_handover as handover
-            from peer_steward_native import native_lifetime
-            # Use the same lineage end required by cancel_message_delivery.
-            _end, disposition = handover.chain_end(*key)
-            tools = str(Path(__file__).resolve().parents[1] / "tools")
-            if tools not in sys.path:
-                sys.path.insert(0, tools)
-            from fleet.collectors.steward import session_liveness
-            cache[key] = (disposition == "self" and native_lifetime(*key) == "ended"
-                          and session_liveness(*key, agents=()) == "ended")
-        except Exception:  # noqa: BLE001 - uncertain lineage or lifetime uses the clock
-            cache[key] = False
-    return cache[key]
 
 
 def _peer_message_module():
@@ -1250,19 +1227,11 @@ def _age_send(body, sender, recipient, refs=()):
     return ref
 
 
-def _age_signature(record):
-    """Cheap fields that must still match a lifetime observation made outside the lock."""
-    return (record.get("state"), record.get("updated"),
-            len(record.get("reports") or ()), len(record.get("revisions") or ()),
-            json.dumps(record.get("recipient"), sort_keys=True),
-            json.dumps(record.get("reask"), sort_keys=True))
-
-
 def _age_notice(record, reason):
     request_id = record["id"]
     sender = current_requester(record)
-    from peer_request_cmd import _recipient_ended as notice_recipient_ended
-    if notice_recipient_ended(sender):
+    from peer_request_cmd import _recipient_ended
+    if _recipient_ended(sender):
         set_cancel_notice(request_id, "", skipped="no-receiver")
         return
     body = "요청 %s 만료: %s (%s)" % (request_id, clean(record.get("title"), _TITLE_LIMIT), reason)
@@ -1276,48 +1245,44 @@ def _age_notice(record, reason):
         set_cancel_notice(request_id, "", failed="send-failed")
 
 
-def _age_pass(record, now, ended_cache):
-    """Claim a re-ask or expire using the latest record under its lock."""
-    if record is None or record.get("state") not in _OPEN_STATES:
+def _age_pass(record, now):
+    """Settle sealed replies before claiming a reminder or cancelling under the same lock."""
+    if record is None or record["state"] not in _OPEN_STATES:
         return None
-    signature = _age_signature(record)
-    ended = _recipient_ended(record, ended_cache)
-    reason = None
-    claim = None
-    with request_lock(record["id"]):
-        fresh = _load_for_update(record["id"])
+    request_id = record["id"]
+    with request_lock(request_id):
+        fresh = _settled_for_update(request_id)
         if fresh["state"] not in _OPEN_STATES:
             return None
-        reask = fresh.get("reask") if isinstance(fresh.get("reask"), dict) else None
-        if reask and (len(fresh.get("reports") or ()) > int(reask.get("reports") or 0)
-                      or len(fresh.get("revisions") or ()) > int(reask.get("revisions") or 0)):
-            fresh.pop("reask", None)
-            _store(fresh)
+        # A missing seal is an unconfirmed reservation. An unreadable or just
+        # published one still needs settlement before the clock may act.
+        if any(_sealed(request_id, entry) is not False for entry in _sending(fresh)):
             return None
-        if ended and _age_signature(fresh) == signature:
-            reason = "만료: 받는 세션 종료"
-        elif reask and now - float(reask.get("at") or now) >= EXPIRE_AFTER_REASK_SECONDS:
-            # An intervening update after the observation always wins this pass.
-            if _age_signature(fresh) != signature:
+        reports, revisions = len(fresh["reports"]), len(fresh["revisions"])
+        reask = fresh.get("reask") if isinstance(fresh.get("reask"), dict) else None
+        waiting = reask and (reports, revisions) == (reask["reports"], reask["revisions"])
+        if waiting:
+            if (now - float(reask.get("at") or now) < EXPIRE_AFTER_REASK_SECONDS
+                    or fresh["updated"] != record["updated"]):
                 return None
             reason = "만료: 되묻기 뒤에도 답 없음"
-        elif not reask:
-            updated = float(fresh.get("updated") or fresh.get("created") or now)
-            if now - updated >= REASK_AFTER_SECONDS:
-                claim = {"at": now, "reports": len(fresh.get("reports") or ()),
-                         "revisions": len(fresh.get("revisions") or ())}
-                fresh["reask"] = claim
-                _event(fresh, "reasked")
-                _store(fresh)
-        if reason:
             _cancel_locked(fresh, reason, now, deadline=True)
-            _store(fresh)
-        record = fresh
-    if reason:
-        _age_notice(record, reason)
+        else:
+            updated = float(fresh.get("updated") or fresh.get("created") or now)
+            if now - updated < REASK_AFTER_SECONDS:
+                if reask:
+                    # Clearing a reminder is not activity. Keep the reply's timestamp.
+                    del fresh["reask"]
+                    _atomic_write(_record_path(request_id), fresh)
+                return None
+            claim = {"at": now, "reports": reports, "revisions": revisions}
+            fresh["reask"] = claim
+            _event(fresh, "reasked")
+        _store(fresh)
+    if waiting:
+        _age_notice(fresh, reason)
         return "expired"
-    if claim is None:
-        return None
+    record = fresh
     revision = current_revision(record)
     line = render_line(record, "followup", revision=revision["n"] if revision else 1)
     body = line + "\n\n3일 동안 답이 없어 한 번 되묻습니다. 계속 진행해 주세요."
@@ -1336,13 +1301,12 @@ def _age_pass(record, now, ended_cache):
 
 
 def maintain(now=None):
-    """The runner's due pass: settle confirmations and discussion deadlines, then prune.
+    """Settle confirmations and discussion deadlines, age open requests, then prune.
     Also returns waiting route request ids to repair the runner's discovery hints."""
     now = time.time() if now is None else now
     settled = 0
     reasked = 0
     expired = 0
-    ended_cache = {}
     reserved = []
     for request_id in sorted(_record_ids()):
         record = load(request_id)
@@ -1357,7 +1321,7 @@ def maintain(now=None):
                 records = settle_discussion(record, now=now)
                 record = next((item for item in records if item["id"] == request_id), record)
         with contextlib.suppress(OSError, ValueError, KeyError):
-            outcome = _age_pass(record, now, ended_cache)
+            outcome = _age_pass(record, now)
             if outcome == "reasked":
                 reasked += 1
                 record = load(request_id) or record
