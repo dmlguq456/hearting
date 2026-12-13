@@ -1755,7 +1755,10 @@ def _retire_handover(duty, *, wait=None):
                 if not jobs or not Path(jobs).is_file():
                     return "skipped:successor-unverified"
                 from dispatch_registry_cache import registry_view
-                registry_view(Path(jobs), append_only=True)
+                # No append_only here: this prewarm seeds the shared cache the
+                # retire recheck reads, and an asserted-suffix view must not
+                # stand in for its digest-verified generation.
+                registry_view(Path(jobs))
                 if handover._handover_candidates(
                         identity.get("harness", ""), identity.get("session_id", ""), jobs):
                     return "skipped:successor-unverified"
