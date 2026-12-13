@@ -1832,6 +1832,43 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
                 self.assertCountEqual(observations[-1].blockers,
                                       [(attempt, route["route_id"], reason) for attempt in attempts])
 
+    def test_retire_rechecks_bound_work_immediately_before_the_first_key(self):
+        # Work bound after the pre-loop readiness recheck but before the exit
+        # key must still stop the retire with no keys sent.
+        from uuid import uuid4
+        from dispatch_contract import ObservedAttemptLiveness
+        from route_identity import route_hash, route_id_from_hash
+
+        route = {"artifact_root": str(self.tmp_root), "nodes": [{"id": "execute", "terminal": True}]}
+        route["route_hash"] = route_hash(route)
+        route["route_id"] = route_id_from_hash(route["route_hash"])
+        route_path = self.tmp_root / (route["route_id"] + ".json")
+        route_path.write_text(json.dumps(route))
+        route_path.with_suffix(".outcome.json").write_text(
+            json.dumps({**route, "terminal_gate_proven": True}))
+        ready = peer_steward._pane_readiness
+        world = _RetireWorld()
+        attempt = f"att-retire-gap-{uuid4().hex}"
+        rows = (f"2026-12-02T00:00:00Z\topen\trepo\t-\tslug\tattempt_id={attempt},"
+                f"parent_sid={world.sid},parent_harness=codex,route_file={route_path},"
+                f"route_id={route['route_id']},route_hash={route['route_hash']},route_node=execute\n")
+        observations = []
+
+        def readiness(*args, **kwargs):
+            result = ready(*args, **kwargs)
+            observations.append(result)
+            if len(observations) == 2:
+                self.jobs_path.write_text(rows)
+            return result
+
+        liveness = ObservedAttemptLiveness("alive", "fixture", "live", "fixture")
+        with mock.patch.object(peer_steward, "_pane_readiness", side_effect=readiness), \
+                split_patch("dispatch_contract.observed_attempt_liveness", return_value=liveness):
+            rc, line = self.retire(world)
+        self.assertEqual(rc, 0, line)
+        self.assertEqual(world.actions(), [])
+        self.assertIn("reason=bound-registered-work-pending", line)
+
     def test_retire_uses_bounded_agent_wait_and_one_final_process_observation(self):
         world = _RetireWorld(harness="opencode", status="idle", exits=False)
         with mock.patch.object(peer_steward, "_OPENCODE_RETIRE_SECONDS", 0.01):

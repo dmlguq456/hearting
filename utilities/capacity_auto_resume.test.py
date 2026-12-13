@@ -89,6 +89,46 @@ class ArmTest(unittest.TestCase):
                   follow=lambda _: None)
         self.assertEqual(json.loads(path.read_text())["notice"], "skipped-unit-no-longer-pending")
 
+    def test_armed_record_without_a_runner_does_not_hold_retirement(self):
+        # An armed record whose runner never started (the caller died between
+        # writing it and spawning, or the spawn failed in an older release)
+        # must not hold retirement forever; an unconfirmable runner still does.
+        route = {"route_id": PAUSE["route_id"], "route_hash": "sha256:sealed", "capability": "unit"}
+        closed = {"terminal_gate_proven": False, "autoclose": {"reason": "fixture"}}
+        armed = self.arm()
+        self.assertEqual(armed["state"], "armed")
+        self.assertFalse(C.pending_capacity_resume(self.jobs, self.route, route, closed))
+        with mock.patch.object(C, "_record_runner_alive", return_value=None):
+            self.assertTrue(C.pending_capacity_resume(self.jobs, self.route, route, closed))
+
+    def test_armed_record_with_a_live_runner_still_holds_retirement(self):
+        import subprocess
+
+        route = {"route_id": PAUSE["route_id"], "route_hash": "sha256:sealed", "capability": "unit"}
+        closed = {"terminal_gate_proven": False, "autoclose": {"reason": "fixture"}}
+        retry_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        path = C.record_path(self.jobs, PAUSE["route_id"], retry_at)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(
+            {"schema": "capacity-resume-v1", "route_id": PAUSE["route_id"],
+             "route_file": str(self.route.resolve()), "jobs": str(self.jobs),
+             "retry_at": retry_at, "chain": 1, "state": "armed", "cause": "capacity",
+             "harness": "", "source_attempt_id": "", "usage_state": "",
+             "armed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
+        proc = subprocess.Popen([sys.executable, str(HERE / "capacity_auto_resume.py"),
+                                 "run", "--record", str(path)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                if C._record_runner_alive(path):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(C._record_runner_alive(path))
+            self.assertTrue(C.pending_capacity_resume(self.jobs, self.route, route, closed))
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+
     def test_retirement_uses_the_same_pending_unit_check_as_the_timer(self):
         source = "att-unit"
         offer = {**PAUSE, "reason": C.UNIT_CAPACITY_PAUSE, "source_attempt_id": source}
@@ -100,7 +140,8 @@ class ArmTest(unittest.TestCase):
                 mock.patch("session_identity.identity", return_value=SimpleNamespace(known=True, session_id="parent")), \
                 mock.patch("route_authority.owns", return_value=True):
             armed = self.arm(offer)
-            self.assertTrue(C.pending_capacity_resume(self.jobs, self.route, route, closed))
+            with mock.patch.object(C, "_record_runner_alive", return_value=True):
+                self.assertTrue(C.pending_capacity_resume(self.jobs, self.route, route, closed))
             eligible.return_value = None
             self.assertFalse(C.pending_capacity_resume(self.jobs, self.route, route, closed))
             C.run(Path(armed["record"]), now=lambda: RETRY_EPOCH + C.SLACK_SECONDS,

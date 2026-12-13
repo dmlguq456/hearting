@@ -336,6 +336,37 @@ def _unit_resume_pending(record: dict) -> bool:
                 and pending["route_file"] == record["route_file"])
 
 
+def _record_runner_alive(path: Path) -> bool | None:
+    """Whether a process runs this exact resume record: True (its runner is
+    visible in /proc), False (a whole process table read shows none), or None
+    (the table could not be read whole enough to say). The runner is the
+    detached `capacity_auto_resume.py run --record <path>` this module spawned;
+    a release follow keeps the same PID and record path."""
+    target = str(Path(path).resolve())
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    complete = True
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            raw = Path(f"/proc/{name}/cmdline").read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            complete = False
+            continue
+        argv = [part.decode(errors="surrogateescape") for part in raw.split(b"\0") if part]
+        if not any(part.endswith("capacity_auto_resume.py") for part in argv):
+            continue
+        for index, part in enumerate(argv[:-1]):
+            if part == "--record" and str(Path(argv[index + 1]).resolve()) == target:
+                return True
+    return False if complete else None
+
+
 def pending_capacity_resume(jobs: Path, route_file: Path, route: dict, closed) -> bool:
     """Observe usage-limit work for this bound route, without starting its timer."""
     if _finished_route(route, closed):
@@ -352,7 +383,11 @@ def pending_capacity_resume(jobs: Path, route_file: Path, route: dict, closed) -
                         and record.get("route_id") == route_id and record.get("route_file") == resolved_file
                         and record.get("jobs") == str(jobs) and _resume_epoch(record) is not None
                         and record.get("unit_route_hash", route["route_hash"]) == route["route_hash"]
-                        and _unit_resume_pending(record)):
+                        and _unit_resume_pending(record)
+                        # An armed record no process will ever run (its caller died
+                        # between the reservation and the spawn) holds nothing;
+                        # only a certainly-dead runner frees retirement here.
+                        and _record_runner_alive(timer) is not False):
                     return True
     return False
 
