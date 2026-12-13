@@ -221,6 +221,22 @@ class RecordAndFlowTest(Fixture):
         self.assertTrue(kind)
 
 
+    def test_send_line_carries_recipient_load(self):
+        import peer_steward_native
+        self.patch(peer_steward_native, "native_lifetime", lambda *a, **k: "live")
+        self.new_request()
+        _second, out = self.new_request()
+        self.assertIn('load="open 2 · live"', out)
+        self.assertEqual(pr.recipient_load("codex", B[1]), 'load="open 2 · live"')
+
+    def test_recipient_load_omits_token_when_unreadable(self):
+        import peer_steward_native
+        self.patch(peer_steward_native, "native_lifetime", lambda *a, **k: "unknown")
+        self.assertEqual(pr.recipient_load("codex", B[1]), "")
+        self.assertEqual(pr.recipient_load("codex", None), "")
+        self.assertEqual(pr.recipient_load("", B[1]), "")
+
+
 class RevisionAndCancelTest(Fixture):
     def test_c_late_report_stays_on_its_revision(self):
         request_id, _ = self.new_request(title="t", rev="판1")
