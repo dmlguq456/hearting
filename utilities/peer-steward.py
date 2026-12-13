@@ -8991,10 +8991,11 @@ def _prompt_codex_native_owner(sid):
         rows = session_shell.bindings(harness="codex")
     except (OSError, ValueError, RuntimeError):
         return None
-    # An independently known attachment conflict is not an absent attachment.
+    # An independently known attachment conflict is not an absent attachment. An unselected
+    # seat ('-', a new Codex before its first message) names no session, so it conflicts with none.
     matches = [row for row in rows if row["native_pid"] == pid
                and row["native_start"] == birth]
-    if len(matches) > 1 or any(row["sid"] != sid for row in matches):
+    if len(matches) > 1 or any(row["sid"] not in (sid, _UNSELECTED_SEAT) for row in matches):
         return None
     return owner
 
@@ -9033,7 +9034,7 @@ def _prompt_codex_owner_conflict(sid):
     except (OSError, ValueError, RuntimeError):
         return False
     matches = [row for row in rows if (row["native_pid"], row["native_start"]) == tuple(owner)]
-    return len(matches) > 1 or any(row["sid"] != sid for row in matches)
+    return len(matches) > 1 or any(row["sid"] not in (sid, _UNSELECTED_SEAT) for row in matches)
 
 
 def _peer_reference_access_evidence(harness, sid, *, binding=None, native_owner=None):
@@ -9145,12 +9146,21 @@ def _codex_submission(sid, binding, pane, native_owner=None):
         if not owner or not info or native_owner and owner != native_owner:
             raise QueueDeliveryError("target-native-process-changed")
         pid, birth = owner
-        in_pane = (owner == (binding["native_pid"], binding["native_start"])
-                   and session_shell.pane_seat(info, "codex") == binding if binding else
-                   any(isinstance(p, dict) and p.get("pid") == pid for p in info["foreground_processes"]))
+        # The pane's seat. A shell-wrapped pane's foreground is its PTY owner (the broker), never
+        # the Codex TUI, and a new Codex selects no thread before its first message: until then no
+        # attachment is chosen by this SID, and the window's own seat ('-') is the one joined. Only
+        # a bare pane, with no seat, is judged by its foreground processes.
+        seat = session_shell.pane_seat(info, "codex")
+        if binding:
+            in_pane = owner == (binding["native_pid"], binding["native_start"]) and seat == binding
+        elif seat:
+            in_pane = owner == (seat["native_pid"], seat["native_start"])
+        else:
+            in_pane = any(isinstance(p, dict) and p.get("pid") == pid for p in info["foreground_processes"])
         if not in_pane or not session_shell._codex_current_root(pid, birth, sid):
             raise QueueDeliveryError("target-native-process-changed")
-        if reason := _screen_ready("codex", _read_screen(pane, seat=binding) or [], first_input=True):
+        # The seat's own native cells, never the framed pane with the shell's panel around them.
+        if reason := _screen_ready("codex", _read_screen(pane, seat=binding or seat) or [], first_input=True):
             raise QueueDeliveryError(reason)
         if _retire_pane_info(pane, timeout=0.25) != info or _proc_start_ticks(pid) != birth:
             raise QueueDeliveryError("target-native-process-changed")

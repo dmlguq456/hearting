@@ -30,7 +30,7 @@ import codex_queue_delivery as queue
 import peer_address
 import peer_request as pr
 import session_shell
-from fleet.collectors import codex
+from fleet.collectors import codex, procscan
 
 # The same scenes run against the review's main snapshot with its observed outcomes.
 COMPARE_MAIN = False
@@ -509,6 +509,127 @@ class FirstInputRunnerTest(Fixture):
         self.assert_adds()
         self.assertEqual(pr.load(request_id)["state"], "open" if COMPARE_MAIN else "cancelled")
         self.assertEqual(pm._read_pending(ref)["state"], "pending")
+
+
+# A shell-wrapped window: its foreground group is the PTY owner (the broker) with the host and its
+# backend; the Codex TUI runs on the inner PTY, never in that group.
+BROKER, HOST, BACKEND = 44201, 44202, 44203
+BIRTHS = {BROKER: "200001", HOST: "200002"}
+REAL_NATIVE_OWNER = steward._prompt_codex_native_owner
+REAL_OWNER_CONFLICT = steward._prompt_codex_owner_conflict
+REAL_READ_SCREEN = steward._read_screen
+
+
+class WrappedNewWindowTest(Fixture):
+    """A new Codex window inside the session shell, before its first message (12-13).
+
+    Codex selects no thread before its first message, so the host has only the window's
+    unselected seat (``-``) to publish: no attachment is chosen by the thread's SID, and the
+    pane's foreground is the broker. The first input joins that seat, proves its native is the
+    thread's owner and reads the seat's own screen. The bare-window scenes keep their check."""
+
+    def setUp(self):
+        super().setUp()
+        self.seat_native = OWNER
+        self.seat_published = True
+        self.native_sid = None  # a new TUI may not prove its thread through its own record yet
+        self.screen_seats = []
+        self.patch(session_shell, "bindings", side_effect=self.bindings)
+        self.patch(session_shell, "process", side_effect=self.process)
+        self.patch(steward, "_read_screen", side_effect=self.seat_screen)
+        # The real ownership reads over the seat, not the fixture's stand-ins.
+        self.patch(steward, "_prompt_codex_native_owner", side_effect=REAL_NATIVE_OWNER)
+        self.patch(steward, "_prompt_codex_owner_conflict", side_effect=REAL_OWNER_CONFLICT)
+        self.patch(codex, "session_id_of_process",
+                   side_effect=lambda pid, **_k: self.native_sid if pid == self.owner[0] else None)
+        self.patch(procscan, "read_proc_start",
+                   side_effect=lambda pid: self.owner[1] if pid == self.owner[0] else None)
+
+    def seat(self):
+        return {"schema": session_shell.SCHEMA, "harness": "codex", "sid": "-", "incarnation": "a" * 32,
+                "socket": str(self.tmp_root / "seat.sock"), "host_pid": HOST, "host_start": BIRTHS[HOST],
+                "native_pid": self.seat_native[0], "native_start": self.seat_native[1],
+                "broker_pid": BROKER, "broker_start": BIRTHS[BROKER]}
+
+    def bindings(self, harness=None, sid=None, **_kwargs):
+        seat = self.seat()
+        return [seat] if self.seat_published and harness in (None, "codex") and sid in (None, "-") else []
+
+    def process(self, pid):
+        start = BIRTHS.get(pid) or (self.seat_native[1] if pid == self.seat_native[0] else None)
+        return {"pid": pid, "start": start, "parent": BROKER if pid != BROKER else 1} if start else None
+
+    def pane_info(self, pane, **_kwargs):
+        if pane != self.pane:
+            return None
+        return {"pane_id": pane, "shell_pid": 501, "foreground_process_group_id": BROKER,
+                "foreground_processes": [
+                    {"pid": BROKER, "argv": ["python3", "session-shell/entry.py", "codex"]},
+                    {"pid": HOST, "argv": ["node", "session-shell/host.cjs", "codex"]},
+                    {"pid": BACKEND, "argv": ["python3", "session_shell.py", "backend"]}]}
+
+    def seat_screen(self, pane, *, seat=None, **_kwargs):
+        self.screen_seats.append(seat)
+        return self.read_screen(pane)
+
+    def test_first_input_joins_the_unselected_seat_and_adds_once(self):
+        refs = []
+        for n, proves in enumerate((False, True)):
+            with self.subTest(native_proof=proves):
+                self.sid = f"01000013-0000-7000-8000-00000000006{n}"
+                self.native_sid = self.sid if proves else None
+                self.screen_seats.clear()
+                status, output = self.command("request", PANE, f"first work for a new wrapped window, case {n}")
+                if COMPARE_MAIN:
+                    # Main: the '-' seat reads as another session's (target-identity-changed), and
+                    # without it the broker in the foreground refuses every first add.
+                    self.assert_adds()
+                    continue
+                self.assertEqual(status, 0, output)
+                ref = pr.load(REQUEST.match(output)[1])["revisions"][0]["transfer_ref"]
+                refs.append(ref)
+                self.assertEqual(pm._read_pending(ref)["state"], "queued")  # the native queue took it
+                self.assertEqual(self.screen_seats, [self.seat()])  # the seat's own cells, not the framed pane
+                self.retry_duty(ref)
+                self.assert_adds(*refs)
+
+    def test_a_seat_whose_native_is_not_the_threads_owner_gets_no_add(self):
+        self.seat_native = (44102, "222222")
+        _request_id, ref = self.request("never to another native behind the same window")
+        self.retry_duty(ref)
+        self.assert_adds()
+        self.assertEqual(pm._read_pending(ref)["state"], "pending")
+        self.assertEqual(self.screen_seats, [])
+
+    def test_a_wrapped_window_with_no_seat_keeps_the_foreground_check(self):
+        # An older host publishes no seat before the first message: the broker in the
+        # foreground proves nothing, and no ancestry guess replaces the join.
+        self.seat_published = False
+        _request_id, ref = self.request("no seat to join yet")
+        self.retry_duty(ref)
+        self.assert_adds()
+        self.assertEqual(pm._read_pending(ref)["state"], "pending")
+
+    def test_the_seat_screen_is_the_native_composer_not_the_framed_pane(self):
+        # The host's `screen` answer for the seat: the native cells, faint placeholder included.
+        native = [[["recap line", False]], [], [["› ", False], ["Ask Codex to do anything", True]], [],
+                  [["  proj · master · Context 85% used", False]]]
+        calls = []
+
+        def control(binding, operation, **_fields):
+            calls.append((binding["sid"], operation))
+            return {"ok": True, "screen": native, "focused": False, "state": "unknown", "empty": False}
+
+        with mock.patch.object(session_shell, "control", side_effect=control):
+            lines = REAL_READ_SCREEN(PANE, seat=self.seat())
+        self.assertEqual(calls, [("-", "screen")])
+        self.assertIsNone(steward._screen_ready("codex", lines, first_input=True))
+        # The same composer read off the framed pane, beside the shell's panel, is no empty box.
+        framed = steward._screen_lines(
+            "│ recap line                    │ ROUTES\n"
+            "│ \x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m │ rt-1 running\n"
+            "│                               │ 2 messages\n")
+        self.assertIsNotNone(steward._screen_ready("codex", framed, first_input=True))
 
 
 class ProvenPaneTest(Fixture):

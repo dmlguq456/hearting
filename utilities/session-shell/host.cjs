@@ -3378,8 +3378,12 @@ if(SUCCESSOR){
   // this same native child; no second CLI is ever started.
   startupResult('STARTED');activated=true;process.stdin.resume();
   startBackend();
-  // OpenCode starts on its home route with no session: publish the seat now.
-  if(harness==='opencode'&&!sid){state='idle';source('register');}
+  // A native that starts with no session publishes its seat now as '-' (any harness): OpenCode on
+  // its home route, a new Codex before its first message (it selects no thread until then), Claude
+  // until its start hook selects one. Without it a wrapped pane has no seat to join before the
+  // first message, so the first input could never be proved for it. The start hook's register
+  // replaces it.
+  if(!sid){if(harness==='opencode')state='idle';source('register');}
   source('display-bootstrap').then(data=>{if(data.ok&&!projectionKey){panelModel=data.panel;queueDisplay();}});
   emit('\x1b[?1049h\x1b[2J');
   wireDisplay();

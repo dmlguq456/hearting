@@ -136,6 +136,12 @@ def native_sessions():
     found, seen = [], set()
     # A shell attachment is itself birth-bound proof of its native session process.
     for binding in _shell_rows():
+        if binding.get("sid") == "-" and binding.get("harness") != "opencode":
+            # An unselected Codex or Claude seat is a native the host has not been told a session
+            # of yet (a new Codex selects its thread at its first message, Claude at its start
+            # hook); its own native record below still names it, as it did before the seat was
+            # published. OpenCode's '-' is its home route, which has no session: it stays.
+            continue
         pid = binding.get("native_pid")
         env = _environ(pid)
         if env is None or _registered_worker(pid):
