@@ -384,7 +384,7 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
             self._write_user_settings(claude_home, settings)
             original_bytes = (claude_home / "settings.json").read_bytes()
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}):
-                result = runtime_activation._merge_claude_settings(active_root, {"agent_home": str(old_root)})
+                result = runtime_activation._merge_claude_settings(active_root, {"active_root": str(old_root)})
             merged = self._read_user_settings(claude_home)
             # Both checkout-root registrations are gone; the current-location
             # registration (governed by the retired-name retirement) and the
@@ -451,7 +451,7 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}), \
                  mock.patch.object(Path, "open", refusing_open):
                 with self.assertRaises(runtime_activation.ActivationError):
-                    runtime_activation._merge_claude_settings(active_root, {"agent_home": str(old_root)})
+                    runtime_activation._merge_claude_settings(active_root, {"active_root": str(old_root)})
             self.assertEqual((claude_home / "settings.json").read_bytes(), before)
 
     def test_an_old_root_spelling_of_a_current_hook_is_respelled_not_duplicated(self):
@@ -613,12 +613,16 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "old"; root.mkdir()
             script = root / "hooks" / "run-hook.sh"
-            previous = {"agent_home": str(root)}
+            # The prior state's real shape: activate records source_root and active_root.
+            previous = {"schema": 1, "runtime": "claude", "source_root": "/elsewhere/src", "active_root": str(root)}
             self.assertTrue(runtime_activation._recorded_old_dispatcher(f'sh "{script}" python3 old.py', previous))
             for command in (f'env X=1 {script} old.py', f'python3 /foreign/hooks/run-hook.sh {script}',
                             f'{script} old.py; echo user'):
                 self.assertFalse(runtime_activation._recorded_old_dispatcher(command, previous), command)
-            self.assertFalse(runtime_activation._recorded_old_dispatcher(str(script), {"source_root": str(root)}))
+            # A dev install recorded its checkout as source_root: the same strict shape counts there too,
+            # and a key the state never writes is never authority.
+            self.assertTrue(runtime_activation._recorded_old_dispatcher(str(script), {"source_root": str(root)}))
+            self.assertFalse(runtime_activation._recorded_old_dispatcher(str(script), {"agent_home": str(root)}))
             script.parent.mkdir(); script.write_text("owned")
             self.assertFalse(runtime_activation._recorded_old_dispatcher(str(script), previous))
 

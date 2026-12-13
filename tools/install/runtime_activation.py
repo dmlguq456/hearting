@@ -1873,7 +1873,10 @@ def _recorded_old_dispatcher(command, previous):
         parts = parts[1:]
     if not parts or not Path(parts[0]).is_absolute():
         return False
-    for key in ("agent_home",):
+    # The roots the prior activation state really records (see the state written
+    # by activate: `active_root` is the runtime root, `source_root` the tree it
+    # was activated from); nothing is inferred from paths or manifests.
+    for key in ("active_root", "source_root"):
         root = previous.get(key)
         if isinstance(root, str) and Path(root).is_absolute():
             script = Path(root) / "hooks" / "run-hook.sh"
