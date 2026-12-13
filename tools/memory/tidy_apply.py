@@ -327,6 +327,41 @@ def _user_said(input_doc: dict, ref) -> str:
     return ""
 
 
+def _obligation_maker(row):
+    """``(harness, session_id, cwd)`` the record's entities name, via the steward check's own maker rule."""
+    try:
+        import steward_check
+        return steward_check._obligation_maker(row)
+    except Exception:  # noqa: BLE001 - no maker evidence is ever invented here
+        return None
+
+
+def _foreign_obligation(mem, action, project_cwd) -> bool:
+    """Whether this obligation action's maker is positively another repository's session.
+
+    Evidence is the entities the write itself would carry (the action's own plus
+    what `mem` extracts from body/headline): if they name exactly one known
+    session and that session's cwd is positively not this project, the promise
+    is that other repository's work and tidy must not write it here. No maker,
+    an ambiguous one, an unreadable registry, or an unprovable repository all
+    read as not foreign — the write proceeds exactly as before."""
+    try:
+        import steward_check
+        entities = [e for e in (action.get("entities") or ()) if isinstance(e, str)]
+        try:
+            entities += mem._extract_entities(action.get("body") or "", action.get("headline"))
+        except Exception:  # noqa: BLE001
+            pass
+        maker = _obligation_maker({"entities": entities}) if entities else None
+        if maker is None:
+            return False
+        _harness, _sid, maker_cwd = maker
+        return steward_check._same_repository(
+            maker_cwd, steward_check._repo_key(project_cwd), None, None) is False
+    except Exception:  # noqa: BLE001 - a failed check never blocks a legitimate write
+        return False
+
+
 class Batch:
     """One apply run: state, counters and the result document."""
 
@@ -406,6 +441,8 @@ class Batch:
                 return None, "duplicate"
         finally:
             con.close()
+        if rtype == "unresolved-obligation" and _foreign_obligation(mem, action, self.cwd):
+            return None, "foreign-obligation"
         op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label)
         common = dict(quiet=True, journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
                       journal_cwd=self.cwd,

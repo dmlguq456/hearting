@@ -461,6 +461,39 @@ class UndoTest(TidyApplyCase):
         self.assertEqual(replay.returncode, 0 if self.result_json(batch)["status"] == "applied" else 1)
 
 
+class ForeignObligationTest(TidyApplyCase):
+    """A tidy batch must not write another session's promise as this project's obligation."""
+
+    def _apply_obligation(self, maker, same_repository):
+        from unittest import mock
+        path, _ = self.actions([{"kind": "add", "type": "unresolved-obligation", "tier": "working",
+                                 "body": "미결(2026-12, 세션 5ab577ce): 다른 저장소 약속을 적는다."}],
+                               batch="b-foreign")
+        with self.iso.patched_environ():
+            mem = load_fresh_mem("mem_foreign")
+            import tidy_apply
+            args = type("A", (), {"actions": str(path), "input": None, "cwd": str(self.proj)})()
+            with mock.patch.object(tidy_apply, "_obligation_maker", return_value=maker), \
+                    mock.patch("steward_check._same_repository", return_value=same_repository), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tidy_apply.apply_command(mem, args), 0)
+        return json.loads((self.state / "runs" / "b-foreign" / "result.json").read_text(encoding="utf-8"))
+
+    def test_another_repository_sessions_obligation_is_not_written(self):
+        result = self._apply_obligation(("claude", "5ab577ce-full-sid", "/other/repo"), False)
+        self.assertEqual(result["added"], [])
+        self.assertEqual([s["reason"] for s in result["skipped"]], ["foreign-obligation"])
+        self.assertFalse([r for r in self.rows().values() if r[6] == "unresolved-obligation"])
+
+    def test_an_own_repository_obligation_is_written_as_before(self):
+        result = self._apply_obligation(("claude", "5ab577ce-full-sid", str(self.proj)), True)
+        self.assertEqual(len(result["added"]), 1)
+
+    def test_an_obligation_without_maker_evidence_is_written_as_before(self):
+        result = self._apply_obligation(None, False)
+        self.assertEqual(len(result["added"]), 1)
+
+
 class UnconfirmedWriteTest(TidyApplyCase):
     """The store write lands, then the journal's ``done`` flush fails: the step stays ``intent``."""
 
