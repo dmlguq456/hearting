@@ -226,7 +226,7 @@ class AnswerMultilineTest(unittest.TestCase):
         self.node(r"""
 (async()=>{
  const x=make();await x.send(['\x1b[200~1. 첫째\r2. 둘째\r3. 셋째\x1b[201~']);await x.enter();
- const lines=x.b.sent().map(r=>r.map(p=>p.text).join(''));assert.equal(lines.length,1);assert.equal(lines[0],'✓ answer sent · 1. 첫째 2. 둘째 3. 셋째');
+ const lines=x.b.sent().map(r=>r.map(p=>p.text).join(''));assert.equal(lines.length,1);assert.equal(lines[0],'✓ answer sent · 1. 첫째 2. 둘째 3. 셋째 (Synthetic…)');
 })().catch(e=>{console.error(e);process.exit(1)});
 """)
 
