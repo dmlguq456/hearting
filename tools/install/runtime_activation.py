@@ -3841,8 +3841,8 @@ def _trusted_owned(
     return trusted, user_changed
 
 
-def _opencode_legacy_guard_transfer(desired: List[dict], owned: set, scope: str):
-    """Retire only exact legacy hashes for guards this activation adopts."""
+def _opencode_legacy_guard_transfer(desired: List[dict], user_changed: dict, scope: str):
+    """Match the legacy receipt independently of the newer activation record."""
     home = paths.runtime_home("opencode", scope)
     path = manifest._manifest_path("opencode", scope)
     try:
@@ -3853,15 +3853,41 @@ def _opencode_legacy_guard_transfer(desired: List[dict], owned: set, scope: str)
         return None
     guards = {}
     for item in desired:
-        if not item.get("guard") or item.get("preserve") or item["dest"] not in owned:
+        if not item.get("guard") or item["dest"] in user_changed:
             continue
         dest = Path(item["dest"])
         relative = dest.relative_to(home).as_posix()
         current = safe_fs.capture_state(dest)
         if current.kind == "file" and current.digest == data["files"].get(relative):
             guards[item["dest"]] = current
-            del data["files"][relative]
+            if not item.get("preserve"):
+                del data["files"][relative]
     return (path, data, state, guards) if guards else None
+
+
+def _opencode_legacy_links(guards, desired, scope):
+    """The legacy driver records the rendered guard, whose import pins its source root.
+
+    Only that installer's exact link pairs can accompany a first handover.
+    Never infer a target from a shared directory or from activation's new bundle.
+    """
+    plan = projector.plan(["opencode"], scope=scope)["opencode"]
+    module = paths.agent_home() / "adapters/opencode/plugins/hearting-guards.js"
+    if not any(entry.get("guard") and entry["dest"] in guards
+               and entry.get("dependencies") == [str(module)]
+               and entry.get("content_sha256") == guards[entry["dest"]].digest for entry in plan):
+        return {}
+    wanted = {entry["dest"] for entry in desired if entry["kind"] == "symlink"}
+    links = {}
+    for entry in plan:
+        if entry["action"] != "symlink" or entry["dest"] not in wanted or entry.get("guard"):
+            continue
+        dest = Path(entry["dest"])
+        if dest.is_symlink():
+            current = safe_fs.capture_state(dest)
+            if current.link_target == entry["source"]:
+                links[str(dest)] = current
+    return links
 
 
 # destructive-ok: reason=discard the active runtime transaction after commit or exact rollback; boundary=one UUID transaction root created below runtime harness state
@@ -3885,8 +3911,14 @@ def _apply_transaction(
     for value in rewrite_owned:  # an edited Hearting file whose edit is already kept aside
         owned.add(value)
         user_changed.pop(value, None)
-    legacy_transfer = (_opencode_legacy_guard_transfer(desired, owned, scope)
+    legacy_transfer = (_opencode_legacy_guard_transfer(desired, user_changed, scope)
                        if runtime == "opencode" else None)
+    legacy_links = {}
+    if legacy_transfer:
+        owned.update(legacy_transfer[3])
+        if previous is None:
+            legacy_links = _opencode_legacy_links(legacy_transfer[3], desired, scope)
+            owned.update(legacy_links)
     desired_by_dest = {entry["dest"]: entry for entry in desired}
     removal = [Path(item) for item in owned if item not in desired_by_dest]
     removal.extend(Path(item) for item in user_changed if item not in desired_by_dest)
@@ -3928,7 +3960,9 @@ def _apply_transaction(
             if safe_fs.PathState.from_public(record["preimage"]) != expected_manifest:
                 raise ActivationError(f"concurrent-successor: legacy manifest changed: {manifest_path}")
 
-        for dest in removal + [Path(item["dest"]) for item in desired]:
+        # Check the receipt's guard before considering any accompanying links.
+        ordered = sorted(desired, key=lambda item: not item.get("guard"))
+        for dest in removal + [Path(item["dest"]) for item in ordered]:
             key = str(dest)
             if key in seen:
                 continue
@@ -3954,6 +3988,8 @@ def _apply_transaction(
                                 Path(source) if source else None,
                                 strict_unrecorded=(runtime == "opencode"))
             record = _snapshot_record(dest, backup_root, len(snapshots))
+            if key in legacy_links and safe_fs.PathState.from_public(record["preimage"]) != legacy_links[key]:
+                raise ActivationError(f"concurrent-successor: legacy link changed: {dest}")
             if legacy_transfer and key in legacy_transfer[3]:
                 if safe_fs.PathState.from_public(record["preimage"]) != legacy_transfer[3][key]:
                     raise ActivationError(f"concurrent-successor: legacy guard changed: {dest}")
@@ -4041,7 +4077,7 @@ def _apply_transaction(
                 except (OSError, safe_fs.SafetyError) as exc:
                     raise ActivationError(str(exc)) from exc
             else:
-                current = safe_fs.capture_state(dest)
+                current = legacy_links.get(str(dest)) or safe_fs.capture_state(dest)
                 try:
                     auth = safe_fs.authority(
                         dest,
@@ -4071,7 +4107,7 @@ def _apply_transaction(
                 raise ActivationError(f"injected failure after operation {operation_count}")
 
         owned_entries = changed + preserved
-        if legacy_transfer:
+        if legacy_transfer and any(not desired_by_dest[key].get("preserve") for key in legacy_transfer[3]):
             manifest_path, transferred, expected_manifest, _ = legacy_transfer
             auth = safe_fs.authority(
                 manifest_path, owner="runtime-activation:legacy-guard-handover",

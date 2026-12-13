@@ -590,6 +590,50 @@ class OpenCodeGuardProjectionTest(unittest.TestCase):
                 case.uninstall()
                 self.assertEqual(case.package.read_bytes(), before)
 
+    def test_guard_receipt_does_not_authorize_other_links(self):
+        import runtime_activation
+        for kind in ("repointed", "outside-plan", "other-root", "no-receipt"):
+            with self.subTest(kind=kind), self.receipt_scenario("unchanged") as case:
+                pointer = case.home / "hearting"
+                if kind == "repointed":
+                    # A different target under the very same source is still a user change.
+                    pointer.rename(case.root / "prior-pointer")
+                    pointer.symlink_to(case.source / "core")
+                elif kind == "outside-plan":
+                    # Even an exact activation target is not a legacy projection.
+                    pointer = case.home / "AGENTS.md"
+                    pointer.symlink_to(case.source / "adapters/opencode/AGENTS.md")
+                elif kind == "other-root":
+                    # The guard and its receipt still agree, but belong to the old root.
+                    other = case.root / "other"
+                    shutil.copytree(case.source, other)
+                    os.environ["AGENT_HOME"] = str(other)
+                    pointer.rename(case.root / "prior-pointer")
+                    pointer.symlink_to(other)
+                else:
+                    case.receipt_paths()["manifest"].rename(case.root / "old-manifest")
+                    case.package.rename(case.root / "old-package")
+                before = (os.readlink(pointer), pointer.lstat().st_ino)
+                with self.assertRaisesRegex(runtime_activation.ActivationError, "unrecorded destination symlink"):
+                    runtime_activation.activate("opencode", "packaged", str(case.source))
+                self.assertEqual((os.readlink(pointer), pointer.lstat().st_ino), before)
+                self.assertFalse(runtime_activation._state_path("opencode").exists())
+
+    def test_repeat_legacy_install_keeps_active_and_user_repointed_links(self):
+        import runtime_activation
+        active = runtime_activation.activate("opencode", "packaged", str(self.source))
+        pointer = self.home / "hearting"
+        self.assertEqual(os.readlink(pointer), active["active_root"])
+        self.assertFalse(self.driver.install()["blocked"])
+        self.assertEqual(os.readlink(pointer), active["active_root"])
+        target = str(self.root / "user-choice")
+        pointer.rename(self.root / "prior-pointer")
+        pointer.symlink_to(target)
+        self.assertFalse(self.driver.install()["blocked"])
+        self.assertEqual(os.readlink(pointer), target)
+        self.assertIn(str(pointer), runtime_activation.deactivate("opencode")["preserved"])
+        self.assertEqual(os.readlink(pointer), target)
+
     def test_handover_state_failure_restores_legacy_hash_and_invocation_snapshot(self):
         import runtime_activation
         for mode in ("linked", "packaged"):
