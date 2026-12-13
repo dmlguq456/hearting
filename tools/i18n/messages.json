@@ -3674,6 +3674,10 @@
    "en": "[Intent] {intent}",
    "ko": "[의도] {intent}"
   },
+  "route.intent.more": {
+   "en": "; {count} more (all in the route and owner instructions)",
+   "ko": "; 외 {count}개(route·owner 지시문에 전부)"
+  },
   "route.intent.not_doing": {
    "en": "Not doing {items}",
    "ko": "안 할 것 {items}"
