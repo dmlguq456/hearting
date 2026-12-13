@@ -5622,7 +5622,7 @@ class CoupledReviewSelfDispositionTest(unittest.TestCase):
         self.f = self.fixtures.HistoricalReviewSelfDispositionTest()
         self.f.setUp(); self.addCleanup(self.f.doCleanups)
         self.f.historical_fixture(legacy=True, ship=True, provenance_blocked=self.provenance_blocked,
-                                  append_hash=self.provenance_blocked,historical_home=self.historical_home)
+                                  historical_home=self.historical_home)
         self.cr = self.fixtures.R
         self.d = self.fixtures.D
         self.jobs = self.f.jobs

@@ -2669,6 +2669,91 @@ class OwnerTerminalPlacementReplayTest(unittest.TestCase):
             self.assertEqual(artifact_producer.list_references(fixture.root, "spec"), [])
 
 
+class RootReportSealTerminalTest(unittest.TestCase):
+    """A report left directly under the cycle folder is adopted by the seal and completes to the end."""
+
+    def _owner(self, *, collision=False):
+        from dispatch_completion_join import exact_attempt_row
+        fixture = PRODUCER_FIXTURE.TerminalTransactionIntegrationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        route, route_file, jobs, owner, cycle, report, request = fixture._prepare_quick_root_report("claude")
+        cycle_dir = Path(cycle["cycle_dir"])
+        self.assertEqual(report, cycle_dir / "report.md")
+        if collision:
+            (cycle_dir / "artifacts" / "report.md").write_bytes(b"an earlier copy\n")
+        log = jobs.parent / "owner.jsonl"
+        text = f"artifact: {report}\nverdict: PASS\nblocker: none"
+        log.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                   "result": text}) + "\n")
+        jobs.write_text(jobs.read_text().replace(
+            "worker_type=owner", f"attempt_schema_version=2,worker_type=owner,log_file={log},workflow_completion=runtime-v1"))
+        fixture._closed_owner(jobs, owner)
+        meta = exact_attempt_row(jobs, owner).metadata
+        return fixture, route, route_file, jobs, owner, cycle_dir, report, request, meta
+
+    def test_a_root_report_with_pass_seals_and_the_completion_names_the_new_path(self):
+        fixture, route, route_file, jobs, owner, cycle_dir, report, request, meta = self._owner()
+        moved = cycle_dir / "artifacts" / "report.md"
+        body = report.read_bytes()
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs),
+                                          "AGENT_ARTIFACT_ROOT": str(fixture.root)}):
+            first = T.settle_owner_completion(jobs, "done", meta)
+            self.assertEqual(first.result, "completed", first)
+            self.assertFalse(report.exists())
+            self.assertEqual(moved.read_bytes(), body)
+            slot = T._commit_state_path(request).parent
+            envelope = json.loads((slot / "owner-envelope.json").read_text())
+            self.assertEqual(envelope["primary_path"], str(moved.resolve()))
+            self.assertIn(f"artifact: {moved.resolve()}", T.completed_owner_handoff(jobs, "done", meta))
+            summary = (slot / "completion-summary.md").read_text(encoding="utf-8")
+            self.assertIn(str(moved.resolve()), summary)
+            self.assertEqual(T.owner_completion_state(jobs, "done", meta).state, "complete")
+            record = artifact_producer.read_cycle_record(
+                fixture.root, json.loads((cycle_dir / ".cycle.json").read_text())["cycle_id"])
+            self.assertEqual([row["from"] for row in record["root_report_moves"]], ["report.md"])
+            # The gate still names the worker's own path; reading it follows the move.
+            row = ROUTE.terminal_gate_observation(route, jobs=jobs, exact_terminal=True)["one-shot"]
+            self.assertTrue(row["passed"], row)
+            self.assertEqual(row["evidence"], str(report))
+            self.assertEqual(row["evidence_digest"], ROUTE.evidence_digest(report))
+            self.assertEqual(ROUTE.evidence_digest(report), ROUTE.evidence_digest(moved))
+            # A retry after the seal delivers the same completion.
+            second = T.settle_owner_completion(jobs, "done", meta)
+            self.assertEqual(second.result, "completed", second)
+            self.assertEqual(json.loads((slot / "owner-envelope.json").read_text()), envelope)
+
+    def test_a_colliding_root_report_is_a_held_refusal_that_a_person_can_clear(self):
+        fixture, route, route_file, jobs, owner, cycle_dir, report, request, meta = self._owner(collision=True)
+        earlier = cycle_dir / "artifacts" / "report.md"
+        calls = []
+        real = artifact_producer.finalize_exact_cycle
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs),
+                                          "AGENT_ARTIFACT_ROOT": str(fixture.root)}), \
+                mock.patch.object(artifact_producer, "finalize_exact_cycle", side_effect=counted):
+            for _ in range(3):
+                if T.owner_completion_pending(jobs, "done", meta):
+                    T.settle_terminal_commit(request)
+            self.assertEqual(len(calls), 1, "the same refusal is held, not retried by every pass")
+            state = T.owner_completion_state(jobs, "done", meta)
+            self.assertEqual((state.state, state.reason), ("blocked", "producer-finalize-refused"))
+            refusal = T.inspect_owner_completion(jobs, "done", meta)["last_refusal"]
+            self.assertIn("root-report-target-exists:report.md", refusal["detail"])
+            self.assertIn("root-report-target-exists:artifacts/report.md", refusal["detail"])
+            self.assertEqual((report.read_bytes(), earlier.read_bytes()),
+                             (b"verified fixture report\n", b"an earlier copy\n"))
+            earlier.unlink()   # a person removes the overlapping copy
+            self.assertTrue(T.owner_completion_pending(jobs, "done", meta))
+            self.assertEqual(T.settle_terminal_commit(request).result, "completed")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(earlier.read_bytes(), b"verified fixture report\n")
+
+
 class CodeRouteSpecPublicationIntegrationTest(unittest.TestCase):
     def _fixture(self):
         fixture = PRODUCER_FIXTURE.TerminalTransactionIntegrationTest()

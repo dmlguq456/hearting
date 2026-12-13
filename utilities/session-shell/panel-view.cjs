@@ -272,10 +272,18 @@ const graphemes=s=>SEGMENTER&&JOINS.test(s)?Array.from(SEGMENTER.segment(s),x=>x
 // Spec rule 49 (d): the narrow-width judgment is one constant (native-display's NATIVE_MIN), so
 // the editor has no `threshold`; `side_min_columns` stays in `defaults` only so a saved policy
 // keeps its keys.
-const fields=['layout','position','side_width','narrow','auxiliary','bottom_rows','theme','shade','route_line','worker_box','rule_motion'];
-const names=['layout','position','width','narrow','auxiliary','height','theme','shade','route_line','worker_box','rule_motion'];
+const fields=['layout','position','side_width','narrow','auxiliary','bottom_rows','theme','shade','route_line','worker_box','rule_motion',
+  'allocation_strategy','allocation_window','allocation_gate','allocation_exponent','steward_interval','steward_max'];
+const names=['layout','position','width','narrow','auxiliary','height','theme','shade','route_line','worker_box','rule_motion',
+  'strategy','window','usage gate','headroom','steward check','supervisors'];
 const OPTIONS={layout:['side','bottom'],position:['right','left'],narrow:['bottom','compact'],auxiliary:['summary','detail'],
-  theme:['terminal','light','mono'],shade:['none','light','medium'],route_line:['time','model'],worker_box:['closed','open','none'],rule_motion:['rule','border','scanners','off']};
+  theme:['terminal','light','mono'],shade:['none','light','medium'],route_line:['time','model'],worker_box:['closed','open','none'],rule_motion:['rule','border','scanners','off'],
+  allocation_strategy:['capacity-aware','balanced','least-recent-attempts']};
+// Fleet's allocation/steward values as shipped (profiles/dispatch-defaults.yaml), shown
+// until the backend's fleet-settings read answers; the host replaces them with the
+// applied values Fleet MODELS reads. Ranges are dispatch-defaults' own.
+const fleetDefaults={allocation_strategy:'balanced',allocation_window:30,allocation_gate:85,
+  allocation_exponent:2,steward_interval:7200,steward_max:2};
 const APPEARANCE_KEYS=['position','theme','shade'];
 // The session's own state, as Fleet's session row judges and draws it
 // (render_cells `_LIVE_GLYPH`/`_state_key`): a working session spins.
@@ -356,10 +364,12 @@ function scanNext(tick,n){
   return t+1;
 }
 function change(value,key,step){
-  const options=OPTIONS;
-  if(options[key]){const list=options[key];return {...value,[key]:list[(list.indexOf(value[key])+step+list.length)%list.length]};}
-  const bounds={side_width:[32,80,1],bottom_rows:[8,20,1],side_min_columns:[80,1000,10]},[lo,hi,n]=bounds[key];
-  return {...value,[key]:Math.max(lo,Math.min(hi,value[key]+step*n))};
+  const options=OPTIONS,present=value[key]??fleetDefaults[key];
+  if(options[key]){const list=options[key];return {...value,[key]:list[(list.indexOf(present)+step+list.length)%list.length]};}
+  const bounds={side_width:[32,80,1],bottom_rows:[8,20,1],side_min_columns:[80,1000,10],
+    allocation_window:[3,300,1],allocation_gate:[0,100,1],allocation_exponent:[1,4,1],
+    steward_interval:[600,86400,600],steward_max:[1,8,1]},[lo,hi,n]=bounds[key];
+  return {...value,[key]:Math.max(lo,Math.min(hi,present+step*n))};
 }
 // 11-30: the route box's request zone shows this many requests at most (the rest fold to `+N`).
 const REQUEST_KEEP=3;
@@ -720,7 +730,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     add(line(t('settings_title','Hearting shell settings'),'loc_repo'));
     const start=Math.max(0,settings.index-Math.max(0,height-7));
     for(let i=start;i<fields.length&&content.length<height-4;i++){
-      const key=fields[i],value=settings.value[key],v=typeof value==='string'?t((APPEARANCE_KEYS.includes(key)?key+'_':'')+value,value):value;
+      const key=fields[i],value=settings.value[key]??fleetDefaults[key],v=typeof value==='string'?t((APPEARANCE_KEYS.includes(key)?key+'_':'')+value,value):value;
       // 11-27 (the eight marks): the setting this screen is on leads with `▶`, the place every list marks.
       const prefix=`${i===settings.index?'▶':' '} ${t(names[i],names[i])}  `,left=2+measure(prefix);
       hits.push({row:content.length+1,left,right:left+1,action:'setting:'+i+':down'});
@@ -3653,7 +3663,7 @@ function stageWordOf(shape){return /^staged/.test(shape)?'staged':/^(|unknown|fr
 function stageLeadOf(r){const word=stageWordOf(String((r&&r.shape)||''));return word==='staged'?'':word;}
 function stageLinedOf(r){const shape=String((r&&r.shape)||''),n=Array.isArray(r&&r.stages)?r.stages.length:0;
   return shape!=='framed'&&(/^staged/.test(shape)?n>0:n>1);}
-module.exports={render,tabs:TABS,keyRows,defaults,fields,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,veil,
+module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,veil,
   RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,PEAK:WAVE_PEAK,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
   BORDER:{LIT:BORDER_LIT,ARC:BORDER_ARC,LAP:BORDER_LAP,SHADES:BORDER_SHADES,BREATHE:BORDER_BREATHE,BREATHE_STEPS:BORDER_BREATHE_STEPS,BREATHE_STEPS_256:BORDER_BREATHE_STEPS_256}};
 module.exports.routesBody=routesBody;

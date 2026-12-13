@@ -3722,6 +3722,43 @@ def _watch_run(args, *, sleep=time.sleep, now=time.time):
             (run_dir / QUIET_RUN_MARKER).unlink()
 
 
+def _run_end_text(experiment, run_id, host, code, stop, provenance, route, final_observation):
+    """The run-end notice text from the shared catalog, in the declared language.
+
+    The English wording is byte-identical to the assembly it replaced, so an
+    older reader still parses it; new receipts are judged by their exit_code/host
+    fields in any language. A catalog that cannot be read leaves the legacy
+    assembly, never a field-naming fallback."""
+    observation = _compute_observation_summary(final_observation)
+    try:
+        import importlib.util
+        _path = Path(__file__).resolve().parent.parent / "tools" / "i18n" / "ui_text.py"
+        _spec = importlib.util.spec_from_file_location("hearting_ui_text_run_end", _path)
+        _module = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_module)
+        t = _module.translator()
+        parts = []
+        if experiment:
+            parts.append(t("compute-run.named", name=experiment["name"]))
+        parts.append(t("compute-run.ended", run_id=run_id, host=host, code=code))
+        if stop:
+            parts.append(t("compute-run.stopped", stop=stop))
+        if provenance.get("notify"):
+            parts.append(t("compute-run.started_by", attempt_id=provenance.get("attempt_id"),
+                           route_id=route.get("route_id")))
+        parts.append(observation)
+        parts.append(t("compute-run.read_with", run_id=run_id))
+        return "".join(parts)
+    except Exception:  # noqa: BLE001 -- the legacy wording still serves every reader
+        return ((f"{experiment['name']}: " if experiment else "")
+                + f"run {run_id} on {host} ended with exit {code}"
+                + (f" ({stop})" if stop else "")
+                + (f"; started by attempt {provenance.get('attempt_id')} in route {route.get('route_id')}"
+                   if provenance.get("notify") else "")
+                + observation
+                + f"; read it with: compute-hosts tail {run_id}")
+
+
 def _report_run_end(run_dir, code, last_observation, now):
     try:
         meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
@@ -3766,13 +3803,8 @@ def _report_run_end(run_dir, code, last_observation, now):
     # prefix (`_COMPUTE_RUN_NOTICE_RE`), so a named notice is recognized and folded like an unnamed one and
     # the folded summary carries the name.  An unnamed run's text is unchanged.
     experiment = _catalog_identity(_meta_artifact_root(meta), run_id, _meta_row_id(meta))
-    text = ((f"{experiment['name']}: " if experiment else "")
-            + f"run {run_id} on {meta.get('host', '-')} ended with exit {code}"
-            + (f" ({stop})" if stop else "")
-            + (f"; started by attempt {provenance.get('attempt_id')} in route {route.get('route_id')}"
-               if provenance.get("notify") else "")
-            + _compute_observation_summary(final_observation)
-            + f"; read it with: compute-hosts tail {run_id}")
+    text = _run_end_text(experiment, run_id, meta.get("host", "-"), code, stop,
+                         provenance, route, final_observation)
     here = str(Path(__file__).resolve().parent)
     if here not in sys.path:
         sys.path.insert(0, here)
@@ -3780,6 +3812,7 @@ def _report_run_end(run_dir, code, last_observation, now):
         import session_notice
         notify = session_notice.notify
         subject = "compute run, quiet" if quiet else "compute run"
+        host = meta.get("host") if isinstance(meta.get("host"), str) and meta.get("host") else None
         for target in notice_targets:
             if isinstance(target, dict):
                 harness, session_id = target.get("harness"), target.get("session_id")
@@ -3787,10 +3820,12 @@ def _report_run_end(run_dir, code, last_observation, now):
             else:
                 harness, session_id = target
                 lineage = None
+            # The end's code and host ride the receipt as fields, so the notice is judged by them
+            # and not by its words (`session_notice.RUN_FIELDS`).
             notify(harness, session_id,
                    key=f"compute-run:{run_id}:{harness}:{session_id}",
                    subject=subject, text=text, route_id=route.get("route_id") or "route-free",
-                   required_action="report-to-user", lineage=lineage)
+                   required_action="report-to-user", lineage=lineage, exit_code=code, host=host)
     except Exception:  # noqa: BLE001 -- the run and its exit code are already recorded
         return 0
     return 0

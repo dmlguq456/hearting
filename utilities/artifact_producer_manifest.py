@@ -112,6 +112,73 @@ def _is_cycle_root_support(rel: str) -> bool:
     return _payload_root(rel) == "_internal"
 
 
+# The report names a seal may adopt from the cycle root, by the existing name
+# rules (primary candidates and user documents), compared NFC case-folded.
+_ROOT_REPORT_NAMES = frozenset(
+    unicodedata.normalize("NFC", name).casefold()
+    for name in (*PRIMARY_CANDIDATES, *USER_DOCUMENT_NAMES))
+
+
+def _is_root_report_name(name: str) -> bool:
+    return unicodedata.normalize("NFC", name).casefold() in _ROOT_REPORT_NAMES
+
+
+def _root_report_candidates(directory: Path) -> List[str]:
+    """Direct-child report files of a cycle folder, by the report name rules.
+
+    Symbolic links and inclusion-rule residue stay where they are (the output
+    scan already leaves them out); any other root file is not adopted."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return []
+    return sorted(entry.name for entry in entries
+                  if _is_root_report_name(entry.name) and not _outside_inclusion_rule(entry.name)
+                  and not entry.is_symlink() and entry.is_file())
+
+
+def _fold_name(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _root_report_collisions(directory: Path, names: Sequence[str]) -> List[str]:
+    """Cycle-relative paths of the files that stop root reports from moving into `artifacts/`.
+
+    A target exists when `artifacts/` already holds that name in any case or
+    normalization (a case-insensitive filesystem would overwrite it), and two
+    root reports whose names fold to one would land on the same target. Both
+    sides of each overlap are named, so removing either copy changes the
+    refusal's evidence and the next close judges again."""
+    try:
+        existing = sorted(entry.name for entry in (Path(directory) / "artifacts").iterdir())
+    except OSError:
+        existing = []
+    by_folded: Dict[str, List[str]] = {}
+    for name in names:
+        by_folded.setdefault(_fold_name(name), []).append(name)
+    found: List[str] = []
+    for folded, roots in sorted(by_folded.items()):
+        clashes = [name for name in existing if _fold_name(name) == folded]
+        if clashes or len(roots) > 1:
+            found.extend(roots)
+            found.extend("artifacts/" + name for name in clashes)
+    return found
+
+
+def _root_report_move(record: Mapping[str, Any], relative: str) -> Optional[Dict[str, Any]]:
+    """The recorded seal-time move of a report that sat directly under the cycle folder."""
+    if "/" in relative:
+        return None
+    moves = record.get("root_report_moves")
+    for row in moves if isinstance(moves, list) else ():
+        if (isinstance(row, dict) and isinstance(row.get("from"), str)
+                and isinstance(row.get("to"), str) and "/" not in row["from"]
+                and row["to"] == "artifacts/" + row["from"]
+                and unicodedata.normalize("NFC", row["from"]) == unicodedata.normalize("NFC", relative)):
+            return row
+    return None
+
+
 def _payload_inner(rel: str) -> str:
     return rel[len("artifacts/"):] if rel.startswith("artifacts/") else rel
 
@@ -588,10 +655,7 @@ def resolve_placed_output(path: Path) -> Path:
     migrated = resolve_old_path(path)
     if migrated != path:
         return migrated
-    for output in path.parents:
-        if output.name != "artifacts":
-            continue
-        directory = output.parent
+    for output, directory in _cycle_outputs_of(path):
         binding = _read_json(directory / ".cycle.json") or {}
         if not isinstance(binding, dict):
             continue
@@ -605,11 +669,25 @@ def resolve_placed_output(path: Path) -> Path:
             if cycle_dir(root, record["campaign_id"], cid, record) != directory:
                 continue
             relative = path.relative_to(directory).as_posix()
-            placed = _placed_locator(relative, _output_placements(root, record))
+            if path.parent == directory:   # a report the seal moved from the cycle folder into `artifacts/`
+                move = _root_report_move(record, relative)
+                if move is None:
+                    continue
+                placed = move["to"]
+            else:
+                placed = _placed_locator(relative, _output_placements(root, record))
             candidate = directory / placed
             if candidate.resolve().is_relative_to(output.resolve()) and candidate.exists():
                 return candidate
     return path
+
+
+def _cycle_outputs_of(path: Path) -> List[Tuple[Path, Path]]:
+    """`(artifacts folder, cycle folder)` candidates a path may belong to: each `artifacts`
+    ancestor, then the path's own folder (a file the worker left directly under a cycle folder)."""
+    pairs = [(output, output.parent) for output in path.parents if output.name == "artifacts"]
+    pairs.append((path.parent / "artifacts", path.parent))
+    return pairs
 
 
 def placed_output_proof(path: Path, *, route_id: str, route_hash: str) -> Optional[Dict[str, str]]:
@@ -621,10 +699,7 @@ def placed_output_proof(path: Path, *, route_id: str, route_hash: str) -> Option
     origin = Path(path)
     if not origin.is_absolute() or os.path.lexists(origin):
         return None
-    for output in origin.parents:
-        if output.name != "artifacts":
-            continue
-        directory = output.parent
+    for output, directory in _cycle_outputs_of(origin):
         binding = _read_json(directory / ".cycle.json") or {}
         if not isinstance(binding, dict):
             continue
@@ -638,35 +713,51 @@ def placed_output_proof(path: Path, *, route_id: str, route_hash: str) -> Option
                     or record.get("campaign_id") != binding.get("campaign_id")
                     or cycle_dir(root, record["campaign_id"], cid, record) != directory):
                 continue
-            placement_path = producer_dir(root) / "bucket-placements" / f"{cid}.json"
-            manifest_path = producer_dir(root) / "open-manifests" / f"{cid}.json"
-            try:
-                placement_bytes = placement_path.read_bytes()
-                manifest_bytes = manifest_path.read_bytes()
-                manifest = json.loads(manifest_bytes)
-            except (OSError, ValueError):
-                continue
-            if not isinstance(manifest, dict):
-                continue
-            checkpoint = _read_json(checkpoint_state_path(root, cid)) or {}
-            if not isinstance(checkpoint, dict):
-                continue
-            if (checkpoint.get("manifest_id") != manifest.get("manifest_id")
-                    or checkpoint.get("manifest_revision_id") != manifest.get("manifest_revision_id")
-                    or checkpoint.get("route_id") != route_id):
-                continue
             relative = origin.relative_to(directory).as_posix()
-            try:
-                moves = _output_placements(root, record)
-            except (AttributeError, TypeError):
-                continue
-            applicable = [row for row in moves if relative == row["from"]
-                          or relative.startswith(row["from"] + "/")]
-            if len(applicable) != 1:
-                continue
-            placed = _placed_locator(relative, moves)
-            if placed == relative or not placed:
-                continue
+            if origin.parent == directory:
+                # A report the seal moved from the cycle folder into `artifacts/`: the move is
+                # in the cycle record, and the sealed manifest is what describes the file now.
+                move = _root_report_move(record, relative)
+                if move is None:
+                    continue
+                try:
+                    placement_bytes = json.dumps(move, sort_keys=True).encode("utf-8")
+                    manifest_bytes = (directory / "manifest.json").read_bytes()
+                    manifest = json.loads(manifest_bytes)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(manifest, dict):
+                    continue
+                placed = move["to"]
+            else:
+                placement_path = producer_dir(root) / "bucket-placements" / f"{cid}.json"
+                manifest_path = producer_dir(root) / "open-manifests" / f"{cid}.json"
+                try:
+                    placement_bytes = placement_path.read_bytes()
+                    manifest_bytes = manifest_path.read_bytes()
+                    manifest = json.loads(manifest_bytes)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(manifest, dict):
+                    continue
+                checkpoint = _read_json(checkpoint_state_path(root, cid)) or {}
+                if not isinstance(checkpoint, dict):
+                    continue
+                if (checkpoint.get("manifest_id") != manifest.get("manifest_id")
+                        or checkpoint.get("manifest_revision_id") != manifest.get("manifest_revision_id")
+                        or checkpoint.get("route_id") != route_id):
+                    continue
+                try:
+                    moves = _output_placements(root, record)
+                except (AttributeError, TypeError):
+                    continue
+                applicable = [row for row in moves if relative == row["from"]
+                              or relative.startswith(row["from"] + "/")]
+                if len(applicable) != 1:
+                    continue
+                placed = _placed_locator(relative, moves)
+                if placed == relative or not placed:
+                    continue
             target = directory / placed
             try:
                 canonical_output = output.resolve()
