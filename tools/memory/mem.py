@@ -2250,8 +2250,10 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     fence selects instruction-bearing records by purpose, not by content
     relevance. ``topics`` are exact capsule labels (``unit:<family/name>``,
     ``field:<name>``): records carrying one come first, unit labels before
-    field labels, then strength and update order; query groups fill what is
-    left. Any failure, or a lookup past three seconds, returns an empty string.
+    field labels; within one label rank, records the user stated directly
+    (``preference-origin:direct``) come before the rest, then strength and
+    update order; query groups fill what is left. Any failure, or a lookup
+    past three seconds, returns an empty string.
     """
     limit = max(1, min(int(limit), BOOTSTRAP_MAX_RESULTS))
     labels = [t.casefold() for t in _normalize_capsule_list(list(topics or []))]
@@ -2287,7 +2289,8 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
                 "SELECT r.id,r.tier,r.type,r.scope,r.body,t.topic "
                 "FROM record_topics t JOIN records r ON r.id=t.record_id "
                 f"WHERE t.topic IN ({marks}) {_BOOTSTRAP_FENCE_SQL}"
-                "ORDER BY r.strength DESC,r.updated DESC,r.id",
+                "ORDER BY CASE WHEN instr(r.tags,'\"preference-origin:direct\"')>0 "
+                "THEN 0 ELSE 1 END,r.strength DESC,r.updated DESC,r.id",
                 (*labels, project, today_s),
             ).fetchall():
                 rank = _BOOTSTRAP_LABEL_RANK.get(row[5].split(":", 1)[0], 2)
