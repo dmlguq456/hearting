@@ -405,6 +405,7 @@ git config core.hooksPath tools/git-hooks
 | 목적과 유지보수 원칙 | [AGENTS.md](AGENTS.md) |
 | 첫 작업, 자주 묻는 질문, 기여 | [QUICKSTART.ko.md](docs/QUICKSTART.ko.md), [FAQ.ko.md](docs/FAQ.ko.md), [CONTRIBUTING.md](CONTRIBUTING.md) |
 | 세션 패널: 키, 설정, 배치, 하네스별 세부 | [docs/session-panel.md](docs/session-panel.md)(영어) |
+| 처음 쓰는 순서대로 읽는 사용 설명서 | [MANUAL.ko.md](docs/MANUAL.ko.md) |
 | 전체 구조 한눈에 | [MANUAL.md](docs/MANUAL.md) |
 | 설치와 하네스별 투영 | [INSTALL_LAYOUT.md](docs/INSTALL_LAYOUT.md) |
 | 릴리스와 버전 | [RELEASE_POLICY.md](docs/RELEASE_POLICY.md) |
