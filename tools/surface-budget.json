@@ -1,93 +1,93 @@
 {
  "schema": 3,
  "measurement": "UTF-8 bytes per surface; directives = matches of /\\b(?:must|never|always|shall|do not|don't)\\b|(?<![가-힣])반드시(?![가-힣])|(?<![가-힣])금지(?=[한된됨되함]|(?![가-힣]))|해야(?:만)? 한다/ (case-insensitive) outside fenced code blocks and inline code spans",
- "sealed_at": "2026-12-13",
- "sealed_commit": "d93b359e3c36a8a38e327537dffd63febac4c1dd",
+ "sealed_at": "2026-09-10",
+ "sealed_commit": "e37d2304",
  "ceiling_bytes": 375000,
+ "ceiling_directives": 480,
  "headroom": {
   "bytes": 0.03,
   "directives": 0.03,
   "directives_min": 2
  },
- "ceiling_directives": 480,
- "total_bytes": 909318,
- "measured_total_bytes": 882828,
- "total_directives": 467,
- "measured_total_directives": 445,
+ "total_bytes": 374415,
+ "measured_total_bytes": 363505,
+ "total_directives": 468,
+ "measured_total_directives": 446,
  "surfaces": {
   "core/CORE.md": {
-   "bytes": 58053,
-   "directives": 28
+   "bytes": 26040,
+   "directives": 26
   },
   "core/WORKFLOW.md": {
-   "bytes": 139539,
-   "directives": 60
+   "bytes": 51575,
+   "directives": 58
   },
   "core/CONVENTIONS.md": {
-   "bytes": 109272,
-   "directives": 78
+   "bytes": 62148,
+   "directives": 75
   },
   "core/OPERATIONS.md": {
-   "bytes": 444485,
-   "directives": 151
+   "bytes": 113111,
+   "directives": 146
   },
   "core/HOOKS.md": {
-   "bytes": 43698,
-   "directives": 38
+   "bytes": 27184,
+   "directives": 37
   },
   "core/MEMORY.md": {
-   "bytes": 45805,
-   "directives": 36
+   "bytes": 33794,
+   "directives": 33
   },
   "adapters/claude/CLAUDE.md": {
-   "bytes": 10234,
-   "directives": 9
+   "bytes": 11311,
+   "directives": 28
   },
   "capabilities/autopilot-code/references/dev-pipeline.md": {
-   "bytes": 38195,
-   "directives": 41
+   "bytes": 33975,
+   "directives": 40
   },
   "capabilities/autopilot-code/references/owner-execution.md": {
-   "bytes": 20037,
-   "directives": 26
+   "bytes": 15277,
+   "directives": 25
   }
  },
  "measured": {
   "core/CORE.md": {
-   "bytes": 56362,
-   "directives": 26
+   "bytes": 25281,
+   "directives": 24
   },
   "core/WORKFLOW.md": {
-   "bytes": 135474,
-   "directives": 58
+   "bytes": 50072,
+   "directives": 56
   },
   "core/CONVENTIONS.md": {
-   "bytes": 106089,
-   "directives": 75
+   "bytes": 60337,
+   "directives": 72
   },
   "core/OPERATIONS.md": {
-   "bytes": 431538,
-   "directives": 146
+   "bytes": 109816,
+   "directives": 141
   },
   "core/HOOKS.md": {
-   "bytes": 42425,
-   "directives": 36
+   "bytes": 26392,
+   "directives": 35
   },
   "core/MEMORY.md": {
-   "bytes": 44470,
-   "directives": 34
+   "bytes": 32809,
+   "directives": 31
   },
   "adapters/claude/CLAUDE.md": {
-   "bytes": 9935,
-   "directives": 7
+   "bytes": 10981,
+   "directives": 26
   },
   "capabilities/autopilot-code/references/dev-pipeline.md": {
-   "bytes": 37082,
-   "directives": 39
+   "bytes": 32985,
+   "directives": 38
   },
   "capabilities/autopilot-code/references/owner-execution.md": {
-   "bytes": 19453,
-   "directives": 24
+   "bytes": 14832,
+   "directives": 23
   }
  },
  "history": [
@@ -126,115 +126,6 @@
      "field": "total_bytes",
      "from": 362789,
      "to": 363505
-    }
-   ]
-  },
-  {
-   "on": "2026-12-13",
-   "commit": "d93b359e3c36a8a38e327537dffd63febac4c1dd",
-   "reason": "mem browse row added to the MEMORY.md command table",
-   "raised": [
-    {
-     "surface": "core/CORE.md",
-     "field": "bytes",
-     "from": 25281,
-     "to": 56362
-    },
-    {
-     "surface": "core/CORE.md",
-     "field": "directives",
-     "from": 24,
-     "to": 26
-    },
-    {
-     "surface": "core/WORKFLOW.md",
-     "field": "bytes",
-     "from": 50072,
-     "to": 135474
-    },
-    {
-     "surface": "core/WORKFLOW.md",
-     "field": "directives",
-     "from": 56,
-     "to": 58
-    },
-    {
-     "surface": "core/CONVENTIONS.md",
-     "field": "bytes",
-     "from": 60337,
-     "to": 106089
-    },
-    {
-     "surface": "core/CONVENTIONS.md",
-     "field": "directives",
-     "from": 72,
-     "to": 75
-    },
-    {
-     "surface": "core/OPERATIONS.md",
-     "field": "bytes",
-     "from": 109816,
-     "to": 431538
-    },
-    {
-     "surface": "core/OPERATIONS.md",
-     "field": "directives",
-     "from": 141,
-     "to": 146
-    },
-    {
-     "surface": "core/HOOKS.md",
-     "field": "bytes",
-     "from": 26392,
-     "to": 42425
-    },
-    {
-     "surface": "core/HOOKS.md",
-     "field": "directives",
-     "from": 35,
-     "to": 36
-    },
-    {
-     "surface": "core/MEMORY.md",
-     "field": "bytes",
-     "from": 32809,
-     "to": 44470
-    },
-    {
-     "surface": "core/MEMORY.md",
-     "field": "directives",
-     "from": 31,
-     "to": 34
-    },
-    {
-     "surface": "capabilities/autopilot-code/references/dev-pipeline.md",
-     "field": "bytes",
-     "from": 32985,
-     "to": 37082
-    },
-    {
-     "surface": "capabilities/autopilot-code/references/dev-pipeline.md",
-     "field": "directives",
-     "from": 38,
-     "to": 39
-    },
-    {
-     "surface": "capabilities/autopilot-code/references/owner-execution.md",
-     "field": "bytes",
-     "from": 14832,
-     "to": 19453
-    },
-    {
-     "surface": "capabilities/autopilot-code/references/owner-execution.md",
-     "field": "directives",
-     "from": 23,
-     "to": 24
-    },
-    {
-     "surface": "*",
-     "field": "total_bytes",
-     "from": 363505,
-     "to": 882828
     }
    ]
   }
