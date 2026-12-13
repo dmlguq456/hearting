@@ -1355,6 +1355,7 @@ def _run_backfill(root: Path, refs: List[str], apply: bool, as_json: bool) -> in
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         description='Migrate shared-spec revisions from full copies (schema v1) to '
                     'delta storage (schema v2, stored_in). Default is a read-only dry-run.')
     parser.add_argument('--root', required=True,
