@@ -1134,12 +1134,15 @@ def _claude_suggestion(cells):
     return all(cell[1] or not cell[0].strip() for cell in rest[1:])
 
 
-def _draft_state(harness, lines, *, first_input=False):
+def _draft_state(harness, lines, *, first_input=False, touched=False):
     """`empty` | `nonempty` | `unknown` for the input box of one harness's visible screen.
 
     Only a layout read for that harness decides `empty`; a box that cannot be located, or text
     below the marker that could be a second draft line, a popup or a footer, is `unknown` --
-    never `empty` (clearing over a draft destroys it)."""
+    never `empty` (clearing over a draft destroys it). `touched` (the host saw
+    keys typed after the last submitted turn, designer A 2026-12-14) demotes the
+    two layout-guess empties -- Claude's closing rule line and Codex's arrow-only
+    box -- to `unknown`: a draft row can look exactly like either."""
     if harness == "claude":
         idx = next((i for i in range(len(lines) - 1, -1, -1)
                     if _marker_remainder(lines[i], "\u276f") is not None), None)
@@ -1150,7 +1153,8 @@ def _draft_state(harness, lines, *, first_input=False):
             return "nonempty"
         for cells in lines[idx + 1:]:
             if _RULE_LINE.match(_plain(cells)):
-                return "empty"          # the faint remainder, if any, is Claude's own suggestion
+                # the faint remainder, if any, is Claude's own suggestion
+                return "unknown" if touched else "empty"
             if _plain(cells).strip():
                 return "nonempty"       # a second draft line before the box closes
         return "unknown"
@@ -1167,7 +1171,9 @@ def _draft_state(harness, lines, *, first_input=False):
         if first_input and (not body or idx + 1 == len(lines)):
             return "unknown"
         below = lines[idx + 1] if idx + 1 < len(lines) else []
-        return "empty" if not _plain(below).strip() else "unknown"
+        if not _plain(below).strip():
+            return "unknown" if touched else "empty"
+        return "unknown"
     if harness == "opencode":
         block, end = [], None
         for i in range(len(lines) - 1, -1, -1):
@@ -1199,12 +1205,12 @@ def _opencode_left_text(body):
     return re.split(r" {6,}", rest, maxsplit=1)[0].strip()
 
 
-def _screen_ready(harness, lines, *, first_input=False):
+def _screen_ready(harness, lines, *, first_input=False, touched=False):
     """None when the visible screen shows no selection/permission form and an empty input box,
     else the reason (`form-open`, `draft`, `draft-unknown`)."""
     if _blocking_screen(harness, lines):
         return "form-open"
-    draft = _draft_state(harness, lines, first_input=first_input)
+    draft = _draft_state(harness, lines, first_input=first_input, touched=touched)
     if draft == "nonempty":
         return "draft"
     if draft != "empty":

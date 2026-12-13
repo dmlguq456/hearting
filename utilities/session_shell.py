@@ -2804,7 +2804,8 @@ def _input_readiness(binding, request):
     lines, why = screen_lines(request.get("screen"))
     if lines is None:
         return {"ok": False, "reason": why}
-    reason = _screen_ready(binding["harness"], lines)
+    reason = _screen_ready(binding["harness"], lines,
+                           touched=request.get("composerTouched") is True)
     idle = request.get("state") == "idle"
     if binding["harness"] == "claude":
         from fleet import session_registry
