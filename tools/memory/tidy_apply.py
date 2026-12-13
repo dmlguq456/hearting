@@ -594,11 +594,20 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
     if not BATCH_RE.match(batch_id):
         raise ApplyError(f"invalid batch_id: {batch_id!r}")
     directory = st.ensure_dir(run_dir(batch_id))
+    prior_journal = Journal.load(directory)
+    was_undone = prior_journal is not None and bool(prior_journal.doc.get("undone"))
     prior = st.read_json(directory / "result.json")
-    if isinstance(prior, dict) and prior.get("batch_id") == batch_id:
+    # A fully applied batch that was undone applies again under the same name:
+    # its records are out of use, so the fresh run is a real apply and its
+    # journal replaces the old one, so a second undo undoes this run. A batch
+    # that stopped halfway is still never replayed (a reinforce must not run
+    # twice); every other prior result keeps the already-applied return.
+    reapply = was_undone and not (isinstance(prior, dict) and prior.get("batch_id") == batch_id
+                                  and prior.get("status") not in (None, "applied"))
+    if isinstance(prior, dict) and prior.get("batch_id") == batch_id and not reapply:
         prior["already_applied"] = True
         return prior
-    interrupted = Journal.load(directory)
+    interrupted = None if reapply else prior_journal
     if interrupted is not None and interrupted.doc.get("ops"):
         result = {"schema_version": SCHEMA, "batch_id": batch_id, "status": "partial",
                   "failure": st._ui_translator()("tidy.apply.interrupted"), "added": [], "choice_added": [],
