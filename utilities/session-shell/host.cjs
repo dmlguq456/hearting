@@ -260,6 +260,11 @@ let keyRevision = -1, keyAt = performance.now();
 // Up, Down, Right and End are not among them: they can bring a past prompt or a suggestion into the
 // composer, so the native must paint once after them (a slow one repaints its old, empty screen first).
 let typed = 0;
+// True while every key since the last printable one is a delete key (Backspace,
+// Delete, Ctrl-U): the person erased the draft, so a layout read of the painted
+// screen may be believed again (designer A, 2026-12-14). A boolean over key
+// kinds, not a count: navigation keys leave it unchanged.
+let eraseStreak = false;
 // The frontier of the last mouse report the native read (a click's press or release: QUIET_KEY,
 // so `typed` does not move for it). A click can move OpenCode's focus to a dialog or its terminal
 // pane while the composer still reads empty, so its quiet settle below excludes a mouse report
@@ -2348,7 +2353,11 @@ async function refreshReadiness() {
     empty=false;lastHold=currentDelivery?'busy':!sid||relay?'unobserved':'unsettled';return '';}
   // A lifecycle event that arrives meanwhile is newer than this observation.
   const before=epoch,selected=selection,revision=screenRevision,observed=sequence,frontier=nativeEpoch;
-  const result=await source('readiness',{screen:screenSnapshot(),state});
+  const result=await source('readiness',{screen:screenSnapshot(),state,
+    // Designer A: keys typed after the last submitted turn, not ending in a
+    // delete-only streak, mean the box may hold a draft the layout read
+    // cannot tell from empty (a draft row that mimics the closing rule).
+    composerTouched:typed>Math.max(submitted,0)&&!eraseStreak});
   if(before!==epoch||selected!==selection||revision!==screenRevision||observed!==sequence||currentDelivery){empty=false;return 'moved';}
   empty=result.ok===true&&result.ready===true;
   lastHold=empty?'':HOLD_OF[result.reason]||'unobserved';
@@ -2378,14 +2387,15 @@ function observeInput(data) {
       // FocusIn/FocusOut report terminal focus, not a composer edit. Keep the
       // observation epoch above, including split reports; pasted bytes count.
       if(!paste&&(keyTail==='\x1b[I'||keyTail==='\x1b[O')){nativeEpoch-=keyTail.length;keyTail='';}
-      else if(keyTail==='\x1b[200~'){paste=true;keyTail='';}else if(keyTail==='\x1b[201~'){paste=false;keyTail='';typed=nativeEpoch;}
+      else if(keyTail==='\x1b[200~'){paste=true;keyTail='';}else if(keyTail==='\x1b[201~'){paste=false;keyTail='';typed=nativeEpoch;eraseStreak=false;}
+      else if(keyTail==='\x1b[3~'){eraseStreak=true;keyTail='';}
       // Escape then one letter that opens no CSI, SS3 or string (`[`, `O`, `]`, `P`, `_`) is a whole key (Alt+letter).
       else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;else if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;keyTail='';}
       else if(keyTail.length>(string?512:64)){typed=nativeEpoch;keyTail='';}
     }
     else if(c==='\x1b')keyTail=c;
-    else {typed=nativeEpoch;if(!paste&&(c==='\r'||c==='\n'))lastEnter=nativeEpoch;}
-    if(paste)typed=nativeEpoch;
+    else {typed=nativeEpoch;if(c==='\x7f'||c==='\x08'||c==='\x15')eraseStreak=true;else eraseStreak=false;if(!paste&&(c==='\r'||c==='\n'))lastEnter=nativeEpoch;}
+    if(paste){typed=nativeEpoch;eraseStreak=false;}
   }
   // A focus report alone is no key: it neither restarts the quiet time nor owes a repaint.
   if(nativeEpoch!==before||keyTail){keyRevision=screenRevision;keyAt=performance.now();}
