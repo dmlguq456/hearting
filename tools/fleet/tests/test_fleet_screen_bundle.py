@@ -604,11 +604,12 @@ class SameRepositoryRoleTest(unittest.TestCase):
                      mock.patch.object(steward, "read_markers", return_value=markers), \
                      mock.patch.object(herdr, "_clear_gpu_session_aliases", return_value=[]):
                     steward.enrich(rows)
-                    # 12-01: a watched exact session in another or an unknown repository shows too.
+                    # A watched exact session in a folder with no repository shows
+                    # too; one in another known repository stays communication.
                     self.assertEqual([t["session_id"] for t in parent.steward_targets],
-                                     ["foreign", "local", "unknown"])
+                                     ["local", "unknown"])
                     self.assertTrue(herdr_projection.is_steward(harness, "parent"))
-                    self.assertEqual(remote.steward_parents[0]["session_id"], "parent")
+                    self.assertIsNone(remote.steward_parents)
                     self.assertEqual(local.steward_parents[0]["session_id"], "parent")
                     entries.pop("local")
                     for entry in entries.values():  # a claim there that is no start/watch stays communication

@@ -328,7 +328,8 @@ def _complete_started_targets(harness: str, session_id: str, rows) -> int:
 
 def _role_flagged(harness: str, session_id: str) -> bool:
     """The Fleet steward flag (`role_flag`): explicit self role or a shown target (same
-    repository, or a launched/watched exact session elsewhere). Other evidence is communication."""
+    repository, or a launched/watched exact session in a folder with no repository).
+    Other evidence is communication."""
     collector = _collector()
     function = getattr(collector, "role_flag", None)
     if function is None:

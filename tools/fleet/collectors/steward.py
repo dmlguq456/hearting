@@ -15,8 +15,9 @@ entries only. Nothing here writes, and a missing or unreadable marker root (or a
 unavailable ledger module) leaves every session's default (`steward=False`).
 An explicit self-role entry keeps the flag without inventing a target. Target
 relations require metadata confirming the same repository, except that a
-known-repository holder's `start`/`watch` entry naming an exact session shows that
-session in another or an unknown repository; the per-repository count reads
+known-repository holder's `start`/`watch` entry naming an exact session in a
+folder with no repository shows that session; a target in another known
+repository remains communication only. The per-repository count reads
 same-repository targets only.
 """
 import os
@@ -722,8 +723,9 @@ def _role_winners(markers, rows, evidence, relations=(), table=None, *, foreign=
     on a target the screen can draw: ``{target: [(instant, steward, its marker or holder key, ts)]}`` (a panel takeover's).
 
     ``foreign`` (the display reads, never the count) also shows a known-repository
-    holder's exact-SID ``start``/``watch`` target in another or an unknown repository,
-    but only where the same-repository decision placed neither endpoint."""
+    holder's exact-SID ``start``/``watch`` target in a folder with no repository,
+    but only where the same-repository decision placed neither endpoint. A target
+    in another known repository remains communication, never supervision."""
     from .peer_messages import _parse_ts
     by_key, by_name, repos = {}, {}, {}
     for row in rows:
@@ -753,8 +755,11 @@ def _role_winners(markers, rows, evidence, relations=(), table=None, *, foreign=
             return
         if child[1] == parent[1]:
             resolved.append((parent[0], child[0], target, parent_key))
-        elif foreign and sid and target.get("source") in ("start", "watch"):
-            # A launched or watched exact session, whatever its repository.
+        elif (foreign and sid and target.get("source") in ("start", "watch")
+              and {repos[id(row)] for row in candidates} == {None}):
+            # A launched or watched exact session in a folder with no
+            # repository. A known-repository target never crosses; candidates
+            # disagreeing about the repository do not cross either.
             crossing.append((parent[0], child[0], target, parent_key))
     try:
         import sys

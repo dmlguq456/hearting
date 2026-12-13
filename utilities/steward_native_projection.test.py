@@ -61,9 +61,10 @@ class NativeStewardProjectionTest(unittest.TestCase):
     def targets(self, actor='actor'):
         return [r['session_id'] for r in steward.role_targets('codex',actor)]
 
-    # 12-01: the same-repository target leads; the watched sessions of another or an
-    # unknown repository follow it, so the order shows which repository the actor has.
-    ALL = ['target','foreign','unknown']
+    # The same-repository target leads; the watched session in a folder with no
+    # repository follows it. A session in another known repository stays
+    # communication and never appears here.
+    ALL = ['target','unknown']
 
     def test_actor_absent_from_snapshot_uses_its_own_native_repository(self):
         self.assertEqual(self.targets(),self.ALL)
@@ -81,7 +82,7 @@ class NativeStewardProjectionTest(unittest.TestCase):
 
     def test_authoritative_snapshot_repository_overrides_historical_native_metadata(self):
         self.rows.append(SimpleNamespace(harness='codex',session_id='actor',cwd=self.repos[1]))
-        self.assertEqual(self.targets(),['foreign','target','unknown'])
+        self.assertEqual(self.targets(),['foreign','unknown'])
 
     def test_current_actor_row_wins_over_historical_alias_metadata(self):
         self.rows.append(SimpleNamespace(harness='codex',session_id='actor',cwd=self.repos[0]))
@@ -110,9 +111,8 @@ class NativeStewardProjectionTest(unittest.TestCase):
              mock.patch('session_notice.notify',return_value={'state':'pending'}) as notify:
             seen=check._observe_role('codex','actor')
             self.assertEqual([r['session_id'] for r in seen['targets']],self.ALL)
-            self.assertEqual(seen['targets'][2]['liveness'], 'live')
-            self.assertTrue(seen['targets'][2]['unresolved'])
-            self.assertNotIn('unresolved', seen['targets'][1])  # watched elsewhere: resolved (12-01)
+            self.assertEqual(seen['targets'][1]['liveness'], 'live')
+            self.assertTrue(seen['targets'][1]['unresolved'])  # no repository row for it: shown in PEERS, still unresolved here
             self.assertEqual(check._classify(seen),'run-steward-check')
             check.register('codex','actor',store=store,ensure_runner=False)
             duty=store.get(check.duty_id('codex','actor'))

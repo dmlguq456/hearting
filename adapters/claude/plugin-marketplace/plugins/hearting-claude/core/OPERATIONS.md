@@ -3073,8 +3073,10 @@ roles even when that makes the count exceed the limit. `repo_supervision` owns t
 Fleet and the shell. A limited grant names only the counted holders, all open, and shows
 each holder's liveness, reason and role marker activity; turning supervision off in one
 of their panels, or `steward off` in that session, frees a place. Watch/start work still proceeds.
-Repository identity uses the git common directory; a foreign target a holder started or
-watched by exact session id is shown but is neither counted nor limited.
+Repository identity uses the git common directory; a target in a folder with no
+repository that a holder started or watched by exact session id is shown but is
+neither counted nor limited, while a target in another known repository remains
+communication.
 
 Natural session exit preserves the marker and role generation for resume. Claude's
 SessionEnd and OpenCode's session.deleted write a short end receipt into that existing

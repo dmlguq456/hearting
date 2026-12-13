@@ -230,8 +230,9 @@ def _entry(sid, source, ts, *, harness="claude", name=None):
 
 
 class LaunchedOrWatchedElsewhereTest(_RepoFixture, unittest.TestCase):
-    """A steward's own start/watch shows its exact session in a plain folder or another
-    repository (user 12-01); same-repository placement and the count stay as they were."""
+    """A steward's own start/watch shows its exact session in a plain folder (no
+    repository); another known repository stays communication. Same-repository
+    placement and the count stay as they were."""
 
     def setUp(self):
         super().setUp()
@@ -263,11 +264,13 @@ class LaunchedOrWatchedElsewhereTest(_RepoFixture, unittest.TestCase):
         self.assertEqual([t["session_id"] for t in steward.role_targets(
             "claude", "boss", markers=markers, sessions=[boss, child], _relations=[])], ["child"])
 
-    def test_a_session_watched_in_another_repository_shows_under_its_steward(self):
+    def test_a_session_watched_in_another_repository_is_communication(self):
+        # A target in another known repository stays communication, never a
+        # role: only a folder with no repository fills an empty target.
         boss, child = self.row("boss", self.primary), self.row("child", self.other)
         self.enrich([boss, child], {"boss": [_entry("child", "watch", "1")]})
-        self.assertTrue(boss.steward)
-        self.assertEqual((self.shown(boss), self.shown(child)), ((["child"], []), ([], ["boss"])))
+        self.assertFalse(boss.steward)
+        self.assertEqual((self.shown(boss), self.shown(child)), (([], []), ([], [])))
 
     def test_same_repository_steward_and_target_keep_their_places(self):
         # `near` started `t` and `s` in its repository; a newer watch of `t` from another
