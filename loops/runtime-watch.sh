@@ -86,6 +86,10 @@ local_probe() {
   printf 'agent_home=%s\n' "$AGENT_HOME"
   if command -v codex >/dev/null 2>&1; then
     printf 'codex_cli=%s\n' "$(codex --version 2>/dev/null | head -1 || true)"
+    if command -v python3 >/dev/null 2>&1; then
+      watch_root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+      python3 "$watch_root/adapters/codex/bin/app-server-health.py"
+    fi
   else
     printf 'codex_cli=unavailable\n'
   fi

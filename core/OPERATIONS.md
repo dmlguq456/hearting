@@ -332,6 +332,11 @@ checkout stays a different path (`route_authority.granted_permissions`). Route c
 and currentness policy. This compile-time exception changes neither lifecycle
 fence and cannot hide session-root drift.
 
+Runtime health checks report installed and running versions independently
+and surface missing native updaters when the adapter can observe them. An
+existing host schedule can run the local probe. The native runtime owns
+package updates and server restarts.
+
 ### §5.10. Work Isolation and Parallel Dispatch
 
 A same start after a settled blocking review of unchanged bound input returns the existing verdict and correction guidance without launching a new round; changed input uses the existing revision and closure-check rules. A settled `BLOCKED` execute handoff is not continued from its wording; the same start prints the next step (raise to the parent, or rerun with `--prompt-file <file>`) within the existing budget, preserving partial work and original results. Identity, quiescence, and transport-retry protections remain in force.

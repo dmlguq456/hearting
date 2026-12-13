@@ -34,6 +34,16 @@ Probe command:
 bash loops/runtime-watch.sh --probe
 ```
 
+On a Codex host, the local section compares the CLI, managed app-server
+package, and running server versions. On Linux it also checks whether the
+native updater is present for a production-channel installation. The
+host scheduler can run the same read-only check independently of the
+official-source fetches.
+
+```bash
+python3 adapters/codex/bin/app-server-health.py
+```
+
 Manual report command:
 
 ```bash
