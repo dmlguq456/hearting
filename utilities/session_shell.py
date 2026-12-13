@@ -159,7 +159,9 @@ _FLEET_DISPATCH_KEYS = {"allocation_strategy": ("allocation", "strategy"),
 
 
 def _fleet_settings_module():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/install"))
+    install = str(Path(__file__).resolve().parents[1] / "tools/install")
+    if install not in sys.path:
+        sys.path.insert(0, install)
     import dispatch_settings
     return dispatch_settings
 
@@ -200,6 +202,11 @@ def fleet_settings_apply(updates, environ=None):
             raise ValueError("invalid fleet settings")
         by_section[section][dispatch_key] = value
     path = settings.config_path(environ)
+    # Validate both sections' candidates before writing either: a file with no
+    # steward block must fail here, not after allocation already landed.
+    for section, section_updates in by_section.items():
+        if section_updates:
+            settings.set_allocation(section_updates, config=path, section=section, dry_run=True)
     for section, section_updates in by_section.items():
         if section_updates:
             settings.set_allocation(section_updates, config=path, section=section)
@@ -2841,7 +2848,10 @@ def _backend_operation(request: dict) -> dict:
                 if request.get("action") == "write":
                     return {"ok": True, "fleet": fleet_settings_apply(request.get("settings"))}
                 return {"ok": True, "fleet": fleet_settings_values()}
-            except (OSError, ValueError, TypeError, RuntimeError):
+            except Exception:
+                # DefaultsConfigError (a malformed user policy) is a plain Exception
+                # subclass in dispatch-defaults; it must land here as unavailable,
+                # not escape to the backend loop's generic catch.
                 return {"ok": False, "reason": "fleet-settings-unavailable"}
         try:
             return {"ok": True, "settings": save_display_policy(request.get("settings"))}

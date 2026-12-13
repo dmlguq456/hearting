@@ -82,7 +82,17 @@ check('display failure still holds native bytes even with stale shell focus',()=
  const f=fixture('fixture-peer-ref');f.context.mouse(0,130,1,false);f.context.block.enter();f.context.relay=true;
  f.context.bytes(Buffer.from('raw-draft'));assert.equal(Buffer.concat(f.held).toString(),'raw-draft');assert.equal(f.saved.filter(s=>s.op==='settings-input').length,0);
 });
-console.log(JSON.stringify({checks:7,assertionFailures:failures}));
+check('dragging the panel boundary with settings open keeps the Fleet values',()=>{
+ const f=fixture('fixture-peer-ref');f.context.mouse(0,130,1,false);assert(f.context.settings);
+ f.context.settings.value.allocation_gate=70;
+ assert.equal(f.context.mouse(0,94,1,false),true);
+ f.context.mouse(0,120,1,false);
+ assert.equal(f.context.settings.value.allocation_gate,70);
+ assert.equal(f.context.settings.value.side_width,32);
+ assert.equal(f.context.displayConfiguration.side_width,32);
+ assert.equal(f.context.displayConfiguration.allocation_gate,undefined);
+});
+console.log(JSON.stringify({checks:8,assertionFailures:failures}));
 process.exitCode=failures?1:0;
 """
         result = subprocess.run(["node", "-e", script, str(ROOT)], capture_output=True, text=True, timeout=10)
@@ -1617,6 +1627,17 @@ assert(r.rows.flat().map(p=>p.text).join('').includes('route line'));assert(r.hi
                 shell.fleet_settings_apply({"allocation_window": 9999}, env)
             with self.assertRaises(ValueError):
                 shell.fleet_settings_apply({"theme": "light"}, env)
+            # A policy file with no steward block, changed in both sections at
+            # once, fails before either section is written: the file stays put.
+            lines = config.read_text().splitlines(keepends=True)
+            start = next(i for i, line in enumerate(lines) if line.startswith("steward:"))
+            end = next(i for i in range(start + 1, len(lines))
+                       if lines[i] and not lines[i][0].isspace() and not lines[i].startswith("#"))
+            config.write_text("".join(lines[:start] + lines[end:]))
+            untouched = config.read_text()
+            with self.assertRaises(RuntimeError):
+                shell.fleet_settings_apply({"allocation_window": 43, "steward_interval": 3600}, env)
+            self.assertEqual(config.read_text(), untouched)
         script = r'''
 const assert=require('node:assert/strict'),v=require(process.argv[1]);
 const measure=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);

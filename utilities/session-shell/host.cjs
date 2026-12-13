@@ -2490,7 +2490,9 @@ function panelMouse(code,x,y,release){
   if(fleetView||paste||relay)return false;
   const g=geometry(),local=x-1-g.panelColumn,row=y-1-panelRow();
   if(dragging){
-    if(!release){displayConfiguration={...displayConfiguration,side_width:Math.max(32,Math.min(80,g.left?x:cols-x+1))};if(settings)settings.value={...displayConfiguration};queueLayout();}
+    if(!release){displayConfiguration={...displayConfiguration,side_width:Math.max(32,Math.min(80,g.left?x:cols-x+1))};
+      if(settings){const fleet={};for(const key in panelView.fleetDefaults)if(settings.value[key]!==undefined)fleet[key]=settings.value[key];settings.value={...displayConfiguration,...fleet};}
+      queueLayout();}
     // A width set by hand is the person's choice to keep the panel open.
     else{dragging=false;foldByHand(false);schedule();source('display-settings',{settings:{...panelView.defaults,...displayConfiguration}}).then(r=>{if(!r.ok)openSettings();});}
     return true;
