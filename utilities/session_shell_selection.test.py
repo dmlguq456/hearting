@@ -362,6 +362,41 @@ const start=(sid,how,harness='claude',event='start')=>{c.harness=harness;return 
                                 text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_preselect_pane_reads_its_composer_like_a_selected_seat(self):
+        # A pane with no SID yet (selection pending) is read through the same
+        # readiness path: an empty composer reads empty, a draft does not, and
+        # no reading at all stays on the safe not-empty side.
+        script = r"""
+const fs=require('node:fs'),vm=require('node:vm'),a=require('node:assert/strict');
+const source=fs.readFileSync(process.argv[1],'utf8');
+const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(source.match(/^const MOUSE_KEY=.*/m)||[''])[0]+'\n'+source.slice(source.indexOf('async function refreshReadiness()'),source.indexOf('function observeReport(data)'));
+let reply={ok:true,ready:true},calls=0;
+const c={performance,harness:'opencode',sid:'',state:'idle',sequence:0,selection:0,epoch:0,screenRevision:0,
+ nativeEpoch:0,submitted:-1,lastEnter:-1,typed:0,moused:0,keyRevision:0,keyAt:0,keyTail:'',paste:false,relay:false,
+ currentDelivery:null,empty:false,lastHold:'',KEY_QUIET_MS:2000,HOLD_OF:{},screenSnapshot:()=>'',
+ queueDisplay:()=>{},queueProjection:()=>{},source:op=>{calls++;return Promise.resolve(op==='readiness'?reply:{});}};
+vm.createContext(c);vm.runInContext(input,c);
+(async()=>{
+ a.equal(c.sid,'');
+ await c.refreshReadiness();
+ a.equal(calls,1,'a preselect pane asks for a readiness reading');
+ a.equal(c.empty,true,'an empty preselect composer reads empty');
+ reply={ok:true,ready:false,reason:'draft'};
+ await c.refreshReadiness();
+ a.equal(c.empty,false,'a drafted preselect composer does not read empty');
+ reply={ok:false,reason:'unavailable'};
+ a.equal(await c.refreshReadiness(),'unavailable');
+ a.equal(c.empty,false,'no reading keeps the safe not-empty side');
+ c.observeInput(Buffer.from('x'));
+ await c.refreshReadiness();
+ a.equal(c.empty,false,'keys typed before any select are not settled empty');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        result = subprocess.run(['node', '-e', script, str(ROOT / 'utilities/session-shell/host.cjs')],
+                                text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class ShownStateOrderTests(unittest.TestCase):
     def test_event_orders_draw_the_natives_own_state(self):
         # Review RV-PR1560 R1-R3, R5: host.cjs's own shownState/noteTurn/readTurnRecord/
