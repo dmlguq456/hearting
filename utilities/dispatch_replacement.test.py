@@ -3035,15 +3035,19 @@ class ReplacementTest(unittest.TestCase):
                 for key in ('required_action', 'launch_reason', 'retry_when', 'detail'):
                     self.assertNotIn(key, result)
 
-    def test_a_frame_replacement_refused_admission_busy_stays_launch_pending(self):
-        # Only an owner has the existing start wait the automatic resume reads.
+    def test_a_frame_replacement_refused_admission_busy_joins_the_resume_later_wait(self):
+        # A frame/unit replacement met the same busy admission lock as an
+        # owner: it joins the existing resume-later wait the automatic
+        # resume arms, instead of the generic pending label nothing re-drives.
+        import capacity_auto_resume as CAP
         record = self.claim()
         closed = self._closed_before_start(record, self.jobs.read_text(), worker_type='frame')
         result = self._launch_refused(record, closed, ADMISSION_BUSY_REFUSAL)
-        self.assertEqual((result['state'], result['reason'], result['launcher_exit']),
-                         ('needs-attention', 'replacement-launch-pending', 73), result)
-        for key in ('required_action', 'launch_reason', 'retry_when', 'detail'):
-            self.assertNotIn(key, result)
+        self.assertEqual((result['state'], result['reason'], result['required_action'], result['launch_reason']),
+                         ('needs-attention', 'replacement-launch-not-started', 'resume-later', 'admission-busy'), result)
+        self.assertIn('did not start (admission-busy); nothing ran', result['next_step'])
+        self.assertIn('reason=admission-busy', result['launcher_diagnostic'])
+        self.assertEqual(CAP._pause(result, lambda: 0.0)[1], 'launch-not-started')
 
     def test_launched_owner_rows_are_never_unlaunched(self):
         base={**self.meta,'worker_type':'owner','note':'dead-producer-binding-failed',

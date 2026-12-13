@@ -79,7 +79,8 @@ LATER_SECONDS = 60
 MAX_FLOOR_DOUBLINGS = (MAX_SLEEP_SECONDS // LATER_SECONDS).bit_length()
 # The usage gate's own probe interval (dispatch_capacity_evidence.PROBE_INTERVAL).
 RECHECK_SECONDS = 600
-LATER_REASONS = ("owner-launch-not-admitted", "owner-launch-not-started", "replacement-process-live")
+LATER_REASONS = ("owner-launch-not-admitted", "owner-launch-not-started", "replacement-process-live",
+                 "replacement-launch-not-started")
 LAUNCH_CAPACITY_REASON = "launch-capacity-wait"
 UNIT_CAPACITY_PAUSE = "unit-capacity-wait"
 ANSWER_REASON = "answer-awaiting-parent"
