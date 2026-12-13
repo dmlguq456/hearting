@@ -129,8 +129,8 @@ class QuestionWriteChoiceTest(unittest.TestCase):
         out = self.node(r"""
   await scene('5-summary-is-sent',true,async create=>{
    for(const [keys,sent,summary,panel] of [[['가나'],['가나'],'▶ 가나','가나 (Synthetic…)'],[['down','down','가나'],['가나'],'▶ 가나','가나 (Synthetic…)'],
-     [['click-write','가나'],['가나'],'▶ 가나','가나 (Synthetic…)'],[['1','가나'],['v1','가나'],'▶ 1 · v1, 가나','Item 1 (Synthetic…), 가나 (Synthetic…)'],
-     [['down','가나'],['v3','가나'],'▶ 3 · v3, 가나','Item 3 (Synthetic…), 가나 (Synthetic…)']]){const x=setup(create,{},true),tag=JSON.stringify(keys);
+     [['click-write','가나'],['가나'],'▶ 가나','가나 (Synthetic…)'],[['1','가나'],['v1','가나'],'▶ 1 · v1, 가나','Item 1, 가나 (Synthetic…)'],
+     [['down','가나'],['v3','가나'],'▶ 3 · v3, 가나','Item 3, 가나 (Synthetic…)']]){const x=setup(create,{},true),tag=JSON.stringify(keys);
     for(const k of keys)step(x,k);x.b.input(Buffer.from('\r'));
     // While the send waits for its receipt the question box shows the answer's summary row.
     const shown=rows(x.b).map(r=>r.map(p=>p.text).join('')).filter(t=>t.startsWith('▶ ')&&!t.startsWith('▶ ◑'));
