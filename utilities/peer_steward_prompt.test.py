@@ -2894,6 +2894,72 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
     def test_changed_shell_attachment_cannot_claim_or_prepare_a_notice(self):
         self._native_address_notice("claude", changed=True)
 
+    def _backdate(self, store, duty, days=8):
+        path = store._record_path(duty["id"])
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["accepted_at"] = time.time() - days * 86400
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return store.get(duty["id"])
+
+    def test_week_old_run_notice_ends_only_on_fresh_absence(self):
+        import dispatch_pending_delivery as pending_delivery
+        notice = self._notice("claude")
+        store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
+        duty, = store.list(kinds={"run-notice"})
+        duty = self._backdate(store, duty)
+        jobs_before = self.jobs_path.read_bytes()
+        with mock.patch.object(peer_steward, "_current_shell_binding",
+                               return_value=(None, "attachment-missing")), \
+             mock.patch.object(peer_address, "presence", return_value="unknown"):
+            peer_steward._resume_session_notice_obligations([duty], store)
+        self.assertNotEqual(store.get(duty["id"])["state"], "cancelled")
+        with mock.patch.object(peer_steward, "_current_shell_binding",
+                               return_value=(None, "attachment-missing")), \
+             mock.patch.object(peer_address, "presence", return_value="absent"):
+            peer_steward._resume_session_notice_obligations([store.get(duty["id"])], store)
+        settled = store.get(duty["id"])
+        self.assertEqual((settled["state"], settled["observation"]["reason"]),
+                         ("cancelled", "recipient-gone-stale"))
+        self.assertEqual(self.jobs_path.read_bytes(), jobs_before)
+        self.assertEqual(pending_delivery.read(self.tmp_root, self.sid,
+                                               notice["delivery_id"])["state"], "pending")
+
+    def test_week_old_registered_duty_ends_only_on_fresh_absence(self):
+        import dispatch_pending_delivery as pending
+        jobs = self.jobs_path
+        sid, attempt, did = "sid-reg-child", "att-reg-stale", "delivery-reg-stale"
+        receipt = dict(schema_version=2, state="delivered", job_registry=str(jobs),
+            parent_attempt_id="att-reg-parent",
+            children=[dict(attempt_id=attempt, status="done", readiness="ready",
+                           reason="terminal", required_action="advance-completed")])
+        stored = pending.create(jobs.parent, recipient_kind="claude-parent-runtime",
+            recipient_key=sid, delivery_id=did, session_generation="",
+            session_generation_supported="0", attempt_ids=[attempt],
+            parent_attempt_id="att-reg-parent", route_id="rt-reg", route_node="execute",
+            receipt=receipt, receipt_digest=pending._canonical_receipt_digest(receipt),
+            row_revisions={attempt: "rev-reg"})
+        _register_completion_fixture(jobs, attempt, dict(parent_sid=sid,
+            parent_harness="claude", parent_completion_delivery="claude-parent-runtime",
+            delivery_intent="1", delivery_id=did,
+            delivery_receipt_digest=stored["receipt_digest"],
+            delivery_row_revision="rev-reg", route_id="rt-reg", route_node="execute"))
+        store = peer_steward.peer_obligations.ObligationStore(jobs.parent)
+        duty = store.create("registered-batch-" + "b" * 32, "registered-batch",
+            dict(jobs=str(jobs), attempt_id=attempt, session_id=sid, harness="claude",
+                 server="default"), dict(carrier="claude-parent-runtime"))
+        duty = self._backdate(store, duty)
+        jobs_before = jobs.read_bytes()
+        with mock.patch.object(peer_address, "presence", return_value="unknown"):
+            peer_steward._resume_registered_obligation(duty, store)
+        self.assertNotEqual(store.get(duty["id"])["state"], "cancelled")
+        with mock.patch.object(peer_address, "presence", return_value="absent"):
+            peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
+        settled = store.get(duty["id"])
+        self.assertEqual((settled["state"], settled["observation"]["reason"]),
+                         ("cancelled", "recipient-gone-stale"))
+        self.assertEqual(jobs.read_bytes(), jobs_before)
+        self.assertEqual(pending.read(jobs.parent, sid, did)["state"], "pending")
+
     def _shell_host(self, harness, target_sid, *, target_state="idle", receive=None, sends=None):
         """Patches for one shell-attached recipient whose host injects into idle, empty input.
 
@@ -4489,6 +4555,8 @@ class SidlessObligationProcessBindingTest(_TmpRootMixin, unittest.TestCase):
         path.write_text(json.dumps(record), encoding="utf-8")
         duty = store.get(duty["id"])
         with self._no_window(), \
+             mock.patch.object(peer_address, "resolve",
+                               return_value=(None, "target-pane-unresolved")), \
              mock.patch.object(peer_steward, "_ensure_sender_delay_notice") as notice:
             peer_steward._resume_message_obligation(duty, store)
         result = store.get(duty["id"])
@@ -4618,12 +4686,14 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
         return store.get(duty["id"])
 
     def test_week_unseen_unknown_lifetime_cancels_without_sender_notice(self):
+        import peer_address
         import peer_steward_native
         store, duty, row, _recipient = self._ordinary_message_duty("stale-unseen-recipient")
         duty = self._backdate_duty(store, duty)
         with mock.patch.object(peer_steward, "_current_shell_binding", return_value=(None, "attachment-missing")), \
              mock.patch.object(peer_steward, "native_lifetime", return_value="unknown"), \
              mock.patch.object(peer_steward_native, "native_lifetime", return_value="unknown"), \
+             mock.patch.object(peer_address, "presence", return_value="absent"), \
              mock.patch.object(peer_steward, "_ensure_sender_delay_notice") as sender_notice:
             peer_steward._resume_message_obligation(duty, store)
         settled = store.get(duty["id"])
@@ -4633,6 +4703,21 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
         # No new duty is minted for the sender: nothing piles up at a gone window.
         sender_notice.assert_not_called()
         self.assertIsNone(store.get("delay-" + row["ref"]))
+        self.assertEqual(peer_steward.peer_message._read_pending(row["ref"])["state"], "pending")
+
+    def test_week_unseen_unconfirmed_absence_keeps_pending_message(self):
+        # 8 days old + lifetime unknown + presence unknown (a census gap right
+        # after a reboot): not a proven absence, so nothing ends.
+        import peer_address
+        import peer_steward_native
+        store, duty, row, _recipient = self._ordinary_message_duty("stale-unknown-recipient")
+        duty = self._backdate_duty(store, duty)
+        with mock.patch.object(peer_steward, "_current_shell_binding", return_value=(None, "attachment-missing")), \
+             mock.patch.object(peer_steward, "native_lifetime", return_value="unknown"), \
+             mock.patch.object(peer_steward_native, "native_lifetime", return_value="unknown"), \
+             mock.patch.object(peer_address, "presence", return_value="unknown"):
+            peer_steward._resume_message_obligation(duty, store)
+        self.assertNotEqual(store.get(duty["id"])["state"], "cancelled")
         self.assertEqual(peer_steward.peer_message._read_pending(row["ref"])["state"], "pending")
 
     def test_unknown_native_recipient_lifetime_keeps_pending_message(self):

@@ -47,6 +47,9 @@ _RUNNER_CONTROL_SCHEMA = 1
 _SAFE_ID = re.compile(r"[A-Za-z0-9._-]{1,160}\Z")
 _MAX_RECORD_BYTES = 128 * 1024
 _PENDING_STATES = frozenset({"pending", "unknown", "delivery-pending", "cleanup-pending"})
+# The one stale-recipient wait (2026-12-13/14): a duty older than this whose
+# recipient is freshly proven absent/unresolved ends as recipient-gone-stale.
+STALE_RECIPIENT_SECONDS = 7 * 86400
 _DUTY_KINDS = frozenset({"watch", "message", "retire", "registered-batch", "session-notice", "run-notice",
                          "readiness-observation", "steward-check"})
 _RUNNERS: list[subprocess.Popen] = []
@@ -3813,16 +3816,23 @@ class ObligationStore:
                     except Exception:
                         return record
                 elif evidence.get("kind") == "recipient-gone-stale":
-                    # The duty has waited 7+ days with its recipient unresolved or
-                    # unseen on every observation (the observer re-reads the age
-                    # here); this ends it like the ended proof, without claiming
-                    # the recipient ended.
+                    # The duty has waited 7+ days; peer-message re-proved the
+                    # recipient freshly absent/unresolved under the row lock.
+                    # Here, under the duty lock, the evidence age must still
+                    # match this record's own accepted_at (immutable), and the
+                    # evidence identity must match the effective recipient the
+                    # row lock synthesized (binding wins over the intent copy).
                     accepted = evidence.get("accepted_at")
+                    stale_effective = effective
+                    binding = evidence.get("recipient_binding")
+                    if isinstance(binding, dict) and isinstance(binding.get("recipient"), dict):
+                        stale_effective = binding["recipient"]
                     if (not isinstance(accepted, (int, float))
                             or isinstance(accepted, bool)
-                            or time.time() - float(accepted) < 7 * 86400
-                            or evidence.get("harness") != (effective.get("harness") or "")
-                            or evidence.get("session_id") != (effective.get("session_id") or "")):
+                            or accepted != record.get("accepted_at")
+                            or time.time() - float(accepted) < STALE_RECIPIENT_SECONDS
+                            or evidence.get("harness") != (stale_effective.get("harness") or "")
+                            or evidence.get("session_id") != (stale_effective.get("session_id") or "")):
                         return record
                 elif evidence.get("kind") == "request-withdrawn":
                     # The sender superseded or cancelled this revision before it was

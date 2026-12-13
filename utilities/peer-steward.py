@@ -5945,7 +5945,8 @@ def _duty_stale_7d(duty) -> bool:
     """True when the duty was accepted 7+ days ago (the stale-recipient rule)."""
     accepted = duty.get("accepted_at")
     return (isinstance(accepted, (int, float)) and not isinstance(accepted, bool)
-            and accepted > 0 and time.time() - float(accepted) >= 7 * 86400)
+            and accepted > 0
+            and time.time() - float(accepted) >= peer_obligations.STALE_RECIPIENT_SECONDS)
 
 
 def _resume_message_obligation(duty, store, *, read_context=None):
@@ -6573,9 +6574,12 @@ def _resume_registered_obligation(duty, store, *, read_context=None,
                             "recipient_pid_start": row.metadata.get("parent_runtime_pid_start", "")},
                             skip_unchanged=True)
                         return
-            if _duty_stale_7d(duty):
-                # Presence was just re-read absent above; a week of that ends
-                # the duty instead of re-observing it every pass.
+            if (_duty_stale_7d(duty)
+                    and peer_address.presence(recipient_harness, recipient_sid) == "absent"):
+                # Fresh census absence (not the pass snapshot, not unknown):
+                # a week of that ends the duty instead of re-observing it
+                # every pass. The pending record stays sweep-owned; only the
+                # duty ends here (jobs rows are never rewritten by this path).
                 store.update(duty["id"], state="cancelled", delivery="failed",
                              cleanup="complete",
                              observation={**observation, "reason": "recipient-gone-stale",
@@ -7928,11 +7932,16 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context):
                                              "recipient_sid": recipient_sid,
                                              "reason": "recipient-unavailable"})
                     return
+            fresh_absent = None    # one fresh census, only if a stale duty needs it
             for item in batch:
-                if (_duty_stale_7d(item[0])
+                if fresh_absent is None and _duty_stale_7d(item[0]) \
+                        and "answer_binding" not in (item[4].get("receipt") or {}):
+                    fresh_absent = peer_address.presence(harness, recipient_sid) == "absent"
+                if (fresh_absent and _duty_stale_7d(item[0])
                         and "answer_binding" not in (item[4].get("receipt") or {})):
-                    # A week with no recipient present: end it instead of
-                    # re-observing it every pass. Answers keep their path above.
+                    # Fresh census absence just re-read (not the pass snapshot,
+                    # not unknown): a week of that ends the duty. Answers keep
+                    # their path above; the pending record stays sweep-owned.
                     store.update(item[0]["id"], state="cancelled", delivery="failed",
                                  cleanup="complete",
                                  observation={**(item[0].get("observation") or {}),

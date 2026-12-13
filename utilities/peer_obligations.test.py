@@ -1284,9 +1284,17 @@ class ObligationStoreTest(unittest.TestCase):
                 body_digest=digest, identity=identity, message=pending, evidence=evidence)
 
         # A fresh duty is not stale, however unseen its recipient is.
-        self.assertEqual(cancel(time.time())["state"], "pending")
-        # The same evidence at 7+ days ends it through the existing cancel path.
-        cancelled = cancel(time.time() - 8 * 86400)
+        self.assertEqual(cancel(duty["accepted_at"])["state"], "pending")
+        # An evidence age that disagrees with the record's own accepted_at is
+        # not believed, however old it claims to be.
+        self.assertEqual(cancel(time.time() - 8 * 86400)["state"], "pending")
+        # Backdate the record itself: now the same 8-day evidence matches the
+        # record under the duty lock and ends it through the existing path.
+        path = self.store._record_path(duty["id"])
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["accepted_at"] = time.time() - 8 * 86400
+        path.write_text(json.dumps(record), encoding="utf-8")
+        cancelled = cancel(record["accepted_at"])
         self.assertEqual(cancelled["state"], "cancelled")
         self.assertEqual(cancelled["delivery"], "failed")
         self.assertEqual(cancelled["observation"]["reason"], "recipient-gone-stale")
