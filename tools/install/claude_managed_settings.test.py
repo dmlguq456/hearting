@@ -143,6 +143,168 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
             write.assert_not_called()
             self.assertEqual(second["added"], 1)
 
+    def test_a_user_edit_between_read_and_write_survives_the_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active_root, claude_home = self._fixture(tmp)
+            config = claude_home / "settings.json"
+            self._write_user_settings(claude_home, {"hooks": {}, "statusLine": STATUS_LINE,
+                                                    "env": {"USER_FLAG": "before"}})
+            real_migrate = runtime_activation.herdr_integration.migrate_hook_data
+            edited = []
+
+            def edit_once(data, *args, **kwargs):
+                if not edited:
+                    edited.append(True)
+                    current = json.loads(config.read_text(encoding="utf-8"))
+                    current["env"]["USER_FLAG"] = "after"
+                    current["userKey"] = "kept"
+                    config.write_text(json.dumps(current), encoding="utf-8")
+                return real_migrate(data, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}), \
+                 mock.patch.object(runtime_activation.herdr_integration, "migrate_hook_data", edit_once):
+                runtime_activation._merge_claude_settings(active_root, None)
+            settings = self._read_user_settings(claude_home)
+            self.assertEqual(settings["env"]["USER_FLAG"], "after")
+            self.assertEqual(settings["userKey"], "kept")
+            self.assertIn("SessionStart", settings["hooks"])
+
+    def test_a_user_edit_between_read_and_write_survives_the_unmerge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active_root, claude_home = self._fixture(tmp)
+            config = claude_home / "settings.json"
+            self._write_user_settings(claude_home, {
+                "hooks": HOOKS, "statusLine": STATUS_LINE, "env": {"USER_FLAG": "before"}})
+            state = {"managed_config": {"claude_hooks": HOOKS,
+                                        "claude_values": {"statusLine": STATUS_LINE, "env": {}}}}
+            real_without = runtime_activation._without_hooks
+            edited = []
+
+            def edit_once(entries, drop):
+                if not edited:
+                    edited.append(True)
+                    current = json.loads(config.read_text(encoding="utf-8"))
+                    current["env"]["USER_FLAG"] = "after"
+                    current["userKey"] = "kept"
+                    config.write_text(json.dumps(current), encoding="utf-8")
+                return real_without(entries, drop)
+
+            with mock.patch.object(runtime_activation, "_without_hooks", edit_once):
+                restored = runtime_activation._unmerge_claude_settings_file(
+                    state, "global", config_path=config)
+            self.assertEqual(restored, [str(config)])
+            settings = self._read_user_settings(claude_home)
+            self.assertEqual(settings["env"]["USER_FLAG"], "after")
+            self.assertEqual(settings["userKey"], "kept")
+            self.assertNotIn("SessionStart", settings.get("hooks", {}))
+
+    # The two write-boundary races: an edit after the merge's own comparison but
+    # before the write captured its expectation (A: entering `_atomic_json`), and
+    # one landing while the temp file is written (B: entering `atomic_write_bytes`).
+    # A must keep the edit; B must re-merge and succeed rather than fail the install.
+    def _edit_settings(self, config):
+        current = json.loads(config.read_text(encoding="utf-8"))
+        current.setdefault("env", {})["USER_FLAG"] = "after"
+        current["userKey"] = "kept"
+        config.write_text(json.dumps(current), encoding="utf-8")
+
+    def _edit_before(self, owner, name, config):
+        real = getattr(owner, name)
+        edited = []
+
+        def wrapper(*args, **kwargs):
+            target = Path(getattr(args[0], "target", args[0]))
+            if not edited and target.name == "settings.json":
+                edited.append(True)
+                self._edit_settings(config)
+            return real(*args, **kwargs)
+
+        return mock.patch.object(owner, name, wrapper), edited
+
+    def _merge_with_edit(self, tmp, owner_name):
+        active_root, claude_home = self._fixture(tmp)
+        config = claude_home / "settings.json"
+        self._write_user_settings(claude_home, {"hooks": {}, "statusLine": STATUS_LINE,
+                                                "env": {"USER_FLAG": "before"}})
+        owner = runtime_activation if owner_name == "_atomic_json" else runtime_activation.safe_fs
+        patch, edited = self._edit_before(owner, owner_name, config)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}), patch:
+            result = runtime_activation._merge_claude_settings(active_root, None)
+        self.assertEqual(edited, [True])
+        settings = self._read_user_settings(claude_home)
+        self.assertEqual(settings["env"]["USER_FLAG"], "after")
+        self.assertEqual(settings["userKey"], "kept")
+        self.assertIn("SessionStart", settings["hooks"])
+        return result
+
+    def _unmerge_with_edit(self, tmp, owner_name):
+        active_root, claude_home = self._fixture(tmp)
+        config = claude_home / "settings.json"
+        self._write_user_settings(claude_home, {
+            "hooks": HOOKS, "statusLine": STATUS_LINE, "env": {"USER_FLAG": "before"}})
+        state = {"managed_config": {"claude_hooks": HOOKS,
+                                    "claude_values": {"statusLine": STATUS_LINE, "env": {}}}}
+        owner = runtime_activation if owner_name == "_atomic_json" else runtime_activation.safe_fs
+        patch, edited = self._edit_before(owner, owner_name, config)
+        with patch:
+            restored = runtime_activation._unmerge_claude_settings_file(
+                state, "global", config_path=config)
+        self.assertEqual(edited, [True])
+        self.assertEqual(restored, [str(config)])
+        settings = self._read_user_settings(claude_home)
+        self.assertEqual(settings["env"]["USER_FLAG"], "after")
+        self.assertEqual(settings["userKey"], "kept")
+        self.assertNotIn("SessionStart", settings.get("hooks", {}))
+        self.assertNotIn("statusLine", settings)
+
+    def test_an_edit_before_the_write_captures_its_expectation_survives_the_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._merge_with_edit(tmp, "_atomic_json")
+
+    def test_an_edit_during_the_atomic_write_is_re_merged_not_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._merge_with_edit(tmp, "atomic_write_bytes")
+            self.assertEqual(result["added"], 1)
+
+    def test_an_edit_before_the_write_captures_its_expectation_survives_the_unmerge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._unmerge_with_edit(tmp, "_atomic_json")
+
+    def test_an_edit_during_the_atomic_write_is_re_unmerged_not_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._unmerge_with_edit(tmp, "atomic_write_bytes")
+
+    def test_a_settings_file_that_never_settles_fails_with_what_to_do(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active_root, claude_home = self._fixture(tmp)
+            config = claude_home / "settings.json"
+            self._write_user_settings(claude_home, {"hooks": {}, "statusLine": STATUS_LINE})
+            real = runtime_activation.safe_fs.atomic_write_bytes
+            count = []
+
+            def always_edit(auth, *args, **kwargs):
+                if auth.target.name == "settings.json":
+                    count.append(True)
+                    self._edit_settings(config)
+                    current = json.loads(config.read_text(encoding="utf-8"))
+                    current["userKey"] = f"edit-{len(count)}"
+                    config.write_text(json.dumps(current), encoding="utf-8")
+                return real(auth, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_home)}), \
+                 mock.patch.object(runtime_activation.safe_fs, "atomic_write_bytes", always_edit):
+                with self.assertRaises(runtime_activation.ActivationError) as caught:
+                    runtime_activation._merge_claude_settings(active_root, None)
+            self.assertIn("Close Claude and your editor", str(caught.exception))
+            self.assertEqual(self._read_user_settings(claude_home)["userKey"], "edit-3")
+
+    def test_unmerge_with_nothing_managed_does_not_touch_the_settings_path(self):
+        with mock.patch.object(runtime_activation, "_config_path") as resolve:
+            restored = runtime_activation._unmerge_claude_settings_file(
+                {"managed_config": {}}, "global")
+        self.assertEqual(restored, [])
+        resolve.assert_not_called()
+
     def test_auto_memory_enabled_applies_default_when_absent(self):
         with tempfile.TemporaryDirectory() as tmp:
             active_root, claude_home = self._fixture(tmp, auto_memory=False)

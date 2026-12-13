@@ -130,12 +130,18 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _atomic_json(path: Path, data: dict) -> None:
+class SettingsChangedError(ActivationError):
+    """The file changed after it was read; the caller redoes its work from the new contents."""
+
+
+def _atomic_json(path: Path, data: dict, *, expected: "safe_fs.PathState | None" = None) -> None:
+    """Write `data` atomically. `expected` seals the state the caller computed `data` from;
+    without it the state is captured now, which suits callers that never read first."""
     try:
         payload = json.dumps(
             data, sort_keys=True, ensure_ascii=False, indent=2
         ).encode("utf-8") + b"\n"
-        current = safe_fs.capture_state(path)
+        current = expected if expected is not None else safe_fs.capture_state(path)
         auth = safe_fs.authority(
             path,
             owner="runtime-activation:state-json",
@@ -145,7 +151,36 @@ def _atomic_json(path: Path, data: dict) -> None:
         )
         safe_fs.atomic_write_bytes(auth, payload, 0o600, create_parents=True)
     except safe_fs.SafetyError as exc:
+        if expected is not None and exc.code == "expected-state-mismatch":
+            raise SettingsChangedError(str(exc)) from exc
         raise ActivationError(str(exc)) from exc
+
+
+def _read_settings_once(config: Path):
+    """Read a settings file one time: (bytes or None, state to seal the write against).
+
+    The parse and the write expectation both come from these bytes. A leaf that is
+    neither a regular file nor missing (a symlink) keeps the old read-through and
+    no sealed state, so the write refuses it exactly as before.
+    """
+    try:
+        state = safe_fs.capture_state(config, include_payload=True)
+    except safe_fs.SafetyError as exc:
+        if exc.code == "expected-state-mismatch":
+            raise SettingsChangedError(str(exc)) from exc
+        raise ActivationError(str(exc)) from exc
+    if state.kind == "missing":
+        return None, state
+    if state.kind == "file":
+        return state.payload, state
+    return (config.read_bytes() if config.exists() else None), None
+
+
+def _settings_never_settled(config: Path, what: str) -> ActivationError:
+    return ActivationError(
+        f"Claude settings kept changing during {what}: {config}. "
+        "Close Claude and your editor, then run the install again."
+    )
 
 
 def _atomic_bytes(path: Path, data: bytes) -> None:
@@ -1624,14 +1659,22 @@ def _claude_hook_source(active_root: Path) -> Path:
     return source
 
 
-def _read_json_object(path: Path, label: str) -> dict:
+def _json_object_from_bytes(raw: bytes, path: Path, label: str) -> dict:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ActivationError(f"invalid {label}: {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ActivationError(f"invalid {label} object: {path}")
     return data
+
+
+def _read_json_object(path: Path, label: str) -> dict:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ActivationError(f"invalid {label}: {path}: {exc}") from exc
+    return _json_object_from_bytes(raw, path, label)
 
 
 def _claude_global_config_path() -> Path:
@@ -1803,7 +1846,7 @@ def _without_hooks(entries: list, drop: set) -> list:
     return kept
 
 
-def _merge_claude_settings(
+def _merge_claude_settings_once(
     active_root: Path, previous: Optional[dict], scope: str = "global", *,
     context_window: str | None = None, context_only: bool = False,
     config_path: Path | None = None, native_locked: bool = False,
@@ -1854,8 +1897,8 @@ def _merge_claude_settings(
     if context_window is not None:
         desired_values["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(context_window)
     config = config_path or _config_path("claude", scope, "settings.json")
-    original = config.read_bytes() if config.exists() else None
-    data = _read_json_object(config, "Claude settings") if config.exists() else {}
+    original, sealed = _read_settings_once(config)
+    data = _json_object_from_bytes(original, config, "Claude settings") if original is not None else {}
     context_key = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
     original_env = data.get("env", {})
     context_present = isinstance(original_env, dict) and context_key in original_env
@@ -2032,6 +2075,39 @@ def _merge_claude_settings(
         active_root / "hooks/herdr-agent-state.sh", "claude", 11)
     changed = herdr_integration.migrate_hook_data(
         data, "claude", register=has_claude_v11) or changed
+    def build_result():
+        context_previous = context_before if context_present else None
+        report_lines = []
+        if config_path is None:
+            # Claude reads this key only from its global config file, not settings.json.
+            import claude_settings_config
+            owned, notice = claude_settings_config.apply_left_arrow_default(
+                _claude_global_config_path(),
+                owned=previous_values.get(claude_settings_config.LEFT_ARROW_KEY) is False)
+            if owned:
+                managed_values[claude_settings_config.LEFT_ARROW_KEY] = False
+            if notice:
+                report_lines.append(notice)
+        native_context = {"claude": {"keys": {"idleCompaction": idle_record}}}
+        if context_window is not None:
+            from native_context import _native_key_record
+            record = _native_key_record(previous, "claude", context_present, context_before,
+                                       str(context_window), extra={"env_present": env_container_present})
+            native_context["claude"]["keys"][f"env.{context_key}"] = record
+        return {
+            "kind": "claude-settings-merged",
+            "path": str(config),
+            "added": added,
+            "managed_hooks": source_hooks,
+            "managed_values": managed_values,
+            "conflicts": conflicts,
+            "previous_context_window": context_previous,
+            "context_changed": context_window is not None and context_previous != str(context_window),
+            "native_context": native_context,
+            "report_lines": report_lines + ([f"context window: claude {context_previous or 'unset'} -> {context_window} tokens",
+                              f"settings: {config}"] if context_window is not None and context_previous != str(context_window) else []),
+        }
+
     if changed:
         # A merge that removes and re-adds the same managed hooks marks
         # `changed` but serializes to the bytes already on disk. Do not rewrite
@@ -2039,38 +2115,38 @@ def _merge_claude_settings(
         # install's change list stays honest.
         candidate = json.dumps(data, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
         if candidate != original:
-            _atomic_json(config, data)
-    context_previous = context_before if context_present else None
-    report_lines = []
-    if config_path is None:
-        # Claude reads this key only from its global config file, not settings.json.
-        import claude_settings_config
-        owned, notice = claude_settings_config.apply_left_arrow_default(
-            _claude_global_config_path(),
-            owned=previous_values.get(claude_settings_config.LEFT_ARROW_KEY) is False)
-        if owned:
-            managed_values[claude_settings_config.LEFT_ARROW_KEY] = False
-        if notice:
-            report_lines.append(notice)
-    native_context = {"claude": {"keys": {"idleCompaction": idle_record}}}
-    if context_window is not None:
-        from native_context import _native_key_record
-        record = _native_key_record(previous, "claude", context_present, context_before,
-                                   str(context_window), extra={"env_present": env_container_present})
-        native_context["claude"]["keys"][f"env.{context_key}"] = record
-    return {
-        "kind": "claude-settings-merged",
-        "path": str(config),
-        "added": added,
-        "managed_hooks": source_hooks,
-        "managed_values": managed_values,
-        "conflicts": conflicts,
-        "previous_context_window": context_previous,
-        "context_changed": context_window is not None and context_previous != str(context_window),
-        "native_context": native_context,
-        "report_lines": report_lines + ([f"context window: claude {context_previous or 'unset'} -> {context_window} tokens",
-                          f"settings: {config}"] if context_window is not None and context_previous != str(context_window) else []),
-    }
+            return build_result, data, sealed
+    return build_result, None, sealed
+
+
+def _merge_claude_settings(
+    active_root: Path, previous: Optional[dict], scope: str = "global", *,
+    context_window: str | None = None, context_only: bool = False,
+    config_path: Path | None = None, native_locked: bool = False,
+) -> dict:
+    """Merge Claude settings, re-merging if the file changed under the merge.
+
+    The merge reads the file once and computes over it; writing that stale
+    result would discard an edit the user (or Claude itself) landed in
+    between. The bytes first read are the expectation: if the file differs
+    at write time, merge again from the new contents (bounded retries), and
+    fail as an activation error if it never settles.
+    """
+    config = config_path or _config_path("claude", scope, "settings.json")
+    for _attempt in range(3):
+        try:
+            outcome = _merge_claude_settings_once(
+                active_root, previous, scope, context_window=context_window,
+                context_only=context_only, config_path=config_path, native_locked=native_locked)
+            if not isinstance(outcome, tuple):
+                return outcome
+            build_result, data, sealed = outcome
+            if data is not None:
+                _atomic_json(config, data, expected=sealed)
+        except SettingsChangedError:
+            continue
+        return build_result()
+    raise _settings_never_settled(config, "merge")
 
 
 def _claude_settings_health(
@@ -4906,9 +4982,9 @@ def _unmerge_claude_settings(
     return restored
 
 
-def _unmerge_claude_settings_file(
+def _unmerge_claude_settings_file_once(
     state: dict, scope: str, dry_run: bool = False, *, config_path: Path | None = None
-) -> List[str]:
+):
     """Remove what the activation record still proves it owns.
 
     Hooks match by matcher and command, so a copy the user tuned leaves with
@@ -4927,10 +5003,11 @@ def _unmerge_claude_settings_file(
     if not managed_hooks and not managed_values and not native_context:
         return []
     config = config_path or _config_path("claude", scope, "settings.json")
-    if not config.exists():
+    raw, sealed = _read_settings_once(config)
+    if raw is None:
         return []
     try:
-        data = _read_json_object(config, "Claude settings")
+        data = _json_object_from_bytes(raw, config, "Claude settings")
     except ActivationError:
         return []
     changed = False
@@ -4992,8 +5069,28 @@ def _unmerge_claude_settings_file(
             if not current_env and isinstance(window_record, dict) and window_record.get("env_present") is False:
                 data.pop("env", None)
     if changed and not dry_run:
-        _atomic_json(config, data)
+        return config, data, sealed
     return [str(config)] if changed else []
+
+
+def _unmerge_claude_settings_file(
+    state: dict, scope: str, dry_run: bool = False, *, config_path: Path | None = None
+) -> List[str]:
+    """Rollback sealed to the bytes it read: a file that changed meanwhile is
+    unmerged again from its new contents instead of being overwritten."""
+    config = None
+    for _attempt in range(3):
+        try:
+            outcome = _unmerge_claude_settings_file_once(state, scope, dry_run, config_path=config_path)
+            if not isinstance(outcome, tuple):
+                return outcome
+            config, data, sealed = outcome
+            _atomic_json(config, data, expected=sealed)
+        except SettingsChangedError:
+            continue
+        return [str(config)]
+    raise _settings_never_settled(
+        config or config_path or _config_path("claude", scope, "settings.json"), "rollback")
 
 
 def deactivate(runtime: str, scope: str = "global", dry_run: bool = False) -> dict:
