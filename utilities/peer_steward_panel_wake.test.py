@@ -46,6 +46,7 @@ _WatchMixin, peer_steward, _HERE = FIXTURE._WatchMixin, FIXTURE.peer_steward, FI
 sys.modules.setdefault(peer_steward.__name__, peer_steward)
 import claude_process_identity  # noqa: E402
 import pane_ownership  # noqa: E402
+import session_notice  # noqa: E402
 import session_shell  # noqa: E402
 
 # The shared fixture admits any pane (`verified_pane` -> the pane) for its older tests; the seat tests use the real proof.
@@ -116,6 +117,7 @@ class _Panel(_WatchMixin):
         super().setUp()
         self.second = self.native_seat("sid-peer2", pane="w1:p8", status="working")
         self.ends = Shell()
+        self.hearting = []   # the Hearting notices the last panel save registered (12-11): each one's receiver
 
     # -- the steward's two ways of arming and releasing ------------------------------------------------------------
 
@@ -176,10 +178,21 @@ class _Panel(_WatchMixin):
                 mock.patch.object(session_shell, "answer_attachment_current", lambda binding: True), \
                 mock.patch("fleet.session_tags.assigned_tag", lambda h, s: None), \
                 mock.patch("session_tidy.codex_pane_for_session", lambda *a, **k: None), \
-                mock.patch("fleet.session_panel.steward_choices", self.choices):
+                mock.patch("fleet.session_panel.steward_choices", self.choices), \
+                mock.patch.object(session_notice, "notify", side_effect=self.notify(session_notice.notify)):
+            self.hearting = []
             answer = session_shell._panel_steward(self.attachment(harness), request)
         self.assertTrue(answer["ok"], answer)
         return answer
+
+    def notify(self, real):
+        """`session_notice.notify` as it is, each Hearting notice it registers recorded in ``hearting`` (its receiver)."""
+        def told(harness, sid, **fields):
+            record = real(harness, sid, **fields)
+            if record:
+                self.hearting.append({"harness": harness, "session_id": sid})
+            return record
+        return told
 
     def attachment(self, harness):
         """The window binding the backend checked before this request (`valid_binding`, its host the parent)."""
@@ -329,7 +342,8 @@ class PanelWakeTest(_Panel, unittest.TestCase):
             self._wait_for_watcher_exit(watch_id)
             self.assertEqual(self.duties(watch_id), [])
         self.assertEqual((self.undelivered(harness), self.rows(harness, "peer-watch:")), ([], []))
-        self.assertEqual(len(self.rows(harness, PANEL)), panel_notices)
+        # The panel's one notice to its steward is a Hearting notice (12-11), never a message from its own session.
+        self.assertEqual((self.hearting, self.rows(harness, PANEL)), ([me(harness)] * panel_notices, []))
 
     def test_5_unwatch_leaves_the_receipt_and_tells_the_steward_nothing_more(self):
         for harness in HARNESSES:
@@ -359,9 +373,6 @@ class PanelWakeTest(_Panel, unittest.TestCase):
                 if started:
                     self.assertEqual(self.hook_result(started), (0, "", ""))
             with self.subTest(harness, step="off"):
-                for row in self.rows(harness, PANEL):  # the save's notice, taken
-                    with peer_steward.peer_message.pending_lock(row["ref"]):
-                        peer_steward.peer_message._save_pending(dict(row, state="received", text=None))
                 armed = [self.watch(harness, target) for target in TARGETS]
                 started = [self.hook(out) for out, _watch_id in armed if harness == "claude"]
                 for _out, watch_id in armed:

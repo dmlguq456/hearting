@@ -6165,12 +6165,14 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         # The sender's record says why the window keeps it: the receiving host's word, or a
         # window outside the shell (taken at the next prompt typed there).
         hold = "no-shell"
+        detail = None
         if attachment is not None:
             result = session_shell.deliver_pending(ref, harness, sid) or {}
             reason = result.get("reason") or "awaiting-exact-receiver-ref"
             hold = "" if result.get("ok") else str(result.get("hold") or "")
+            detail = result.get("held")
         try:
-            peer_message.note_pending_hold(ref, hold)
+            peer_message.note_pending_hold(ref, hold, detail)
         except (OSError, ValueError):
             pass
         if hold:
@@ -7397,44 +7399,86 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
                 retry_state.pop(duty_id, None)
 
 
-# A live-tier group that ends with its recipient unavailable sent nothing; the
-# same pass tries the next one, at most this many times. Without this, a backlog
-# of never-tried groups for gone sessions was found out one group per pass.
-NOTICE_UNAVAILABLE_SWEEP_LIMIT = 8
-# What a group's duties record when nothing could be sent because the recipient
-# is not there: not seen live, or a confirmed native end that keeps the answer.
-NOTICE_RECIPIENT_GONE_REASONS = frozenset({
-    "recipient-unavailable", "recipient-session-ended-answer-preserved"})
+# A group that sends nothing on its turn (its recipient away, its transfer still
+# waiting on a receipt, its window or courier refusing) does not end the pass: the
+# same pass tries the next group, at most this many in all. Without this, one
+# blocked group took every pass (11-11: gone sessions' backlog held a question
+# answer; 12-11: other sessions' unsendable answers and completions held a
+# steward's panel notice).
+NOTICE_SWEEP_LIMIT = 8
 
 
 def _resume_session_notice_obligations(duties, store, *, read_context=None,
                                        selection=None, runner_incarnation=None):
     try:
-        for _sweep in range(NOTICE_UNAVAILABLE_SWEEP_LIMIT):
-            if selection is not None:
-                selection.pop("last_pick_ids", None)
-            result = _resume_session_notice_pass(duties, store, read_context=read_context,
-                selection=selection, runner_incarnation=runner_incarnation)
-            picked = () if selection is None else selection.get("last_pick_ids") or ()
-            if not picked or selection.get("last_pick_tier") != "live":
-                return result
-            latest = {duty_id: store.get(duty_id) for duty_id in picked}
-            if not all(((value or {}).get("observation") or {}).get("reason")
-                       in NOTICE_RECIPIENT_GONE_REASONS for value in latest.values()):
-                return result
-            # The found-gone group is now parked; stay on the live tier.
-            selection["parked_turn"] = False
-            # A settled duty (its answer preserved) is not a candidate again.
-            duties = [current for current in (
-                          latest.get(duty["id"]) or store.get(duty["id"]) or duty
-                          for duty in duties)
-                      if current.get("state") not in {"complete", "cancelled"}]
-        return result
+        return _resume_session_notice_pass(duties, store, read_context=read_context,
+            selection=selection, runner_incarnation=runner_incarnation)
     finally:
         # Source completion may have recovered from an earlier failed write.
         # Queue its decision after carrier and source/selected locks are gone.
         import human_wait_state
         human_wait_state.flush_message_decisions()
+
+
+# A shell window's own hand-over receipts: an older row that predates ``handed_over_at`` was
+# written to that window right after it was made, so its ``created`` stands for the hand-over.
+_SHELL_HANDOVER_RECEIPTS = frozenset(("claude-pty-prompt-submitted", "session-shell-inflight"))
+
+
+def _handed_over_at(harness, message, observation):
+    """When this transfer was handed to the recipient's native I/O (``time.time()``), else None.
+
+    The row's own ``handed_over_at``; for an older row, its ``created`` only for a Claude or
+    OpenCode shell receipt; for a transfer that cannot be read, the moment kept on its duty when
+    it was first set aside. Unknown is None: nothing is set aside on a guess."""
+    if message:
+        stamped = message.get("handed_over_at")
+        if type(stamped) in (int, float):
+            return stamped
+        if harness in {"claude", "opencode"} and message.get("receipt") in _SHELL_HANDOVER_RECEIPTS:
+            return message.get("created")
+        return None
+    kept = (observation or {}).get("transfer_handed_over_at")
+    return kept if type(kept) in (int, float) else None
+
+
+def _codex_queue_holds(harness, sid, ref, message):
+    """Whether a Codex transfer still sits in that thread's native queue (unknown: it does).
+
+    An item added behind an interrupted turn stays queued while the person's own turns come and
+    go; a later answer started before it would run first. Started or steered input is no longer
+    queued; any other ``native-queue-*`` receipt is checked against ``thread/queue/list``."""
+    receipt = (message or {}).get("receipt")
+    if (harness != "codex" or not isinstance(receipt, str) or not receipt.startswith("native-queue-")
+            or receipt == "native-queue-started"):
+        return False
+    try:
+        import codex_queue_delivery as queue
+        from codex_queue_dispatch import resolve_queue_socket
+        items = queue.list_queue(resolve_queue_socket(), sid, timeout=1.0)
+        return bool(queue._pending_item(items, "delivery-peer-" + ref)[0])
+    except Exception:  # noqa: BLE001 - an unreadable queue keeps the wait
+        return True
+
+
+def _prompted_since(harness, sid, since):
+    """Whether this native session took a prompt after ``since`` (a ``time.time()`` value).
+
+    Read from the prompt boundary every prompt of the session writes (``session_tidy``
+    ``prompt-seq``); unknown or unreadable is ``False``, so nothing is set aside on a guess."""
+    if type(since) not in (int, float) or not math.isfinite(since):
+        return False
+    try:
+        import session_tidy
+        key = session_tidy._native_session_key(harness, sid)
+        if not key:
+            return False
+        turn = session_tidy.read_json(session_tidy.state_root() / "prompt-seq" / (key + ".json"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    at = turn.get("at") if isinstance(turn, dict) else None
+    return bool(isinstance(turn, dict) and turn.get("harness") == harness and turn.get("sid") == sid
+                and type(at) in (int, float) and math.isfinite(at) and at > since)
 
 
 def _resume_session_notice_pass(duties, store, *, read_context=None,
@@ -7582,8 +7626,6 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
     if not groups:
         return
     group_keys = sorted(groups)
-    terminal_groups = {key for key in group_keys
-                       if any(_terminal_rank(item) < 2 for item in groups[key])}
     state_root = str(root.resolve())
     if selection is not None:
         if (selection.get("state_root") != state_root
@@ -7592,6 +7634,18 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
             selection.update(state_root=state_root,
                               runner_incarnation=runner_incarnation,
                               last_group=None)
+    # A group that sent nothing on its last turn gives up its attention/terminal
+    # priority until its notices change, and goes after the groups that may send:
+    # however many groups are blocked, none holds another (12-11). Runner memory
+    # only, like the cursor; every group still gets its turn.
+    held = {} if selection is None else selection.setdefault("held_groups", {})
+
+    def _members(key):
+        return tuple(sorted(item[0]["id"] for item in groups[key]))
+
+    blocked = {key for key in group_keys if held.get(key) == _members(key)}
+    terminal_groups = {key for key in group_keys if key not in blocked
+                       and any(_terminal_rank(item) < 2 for item in groups[key])}
     # A group whose every notice already found its recipient unavailable stays
     # a candidate (the session may come back), but it gets every other pass
     # only: a backlog for gone sessions must not hold a fresh notice, such as
@@ -7604,33 +7658,101 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
     parked_keys = [key for key in group_keys if key not in live_keys]
     parked_turn = bool(parked_keys) and (
         not live_keys or (selection is not None and selection.get("parked_turn") is True))
-    cursor_name = "last_parked_group" if parked_turn else "last_live_group"
-    if selection is not None:
-        last_group = selection.get(cursor_name)
-        if last_group is None and not parked_turn:
-            last_group = selection.get("last_group")
-        if not (isinstance(last_group, tuple) and len(last_group) == 2
-                and all(isinstance(value, str) for value in last_group)):
-            last_group = None
-    else:
-        last_group = None
 
-    def _pick(keys):
-        return next((key for key in keys if last_group is not None and key > last_group), keys[0])
+    def _order(pool, cursor_name):
+        # Attention/terminal groups first, then the rest, then the blocked ones,
+        # each from where the last pass left off.
+        last = None if selection is None else selection.get(cursor_name)
+        if last is None and selection is not None and cursor_name == "last_live_group":
+            last = selection.get("last_group")
+        if not (isinstance(last, tuple) and len(last) == 2
+                and all(isinstance(value, str) for value in last)):
+            last = None
+        order = []
+        for keys in ([key for key in pool if key in terminal_groups],
+                     [key for key in pool if key not in terminal_groups and key not in blocked],
+                     [key for key in pool if key in blocked]):
+            start = next((index for index, key in enumerate(keys)
+                          if last is not None and key > last), 0)
+            order += [(key, cursor_name) for key in keys[start:] + keys[:start]]
+        return order
 
-    pool = parked_keys if parked_turn else live_keys
-    terminal_keys = sorted(key for key in pool if key in terminal_groups)
-    progress_keys = sorted(key for key in pool if key not in terminal_groups)
-    group_key = _pick(terminal_keys) if terminal_keys else _pick(progress_keys)
+    # A parked turn gives one parked group the first try; the live groups follow.
+    order = ((_order(parked_keys, "last_parked_group")[:1] if parked_turn else [])
+             + _order(live_keys, "last_live_group"))
     if selection is not None:
-        selection[cursor_name] = group_key
-        selection["last_group"] = group_key
-        selection["last_pick_tier"] = "parked" if parked_turn else "live"
         selection["parked_turn"] = bool(parked_keys) and not parked_turn
+    for group_key, cursor_name in order[:NOTICE_SWEEP_LIMIT]:
+        if selection is not None:
+            selection[cursor_name] = group_key
+            selection["last_group"] = group_key
+        # Held until it sends, so a try that fails outright also yields its place.
+        held[group_key] = _members(group_key)
+        if _send_notice_group(store, root, jobs, group_key, groups[group_key], read_context):
+            held.pop(group_key, None)
+            return
+
+
+def _send_notice_group(store, root, jobs, group_key, group, read_context):
+    """Try one recipient's group; True once a transfer was prepared or handed to its courier."""
+    import dispatch_pending_delivery as pending
+    from dispatch_notice_state import keep_claim
+    from dispatch_seat_handover import record_recipient_binding
+    from dispatch_session_sweep import (STORAGE_KEY, IDENTITY_KEY, delivery_context, delivery_display_text,
+                                        delivery_holds_secret_answer, fit)
+    from dispatch_recipient_receipt import claimed_send_current, release_unsubmitted_claim
+    from peer_read_context import PeerReadContext
+    import human_wait_state
+    import session_notice
+    import session_resume
+
     harness, recipient_sid = group_key
-    batch = groups[group_key][:NOTICE_BATCH_LIMIT]
-    if selection is not None:
-        selection["last_pick_ids"] = tuple(item[0]["id"] for item in batch)
+    # A notice whose prepared transfer was handed over but not yet confirmed (``queued`` or
+    # ``unverified``), or cannot be read, is never redirected or resent, and the recipient's next
+    # notices wait for its receipt (one transfer at a time, a person's answers in their order).
+    # Once that session has taken a prompt after the hand-over (the handed-over prompt itself, or
+    # anything after it, already ran), its receipt is no longer on its way: the transfer is set
+    # aside, still never resent, and the rest go on (12-11: two Fleet answers waited a day unclaimed
+    # behind an earlier answer whose pasted transfer never confirmed). A Codex item still in its
+    # native queue (held behind an interrupted turn) is still on its way, whatever ran since.
+    transfers, awaiting = {}, {}
+    for item in group:
+        obs = item[0].get("observation") or {}
+        ref = obs.get("transfer_ref")
+        if not ref:
+            continue
+        # One read per prepared transfer and pass: the loop below uses the same reading.
+        message = transfers[item[0]["id"]] = peer_message._read_pending(ref, roots=[root], state_root=root)
+        state = (message or {}).get("state")
+        if state == "received":
+            break   # the loop below settles it first
+        if message and state not in {"queued", "unverified"}:
+            continue
+        since = _handed_over_at(harness, message, obs)
+        if (not _prompted_since(harness, recipient_sid, since)
+                or _codex_queue_holds(harness, recipient_sid, ref, message)):
+            awaiting = {}
+            break
+        awaiting[item[0]["id"]] = since
+    for duty_id, since in awaiting.items():
+        try:
+            # A set-aside transfer is never sent again, so its duty has nothing left to do: it ends
+            # here, with why and the hand-over moment, instead of staying a candidate and an open
+            # duty for good (12-11: two answers set aside the day before were still open). Its
+            # receipt, if it comes, still settles the notice through the transfer's own receive
+            # path (`acknowledge_session_notice_delivery`), and the notice record is left as it is.
+            current = next(item[0] for item in group if item[0]["id"] == duty_id)
+            obs = current.get("observation") or {}
+            store.update(duty_id, state="complete", delivery="handed-over", cleanup="complete",
+                observation={**obs, "transfer_handed_over_at": since,
+                             "reason": "transfer-awaiting-receipt" if transfers.get(duty_id)
+                             else "transfer-unavailable"},
+                expected_phases={obs.get("phase", "waiting")})
+        except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
+            pass
+    batch = [item for item in group if item[0]["id"] not in awaiting][:NOTICE_BATCH_LIMIT]
+    if not batch:
+        return
     # Resume needs idle/empty; ordinary notices keep their existing steering
     # policy. An obsolete resume must not hold a useful completion behind it.
     resume_only = session_resume.is_resume(batch[0][4])
@@ -7660,7 +7782,10 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
         obs = item[0].get("observation") or {}
         ref = obs.get("transfer_ref")
         if ref:
-            message = peer_message._read_pending(ref, roots=[root], state_root=root)
+            # The scan above stops early (a receipt, a transfer that still holds); one it never
+            # reached is read here, as before.
+            message = (transfers[item[0]["id"]] if item[0]["id"] in transfers
+                       else peer_message._read_pending(ref, roots=[root], state_root=root))
             if message and message.get("state") == "received":
                 matched = peer_obligations.acknowledge_session_notice_delivery(message, roots=[root])
                 if not matched:
@@ -7668,7 +7793,8 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                         "reason": "received-notice-history-unbound"},
                         expected_phases={obs.get("phase", "waiting")}, skip_unchanged=True)
                 return
-            # Accepted and ambiguous transfers are never redirected or resent.
+            # Accepted and ambiguous transfers are never redirected or resent (set aside above;
+            # one that changed since is left for the next pass).
             if message and message.get("state") in {"queued", "unverified"}:
                 return
             if message and message.get("state") == "pending":
@@ -7694,6 +7820,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
     globals()["_HERDR_SESSION"] = None if _server == "default" else _server
     claimed, prepared = [], []
     submitted = False
+    released = ""   # the check that let go of claimed notices before any transfer was made
     try:
         import peer_address
         import session_shell
@@ -7877,6 +8004,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
         sender = {"harness": "runtime", "session_id": None, "name": "Hearting runtime"}
         if not peer_message._valid_session_notice_producer_binding(producer, sender,
                 producer["recipient"], refs):
+            released = "producer-binding"
             return
         def bind_transfer(ref):
             prepared.append(ref)
@@ -7895,26 +8023,32 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
             args = build_parser().parse_args(["prompt", target, "--body-file", body_file.name,
                                                *ref_args])
             if any(not recipient_current() for _entry in claimed):
+                released = "recipient-changed"
                 return
             for _duty, storage_sid, delivery_id, owner, stored, _view in claimed:
                 source_jobs = peer_obligations._notice_duty_source(_duty, root)[3]
                 if not claimed_send_current(root, storage_sid, stored, owner, harness, recipient_sid,
                                             jobs=source_jobs):
+                    released = "send-authority"
                     return
             if any(session_resume.is_resume(entry[4]) for entry in claimed):
                 # Re-read input authority immediately before submission. The shell
                 # host rechecks idle/empty input at its own inject boundary.
+                released = "resume-input"
                 try:
                     if any(not session_resume.current(entry[4], for_submission=True)
                            for entry in claimed if session_resume.is_resume(entry[4])):
                         return
                 except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                     return
+            released = ""
             code = cmd_prompt(args, expected_recipient=(harness, recipient_sid),
                               on_prepared=bind_transfer, producer_binding=producer,
                               **({"display_line": display_line} if display_line else {}),
                               **({"private_body": True} if private_body else {}))
             submitted = code in {0, 3}
+            released = "" if prepared or submitted else "courier-" + str(code)
+            return bool(prepared) or submitted
     finally:
         globals()["_HERDR_SESSION"] = old_server
         for item_duty, storage_sid, delivery_id, owner, stored, _view in claimed:
@@ -7929,7 +8063,14 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
                         expected_phases={(item_duty.get("observation") or {}).get("phase", "waiting")})
                 else:
                     release_unsubmitted_claim(root, storage_sid, stored, owner, recipient_sid)
-            except (OSError, ValueError, RuntimeError):
+                    if released:
+                        # Said on the duty (12-11: a steward's notice was let go of in 156 ms
+                        # with no transfer and no word of which check did it).
+                        previous = item_duty.get("observation") or {}
+                        store.update(item_duty["id"], observation={
+                            **previous, "reason": "released-before-transfer:" + released},
+                            expected_phases={previous.get("phase", "waiting")}, skip_unchanged=True)
+            except (OSError, ValueError, RuntimeError, peer_obligations.ObligationError):
                 pass  # The original lease and prepared transfer remain recoverable.
 
 
@@ -9023,6 +9164,13 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
                 **_codex_submission(sid, binding, pane, native_owner))
         elif binding is not None:
             result = session_shell.deliver_pending(ref, harness, sid)
+            if not result.get("ok") and result.get("hold"):
+                # The first refusal says why too, as the courier's retries do (12-11: the reason the
+                # first attempt was turned away was not kept, so its cause could not be told).
+                try:
+                    peer_message.note_pending_hold(ref, str(result["hold"]), result.get("held"))
+                except (OSError, ValueError):
+                    pass
         else:
             # No shell attachment: the session's own next callback receives it.
             result = {"ok": False, "reason": "awaiting-native-callback"}
@@ -9037,7 +9185,15 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
     outcome = "true" if current.get("state") == "received" else (
         "queued" if current.get("state") in {"pending", "queued"} else "unverified")
     reason = result.get("reason") or "awaiting-exact-receiver-ref"
-    if producer_binding is None and outcome != "true":
+    if outcome != "true" and (producer_binding is None or (
+            producer_binding.get("schema") == peer_message._SESSION_NOTICE_PRODUCER_SCHEMA
+            and binding is not None and result.get("hold") and current.get("state") == "pending")):
+        # A session notice (a Fleet answer, a run notice) whose shell window turned it away for
+        # a reason of its own (a popup, a draft, a turn) keeps its message duty from this first
+        # refusal, as an ordinary send does: every runner pass then retries it, and the host's
+        # wake when the window frees reaches it at once. Before, the duty waited for the notice
+        # courier's next turn over this recipient (12-11: two minutes). Any other outcome keeps
+        # the notice checkpoint's own recovery.
         _schedule_message_obligation(current, f"{harness}:{sid}", pane=pane)
     surface = "codex-queue" if harness == "codex" else harness + "-native"
     elapsed_ms = int((time.monotonic() - started) * 1000)

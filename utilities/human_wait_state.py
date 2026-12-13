@@ -327,6 +327,143 @@ def _read_questions_file(path):
         return None
 
 
+_QUESTIONS_OWNER_PREFIX = re.compile(
+    rb'^\s*\{\s*"schema_version"\s*:\s*1\s*,\s*"source"\s*:\s*"S4-questions"\s*,'
+    rb'\s*"harness"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"session_id"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_QUESTIONS_OWNER_PREFIX_BYTES = 64 * 1024
+
+
+def _questions_file_owner(path, size):
+    """The ``(harness, session_id)`` a questions file claims, or None when it cannot be told.
+
+    The writer emits both fields at the head of the object, so a bounded prefix decides the
+    owner at any file size; below the old read cap a whole parse decides files written any
+    other way. Raises OSError when the file cannot be read at all."""
+    with open(path, "rb") as stream:
+        prefix = stream.read(min(size, _QUESTIONS_OWNER_PREFIX_BYTES))
+    match = _QUESTIONS_OWNER_PREFIX.match(prefix)
+    if match:
+        try:
+            owner = (json.loads(b'"' + match.group(1) + b'"'),
+                     json.loads(b'"' + match.group(2) + b'"'))
+        except ValueError:
+            owner = None
+        if owner is not None and all(isinstance(part, str) and part for part in owner):
+            return owner
+    if size > _CACHE_MAX_BYTES:
+        return None
+    with open(path, "rb") as stream:
+        raw = stream.read(_CACHE_MAX_BYTES + 1)
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return None
+    if isinstance(value, dict):
+        owner = (value.get("harness"), value.get("session_id"))
+        if all(isinstance(part, str) and part for part in owner):
+            return owner
+    return None
+
+
+def _quarantine_broken_questions_file(path):
+    """Move this session's own unreadable questions file aside and say so in one line.
+
+    The caller holds ``_cache_write_lock`` — the lock every writer of this file takes — so
+    the judgement, the kept name and the move are one step; right before the address is
+    removed the file is proved again to be the same (dev, inode) still unreadable, and the
+    kept name is claimed exclusively (a link, never an overwrite of an earlier kept file;
+    where hard links are unsupported, an exclusive empty placeholder claimed the same way
+    and the move is a replace onto it instead).
+    Returns the kept path, or None when the file is absent, still readable, another
+    session's, its owner cannot be told at this size, or it could not be read at all (one
+    failed read proves nothing and must not discard a store). The kept file is never
+    deleted or rewritten; the address is left absent so the next writer starts a fresh
+    empty store."""
+    if _read_questions_file(path) is not None:
+        return None
+    try:
+        meta = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(meta.st_mode) or Path(path).is_symlink():
+        return None
+    identified = (meta.st_dev, meta.st_ino)
+    try:
+        owner = _questions_file_owner(path, meta.st_size)
+    except OSError:
+        return None
+    if owner is not None and Path(path).name != _questions_path(*owner).name:
+        return None  # another session's file at this address: not ours to move
+    if owner is None and meta.st_size > _CACHE_MAX_BYTES:
+        return None  # the owner cannot be told to the end at this size: leave it alone
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    kept = None
+    placeholder = False
+    claimed = identified
+    suffix = 1
+    while kept is None:
+        name = (path.name + ".broken-" + stamp if suffix == 1
+                else "%s.broken-%s-%d" % (path.name, stamp, suffix))
+        candidate = path.with_name(name)
+        try:
+            os.link(path, candidate)
+        except FileExistsError:
+            suffix += 1
+            continue
+        except OSError:
+            # This filesystem has no hard links (sshfs/FUSE, FAT, some NAS/CIFS):
+            # claim the name exclusively with an empty placeholder instead — the
+            # same suffix retry, so an earlier kept file is still never overwritten
+            # — and move onto it with os.replace below, under this same lock.
+            try:
+                fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                suffix += 1
+                continue
+            except OSError:
+                return None
+            try:
+                held_meta = os.fstat(fd)
+                claimed = (held_meta.st_dev, held_meta.st_ino)
+            except OSError:
+                pass  # the claim check below then refuses: fail closed, path intact
+            finally:
+                os.close(fd)
+            placeholder = True
+        kept = candidate
+    still_judged = False
+    if _read_questions_file(path) is None:
+        try:
+            current = os.lstat(path)
+            kept_meta = os.lstat(kept)
+            still_judged = ((current.st_dev, current.st_ino) == identified
+                            and (kept_meta.st_dev, kept_meta.st_ino) == claimed)
+        except OSError:
+            still_judged = False
+    if not still_judged:
+        # Drop the name claimed above. A link's name was just created by that link
+        # alone; a placeholder is dropped only while it is still the placeholder
+        # claimed above, never a file since put at that name by someone else.
+        with suppress(OSError):
+            if not placeholder:
+                os.unlink(kept)
+            else:
+                kept_meta = os.lstat(kept)
+                if (kept_meta.st_dev, kept_meta.st_ino) == claimed:
+                    os.unlink(kept)
+        return None
+    try:
+        if placeholder:
+            os.replace(path, kept)
+        else:
+            os.unlink(path)
+    except OSError:
+        return None
+    print("questions: unreadable question file %s kept aside as %s; "
+          "continuing with a fresh empty store" % (path.name, kept.name), file=sys.stderr)
+    return kept
+
+
 def _question_files():
     try:
         return sorted(state_root().glob("*" + _QUESTIONS_SUFFIX))
@@ -377,7 +514,10 @@ def _write_message(signal, fresh=None):
     with _cache_write_lock():
         rows = _read_questions_file(path)
         if rows is None:
-            raise OSError("question-storage-unreadable")
+            _quarantine_broken_questions_file(path)
+            rows = _read_questions_file(path)
+            if rows is None:
+                raise OSError("question-storage-unreadable")
         added = fresh() if fresh else [signal]
         if not added:
             return
@@ -941,6 +1081,10 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
             raise ValueError("question-prompt-changed")
         read = message_questions(harness, session_id, seat.key)
         if read[1] != "ok":
+            with _cache_write_lock():
+                _quarantine_broken_questions_file(_questions_path(harness, session_id))
+            read = message_questions(harness, session_id, seat.key)
+        if read[1] != "ok":
             raise ValueError("question-storage-unreadable")
         if fresh(read):                 # none new: what was read is the answer, without the store lock
             _write_message(values[0], fresh)
@@ -964,9 +1108,19 @@ def close_message(harness, session_id, seat_key, item_id):
     Only that id becomes ``cancelled``, under its seat lock, and a draft of it goes with it. One
     already answered or closed returns that end state; one whose chosen answer is on its way, or
     whose answer record cannot be read, stays for that answer's own receipt (``submitted``).
-    No other question or draft is touched."""
+    No other question or draft is touched. The caller must hold neither this seat's
+    seat lock nor ``_cache_write_lock`` (both are non-reentrant flocks)."""
     import session_tidy as tidy
     rows, state = message_questions(harness, session_id, seat_key)
+    if state != "ok":
+        if seat_key:
+            with tidy.seat_lock(seat_key):
+                with _cache_write_lock():
+                    _quarantine_broken_questions_file(_questions_path(harness, session_id))
+        else:
+            with _cache_write_lock():
+                _quarantine_broken_questions_file(_questions_path(harness, session_id))
+        rows, state = message_questions(harness, session_id, seat_key)
     if state != "ok":
         raise ValueError("question-storage-unreadable")
     if item_id not in rows:
@@ -1119,14 +1273,35 @@ def message_binding_valid(binding):
                     for key in ("body_id", "body_sha256")))
 
 
+def _signal_file_unreadable(path):
+    """Whether ``path`` is there but cannot be read, as opposed to absent or ended."""
+    if path is None:
+        return True
+    if getattr(path, "question_id", None) is not None:
+        return _read_questions_file(Path(path)) is None
+    return os.path.lexists(path) and _read_signal_file(path) is None
+
+
 def message_answer_body(binding, *, current=False):
-    """Resolve an action-bound private body; no caller-provided path is ever read."""
+    """Resolve an action-bound private body; no caller-provided path is ever read.
+
+    A store that is present but cannot be read raises OSError, never the ValueError a
+    proved-absent or proved-changed body raises: one failed read is not an end."""
     if not message_binding_valid(binding):
         raise ValueError("message-answer-binding-invalid")
-    projection = _read_cache_file() or {}
+    projection = _read_cache_file()
+    if projection is None:
+        try:
+            os.lstat(_cache_path())
+        except FileNotFoundError:
+            projection = {}
+        except OSError:
+            raise OSError("message-answer-storage-unreadable") from None
+        else:
+            raise OSError("message-answer-storage-unreadable")
     overlay = projection.get("selected_responses", {})
     if not _valid_selected_overlay(overlay):
-        raise ValueError("message-answer-storage-invalid")
+        raise OSError("message-answer-storage-unreadable")
     entry = overlay.get(binding["body_id"]) or {}
     identity = entry.get("identity") or {}
     text = _message_body(entry.get("response"), bound_bytes=binding["body_bytes"])
@@ -1138,7 +1313,10 @@ def message_answer_body(binding, *, current=False):
             or len(text.encode("utf-8")) != binding["body_bytes"]):
         raise ValueError("message-answer-body-missing-or-changed")
     if current:
-        signal = _read(_signal_path(binding))
+        signal_path = _signal_path(binding)
+        signal = _read(signal_path)
+        if not signal and _signal_file_unreadable(signal_path):
+            raise OSError("message-answer-storage-unreadable")
         if (not signal or signal.get("id") != binding["request_id"]
                 or signal.get("harness") != binding["harness"]
                 or signal.get("session_id") != binding["session_id"]
@@ -1150,14 +1328,17 @@ def message_answer_body(binding, *, current=False):
 
 
 def _answer_attachment_current(attachment, envelope):
+    """True / False / None as ``session_shell.answer_attachment_current``: proved
+    current, proved changed, or could not be read this once."""
     if attachment is None:
         return True  # Ordinary full-SID questions/queue keep their own contract.
     if not isinstance(attachment, dict):
         return False
+    if attachment.get("harness") != envelope.get("harness") \
+            or attachment.get("sid") != envelope.get("session_id"):
+        return False
     from session_shell import answer_attachment_current
-    return bool(attachment.get("harness") == envelope.get("harness")
-                and attachment.get("sid") == envelope.get("session_id")
-                and answer_attachment_current(attachment))
+    return answer_attachment_current(attachment)
 
 
 def message_answer_submission_current(binding):

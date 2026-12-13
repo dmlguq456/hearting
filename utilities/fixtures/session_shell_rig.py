@@ -156,6 +156,10 @@ while True:
         if re.match(r'\x1b[\]P_][^\x07]*$',buffer) and len(buffer)<512:break
         key=re.match(r'\x1b\[[0-9;?<>=$]*[A-Za-z~]',buffer)
         if key:
+            # `ARI_NATIVE_CLICK_DIALOG`: a mouse press opens the model dialog (the real OpenCode
+            # pane/dialog focus a click can take), painted from its fixture screen.
+            if os.environ.get('ARI_NATIVE_CLICK_DIALOG') and re.match(r'\x1b\[<\d+;\d+;\d+M',key.group()):
+                menu=True;buffer=buffer[key.end():];paint();continue
             # Up on an empty composer brings back the last prompt (a draft, painted).
             if key.group()=='\x1b[A' and not draft and history:
                 if mode=='slow-up':time.sleep(float(os.environ.get('ARI_NATIVE_LAG','4')))

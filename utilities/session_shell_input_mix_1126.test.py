@@ -87,10 +87,10 @@ class AltLetterThenCtrlBracketTest(unittest.TestCase):
 const fs=require('node:fs'),vm=require('node:vm'),a=require('node:assert/strict');
 const text=fs.readFileSync(process.argv[1]+'/host.cjs','utf8');
 const piece=name=>{const begin=text.search(new RegExp('^(?:async )?function '+name+'\\(','m'));return text.slice(begin,text.indexOf('\n}',begin)+2);};
-const code=text.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+piece('observeInput')+'\n'+piece('inputBytes');
+const code=text.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(text.match(/^const MOUSE_KEY=.*/m)||[''])[0]+'\n'+piece('observeInput')+'\n'+piece('inputBytes');
 function make(){
   const written=[],opened=[];
-  const s={Buffer,String,epoch:0,nativeEpoch:0,lastEnter:-1,typed:0,empty:true,keyTail:'',paste:false,relay:false,
+  const s={Buffer,String,epoch:0,nativeEpoch:0,lastEnter:-1,typed:0,moused:0,empty:true,keyTail:'',paste:false,relay:false,
     currentDelivery:null,screenRevision:0,keyRevision:-1,keyAt:0,performance:{now:()=>0},settings:undefined,table:null,
     fleetView:undefined,heldBytes:0,activated:true,ended:false,succeeding:false,
     block:{focused:false,question:null,answeredEscape:()=>false},popupShown:()=>false,sections:()=>['FLEET'],

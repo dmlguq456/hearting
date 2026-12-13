@@ -766,6 +766,20 @@ class DispatchCompletionJoinTest(unittest.TestCase):
                 self.assertFalse(recovery.get("changed"), recovery)
                 self.assertEqual(self.jobs.read_bytes(), original)
 
+    def test_readiness_leaves_a_namespace_local_lost_watcher_to_the_recovering_join(self):
+        # Its drain must be repeated from the recording namespace first; a read-only
+        # wait neither repeats it nor commits anything (the recovering join above does).
+        self.jobs.write_text(self.missing_watcher_row())
+        before = self.jobs.read_bytes()
+        with mock.patch.object(JOIN, "run_route_completion") as complete, \
+                mock.patch.object(JOIN, "resolve_residue_drain") as drain:
+            receipt = JOIN.join_selected_attempts(
+                jobs=self.jobs, expected_attempts={MISSING_WATCHER_ATTEMPT}, recover=False)
+        complete.assert_not_called()
+        drain.assert_not_called()
+        self.assertNotEqual(receipt["state"], "ready", receipt)
+        self.assertEqual(self.jobs.read_bytes(), before)
+
     def test_join_proceeds_after_residue_drain_refresh(self):
         self.jobs.write_text(self.residue_row(with_envelope=True))
         before = JOIN.current_attempt_row(self.jobs, "att-residue")
@@ -4507,6 +4521,67 @@ class RefusedCompletionHandOverTest(FinishedChildClosure):
         self.assertEqual(len(calls), 4, calls)
         notice.assert_not_called()
 
+    def lost_watcher_child(self, harness: str) -> JOIN.ChildRow:
+        """`harness_child`, launched detached, whose post-exit watcher has already ended."""
+        child = self.harness_child(harness)
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        ended.wait(timeout=10)
+        fields = child.raw.split("\t")
+        fields[5] += (f",launch_lifecycle=detached,reap_watch=post-exit,reap_watch_pid={ended.pid}"
+                      f",route_id=rt-readiness,route_hash=sha256:readiness,parent_attempt_id=att-parent"
+                      f",parent_completion_delivery=claude-parent-runtime,parent_sid=sess-{harness}")
+        self.jobs.write_text("\t".join(fields) + "\n", encoding="utf-8")
+        return JOIN.exact_attempt_row(self.jobs, child.attempt_id)
+
+    def test_readiness_closes_a_lost_watchers_refused_pass_typed_in_one_wait(self):
+        # Nothing carries a readiness pass's earlier refusal to the next one (a steward pass
+        # and a hook's process each start fresh), so the wait repeats it at once, as the
+        # watcher does with its second attempt, and the parent is told of the typed close.
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                child = self.lost_watcher_child(harness)
+                calls, stub = self.completion_sequence(child, "completion-rejected")
+                with stub:
+                    receipt = JOIN.join_selected_attempts(
+                        jobs=self.jobs, expected_attempts={child.attempt_id}, recover=False)
+                current = JOIN.exact_attempt_row(self.jobs, child.attempt_id)
+                self.assertEqual((current.status, current.metadata.get("note")),
+                                 ("done", "dead-route-completion-rejected"))
+                self.assertEqual(receipt["children"][0]["status"], "done", receipt)
+                self.assertEqual(len(calls), 4, calls)
+                records = list(JOIN.pending_delivery.record_directory(self.base, f"sess-{harness}")
+                               .glob("delivery-*.json"))
+                self.assertEqual(len(records), 1, records)
+
+    def test_a_codex_parents_settling_join_already_closes_a_lost_watchers_pass(self):
+        # A Codex parent's completion sidecar (`codex-managed-completion.py`) joins its
+        # session's children with settlement; that path takes the same row unchanged.
+        child = self.lost_watcher_child("codex")
+        fields = child.raw.split("\t")
+        fields[5] = (fields[5].replace("dispatch_depth=2", "dispatch_depth=1")
+                     .replace("parent_completion_delivery=claude-parent-runtime",
+                              "parent_completion_delivery=codex-native-queue") + ",launch_claimed=1")
+        self.jobs.write_text("\t".join(fields) + "\n", encoding="utf-8")
+        calls, stub = self.completion_sequence(child, "")
+        with stub:
+            receipt = JOIN.join_session_batch(
+                jobs=self.jobs, parent_session_id="sess-codex", expected_attempts={child.attempt_id},
+                parent_completion_delivery="codex-native-queue", recover_receiptless=True,
+                interval=0.05, timeout=5)
+        self.assertEqual(receipt["children"][0]["status"], "done", receipt)
+        self.assertEqual(len(calls), 1, calls)
+
+    def test_readiness_writes_nothing_for_a_row_without_a_recorded_watcher(self):
+        # A foreground or older row: its own writer closes it; the read-only wait stays read-only.
+        child = self.harness_child("codex")
+        before = self.jobs.read_bytes()
+        with mock.patch.object(JOIN, "run_route_completion") as complete:
+            receipt = JOIN.join_selected_attempts(
+                jobs=self.jobs, expected_attempts={child.attempt_id}, recover=False)
+        complete.assert_not_called()
+        self.assertEqual(receipt["children"][0]["status"], "open", receipt)
+        self.assertEqual(self.jobs.read_bytes(), before)
+
     def test_a_reason_other_than_a_completion_refusal_keeps_the_row_open(self):
         child = self.harness_child("codex")
         for reason in ("subsession-not-quiescent", "evidence-absent", "pending"):
@@ -4544,6 +4619,116 @@ class RefusedCompletionHandOverTest(FinishedChildClosure):
                                  reason)
                 close.assert_not_called()
         self.assertEqual(self.jobs.read_bytes(), before)
+
+
+class BlockedChildNoticeTest(FinishedChildClosure):
+    """A BLOCKED child's notice carries the blocker line its worker wrote.
+
+    2026-11-27: a fix worker made its commit, failed only at push and ended
+    BLOCKED, naming the push failure on its blocker line. Its parent's notice said
+    `inspect-done-failure` and nothing more, so the reason took a log read. The
+    notice now carries that line, escaped and bounded like a PASS note; every
+    other notice keeps its bytes.
+    """
+
+    TERMINAL_ROWS = RefusedCompletionHandOverTest.TERMINAL_ROWS
+
+    def closed_child(self, harness: str, verdict: str = "BLOCKED", blocker: str = "none") -> dict:
+        from dispatch_supervisor_terminal import classify_supervisor_log
+        self.count = getattr(self, "count", 0) + 1
+        attempt_id = unique_attempt_id(f"att-{harness}-{verdict.lower()}-{self.count}")
+        report = self.artifact / f"{attempt_id}.md"
+        report.write_text("report\n", encoding="utf-8")
+        log = self.base / f"{attempt_id}.{harness}.jsonl"
+        text = f"artifact: {report}\nverdict: {verdict}\nblocker: {blocker}"
+        log.write_text("\n".join(json.dumps(item) for item in self.TERMINAL_ROWS[harness](text))
+                       + "\n", encoding="utf-8")
+        # The row is closed as the terminal classifier reads this same log.
+        terminal = classify_supervisor_log(log, harness)
+        meta = {"attempt_id": attempt_id, "attempt_schema_version": "2", "dispatch_depth": "2",
+                "harness": harness, "log_file": str(log), "artifact_root": str(self.artifact),
+                "note": terminal.note, "failure_class": terminal.failure_class}
+        with self.jobs.open("a", encoding="utf-8") as handle:
+            handle.write("\t".join(["2026-11-27T03:24:00Z", "done", str(self.base), str(self.base),
+                                    f"{attempt_id}-slug", ",".join(f"{k}={v}" for k, v in meta.items())])
+                         + "\n")
+        return meta
+
+    def notices(self, meta: dict) -> tuple[str, str]:
+        """(the notice now, the notice without per-child lines -- main's bytes for a non-provider failure)."""
+        from dispatch_contract_base import _terminal_delivery_receipt
+        receipt = _terminal_delivery_receipt(meta)
+        return (JOIN.completion_followup_text(receipt, jobs=str(self.jobs)),
+                JOIN.completion_followup_text(receipt, jobs=str(self.jobs), include_provider_failure=False))
+
+    def test_a_blocked_child_notice_carries_its_blocker_line_on_every_harness(self):
+        from codex_dispatch_terminal import _escape_and_bound
+        blocker = ("push failed after commit: could not read Username\t\x1b[31m \x7f "
+                   + "x" * 700)
+        expected = _escape_and_bound(blocker)[0]
+        self.assertLessEqual(len(expected.encode("utf-8")), 512)
+        self.assertNotIn("x" * 700, expected)
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness):
+                meta = self.closed_child(harness, blocker=blocker)
+                self.assertEqual((meta["note"], meta["failure_class"]), ("dead-worker-blocked", "blocked"))
+                current, previous = self.notices(meta)
+                line = f"Blocker reported by {meta['attempt_id']}: {expected}"
+                # One added line in front; the rest is the notice as it was.
+                self.assertEqual(current, line + "\n" + previous)
+                self.assertTrue(line.startswith(f"Blocker reported by {meta['attempt_id']}: push failed after commit: "
+                                                "could not read Username\\t\\x1b[31m\\u2028\\x7f x"), line)
+                self.assertFalse(any(ord(char) < 32 or ord(char) in (127, 0x2028) for char in line), line)
+                self.assertEqual(len(current.splitlines()), len(previous.splitlines()) + 1)
+
+    def test_an_empty_or_none_blocker_leaves_the_notice_unchanged(self):
+        for harness in ("claude", "codex", "opencode"):
+            for blocker in ("none", "-"):
+                with self.subTest(harness=harness, blocker=blocker):
+                    meta = self.closed_child(harness, blocker=blocker)
+                    self.assertEqual(meta["note"], "dead-worker-blocked")
+                    current, previous = self.notices(meta)
+                    self.assertEqual(current, previous)
+                    self.assertNotIn("Blocker reported by", current)
+
+    def test_fail_pass_and_provider_failure_notices_are_unchanged(self):
+        for harness in ("claude", "codex", "opencode"):
+            for verdict, blocker in (("FAIL", "two tests fail"), ("PASS", "none")):
+                with self.subTest(harness=harness, verdict=verdict):
+                    meta = self.closed_child(harness, verdict, blocker)
+                    self.assertNotEqual(meta["note"], "dead-worker-blocked")
+                    current, previous = self.notices(meta)
+                    self.assertEqual(current, previous)
+                    self.assertNotIn("Blocker reported by", current)
+        # A provider failure keeps its own line and gains none.
+        meta = self.closed_child("claude", blocker="push failed")
+        self.jobs.write_text(self.jobs.read_text().replace(
+            f"attempt_id={meta['attempt_id']},", f"attempt_id={meta['attempt_id']},provider_failure_kind=refusal,"),
+            encoding="utf-8")
+        current, previous = self.notices(meta)
+        self.assertEqual(current.splitlines()[0], f"Provider failure for {meta['attempt_id']} was refusal.")
+        self.assertNotIn("Blocker reported by", current)
+
+    def test_a_missing_or_unreadable_log_or_row_leaves_the_notice_unchanged(self):
+        cases = {
+            "missing": lambda log: log.unlink(),
+            "directory": lambda log: (log.unlink(), log.mkdir()),
+            "not-json": lambda log: log.write_text("artifact: -\nverdict: BLOCKED\nblocker: push failed\n"),
+            "not-utf8": lambda log: log.write_bytes(b"\xff\xfe\x00" * 8),
+        }
+        for case, damage in cases.items():
+            with self.subTest(case=case):
+                meta = self.closed_child("codex", blocker="push failed")
+                damage(Path(meta["log_file"]))
+                current, previous = self.notices(meta)
+                self.assertEqual(current, previous)
+                self.assertNotIn("Blocker reported by", current)
+        with self.subTest(case="row-absent"):
+            meta = self.closed_child("codex", blocker="push failed")
+            self.jobs.write_text("", encoding="utf-8")
+            current, previous = self.notices(meta)
+            self.assertEqual(current, previous)
+            self.assertNotIn("Blocker reported by", current)
 
 
 class StageAdvanceReceiptNegotiationTest(unittest.TestCase):
@@ -6597,6 +6782,101 @@ class WorkContinuationReceiptTest(unittest.TestCase):
                 self.assertLess(notice.index(str(report)), notice.index("correction_command"))
                 self.assertNotIn("Continue the existing work with its exact handle:", notice)
                 self.assertNotIn("capability-route.py start", notice)
+
+    def test_blocked_owner_delivered_body_without_blocker_line_stays_a_match_variant(self):
+        # Delivery recovery matches an already-sent body against
+        # completion_match_followups. A BLOCKED owner's delivered body (the
+        # blocked_owner_followup text) predates the blocker line added for
+        # depth-2 children; the line must not push that body out of the
+        # variants, or recovery cannot recognize it (duplicate injection,
+        # an ACKed queue entry never reclaimed).
+        root = self.path.parent
+        reports = root / "reports"
+        reports.mkdir(exist_ok=True)
+        report = reports / "owner-report.md"
+        report.write_text("The person must choose the policy.\n")
+        log = root / "owner.jsonl"
+        log.write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+            "text": f"artifact: {report}\nverdict: BLOCKED\nblocker: Choose the policy."}}) + "\n"
+            + json.dumps({"type": "turn.completed"}) + "\n")
+        receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked",
+                                        artifact_root=str(reports), log_file=str(log))
+        delivered = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
+        self.assertNotIn("Blocker reported by", delivered)
+        variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        self.assertIn(delivered, variants)
+        self.assertEqual(variants[0], delivered)
+        # Answered (a correction is retained): the delivered unanswered body
+        # still matches through the ignore_answer variant, and the answered
+        # current body carries no blocker line either.
+        with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
+            answered_current = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
+            answered_variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        self.assertNotIn("Blocker reported by", answered_variants[0])
+        self.assertIn(answered_current, answered_variants)
+        self.assertIn(delivered, answered_variants)
+
+    def test_mixed_blocked_owner_receipt_delivered_body_stays_a_match_variant(self):
+        # The suppression above is per child: a sibling BLOCKED frame in the
+        # same receipt still contributes its blocker line. The legacy variant
+        # omits the blocked-owner body and the current/ignore_answer variants
+        # prepend the sibling's line, so the body main delivered before the
+        # blocker line existed matches no variant (duplicate injection, an
+        # ACKed queue entry never reclaimed). The suppression must therefore
+        # be receipt-wide: one dead-worker-blocked owner suppresses every
+        # child's blocker line in every variant, answered or not.
+        from route_identity import route_hash, route_id_from_hash
+
+        root = self.path.parent
+        reports = root / "reports"
+        reports.mkdir(exist_ok=True)
+        report = reports / "owner-report.md"
+        report.write_text("The person must choose the policy.\n")
+        log = root / "owner.jsonl"
+        log.write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+            "text": f"artifact: {report}\nverdict: BLOCKED\nblocker: Choose the policy."}}) + "\n"
+            + json.dumps({"type": "turn.completed"}) + "\n")
+        owner_receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked",
+                                              artifact_root=str(reports), log_file=str(log))
+        frame_route = {"work_request": {"text": "frame task", "owner_harness": "codex"}}
+        frame_route["route_hash"] = route_hash(frame_route)
+        frame_route["route_id"] = route_id_from_hash(frame_route["route_hash"])
+        frame_path = root / "frame-route.json"
+        frame_path.write_text(json.dumps(frame_route))
+        frame_report = reports / "frame-report.md"
+        frame_report.write_text("The frame policy is missing.\n")
+        frame_log = root / "frame.jsonl"
+        frame_log.write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+            "text": f"artifact: {frame_report}\nverdict: BLOCKED\nblocker: Frame policy missing."}}) + "\n"
+            + json.dumps({"type": "turn.completed"}) + "\n")
+        frame_aid = unique_attempt_id("att-frame")
+        with self.jobs.open("a", encoding="utf-8") as handle:
+            handle.write(row("done", frame_aid, "parent", "task", "dead-worker-blocked",
+                process_metadata={
+                    "dispatch_depth": "1", "worker_type": "frame", "route_file": str(frame_path),
+                    "route_id": frame_route["route_id"], "route_hash": frame_route["route_hash"],
+                    "launch_started": "1", "failure_class": "blocked",
+                    "artifact_root": str(reports), "log_file": str(frame_log),
+                }))
+        receipt = {"job_registry": str(self.jobs), "children": [
+            owner_receipt["children"][0],
+            {"attempt_id": frame_aid, "required_action": "inspect-done-failure"},
+        ]}
+        # The pre-blocker-line body (base 325616be6 rendered no blocker line,
+        # and _completion_work_followup is unchanged since): the blocked-owner
+        # text followed by the frame sibling's generic handle.
+        delivered = JOIN._completion_work_followup(receipt, jobs=str(self.jobs))
+        self.assertNotIn("Blocker reported by", delivered)
+        self.assertIn("ended BLOCKED", delivered)
+        variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        self.assertIn(delivered, variants)
+        self.assertNotIn("Blocker reported by", "\n".join(variants))
+        # Answered (a correction is retained): the delivered body must still
+        # match, through the ignore_answer variant, both with and without it.
+        with mock.patch("dispatch_replacement._retained_corrections", return_value=[{"text": "Proceed."}]):
+            answered_variants = JOIN.completion_match_followups(receipt, jobs=str(self.jobs))
+        self.assertIn(delivered, answered_variants)
+        self.assertNotIn("Blocker reported by", "\n".join(answered_variants))
 
     def test_runtime_exit_and_capacity_notices_keep_the_original_start_text(self):
         from parent_next_directive import resume_command
