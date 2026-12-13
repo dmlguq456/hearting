@@ -882,6 +882,62 @@ class F100cSenderAndStewardTest(unittest.TestCase):
         self.assertEqual(json.loads(peer_message.steward_marker_path("claude", "sid-b").read_text())
                          ["schema_version"], 2)
 
+    def _anchored_start_marker(self):
+        ts = "2026-09-06T00:00:00Z"
+        path = peer_message.steward_marker_path("claude", "sid-a")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schema_version": 2, "harness": "claude", "session_id": "sid-a",
+            "since": ts, "updated": ts, "generation": "gen-1",
+            "targets": {
+                "started-name": {"harness": "codex", "session_id": None, "name": "started-name",
+                                 "kind": "start", "source": "start", "pane": "w1:p1",
+                                 "server": "default", "start_process": [4242, "1000"], "ts": ts},
+                "other": {"harness": "claude", "session_id": "other", "name": "other",
+                          "kind": "watch", "source": "watch", "ts": ts}}}))
+        return path
+
+    def test_complete_started_target_fills_only_the_exactly_anchored_entry(self):
+        path = self._anchored_start_marker()
+        before = path.read_bytes()
+        anchor = [4242, "1000"]
+        # A reused pid (same pid, another start tick) and another pid fill nothing.
+        self.assertFalse(peer_message.complete_started_target(
+            "claude", "sid-a", target_harness="codex", anchor=[4242, "9999"],
+            target_session_id="sid-child"))
+        self.assertFalse(peer_message.complete_started_target(
+            "claude", "sid-a", target_harness="codex", anchor=[777, "1000"],
+            target_session_id="sid-child"))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(peer_message.complete_started_target(
+            "claude", "sid-a", target_harness="codex", anchor=anchor,
+            target_session_id="sid-child"))
+        data = json.loads(path.read_text())
+        self.assertEqual(data["generation"], "gen-1")
+        self.assertEqual(set(data["targets"]), {"sid-child", "other"})
+        entry = data["targets"]["sid-child"]
+        self.assertEqual(entry["session_id"], "sid-child")
+        self.assertEqual(entry["start_process"], anchor)
+        self.assertEqual(entry["pane"], "w1:p1")
+        self.assertEqual(entry["ts"], "2026-09-06T00:00:00Z")
+        # Once filled, the same completion is a no-op: nothing is written again.
+        filled = path.read_bytes()
+        self.assertFalse(peer_message.complete_started_target(
+            "claude", "sid-a", target_harness="codex", anchor=anchor,
+            target_session_id="sid-child"))
+        self.assertEqual(path.read_bytes(), filled)
+
+    def test_complete_started_target_refuses_an_ambiguous_anchor(self):
+        path = self._anchored_start_marker()
+        data = json.loads(path.read_text())
+        data["targets"]["second"] = {**data["targets"]["started-name"], "name": "second"}
+        path.write_text(json.dumps(data))
+        before = path.read_bytes()
+        self.assertFalse(peer_message.complete_started_target(
+            "claude", "sid-a", target_harness="codex", anchor=[4242, "1000"],
+            target_session_id="sid-child"))
+        self.assertEqual(path.read_bytes(), before)
+
     def _write_marker(self, harness, sid, targets, updated="2026-09-06T00:00:00Z"):
         path = peer_message.steward_marker_path(harness, sid)
         path.parent.mkdir(parents=True, exist_ok=True)
