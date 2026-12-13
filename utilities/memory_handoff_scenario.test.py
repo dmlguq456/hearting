@@ -647,9 +647,10 @@ def run_compare(raw: Path, output: Path, scratch: Path, baseline: str, persisten
             temp_runtime = scratch / ('replay-' + name)
             temp_runtime.mkdir()
             command = [sys.executable, '-B', Path(__file__).resolve(), '--mode', 'replay',
-                       '--raw-dir', raw / name, '--output', output / name, '--runtime-dir', temp_runtime]
-            # Both children continue inside this comparison's isolated test run.
-            run_env = {**env, 'SCENARIO_SOURCE_ROOT': str(tree),
+                       '--raw-dir', raw / name, '--output', output / name]
+            # These internal temp directories belong to the already isolated
+            # comparison. The runner may place them outside the CLI's /tmp root.
+            run_env = {**env, 'SCENARIO_SOURCE_ROOT': str(tree), 'TMPDIR': str(temp_runtime),
                        'HEARTING_TEST_ISOLATED': os.environ['HEARTING_TEST_ISOLATED']}
             result = subprocess.run([str(x) for x in command], env=run_env, text=True,
                                     capture_output=True, timeout=600)
