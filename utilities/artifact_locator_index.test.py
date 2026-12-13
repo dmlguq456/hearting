@@ -1748,6 +1748,59 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
         self._each_scene(scene)
 
 
+class FinalizeScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
+    """A finalize scans its campaign once: its index precheck hands its scan to
+    the same seal's index update (the begin's hand-over, on the finalize side),
+    so the campaign is not read twice under the admission lock."""
+
+    def setUp(self):
+        super().setUp()
+        self.activate()
+        self.scans = []
+        self.counting = True
+        real_scan = loc.scan_campaign
+
+        def counted(*args, **kwargs):
+            if self.counting:
+                self.scans.append(Path(args[1]).name)
+            return real_scan(*args, **kwargs)
+
+        patcher = mock.patch.object(loc, "scan_campaign", side_effect=counted)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.n = 0
+
+    def _sealed(self):
+        self.n += 1
+        gate = f"fin-once-{self.n}"
+        route, route_file = self.route(slug=gate, gate_source=gate)
+        result = P.begin(self.root, route_file=route_file, capability="autopilot-code",
+                         intensity="direct")
+        self.write_output(result)
+        self.close(route, route_file)
+        P.finalize(self.root, cycle_id=result["cycle_id"])
+        return result
+
+    def test_finalize_reads_its_campaign_once_and_the_index_matches(self):
+        for _ in range(40):
+            self._sealed()
+        self.n += 1
+        route, route_file = self.route(slug=f"fin-once-{self.n}", gate_source=f"fin-once-{self.n}")
+        result = P.begin(self.root, route_file=route_file, capability="autopilot-code",
+                         intensity="direct")
+        self.write_output(result)
+        self.close(route, route_file)
+        rel = Path(result["cycle_dir"]).parent.name
+        self.scans.clear()
+        P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(self.scans.count(rel), 1)
+        self.counting = False
+        try:
+            self.assert_index_matches_full_rebuild("finalize hand-over")
+        finally:
+            self.counting = True
+
+
 class BeginBesideARequestTest(Q.S.SourceRepoStartBase):
     """`BeginScansItsCampaignOnceTest`'s second-review scenes in a campaign holding a request.
 

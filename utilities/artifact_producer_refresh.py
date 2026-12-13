@@ -1995,6 +1995,7 @@ def _commit_sealed(
     root: Path, record: Mapping[str, Any], document: Mapping[str, Any], digest: str, *, now: Optional[float],
     index: Optional[artifact_index.IndexDocument] = None, previous_digest: Optional[str] = None,
     excluded_count: Optional[int] = None, excluded_roots: Sequence[str] = (),
+    prepared=None,
 ) -> None:
     """Apply a published manifest to the index and the cycle record.
 
@@ -2002,7 +2003,8 @@ def _commit_sealed(
     already closed cycle (`previous_digest` names the one it replaces) swaps the
     cycle's row instead, on that digest (§45 D-124), keeps `sealed_on`, and does
     not announce a close again.  `index`, when given, is the one read the caller
-    already made under the admission lock."""
+    already made under the admission lock.  `prepared`, when given, is that
+    caller's hand_over index precheck, handed to the locator update below."""
     directory = cycle_dir(root, record["campaign_id"], record["cycle_id"], record)
     if index is None:
         index = artifact_admission.load_index(root)
@@ -2059,7 +2061,8 @@ def _commit_sealed(
     # The seal is committed above.  The campaign locator index is a rebuildable view (readers scan
     # the records), so a failed write only warns; the next update of this campaign rescans it.
     try:
-        artifact_locator.update_indexes(root, [record["campaign_id"]])
+        artifact_locator.update_indexes(root, [record["campaign_id"]], prepared=prepared,
+                                        changed=directory if prepared is not None else None)
     except (OSError, artifact_locator.LocatorError) as exc:
         print(f"locator_index_update skipped campaign={record['campaign_id']} "
               f"error={type(exc).__name__}", file=sys.stderr)
