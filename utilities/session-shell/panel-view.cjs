@@ -2691,6 +2691,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // (12-14: SCHEDULED gives way before SHELL's tail: its rows go one by one, then its head.)
     give(()=>kept.SCHEDULED&&take.SCHEDULED>1,()=>{take.SCHEDULED--;},()=>{take.SCHEDULED++;},'route');
     give(()=>kept.SCHEDULED&&take.SCHEDULED>0,()=>{take.SCHEDULED=0;},()=>{take.SCHEDULED=1;},'route');
+    // (12-14 R3: short of rows the whole SCHEDULED section yields, head included,
+    // before SHELL gives up anything — a reservation never crowds out a live command.)
+    give(()=>kept.SCHEDULED,()=>{kept.SCHEDULED=false;},()=>{kept.SCHEDULED=true;},'route');
     give(()=>kept.SHELL&&shellTail()>0,()=>{take.SHELL_TAIL=0;},()=>{take.SHELL_TAIL=1;},'route');
     // (12-09: one second row a step, the last command's first.)
     give(()=>kept.SHELL&&shellTwos()>0,()=>{take.SHELL_TWO=shellTwos()-1;},()=>{take.SHELL_TWO++;},'route');

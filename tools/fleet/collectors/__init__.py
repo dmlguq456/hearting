@@ -1305,7 +1305,7 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
                        for sid in (getattr(sess, "session_id", None),
                                    *(getattr(sess, "session_aliases", None) or ()))} - {None}
         snapshot.scheduled_unattributed = _scheduled_collector.unattributed(
-            _scheduled_collector.collect(crontab=True), _known_tags)
+            _scheduled_collector.collect(), _known_tags)
     except Exception:
         snapshot.scheduled_unattributed = []
     if not sessions and not jobs and node_evidence:

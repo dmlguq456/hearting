@@ -566,17 +566,12 @@ def _store_task(state, key, item):
         state["overflow"] = True
 
 
-# -- transcript-observed reservations (12-14): `systemd-run` timer creations and
-# Claude cron tool calls seen by the incremental readers below, tied to the session
-# whose transcript carried them. No new reads and no new index on disk: these are
-# byproducts of rows already scanned for the SHELL box, kept as unit names and
-# redacted summaries only.
+# -- transcript-observed reservations (12-14): `systemd-run` timer creations seen
+# by the incremental readers below, tied to the session whose transcript carried
+# them — but only once that call's success names the unit. No new reads and no
+# new index on disk: byproducts of rows already scanned for the SHELL box.
 _UNIT_OWNERS = OrderedDict()
-_CRON_JOBS = OrderedDict()
 _MAX_UNIT_OWNERS = 512
-_MAX_CRON_JOBS = 256
-_CRON_ID = re.compile(r"(?:job|task|id)[^\w\n]{0,4}([A-Za-z0-9_-]{4,})", re.I)
-_CRON_ID_HEX = re.compile(r"\b([0-9a-f]{8,})\b")
 _TIMER_TRIGGERS = ("--on-calendar", "--on-active", "--on-boot", "--on-unit-active",
                    "--on-battery", "--on-ac")
 _TIMER_PROPS = ("OnCalendar=", "OnActiveSec=", "OnBootSec=", "OnUnitActiveSec=")
@@ -584,7 +579,6 @@ _TIMER_PROPS = ("OnCalendar=", "OnActiveSec=", "OnBootSec=", "OnUnitActiveSec=")
 
 def _reset_transcript_reservations():
     _UNIT_OWNERS.clear()
-    _CRON_JOBS.clear()
 
 
 def _systemd_run_timer_unit(command):
@@ -642,8 +636,9 @@ def _systemd_run_timer_unit(command):
     return None
 
 
-def _record_systemd_run(command, harness, session_id):
-    unit = _systemd_run_timer_unit(command)
+def _add_unit_owner(unit, harness, session_id):
+    """Tie a timer unit to a session — only ever called once the creating
+    command's success is confirmed (see the readers' finalize steps)."""
     if not unit or not isinstance(session_id, str) or not session_id:
         return
     _UNIT_OWNERS.setdefault(unit, set()).add((harness, session_id))
@@ -652,77 +647,11 @@ def _record_systemd_run(command, harness, session_id):
         _UNIT_OWNERS.popitem(last=False)
 
 
-def _cron_job_id(text):
-    match = _CRON_ID.search(text or "") or _CRON_ID_HEX.search(text or "")
-    return match.group(1) if match else None
-
-
-def _remember_cron_job(key, row):
-    _CRON_JOBS[key] = row
-    _CRON_JOBS.move_to_end(key)
-    while len(_CRON_JOBS) > _MAX_CRON_JOBS:
-        _CRON_JOBS.popitem(last=False)
-
-
-def _forget_cron_job(job_id):
-    if not job_id:
-        return
-    for key in [k for k, v in _CRON_JOBS.items() if k == job_id or v.get("job_id") == job_id]:
-        _CRON_JOBS.pop(key, None)
-
-
-def _claude_cron_tool_use(state, part, session_id, stamp):
-    """Record a CronCreate/ScheduleWakeup call pending its result; a CronDelete
-    forgets its job at once. The scheduled collector computes cron elapses."""
-    name = part.get("name")
-    inputs = part.get("input") if isinstance(part.get("input"), dict) else {}
-    if name == "CronDelete":
-        _forget_cron_job(inputs.get("id") if isinstance(inputs.get("id"), str) else None)
-        return
-    call_id = part.get("id")
-    if not isinstance(call_id, str) or not call_id:
-        return
-    pending = state.setdefault("cron_calls", {})
-    if name == "CronCreate":
-        pending[call_id] = {
-            "kind": "cron",
-            "spec": inputs.get("cron") if isinstance(inputs.get("cron"), str) else None,
-            "name": command_summary(inputs.get("prompt") or inputs.get("reason")),
-            "owner": ("claude", session_id), "created_at": stamp}
-    else:
-        delay = inputs.get("delaySeconds")
-        pending[call_id] = {
-            "kind": "wakeup",
-            "at": (stamp + delay if type(stamp) in (int, float)
-                   and type(delay) in (int, float) else None),
-            "name": command_summary(inputs.get("reason") or inputs.get("prompt")),
-            "owner": ("claude", session_id), "created_at": stamp}
-    while len(pending) > 64:
-        pending.pop(next(iter(pending)))
-
-
-def _finalize_cron_result(state, call_id, result_text):
-    pending = state.get("cron_calls", {})
-    entry = pending.pop(call_id, None) if isinstance(call_id, str) else None
-    if not isinstance(entry, dict):
-        return
-    job_id = _cron_job_id(result_text) if entry.get("kind") == "cron" else None
-    key = job_id or ("call:" + str(call_id))
-    _remember_cron_job(key, {**entry, "key": key, "job_id": job_id})
-
-
-def transcript_reservations(now=None):
-    """(unit -> {(harness, sid)}, cron rows) observed in transcripts so far.
-
-    One-shot wakeup rows fall out 24h after their elapse; cron-create rows keep
-    their spec and the scheduled collector computes each next elapse."""
-    now = time.time() if now is None else now
-    for key in [k for k, v in _CRON_JOBS.items()
-                if v.get("kind") == "wakeup" and type(v.get("at")) in (int, float)
-                and now - v["at"] > 86400]:
-        _CRON_JOBS.pop(key, None)
-    return ({u: set(o) for u, o in _UNIT_OWNERS.items()},
-            [dict(v) for v in _CRON_JOBS.values()])
+def transcript_unit_owners():
+    """``unit -> {(harness, sid)}`` for timer creations confirmed successful in
+    transcripts read so far. In-memory only: after a restart it refills as the
+    incremental readers rescan, and until then those timers read unattributed."""
+    return {u: set(o) for u, o in _UNIT_OWNERS.items()}
 
 
 def _claude_result_text(content):
@@ -1153,15 +1082,24 @@ def read_claude_jobs(path, *, session_id, attempt_id=None, now=None):
                             "started_at": stamp,
                             "run_in_background": inputs.get("run_in_background") is True,
                         })
-                    _record_systemd_run(inputs.get("command"), "claude", session_id)
-                elif (row_type == "assistant" and part.get("type") == "tool_use"
-                        and part.get("name") in ("CronCreate", "CronDelete", "ScheduleWakeup")):
-                    _claude_cron_tool_use(state, part, session_id, stamp)
+                    # A named systemd-run timer is only a claim until its result
+                    # confirms success (finalized in the tool_result branch).
+                    pending_unit = _systemd_run_timer_unit(inputs.get("command"))
+                    if pending_unit and isinstance(call_id, str) and call_id:
+                        pending_units = state.setdefault("systemd_calls", {})
+                        pending_units[call_id] = pending_unit
+                        while len(pending_units) > 64:
+                            pending_units.pop(next(iter(pending_units)))
                 elif row_type == "user" and part.get("type") == "tool_result":
                     if metadata_conflict:
                         continue
                     call_id = part.get("tool_use_id")
-                    _finalize_cron_result(state, call_id, _claude_result_text(part.get("content")))
+                    pending_unit = (state.get("systemd_calls", {}).pop(call_id, None)
+                                    if isinstance(call_id, str) else None)
+                    if pending_unit and part.get("is_error") is not True and (
+                            f"Running timer as unit: {pending_unit}"
+                            in _claude_result_text(part.get("content"))):
+                        _add_unit_owner(pending_unit, "claude", session_id)
                     call = state["calls"].pop(call_id, None)
                     if not isinstance(call, dict):
                         continue
@@ -1422,7 +1360,6 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
                 _mark_partial(state, "native-command-event-missing-item-id")
                 continue
             stamp = _row_time(row) or _row_time(event)
-            _record_systemd_run(item.get("command"), "codex", session_id)
             job_key = "item:" + item_id
             prior = state["jobs"].get(job_key, {})
             completed = event_type == "item.completed"
@@ -1485,6 +1422,12 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
             job.setdefault("current_execution_reason",
                            "app-server-command-record-does-not-confirm-background-execution")
             _store_task(state, job_key, job)
+            if completed and exit_code == 0:
+                unit = _systemd_run_timer_unit(item.get("command"))
+                output = item.get("aggregated_output")
+                if unit and isinstance(output, str) and (
+                        f"Running timer as unit: {unit}" in output):
+                    _add_unit_owner(unit, "codex", session_id)
             continue
         if (event_type == "item_completed" and isinstance(item, dict)
                 and item.get("type") == "CommandExecution"):
@@ -2193,8 +2136,6 @@ def observe_jobs(jobs, *, now=None, parent_pid=None, parent_start=None, attempt_
                     item.update(current_execution_state="unknown",
                                 current_execution_reason="exact-writer-not-observed-this-collection")
             normalized.append(item)
-            if item.get("harness") == "opencode":
-                _record_systemd_run(item.get("command"), "opencode", item.get("session_id"))
     visible = display_shell_jobs(normalized, now=now)
     candidates = []
     needs_candidates = any(

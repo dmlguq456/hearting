@@ -6371,14 +6371,14 @@ def session_shells(snapshot, keys):
 
 def session_scheduled(snapshot, keys):
     """``{"<harness>\\0<session id>": [row, ...]}``: the SCHEDULED box rows of each displayed
-    session (12-14). A systemd/crontab row is tied to its session by the ``[tag]`` marker in
-    its description or comment, resolved against the displayed sessions' assigned tags; a
+    session (12-14). A systemd row is tied to its session by the ``[tag]`` marker in
+    its description, resolved against the displayed sessions' assigned tags; a
     hearting peer watch carries its owner's harness and session id outright. Anything else
     stays off every panel (it belongs to Fleet's unattributed list)."""
     from tools.fleet.collectors import scheduled as scheduled_collector
     from tools.fleet.session_tags import assigned_tags
     try:
-        rows = scheduled_collector.collect(crontab=True)
+        rows = scheduled_collector.collect()
     except Exception:
         return {}
     tag_of = assigned_tags()

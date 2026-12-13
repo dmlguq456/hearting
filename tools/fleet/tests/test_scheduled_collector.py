@@ -34,7 +34,9 @@ def stamp(epoch):
 
 
 def show_block(unit, description="", service=None, last=None, nxt=None, result=None, status=None,
-               fragment=None):
+               fragment=""):
+    # fragment="" is a successful read of a transient unit (empty FragmentPath);
+    # fragment=None omits the property entirely (an unreadable classification).
     lines = [f"Id={unit}"]
     if fragment is not None:
         lines.append(f"FragmentPath={fragment}")
@@ -84,7 +86,6 @@ class ScheduledCollectorTests(unittest.TestCase):
 
     def collect(self, now, runner, **kw):
         kw.setdefault("watch_root", str(Path(self.temp.name) / "no-watches"))
-        kw.setdefault("at_dir", str(Path(self.temp.name) / "no-at"))
         return scheduled.collect(now=now, runner=runner, **kw)
 
     def test_scheduled_timer_with_marker(self):
@@ -130,6 +131,7 @@ class ScheduledCollectorTests(unittest.TestCase):
         self.collect(NOW0, runner1)   # the snapshot learns both pending timers
         journals = {
             "gone.service": "Dec 14 07:00:20 systemd[1]: Started gone.service - 일회성 확인.\n"
+                            "Dec 14 07:00:23 systemd[1]: Finished gone.service - 일회성 확인.\n"
                             "Dec 14 07:00:23 systemd[1]: gone.service: Consumed 3s CPU time.\n",
             "badgone.service": "Dec 14 07:00:20 systemd[1]: Started badgone.service - 일회성 실패.\n"
                                "Dec 14 07:00:21 systemd[1]: badgone.service: Main process exited, code=exited, status=1/FAILURE\n",
@@ -163,39 +165,8 @@ class ScheduledCollectorTests(unittest.TestCase):
         self.assertEqual(by_id["gone2.timer"]["state"], "unknown")
         self.assertEqual(by_id["soon.timer"]["state"], "cancelled")
 
-    def test_crontab_comment_only_never_reads_command(self):
-        text = ("# [b3] 야간 정리\n"
-                "0 4 * * * TOKEN=supersecretvalue /opt/run.sh --key abcdefghij\n"
-                "# 태그 없는 주기 점검\n"
-                "*/10 * * * * /usr/bin/check.sh\n"
-                "30 5 * * * /usr/bin/bare.sh\n")
-        rows = self.collect(NOW0, fake_runner(), crontab=text)
-        by_name = {r["name"]: r for r in rows}
-        tagged = [r for r in rows if r["tag"] == "b3"]
-        self.assertEqual(len(tagged), 1)
-        self.assertIn("야간 정리", tagged[0]["name"])
-        self.assertEqual(tagged[0]["at"],
-                         time.mktime((2026, 12, 15, 4, 0, 0, 0, 0, -1)))
-        for row in rows:
-            self.assertNotIn("supersecretvalue", json.dumps(row, ensure_ascii=False))
-            self.assertNotIn("run.sh", json.dumps(row, ensure_ascii=False))
-        plain = [r for r in rows if r["tag"] is None]
-        self.assertEqual(len(plain), 1)
-        self.assertIn("주기 점검", plain[0]["name"])
-        self.assertEqual(len(rows), 2)   # the bare (uncommented) job is no session's row
-
-    def test_cron_next_or_rule(self):
-        # dom=15 or dow=Monday: from Mon 2026-12-14 06:00 the 15th 04:00 wins.
-        self.assertEqual(scheduled._cron_next("0 4 15 * 1", NOW0),
-                         time.mktime((2026, 12, 15, 4, 0, 0, 0, 0, -1)))
-        self.assertEqual(scheduled._cron_next("0 4 * * 1", NOW0),
-                         time.mktime((2026, 12, 21, 4, 0, 0, 0, 0, -1)))
-
-    def test_at_spool_and_watch_rows(self):
+    def test_watch_rows(self):
         root = Path(self.temp.name)
-        at_dir = root / "atjobs"
-        at_dir.mkdir()
-        (at_dir / "42").write_text("%f\nsome command TOKEN=x\n" % (NOW0 + 3600))
         watch_root = root / "peer-watches"
         watch_root.mkdir()
         (watch_root / "w1.json").write_text(json.dumps(
@@ -209,13 +180,7 @@ class ScheduledCollectorTests(unittest.TestCase):
         old_arm.write_text(json.dumps(
             {"steward": {"harness": "claude", "session_id": "sid-b3"}, "target": "x"}))
         os.utime(old_arm, (NOW0 - 90000, NOW0 - 90000))   # past the 24h retention: history, not a row
-        rows = self.collect(NOW0, fake_runner(), watch_root=str(watch_root),
-                            at_dir=str(at_dir))
-        at_rows = [r for r in rows if r["source"] == "at"]
-        self.assertEqual(len(at_rows), 1)
-        self.assertEqual(at_rows[0]["at"], NOW0 + 3600)
-        self.assertIsNone(at_rows[0]["tag"])
-        self.assertNotIn("some command", json.dumps(at_rows[0], ensure_ascii=False))
+        rows = self.collect(NOW0, fake_runner(), watch_root=str(watch_root))
         watches = {r["id"]: r for r in rows if r["source"] == "watch"}
         self.assertEqual(watches["watch:w1"]["owner"], ("claude", "sid-b3"))
         self.assertEqual(watches["watch:w1"]["state"], "scheduled")
@@ -320,8 +285,8 @@ process.stdout.write(view.scheduledBody({model, columns:48}).map(plain).join('\n
         self.assertIn("예약", tall)
         self.assertIn("systemd 타이머 · 다음 실행 대기", tall)   # the popup body, same run
         tiny = self.render(8).split("===BODY===")[0]
-        self.assertIn("SCHEDULED", tiny)                 # its head still stands
-        self.assertNotIn("d7 작업 재개 확인", tiny)        # its rows yielded first
+        self.assertNotIn("SCHEDULED", tiny)              # short of rows it yields whole, head included
+        self.assertIn("SHELL", tiny)                     # the live command keeps its place
 
 
 def _iso(epoch):
@@ -349,7 +314,7 @@ class TranscriptAttributionTests(unittest.TestCase):
                            [{"type": "tool_use", "id": "t1", "name": "Bash",
                              "input": {"command": command}}])
 
-    def demo_runner(self, description="D7 재개 확인", fragment=None):
+    def demo_runner(self, description="D7 재개 확인", fragment=""):
         return fake_runner(
             timers=timers_line("demo.timer", "demo.service") + "\n",
             shows={"demo.timer": show_block("demo.timer", description, "demo.service",
@@ -358,14 +323,21 @@ class TranscriptAttributionTests(unittest.TestCase):
     def collect(self, runner):
         return scheduled.collect(
             now=NOW0, runner=runner,
-            watch_root=str(Path(self.temp.name) / "no-watches"),
-            at_dir=str(Path(self.temp.name) / "no-at"))
+            watch_root=str(Path(self.temp.name) / "no-watches"))
+
+    def systemd_result_row(self, sid="sid-b3", epoch=NOW0, text="Running timer as unit: demo.timer",
+                           is_error=None):
+        part = {"type": "tool_result", "tool_use_id": "t1", "content": text}
+        if is_error is not None:
+            part["is_error"] = is_error
+        return _claude_row("user", epoch, sid, [part])
 
     def test_named_systemd_run_attributes_to_its_session_panel(self):
-        path = self.write_transcript("b3.jsonl", [self.bash_row(
-            "systemd-run --user --unit=demo --on-calendar='2026-12-15 04:00' /bin/true")])
+        path = self.write_transcript("b3.jsonl", [
+            self.bash_row("systemd-run --user --unit=demo --on-calendar='2026-12-15 04:00' /bin/true"),
+            self.systemd_result_row()])
         shell_jobs.read_claude_jobs(path, session_id="sid-b3")
-        owners, _cron = shell_jobs.transcript_reservations(NOW0)
+        owners = shell_jobs.transcript_unit_owners()
         self.assertEqual(owners.get("demo.timer"), {("claude", "sid-b3")})
         rows = self.collect(self.demo_runner())
         mine = [r for r in rows if r["id"] == "demo.timer"]
@@ -382,9 +354,10 @@ class TranscriptAttributionTests(unittest.TestCase):
 
     def test_same_unit_in_two_sessions_stays_unattributed(self):
         for sid in ("sid-b3", "sid-c9"):
-            path = self.write_transcript(sid + ".jsonl", [self.bash_row(
-                "systemd-run --user --unit=demo --on-calendar='2026-12-15 04:00' /bin/true",
-                sid=sid)])
+            path = self.write_transcript(sid + ".jsonl", [
+                self.bash_row("systemd-run --user --unit=demo --on-calendar='2026-12-15 04:00' /bin/true",
+                              sid=sid),
+                self.systemd_result_row(sid=sid)])
             shell_jobs.read_claude_jobs(path, session_id=sid)
         rows = self.collect(self.demo_runner())
         mine = [r for r in rows if r["id"] == "demo.timer"]
@@ -395,46 +368,7 @@ class TranscriptAttributionTests(unittest.TestCase):
         path = self.write_transcript("b3.jsonl", [self.bash_row(
             "systemd-run --user --on-calendar='2026-12-15 04:00' /bin/true")])
         shell_jobs.read_claude_jobs(path, session_id="sid-b3")
-        owners, _cron = shell_jobs.transcript_reservations(NOW0)
-        self.assertEqual(owners, {})
-
-    def test_cron_create_wakeup_and_delete(self):
-        at = NOW0
-        rows_in = [
-            _claude_row("assistant", at, "sid-b3", [
-                {"type": "tool_use", "id": "c1", "name": "CronCreate",
-                 "input": {"cron": "0 4 * * *", "prompt": "야간 점검 token=supersecretvalue"}}]),
-            _claude_row("user", at, "sid-b3", [
-                {"type": "tool_result", "tool_use_id": "c1",
-                 "content": "Scheduled job a1b2c3d4 created"}]),
-            _claude_row("assistant", at, "sid-b3", [
-                {"type": "tool_use", "id": "c2", "name": "CronCreate",
-                 "input": {"cron": "0 5 * * *", "prompt": "지울 일"}}]),
-            _claude_row("user", at, "sid-b3", [
-                {"type": "tool_result", "tool_use_id": "c2",
-                 "content": "Scheduled job b2c3d4e5 created"}]),
-            _claude_row("assistant", at, "sid-b3", [
-                {"type": "tool_use", "id": "d1", "name": "CronDelete",
-                 "input": {"id": "b2c3d4e5"}}]),
-            _claude_row("assistant", at, "sid-b3", [
-                {"type": "tool_use", "id": "w1", "name": "ScheduleWakeup",
-                 "input": {"delaySeconds": 3600, "reason": "재개 확인"}}]),
-            _claude_row("user", at, "sid-b3", [
-                {"type": "tool_result", "tool_use_id": "w1", "content": "Wakeup scheduled"}]),
-        ]
-        path = self.write_transcript("cron.jsonl", rows_in)
-        shell_jobs.read_claude_jobs(path, session_id="sid-b3")
-        _owners, cron_rows = shell_jobs.transcript_reservations(NOW0)
-        self.assertEqual({r["key"] for r in cron_rows}, {"a1b2c3d4", "call:w1"})
-        rows = self.collect(fake_runner())
-        by_id = {r["id"]: r for r in rows}
-        cron = by_id["cron:a1b2c3d4"]
-        self.assertEqual(cron["owner"], ("claude", "sid-b3"))
-        self.assertEqual(cron["at"], time.mktime((2026, 12, 15, 4, 0, 0, 0, 0, -1)))
-        self.assertIn("야간 점검", cron["name"])
-        self.assertNotIn("supersecretvalue", json.dumps(cron, ensure_ascii=False))
-        self.assertEqual(by_id["cron:call:w1"]["at"], NOW0 + 3600)
-        self.assertEqual(by_id["cron:call:w1"]["state"], "scheduled")
+        self.assertEqual(shell_jobs.transcript_unit_owners(), {})
 
     def test_package_timer_excluded_transient_kept(self):
         runner = fake_runner(
@@ -452,6 +386,162 @@ class TranscriptAttributionTests(unittest.TestCase):
         ids = {r["id"] for r in rows}
         self.assertNotIn("pkg.timer", ids)
         self.assertIn("tran.timer", ids)
+
+
+class EvidenceTests(unittest.TestCase):
+    """R3: assertions must match evidence (review RV-panel-scheduled-work-1214)."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        scheduled._reset_for_tests()
+
+    def collect(self, runner, now=NOW0):
+        return scheduled.collect(now=now, runner=runner,
+                                 watch_root=str(Path(self.temp.name) / "no-watches"))
+
+    def demo(self, description="D7 재개 확인", fragment="", nxt=NOW0 + 7200, last=None):
+        return fake_runner(
+            timers=timers_line("demo.timer", "demo.service") + "\n",
+            shows={"demo.timer": show_block("demo.timer", description, "demo.service",
+                                            nxt=nxt, last=last, fragment=fragment)})
+
+    def test_unsafe_description_never_shown(self):
+        for description in ("--token=supersecretvalue 점검", "my passphrase is hunter2",
+                            "점검 --force 재시작"):
+            scheduled._reset_for_tests()
+            rows = self.collect(self.demo(description=description))
+            mine = [r for r in rows if r["id"] == "demo.timer"]
+            self.assertEqual(len(mine), 1, description)
+            self.assertEqual(mine[0]["name"], "demo", description)
+            blob = json.dumps(mine[0], ensure_ascii=False)
+            self.assertNotIn("supersecretvalue", blob)
+            self.assertNotIn("hunter2", blob)
+            self.assertNotIn("--force", blob)
+
+    def test_service_state_needs_success_and_zero(self):
+        last = NOW0 - 3600
+        runner = fake_runner(
+            timers=(timers_line("a.timer", "a.service", None) + "\n"
+                    + timers_line("b.timer", "b.service", None) + "\n"
+                    + timers_line("c.timer", "c.service", None) + "\n"),
+            shows={
+                "a.timer": show_block("a.timer", "에이", "a.service", last=last),
+                "b.timer": show_block("b.timer", "비", "b.service", last=last),
+                "c.timer": show_block("c.timer", "씨", "c.service", last=last),
+                "a.service": show_block("a.service", result="success", status=1),
+                "b.service": show_block("b.service", result="success"),
+                # c.service unreadable entirely
+            })
+        by_id = {r["id"]: r for r in self.collect(runner)}
+        self.assertEqual(by_id["a.timer"]["state"], "failed")
+        self.assertEqual(by_id["b.timer"]["state"], "unknown")
+        self.assertEqual(by_id["c.timer"]["state"], "unknown")
+
+    def test_journal_start_only_is_unknown(self):
+        nxt = NOW0 + 3600
+        self.collect(fake_runner(
+            timers=timers_line("gone.timer", "gone.service") + "\n",
+            shows={"gone.timer": show_block("gone.timer", "일회성", "gone.service", nxt=nxt)}))
+        rows = self.collect(fake_runner(journals={
+            "gone.service": "Dec 14 07:00:20 systemd[1]: Started gone.service - 일회성.\n"}),
+            now=NOW0 + 7200)
+        mine = [r for r in rows if r["id"] == "gone.timer"]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["state"], "unknown")
+
+    def test_list_read_failure_keeps_previous_state(self):
+        self.collect(self.demo())
+        def failing(argv):
+            return None if "list-timers" in argv else ""
+        rows = self.collect(failing, now=NOW0 + 60)
+        mine = [r for r in rows if r["id"] == "demo.timer"]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["state"], "scheduled")
+
+    def test_unknown_time_row_does_not_break_the_rest(self):
+        runner = fake_runner(
+            timers=(timers_line("demo.timer", "demo.service") + "\n"
+                    + "- - - mystery.timer mystery.service\n"),
+            shows={
+                "demo.timer": show_block("demo.timer", "점검", "demo.service", nxt=NOW0 + 7200),
+                "mystery.timer": show_block("mystery.timer", "미확인", "mystery.service"),
+            })
+        rows = self.collect(runner)
+        by_id = {r["id"]: r for r in rows}
+        self.assertEqual(by_id["demo.timer"]["state"], "scheduled")
+        self.assertEqual(by_id["mystery.timer"]["state"], "unknown")
+        self.assertIsNone(by_id["mystery.timer"]["at"])
+
+    def test_unreadable_fragment_withheld(self):
+        # show answered nothing for the unit: no block at all.
+        rows = self.collect(fake_runner(timers=timers_line("demo.timer", "demo.service") + "\n"))
+        self.assertNotIn("demo.timer", {r["id"] for r in rows})
+        # show answered but FragmentPath was not in it: classification withheld.
+        rows = self.collect(self.demo(fragment=None))
+        self.assertNotIn("demo.timer", {r["id"] for r in rows})
+
+    def test_journal_budget_caps_lookups(self):
+        nxt = NOW0 + 3600
+        timers, shows, journals, calls = "", {}, {}, []
+        for i in range(7):
+            unit, service = f"u{i}.timer", f"u{i}.service"
+            timers += timers_line(unit, service) + "\n"
+            shows[unit] = show_block(unit, f"단위 {i}", service, nxt=nxt)
+            journals[service] = (f"Dec 14 07:00:20 systemd[1]: Started {service} - x.\n"
+                                 f"Dec 14 07:00:21 systemd[1]: Finished {service} - x.\n")
+        self.collect(fake_runner(timers=timers, shows=shows))
+        base = fake_runner(journals=journals)
+
+        def counting(argv):
+            if argv[0] == "journalctl":
+                calls.append(argv)
+            return base(argv)
+
+        rows = self.collect(counting, now=NOW0 + 7200)
+        states = [r["state"] for r in rows if r["id"].startswith("u")]
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(states.count("ran"), 5)
+        self.assertEqual(states.count("unknown"), 2)
+
+    def test_empty_result_is_cached(self):
+        calls = []
+        def counting(argv, runner=None):
+            calls.append("list-timers" in argv)
+            return ""
+        with mock.patch.object(scheduled, "_run", counting):
+            scheduled.collect(now=NOW0, watch_root=str(Path(self.temp.name) / "w"))
+            scheduled.collect(now=NOW0 + 5, watch_root=str(Path(self.temp.name) / "w"))
+        self.assertEqual(calls.count(True), 1)
+
+    def test_watch_root_from_peer_state_root(self):
+        from peer_steward_base import peer_message
+        root = Path(self.temp.name) / "dispatch"
+        watches = root / "peer-watches"
+        watches.mkdir(parents=True)
+        (watches / "w9.json").write_text(json.dumps(
+            {"steward": {"harness": "codex", "session_id": "sid-new"}, "target": "x"}))
+        with mock.patch.object(peer_message, "peer_state_root", return_value=root):
+            rows = scheduled.collect(now=NOW0, runner=fake_runner(), watch_root=None)
+        mine = [r for r in rows if r["id"] == "watch:w9"]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["owner"], ("codex", "sid-new"))
+
+
+class FailedAttributionTests(TranscriptAttributionTests):
+    def test_failed_systemd_run_not_attributed(self):
+        path = self.write_transcript("b3.jsonl", [
+            self.bash_row("systemd-run --user --unit=demo --on-calendar='2026-12-15 04:00' /bin/true"),
+            self.systemd_result_row(text="Running timer as unit: demo.timer", is_error=True)])
+        shell_jobs.read_claude_jobs(path, session_id="sid-b3")
+        self.assertEqual(shell_jobs.transcript_unit_owners(), {})
+
+    def test_success_without_unit_wording_not_attributed(self):
+        path = self.write_transcript("b3.jsonl", [
+            self.bash_row("systemd-run --user --unit=demo --on-calendar='2026-12-15 04:00' /bin/true"),
+            self.systemd_result_row(text="타이머를 걸었습니다")])
+        shell_jobs.read_claude_jobs(path, session_id="sid-b3")
+        self.assertEqual(shell_jobs.transcript_unit_owners(), {})
 
 
 if __name__ == "__main__":

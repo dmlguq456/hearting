@@ -1,15 +1,21 @@
 """Scheduled work a session left behind, read-only (12-14, the person's 12-11 ask).
 
 Rows for systemd user timers (persistent units and transient ``systemd-run``
-ones), ``at`` spool jobs, crontab comment lines and hearting's own peer watches.
-Nothing here creates, changes or runs a timer: every source is read, and the
-tests drive it with fake ``systemctl``/``journalctl`` output only.
+ones) and hearting's own peer watches. Nothing here creates, changes or runs a
+timer: every source is read, and the tests drive it with fake
+``systemctl``/``journalctl`` output only.
 
 State words are evidence-bound: a fired transient unit is gone from systemd, so
-its row survives on this collector's snapshot (24h) plus its journal lines; a
-unit that vanishes before its elapse is only "취소로 보임" (cancelled-suspected),
-never a claimed cancel. A reservation row is evidence a run was attempted,
-never that the underlying work finished.
+its row survives on this collector's snapshot (24h) plus its journal lines;
+``ran`` needs the service's success result (or a journal ``Finished`` line),
+never a mere start. A unit that vanishes before its elapse is only
+"취소로 보임" (cancelled-suspected), and a failed read keeps the previous
+state instead of flipping anything. A reservation row is evidence a run was
+attempted, never that the underlying work finished.
+
+Package/system units (fragment under /usr, /etc or /lib) are not sessions'
+reservations and produce no row anywhere; a unit whose properties could not
+be read is likewise withheld rather than guessed at.
 """
 from __future__ import annotations
 
@@ -20,20 +26,21 @@ import subprocess
 import time
 from pathlib import Path
 
-from .shell_jobs import command_summary, transcript_reservations
+from .shell_jobs import command_summary, transcript_unit_owners
 
 RETENTION_S = 24 * 3600
 CACHE_S = 20.0
+JOURNAL_BUDGET = 5
 STATES = ("scheduled", "ran", "failed", "cancelled", "unknown")
+_SYSTEM_FRAGMENTS = ("/usr/", "/etc/", "/lib/")
 
 _MARKER = re.compile(r"\[([A-Za-z0-9_-]{1,16})\]")
 _TIMER_LINE = re.compile(r"([A-Za-z0-9_.@-]+\.timer)\s+([A-Za-z0-9_.@-]+\.service)\s*$")
 _FAIL_STATUS = re.compile(r"status=(\d+)/")
-_MONTHS = {name: i + 1 for i, name in enumerate(
-    ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"))}
-_DOWS = {name: i for i, name in enumerate(("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"))}
+_SECRET_WORD = re.compile(
+    r"(?i)\b(pass|passwd|password|passphrase|key|token|secret|credentials?|auth)\b")
 
-# unit -> {"next_elapse", "service", "name", "tag", "source", "seen_at"}
+# unit -> {"next_elapse", "service", "name", "tag", "seen_at", "row", "gone_future"}
 _SNAPSHOT = {}
 _CACHE = {"at": 0.0, "rows": []}
 
@@ -49,13 +56,15 @@ def _reset_for_tests():
 
 
 def _run(argv, runner=None):
+    """Command output, or None when the read itself failed (distinct from an
+    empty-but-successful answer, so failures never masquerade as absence)."""
     if runner is not None:
         return runner(argv)
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
-        return ""
-    return proc.stdout or ""
+        return None
+    return proc.stdout if proc.returncode == 0 else None
 
 
 def _stamp(text):
@@ -72,24 +81,38 @@ def _stamp(text):
         return None
 
 
+def _description_safe(text):
+    """A description is shown verbatim only when nothing in it looks like an
+    option or a secret (a leading-dash token, an assignment, a secret word)."""
+    if not text or "=" in text or _SECRET_WORD.search(text):
+        return False
+    return not any(tok.startswith("-") for tok in text.split())
+
+
 def _label(text, fallback):
-    """The display name: the description through the shell redaction, marker
-    stripped (the tag travels in its own field), else the unit base name."""
+    """The display name: the description when it is safe to show, else the unit
+    base name. The ``[tag]`` marker is lifted out either way (the tag travels
+    in its own field); unsafe originals are never shown."""
     tag = None
     match = _MARKER.search(text or "")
     if match:
         tag = match.group(1)
         text = (text[:match.start()] + text[match.end():]).strip(" ·:-")
-    name = command_summary(text) if text else None
-    return (name or fallback), tag
+    if text and _description_safe(text):
+        name = command_summary(text)
+        if name:
+            return name, tag
+    return fallback, tag
 
 
 def _show(units, props, runner):
-    """One ``systemctl show`` for many units -> {unit: {prop: value}}."""
+    """One ``systemctl show`` for many units -> {unit: {prop: value{}}}, {} on failure."""
     if not units:
         return {}
     out = _run(["systemctl", "--user", "show", *units,
                 *(f"-p{p}" for p in props), "--no-pager"], runner)
+    if out is None:
+        return {}
     blocks, current = {}, None
     for line in out.splitlines():
         if "=" not in line:
@@ -104,37 +127,69 @@ def _show(units, props, runner):
 
 
 def _journal_outcome(service, since_epoch, runner):
-    """ran / failed / unknown for a vanished transient unit, from its journal."""
+    """ran / failed / unknown for a vanished transient unit, from its journal.
+    A start line alone proves an attempt, not an outcome."""
     stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(max(0, since_epoch - 300)))
     out = _run(["journalctl", "--user", "-u", service, "--since", stamp,
                 "--no-pager", "-n", "60"], runner)
-    started = failed = False
+    if out is None:
+        return "unknown"
+    finished = failed = False
     for line in out.splitlines():
-        if "Started " in line or "Starting " in line:
-            started = True
+        if f"Finished {service}" in line:
+            finished = True
         if "Failed with result" in line or "Main process exited" in line:
             bad = _FAIL_STATUS.search(line)
             if "Failed with result" in line or (bad and int(bad.group(1)) != 0):
                 failed = True
     if failed:
         return "failed"
-    return "ran" if started else "unknown"
+    return "ran" if finished else "unknown"
+
+
+def _row(rid, name, state, at, tag, source, evidence, owner=None):
+    return {"id": rid, "name": name, "state": state, "at": at, "tag": tag,
+            "owner": owner, "source": source, "evidence": evidence,
+            "failed": state == "failed"}
+
+
+def _service_state(props):
+    """ran only on Result=success with ExecMainStatus 0; failed on a reported
+    failure; anything unread stays unknown."""
+    result, status = props.get("Result"), props.get("ExecMainStatus")
+    if result == "success" and status == "0":
+        return "ran"
+    if result not in (None, "", "success") or status not in (None, "", "0"):
+        return "failed"
+    return "unknown"
 
 
 def _systemd_rows(now, runner):
+    """(rows, read_ok). On a failed list read, (None, False): the caller keeps
+    the previous rows instead of classifying anything from an absence."""
     timers_text = _run(["systemctl", "--user", "list-timers", "--all", "--plain",
                         "--no-pager"], runner)
-    units, line_next = [], {}
+    if timers_text is None:
+        return None, False
+    units, line_next, line_last = [], {}, {}
     for line in timers_text.splitlines():
         match = _TIMER_LINE.search(line)
         if not match or match.group(1) in units:
             continue
         units.append(match.group(1))
-        prefix = line[:match.start()].strip().split()
-        # NEXT leads the line ("Mon 2026-12-14 08:00:00 KST ...", or "-" when none):
-        # monotonic timers carry no wall-clock NextElapseUSec, so this is their elapse.
-        if prefix and prefix[0] != "-":
-            line_next[match.group(1)] = _stamp(" ".join(prefix[:4]))
+        # NEXT and LAST lead the line as wall-clock stamps (each "-" when none):
+        # monotonic timers carry no wall-clock NextElapseUSec, and a show reply
+        # can omit LastTriggerUSec, so the listing's own stamps are the fallback.
+        stamps = re.findall(r"[A-Z][a-z]{2} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [A-Z]+",
+                            line[:match.start()])
+        first = line[:match.start()].strip().split()[:1]
+        if first and first[0] != "-":
+            if stamps:
+                line_next[match.group(1)] = _stamp(stamps[0])
+            if len(stamps) > 1:
+                line_last[match.group(1)] = _stamp(stamps[1])
+        elif stamps:
+            line_last[match.group(1)] = _stamp(stamps[0])
     props = _show(units, ("Id", "Description", "Unit", "LastTriggerUSec", "NextElapseUSec",
                           "FragmentPath"), runner)
     fired_services = [p["Unit"] for u, p in props.items()
@@ -142,31 +197,42 @@ def _systemd_rows(now, runner):
     svc_props = _show(sorted(set(fired_services)), ("Id", "Result", "ExecMainStatus"), runner)
     rows = []
     for unit in units:
-        found = props.get(unit) or {}
-        # A package/system unit (its fragment lives under /usr, /etc or /lib) is no
-        # session's reservation: it shows nowhere. User units and transient units
-        # (no fragment, or under the runtime dir) are the only ones handled.
+        found = props.get(unit)
+        if found is None or "FragmentPath" not in found:
+            continue        # unreadable classification this pass: withhold the row
         fragment = found.get("FragmentPath") or ""
-        if fragment.startswith(("/usr/", "/etc/", "/lib/")):
+        if fragment.startswith(_SYSTEM_FRAGMENTS):
             _SNAPSHOT.pop(unit, None)
-            continue
+            continue        # a package/system unit is no session's reservation
         service = found.get("Unit") or (unit[:-len(".timer")] + ".service")
         description = found.get("Description") or ""
         base = unit[:-len(".timer")] if unit.endswith(".timer") else unit
         name, tag = _label("" if description == unit else description, base)
         nxt = _stamp(found.get("NextElapseUSec")) or line_next.get(unit)
-        last = _stamp(found.get("LastTriggerUSec"))
+        last = _stamp(found.get("LastTriggerUSec")) or line_last.get(unit)
         _SNAPSHOT[unit] = {"next_elapse": nxt, "service": service, "name": name,
-                           "tag": tag, "seen_at": now}
+                           "tag": tag, "seen_at": now,
+                           "gone_future": _SNAPSHOT.get(unit, {}).get("gone_future", False)}
+        row = None
         if nxt is not None and nxt > now:
-            rows.append(_row(unit, name, "scheduled", nxt, tag, "systemd",
-                             "systemd 타이머 · 다음 실행 대기"))
+            row = _row(unit, name, "scheduled", nxt, tag, "systemd",
+                       "systemd 타이머 · 다음 실행 대기")
         elif last is not None and now - last <= RETENTION_S:
-            svc = svc_props.get(service) or {}
-            failed = svc.get("Result") not in (None, "", "success")
-            rows.append(_row(unit, name, "failed" if failed else "ran", last, tag,
-                             "systemd", "systemd 서비스 결과" + (f" ({svc.get('Result')})" if failed else "")))
+            state = _service_state(svc_props.get(service) or {})
+            row = _row(unit, name, state, last, tag, "systemd",
+                       "systemd 서비스 결과")
+        elif nxt is not None and nxt <= now:
+            row = _row(unit, name, "unknown", nxt, tag, "systemd",
+                       "시각은 지났으나 실행 기록 없음")
+        elif last is None and nxt is None:
+            row = _row(unit, name, "unknown", None, tag, "systemd",
+                       "다음 실행을 읽지 못함")
+        if row is not None:
+            _SNAPSHOT[unit]["row"] = row
+            rows.append(row)
     # Vanished units the snapshot knew: fired, cancelled-suspected, or unknown.
+    # Only a successful list read reaches here, so absence is real evidence.
+    journal_budget = JOURNAL_BUDGET
     for unit, snap in list(_SNAPSHOT.items()):
         if unit in units:
             continue
@@ -184,146 +250,37 @@ def _systemd_rows(now, runner):
             rows.append(_row(unit, snap["name"], "cancelled", nxt, snap.get("tag"),
                              "systemd", "예정으로 본 뒤 사라짐(취소로 보임)"))
         else:
-            state = _journal_outcome(snap.get("service") or "", nxt, runner)
+            if journal_budget > 0:
+                journal_budget -= 1
+                state = _journal_outcome(snap.get("service") or "", nxt, runner)
+            else:
+                state = "unknown"
             rows.append(_row(unit, snap["name"], state, nxt, snap.get("tag"), "systemd",
-                             "journal에서 실행 확인" if state != "unknown"
-                             else "시각은 지났으나 journal 증거 없음"))
-    return rows
-
-
-def _row(rid, name, state, at, tag, source, evidence, owner=None):
-    return {"id": rid, "name": name, "state": state, "at": at, "tag": tag,
-            "owner": owner, "source": source, "evidence": evidence,
-            "failed": state == "failed"}
-
-
-def _cron_row(observed, now):
-    """A transcript-observed Claude cron/wakeup reservation as a panel row."""
-    if observed.get("kind") == "cron":
-        at = _cron_next(observed.get("spec") or "", now)
-        evidence = "Claude CronCreate (transcript)"
-        state = "scheduled"
-    else:
-        at = observed.get("at")
-        state = "scheduled" if at is None or at > now else "ran"
-        evidence = "Claude ScheduleWakeup (transcript)"
-    return _row(f"cron:{observed.get('key')}", observed.get("name") or "CronCreate",
-                state, at, None, "cron", evidence, owner=observed.get("owner"))
-
-
-def _cron_field(spec, lo, hi, names=None):
-    values = set()
-    for part in spec.split(","):
-        part = part.upper()
-        if names:
-            for known, number in names.items():
-                part = part.replace(known, str(number))
-        step = 1
-        if "/" in part:
-            part, raw_step = part.split("/", 1)
-            try:
-                step = max(1, int(raw_step))
-            except ValueError:
-                return None
-        if part == "*":
-            start, stop = lo, hi
-        elif "-" in part:
-            try:
-                start, stop = (int(x) for x in part.split("-", 1))
-            except ValueError:
-                return None
-        else:
-            try:
-                start = stop = int(part)
-            except ValueError:
-                return None
-        if start < lo or stop > hi or start > stop:
-            return None
-        values.update(range(start, stop + 1, step))
-    return values or None
-
-
-def _cron_next(spec, now):
-    """Next elapse of a 5-field cron spec within 8 days, or None if unparsed."""
-    fields = spec.split()
-    if len(fields) != 5:
-        return None
-    minute = _cron_field(fields[0], 0, 59)
-    hour = _cron_field(fields[1], 0, 23)
-    dom = _cron_field(fields[2], 1, 31)
-    month = _cron_field(fields[3], 1, 12, _MONTHS)
-    dow = _cron_field(fields[4], 0, 7, _DOWS)
-    if None in (minute, hour, dom, month, dow):
-        return None
-    dow = {d % 7 for d in dow}
-    dom_open, dow_open = len(dom) >= 31, len(dow) >= 7
-    start = int(now // 60 * 60) + 60
-    for epoch in range(start, start + 8 * 86400, 60):
-        t = time.localtime(epoch)
-        if t.tm_min not in minute or t.tm_hour not in hour or t.tm_mon not in month:
-            continue
-        dom_hit, dow_hit = t.tm_mday in dom, (t.tm_wday + 1) % 7 in dow
-        if dom_open and dow_open:
-            day_hit = True
-        elif dom_open:
-            day_hit = dow_hit
-        elif dow_open:
-            day_hit = dom_hit
-        else:                                   # both restricted: either matches (cron rule)
-            day_hit = dom_hit or dow_hit
-        if day_hit:
-            return float(epoch)
-    return None
-
-
-def _crontab_rows(now, text):
-    if text is None:
-        return []
-    rows, pending = [], []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            pending.append(stripped[1:].strip())
-            continue
-        if not stripped:
-            continue
-        if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", stripped):
-            continue                            # an env assignment: the comment above still names the next job
-        spec = " ".join(stripped.split()[:5])
-        # Only a commented job is a row: a bare crontab line is the user's system
-        # schedule, not a session's reservation, and its command is never read.
-        if len(spec.split()) == 5 and pending:
-            label = " ".join(pending)
-            name, tag = _label(label, "crontab")
-            rows.append(_row(f"crontab:{len(rows)}", name, "scheduled",
-                             _cron_next(spec, now), tag, "crontab",
-                             "crontab 주석 · 명령은 읽지 않음"))
-        pending = []
-    return rows
-
-
-def _at_rows(now, at_dir):
-    rows = []
-    base = Path(at_dir) if at_dir else None
-    if base is None or not base.is_dir():
-        return rows
-    for entry in sorted(base.iterdir()):
-        if not entry.is_file():
-            continue
-        try:
-            first = entry.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
-            at = float(first[0]) if first else None
-        except (OSError, ValueError):
-            at = None
-        rows.append(_row(f"at:{entry.name}", f"at {entry.name}", "scheduled",
-                         at, None, "at", "at spool · 소유 세션 근거 없음"))
-    return rows
+                             "journal에서 종료 확인" if state == "ran"
+                             else "journal 실패 확인" if state == "failed"
+                             else "시각은 지났으나 실행 결과 미확인"))
+    return rows, True
 
 
 def _watch_root_default():
     env = os.environ.get("HEARTING_PEER_WATCH_ROOT")
     if env:
         return Path(env)
+    peer_state_root = None
+    try:
+        from peer_message import peer_state_root as _resolved
+        peer_state_root = _resolved
+    except Exception:
+        try:
+            from peer_steward_base import peer_message
+            peer_state_root = peer_message.peer_state_root
+        except Exception:
+            peer_state_root = None
+    if peer_state_root is not None:
+        try:
+            return Path(peer_state_root()) / "peer-watches"
+        except Exception:
+            pass
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     for candidate in (state / "hearting" / "dispatch" / "peer-watches",
                       state / "hearting" / "peer-watches"):
@@ -379,56 +336,52 @@ def _watch_rows(root, now=None):
     return rows
 
 
-def collect(now=None, runner=None, watch_root=None, crontab=False, at_dir=None):
-    """Every scheduled row now visible. ``runner``/texts are the test seam; in
-    production a 20-second in-process cache bounds the systemctl calls."""
+def collect(now=None, runner=None, watch_root=None):
+    """Every scheduled row now visible. ``runner`` is the test seam; in
+    production a 20-second in-process cache bounds the systemctl calls
+    (an empty result is cached too)."""
     now = time.time() if now is None else now
-    if runner is None and now - _CACHE["at"] < CACHE_S and _CACHE["rows"]:
+    if runner is None and now - _CACHE["at"] < CACHE_S:
         return [dict(row) for row in _CACHE["rows"]]
     rows = []
     try:
-        rows += _systemd_rows(now, runner)
+        sys_rows, read_ok = _systemd_rows(now, runner)
     except Exception:
-        pass
-    try:
-        text = None
-        if crontab is True:
-            text = _run(["crontab", "-l"], runner) or None
-        elif isinstance(crontab, str):
-            text = crontab
-        rows += _crontab_rows(now, text)
-    except Exception:
-        pass
-    try:
-        rows += _at_rows(now, at_dir if at_dir is not None
-                         else f"/var/spool/cron/atjobs/{os.environ.get('USER') or ''}")
-    except Exception:
-        pass
+        sys_rows, read_ok = None, False
+    if read_ok:
+        rows += sys_rows
+    else:
+        # The list read failed: keep the previous systemd rows as they stood.
+        rows += [dict(snap["row"]) for snap in _SNAPSHOT.values() if snap.get("row")]
     try:
         rows += _watch_rows(watch_root, now)
     except Exception:
         pass
     # Transcript evidence (12-14 R2): a markerless systemd timer whose creating
-    # `systemd-run` command sits in exactly one session's transcript belongs to
-    # that session; two sessions naming the same unit leave it unattributed.
-    # CronCreate/ScheduleWakeup rows observed in transcripts join directly.
+    # `systemd-run` command succeeded in exactly one session's transcript
+    # belongs to that session; two sessions naming the same unit leave it
+    # unattributed.
     try:
-        unit_owners, cron_rows = transcript_reservations(now)
+        unit_owners = transcript_unit_owners()
     except Exception:
-        unit_owners, cron_rows = {}, []
+        unit_owners = {}
     for row in rows:
         if row["source"] == "systemd" and not row.get("owner") and not row.get("tag"):
             owners = unit_owners.get(row["id"]) or ()
             if len(owners) == 1:
                 row["owner"] = next(iter(owners))
                 row["evidence"] = row["evidence"] + " · transcript systemd-run"
-    for observed in cron_rows:
-        rows.append(_cron_row(observed, now))
-    # Upcoming first by elapse, then what already fired or failed, newest first.
+    # Upcoming first by elapse, then what already fired or failed, newest first;
+    # a row whose time could not be read sorts last within its state, never
+    # breaking the comparison for the others.
     rank = {"scheduled": 0, "cancelled": 1, "ran": 2, "failed": 2, "unknown": 3}
-    rows.sort(key=lambda r: (rank.get(r["state"], 3),
-                             r["at"] if rank.get(r["state"], 3) < 2 else -(r["at"] or 0),
-                             r["name"]))
+
+    def sort_key(r):
+        rk = rank.get(r["state"], 3)
+        at = r.get("at")
+        return (rk, at is None, (at or 0) if rk < 2 else -(at or 0), r["name"])
+
+    rows.sort(key=sort_key)
     if runner is None:
         _CACHE.update(at=now, rows=[dict(row) for row in rows])
     return rows
