@@ -285,6 +285,28 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(row["tags"], ["preference-origin:observed", *said_tags(row)])
         self.assertEqual(row["links"], ["approval:question:q-1"])
 
+    def test_a_native_child_cannot_use_the_parent_as_a_preference_author(self):
+        from harness_capabilities import sub_session_roots
+        for harness in ("codex", "opencode"):
+            with self.subTest(harness=harness):
+                self.harness = harness
+                child = {session_env()[harness][0]: "child"}
+                how = sub_session_roots()[harness]
+                if how == "spawn-edges":
+                    child["CODEX_HOME"] = str(self.root)
+                    with sqlite3.connect(self.root / "state_1.sqlite") as con:
+                        con.execute("CREATE TABLE thread_spawn_edges(parent_thread_id, child_thread_id)")
+                        con.execute("INSERT INTO thread_spawn_edges VALUES (?, 'child')", (SESSION,))
+                else:
+                    child[how.removeprefix("env:")] = SESSION
+                args = ("--source", harness, "--topic", "field:docs", "--tags", "preference-origin:direct")
+                self.add(*args, scope="project", body=f"{RULE} {harness}")
+                before = self.active()
+                attempt = self.add(*args, scope="project", body=LAST, **child)
+                self.assertIn("origin not kept", attempt.stderr)
+                self.assertEqual(self.active(), before)
+                self.assertNotIn(LAST, self.mem("bootstrap-context", "--topic", "field:docs").stdout)
+
     def test_the_same_command_from_sessions_on_other_routes_finds_one_record(self):
         # The key is made of what the caller stated (topics, an explicit route link);
         # the ambient label of the session's current route is stored with the record
@@ -347,6 +369,26 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(self.active(), {rid: before})
         self.mem("tidy-undo", "reapply")
         self.assertEqual(self.record(rid)[0], "superseded")
+
+    def test_interrupted_reapply_never_reports_the_previous_success(self):
+        actions = [self.pref_action(source_key="first"), self.pref_action(source_key="second", body=LAST,
+                                                                           quote=SAID_LAST)]
+        text = convo(("user", SAID, T1), ("user", SAID_LAST, T2))
+        first, second = self.tidy(actions, "again", text)["added"]
+        self.mem("tidy-undo", "again")
+        interrupt = ("done = tidy_apply.Journal.done\n"
+                     "def stop(self, op, **fields):\n"
+                     "    done(self, op, **fields)\n    os._exit(73)\n"
+                     "tidy_apply.Journal.done = stop\n")
+        args = self.tidy_files(actions, "again", text)
+        self.assertEqual(self.patched(interrupt, *args).returncode, 73)
+        for _ in range(2):
+            self.assertEqual(self.mem(*args, ok=False).returncode, 1)
+            current = self.result("again")
+            self.assertEqual((current["status"], current["added"]), ("partial", [first]))
+            self.assertEqual((self.record(first)[0], self.record(second)[0]), ("active", "superseded"))
+        self.mem("tidy-undo", "again")
+        self.assertEqual(self.active(), {})
 
     def test_a_route_link_fills_a_missing_kind_only_from_this_sessions_route(self):
         code = self.route("code")

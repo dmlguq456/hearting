@@ -2212,6 +2212,17 @@ class WholeRowPeerTest(TidyCase):
                 offsets = ([0] if before else []) + [chunk.text.index("[user] 뒤에 쓴 말")]
                 self.assertEqual(chunk.said, [[offset, stamp] for offset in offsets])
 
+    def test_a_display_tail_belongs_to_its_native_text_block(self):
+        for peer in (self.TAIL, self.TRAILER):
+            with self.subTest(peer=peer):
+                self.assertEqual(self.tidy_lines([self.MINE, peer]),
+                                 self.expected(("user", self.MINE), ("peer", peer)))
+                self.assertEqual(self.tidy_lines([peer, self.MINE]),
+                                 self.expected(("peer", peer), ("user", self.MINE)))
+                self.assertEqual(self.tidy_lines([self.MINE, "다음 문장", peer, "마지막 문장"]),
+                                 self.expected(("user", self.MINE + "\n다음 문장"), ("peer", peer),
+                                               ("user", "마지막 문장")))
+
     def test_a_delimited_peer_block_is_split_from_the_persons_words_in_their_order(self):
         env, mine, two = self.ENVELOPE.format("모레 끝내겠습니다"), self.MINE, "둘째 말"
         rows = {

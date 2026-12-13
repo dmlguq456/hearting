@@ -10353,8 +10353,13 @@ def _cli_main():
         labels = _labels_module()
         main_evidence = labels.main_session() if labels is not None else None
         # A worker can inherit a native ID without a dispatch depth.
-        if args.tier == "durable" and args.type == "preference" and not _exchange_main_session():
-            main_evidence = None
+        if args.tier == "durable" and args.type == "preference":
+            if main_evidence is None and labels is not None and labels.native_child():
+                # Even an unkeyed copy could reach the next worker by its topic.
+                sys.stderr.write("[preference] origin not kept: skipped a child session's preference write\n")
+                return
+            if not _exchange_main_session():
+                main_evidence = None
         if main_evidence is None:
             # A worker has no session of its own to vouch with: a caller-carried
             # evidence:/approval: link is not ground from here (the origin tag then

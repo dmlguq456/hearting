@@ -617,28 +617,43 @@ def _queued_texts(att) -> list:
         t.lstrip().startswith("<task-notification") for t in parts) else parts
 
 
-def _text_of_jsonl_row(data, harness: str, peer: bool = False) -> tuple[str, str]:
-    """``(role, text)`` for one Claude/Codex row, ("", "") when it carries no dialogue.  ``peer`` (the tidy
-    input only) also reads Claude's mid-turn ``queued_command`` rows."""
+def _dialogue_blocks(data, harness: str, peer: bool = False) -> tuple[str, list[str]]:
+    """Keep native text boundaries for tidy when a block ends in a sender tail."""
     if not isinstance(data, dict):
-        return "", ""
+        return "", []
     if harness == "claude":
         if data.get("isSidechain") or data.get("isMeta"):
-            return "", ""
+            return "", []
         if peer and data.get("type") == "attachment":
             texts, role = _queued_texts(data.get("attachment")), "user"
         elif data.get("type") not in ("user", "assistant"):
-            return "", ""
+            return "", []
         else:
             texts, role = _rt._claude_text(data), data["type"]
     else:
         texts = _rt._codex_text(data)
         payload = data.get("payload") or {}
         role = str(payload.get("role") or ("assistant" if data.get("type") == "item.completed" else ""))
-    text = "\n".join(t.strip() for t in texts if isinstance(t, str) and t.strip())
+    blocks = [t.strip() for t in texts if isinstance(t, str) and t.strip()]
+    text = "\n".join(blocks)
     if role == "user" and harness == "codex" and _rt._codex_bootstrap_user_text(text):
-        return "", ""
-    return (role, text) if text else ("", "")
+        return "", []
+    if peer and role == "user" and len(blocks) > 1:
+        # A native block supplies the start that a display tail alone cannot
+        # identify within free text. Leave adjacent ordinary blocks joined.
+        groups, pending = [], []
+        for block in blocks:
+            if _sender_tail(block) and "\n" in block:
+                if pending:
+                    groups.append("\n".join(pending))
+                    pending.clear()
+                groups.append(block)
+            else:
+                pending.append(block)
+        if pending:
+            groups.append("\n".join(pending))
+        return role, groups
+    return role, [text] if text else []
 
 
 _ENVELOPE_OPEN = re.compile(r"<cross-session-message\b[^>]*>")
@@ -659,6 +674,11 @@ _BLOCK_CLOSE = {"cross-session-message": _ENVELOPE_CLOSE, "agent-message": "</ag
 _PASTE_OPEN = re.compile(r'<pasted_content id="([^"\r\n]+)">')
 
 
+def _sender_tail(body: str) -> bool:
+    last = body.rpartition("\n")[2]
+    return re.fullmatch(_rt._DISPLAY_TAIL_LINE, last) is not None or _PEER_TRAILER_LINE.fullmatch(last) is not None
+
+
 def _peer_row(text: str) -> bool:
     """True only when the whole user row is another session's or the runtime's: one complete cross-session
     envelope, a display form (a body ending in its ``— [d4]`` tail), a body ending in the
@@ -670,11 +690,9 @@ def _peer_row(text: str) -> bool:
         body = wrapped.group("body").strip()
     if not body:
         return False
-    last = body.rpartition("\n")[2]
     if _ENVELOPE_OPEN.match(body):
         return body.find(_ENVELOPE_CLOSE) == len(body) - len(_ENVELOPE_CLOSE)
-    return (re.fullmatch(_rt._DISPLAY_TAIL_LINE, last) is not None
-            or _PEER_TRAILER_LINE.fullmatch(last) is not None
+    return (_sender_tail(body)
             or ("<agent-message" in body and len(_RUNTIME_OPENER.findall(body)) <= 8
                 and session_tidy.runtime_turn_source(body) == "peer" and _exact_intro(body)))
 
@@ -1035,8 +1053,8 @@ def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chun
         except ValueError:
             continue
         chunk.rows += 1
-        role, text = _text_of_jsonl_row(data, harness, peer)
-        if text:
+        role, blocks = _dialogue_blocks(data, harness, peer)
+        for text in blocks:
             _add_dialogue(chunk, texts, role, text, data.get("timestamp"), peer)
         if harness == "claude":
             chunk.choices.extend(_claude_choices(data, uses))

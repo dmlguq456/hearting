@@ -761,14 +761,15 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
     prior_journal = Journal.load(directory)
     was_undone = prior_journal is not None and bool(prior_journal.doc.get("undone"))
     prior = st.read_json(directory / "result.json")
+    reapplying = isinstance(prior, dict) and prior.get("batch_id") == batch_id and prior.get("status") == "applying"
     # A fully applied batch that was undone applies again under the same name:
     # its records are out of use, so the fresh run is a real apply and its
     # journal replaces the old one, so a second undo undoes this run. A batch
     # that stopped halfway is still never replayed (a reinforce must not run
     # twice); every other prior result keeps the already-applied return.
     reapply = was_undone and not (isinstance(prior, dict) and prior.get("batch_id") == batch_id
-                                  and prior.get("status") not in (None, "applied"))
-    if isinstance(prior, dict) and prior.get("batch_id") == batch_id and not reapply:
+                                  and prior.get("status") not in (None, "applied", "applying"))
+    if isinstance(prior, dict) and prior.get("batch_id") == batch_id and not reapply and not reapplying:
         prior["already_applied"] = True
         return prior
     interrupted = None if reapply else prior_journal
@@ -782,6 +783,9 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
         result["superseded"] = [{"old": op["old_id"], "new": op["new_id"]} for op in ops if op["op"] == "supersede"]
         result["reinforced"] = [op["id"] for op in ops if op["op"] == "reinforce"]
         result["preference_updated"] = [op["id"] for op in ops if op["op"] == "update"]
+        if reapplying:
+            result["summary"] = summary_line(result)
+            st.atomic_write_json(directory / "result.json", result)
         return result
 
     pkey = td.project_origin(mem, cwd)
@@ -797,6 +801,10 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
         actions = []
     if not isinstance(actions, list):
         raise ApplyError("actions must be a list")
+    if reapply:
+        # Retire the old success before any write can replace its undo journal.
+        # Until the first intent, the old undone journal still permits a clean retry.
+        st.atomic_write_json(directory / "result.json", {**batch.result, "status": "applying"})
     try:
         # 1. the user's own choices first: from the input, then the waiting folder.
         pending = [(path, payload) for path, payload in td.list_pending()
