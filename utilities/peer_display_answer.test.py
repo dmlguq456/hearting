@@ -37,10 +37,9 @@ class QuestionAnswerLine(unittest.TestCase):
         return state._read(state._signal_path(signal))
 
     def test_each_harness_reads_the_one_line_and_settles_the_answer_once(self):
-        # Codex keeps its full text (its queue recovery reads the receipt marker lines); Claude
-        # takes the one line through its session-shell host. OpenCode takes no screen line at all
-        # (its plugin callback carries the row: see the OpenCode test below).
-        for harness in ("claude",):
+        # Codex keeps its full text (its queue recovery reads the receipt marker lines); the
+        # other two take the one line through their session-shell host.
+        for harness in ("claude", "opencode"):
             with self.subTest(harness=harness):
                 self.f.display = True
                 signal, envelope = self.f.ask(harness, "line-" + harness)
@@ -139,19 +138,6 @@ class QuestionAnswerLine(unittest.TestCase):
                 # ... and its body, when no line is sealed, reaches the window only as a pointer.
                 self.assertTrue(sweep.delivery_holds_secret_answer([(self.f.root, [record])]))
 
-    def test_an_opencode_answer_waits_for_the_plugin_callback_not_the_screen(self):
-        # The screen inject is off for OpenCode: the courier sends nothing to its window, whatever
-        # form the answer has, and the row stays pending for the plugin's own callback.
-        for secret in (False, True):
-            with self.subTest(secret=secret):
-                self.f.display = True
-                signal, envelope = self.f.ask("opencode", "line-opencode-%s" % secret, secret=secret)
-                self.f.submit(envelope, "SECRET-SENTINEL-VALUE" if secret else "네")
-                calls, ref, row = self.f.courier(signal)
-                self.assertEqual(calls, [])
-                self.assertEqual(row["state"], "pending")
-                self.assertEqual(self.f.peer._read_pending(ref)["state"], "pending")
-
     def test_codex_keeps_the_full_text_and_settles_as_before(self):
         self.f.display = True
         signal, envelope = self.f.ask("codex", "line-codex")
@@ -176,10 +162,13 @@ class QuestionAnswerLine(unittest.TestCase):
     # Every way the window gets the full form: Codex (always), a window that never showed it reads the
     # line or showed it more than two days ago, a batch with a notice that has no line, a folded notice,
     # and the same line still waiting for an earlier answer (every secret answer's line is `•••`).
-    # OpenCode takes no screen inject (its plugin callback carries the row), so none of these
-    # cases applies to it: `test_an_opencode_answer_waits_for_the_plugin_callback_not_the_screen`.
+    # OpenCode hands an ordinary notice to its own plugin carrier, so it never shares a batch
+    # with an answer (no mixed or folded case there).
     CASES = (("codex", "marked"), ("codex", "mixed"), ("claude", "unsigned"), ("claude", "stale-sign"),
-             ("claude", "mixed"), ("claude", "folded"), ("claude", "same-line-waiting"))
+             ("claude", "mixed"), ("claude", "folded"), ("claude", "same-line-waiting"),
+             ("opencode", "unsigned"), ("opencode", "stale-sign"), ("opencode", "same-line-waiting"))
+    # OpenCode, even when its window reads the one-line form: a secret answer takes the pointer.
+    SECRET_ONLY_CASES = (("opencode", "marked"),)
 
     def deliver(self, harness, case, answer, secret, *, patches=()):
         import os
@@ -210,7 +199,12 @@ class QuestionAnswerLine(unittest.TestCase):
             first, first_envelope = self.f.ask(harness, sid, text="첫 질문", secret=secret)
             self.f.submit(first_envelope, answer)
             calls, first_ref, _row = self.f.courier(first)
-            self.assertEqual(calls, ["↳ 질문에 답함: " + ("•••" if secret else answer + " (첫 질문)")])
+            if secret and harness == "opencode":
+                # OpenCode never gets a secret answer's one-line form: the earlier one is a pointer too.
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn(answer, calls[0])
+            else:
+                self.assertEqual(calls, ["↳ 질문에 답함: " + ("•••" if secret else answer + " (첫 질문)")])
             self.assertEqual(self.f.peer._read_pending(first_ref)["state"], "queued")
             store = peer_obligations.ObligationStore(self.f.root)
             for duty in store.list(kinds={"run-notice"}):
@@ -279,7 +273,7 @@ class QuestionAnswerLine(unittest.TestCase):
         return context
 
     def test_a_secret_answer_without_its_line_shows_the_window_only_a_pointer(self):
-        for harness, case in self.CASES:
+        for harness, case in self.CASES + self.SECRET_ONLY_CASES:
             with self.subTest(harness=harness, case=case):
                 signal, window, ref, transfer, body = self.deliver(harness, case, "SECRET-SENTINEL-VALUE", True)
                 context = self.assert_pointer(signal, window, ref, body)
@@ -766,7 +760,7 @@ class QuestionAnswerLine(unittest.TestCase):
 
     def test_another_session_given_the_pointer_gets_no_secret(self):
         # Pasted into another session, the pointer stands for nothing there: no recovery copy.
-        for harness, case in (("claude", "unsigned"), ("codex", "marked")):
+        for harness, case in (("claude", "unsigned"), ("codex", "marked"), ("opencode", "unsigned")):
             with self.subTest(harness=harness):
                 signal, window, ref, transfer, body = self.deliver(harness, case, "SECRET-SENTINEL-VALUE", True)
                 context = self.f.consume(signal, window, sid="another-session-" + harness)
