@@ -783,13 +783,16 @@ def window_release_epoch(harness, *, usage_gate_used_percent=100, now=None, stal
     second time. Codex `windows` and opencode `rl_windows` carry
     `[label, used, reset_epoch]`; a window at the gate without a future reset
     makes the answer unknown when the reset timestamp is missing. Expired
-    windows are ignored. A cache older than `stale_after` carries no answer.
+    windows are ignored. The read widens past `stale_after` on the same rule
+    the score path uses (32 days): a cache older than the cut still answers
+    while its windows' resets are ahead, so a `cache-stale:` grade keeps the
+    exact release time the fresh grade had instead of losing it.
     """
     cache = _usage_cache()
     if cache is None:
         return None
     now = time.time() if now is None else now
-    payload = cache.read(harness, now=now, stale_max=stale_after).get("payload")
+    payload = cache.read(harness, now=now, stale_max=max(stale_after, 32 * 86400)).get("payload")
     return _payload_release_epoch(payload, harness, usage_gate_used_percent, now)
 
 
@@ -842,12 +845,12 @@ def gate_release_epoch(harness, source, *, usage_gate_used_percent=90, now=None,
 
     The gate holds while a usage window is at or above the gate and lifts when the
     last such window resets. Only a score read from the shared usage cache (`live`
-    writes through to it, `cache:<age>s` reads it) has those windows: codex
-    `windows` and opencode `rl_windows`, rows `[label, used, reset_epoch]`. A
-    window at the gate without a future reset makes the answer unknown; a time is
-    never guessed.
+    writes through to it, `cache:<age>s`/`cache-stale:<age>s` read it) has those
+    windows: codex `windows` and opencode `rl_windows`, rows
+    `[label, used, reset_epoch]`. A window at the gate without a future reset
+    makes the answer unknown; a time is never guessed.
     """
-    if not isinstance(source, str) or not source.startswith(("live", "cache:")):
+    if not isinstance(source, str) or not source.startswith(("live", "cache:", "cache-stale:")):
         return None
     return window_release_epoch(harness, usage_gate_used_percent=usage_gate_used_percent,
                                 now=now, stale_after=stale_after)

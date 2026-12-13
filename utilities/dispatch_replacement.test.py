@@ -1318,6 +1318,30 @@ class ReplacementTest(unittest.TestCase):
                 release.assert_called_with('codex','live',usage_gate_used_percent=85)
                 self.assertEqual(R._capacity_wait(self.jobs,'att-source',stage)['retry_at'],'2100-01-01T00:00:00Z')
 
+    def test_a_stale_grade_gate_hold_keeps_the_exact_retry_time(self):
+        # R2: a harness gated on a cache-stale grade still gets its exact
+        # reset as until_epoch/retry_at, not the 7-day cap fallback.
+        capacity=R._capacity_reader()
+        policy={'primary':['claude','codex'],'relief':[],'last_resort':[],'promote_relief_below':0}
+        self.route['dispatch_allocation']={'strategy':'balanced','window':30,'usage_gate_used_percent':85,
+                                           'harness_order':['claude','codex','opencode']}
+        self.route['nodes']=[{'id':'test','harness_policy':policy}]
+        stage={**self.meta,'worker_type':'stage','route_node':'test','dispatch_depth':'2','harness':'codex'}
+        now=time.time(); reset=now+10800
+        capacity._usage_cache().record("codex", {"windows": [["5h", 95, reset], ["7d", 50, reset + 40000]]},
+                                       now=now - 7200)
+        report={'scores':{'claude':80,'codex':5.0,'opencode':None},
+                'sources':{'claude':'taps','codex':'cache-stale:7200s;live=http-401','opencode':'unknown'}}
+        with mock.patch.object(R,'_capacity_reader',return_value=capacity), \
+             mock.patch('dispatch_capacity_evidence.usage_states',return_value=dict.fromkeys(['claude','codex','opencode'],'ok')), \
+             mock.patch('dispatch_capacity_evidence.harness_hold',return_value=None), \
+             mock.patch.object(capacity,'capacity_report',return_value=report), \
+             mock.patch.object(capacity.time,'time',return_value=now):
+            hold=R._capacity_hold(self.jobs,stage)
+            self.assertEqual(hold['until_epoch'],reset)
+            self.assertEqual(R._capacity_wait(self.jobs,'att-source',stage)['retry_at'],
+                             time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(reset)))
+
     def test_an_io_failure_keeps_its_cause(self):
         with mock.patch.object(R,'_authorized'),mock.patch.object(R,'claim',side_effect=OSError('disk gone')):
             result=R.advance(self.jobs,'att-source',run=mock.Mock())

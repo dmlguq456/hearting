@@ -380,6 +380,16 @@ class SharedCacheFallbackTests(unittest.TestCase):
         cache.record("opencode", {"rl_windows": [["wk", 88, 7000.0]]}, now=900.0)
         self.assertEqual(C.gate_release_epoch("opencode", "live", usage_gate_used_percent=85, now=1000.0), 7000.0)
         self.assertIsNone(C.gate_release_epoch("opencode", "live", usage_gate_used_percent=95, now=1000.0))
+        # R2: a cache-stale grade keeps the exact release time of the same
+        # cached rows instead of losing it to the 7-day cap.
+        cache.record("codex", {"windows": [["5h", 95, 20000.0], ["7d", 50, 50000.0]]}, now=1000.0)
+        score, source = C._cached_score("codex", 8200.0, 3600)
+        self.assertEqual(source, "cache-stale:7200s")
+        self.assertTrue(C.is_gated({"codex": score}, "codex", usage_gate_used_percent=85))
+        self.assertEqual(C.gate_release_epoch("codex", source, usage_gate_used_percent=85, now=8200.0), 20000.0)
+        cache.record("codex", {"windows": [["5h", 95, 7000.0]]}, now=1000.0)
+        self.assertIsNone(C.gate_release_epoch("codex", "cache-stale:7200s",
+                                               usage_gate_used_percent=85, now=8200.0))
 
     def test_window_release_epoch_reads_both_harness_windows_at_any_gate(self):
         cache = self._cache()
