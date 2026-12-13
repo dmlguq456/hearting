@@ -369,10 +369,10 @@ const start=(sid,how,harness='claude',event='start')=>{c.harness=harness;return 
         script = r"""
 const fs=require('node:fs'),vm=require('node:vm'),a=require('node:assert/strict');
 const source=fs.readFileSync(process.argv[1],'utf8');
-const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(source.match(/^const MOUSE_KEY=.*/m)||[''])[0]+'\n'+source.slice(source.indexOf('async function refreshReadiness()'),source.indexOf('function observeReport(data)'));
+const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(source.match(/^const CURSOR_KEY=.*;$/m)||[''])[0]+'\n'+(source.match(/^const MOUSE_KEY=.*/m)||[''])[0]+'\n'+source.slice(source.indexOf('async function refreshReadiness()'),source.indexOf('function observeReport(data)'));
 let reply={ok:true,ready:true},calls=0;
 const c={performance,harness:'opencode',sid:'',state:'idle',sequence:0,selection:0,epoch:0,screenRevision:0,
- nativeEpoch:0,submitted:-1,lastEnter:-1,typed:0,moused:0,keyRevision:0,keyAt:0,keyTail:'',paste:false,relay:false,
+ nativeEpoch:0,submitted:-1,lastEnter:-1,typed:0,edited:0,moused:0,keyRevision:0,keyAt:0,keyTail:'',paste:false,relay:false,
  currentDelivery:null,empty:false,lastHold:'',KEY_QUIET_MS:2000,HOLD_OF:{},screenSnapshot:()=>'',
  queueDisplay:()=>{},queueProjection:()=>{},source:op=>{calls++;return Promise.resolve(op==='readiness'?reply:{});}};
 vm.createContext(c);vm.runInContext(input,c);
