@@ -3103,6 +3103,7 @@ _CHANGES_CLOSE = "# End of memory changes for attempt "
 _RESUME_INPUT = re.compile(r"^(?:Previous turn's result \(turn |Request for |## Verified recovery context)", re.M)
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CHANGE_REF = re.compile(r"([^\s=]+)=([0-9a-f]{64})")
+_UPDATED_REF = re.compile(r"^- (\S+) \[이후 갱신\] ")
 _REPLACED_REF = re.compile(r"^- (\S+) → (\S+) \[이후 대체\] ")
 _WHY_SEP = " · matched: "
 
@@ -3214,37 +3215,46 @@ def _archived_attempt_prompt(jobs, row) -> str:
         return handle.read()
 
 
-def _carried_memory_baselines(text, attempt_id):
-    """Read this resume's visible digests. None retires a source explicitly replaced on this turn."""
+def _carried_memory_baselines(text, attempt_id) -> dict[str, str | None] | None:
+    """Return {} for a quiet turn, None for broken evidence. A retired ID maps to None."""
+    lines = text.split("\n")
+    starts = [n for n, line in enumerate(lines) if line == _CHANGES_HEAD]
+    ends = [n for n, line in enumerate(lines) if line.startswith(_CHANGES_CLOSE)]
+    if not starts and not ends:
+        if not text.strip() or any(_UPDATED_REF.match(line) or _REPLACED_REF.match(line) for line in lines):
+            return None
+        return {}
+    if len(starts) != 1 or len(ends) != 1 or ends[0] <= starts[0] + 1:
+        return None
     close = _CHANGES_CLOSE + attempt_id + " · "
-    replacements = None
-    for line in text.split("\n"):
-        if line == _CHANGES_HEAD:
-            replacements = []
-        elif replacements is None:
-            continue
-        elif line.startswith(close):
-            refs = {}
-            for pair in line[len(close):].split():
-                match = _CHANGE_REF.fullmatch(pair)
-                if not match or match[1] in refs:
-                    return {}
-                refs[match[1]] = match[2]
-            for source, target in replacements:
-                if target in refs:
-                    refs.setdefault(source, None)
-            return refs
-        elif not line.startswith("- "):
-            replacements = None
-        elif match := _REPLACED_REF.match(line):
-            replacements.append(match.groups())
-    return {}
+    footer = lines[ends[0]]
+    if not footer.startswith(close):
+        return None
+    refs = {}
+    for pair in footer[len(close):].split():
+        match = _CHANGE_REF.fullmatch(pair)
+        if not match or match[1] in refs:
+            return None
+        refs[match[1]] = match[2]
+    for line in lines[starts[0] + 1:ends[0]]:
+        replacement = _REPLACED_REF.match(line)
+        if replacement:
+            source, target = replacement.groups()
+            if source in refs or not refs.get(target):
+                return None
+            refs[source] = None
+        else:
+            update = _UPDATED_REF.match(line)
+            if not update or not refs.get(update[1]):
+                return None
+    return refs
 
 
 def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field_only, mem):
     """Walk the retained chain newest first. A missing ID in a footer may have been hidden then."""
     from dispatch_completion_join import JoinContractError, exact_attempt_row
     from dispatch_registry_cache import registry_read_scope
+    from unit_continue import session_id_of
 
     baselines, seen, lineage = {}, {attempt_id}, None
     session_id = None
@@ -3269,19 +3279,18 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
             if lineage is not None and lineage != binding:
                 return {}
             lineage = binding
-            if meta.get("session_id"):
-                if session_id and session_id != meta["session_id"]:
-                    return {}
-                session_id = meta["session_id"]
             try:
                 text = _archived_attempt_prompt(jobs, row)
-            except FileNotFoundError:
-                break  # An expired ancestor cannot invalidate a newer confirmed delivery.
+            except (OSError, ValueError):
+                break  # Keep newer confirmed deliveries, but never bridge a gap in the archive.
+            recorded_session = session_id_of(meta)
+            if recorded_session:
+                if session_id and session_id != recorded_session:
+                    break
+                session_id = recorded_session
             resumed = meta.get("session") == "resumed"
             if resumed:
                 text = _RESUME_INPUT.split(text, maxsplit=1)[0]
-                for rid, digest in _carried_memory_baselines(text, previous).items():
-                    baselines.setdefault(rid, digest)
             delivered = parse_delivered_memory(text, previous)
             if delivered["evidence"] == "current":
                 for record in delivered["records"]:
@@ -3290,8 +3299,13 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
                             and not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX)):
                         baselines.setdefault(rid, hashlib.sha256(body.encode("utf-8")).hexdigest())
                 break
-            if not resumed:
+            if not resumed or delivered["evidence"] != "none" or _MEMORY_HEAD in text:
                 break
+            carried = _carried_memory_baselines(text, previous)
+            if carried is None:
+                break
+            for rid, digest in carried.items():
+                baselines.setdefault(rid, digest)
             previous = (meta.get("automatic_retry_of") if worker_type == "owner" else None) or meta.get("continues_attempt_id")
     return {rid: digest for rid, digest in baselines.items() if digest is not None}
 

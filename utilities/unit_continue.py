@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -304,13 +305,6 @@ class SessionPlan(NamedTuple):
         return "resumed" if self.kind == "resumed" else f"fresh:{self.reason}"
 
 
-def _log_text(meta) -> str:
-    try:
-        return Path(meta.get("log_file") or meta.get("log") or "").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-
-
 # The session a supervised owner announces before its first turn (Claude and OpenCode supervisors).
 SUPERVISOR_SESSION = re.compile(r'"type"\s*:\s*"dispatch\.supervisor\.session"[^\n]*?"session_id"\s*:\s*"([^"]+)"')
 
@@ -319,15 +313,27 @@ def session_id_of(meta) -> str:
     """The harness session a finished turn ran in ('' when it cannot be read)."""
     if meta.get("session_id"):
         return meta["session_id"]
-    text = _log_text(meta)
-    announced = SUPERVISOR_SESSION.search(text) if meta.get("worker_type") == "owner" else None
-    if announced:
-        return announced.group(1)
-    harness = meta.get("harness")
     pattern = {"codex": r'"thread_id"\s*:\s*"([^"]+)"', "opencode": r'"sessionID"\s*:\s*"([^"]+)"',
-               "claude": r'"session_id"\s*:\s*"([^"]+)"'}.get(harness)
-    found = re.search(pattern, text) if pattern else None
-    return found.group(1) if found else ""
+               "claude": r'"session_id"\s*:\s*"([^"]+)"'}.get(meta.get("harness"))
+    owner = meta.get("worker_type") == "owner"
+    fallback = ""
+    # A retained chain may span large JSONL logs. Stop at the native ID unless an
+    # owner announcement can supersede it, and never read a pipe or linked file.
+    try:
+        fd = os.open(meta.get("log_file") or meta.get("log") or "", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as log:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return ""
+            for line in log:
+                if owner and (announced := SUPERVISOR_SESSION.search(line)):
+                    return announced.group(1)
+                if pattern and not fallback and (found := re.search(pattern, line)):
+                    fallback = found.group(1)
+                    if not owner:
+                        return fallback
+    except OSError:
+        return ""
+    return fallback
 
 
 def session_file(meta, session_id) -> Optional[Path]:

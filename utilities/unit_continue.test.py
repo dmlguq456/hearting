@@ -208,6 +208,17 @@ class SessionPlanTest(unittest.TestCase):
         self.assertEqual((plan.kind, plan.session_id, plan.row_value), ("resumed", self.session, "resumed"))
         self.assertEqual(plan.relative, f"projects/-work-tree/{self.session}.jsonl")
 
+    def test_log_identity_prefers_the_supervisors_session_and_skips_links(self):
+        log = self.root / "owner.jsonl"
+        log.write_text('{"session_id":"child"}\n'
+                       '{"type":"dispatch.supervisor.session","session_id":"owner"}\n')
+        previous = meta(worker_type="owner", log_file=str(log))
+        self.assertEqual(UC.session_id_of(previous), "owner")
+        self.assertEqual(UC.session_id_of({**previous, "session_id": "registered"}), "registered")
+        link = self.root / "alias.jsonl"
+        link.symlink_to(log)
+        self.assertEqual(UC.session_id_of({**previous, "log_file": str(link)}), "")
+
     def test_a_removed_home_is_session_missing(self):
         plan = self.plan(meta(session_id=self.session, runtime_home=str(self.home)))
         self.assertEqual((plan.kind, plan.row_value), ("fresh", "fresh:session-missing"))
@@ -532,6 +543,59 @@ class MemoryChangesPromptTest(unittest.TestCase):
         self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.SECOND, self.THIRD))
         self.archive(self.THIRD, "quiet turn", session="resumed", continues_attempt_id=self.THIRD)
         self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.THIRD, self.FOURTH))
+
+    def test_session_identity_from_logs_also_bounds_the_retained_chain(self):
+        self.record()
+        self.archive(FIRST, self.saved_prompt([("A", "표 v1")]), harness="codex")
+        self.archive(self.SECOND, self.prompt(), harness="codex", session="resumed", continues_attempt_id=FIRST)
+        self.update(body="표 v2")
+        first_log = self.logs / f"fixture.{FIRST}.codex.jsonl"
+        second_log = self.logs / f"fixture.{self.SECOND}.codex.jsonl"
+        first_log.write_text('{"thread_id":"thread-one"}\n')
+        second_log.write_text('{"thread_id":"thread-one"}\n')
+        self.assertIn("- A [이후 갱신] 표 v2", self.prompt(self.SECOND, self.THIRD))
+        second_log.write_text('{"thread_id":"thread-two"}\n')
+        self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.SECOND, self.THIRD))
+
+    def test_unreadable_replacement_stops_history_without_losing_newer_evidence(self):
+        self.record("A", "옛 지시")
+        self.record("B", "설명 v1")
+        self.record("C", "현재 지시")
+        self.archive(FIRST, self.saved_prompt([("A", "옛 지시"), ("B", "설명 v1")]))
+        self.update("A", status="superseded", superseded_by="C")
+        replacement = self.prompt()
+        self.assertIn("- A → C [이후 대체] 현재 지시", replacement)
+        path = self.archive(self.SECOND, replacement, session="resumed", continues_attempt_id=FIRST)
+        self.update("C", injection_flag=1)
+        self.update("B", body="설명 v2")
+        newer = self.prompt(self.SECOND, self.THIRD)
+        self.assertIn("- B [이후 갱신] 설명 v2", newer)
+        self.archive(self.THIRD, newer, session="resumed", continues_attempt_id=self.SECOND)
+        self.update("C", injection_flag=0)
+        self.update("B", body="설명 v3")
+        end = next(line for line in replacement.splitlines() if line.startswith(self.wb._CHANGES_CLOSE))
+        legacy = "\n".join([self.wb.BOOTSTRAP_SECTION_HEAD, self.wb._MEMORY_HEAD,
+                            "## [preference] A (project)", "옛 지시", "", "Assignment:", "Table", ""])
+        for name, damaged in {
+            "torn": replacement.replace(end, end[:-1]),
+            "missing footer": replacement.replace(end, ""),
+            "orphan line": replacement.replace(end, "").replace(self.wb._CHANGES_HEAD, ""),
+            "wrong attempt": replacement.replace(end, end.replace(self.SECOND, FIRST)),
+            "duplicate block": replacement.replace(end, end + "\n" + end),
+            "missing target digest": replacement.replace(end, end.split(" C=")[0]),
+            "ambiguous": legacy + legacy,
+            "empty": "",
+        }.items():
+            path.write_text(damaged, encoding="utf-8")
+            for active in (False, True):
+                with self.subTest(damage=name, reactivated=active):
+                    self.update("A", status="active" if active else "superseded",
+                                superseded_by=None if active else "C", body="다시 쓴 옛 지시")
+                    text = self.prompt(self.THIRD, self.FOURTH)
+                    self.assertEqual([line for line in text.splitlines() if "[이후 " in line],
+                                     ["- B [이후 갱신] 설명 v3"])
+                    self.assertNotIn("A=", text)
+                    self.assertNotIn("C=", text)
 
     def test_reinforcement_access_and_quoted_blocks_do_not_change_the_baseline(self):
         self.record()
