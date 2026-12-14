@@ -626,6 +626,17 @@ function selected(file){return new Promise((resolve,reject)=>{
    const press=async(x,y)=>{await rpc(cfg.inlet,{batch:Buffer.from(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`).toString('base64')});await new Promise(r=>setTimeout(r,80));};
    const geometry=async(name,size)=>{await rpc(cfg.inlet,{batch:Buffer.from(name+'\r').toString('base64')});await waitFor(new RegExp('GEOMETRY_'+name+'_'+size));};
    const resize=async(c,r)=>{child.resize(c,r);await new Promise(r=>setTimeout(r,80));};
+   const pinnedFold=JSON.parse(fs.readFileSync(path.join(cfg.registry,'claude','session-shell-'+hostPID+'.json'),'utf8'));
+   // A preview can repaint the gear behind the still open popup. Wait for the actual key owner.
+   const editorClosed=async()=>{
+     const deadline=performance.now()+6000;
+     do{
+       const status=await rpc(pinnedFold.socket,{...pinnedFold,op:'status'});
+       if(status.ok&&status.focused===false)return;
+       await sleep(20);
+     }while(performance.now()<deadline);
+     throw Error('settings still owns input');
+   };
    // Spec rule 49 (d): where the open panel would leave the native under 60 columns it folds by
    // itself into the strip under the native area (the native keeps the whole width, one row
    // fewer: rule 49 (c), 11-15), and it opens again three columns past it.
@@ -645,15 +656,22 @@ function selected(file){return new Promise((resolve,reject)=>{
    // again once the width returns.
    await resize(100,40);await geometry('geometry7','58x40');
    await resize(89,40);await geometry('geometry8','89x(?:[1-9]|[1-3]\\d)(?!\\d)');
-   await resize(112,40);await geometry('geometry9','70x40');
+   // The bottom panel opens the same centered overlay. A resize keeps its search and
+   // draft. Esc from search returns to the list, and cancellation leaves the width alone.
+   raw='';await press(83,39);await waitFor(/Layout & size|배치와 크기/);
+   raw='';await rpc(cfg.inlet,{batch:Buffer.from('/side_width\r+').toString('base64')});
+   await waitFor(/41(?: cols|열)/);
+   raw='';await resize(112,40);await waitFor(/41(?: cols|열)/);
+   raw='';await rpc(cfg.inlet,{batch:Buffer.from('\x1b').toString('base64')});await waitFor(/OpenCode/);
+   raw='';await rpc(cfg.inlet,{batch:Buffer.from('\x1b').toString('base64')});await editorClosed();
+   await geometry('geometry9','70x40');
    // A window of nine cells or fewer leaves the native a cell, and the open panel stands beside
    // again once the window widens.
    child.resize(9,40);await new Promise(r=>setTimeout(r,150));
    child.resize(180,40);await new Promise(r=>setTimeout(r,80));await geometry('geometry10','138x40');
    // #1586 review follow-up 6: folding by hand while the settings editor is open closes the
    // editor first; the strip stands and the keys reach the native.
-   const pinnedFold=JSON.parse(fs.readFileSync(path.join(cfg.registry,'claude','session-shell-'+hostPID+'.json'),'utf8'));
-   raw='';await press(174,39);await waitFor(/rule motion/);
+   raw='';await press(174,39);await waitFor(/Layout & size|배치와 크기/);
    await rpc(pinnedFold.socket,{...pinnedFold,op:'panel',expanded:false});await new Promise(r=>setTimeout(r,150));
    await geometry('geometry11','180x39');
    const after=await rpc(pinnedFold.socket,{...pinnedFold,op:'status'});
@@ -663,8 +681,8 @@ function selected(file){return new Promise((resolve,reject)=>{
    // hand (as a drag does): applying a wider panel that would fold keeps it open, at the next
    // window width too.
    await resize(106,40);await geometry('geometry13','64x40');
-   raw='';await press(100,39);await waitFor(/rule motion/);
-   await rpc(cfg.inlet,{batch:Buffer.from('\t\t++++++\r').toString('base64')});await new Promise(r=>setTimeout(r,300));
+   raw='';await press(100,39);await waitFor(/Layout & size|배치와 크기/);
+   raw='';await rpc(cfg.inlet,{batch:Buffer.from('\r\x1b[B\x1b[B++++++s').toString('base64')});await editorClosed();
    await geometry('geometry14','58x40');
    await resize(107,40);await geometry('geometry15','59x40');
  }

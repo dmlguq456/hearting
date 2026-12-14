@@ -274,17 +274,12 @@ const graphemes=s=>SEGMENTER&&JOINS.test(s)?Array.from(SEGMENTER.segment(s),x=>x
 // keeps its keys.
 const fields=['layout','position','side_width','narrow','auxiliary','bottom_rows','theme','shade','route_line','worker_box','rule_motion',
   'allocation_strategy','allocation_window','allocation_gate','allocation_exponent','steward_interval','steward_max'];
-const names=['layout','position','width','narrow','auxiliary','height','theme','shade','route_line','worker_box','rule_motion',
-  'strategy','window','usage gate','headroom','steward check','supervisors'];
 const OPTIONS={layout:['side','bottom'],position:['right','left'],narrow:['bottom','compact'],auxiliary:['summary','detail'],
   theme:['terminal','light','mono'],shade:['none','light','medium'],route_line:['time','model'],worker_box:['closed','open','none'],rule_motion:['rule','border','scanners','off'],
   allocation_strategy:['capacity-aware','balanced','least-recent-attempts']};
-// Fleet's allocation/steward values as shipped (profiles/dispatch-defaults.yaml), shown
-// until the backend's fleet-settings read answers; the host replaces them with the
-// applied values Fleet MODELS reads. Ranges are dispatch-defaults' own.
+// Shipped allocation/steward values (profiles/dispatch-defaults.yaml).
 const fleetDefaults={allocation_strategy:'balanced',allocation_window:30,allocation_gate:85,
   allocation_exponent:2,steward_interval:7200,steward_max:2};
-const APPEARANCE_KEYS=['position','theme','shade'];
 // The session's own state, as Fleet's session row judges and draws it
 // (render_cells `_LIVE_GLYPH`/`_state_key`): a working session spins.
 const SPIN='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
@@ -409,9 +404,10 @@ function tabView(tab,model,on){
   return {...view,model:{...base,requests:[],messages:[],memory_items:[],memory:[]}};
 }
 function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',ground='',folded=false,resourcesOpen=false,tab='work'},fromTab=false){
+  if(settings)return require('./settings-popup.cjs').draw({width,height,settings,model,configuration,cellWidth,background});
   // Spec rule 49 (c): a folded panel is the strip under the native area, in every placement.
-  folded=folded===true&&!settings;
-  const view=tabView(tab,model,!!side&&!folded&&!settings);model=view.model;
+  folded=folded===true;
+  const view=tabView(tab,model,!!side&&!folded);model=view.model;
   width=Math.max(folded?1:12,width);height=Math.max(folded?1:4,height);
   const cfg={...defaults,...configuration};
   const labels=model.labels||{},styles=model.styles||{},t=(k,f)=>labels[k]||f;
@@ -423,7 +419,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   let inner=width-4,routeArea=null,answerTarget='';const content=[],hits=[],edge=[];
   // 11-15: what waits for the person's answer blinks between two reds on Fleet's one-second beat (11-16; spec
   // rule 47's tick; not with `rule motion` off, mono, NO_COLOR, fewer than 256 colors or the settings).
-  const waitBlinks=!settings&&cfg.rule_motion!=='off'&&model.no_color!==true&&cfg.theme!=='mono'&&(model.colors??256)>=256;
+  const waitBlinks=cfg.rule_motion!=='off'&&model.no_color!==true&&cfg.theme!=='mono'&&(model.colors??256)>=256;
   const blinking=part=>waitBlinks&&part.role==='accent'?{...part,blink:true}:part;
   // 11-15 (popup design A): the questions waiting here, as the editor sums them up (it reads each whole in the
   // popup): `count` boxes, `waits` (11-28: each waiting request's word, first line, `answerable` and `open`),
@@ -681,8 +677,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   const borderColors=model.colors??256;
   const motionSetting=OPTIONS.rule_motion.includes(cfg.rule_motion)?cfg.rule_motion:'rule';
   const borderStill=motionSetting==='off'||model.no_color===true||cfg.theme==='mono'||borderColors<256;
-  const running=!settings&&!borderStill&&LIVE[state]?.[0]==='spin';
-  const moving=settings||borderStill?'':state==='blocked'?'breathe':running&&motionSetting!=='rule'?motionSetting:'';
+  const running=!borderStill&&LIVE[state]?.[0]==='spin';
+  const moving=borderStill?'':state==='blocked'?'breathe':running&&motionSetting!=='rule'?motionSetting:'';
   const ruleMoving=running&&motionSetting==='rule';
   const breathSteps=borderColors>256?BORDER_BREATHE_STEPS:BORDER_BREATHE_STEPS_256;
   // Correction 8 (11-13): `since` is the frame this state began (the host's). The motion is already
@@ -726,27 +722,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     return [...won,...(won.length&&name?[text(' · ','dim')]:[]),...(name?line(name,'loc_repo'):[])];};
   const join=(groups,sep=' · ')=>groups.filter(g=>g&&g.length).flatMap((g,i)=>i?[text(sep),...g]:g);
   const asking=!!model.answerable;
-  if(settings){
-    add(line(t('settings_title','Hearting shell settings'),'loc_repo'));
-    const start=Math.max(0,settings.index-Math.max(0,height-7));
-    for(let i=start;i<fields.length&&content.length<height-4;i++){
-      const key=fields[i],value=settings.value[key]??fleetDefaults[key],v=typeof value==='string'?t((APPEARANCE_KEYS.includes(key)?key+'_':'')+value,value):value;
-      // 11-27 (the eight marks): the setting this screen is on leads with `▶`, the place every list marks.
-      const prefix=`${i===settings.index?'▶':' '} ${t(names[i],names[i])}  `,left=2+measure(prefix);
-      hits.push({row:content.length+1,left,right:left+1,action:'setting:'+i+':down'});
-      hits.push({row:content.length+1,left:left+measure('‹ '+v+' '),right:left+measure('‹ '+v+' ›'),action:'setting:'+i+':up'});
-      add(line(prefix+`‹ ${v} ›`,i===settings.index?'loc_repo':'dim'),'setting:'+i+':select');
-    }
-    const buttons=['apply','cancel','defaults'];let offset=2;
-    const buttonLabels=buttons.map(key=>t(key,key));
-    for(let i=0;i<buttons.length;i++){
-      hits.push({row:content.length+1,left:offset,right:offset+measure(buttonLabels[i])-1,action:buttons[i]});
-      offset+=measure(buttonLabels[i]+'  ·  ');
-    }
-    add(line(buttonLabels.join('  ·  '),'loc_repo'));
-    if(settings.error)add(line(t('save_failed','Could not save'),'lvl_r'));
-    else add(line('Tab ↑↓ · ←/→ · Enter · Esc'));
-  }else{
+  {
     // Spec C3 (2026-11-11): session, model/context, the answer wait and the task
     // first; then one row per route and per message, each opened in place by a
     // press; 5h/7d last. Groups are divided by `│`; sections by plain rules.
@@ -2968,9 +2944,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // Spec rules 16-17, 29 (a): the top border carries Fleet's session-row head on the
   // left: the state glyph, the session number (`[e9]`), the harness name in its Fleet
   // hue and, for a steward, Fleet's `⚑` (spec rule 49 (a): no gear there). The state
-  // has no word: glyph, number and frame share its color. `HEARTING` names the
-  // settings screen alone. An unknown state has no glyph; an unknown number is left out.
-  const own=settings?null:LIVE[state];
+  // has no word: glyph, number and frame share its color.
+  // An unknown state has no glyph; an unknown number is left out.
+  const own=LIVE[state];
   // Spec rule 25: the outer frame takes the color of that state: running and waiting
   // their Fleet session key, idle and an unknown state the neutral frame gray (the
   // terminal's dim on an unknown face). Route failures and results stay on their own
@@ -2984,7 +2960,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // color, bold ↔ plain. Its number keeps the steward color without blinking, as on
   // Fleet's session row (`tag_steward`); without color, plain weight.
   const cellsOf=parts=>parts.reduce((n,p)=>n+measure(clean(p.text)),0);
-  const steward=!settings&&model.steward===true;
+  const steward=model.steward===true;
   const plain=model.no_color===true||cfg.theme==='mono';
   const stewardPart=v=>({...text(v,beat?'tag_steward':'tag_steward_dim'),beat:true,role:'steward',...(plain?{bold:beat,dim:false}:{})});
   const stewardTag=v=>({...text(v,'tag_steward'),role:'steward',...(plain?{bold:false,dim:false}:{})});
@@ -2998,16 +2974,16 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // harness goes first; the number and the flag stay with the glyph.
   // 11-18: the flag is followed by one more cell: `⚑` (U+2691) is drawn two cells wide in some terminals and would
   // touch what follows; the width still counts it as one cell and the second cell is counted as a cell.
-  const flagPart=settings?[]:[{...(steward?stewardPart('⚑'):text('⚐','dim')),button:'steward'},text(' ')];
+  const flagPart=[{...(steward?stewardPart('⚑'):text('⚐','dim')),button:'steward'},text(' ')];
   const headParts=pieces=>{const shown=pieces.filter(x=>x.length);return shown.length?[frameText(' '),...shown.flatMap((x,i)=>i?[text(' '),...x]:x),frameText(' ')]:[];};
   // Spec rule 49 (a): right of the head the top border is the line alone; the gear stands
   // inside, at the right end of the last row.
   const room=Math.max(0,width-3);
-  const leftParts=settings?[{...text(' HEARTING ','loc_repo'),bold:true}]:
+  const leftParts=
     [[glyphPart,tagPart,flagPart,harnessPart],[glyphPart,tagPart,flagPart],[tagPart,flagPart],[flagPart]].map(headParts).find(x=>cellsOf(x)<=room)||[];
   const label=clip(leftParts,room);
   {let at=1;for(const p of label.parts){if(p.button==='steward'){hits.push({row:0,left:at,right:at+1,action:'steward'});break;}at+=cellsOf([p]);}}
-  const foot=clip(settings?line(' Esc · '+t('cancel','Cancel')+' '):edge.length?[text(' '),...edge,text(' ')]:[],width-4);
+  const foot=clip(edge.length?[text(' '),...edge,text(' ')]:[],width-4);
   // Spec rule 47: the frame's line cells, each at its place round the frame, clockwise from the
   // top-left corner. The head's words on the top border and the foot's on the bottom one are no
   // line: the scanners pass behind them (they keep their own colors).
@@ -3077,7 +3053,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   const groups=[...new Set(contentGroups.slice(0,Math.max(0,count-2)).flat())];
   if(routeArea&&routeArea.bottom>count-2)routeArea=null;
   if(answerTarget&&!hits.some(h=>h.action==='question:'+answerTarget))answerTarget='';
-  return {rows:painted,hits:hits.filter(h=>h.row<count),color,routeArea,answerTarget,groups,animated:animated&&!settings,blinks:blinks&&!settings,spins,motion};
+  return {rows:painted,hits:hits.filter(h=>h.row<count),color,routeArea,answerTarget,groups,animated,blinks,spins,motion};
 }
 // 11-15 (small fixes): key words packed into rows of `inner` cells, broken only between their pieces
 // (` · ` stands between them); a piece wider than a row breaks at its spaces, a word wider than a

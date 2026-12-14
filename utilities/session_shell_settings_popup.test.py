@@ -1,0 +1,327 @@
+"""The panel gear is the same modal editor on every side of a session."""
+import os
+import sys
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools"), str(ROOT / "tools/install")]
+import session_shell as shell
+import fixture_env
+from fleet.explorer import focus, model_catalog
+
+
+class SettingsPopupTest(unittest.TestCase):
+    def popup_payload(self, before, edit):
+        # Exercise the actual popup through its write boundary, without starting a host.
+        script = """
+const ui=require(process.argv[1]),s=ui.create(JSON.parse(process.argv[2]));
+const key=k=>ui.key(s,k);
+""" + edit + """
+ui.save(s,async(op,payload)=>{console.log(JSON.stringify(payload));return {ok:false};});
+"""
+        result = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell/settings-popup.cjs"),
+                                 json.dumps(before)], check=True, capture_output=True, text=True)
+        return json.loads(result.stdout)
+
+    def test_width_save_preserves_a_newer_theme_in_another_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"XDG_CONFIG_HOME": tmp}
+            path = shell.policy_path(env)
+            path.parent.mkdir()
+            path.write_text('{"enabled":true, "theme":"terminal", "side_width":40}')
+            path.chmod(0o600)
+            opening = shell.display_policy(env)
+            payload = self.popup_payload(opening, "s.page='placement';s.index=2;key('+');")
+            shell.save_display_policy({**opening, "theme": "light", "position": "left"}, env)
+            latest = path.read_bytes()
+            written = shell.save_display_policy(payload, env)
+            self.assertEqual((written["side_width"], written["theme"], written["position"]), (41, "light", "left"))
+            self.assertEqual(written, shell.display_policy(env))
+            self.assertEqual(payload, {"side_width": 41})
+            self.assertIn(latest, [backup.read_bytes() for backup in path.parent.glob("*.backup-*")])
+
+    @contextmanager
+    def shared_tier(self):
+        import model_config
+        cells = [{"harness": "codex", "cells": [
+            {"target": "tier/deep", "model": "original", "state": "follow", "followable": True}]}]
+        with tempfile.TemporaryDirectory() as tmp, fixture_env.patched_environment(Path(tmp), ROOT), \
+             mock.patch.object(model_catalog, "read_catalogs", return_value={}), \
+             mock.patch.object(focus, "_read_follow", return_value=cells):
+            path = model_config.user_path("codex")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((ROOT / "adapters/codex/config/models.conf").read_bytes())
+            yield path
+
+    def test_shared_tier_keep_moves_only_to_the_edited_profile(self):
+        import model_follow_mark
+        with self.shared_tier() as path:
+            original = path.read_bytes()
+            view = shell.panel_model_settings()["models"]["codex"]
+            self.assertEqual(view["follow"]["tier/deep"]["profile"], "deep")
+            chosen = next(name for name, _ in view["choices"] if name != view["profiles"]["deep"][0])
+            payload = self.popup_payload(shell.DISPLAY_DEFAULTS, """
+ui.loaded(s,'models',{ok:true,models:{codex:""" + json.dumps(view) + """}});
+s.page='codex';
+s.index=ui.items(s).findIndex(r=>r.target==='tier/deep');key('+');
+s.index=ui.items(s).findIndex(r=>r.profile&&r.name==='deep');key('\\r');
+s.index=ui.items(s).findIndex(r=>r.name===""" + json.dumps(chosen) + """);key('\\r');
+s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');
+""")
+            self.assertEqual(len(payload), 2)
+            answer = shell.panel_model_settings(payload)
+            self.assertTrue(answer["ok"], answer)
+            marks = model_follow_mark.read_marks(path.read_text())
+            self.assertNotIn("CFG_TIER_DEEP_MODEL", marks)
+            self.assertEqual(marks["CFG_MODEL_PROFILE_DEEP"]["kind"], "keep")
+            self.assertEqual(answer["models"]["codex"]["follow"]["tier/deep"]["profile"], "balanced-deep")
+            saved = focus.read_model_config(refresh=False)
+            self.assertEqual(saved["profile_map"]["codex"]["deep"], [chosen, "high"])
+            self.assertEqual(saved["profile_target"]["codex"]["balanced-deep"], "tier/deep")
+            self.assertEqual(saved["profile_map"]["codex"]["balanced-deep"], view["profiles"]["balanced-deep"])
+            self.assertEqual([p.read_bytes() for p in path.parent.glob("models.conf.bak*")], [original])
+
+    def test_model_only_keeps_the_shared_tiers_update_preference(self):
+        import model_config
+        import model_settings
+        catalogs = {h: model_catalog.ModelCatalog(h, state="unavailable", source="fixture", observed_at=1)
+                    for h in shell.HARNESSES}
+        with tempfile.TemporaryDirectory() as tmp, fixture_env.patched_environment(Path(tmp), ROOT), \
+             mock.patch.object(model_catalog, "read_catalogs", return_value=catalogs):
+            path = model_config.user_path("codex")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((ROOT / "adapters/codex/config/models.conf").read_bytes())
+            model_settings.set_model("codex", "tier/deep", "keep")
+            before = path.read_bytes()
+            view = shell.panel_model_settings()["models"]["codex"]
+            self.assertEqual(view["follow"]["tier/deep"]["state"], "keep")
+            chosen = next(name for name, _ in view["choices"] if name != view["profiles"]["deep"][0])
+            answer = shell.panel_model_settings([["codex", "profile", "deep", chosen, "high"]])
+            self.assertEqual(answer["saved"], [0])
+            saved = focus.read_model_config(refresh=False)
+            states = {c["target"]: c["state"] for c in saved["follow"]["cells"]["codex"]}
+            self.assertEqual(states.get("profile/deep", "follow"), "keep")
+            self.assertEqual(states["tier/deep"], "keep")
+            self.assertEqual(saved["profile_map"]["codex"]["deep"], [chosen, "high"])
+            self.assertEqual(saved["profile_target"]["codex"]["balanced-deep"], "tier/deep")
+
+            def other(contents):
+                return [line for line in contents.splitlines(keepends=True)
+                        if not line.startswith(b"CFG_MODEL_PROFILE_DEEP=")]
+
+            self.assertEqual(other(path.read_bytes()), other(before))
+
+    def test_shared_tier_follow_leaves_the_other_consumers_keep_in_place(self):
+        import model_follow_mark
+        import model_settings
+        with self.shared_tier() as path:
+            model_settings.set_model("codex", "tier/deep", "keep")
+            before = model_follow_mark.read_marks(path.read_text())
+            answer = shell.panel_model_settings([
+                ["codex", "follow", "tier/deep", "follow", "deep"],
+                ["codex", "profile", "deep", "gpt-6-luna", "high"]])
+            self.assertEqual(answer["saved"], [0, 1])
+            self.assertEqual(model_follow_mark.read_marks(path.read_text()), before)
+            self.assertEqual(model_settings.parse_text(path.read_text())["CFG_MODEL_PROFILE_DEEP"],
+                             "model/gpt-6-luna:high")
+
+    def test_pair_is_not_split_on_invalid_model_or_stale_tier(self):
+        import model_settings
+        with self.shared_tier() as path:
+            mark = ["codex", "follow", "tier/deep", "keep", "deep"]
+            pick = ["codex", "profile", "deep", "gpt-6-luna", "high"]
+            for changes in ([mark, [*pick[:-1], "invalid"]], [pick, [*mark[:3], "invalid", "deep"]]):
+                before = path.read_bytes()
+                self.assertEqual(shell.panel_model_settings(changes)["saved"], [])
+                self.assertEqual(path.read_bytes(), before)
+            # Another editor moved deep off the tier. Its other consumer
+            # balanced-deep now heads the tier's follow row.
+            stale = focus.read_model_config()
+            model_settings.set_model("codex", "profile/deep", "gpt-6-astra@high")
+            before = path.read_bytes()
+            self.assertEqual(shell.panel_model_settings([pick, mark])["saved"], [])
+            # A change after Fleet read the reference is caught by the setter too.
+            with mock.patch.object(focus, "read_model_config", return_value=stale):
+                self.assertEqual(shell.panel_model_settings([mark, pick])["saved"], [])
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_fleet_sees_all_three_saved_profiles_and_windows(self):
+        with tempfile.TemporaryDirectory() as tmp, fixture_env.patched_environment(Path(tmp), ROOT), \
+             mock.patch.object(model_catalog, "read_catalogs", return_value={}):
+            view = shell.panel_model_settings()["models"]
+            changes = []
+            for harness in ("claude", "codex", "opencode"):
+                model, effort = view[harness]["profiles"]["deep"]
+                changes.extend([[harness, "profile", "deep", model, "low" if effort == "high" else "high"],
+                                [harness, "context-window", 600000]])
+            answer = shell.panel_model_settings(changes)
+            self.assertEqual(answer["saved"], list(range(6)))
+            after = focus.read_model_config(refresh=False)
+            for harness, _, name, model, effort in changes[::2]:
+                self.assertEqual(after["profile_map"][harness][name], [model, effort])
+                self.assertEqual(after["context"][harness], 600000)
+
+    def test_only_displayed_variants_windows_and_the_exact_follow_target(self):
+        from fleet.explorer.runtime import ExplorerRuntime
+        data = {"profiles": ["deep"], "efforts": ["low", "high"], "context": {"opencode": 800000},
+                "profile_map": {"opencode": {"deep": ["vendor/model", "fast"]}},
+                "model_choices": {"opencode": ["vendor/model"]},
+                "catalog_sources": {"opencode": {"state": "available", "variants": {"vendor/model": ["fast"]}}},
+                "profile_target": {"opencode": {"deep": "tier/large"}},
+                "token_units": {"800k": 800000, "750K": 750000}}
+        focus.follow_into(data, [{"harness": "opencode", "cells": [
+            {"target": "tier/large", "model": "vendor/model", "state": "follow", "why": "followed",
+             "since": {"from": "vendor/old", "date": "2026-12-01", "effort_was": "slow"}}]}])
+        settings = mock.Mock()
+        settings.set_model.return_value = {"status": "changed"}
+        with mock.patch.object(focus, "read_model_config", return_value=data), \
+             mock.patch.object(ExplorerRuntime, "_model_settings_module", return_value=settings):
+            view = shell.panel_model_settings()["models"]["opencode"]
+            self.assertEqual(view["choices"], [["vendor/model", ("fast", "runtime-default")]])
+            self.assertEqual(view["follow"]["tier/large"]["undo"], "vendor/old@slow")
+            self.assertEqual(view["windows"], [800000])
+            answer = shell.panel_model_settings([
+                ["opencode", "profile", "deep", "vendor/model", "high"],
+                ["opencode", "profile", "deep", "unknown", "fast"],
+                ["opencode", "context-window", 750000],
+                ["opencode", "follow", "profile/deep", "keep"],
+                ["opencode", "follow", "tier/large", "vendor/wrong"]])
+            self.assertFalse(answer["ok"])
+            self.assertEqual(answer["saved"], [])
+            settings.set_model.assert_not_called()
+            # Restore and explicit selection each choose a model. The editor
+            # keeps only the last choice; a contradictory batch writes neither.
+            undo = ["opencode", "follow", "tier/large", "vendor/old@slow", "deep"]
+            pick = ["opencode", "profile", "deep", "vendor/model", "fast"]
+            self.assertEqual(shell.panel_model_settings([undo, pick])["saved"], [])
+            self.assertTrue(shell.panel_model_settings([undo])["ok"])
+            self.assertTrue(shell.panel_model_settings([pick])["ok"])
+            self.assertEqual([call.args for call in settings.set_model.call_args_list],
+                             [("opencode", "tier/large", "vendor/old@slow"),
+                              ("opencode", "profile/deep", "vendor/model@fast")])
+
+    def test_fleet_reports_which_section_survived_a_partial_write(self):
+        settings = shell._fleet_settings_module()
+        saved = {}
+        calls = []
+
+        def write(values, *, config, section, dry_run=False):
+            calls.append((section, dry_run))
+            if section == "steward" and not dry_run:
+                raise OSError("busy")
+
+        with mock.patch.object(settings, "set_allocation", side_effect=write), self.assertRaises(OSError):
+            shell.fleet_settings_apply({"allocation_gate": 70, "steward_interval": 3600}, committed=saved)
+        self.assertEqual(saved, {"allocation_gate": 70})
+        self.assertEqual(calls, [("allocation", True), ("steward", True), ("allocation", False), ("steward", False)])
+
+    def test_editor(self):
+        script = r"""
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const dir=process.argv[1],v=require(dir+'/panel-view.cjs'),ui=require(dir+'/settings-popup.cjs');
+const labels=Object.fromEntries(Object.entries(require(dir+'/../../tools/i18n/messages.json').messages)
+ .filter(([k])=>k.startsWith('fleet.session_panel.')).map(([k,x])=>[k.split('.').pop(),x.ko]));
+const long='provider/'+('a'.repeat(90))+'END';
+const models=Object.fromEntries(['claude','codex','opencode'].map(h=>[h,{profiles:{top:['x','high'],deep:['x','high']},
+ choices:[['x',['low','high','max']],[long,['fast','slow']]],clearable:[],context:800000,windows:[600000,800000,1000000],
+ follow:{'tier/top':{state:'follow',profile:'top',undo:'old@high'}}}]));
+const s=ui.create({...v.defaults,side_width:38},labels);
+const key=k=>ui.key(s,k),down='\x1b[B',right='\x1b[C',esc='\x1b',enter='\r';
+const draw=(width=120,height=26,side=true)=>v.render({settings:s,width,height,side,model:{labels}});
+const plain=a=>a.rows.map(row=>row.map(p=>p.text).join('')).join('\n');
+const hit=action=>ui.press(s,draw().hits.find(h=>h.action===action).action);
+const active=()=>ui.items(s)[s.index];
+assert(plain(draw()).includes('읽는 중'));
+key('\x1b[Z');key(right);assert.equal(ui.edits(s).length,0);
+ui.loaded(s,'fleet',{ok:true,fleet:{...v.fleetDefaults,allocation_gate:0}});
+ui.loaded(s,'models',{ok:true,models});
+assert.equal(active().key,'allocation_strategy');
+assert.deepEqual(draw(120,26,true),draw(120,26,false));
+assert.deepEqual(draw(120,26).frame,{left:22,top:2,width:76,height:22});
+for(const width of [32,38,80,120])for(const height of [8,14,24,40]){
+ const a=draw(width,height),b=plain(a);assert(b.includes('▶')&&b.includes('s 저장')&&b.includes('Esc'),b);
+ assert(a.frame.height<=height&&a.frame.width<=width);
+ for(const row of b.split('\n'))assert([...row].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0)<=width,row);
+}
+key('/');key('간격');assert.equal(active().key,'steward_interval');key(enter);
+assert.equal(s.page,'');assert.equal(s.index,9);
+for(let i=0;i<6;i++)key('-');
+assert(plain(draw()).includes('2시간 → 1시간'));
+hit('row:7:up');assert.equal(s.value.allocation_gate,1);
+hit('row:7:down');assert.equal(s.value.allocation_gate,0);
+key('/');key('steward');assert.equal(active().key,'steward_interval');key(esc);
+key('\x1b[Z');assert.equal(active().key,'claude');key(down);key(enter);
+assert.equal(s.page,'codex');key(down);key(enter);key(down);key(enter);
+assert.equal(s.pick.model,long);assert.deepEqual(ui.items(s).map(r=>r.name),['fast','slow']);
+key(down);assert.equal(ui.edits(s).length,1);key(esc);assert.equal(active().name,long);
+for(let i=0;i<16;i++)key(right);assert(plain(draw(38,24)).includes('END'));
+key(enter);key(down);key(enter);assert.deepEqual(s.value['codex/profile/deep'],[long,'slow']);
+assert.equal(ui.edits(s).length,2);assert(plain(draw()).includes('미저장 2'));
+key('\t');assert.equal(active().target,'tier/top');key(right);assert.equal(s.value[active().key],'old@high');
+key('\t');key(right);assert.equal(s.value[active().key],1000000);
+key(esc);key('d');assert.equal(s.value.steward_interval,7200);assert.equal(s.value.side_width,40);
+assert.equal(s.value['codex/profile/deep'][1],'slow');key('/');key('간격');key(enter);key('-');
+const calls=[];
+async function write(op,settings){
+ calls.push([op,settings]);
+ if(op==='model-settings')return {ok:false,saved:[0,1],models:{...models,codex:{...models.codex,context:1000000}}};
+ if(op==='display-settings')return {ok:true,settings:{...v.defaults,...settings,theme:'light'}};
+ return {ok:true};
+}
+(async()=>{
+ assert.equal(await ui.save(s,write),false);
+ assert.deepEqual(calls[0],['fleet-settings',{steward_interval:6600}]);
+ assert.deepEqual(calls[1][1],[['codex','profile','deep',long,'slow'],['codex','follow','tier/top','old@high','top'],['codex','context-window',1000000]]);
+ assert.deepEqual(calls[2],['display-settings',{side_width:40}]);
+ assert.equal(s.value.theme,'light');assert.equal(s.before.theme,'light');
+ assert.equal(s.before.side_width,40);assert.deepEqual(s.failed,['codex/context-window']);
+ assert(plain(draw()).includes('저장 실패'));assert.deepEqual(ui.edits(s),['codex/context-window']);
+ assert.equal(await ui.save(s,async(op,values)=>{calls.push([op,values]);return {ok:true,saved:[0]};}),true);
+ assert.deepEqual(calls.slice(3),[['model-settings',[['codex','context-window',1000000]]]]);
+ assert.deepEqual(ui.edits(s),[]);
+
+ // A partial save can return a catalog in which the old tier has another
+ // consumer. Retrying may never silently redirect the user's choice there.
+ const retry=ui.create(v.defaults,labels);
+ ui.loaded(retry,'models',{ok:true,models});
+ retry.value['codex/profile/top']=[long,'slow'];
+ retry.value['codex/follow/tier/top']='keep';
+ const sent=[];
+ const moved={...models,codex:{...models.codex,follow:{'tier/top':{profile:'deep',state:'follow'}}}};
+ assert.equal(await ui.save(retry,async(op,data)=>{sent.push(data);return {ok:false,saved:[],models:moved};}),false);
+ assert.equal(await ui.save(retry,async(op,data)=>{sent.push(data);return {ok:true,saved:[0,1]};}),true);
+ assert.deepEqual(sent[0],sent[1]);assert.equal(sent[1][1][4],'top');
+
+ // Real host input, including split UTF-8, paste delimiters and a read from a dismissed opening.
+ const src=fs.readFileSync(dir+'/host.cjs','utf8'),readers=[],writes=[];
+ const context={settingsPopup:ui,settings:null,displayConfiguration:v.defaults,epoch:0,block:{leave(){}},
+   queueDisplay(){},queueLayout(){},setTimeout,clearTimeout,foldByHand(){},panelView:v,
+   source:()=>new Promise(resolve=>readers.push(resolve)),
+   readAction:(req,op)=>{if(req.action==='write')writes.push([op,req]);return Promise.resolve({ok:false});}};
+ vm.createContext(context);
+ vm.runInContext(src.slice(src.indexOf('function openSettings(){'),src.indexOf('function panelMouse(')),context);
+ context.openSettings();context.cancelSettings();context.openSettings();
+ readers[0]({ok:true,fleet:{...v.fleetDefaults,allocation_gate:55}});await Promise.resolve();
+ assert.equal(context.settings.fleetBefore,null);readers[1]({ok:true,fleet:v.fleetDefaults});await Promise.resolve();
+ context.settings.labels=labels;
+ for(const byte of Buffer.from('/\x1b[200~간격\x1b[201~\r-'))context.settingsInput(Buffer.from([byte]));
+ assert.equal(context.settings.value.steward_interval,6600);
+ context.settingsInput(Buffer.from('\x1b[200~s\r\x1b[201~'));context.cancelSettings();assert.deepEqual(writes,[]);
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        done = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell")],
+                              capture_output=True, text=True, timeout=20)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

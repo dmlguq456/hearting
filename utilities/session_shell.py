@@ -110,26 +110,35 @@ def policy(environ: Mapping[str, str] | None = None) -> tuple[bool, str]:
     return value["enabled"], "enabled" if value["enabled"] else "disabled"
 
 
+def _display_values(value):
+    return {**{key: value.get(key, default) for key, default in DISPLAY_DEFAULTS.items()}, **_appearance(value)}
+
+
 def display_policy(environ=None):
     try:
         value = _configuration(environ)
     except (OSError, ValueError, TypeError):
         value = {}
-    return {**{key: value.get(key, default) for key, default in DISPLAY_DEFAULTS.items()}, **_appearance(value)}
+    return _display_values(value)
 
 
 def save_display_policy(settings, environ=None):
-    """Explicit shell-settings Apply. Preserve enablement and backup exact bytes."""
-    if not isinstance(settings, dict) or set(settings) != set(DISPLAY_DEFAULTS):
+    """Apply the changed fields to the latest policy and back up those exact bytes."""
+    if not isinstance(settings, dict) or not settings or not settings.keys() <= DISPLAY_DEFAULTS.keys():
         raise ValueError("invalid shell settings")
-    path = policy_path(environ)
-    before = _private_json(path, MAX_RECORD_BYTES)
-    if _appearance(settings) != {key: settings[key] for key in CHOICES}:
+    if any(settings[key] not in CHOICES[key] for key in settings.keys() & CHOICES.keys()):
         raise ValueError("invalid shell appearance")
-    value = _validate_configuration({**before, **settings})
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/install"))
     import safe_fs
-    import hashlib
+    path = policy_path(environ)
+    with safe_fs.TargetLock(path):
+        return _save_display_locked(path, settings)
+
+
+def _save_display_locked(path, settings):
+    import safe_fs
+    before = _private_json(path, MAX_RECORD_BYTES)
+    value = _validate_configuration({**before, **settings})
     state = safe_fs.capture_state(path, include_payload=True)
     if json.loads(state.payload) != before:
         raise ValueError("shell settings changed")
@@ -141,7 +150,7 @@ def save_display_policy(settings, environ=None):
         raise ValueError("shell settings backup changed")
     authority = safe_fs.authority(path, owner="session-shell:settings", allowed_paths=(path,), expected=state)
     safe_fs.atomic_write_bytes(authority, (json.dumps(value, ensure_ascii=False) + "\n").encode(), state.mode or 0o600)
-    return {key: value[key] for key in DISPLAY_DEFAULTS}
+    return _display_values(value)
 
 
 # Fleet's own settings that also fit the panel ⚙ rows (cycle/step): the allocation
@@ -182,7 +191,7 @@ def fleet_settings_values(environ=None):
             "steward_max": steward.get("max_supervisors_per_repo")}
 
 
-def fleet_settings_apply(updates, environ=None):
+def fleet_settings_apply(updates, environ=None, *, committed=None):
     """Write the panel's Fleet items through dispatch_settings, then read them back."""
     if not isinstance(updates, dict) or not updates or not set(updates) <= set(FLEET_SETTINGS):
         raise ValueError("invalid fleet settings")
@@ -210,7 +219,110 @@ def fleet_settings_apply(updates, environ=None):
     for section, section_updates in by_section.items():
         if section_updates:
             settings.set_allocation(section_updates, config=path, section=section)
+            if committed is not None:
+                committed.update({k: v for k, v in updates.items() if _FLEET_DISPATCH_KEYS[k][0] == section})
     return fleet_settings_values(environ)
+
+
+def _model_controls(data):
+    """Only Fleet's selectable model values cross the shell backend pipe."""
+    from fleet.explorer import follow, models
+    if not data:
+        return {}
+    following = follow.Follow.read(data, None)
+    controls = {}
+    for harness, profiles in data["profile_map"].items():
+        cells = {}
+        for profile in data["profiles"]:
+            cell = following.cell(harness, profile) if following else None
+            if cell:
+                cells.setdefault(cell["target"], {"profile": profile, "state": cell["state"],
+                                                  "undo": follow.undo_request(cell)})
+        names = data["model_choices"].get(harness, ())
+        controls[harness] = {
+            "profiles": {key: profiles.get(key) for key in data["profiles"]},
+            "choices": [[name, models.model_efforts(data, harness, name)] for name in names],
+            "clearable": data.get("opencode_clearable_profiles", ()) if harness == "opencode" else (),
+            "context": data["context"].get(harness),
+            "windows": [data["token_units"][k] for k in models.CONTEXT_CHOICES if k in data["token_units"]],
+            "follow": cells,
+        }
+    return controls
+
+
+def panel_model_settings(updates=None):
+    """Re-read on save. The host supplies choices, never a catalog or a command."""
+    registry_root()
+    from fleet.explorer import focus
+    from fleet.explorer.runtime import ExplorerRuntime
+    data = focus.read_model_config()
+    controls = _model_controls(data)
+    if updates is None:
+        return {"ok": bool(controls), "models": controls}
+    if not isinstance(updates, list) or not updates:
+        raise ValueError("invalid model settings")
+    runtime = ExplorerRuntime()
+    saved = []
+    # Each follow row names both the displayed profile and the line it read.
+    # Resolve the pair before any writes can change the profile-to-tier mapping.
+    profiles = set()
+    marks = {}
+    for index, change in enumerate(updates):
+        if not isinstance(change, list) or len(change) not in (3, 4, 5):
+            raise ValueError("invalid model setting")
+        harness, kind, name, *values = change
+        if not isinstance(harness, str) or not isinstance(name, (str, int)):
+            raise ValueError("invalid model target")
+        if kind == "follow":
+            cell = controls.get(harness, {}).get("follow", {}).get(name, {})
+            profile = values[1] if len(values) == 2 else cell.get("profile")
+            if not values or not isinstance(profile, str):
+                continue
+            marks[harness, profile] = (index, name, values[0])
+        elif kind in ("profile", "profile-off"):
+            profiles.add((harness, name))
+
+    paired = {marks[key][0] for key in profiles & marks.keys()}
+    for index, change in enumerate(updates):
+        if index in paired:
+            continue
+        harness, kind, name, *values = change
+        view = controls.get(harness)
+        if not view:
+            continue
+        indices = [index]
+        profile_mark = None
+        if kind == "context-window" and name not in view["windows"]:
+            continue
+        if kind == "follow":
+            cell = view["follow"].get(name)
+            if not cell or (harness, cell["profile"]) in profiles:
+                continue
+            if len(values) == 2 and values[1] != cell["profile"]:
+                continue
+            change = change[:4]
+        if kind in ("profile", "profile-off") and (harness, name) in marks:
+            mark_index, source, preference = marks[harness, name]
+            if (kind != "profile" or preference not in ("keep", "follow")
+                    or view["follow"].get(source, {}).get("profile") != name):
+                continue
+            profile_mark = (source, preference)
+            indices.append(mark_index)
+        if kind == "profile" and (len(values) != 2 or not any(
+                model == values[0] and values[1] in efforts for model, efforts in view["choices"])):
+            continue
+        result = runtime.apply_model_choice(("models.apply", *change, False), data, profile_mark=profile_mark)
+        if result["status"] in ("changed", "unchanged"):
+            saved.extend(indices)
+        if result.get("models"):
+            data = result["models"]
+            controls = _model_controls(data)
+    # A panel or allocation failure can keep the popup open even after
+    # model writes succeeded. Show the new follow targets in that case too.
+    result = {"ok": len(saved) == len(updates), "saved": sorted(saved)}
+    if profiles or not result["ok"]:
+        result["models"] = controls
+    return result
 
 
 def process(pid: int) -> dict | None:
@@ -2824,7 +2936,7 @@ def _input_readiness(binding, request):
 def _backend_operation(request: dict) -> dict:
     op = request.get("op")
     binding = request.get("binding") or {}
-    if op in {"display-settings", "display-bootstrap", "display-model", "fleet-settings"}:
+    if op in {"display-settings", "display-bootstrap", "display-model", "fleet-settings", "model-settings"}:
         # Local display preferences need no SID, but still only our live parent.
         host = process(binding.get("host_pid"))
         if not host or host["pid"] != os.getppid() or host["start"] != binding.get("host_start"):
@@ -2865,16 +2977,19 @@ def _backend_operation(request: dict) -> dict:
                                for key in PANEL_STYLE_KEYS}
             panel.update(colors=colors, no_color=no_color)
             return {"ok": True, "panel": panel}
+        if op == "model-settings":
+            return panel_model_settings(request["settings"] if request.get("action") == "write" else None)
         if op == "fleet-settings":
+            committed = {}
             try:
                 if request.get("action") == "write":
-                    return {"ok": True, "fleet": fleet_settings_apply(request.get("settings"))}
+                    return {"ok": True, "fleet": fleet_settings_apply(request.get("settings"), committed=committed)}
                 return {"ok": True, "fleet": fleet_settings_values()}
             except Exception:
                 # DefaultsConfigError (a malformed user policy) is a plain Exception
                 # subclass in dispatch-defaults; it must land here as unavailable,
                 # not escape to the backend loop's generic catch.
-                return {"ok": False, "reason": "fleet-settings-unavailable"}
+                return {"ok": False, "reason": "fleet-settings-unavailable", "committed": committed}
         try:
             return {"ok": True, "settings": save_display_policy(request.get("settings"))}
         except (OSError, ValueError, TypeError):

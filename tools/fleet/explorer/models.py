@@ -7,6 +7,7 @@ from .grid import CellGrid, cell_width, clip_cells
 
 X = 34
 GAP = 3
+CONTEXT_CHOICES = ("400k", "600k", "800k", "1M")
 
 
 def _cut(text, width):
@@ -38,6 +39,18 @@ def _command_lines(command, width):
 
 def _dict(value):
     return value if isinstance(value, Mapping) else {}
+
+
+def model_efforts(data, harness, model):
+    """The choices shown by both the Fleet and session settings pickers."""
+    efforts = tuple(data.get("efforts", ()))
+    if harness != "opencode":
+        return efforts
+    source = _dict(_dict(data.get("catalog_sources")).get(harness))
+    variants = _dict(source.get("variants")).get(model)
+    if isinstance(variants, (list, tuple)) and variants:
+        efforts = tuple(variants)
+    return efforts + ("runtime-default",)
 
 
 def _profiles(data):
@@ -455,7 +468,7 @@ def _draw_context(grid, data, state, x, y, width):
         grid.put(bx + bar_width + 2, y, window_label, "soft", limit=right)
         y += 1
         grid.put(x + 3, y, "window", "label")
-        choices = ("400k", "600k", "800k", "1M")
+        choices = CONTEXT_CHOICES
         current = next((label for label in choices if units.get(label) == context.get(harness)), None)
         chip_end, y = _wrapped_chips(grid, bx, y, choices, current, selected,
                                      "ctx:" + harness, right - 1)
@@ -1012,13 +1025,7 @@ def draw_models(grid: CellGrid, vm, state, x=X, y=3):
     if missing_current:
         grid.put(box_left + 12, y + 2, "not in catalog · choose from the current list", "dim", limit=right)
     grid.put(box_left + 3, y + 4 + extra, "effort", "label")
-    effort_options = tuple(data.get("efforts", ()))
-    observed = catalog.get("variants")
-    if harness == "opencode" and isinstance(observed, Mapping):
-        model_variants = observed.get(model_choice)
-        if isinstance(model_variants, (list, tuple)) and model_variants:
-            effort_options = tuple(model_variants)
-    effort_options += (("runtime-default",) if harness == "opencode" else ())
+    effort_options = model_efforts(data, harness, model_choice)
     _chips(grid, box_left + 12, y + 4 + extra, effort_options, current_effort, values.get("ui:effort"), "effort",
            right - 2)
     if not assign_hint:

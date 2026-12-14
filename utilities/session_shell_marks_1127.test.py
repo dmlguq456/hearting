@@ -240,10 +240,10 @@ const b=board.fromAnswer({board:answer}),bs=board.newState(),tb={sel:'',fold:new
 const heads=board.entries(b,bs,{width:60}).filter(e=>e.key&&e.key.startsWith('g:')).map(e=>text((tb.fold.has(e.group)&&e.alt?e.alt:e.rows)[0]).trim());
 assert.deepEqual(heads,['▾ FIX 1','▸ TASK 1'],JSON.stringify(heads));
 // The settings screen: the setting being changed leads with `▶`, the others with a blank; the press cells are where they were.
-const s=view.render({width:36,height:30,side:true,model:{styles,labels:{layout:'Layout',side:'Side'}},state:'idle',settings:{index:0,value:view.defaults},configuration:{}});
-const rows=lines(s);assert(rows.includes('│ ▶ Layout  ‹ Side ›               │'),rows.join('\n'));
+const s=view.render({width:36,height:30,side:true,model:{styles,labels:{layout:'Layout',side:'Side'}},state:'idle',settings:{page:'placement',index:0,value:view.defaults},configuration:{}});
+const rows=lines(s);assert(rows.some(r=>/│ ▶  Layout +‹ Side ›/.test(r)),rows.join('\n'));
 assert(!rows.some(r=>/│ › \S/.test(r)),rows.join('\n'));
-assert(s.hits.some(h=>h.action==='setting:0:down'&&h.left===2+10));
+const arrow=s.hits.find(h=>h.action==='row:0:down');assert.equal(rows[arrow.row-s.top][arrow.left-s.left],'‹');
 """)
 
     def test_the_status_listing_folds_with_right_triangles(self):
