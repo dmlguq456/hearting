@@ -24,7 +24,7 @@ Sources merged per unit: `roles/modes/material/<mode>.md` (EN),
    `data-script.md` (Scope Boundary sections); the full table is router doctrine for
    the entry skill/topologies.
 7. **Cross-project profile preload block** (`material-team.md:54-63`): the team ran
-   all four `mem profile` reads (01_paper_figure_style, 03_presentation_strategy,
+   all four profile reads (01_paper_figure_style, 03_presentation_strategy,
    04_analysis_methodology, 05_domain_expertise) at start of ANY material work.
    Distributed: 01/03/05 → figure-gen; 04/05 → data-script. The three collector units
    (browser-fetch, pdf-extract, web-image-search) now read none — review whether

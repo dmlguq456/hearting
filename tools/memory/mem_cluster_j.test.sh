@@ -818,7 +818,6 @@ con.close()
 by_source = {sources[event["id"]]: event for event in events}
 expected = {
     "auto-memory:-cannot-decode-this-project-xyz/undecodable.md": None,
-    "user-profile:global-note": None,
     "md-file:valid.md": valid_root,
     "md-file:invalid.md": None,
     "md-file:missing.md": None,

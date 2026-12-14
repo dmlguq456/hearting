@@ -21,7 +21,7 @@ Priority, highest first:
 | 2 | External: `research/{topic}/code_resources/`, `07_resources.md` with a pretrained-checkpoint URL, or explicit user `--ref <url>` | Research output such as an official paper repository, Hugging Face Transformers, ESPnet, or Lightning |
 | 3 | Generic skeleton fallback | Use only when neither 1 nor 2 exists, after user confirmation |
 
-> **Convention-prepend priority** is independent of reference-source priority. When `analysis_project/code/experiment_conventions.md` exists, load it first as the per-project source of truth, then `mem profile 07_coding_convention` via `python3 <agent-home>/tools/memory/mem.py profile 07_coding_convention` only as a cross-project default that fills missing details. Prepend both relevant bodies to the Phase 2 `dev/new-lib` unit prompt. On conflict, the per-project convention wins.
+> **Convention-prepend priority** is independent of reference-source priority. When `analysis_project/code/experiment_conventions.md` exists, load it first as the per-project source of truth, then the delivered coding-convention preferences (`bootstrap-context`) only as a cross-project default that fills missing details. The Phase 2 `dev/new-lib` unit receives the preferences through bootstrap-context. On conflict, the per-project convention wins.
 
 Render the confirmation naturally in the user's communication language:
 
@@ -88,15 +88,15 @@ Dispatch unit dev/new-lib:
 
    ## Four required code-change principles
    1. Minimal change — copy only the required portions of the reference, then adapt them to project conventions.
-   2. Preserve the original layer first — use preferred layers from experiment_conventions.md (first, per-project), supplemented by mem profile 07_coding_convention (second, cross-project default). Per-project conventions win on conflict.
+   2. Preserve the original layer first — use preferred layers from experiment_conventions.md (first, per-project), supplemented by the delivered coding-convention preferences (second, cross-project default). Per-project conventions win on conflict.
    3. Minor variants belong in config; do not modify model.py.
-   4. Variant prefix — follow the prefix pattern in experiment_conventions.md. If absent, use the pattern in mem profile 07_coding_convention, for example _ft01_.
+   4. Variant prefix — follow the prefix pattern in experiment_conventions.md. If absent, use the pattern in the delivered coding-convention preferences, for example _ft01_.
 
    ## Project conventions (first — source of truth)
    {Quote relevant conventions from analysis_project/code/experiment_conventions.md when available}
 
    ## User cross-project defaults (second — fill per-project gaps only)
-   {Quote model-directory, config, prefix, preferred-layer, and framework defaults from mem profile 07_coding_convention; per-project rules win on conflict}
+   {Quote model-directory, config, prefix, preferred-layer, and framework defaults from the delivered coding-convention preferences; per-project rules win on conflict}
 
    ## Mode-specific scaffold outputs
    {mode_specific_outputs}

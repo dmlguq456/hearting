@@ -24,7 +24,7 @@ profile preload (`tools/memory/mem.py`), memory.
 
 Same form as `dev/backend`; no line removed, old `##` headings became `###`. The `Context
 Sources (run before work)` heading is kept in both layers (the unit header still says "see
-Context Sources"): the spec-backed check is a must, the cross-project profile preload a default.
+Context Sources"): the spec-backed check is a must, the cross-project preferences a default.
 `dev/frontend` — 지킬 것: ownership split (backend and design tokens belong elsewhere; the
 `Focus` heading is repeated in both layers), spec check, the whole Procedure (token contract,
 visual verification, design critique), Guardrails, Output. 참고: role sentence, Focus list,

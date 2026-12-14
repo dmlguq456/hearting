@@ -9,7 +9,8 @@ the units/_voice or were resolved with a judgment call.
    `editorial-team.md:103-105`: read the runtime adapter bootstrap (CLAUDE.md) and
    `README.md` at session start. This is dispatch-kernel/worker-bootstrap territory,
    not unit persona; confirm the kernel overlay covers orientation reads. (The
-   `mem profile` reading list from `:106` WAS placed → `_voice.md` Knowledge sources.)
+   profile reading list from `:106` WAS placed → `_voice.md` Knowledge sources;
+   it now arrives as delivered preferences.)
 
 6. **Catch-net ownership pointer generalized.**
    KO `agent-modes/editorial/polish.md:36` cites `skills/draft-strategy/SKILL.md`

@@ -141,7 +141,7 @@ Verdict tokens: `✅ No issues`, `🔴 N issues (M major)`, `🟡 N suggestions`
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 Entry: a durable `code-plan` plan check or a selected independent plan review. Quick
