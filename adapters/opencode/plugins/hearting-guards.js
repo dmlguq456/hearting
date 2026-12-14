@@ -4112,12 +4112,12 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     // Actual peer receipt is observed after persistence, not callback rendering.
     if (prompt && eventSid && looksLikePeerPrompt(prompt)) {
       setPeerGuidance(sid, peerGuidanceFor(eventSid, prompt, baseDir(ctx)))
-      // Ordinary manual sends retain their existing notice path. Pending refs
-      // are acknowledged by the persisted-context observation at normal idle.
-      const rows = pendingPeerCommand(eventSid)
-      if (Array.isArray(rows) && !rows.some((row) => row.text === prompt)) {
-        spawnPeerNotice(eventSid, prompt, baseDir(ctx))
-      }
+      // Every peer text starts its receiver's receipt, detached. A row this plugin's own pending
+      // transport wrote into this session keeps its receipt at the idle observation of the
+      // persisted text: the receive tells that one row by the ref its trailer names. No session
+      // list decides first: on a large retained state that list outlived its bound, and a
+      // window's first input was never received (12-14).
+      spawnPeerNotice(eventSid, prompt, baseDir(ctx))
     }
     if (turn) turnBySession.set(sid, turn)
     // `/autopilot-*` is a native command (no `skill` tool call): its generated body names the

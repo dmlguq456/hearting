@@ -130,6 +130,65 @@ hooks.dispose?.({{ silent: true }});
                                     env=env, text=True, capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_a_peer_prompt_starts_its_receive_whatever_the_session_list_answers(self):
+        # 12-14 field check ③: a window's first request reached `chat.message`, but its receive was
+        # started only after a synchronous session list, which outlived its 1.5 s bound on the
+        # account's retained rows (status null) -- no receive, no receipt. The list no longer
+        # decides: a slow, failed or matching list still starts the receive, and the receive tells
+        # the plugin's own sends apart by their row.
+        if not NODE:
+            self.skipTest("node is unavailable")
+        with tempfile.TemporaryDirectory(prefix="opencode-peer-receive-") as raw:
+            script = '''import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { pathToFileURL } from "node:url";
+const prompt = "please look\\n\\n(peer-from: codex [d4] supervisor ; ref=" + "b".repeat(32) + ")";
+let list = null;
+const lists = [], receives = [];
+childProcess.spawnSync = (command, args, options = {}) => {
+  if (String(args?.[0] || "").endsWith("peer-message.py") && args?.[1] === "pending") {
+    lists.push(args);
+    return list;
+  }
+  return { status: 0, stdout: "", stderr: "" };
+};
+childProcess.spawn = (command, args, options = {}) => ({
+  on() {}, unref() {}, stdin: { end(body) {
+    if (String(args?.[0] || "").endsWith("peer-message.py") && args?.[1] === "receive")
+      receives.push({ sid: args[args.indexOf("--to-session-id") + 1], body });
+  } },
+});
+syncBuiltinESMExports();
+const { AgentHarnessGuards } = await import(pathToFileURL(process.env.PLUGIN_PATH));
+const hooks = await AgentHarnessGuards({ directory: process.env.HOME,
+  worktree: process.env.HOME, client: {} }, { initialize: false });
+const answers = {
+  "timed-out": { status: null, signal: "SIGTERM", error: { code: "ETIMEDOUT" }, stdout: "", stderr: "" },
+  "failed": { status: 1, stdout: "", stderr: "" },
+  "same-text": { status: 0, stdout: JSON.stringify([{ ref: "b".repeat(32), text: prompt }]), stderr: "" },
+};
+for (const [name, answer] of Object.entries(answers)) {
+  list = answer;
+  const sid = "ses_" + name.replace("-", "");
+  await hooks["chat.message"]({ sessionID: sid, messageID: "m-" + name },
+    { parts: [{ type: "text", text: prompt }] });
+  assert.deepEqual(receives.filter((row) => row.sid === sid), [{ sid, body: prompt }], name);
+}
+assert.deepEqual(lists, [], "the prompt callback waits on no session list");
+hooks.dispose?.({ silent: true });
+'''
+            env = {**os.environ, "PLUGIN_PATH": str(ROOT / "adapters/opencode/plugins/hearting-guards.js"),
+                   "HOME": raw, "XDG_CONFIG_HOME": str(Path(raw) / ".config"),
+                   "XDG_DATA_HOME": str(Path(raw) / ".data"), "XDG_STATE_HOME": str(Path(raw) / ".state"),
+                   "AGENT_HOME": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1",
+                   "AGENT_SESSION_ROLE": "", "AGENT_DISPATCH_CHILD": "",
+                   "AGENT_DISPATCH_DEPTH": "", "OPENCODE_DISPATCH_SLUG": "",
+                   "FLEET_TITLE_REFRESH": "", "HERDR_PANE_ID": ""}
+            result = subprocess.run([NODE, "--input-type=module", "-e", script], cwd=ROOT,
+                                    env=env, text=True, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_idle_observer_is_detached_before_summary_checkpoint_and_peer_consumers(self):
         source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text(encoding="utf-8")
         helper_start = source.index("function spawnIdleObserver(")
