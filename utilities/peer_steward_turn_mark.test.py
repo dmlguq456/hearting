@@ -991,8 +991,18 @@ class TwiceWatchTest(_Twice, unittest.TestCase):
         """The target receives the panel's latest notice to it as its turn starts (the native callback)."""
         row = max((row for row in peer_steward.peer_message._pending_rows(recipient=self.target)
                    if "steward-panel" in (row.get("refs") or ())), key=lambda row: row.get("created") or 0)
-        (text,) = [text for injected, text in self.host.injected if injected == row["ref"]]
-        peer_steward.peer_message.receive_peer_message(text, self.target)
+        # SAVE may leave the window's delivery to the runner. The host appends the text
+        # before it replies, then the courier records "queued" under the row lock.
+        # The receiver takes that same lock nonblocking, so wait for the handoff.
+        peer, ref = peer_steward.peer_message, row["ref"]
+        lock = peer._pending_dir() / (".lock-" + ref)
+        deadline = time.monotonic() + 10
+        while row["state"] != "queued" or peer_steward._lock_held(lock):
+            self.assertLess(time.monotonic(), deadline, f"notice {ref} still {row['state']}: {row.get('receipt')}")
+            time.sleep(0.02)
+            row = peer._read_pending(ref)
+        (text,) = [text for injected, text in self.host.injected if injected == ref]
+        self.assertEqual(peer.receive_peer_message(text, self.target), 0)
 
     def test_8_an_idle_target_notice_turn_then_its_next_work_then_nothing(self):
         for steward in HARNESSES:

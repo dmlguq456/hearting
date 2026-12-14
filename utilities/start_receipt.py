@@ -147,6 +147,12 @@ def next_line(receipt, parented=None):
     if receipt.get("parent_next") == "end-turn":
         resume_at = (receipt.get("auto_resume") or {}).get("resume_at")
         if resume_at:
+            if receipt.get("reason") == "replacement-launch-not-started":
+                # A refused frame/unit replacement is only rechecked; the recheck does not
+                # start it again (its receipt's own next_step says so).
+                return (f"next: end this turn; nothing to run - the runtime rechecks this route at "
+                        f"{resume_at} and leaves one notice; the refused replacement does not start "
+                        f"again by itself - read that notice, then inspect the result or compose again")
             alive = receipt.get("live_pids")  # a kept answer waits for the owner's process to end
             return (f"next: end this turn; nothing to run - the runtime starts this route again at "
                     f"{resume_at} and leaves one notice"

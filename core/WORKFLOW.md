@@ -447,7 +447,8 @@ options with their comparison. The choice is one registered question
 (`hearting run questions ask`) whose options are the mockups, not a unit and
 not a series of free questions. Hand the chosen mockup's path to the
 development task as a decision (받는 것: 결정); development does not decide the
-look again. Development that changes no screen opens at once. When the person
+look again. A mockup or any other HTML page reaches the person through
+`hearting show` (`roles/response-policy.md`, Pages through one command). Development that changes no screen opens at once. When the person
 says to go without a mockup, open at once: this is a default, not a gate, and
 no flag or check refuses it. To open the design route ahead of the choice, leave
 the packaging stage for the development job that follows:

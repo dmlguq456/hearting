@@ -823,6 +823,75 @@ class StartTest(_TmpRootMixin, unittest.TestCase):
             self.assertEqual(self._start(name="p" * 32), 0)
         self.assertEqual(start.call_args[0][0].name, "p" * 32)
 
+    def test_herdr_agent_name_keeps_valid_names_and_slugs_the_rest(self):
+        slug = peer_steward._herdr_agent_name
+        self.assertEqual(slug("peer-c"), "peer-c")
+        self.assertEqual(slug("p" * 32), "p" * 32)
+        for display in ("새 세션", "두 번째 칸", "a" * 40):
+            made = slug(display)
+            self.assertRegex(made, r"^[A-Za-z0-9._-]{1,32}$", display)
+        self.assertNotEqual(slug("새 세션"), slug("두 번째 칸"))
+        # An empty or whitespace-only name passes through unchanged, exactly as
+        # before: herdr refuses it rather than a session starting unnamed.
+        self.assertEqual(slug(""), "")
+        self.assertEqual(slug("   "), "   ")
+
+    def test_retire_target_resolves_a_korean_display_name_by_its_slug(self):
+        slug = peer_steward._herdr_agent_name("새 세션")
+        agent = {"agent": "claude", "agent_session": {"value": "sid-child"},
+                 "name": slug, "pane_id": "w1:pM", "agent_status": "idle"}
+
+        def fake_run(argv, **_kwargs):
+            if argv[-1] == "새 세션":
+                return _herdr_json({"error": {"code": "agent_not_found"}})
+            if argv[-1] == slug:
+                return _herdr_json({"result": {"agent": agent}})
+            raise AssertionError(argv)
+
+        with mock.patch.object(peer_steward.subprocess, "run", side_effect=fake_run) as run_mock:
+            state, ident, _code, _reason = peer_steward._retire_target("새 세션")
+        self.assertEqual(state, "idle")
+        self.assertEqual(ident["pane"], "w1:pM")
+        self.assertEqual([call[0][0][-1] for call in run_mock.call_args_list],
+                         ["새 세션", slug])
+
+    def test_resolve_target_resolves_a_korean_display_name_by_its_slug(self):
+        slug = peer_steward._herdr_agent_name("새 세션")
+        agent = {"agent": "codex", "agent_session": {"value": "thread-1"},
+                 "name": slug, "pane_id": "w1:pM"}
+
+        def fake_run(argv, **_kwargs):
+            if argv[-1] == slug:
+                return _herdr_json({"result": {"agent": agent}})
+            return _herdr_json({"error": {"code": "agent_not_found"}})
+
+        with mock.patch.object(peer_steward, "_surface_missing", return_value=False), \
+             mock.patch.object(peer_steward.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(peer_steward._resolve_target("새 세션"),
+                             ("codex", "thread-1", slug))
+
+    def test_a_pane_address_never_retries_slugged(self):
+        with mock.patch.object(peer_steward.subprocess, "run",
+                               return_value=_herdr_json(
+                                   {"error": {"code": "agent_not_found"}})) as run_mock:
+            state, _ident, _code, _reason = peer_steward._retire_target("w1:pZ")
+        self.assertEqual(state, "agent-not-found")
+        self.assertEqual(run_mock.call_count, 1)
+
+    def test_a_korean_display_name_reaches_herdr_slugged_but_stays_on_the_receipt(self):
+        self._ingress()
+        with mock.patch.object(peer_steward.shutil, "which", return_value="/usr/bin/herdr"), \
+             mock.patch.object(peer_steward.subprocess, "run",
+                                side_effect=_idle_shell_run) as run_mock, \
+             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                peer_steward.main(["start", "새 세션", "--kind", "codex", "--pane", "w1:pM"])
+        launched = _agent_start_cmd(run_mock)
+        self.assertRegex(launched[3], r"^[A-Za-z0-9._-]{1,32}$")
+        self.assertNotEqual(launched[3], "새 세션")
+        self.assertIn("name=새 세션", out.getvalue())
+
     def _start(self, name="peer-c", kind="claude", pane="w1:pM", permission_mode=None, agent_args=None):
         argv = ["start", name, "--kind", kind, "--pane", pane]
         if permission_mode:

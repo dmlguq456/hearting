@@ -2747,8 +2747,7 @@ if OPENCODE_RUNTIME_VERSION=1.14.0 "$OPENCODE" dispatch --dry-run --worktree "$T
   && grep -q '^command=opencode run ' "$TMP/opencode_dispatch.out" \
   && grep -q -- '--model provider/test' "$TMP/opencode_dispatch.out" \
   && grep -q -- '--variant low' "$TMP/opencode_dispatch.out" \
-  && grep -q 'opencode-dispatch.opencode.prompt.txt' "$TMP/opencode_dispatch.out" \
-  && grep -q 'cat -- ' "$TMP/opencode_dispatch.out" \
+  && grep -q '< [^ ]*opencode-dispatch.opencode.prompt.txt' "$TMP/opencode_dispatch.out" \
   && ! grep -q 'do work' "$TMP/opencode_dispatch.out" \
   && [ ! -e "$TMP/opencode-dispatch.log" ]; then
   ok "opencode dispatch wrapper dry-runs headless command with main-selected model settings"
@@ -2773,7 +2772,9 @@ cat > "$TMP/opencode-stubbin/opencode" <<'EOF'
 if [ "${1:-}" = --version ]; then echo 1.14.0; exit 0; fi
 # `debug config` resolves the config the launch passed (its model limit included).
 if [ "${1:-} ${2:-}" = "debug config" ]; then printf '%s\n' "${OPENCODE_CONFIG_CONTENT:-{\}}"; exit 0; fi
+# The prompt arrives on stdin (never argv), so the stub keeps both.
 printf '%s\n' "$*" > "$OPENCODE_STUB_ARGV"
+cat >> "$OPENCODE_STUB_ARGV"
 EOF
 chmod +x "$TMP/opencode-stubbin/opencode"
 # provider/test has no models.dev record, so the launch caps the limit the config declares.
@@ -2783,7 +2784,7 @@ if PATH="$TMP/opencode-stubbin:$PATH" OPENCODE_STUB_ARGV="$TMP/opencode-start.ar
   "$OPENCODE" dispatch --start --worktree "$TMP/repo" --slug nested/opencode-start --capability autopilot-code --mode dev --qa standard --prompt-text "nested work" --model provider/test --variant low --jobs "$TMP/opencode-start.log" --log-dir "$TMP/opencode-logs" >"$TMP/opencode_dispatch_start.out" 2>"$TMP/opencode_dispatch_start.err" \
   && grep -q '^status=start$' "$TMP/opencode_dispatch_start.out" \
   && grep -q '^started=1$' "$TMP/opencode_dispatch_start.out" \
-  && grep -q 'cat -- ' "$TMP/opencode_dispatch_start.out" \
+  && grep -q ' < [^ ]*prompt' "$TMP/opencode_dispatch_start.out" \
   && opencode_start_prompt=$(sed -n 's/^prompt_file=//p' "$TMP/opencode_dispatch_start.out") \
   && [ -f "$opencode_start_prompt" ]; then
   for _ in $(seq 1 20); do

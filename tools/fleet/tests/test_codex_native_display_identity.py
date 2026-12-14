@@ -80,6 +80,11 @@ class NativeDisplayIdentityTest(unittest.TestCase):
         self.assertEqual(self.collect(), (None, None))
         self.native.assert_not_called()
 
+    def test_an_unselected_seat_claims_no_thread_and_keeps_the_native_proof(self):
+        # A new wrapped Codex publishes its seat as '-' before its first message.
+        session_shell.bindings.return_value = [{"native_pid": self.row.pid, "sid": "-"}]
+        self.assertEqual(self.collect(), (SID, "fixture-model"))
+
     def test_normal_pane_identity_keeps_its_existing_path(self):
         herdr.codex_pane_sessions.return_value = {self.row.pid: SID}
         self.assertEqual(self.collect(), (SID, "fixture-model"))

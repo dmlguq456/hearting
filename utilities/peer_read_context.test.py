@@ -42,6 +42,80 @@ class PeerReadContextTest(unittest.TestCase):
         self.assertEqual(metrics["content_reads"], 1)
         self.assertEqual(metrics["full_metadata_parses"], 1)
 
+    def test_append_only_snapshot_matches_full_snapshot_and_tail_reads_on_append(self):
+        # The runner's append-only contexts serve their registry snapshot from
+        # the tail-read view: same generation bytes as a full stable snapshot,
+        # but an append costs a suffix read, not a whole-registry re-read.
+        self.jobs.write_text(row("att-a") + "\n" + row("att-b", "running") + "\n")
+        CACHE.reset_metrics()
+        append_only = PeerReadContext(registry_append_only=True)
+        snap = append_only.registry_snapshot(self.jobs)
+        full = CACHE.registry_snapshot(self.jobs)
+        self.assertEqual(snap.complete, full.complete)
+        self.assertEqual(snap.reason, full.reason)
+        self.assertEqual(snap.view.record_count, full.view.record_count)
+        self.assertEqual(snap.lines, full.lines)
+        self.assertEqual(snap.lines, tuple(self.jobs.read_text().splitlines()))
+        with self.jobs.open("a", encoding="utf-8") as handle:
+            handle.write(row("att-c", "done") + "\n")
+        CACHE.reset_metrics()
+        refreshed = PeerReadContext(registry_append_only=True).registry_snapshot(self.jobs)
+        metrics = CACHE.metrics_snapshot()
+        # Only the appended suffix was read, never the whole registry again.
+        self.assertGreaterEqual(metrics["delta_reads"], 1)
+        self.assertEqual(metrics["bytes_read"], metrics["delta_bytes_read"])
+        self.assertEqual(refreshed.view.record_count, 3)
+        self.assertEqual(refreshed.lines, tuple(self.jobs.read_text().splitlines()))
+        self.assertEqual(
+            JOIN.current_attempt_row(self.jobs, "att-c", registry_append_only=True).status, "done")
+        self.assertEqual(
+            JOIN.current_attempt_row(self.jobs, "att-c").status, "done")
+
+    def test_append_only_snapshot_reobserves_after_atomic_replace(self):
+        # R2 review: a view read earlier in this pass must not be promoted to
+        # the first snapshot after the writer atomically replaced the file.
+        self.jobs.write_text(row("att-a", "open") + "\n")
+        context = PeerReadContext(registry_append_only=True)
+        self.assertEqual(context.registry_view(self.jobs, append_only=True).record_count, 1)
+        replacement = Path(self.tmp.name) / "jobs.new"
+        replacement.write_text(row("att-a", "done") + "\n" + row("att-b") + "\n")
+        os.replace(replacement, self.jobs)
+        snap = context.registry_snapshot(self.jobs)
+        self.assertEqual(snap.view.record_count, 2)
+        self.assertEqual(snap.lines, tuple(self.jobs.read_text().splitlines()))
+        record, error = snap.view.completion_attempt("att-a")
+        self.assertIsNone(error)
+        self.assertEqual(record.status, "done")
+
+    def test_append_only_snapshot_reobserves_when_view_fd_was_closed(self):
+        # R2 re-review: once the cache closed the pass's view descriptor, an
+        # atomic replace may reuse its inode and coarse timestamps may repeat
+        # size/mtime/ctime; that view must not become the complete snapshot.
+        self.jobs.write_text(row("att-a", "open", slug="old") + "\n")
+        context = PeerReadContext(registry_append_only=True)
+        view = context.registry_view(self.jobs, append_only=True)
+        self.assertEqual(view.record_count, 1)
+        stale_signature = tuple(view.signature)
+        CACHE._close_view_fd(view)
+        self.jobs.write_text(row("att-a", "open", slug="new") + "\n")
+        with mock.patch.object(CACHE, "_stat_signature", return_value=stale_signature):
+            snap = context.registry_snapshot(self.jobs)
+        self.assertIsNot(snap.view, view)
+        self.assertEqual(snap.lines, tuple(self.jobs.read_text().splitlines()))
+
+    def test_append_only_snapshot_falls_back_for_noncanonical_line_separators(self):
+        # R2 review: with CR/FF line boundaries the full snapshot keeps the
+        # plain splitlines() text; the append-only view path must not serve
+        # its LF-segmented lines instead.
+        for tail in ("partial\rsecond", "partial\x0csecond\n"):
+            with self.subTest(tail=tail):
+                self.jobs.write_text(row("att-a") + "\n" + tail)
+                CACHE.clear_cache()
+                snap = PeerReadContext(registry_append_only=True).registry_snapshot(self.jobs)
+                full = CACHE.registry_snapshot(self.jobs)
+                self.assertEqual(snap.lines, full.lines)
+                self.assertEqual(snap.complete, full.complete)
+
     def test_unrelated_invalid_schema_is_ignored_and_exact_invalid_schema_fails(self):
         self.jobs.write_text(row("att-good") + "\n" + row("att-bad", schema="1") + "\n")
         context = PeerReadContext()

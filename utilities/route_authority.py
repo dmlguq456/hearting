@@ -609,6 +609,16 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                     detail="dead-capacity", census={key: terminal[key] for key in (
                         "reason", "failure_note", "failure_class", "quota_window",
                         "quota_reset_epoch", "quota_model_scope") if terminal.get(key) is not None})
+            if (terminal.get("failure_class") == "runtime"
+                    and terminal.get("source") == "exact-opencode-result"):
+                # OpenCode parity: a provider error that cut the turn before
+                # any envelope is a runtime death (the live classifier's own
+                # class), not a malformed handoff -- Claude's 503 reaches
+                # dead-capacity the same way through its capacity branch.
+                return ContinuationDecision(False, "typed", "typed-runtime", "typed-close",
+                    detail="dead-runtime-error", census={key: terminal[key] for key in (
+                        "reason", "failure_note", "failure_class",
+                        "provider_failure_kind") if terminal.get(key) is not None})
             reason = "terminal-" + state
             if terminal.get("reason"):
                 reason += ":" + str(terminal["reason"])

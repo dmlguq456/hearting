@@ -279,6 +279,15 @@ class Cases:
         sweep_module.ack_delivered(self.jobs.parent, A, [pending.read(self.jobs.parent, A, "delivery-" + attempt)],
                                    acked_by=self.acked_by(A))
 
+    def test_stage_leg_is_eligible_for_seat_handover(self):
+        # A stage unit's leg is a depth-1 route-bound row like any other: when
+        # the seat moves mid-route the successor must inherit its wake.
+        meta = {"dispatch_depth": "1", "worker_type": "stage", "parent_sid": A,
+                "attempt_id": "att-stage-leg", "route_id": "rt-stage-leg",
+                "route_hash": "sha256:stage-leg", "route_node": "execute"}
+        self.assertTrue(handover.eligible_row(meta), meta)
+        self.assertIn("stage", handover.WORKER_TYPES)
+
     def test_reservation_fires_once_after_exact_ack(self):
         request_id, meta, _ = self.reserve_running(ack=True)
         self.finish(meta["attempt_id"])

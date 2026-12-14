@@ -128,6 +128,19 @@ class UnitComposeTest(F.FramedBase):
         self.assertEqual(route["workflow_contract"]["terminal_nodes"], ["unit"])
         self.sealed(route)
 
+    def test_verify_rejects_a_hand_built_leg_naming_a_unit_that_may_not_start(self):
+        # The leg template is built from the unit head itself, so matching it
+        # cannot catch a hand-made route file naming a unit that is neither
+        # read-only nor writes-its-own-folder; verify re-checks the head.
+        route = self.unit("qa/code-review")
+        forged = json.loads(json.dumps(route))
+        node, = forged["nodes"]
+        node["unit"], node["role"], node["worker_type"] = "dev/backend", "fast implementer", "stage"
+        forged["route_hash"] = R.route_hash(forged)
+        forged["route_id"] = "rt-" + forged["route_hash"].split(":", 1)[1][:16]
+        with self.assertRaisesRegex(ValueError, "unit node axes mismatch"):
+            R.verify_route(forged, R.ROOT)
+
     def test_a_unit_with_a_field_records_it_as_explicit(self):
         route = self.unit("qa/test", field="code")
         self.assertEqual((route["field"], route["field_source"]), ("code", "explicit"))

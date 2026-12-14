@@ -260,6 +260,15 @@ let keyRevision = -1, keyAt = performance.now();
 // Up, Down, Right and End are not among them: they can bring a past prompt or a suggestion into the
 // composer, so the native must paint once after them (a slow one repaints its old, empty screen first).
 let typed = 0;
+// The draft frontier: as `typed`, but the caret-only keys (CURSOR_KEY, Ctrl-A/E/B/F) do not move
+// it. It alone says whether the person may have left a draft (`composerTouched`); `typed` keeps
+// deciding whether the native owes a repaint (R2 review: one frontier served both before).
+let edited = 0;
+// True while every key since the last printable one is a delete key (Backspace,
+// Delete, Ctrl-U): the person erased the draft, so a layout read of the painted
+// screen may be believed again (designer A, 2026-12-14). A boolean over key
+// kinds, not a count: navigation keys leave it unchanged.
+let eraseStreak = false;
 // The frontier of the last mouse report the native read (a click's press or release: QUIET_KEY,
 // so `typed` does not move for it). A click can move OpenCode's focus to a dialog or its terminal
 // pane while the composer still reads empty, so its quiet settle below excludes a mouse report
@@ -270,6 +279,12 @@ let moused = 0;
 let lastHold = 'unsettled';
 const HOLD_OF={'form-open':'form','native-trust-wait':'form','draft':'draft','draft-unknown':'draft','screen-large':'screen-large'};
 const QUIET_KEY=/^(?:\x1b|\x1b\[[\d;]*[DEGHPQRSZ]|\x1b\[(?:[1-3567]|1\d|2[0-689]|3[0-4])(?:;\d+)*~|\x1bO[DHP-S]|\x1b\[<[\d;]*[Mm]|\x1b\[[?>=][\d;:$ ]*[@-~]|\x1b\[[\d;]*[nt]|\x1b[\]P_][^\x07\x1b]*(?:\x07|\x1b\\))$/;
+// Cursor-only keys (2026-12-14 R2): Left/Right/Home/End in CSI, SS3 and
+// xterm ~ forms, plus Ctrl-A/E/B/F bytes below. They move the caret without
+// leaving a draft, so they do not move `edited`; they still move `typed`
+// (Right/End can take a suggestion, so the native paints once after them).
+// Up/Down are history recall (they can put text back) and move both.
+const CURSOR_KEY=/^(?:\x1b\[[\d;]*[CDFH]|\x1bO[CDFH]|\x1b\[[1478]~)$/;
 const MOUSE_KEY=/^\x1b\[<[\d;]*[Mm]$/;
 // How long the keys must have been quiet before a screen read after them may stand for them: right
 // after a person's Enter the composer is empty before that turn's prompt callback comes, and a slow
@@ -794,7 +809,7 @@ let routePopup=null;
 // records the panel already holds (`panelView.memoryBody`): no reading, no new kind of popup.
 // 12-08: SHELL opens the same way, its rows the panel's own (`panelView.shellBody`).
 // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board (BOARD, `<artifact root>/board.md`) is a part as STATUS is.
-const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','MESSAGES','MEM'];
+const SECTIONS=['STATUS','BOARD','BACKLOG','NOW','QUESTIONS','ROUTE','SHELL','SCHEDULED','MESSAGES','MEM'];
 const POPUP_KIND={ROUTE:'routes',STATUS:'status',BOARD:'board',BACKLOG:'backlog',NOW:'now'};
 // 11-21: the status popup and the backlog popup are one list screen (`status-list.cjs`): the same state, keys and drawing; the backlog has no Fleet lines.
 // (12-08: the board's popup is the status popup's frame, its summary lines where STATUS has Fleet's.)
@@ -887,7 +902,7 @@ function popupShown(){return (block.focused||!!table)&&activated&&!relay&&!ended
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
   const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
-    SHELL:list(m.shells),MESSAGES:list(m.messages)||list(m.requests),MEM:list(m.memory_items)};
+    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list(m.requests),MEM:list(m.memory_items)};
   const current=table?table.kind:'QUESTIONS';
   return SECTIONS.filter(name=>has[name]||name===current);
 }
@@ -927,7 +942,7 @@ function tableTitle(kind){
     return whole.startsWith(word)&&whole.length>word.length?[dim(word),{text:whole.slice(word.length)}]:[dim(whole)];}
   // `NOW · <counts>` for the list; `NOW · <time> <kind>` for the part being read.
   if(kind==='NOW'){const v=table?.page?table.read:table?.list,more=String(v?.title||'');return more?[dim('NOW · '),{text:more}]:[dim('NOW')];}
-  if(kind==='MEM'||kind==='SHELL')return [dim(kind)];
+  if(kind==='MEM'||kind==='SHELL'||kind==='SCHEDULED')return [dim(kind)];
   if(kind==='STEWARD')return [dim(label('steward_title','Supervision')+' '),{text:String(m.tag||'')}];
   return [dim('MESSAGES')];
 }
@@ -946,6 +961,7 @@ function tableRows(inner){
   if(t.kind==='MESSAGES')return [...panelView.messagesBody({model:panelModel,columns:inner,cellWidth}),...actionLines];
   if(t.kind==='MEM')return panelView.memoryBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='SHELL')return panelView.shellBody({model:panelModel,columns:inner,cellWidth});
+  if(t.kind==='SCHEDULED')return panelView.scheduledBody({model:panelModel,columns:inner,cellWidth});
   if(t.kind==='NOW')return nowRows(t);
   if(t.kind==='STEWARD')return stewardRows(t,inner);
   if(!t.loaded)return [[{text:t.error?label('popup_unread','could not read'):'⠏',dim:true}]];
@@ -1559,7 +1575,7 @@ function openPopup(name,open='',page=false){
   if(name==='ROUTE'&&!table.loaded)Object.assign(table,routeFirst(table)||{});
   if(block.focused)block.leave();
   if(name==='MESSAGES')blockAction('r');
-  else if(name==='SHELL'){}
+  else if(name==='SHELL'||name==='SCHEDULED'){}
   else if(name==='MEM'){
     // The popup opens on the record pressed (`popup:MEM:<n>`): its head is the first row on screen.
     const at=Number(open),starts=panelView.memoryBody({model:panelModel,columns:Math.max(1,table.width-4),cellWidth}).starts||[];
@@ -2344,11 +2360,20 @@ async function refreshReadiness() {
   const mouseAfterSubmit=moused>Math.max(submitted,0);
   const painted=!inputSettled&&(screenRevision>keyRevision||untyped)&&(harness!=='opencode'||(untyped&&!mouseAfterSubmit))&&performance.now()-keyAt>=KEY_QUIET_MS;
   const loneEscape=keyTail==='\x1b'&&!paste;
-  if(relay||paste||(keyTail&&!(loneEscape&&painted))||currentDelivery||!sid||(!inputSettled&&!painted)){
-    empty=false;lastHold=currentDelivery?'busy':!sid||relay?'unobserved':'unsettled';return '';}
+  // A preselect pane (no SID yet) reads its composer through this same path: the
+  // reading's own refusal keeps it not empty, so a draft typed just before a
+  // select is seen here instead of through a stale same-epoch screen verdict.
+  if(relay||paste||(keyTail&&!(loneEscape&&painted))||currentDelivery||(!inputSettled&&!painted)){
+    empty=false;lastHold=currentDelivery?'busy':relay?'unobserved':'unsettled';return '';}
   // A lifecycle event that arrives meanwhile is newer than this observation.
   const before=epoch,selected=selection,revision=screenRevision,observed=sequence,frontier=nativeEpoch;
-  const result=await source('readiness',{screen:screenSnapshot(),state});
+  const result=await source('readiness',{screen:screenSnapshot(),state,
+    // Designer A: keys typed after the last submitted turn or the person's
+    // own Enter, not ending in a delete-only streak, mean the box may hold a
+    // draft the layout read cannot tell from empty (a draft row that mimics
+    // the closing rule). An Enter that ran a local command (`/model`) starts
+    // no turn, yet it emptied the box all the same.
+    composerTouched:edited>Math.max(submitted,lastEnter,0)&&!eraseStreak});
   if(before!==epoch||selected!==selection||revision!==screenRevision||observed!==sequence||currentDelivery){empty=false;return 'moved';}
   empty=result.ok===true&&result.ready===true;
   lastHold=empty?'':HOLD_OF[result.reason]||'unobserved';
@@ -2367,8 +2392,8 @@ function observeInput(data) {
     // Escape that starts no ST, or another control byte, ends it unfinished (as
     // typed) and is read as the key it is: a paste's start, an Enter.
     if(/^\x1b[\]P_]/.test(keyTail)){
-      if(keyTail.endsWith('\x1b')&&c!=='\\'){typed=nativeEpoch;keyTail='\x1b';}
-      else if(c<' '&&c!=='\x07'&&c!=='\x1b'){typed=nativeEpoch;keyTail='';}
+      if(keyTail.endsWith('\x1b')&&c!=='\\'){typed=edited=nativeEpoch;keyTail='\x1b';}
+      else if(c<' '&&c!=='\x07'&&c!=='\x1b'){typed=edited=nativeEpoch;keyTail='';}
     }
     if(keyTail){
       // An Escape after a lone Escape: that one was its own key.
@@ -2378,14 +2403,16 @@ function observeInput(data) {
       // FocusIn/FocusOut report terminal focus, not a composer edit. Keep the
       // observation epoch above, including split reports; pasted bytes count.
       if(!paste&&(keyTail==='\x1b[I'||keyTail==='\x1b[O')){nativeEpoch-=keyTail.length;keyTail='';}
-      else if(keyTail==='\x1b[200~'){paste=true;keyTail='';}else if(keyTail==='\x1b[201~'){paste=false;keyTail='';typed=nativeEpoch;}
+      else if(keyTail==='\x1b[200~'){paste=true;keyTail='';}else if(keyTail==='\x1b[201~'){paste=false;keyTail='';typed=edited=nativeEpoch;eraseStreak=false;}
+      else if(keyTail==='\x1b[3~'){eraseStreak=true;keyTail='';}
       // Escape then one letter that opens no CSI, SS3 or string (`[`, `O`, `]`, `P`, `_`) is a whole key (Alt+letter).
-      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;else if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;keyTail='';}
-      else if(keyTail.length>(string?512:64)){typed=nativeEpoch;keyTail='';}
+      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;else if(keyTail==='\x1b\x7f'){typed=edited=nativeEpoch;eraseStreak=true;}else if(CURSOR_KEY.test(keyTail)){if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;}else if(!QUIET_KEY.test(keyTail)){typed=edited=nativeEpoch;eraseStreak=false;}keyTail='';}
+      else if(keyTail.length>(string?512:64)){typed=edited=nativeEpoch;eraseStreak=false;keyTail='';}
     }
     else if(c==='\x1b')keyTail=c;
-    else {typed=nativeEpoch;if(!paste&&(c==='\r'||c==='\n'))lastEnter=nativeEpoch;}
-    if(paste)typed=nativeEpoch;
+    else if(c==='\x01'||c==='\x05'||c==='\x02'||c==='\x06')typed=nativeEpoch; // Ctrl-A/E/B/F: caret only, never a draft edit
+    else {typed=edited=nativeEpoch;if(c==='\x7f'||c==='\x08'||c==='\x15'||c==='\x17')eraseStreak=true;else eraseStreak=false;if(!paste&&(c==='\r'||c==='\n'))lastEnter=nativeEpoch;}
+    if(paste){typed=edited=nativeEpoch;eraseStreak=false;}
   }
   // A focus report alone is no key: it neither restarts the quiet time nor owes a repaint.
   if(nativeEpoch!==before||keyTail){keyRevision=screenRevision;keyAt=performance.now();}
@@ -2955,7 +2982,7 @@ async function request(req) {
   if(data.ok&&(selected!==selection||revision!==screenRevision||!safe()))return {...refused(req,injectRefusal(req)||'input-changed'),reason:'input-changed'};
   if(!data.ok||selected!==selection||revision!==screenRevision||!safe())return {ok:false,reason:data.reason||'input-changed',not_started:true};
   interruptLatency('overlap');
-  currentDelivery=req.ref;state='submitting';eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=nativeEpoch;queueDisplay();queueProjection();
+  currentDelivery=req.ref;state='submitting';eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;queueDisplay();queueProjection();
   if(deliveries.size>=128)deliveries.delete(deliveries.keys().next().value);
   deliveries.set(req.ref,'transport-accepted');
   // The retained owner is the sole writer for this admitted paste/50ms Enter
@@ -3181,7 +3208,7 @@ function buildSeed() {
   const limit=Math.min(8*1024*1024,Number(process.env.HEARTING_SHELL_SEED_LIMIT)||8*1024*1024);
   const captured=succession.capture(terminal,{scrollback:true});
   const seed={schema:succession.SCHEMA,harness,sid,native:{pid:native.pid,start:native.start},rootNative:{pid:rootNative.pid,start:rootNative.start},
-    sequence,selection,state,epoch,nativeEpoch,submitted,lastEnter,typed,moused,cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
+    sequence,selection,state,epoch,nativeEpoch,submitted,lastEnter,typed,edited,moused,cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
     deliveries:[...deliveries].filter(([,value])=>value==='submitted'||value==='transport-submitted').slice(-128),
     displayValues,nativeSelected,nativeContext:nativeContext??null,nativeMcp:nativeMcp??null,
     // The host's own turn observation (what the panel shows as the state), so the successor shows the same
@@ -3300,7 +3327,7 @@ async function commitSuccessor(file) {
     sid=seed.sid;sequence=seed.sequence;selection=seed.selection;state=seed.state;epoch=seed.epoch;nativeEpoch=seed.nativeEpoch;
     // An older host's seed has no `typed`/`moused`: every byte it took may have typed, and a mouse
     // report may stand past the submitted frontier.
-    submitted=seed.submitted;lastEnter=seed.lastEnter;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
+    submitted=seed.submitted;lastEnter=seed.lastEnter;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
     // An earlier release's open-by-hand choice also carried its width (`{folded:false,cols}`).
     const choice=seed.foldChoice;foldChoice=choice&&typeof choice==='object'&&typeof choice.folded==='boolean'?{folded:choice.folded}:null;
     displayConfiguration=seed.displayConfiguration;displaySequence=Number.isSafeInteger(seed.displaySequence)?seed.displaySequence:0;
@@ -3378,8 +3405,12 @@ if(SUCCESSOR){
   // this same native child; no second CLI is ever started.
   startupResult('STARTED');activated=true;process.stdin.resume();
   startBackend();
-  // OpenCode starts on its home route with no session: publish the seat now.
-  if(harness==='opencode'&&!sid){state='idle';source('register');}
+  // A native that starts with no session publishes its seat now as '-' (any harness): OpenCode on
+  // its home route, a new Codex before its first message (it selects no thread until then), Claude
+  // until its start hook selects one. Without it a wrapped pane has no seat to join before the
+  // first message, so the first input could never be proved for it. The start hook's register
+  // replaces it.
+  if(!sid){if(harness==='opencode')state='idle';source('register');}
   source('display-bootstrap').then(data=>{if(data.ok&&!projectionKey){panelModel=data.panel;queueDisplay();}});
   emit('\x1b[?1049h\x1b[2J');
   wireDisplay();

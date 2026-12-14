@@ -1029,8 +1029,12 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         shim = bin_dir / "opencode"
+        # `opencode run` with no message reads stdin as the message (dispatch-headless
+        # sends the prompt there): the shim does the same and reports argv's size,
+        # which must stay far below the kernel's 128 KiB single-argument limit.
         shim.write_text(f"#!{sys.executable}\nimport json, sys\n"
-                        "print(json.dumps({'type':'text','sessionID':'ses_fixture','part':{'text':sys.argv[-1]}}))\n")
+                        "print(json.dumps({'type':'text','sessionID':'ses_fixture','part':{'text':sys.stdin.read()},"
+                        "'argv_bytes':sum(len(a.encode()) for a in sys.argv)}))\n")
         shim.chmod(0o700)
         args = SimpleNamespace(resolved_model_settings={"source": "inherit"}, worker_type="stage",
                                dispatch_depth=2, worktree=route["cwd"], agent=None, attempt_id=attempt)
@@ -1043,8 +1047,9 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
             run = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=10,
                                  env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"})
             self.assertEqual(run.returncode, 0, run.stderr)
-            observed = json.loads(log.read_text().splitlines()[0])["part"]["text"]
-            self.assertEqual(observed, prompts["opencode"].rstrip("\n"))
+            row = json.loads(log.read_text().splitlines()[0])
+            self.assertEqual(row["part"]["text"].rstrip("\n"), prompts["opencode"].rstrip("\n"))
+            self.assertLess(row["argv_bytes"], 131072)
 
     def section(self, prompt):
         """The request section: its header line, the request, and its end line."""

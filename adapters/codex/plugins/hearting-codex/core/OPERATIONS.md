@@ -2658,15 +2658,25 @@ data; quota freshness remains tied to its successful observation.
 A live direct SSH launch may cross the process boundary without forwarding its
 Claude Code, Codex, or OpenCode session variable. In that case the probe may
 form a transient exact bridge only by joining a stable same-EUID local `ssh`
-process's allowlisted unique session identity and established socket four-tuple
+process's allowlisted unique session identity (every declared session variable,
+legacy names included, with an empty one counted as absent, as in the process
+probe) and established socket four-tuple
 to the remote GPU ancestry's exact OpenSSH `SSH_CONNECTION` four-tuple. Both
-sides are bounded and PID/start-stable. Distinct owners for one tuple,
+sides are bounded and PID/start-stable. A session variable the remote process's
+own ancestry names comes first; the bridge is used only where none does. Distinct owners for one tuple,
 unreadable procfs, an SSH process that owns a Unix listener (including a
 detected ControlMaster), proxy/NAT rewriting, or a disconnected transport
 fails closed. Connection addresses are correlation evidence only and never
 enter Fleet's public process
 model. This bridge exists only while the direct SSH connection is live; it does
-not replace the detached-process claim below.
+not replace the detached-process claim below. A `resource-runner` payload starts
+with one session variable whether or not it holds a GPU lease: the lease owner,
+or for a registered attempt the route parent its jobs row names (none when that
+lineage is not proved). Sub-session root variables are cleared with the session
+variables, and a harness marker the payload carries names that session's harness;
+an unregistered or depth-0 launcher's environment is unchanged. Its GPU
+children and the `ssh` clients it starts therefore name the session that
+launched the work, not the attempt's own headless session.
 
 An optional host `path_namespace` block mapping declares `target: source`
 absolute paths, for example `/mnt/shared: /mnt/shared_alt`. For configured runs,
@@ -3170,7 +3180,8 @@ free grid cell, then an agent-free empty shell, then a split of the reference
 pane itself — only while the tab holds fewer than four panes; a tab of four
 or more takes no fifth: the start reuses a confirmed empty shell of that tab, else
 of another tab of the workspace, else opens a new tab, and another tab's pane is
-not split. Existing
+not split. An explicit `--beside` is the exception: it splits the reference pane
+inside that named tab however full the tab already is. Existing
 tab names, layouts and sizes are preserved apart from filling an available grid
 cell. Openings in one workspace serialize on the
 peer-start claim `peer-starts/<sha256(session:workspace)>.lock`, the file pinned
@@ -3280,9 +3291,10 @@ Same-seat succession uses `peer-steward.py start <name> --kind <harness>`,
 which with no `--pane` or `--beside` uses the calling pane (`HERDR_PANE_ID`)
 as its placement reference, in the Git primary checkout (the calling cwd outside
 Git) unless `--cwd` names another. `--beside` fixes the reference tab and
-placement stays inside it while that tab holds fewer than four panes; with four
-or more the start takes a confirmed empty shell or a new tab, in the order above;
-it does not select the split direction; `--pane` retains explicit reuse. Placement follows the window
+placement stays inside it: an explicit `--beside` splits the reference pane
+itself however full that tab already is, while a start that merely borrows
+the calling pane keeps the fewer-than-four rule above; it does not select
+the split direction; `--pane` retains explicit reuse. Placement follows the window
 contract above, and `start` holds the workspace claim through launch so
 concurrent starts cannot claim the same shell or subdivide a stale layout.
 Names longer than Herdr's 32-character limit are explained before any placement
@@ -3888,10 +3900,13 @@ Refusals end with `hint=` when there is advice to show. When the route moved but
 could not be sent, the line ends
 `note=undelivered` (send the text again with a plain `request`) or `note=queued ref=<ref>`
 (the request is still on its way).
-The line that reaches a conversation names the request; the body stays sealed and the model opens
-it with `show`. Delivery and work are separate: a receipt does not change a request's state;
-only a final or reject report, or the requester's cancel, closes it, and a partial report
-keeps it open. A report belongs to the revision it answers; for a superseded one it is
+The request line names the work. Open its sealed body with `show`. A delivery receipt
+leaves the work state unchanged. A final or reject report closes the request, as does
+the requester's cancellation. After three quiet days the runner attempts one reminder
+to the current recipient. After two more quiet days it cancels the request and notifies
+the requester unless that session has ended without a successor. A partial report or
+new revision restarts the clock. The same timing applies after the recipient exits.
+A report belongs to the revision it answers. For a superseded revision the report is
 kept there as late and closes nothing. The guidance and `show` print each report command
 with its revision (`--rev N`); a report without `--rev` is taken for the newest revision
 received (else delivered), so when reporting an older revision's work use the `--rev` given. A revision superseded or cancelled before delivery

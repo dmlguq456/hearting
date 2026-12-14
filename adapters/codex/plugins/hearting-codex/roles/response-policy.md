@@ -123,6 +123,17 @@ Each clause is one contract line plus the signal that it was violated.
   advice in its notices and start context is how one begins. *Violation signal:*
   an ad-hoc replacement for a rule that is already written down somewhere, or a
   report label that hides which operation ran.
+- **Pages through one command** — to hand the person an HTML page (a mockup,
+  an analysis or report page), run `hearting show <page or folder>` and pass on
+  the links and state line it prints, as printed. Do not start an `http.server`
+  on a port of your choosing, give a Tailscale, campus or other network
+  address, or give only a path on the server. A `curl` 200 on the server is the
+  command's own check, not the person opening the page: `hearting show --status
+  <id>` says whether their browser requested it. Upload to claude.ai only when
+  the person asks for that. Mechanics: `core/ARTIFACT_META.md` "Handing a page
+  to the person". *Violation signal:* a hand-made server or an address the
+  person cannot reach, or "it opens" reported without a request from the
+  person or a confirmed laptop arrival.
 
 ### Pause and autonomy
 
@@ -176,7 +187,9 @@ Each clause is one contract line plus the signal that it was violated.
   never permission or approval. Only a nonempty human answer bound to the exact
   session and question closes its wait.
 - **Register ordinary questions** — use `hearting run questions ask "question"`
-  for an ordinary question, write decisions in the self-contained Decision requests
+  for an ordinary question — on Codex, that one alone: do not also ask through
+  Codex's async tool, which this Codex version's hook cannot refuse, so the
+  same question can reach the person twice. Write decisions in the self-contained Decision requests
   form, then say the notice it prints (“질문 대기 중입니다. Fleet에서 답하거나
   이 창에 답해 주세요.”; with `--choice`, “… 이 창에 선택지 번호나 선택지 문구로 답해 주세요.”).
   With choices, a prompt that is not one choice number or a choice's wording leaves

@@ -372,6 +372,42 @@ def _deadline_opener(deadline):
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), Handler, NoRedirect())
 
 
+def read_service_record(*, environ=None):
+    """Return ``(record, read_generation, generation)`` for the shared V2 service.json.
+
+    ``read_generation`` is the stat identity captured at the moment the record
+    was read; ``generation`` is a zero-argument callable returning the file's
+    current stat identity, so a caller can re-check after a later exchange
+    that the record did not change by comparing against ``read_generation``.
+    Raises FileNotFoundError when the file is absent and ValueError/OSError
+    when present but unusable (foreign uid, oversize, changed while reading,
+    not a JSON object). The record carries the service password: callers keep
+    it in-process only, never in returns or logs.
+    """
+    env = os.environ if environ is None else environ
+    home = Path(env.get("HOME") or Path.home())
+    state = Path(env.get("XDG_STATE_HOME") or home / ".local/state")
+    path = state / "opencode" / "service.json"
+
+    def generation():
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_size > MAX_AUTH_BYTES):
+            raise ValueError("service record unavailable")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    before = generation()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(MAX_AUTH_BYTES + 1)
+    if len(raw) > MAX_AUTH_BYTES:
+        raise ValueError("service record unavailable")
+    service = json.loads(raw)
+    if generation() != before or not isinstance(service, dict):
+        raise ValueError("service record unavailable")
+    return service, before, generation
+
+
 def read_model_catalog(*, directory=None, environ=None, deadline=None):
     """Read the existing V2 service's catalog without starting or refreshing it.
 
@@ -393,23 +429,8 @@ def read_model_catalog(*, directory=None, environ=None, deadline=None):
     unknown = {"state": "unknown", "source": source, "models": (), "variants": {},
                "observed_at": None}
 
-    def generation():
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_size > MAX_AUTH_BYTES):
-            raise ValueError("service record unavailable")
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
     try:
-        before = generation()
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            raw_service = stream.read(MAX_AUTH_BYTES + 1)
-        if len(raw_service) > MAX_AUTH_BYTES:
-            return unknown
-        service = json.loads(raw_service)
-        if generation() != before or not isinstance(service, dict):
-            return unknown
+        service, before, generation = read_service_record(environ=env)
     except FileNotFoundError:
         return unknown if is_v2(resolve_binary(environ=env), environ=env) else None
     except (OSError, ValueError):

@@ -1719,6 +1719,19 @@ class DispatchAnchorTest(unittest.TestCase):
                     path.write_text("Kernel instructions\nAssignment:\nRepair Fleet history\n\n" + ending)
                     self.assertEqual(rt.read_prompt_anchor(path), "Repair Fleet history")
 
+    def test_a_long_prompt_anchor_survives_past_the_64kib_head_window(self):
+        # The envelope's ending sits past the old 64 KiB head read, so the
+        # anchor read empty; the scan bound is now the transcript path's.
+        from worker_bootstrap import completion_scope_prompt, worker_ending_prompt
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "long.prompt.txt"
+            path.write_text(
+                "Assignment:\n" + "과제 본문 " * 9000 + "\n"
+                + completion_scope_prompt() + worker_ending_prompt())
+            self.assertGreater(path.stat().st_size, rt.ANCHOR_SCAN_CAP)
+            anchor = rt.read_prompt_anchor(path)
+            self.assertTrue(anchor.startswith("과제 본문"), anchor[:40])
+
     def test_ambiguous_or_forged_delimiters_are_rejected(self):
         from worker_bootstrap import completion_scope_prompt, worker_ending_prompt
         ending = worker_ending_prompt()

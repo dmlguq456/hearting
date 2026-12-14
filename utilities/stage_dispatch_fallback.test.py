@@ -3239,7 +3239,10 @@ class FallbackTest(unittest.TestCase):
     self._depth_affinity_route(order,affinity=affinity),
     self._depth_affinity_node(depth),self.jobs)
   return context["rank"]
- def test_balanced_hops_use_timed_capacity_for_peers_and_raw_usage_for_the_gate(self):
+ def test_balanced_hops_use_timed_capacity_for_peers_and_the_better_reading_for_the_gate(self):
+  """The gate reads the better of raw headroom and the reset-adjusted score (DESIGN-2
+  remainder ②): a window minutes from its reset no longer holds the gate shut until the
+  instant it resets, while mid-window the gate is never tighter than the raw reading."""
   now=1_800_000_000
   week=604800
   node=self._depth_affinity_node(1)
@@ -3271,10 +3274,12 @@ class FallbackTest(unittest.TestCase):
    node["harness_policy"].update(primary=["claude"],last_resort=["codex","opencode"])
    self.assertEqual(rank(),["claude","codex","opencode"])
    node["harness_policy"].update(primary=["claude","codex"],last_resort=["opencode"])
+   # 90% used but resetting in ten minutes: raw headroom 10 would gate it at 85%, the
+   # adjusted 76.3 does not, so codex leads again.
    payloads["codex"]={"windows":[["5h",90,now+600]],"window_durations_seconds":[18000]}
    hops,context=F.ordered_fallback_hops(route,node,self.jobs)
-   self.assertEqual(context["rank"],["claude","codex","opencode"])
-   self.assertEqual(hops[0]["candidates"][0]["child_harness"],"claude")
+   self.assertEqual(context["rank"],["codex","claude","opencode"])
+   self.assertEqual(hops[0]["candidates"][0]["child_harness"],"codex")
    output=io.StringIO()
    with contextlib.redirect_stdout(output):
     F.emit_allocation(context)

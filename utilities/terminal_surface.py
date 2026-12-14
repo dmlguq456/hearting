@@ -82,6 +82,7 @@ class Near:
     pane: Optional[str] = None
     workspace: Optional[str] = None
     same_tab: bool = False
+    explicit_beside: bool = False
 
 
 @dataclass
@@ -1099,6 +1100,13 @@ class TmuxSurface:
             # native runtime and session behind it (the pane's seat).
             harness, pid = seat["harness"], seat["native_pid"]
             session_id = "" if seat["sid"] == "-" else seat["sid"]  # "-": no session selected
+            if seat["sid"] == "-" and harness == "claude":
+                # Claude's seat is '-' only until its start hook reaches the host: its own
+                # record names the session meanwhile, and without one there is no agent yet,
+                # as before the seat was published at start (a start waits for its session).
+                session_id = _process_session(harness, pid, pane, self)
+                if not session_id:
+                    return {"error": {"code": "agent_not_found"}}
         else:
             harness, pid = found
             session_id = _process_session(harness, pid, pane, self)
@@ -1283,14 +1291,20 @@ def _tab_cell(surface, layout):
     return _empty_shell(surface, layout["panes"])
 
 
-def place(surface, pane=None, workspace=None, *, same_tab=False):
+def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside=False):
     """``(action, target, direction)`` or None when the inventory cannot be trusted.
 
     Fill the reference tab, then the newest other tab of its workspace, then add a tab.
     With only a workspace, reuse an empty shell or add a tab; nobody's pane is split.
-    ``same_tab`` keeps placement inside the reference tab while it holds fewer than four
-    panes: with no grid cell or empty shell left, split the reference pane itself. A tab
-    of four or more never gets a fifth: it falls through to another tab, then a new one.
+    ``same_tab`` (a start borrowing the caller's pane as its reference) keeps
+    placement inside the reference tab while it holds fewer than four panes:
+    with no grid cell or empty shell left, split the reference pane itself. A
+    tab of four or more takes no fifth from such a start.
+    ``explicit_beside`` (the caller named ``--beside``) is the exception: it
+    keeps placement inside the named pane's tab however full that tab already
+    is, splitting the reference pane itself rather than leak into another tab
+    (12-13: a beside start landing in a fresh tab broke the same-place rule
+    and cost a manual pane move).
     """
     if pane is None:
         panes = surface.panes(workspace)
@@ -1303,7 +1317,7 @@ def place(surface, pane=None, workspace=None, *, same_tab=False):
     found = _tab_cell(surface, layout)
     if found:
         return found
-    if same_tab and len(layout["panes"]) < 4:
+    if explicit_beside or (same_tab and len(layout["panes"]) < 4):
         rect = next((p.get("rect") for p in layout["panes"] if p.get("pane_id") == pane), None)
         keys = ("x", "y", "width", "height")
         if not isinstance(rect, dict) or any(type(rect.get(k)) is not int for k in keys):
@@ -1854,7 +1868,8 @@ def open_pane(argv=None, *, launch=None, title=None, labels=None, group="session
     if not workspace:
         return PaneResult(surface.name, None, "none", ["pane-layout-unavailable"], command)
     with workspace_lock(surface, workspace):
-        found = place(surface, near.pane, near.workspace, same_tab=near.same_tab)
+        found = place(surface, near.pane, near.workspace, same_tab=near.same_tab,
+                      explicit_beside=near.explicit_beside)
         if found is None:
             return PaneResult(surface.name, None, "none", ["pane-layout-unavailable"], command)
         action, target, direction = found

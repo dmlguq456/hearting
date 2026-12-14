@@ -285,7 +285,8 @@ worktree가 함께 씁니다. 계획이 필요한 일은 `campaigns/<campaign>/<
 아래 회차(cycle) 폴더 하나를 쓰고, campaign은 관련된 요청을 묶습니다. 작은 직접 작업과
 자동 턴 기록은 campaign의 하루 일지(`journals/YYYY-MM-DD.md`)에 모입니다. 저장됨이 시험
 통과를 뜻하지는 않습니다. `hearting reports`가 최근 결과를 보여 주고, `hearting open
-<번호 또는 검색어>`가 하나를 열며, `hearting view`가 로컬 뷰어를 띄웁니다. 일이
+<번호 또는 검색어>`가 하나를 열며, `hearting view`가 로컬 뷰어를 띄웁니다.
+에이전트는 HTML 페이지를 `hearting show <페이지>`로 건넵니다. 일이
 막혔다고 `.agent_reports/`를 지우지 마세요. 다음 단계가 거기 남은 근거를 읽습니다.
 
 **사용자의 방식이 일에 닿는 길.** 셋이 있습니다.
@@ -405,6 +406,7 @@ git config core.hooksPath tools/git-hooks
 | 목적과 유지보수 원칙 | [AGENTS.md](AGENTS.md) |
 | 첫 작업, 자주 묻는 질문, 기여 | [QUICKSTART.ko.md](docs/QUICKSTART.ko.md), [FAQ.ko.md](docs/FAQ.ko.md), [CONTRIBUTING.md](CONTRIBUTING.md) |
 | 세션 패널: 키, 설정, 배치, 하네스별 세부 | [docs/session-panel.md](docs/session-panel.md)(영어) |
+| 처음 쓰는 순서대로 읽는 사용 설명서 | [MANUAL.ko.md](docs/MANUAL.ko.md) |
 | 전체 구조 한눈에 | [MANUAL.md](docs/MANUAL.md) |
 | 설치와 하네스별 투영 | [INSTALL_LAYOUT.md](docs/INSTALL_LAYOUT.md) |
 | 릴리스와 버전 | [RELEASE_POLICY.md](docs/RELEASE_POLICY.md) |

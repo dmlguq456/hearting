@@ -171,6 +171,59 @@ class ResumedSelectionTests(unittest.TestCase):
         self.fx.selected = self.old  # Independent, current native proof conflicts.
         self.assertFalse(shell.answer_attachment_current(self.fx.binding))
 
+    def test_an_unselected_seat_answers_for_the_thread_its_native_shows(self):
+        # A new Codex before its first message: the host published its seat as '-' (12-13),
+        # and the first input asks this seat's native for the thread it is on.
+        seat = {**self.fx.binding, 'sid': '-'}
+        self.assertTrue(shell.publish_binding(seat))
+        pid, birth = seat['native_pid'], seat['native_start']
+        self.assertIs(shell._codex_current_root(pid, birth, self.resumed), True)
+        self.assertIs(shell._codex_current_root(pid, birth, self.old), False)
+        self.frame_sid = self.old  # the footer shows another thread: proved, not guessed
+        self.assertIs(shell._codex_current_root(pid, birth, self.resumed), False)
+        # A footer with no thread-id: the native's own proof decides, as with no seat at all.
+        plain = dict(ok=True, native_frame=dict(revision=9, epoch=12, lines=['›', 'custom status', '? for shortcuts']))
+        for native, expected in ((self.resumed, True), (None, None), (self.old, False)):
+            self.fx.selected = native
+            with self.subTest(native=native), mock.patch.object(shell, 'control', return_value=plain):
+                self.assertIs(shell._codex_current_root(pid, birth, self.resumed), expected)
+        # A frame the host could not judge (12-14 review): it names no root, so it refuses
+        # nothing for a seat that claims none; the native's own proof decides.
+        invalid = dict(ok=True, native_frame=dict(revision=9, epoch=12, lines=[], invalid=True))
+        for native, expected in ((self.resumed, True), (None, None), (self.old, False)):
+            self.fx.selected = native
+            with self.subTest(frame='invalid', native=native), mock.patch.object(shell, 'control', return_value=invalid):
+                self.assertIs(shell._codex_current_root(pid, birth, self.resumed), expected)
+
+    def test_an_unjudged_frame_at_the_first_start_hook_does_not_keep_the_seat_unselected(self):
+        # A shared daemon's first start hook of a new Codex is checked against the seat it has
+        # then ('-'). Before 12-14 an invalid frame refused that start, so the seat stayed '-'
+        # until a later start or selection; now the native's own proof of the thread admits it.
+        import session_tidy
+        daemon = (os.getpid(), 0, 0, 0, 0, shell.process(os.getpid())['start'])
+        invalid = dict(ok=True, native_frame=dict(revision=9, epoch=12, lines=[], invalid=True))
+
+        def owner():
+            with mock.patch.object(pane_ownership, '_caller_runtime', return_value=(daemon, True)), \
+                 mock.patch.object(codex, 'process_for_thread',
+                                   side_effect=lambda sid, **_kw: self.member if sid == self.resumed else None), \
+                 mock.patch.object(session_tidy, 'is_worker', return_value=False), \
+                 mock.patch.object(shell, 'control', return_value=invalid):
+                return shell._lifecycle_owner('codex', self.resumed, {})
+
+        self.assertTrue(shell.publish_binding({**self.fx.binding, 'sid': '-'}))
+        for native, admitted in ((self.resumed, True), (None, False), (self.old, False)):
+            self.fx.selected = native
+            with self.subTest(seat='-', native=native):
+                found = owner()
+                self.assertEqual(found is not None, admitted)
+                if found:
+                    self.assertEqual(found[0]['pid'], self.fx.binding['native_pid'])
+        # A selected seat keeps the footer's protection: the same frame still refuses.
+        self.assertTrue(shell.publish_binding(self.fx.binding))
+        self.fx.selected = self.resumed
+        self.assertIsNone(owner())
+
     def test_existing_unique_native_proof_does_not_require_the_new_optional_surface(self):
         self.fx.selected = self.old
         with mock.patch.object(shell, 'control', return_value=dict(ok=False, reason='unsupported-operation')):
@@ -264,12 +317,12 @@ const fs=require('node:fs'),vm=require('node:vm'),a=require('node:assert/strict'
 const source=fs.readFileSync(process.argv[1],'utf8');
 const begin=source.indexOf('async function lifecycle(req)');
 const body=source.slice(begin,source.indexOf('async function request(req)',begin));
-const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(source.match(/^const MOUSE_KEY=.*/m)||[''])[0]+'\n'+source.slice(source.indexOf('async function refreshReadiness()'),source.indexOf('function observeReport(data)'));
+const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(source.match(/^const CURSOR_KEY=.*;$/m)||[''])[0]+'\n'+(source.match(/^const MOUSE_KEY=.*/m)||[''])[0]+'\n'+source.slice(source.indexOf('async function refreshReadiness()'),source.indexOf('function observeReport(data)'));
 const row={pid:10,start:'s'},noop=()=>{};
 const c={performance,processRow:()=>row,rootNative:{pid:10,start:'s'},descends:()=>true,sameTerminal:()=>true,token:'t',harness:'claude',sequence:0,
  nativeFooter:null,paintedCommon:[],nativeContext:undefined,sid:'',nativeSelected:{},displayValues:{},panelModel:{},panelSections:undefined,panelLines:[],
  projectionKey:'',footer:'',footerSegments:[],routeDetail:false,routeScroll:0,selection:0,native:null,state:'unknown',nativeTurn:'',turnMark:0,
- seenTurn:null,turnRecord:'',formSeen:false,eventMark:0,clock:0,empty:false,submitted:-1,lastEnter:-1,typed:0,moused:0,KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},block:{leave:noop,update:noop},publishNativeDisplay:noop,
+ seenTurn:null,turnRecord:'',formSeen:false,eventMark:0,clock:0,empty:false,submitted:-1,lastEnter:-1,typed:0,edited:0,moused:0,KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},block:{leave:noop,update:noop},publishNativeDisplay:noop,
  queueDisplay:noop,currentDelivery:null,releaseHeld:noop,setImmediate:noop,projection:noop,heldStop:noop,resetLatency:noop,
  epoch:0,nativeEpoch:0,unselected:null,routePopup:null,routePage:0,upgradeNote:'',keyTail:'',paste:false,relay:false,screenRevision:0,screenSnapshot:()=>'',queueProjection:noop,
  source:op=>Promise.resolve(op==='readiness'?{ok:true,ready:true}:{})};
@@ -308,6 +361,41 @@ const start=(sid,how,harness='claude',event='start')=>{c.harness=harness;return 
         result = subprocess.run(['node', '-e', script, str(ROOT / 'utilities/session-shell/host.cjs')],
                                 text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_preselect_pane_reads_its_composer_like_a_selected_seat(self):
+        # A pane with no SID yet (selection pending) is read through the same
+        # readiness path: an empty composer reads empty, a draft does not, and
+        # no reading at all stays on the safe not-empty side.
+        script = r"""
+const fs=require('node:fs'),vm=require('node:vm'),a=require('node:assert/strict');
+const source=fs.readFileSync(process.argv[1],'utf8');
+const input=source.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(source.match(/^const CURSOR_KEY=.*;$/m)||[''])[0]+'\n'+(source.match(/^const MOUSE_KEY=.*/m)||[''])[0]+'\n'+source.slice(source.indexOf('async function refreshReadiness()'),source.indexOf('function observeReport(data)'));
+let reply={ok:true,ready:true},calls=0;
+const c={performance,harness:'opencode',sid:'',state:'idle',sequence:0,selection:0,epoch:0,screenRevision:0,
+ nativeEpoch:0,submitted:-1,lastEnter:-1,typed:0,edited:0,moused:0,keyRevision:0,keyAt:0,keyTail:'',paste:false,relay:false,
+ currentDelivery:null,empty:false,lastHold:'',KEY_QUIET_MS:2000,HOLD_OF:{},screenSnapshot:()=>'',
+ queueDisplay:()=>{},queueProjection:()=>{},source:op=>{calls++;return Promise.resolve(op==='readiness'?reply:{});}};
+vm.createContext(c);vm.runInContext(input,c);
+(async()=>{
+ a.equal(c.sid,'');
+ await c.refreshReadiness();
+ a.equal(calls,1,'a preselect pane asks for a readiness reading');
+ a.equal(c.empty,true,'an empty preselect composer reads empty');
+ reply={ok:true,ready:false,reason:'draft'};
+ await c.refreshReadiness();
+ a.equal(c.empty,false,'a drafted preselect composer does not read empty');
+ reply={ok:false,reason:'unavailable'};
+ a.equal(await c.refreshReadiness(),'unavailable');
+ a.equal(c.empty,false,'no reading keeps the safe not-empty side');
+ c.observeInput(Buffer.from('x'));
+ await c.refreshReadiness();
+ a.equal(c.empty,false,'keys typed before any select are not settled empty');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        result = subprocess.run(['node', '-e', script, str(ROOT / 'utilities/session-shell/host.cjs')],
+                                text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 class ShownStateOrderTests(unittest.TestCase):
     def test_event_orders_draw_the_natives_own_state(self):

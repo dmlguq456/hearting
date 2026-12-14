@@ -132,18 +132,10 @@ class PinnedSourceTest(unittest.TestCase):
                 activation._merge_claude_settings(active_root, None)
             merged = json.loads(settings_path.read_text(encoding="utf-8"))
             start = merged["hooks"]["SessionStart"]
-            self.assertEqual(start, [{"matcher": "*", "hooks": [
-                {**tuned, "command": herdr.CLAUDE_SESSION_COMMAND},
-                {"type": "command", "command": "user-start"},
-            ]}])
-            self.assertEqual(merged["hooks"]["UserPromptSubmit"], [{
-                "matcher": "*", "hooks": [foreign]
-            }])
-            owned = [(event, hook["command"])
-                     for event, groups in merged["hooks"].items()
-                     for group in groups for hook in group.get("hooks", [])
-                     if herdr._owned_state_hook(hook.get("command"))]
-            self.assertEqual(owned, [("SessionStart", herdr.CLAUDE_SESSION_COMMAND)])
+            # Unrecorded old commands remain intact, including tuned fields.
+            self.assertEqual(start, original_settings["hooks"]["SessionStart"])
+            self.assertEqual(merged["hooks"]["UserPromptSubmit"],
+                             original_settings["hooks"]["UserPromptSubmit"])
             after_first = settings_path.read_bytes()
             with mock.patch.object(activation, "_config_path", return_value=settings_path), \
                     mock.patch.object(activation, "_claude_global_config_path",

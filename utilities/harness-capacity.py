@@ -710,14 +710,24 @@ def gate_cutoff(usage_gate_used_percent=90):
 def is_gated(scores, harness, *, usage_gate_used_percent=90):
     """Is `harness` gated under the `balanced` cross-band usage gate?
 
-    Known raw headroom at or below `gate_cutoff` is gated. An unknown reading
-    is optimistically ungated — the same unknown-is-not-exclusion reading
-    `ordering_score` and `allocation_deficit` already use for `balanced`
-    ordering, deliberately distinct from `rank_band`'s capacity-aware
-    eligibility branch, which excludes unknown gauges instead.
+    The gate reads the better of the raw headroom and the time-adjusted
+    score, so a window minutes from its reset lifts proportionally instead
+    of holding the gate until the instant it resets (DESIGN-2 remainder
+    ②), while mid-window the adjustment (which only lowers the score
+    there) never tightens the gate beyond today's raw reading. Plain
+    scores are raw-only readings and judge as themselves. An unknown
+    reading is optimistically ungated — the same
+    unknown-is-not-exclusion reading `ordering_score` and
+    `allocation_deficit` already use for `balanced` ordering,
+    deliberately distinct from `rank_band`'s capacity-aware eligibility
+    branch, which excludes unknown gauges instead.
     """
-    value = raw_headroom(scores, harness)
-    return value is not None and float(value) <= gate_cutoff(usage_gate_used_percent)
+    value = scores.get(harness)
+    if value is None:
+        return False
+    raw = raw_headroom(scores, harness)
+    effective = float(value) if raw is None else max(float(value), float(raw))
+    return effective <= gate_cutoff(usage_gate_used_percent)
 
 
 def window_release_epoch(harness, *, usage_gate_used_percent=100, now=None, stale_after=3600):
