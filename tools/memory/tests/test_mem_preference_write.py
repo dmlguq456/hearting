@@ -548,6 +548,21 @@ class PreferenceWriteTest(unittest.TestCase):
         self.mem("tidy-undo", "initial")
         self.assertEqual(self.record(rid)[0], "superseded")
 
+    def test_a_reversed_reinforcement_allows_the_earlier_preference_undo(self):
+        (rid,) = self.tidy([self.pref_action(source_key="sequence")], "initial", convo(("user", SAID, T1)))["added"]
+        for name, update in (("only", False), ("both", True)):
+            actions = [{"kind": "reinforce", "target_id": rid}]
+            if update:
+                actions.append(self.pref_action(body=LAST, quote=SAID_LAST, source_key="sequence"))
+            result = self.tidy(actions, name, convo(("user", SAID_LAST, T2)))
+            self.assertEqual(result["reinforced"], [rid])
+            self.assertEqual(result["preference_updated"], [rid] if update else [])
+            self.assertEqual(self.mem("tidy-undo", "initial", ok=False).returncode, 1)
+            self.mem("tidy-undo", name)
+            self.assertEqual(self.record(rid)[:3], ("active", RULE, 1))
+        self.mem("tidy-undo", "initial")
+        self.assertEqual(self.record(rid)[0], "superseded")
+
     def test_a_quote_in_rows_said_at_different_times_has_no_order(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T2)))["added"]
         text = convo(("user", "Always use blue.", T1), ("user", "Never use blue.", T3))

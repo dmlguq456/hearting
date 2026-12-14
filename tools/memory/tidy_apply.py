@@ -1132,11 +1132,12 @@ def _expected_head(chain, op: dict, rid: str) -> Optional[str]:
 
 
 def _preference_head_matches(mem, con, rid, expected):
-    """Allow later tidy updates only in fully undone pairs on this record's unique lineage."""
+    """Walk back only fully reversed tidy operations in this record's unique lineage."""
     heads = _heads(con, rid)
     if not expected or not heads or len(heads) != 1:
         return False
-    current, pending, seen = heads[0], 0, set()
+    current, pending, seen = heads[0], [], set()
+    reversed_writes = {"tidy-undo-update": "source-upsert", "tidy-undo-reinforce": "reinforce"}
     while current != expected:
         if current in seen:
             return False
@@ -1153,14 +1154,15 @@ def _preference_head_matches(mem, con, rid, expected):
         if (not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], str)
                 or payload.get("kind") != "put" or not isinstance(origin, dict) or origin.get("actor") != ACTOR):
             return False
-        if origin.get("reason") == "tidy-undo-update":
-            pending += 1
-        elif pending and origin.get("reason") == "source-upsert":
-            pending -= 1
+        reason = origin.get("reason")
+        if reason in reversed_writes:
+            pending.append(reversed_writes[reason])
+        elif pending and reason == pending[-1]:
+            pending.pop()
         else:
             return False
         current = parents[0]
-    return pending == 0
+    return not pending
 
 
 def _matches_action(mem, con, op: dict, rid: str, expected: dict, chain=()) -> bool:
