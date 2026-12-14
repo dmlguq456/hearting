@@ -554,17 +554,14 @@ class WorkTabBoxes(unittest.TestCase):
 PINNED_ROUTE_ROWS = (26206, 28596, 465)
 PINNED_TABS = (2546, 20, 15)
 PINNED_FOLDS = (20, 7)   # (sizes, the most MESSAGES rows folded at one: the request box takes its two-row form beside them)
-# The settings screen gained Fleet's allocation/steward rows after the before
-# renderer, so its forms pin the new screen's digest (rows+hits sha256 by
-# width/height/settings index) instead of the old bytes; the pin still catches
-# unintended changes to the existing eleven rows' order, labels and buttons.
+# Pin the centered settings popup separately from the old in-panel editor.
 PINNED_SETTINGS_DIGESTS = {
-    (36, 30, 2): "ae520b6d68359043a07b437be74d6b57027cb6f8cc433bd60408c12d91a59ddb",
-    (36, 12, 0): "10392f1790e02bab934192249bf089bf60e60ae281b78fd4f1350b6a668b6d52",
-    (69, 30, 2): "9f99230adfdcce2e4a3b1777cdc6c2001bc9f2d5b1908b423ce0321e0474a0f4",
-    (69, 12, 0): "170cde3fac64664df136a0b4338fbc34e07373e48821735ef317750a0e6e1c45",
-    (100, 30, 2): "bd498b0821f3f33fec4e4592f24d0106679b7bc0ce667c2ddd7cd004c4057421",
-    (100, 12, 0): "3c644eea199ac22510c9d6b211f25667569d6c4f53c9b587d7106ccb0fe1ed09"}
+    (36, 30, 2): "bc3017c8494ab48d72bf7c1fbd89cdc23c88b9708ef481b3a52d384b192bea21",
+    (36, 12, 0): "ae9d26f65fb19b8f5937cbc98d8fcc7878c860ebe51509f0ca29b2c0f8c61355",
+    (69, 30, 2): "5a7535806d0a62723feb52e05a6f402690c19a74ccf8d9e259e2f2621e3ae42b",
+    (69, 12, 0): "ef4af0b978f4f4377337aa33ee2b57cb382baf9cdc1a6118f9801b0fd9290403",
+    (100, 30, 2): "af39d2e20345ffd7ab887461aa597d6440824150a1c56bee162f6c61e92a9544",
+    (100, 12, 0): "8567e41387326e42c5c7bc731b3cfe03e3af4acdba5a4451b53693a5b9b400d9"}
 
 
 if __name__ == "__main__":

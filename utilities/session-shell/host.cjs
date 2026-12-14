@@ -68,6 +68,7 @@ const SUCCESSION=process.env.HEARTING_SHELL_SUCCESSION==='1'&&Number(process.env
 const SUCCESSOR=SUCCESSION&&process.env.HEARTING_SHELL_SUCCESSOR==='1';
 const GENERATION=Number(process.env.HEARTING_SHELL_GENERATION)||0;
 const panelView=require('./panel-view.cjs');
+const settingsPopup=require('./settings-popup.cjs');
 const statusList=require('./status-list.cjs');
 const backlogBoard=require('./backlog-board.cjs');
 const boardLine=require('./board-line.cjs');
@@ -500,7 +501,9 @@ function readAction(extra,operation='action',own=false) {
     // popup's work is waited for however long it takes, so its rows are the relation as the work left it (the popup closes meanwhile).
     // (12-08: so is the memo board's save, which tells the stewards after the board is written: no failure is drawn over a done save;
     // 12-10: and its line step, the same)
-    const timer=operation==='steward'||operation==='board'&&(extra.step==='save'||extra.step==='line')?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
+    const writing=extra.action==='write'&&operation.endsWith('-settings')||operation==='steward'||
+      operation==='board'&&(extra.step==='save'||extra.step==='line');
+    const timer=writing?undefined:setTimeout(()=>{finish({ok:false,reason:'action-unavailable'});if(operation!=='answer')try{worker.kill('SIGKILL');}catch{}},12000);
     worker.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.stdin.on('error',()=>finish({ok:false,reason:'action-unavailable'}));
     worker.on('close',()=>{if(actionWorker===worker){actionWorker=undefined;queueProjection();checkRelease();}finish({ok:false,reason:'action-unavailable'});});
@@ -586,7 +589,7 @@ function pinLapsed(){const now=pinned(),lapsed=wasPinned&&!now;wasPinned=now;ret
 // #1586 review follow-up 6: folding by hand closes an open settings editor first (it never
 // stands squeezed into the strip with the keys going to it).
 function foldByHand(folded){
-  if(folded&&settings&&!settings.saving){displayConfiguration=settings.before;settings=undefined;}
+  if(folded&&settings&&!settings.saving){displayConfiguration=settings.before;settings=undefined;settingsPaste=false;}
   foldChoice={folded};
 }
 function panelColumns(){return geometry().panelCols;}
@@ -597,7 +600,7 @@ function nativeColumns(){return geometry().nativeCols;}
 function nativeRows(){return nativeDisplay.layout({cols,rows,expanded,configuration:displayConfiguration,panelRows:height()}).nativeRows;}
 function panelRow(){return geometry().side?0:rows-height();}
 // Spec rule 49 (c): folded, the strip's rows follow the window's rows alone (native-display's foldRows).
-function maxHeight(){if(!expanded)return nativeDisplay.foldRows(rows);return geometry().side?rows:Math.min(displayConfiguration.narrow==='compact'&&!settings?8:displayConfiguration.bottom_rows||14,Math.max(4,rows-6));}
+function maxHeight(){if(!expanded)return nativeDisplay.foldRows(rows);return geometry().side?rows:Math.min(displayConfiguration.narrow==='compact'?8:displayConfiguration.bottom_rows||14,Math.max(4,rows-6));}
 // What is being delivered: it takes the panel's last row, open or folded.
 function deliveryNote(){return currentDelivery?` · 전달 중${heldBytes?' · 입력 보존 '+heldBytes+'B':''}`:'';}
 // Correction 8 (11-13): the frame the shown state's frame motion began (running sends the arc
@@ -613,7 +616,7 @@ function panelViewNow(){
   const model=stale?{...panelModel,stale}:panelModel;
   return panelView.render({width:panelColumns(),height:maxHeight(),side:geometry().side,
     model,native:displayValues,state:shown,sid,harness,frame:spinFrame(),since:motionSince(shown),sections:panelSections,configuration:displayConfiguration,
-    settings,routeScroll,focused:block.focused,cwd:process.cwd(),cellWidth,background:panelBackground(),ground:panelGroundColor(),folded:!expanded,resourcesOpen,tab:panelTab,
+    routeScroll,focused:block.focused,cwd:process.cwd(),cellWidth,background:panelBackground(),ground:panelGroundColor(),folded:!expanded,resourcesOpen,tab:panelTab,
     brief:()=>block.summary(),sent:()=>block.sent()});
 }
 // One beat for everything that runs (Fleet's 100 ms spinner frame and its
@@ -897,7 +900,7 @@ function observeStatus(panel){
   const key=JSON.stringify([process.cwd(),statusRoutes(panel)]);
   if(key!==statusKey||statusDirty){const dirty=statusDirty;statusKey=key;statusDirty=false;askStatus(dirty,statusRoutes(panel));}
 }
-function popupShown(){return (block.focused||!!table)&&activated&&!relay&&!ended&&!fleetView&&!settings&&!succeeding;}
+function popupShown(){return (block.focused||!!table||!!settings)&&activated&&!relay&&!ended&&!fleetView&&!succeeding;}
 // The sections with something in them, in the panel's order (the one standing always).
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
@@ -1112,7 +1115,11 @@ function popupNow(){
   const band=expanded?0:height(),kind=table?tableKind(table.kind):'question',width=panelView.popupWidth(cols,kind),inner=Math.max(0,width-4),room=panelView.popupRoom(rows,band);
   const names=sections(),current=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
   let title,body,view;
-  if(table){
+  if(!table&&settings){
+    view=panelView.render({width:cols,height:rows,settings,model:panelModel,
+      configuration:displayConfiguration,cellWidth,background:panelBackground()});
+    view.editor=settings;
+  }else if(table){
     // The keys, broken between their ` · ` pieces where the popup is narrow (never cut), and where the
     // table is longer than its rows, the reading's place first (`3/20 · …`).
     const all=tableRows(inner);
@@ -1181,7 +1188,7 @@ function popupNow(){
   // character it cuts in half leaves its other half blank in the terminal's own look, not the popup's.
   // (11-15: no control character reaches the terminal from a popup row: C0, DEL and C1 alike.)
   view.strings=view.rows.map(row=>'\x1b[0m'+row.map(part=>(part.margin?'\x1b[0m \x1b[D':'')+`\x1b[${cellAttr(part)}m${String(part.text).replace(/[\x00-\x1f\x7f-\x9f]/g,' ')}`).join('')+'\x1b[0m');
-  if(table)return view;
+  if(table||view.editor)return view;
   // The editor identifies the live draft, including its empty first cell.
   // Question text can also start with `› `; it is not an editor. (11-27: the question this popup is on and a picked
   // answer lead with `▶ `, the place's mark, so only the answer row's own `› ` lead is read here.)
@@ -1933,7 +1940,7 @@ function render() {
     // 11-26: while the question popup takes the keys a paste comes marked even if the native has not asked
     // for it, so a pasted line break is a line break of the answer and never its Enter (12-10: and while the memo board's input line
     // stands, a blank in that line).
-    const modes=new Map([[2004,m.bracketedPasteMode||owning&&(block.focused||boardTyping())],[1,m.applicationCursorKeysMode],
+    const modes=new Map([[2004,m.bracketedPasteMode||owning&&(block.focused||boardTyping()||!!settings)],[1,m.applicationCursorKeysMode],
       ...[9,1000,1002,1003].map(n=>[n,n===mouse]),[1006,!!mouse],
       [1004,m.sendFocusMode],[25,owning?!!blockCursor:cursorVisible]]);
     // Disable an old mouse mode before enabling its replacement. Reasserting focus/paste
@@ -2419,52 +2426,42 @@ function observeInput(data) {
 function observeReport(data){epoch+=data.length;empty=false;}
 function openSettings(){
   block.leave();epoch++;
-  const before={...displayConfiguration};
-  // Fleet's own allocation/steward items ride the same rows. Seed them synchronously
-  // with the shipped defaults so keys are held from the first press, then replace
-  // untouched ones with the backend's fleet-settings read (Fleet's applied values).
-  settings={value:{...panelView.defaults,...panelView.fleetDefaults,...before},before,index:0,fleetBefore:{},fleetTouched:new Set()};
-  queueLayout();
-  const opened=settings;
-  source('fleet-settings',{action:'read'}).then(result=>{
-    if(settings!==opened||opened.saving||!result||!result.ok||!result.fleet)return;
-    opened.fleetBefore={...result.fleet};
-    for(const key in result.fleet)if(!opened.fleetTouched.has(key))opened.value[key]=result.fleet[key];
-    queueLayout();
-  });
-}
-function previewSettings(){
-  const panel={};for(const key in panelView.defaults)panel[key]=settings.value[key];
-  displayConfiguration={...displayConfiguration,...panel};queueLayout();
+  settingsTail='';settingsPaste=false;
+  const opened=settings=settingsPopup.create(displayConfiguration);
+  queueDisplay();
+  // Catalog reads can run harness CLIs. Keep them off the projection and input worker.
+  function show(kind,result){
+    if(settings!==opened)return;
+    settingsPopup.loaded(opened,kind,result);queueDisplay();
+  }
+  source('fleet-settings',{action:'read'}).then(result=>show('fleet',result));
+  readAction({action:'read'},'model-settings',true).then(result=>show('models',result),()=>show('models',null));
 }
 async function applySettings(){
-  const current=settings;if(!current||current.saving)return;current.saving=true;
-  const panel={};for(const key in panelView.defaults)panel[key]=current.value[key];
-  const fleet={};for(const key in panelView.fleetDefaults)
-    if(current.value[key]!==undefined&&current.value[key]!==(current.fleetBefore||{})[key]
-        &&(key in (current.fleetBefore||{})||current.fleetTouched?.has(key)))fleet[key]=current.value[key];
-  if(Object.keys(fleet).length){
-    const written=await source('fleet-settings',{action:'write',settings:fleet});
-    if(settings!==current)return;
-    if(!written.ok){current.saving=false;current.error=true;queueLayout();return;}
-    if(written.fleet)current.fleetBefore={...written.fleet};
-  }
-  const result=await source('display-settings',{settings:panel});
+  const current=settings;if(!current||current.saving)return;
+  const width=current.before.side_width;
+  const saved=settingsPopup.save(current,(op,values)=>
+    readAction({action:'write',settings:values},op,true).catch(()=>({ok:false})));
+  queueDisplay();
+  const ok=await saved;
   if(settings!==current)return;
-  if(result.ok){if(result.settings?.side_width!==current.before.side_width)foldByHand(false);displayConfiguration=result.settings;settings=undefined;}
-  else{current.saving=false;current.error=true;}
+  if(width!==current.before.side_width)foldByHand(false);
+  if(ok){displayConfiguration=current.before;settings=undefined;settingsPaste=false;}
   queueLayout();
 }
 function cancelSettings(){if(settings&&!settings.saving){displayConfiguration=settings.before;settings=undefined;queueLayout();}}
+function settingsEffect(effect){
+  if(effect==='save')applySettings();
+  else if(effect==='cancel')cancelSettings();
+  else if(effect==='preview'){displayConfiguration=settingsPopup.panelValues(settings);queueLayout();}
+  else queueDisplay();
+}
 function panelAction(action){
   epoch++;empty=false;
   if(settings?.saving)return;
   if(action==='settings'){openSettings();return;}
   // Spec rule 49 (b), (c): the fold button folds the panel; a press on the folded strip opens it.
   if(action==='fold'||action==='unfold'){foldByHand(action==='fold');applyLayout();return;}
-  if(action==='apply'){applySettings();return;}
-  if(action==='cancel'){cancelSettings();return;}
-  if(action==='defaults'&&settings){settings.value={...panelView.defaults,...(settings.fleetBefore||{})};previewSettings();return;}
   // 11-15 (popup design E): a press on a section (its head or a row, beside or in the folded strip)
   // opens its popup over the window; nothing opens in place.
   if(action==='question'||action.startsWith('question:')){openPopup('QUESTIONS',action.slice(9));return;}
@@ -2476,10 +2473,6 @@ function panelAction(action){
   if(action.startsWith('popup:')&&!settings){
     const [,name,...rest]=action.split(':');
     if(SECTIONS.includes(name)){openPopup(name,rest.join(':'),name==='ROUTE');return;}
-  }
-  if(action.startsWith('setting:')&&settings){
-    const [,field,operation]=action.split(':'),index=Number(field);if(index<0||index>=panelView.fields.length)return;
-    settings.index=index;if(operation!=='select'){const key=panelView.fields[index];if(panelView.fleetDefaults[key])settings.fleetTouched?.add(key);settings.value=panelView.change(settings.value,key,operation==='down'?-1:1);}previewSettings();return;
   }
   queueDisplay();
 }
@@ -2493,33 +2486,36 @@ function scrollRoutes(delta){
 let settingsTail='',settingsEscapeTimer,settingsPaste=false;
 function settingsInput(data){
   clearTimeout(settingsEscapeTimer);
-  if(settings?.saving)return;
-  settingsTail+=data.toString('utf8');
-  while(settingsTail&&settings){
-    if(settingsPaste){const end=settingsTail.indexOf('\x1b[201~');if(end<0){settingsTail=settingsTail.slice(-5);return;}settingsTail=settingsTail.slice(end+6);settingsPaste=false;continue;}
-    if(settingsTail.startsWith('\x1b[200~')){settingsTail=settingsTail.slice(6);settingsPaste=true;continue;}
-    if('\x1b[200~'.startsWith(settingsTail)&&settingsTail.length>2)return;
-    if(/^\x1b\[?$/.test(settingsTail)){
-      settingsEscapeTimer=setTimeout(()=>{if(settingsTail==='\x1b'){settingsTail='';cancelSettings();}},25);return;
+  const s=settings;
+  let input=settingsTail+s.decoder.write(data);settingsTail='';
+  while(input&&settings===s){
+    if(settingsPaste){
+      const end=input.indexOf('\x1b[201~');
+      let n=0;if(end<0)for(let i=5;i>0;i--)if(input.endsWith('\x1b[201~'.slice(0,i))){n=i;break;}
+      if(s.query!=null)settingsPopup.key(s,input.slice(0,end<0?input.length-n:end).replace(/[\x00-\x1f\x7f-\x9f]/g,' '));
+      if(end<0){settingsTail=n?input.slice(-n):'';break;}
+      settingsPaste=false;input=input.slice(end+6);continue;
     }
-    const key=/^\x1b\[[ABCDZ]/.exec(settingsTail)?.[0]||settingsTail[0];settingsTail=settingsTail.slice(key.length);
-    if(key==='\x1b'||key==='\x1d'){cancelSettings();break;}
-    if(key==='\r'||key==='\n'){applySettings();continue;}
-    if(key==='\t'||key==='\x1b[B')settings.index=(settings.index+1)%panelView.fields.length;
-    else if(key==='\x1b[A'||key==='\x1b[Z')settings.index=(settings.index+panelView.fields.length-1)%panelView.fields.length;
-    else if(['\x1b[D','\x1b[C','-','+'].includes(key)){
-      const settingKey=panelView.fields[settings.index];if(panelView.fleetDefaults[settingKey])settings.fleetTouched?.add(settingKey);
-      settings.value=panelView.change(settings.value,settingKey,['\x1b[D','-'].includes(key)?-1:1);previewSettings();
-    }else if(key==='d'){settings.value={...panelView.defaults,...(settings.fleetBefore||{})};previewSettings();}
+    if(input.startsWith('\x1b[200~')){settingsPaste=true;input=input.slice(6);continue;}
+    if(/^\x1b(?:\[[0-9;]*|O)?$/.test(input)){
+      settingsTail=input;
+      if(input==='\x1b')settingsEscapeTimer=setTimeout(()=>{
+        if(settings===s&&settingsTail==='\x1b'){settingsTail='';settingsEffect(settingsPopup.key(s,'\x1b'));}
+      },25);
+      break;
+    }
+    const k=/^\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|[^\x1b])/.exec(input)?.[0]||String.fromCodePoint(input.codePointAt(0));
+    input=input.slice(k.length);
+    settingsEffect(settingsPopup.key(s,k.replace('\x1bO','\x1b[')));
   }
-  settingsTail='';queueDisplay();
+  queueDisplay();
 }
 function panelMouse(code,x,y,release){
   if(fleetView||paste||relay)return false;
+  if(settings)return true;
   const g=geometry(),local=x-1-g.panelColumn,row=y-1-panelRow();
   if(dragging){
     if(!release){displayConfiguration={...displayConfiguration,side_width:Math.max(32,Math.min(80,g.left?x:cols-x+1))};
-      if(settings){const fleet={};for(const key in panelView.fleetDefaults)if(settings.value[key]!==undefined)fleet[key]=settings.value[key];settings.value={...displayConfiguration,...fleet};}
       queueLayout();}
     // A width set by hand is the person's choice to keep the panel open.
     else{dragging=false;foldByHand(false);schedule();source('display-settings',{settings:{...panelView.defaults,...displayConfiguration}}).then(r=>{if(!r.ok)openSettings();});}
@@ -2537,8 +2533,7 @@ function panelMouse(code,x,y,release){
   if(panelHitsPlacement!==placement())return true;
   const hit=panelHits.find(h=>h.row===row&&local>=h.left&&local<=h.right);
   if(hit){
-    if(hit.action==='settings-buttons')panelAction(local<panelColumns()/3?'apply':local<panelColumns()*2/3?'cancel':'defaults');
-    else panelAction(hit.action);
+    panelAction(hit.action);
   }
   return true;
 }
@@ -2574,6 +2569,17 @@ function popupMouse(code,x,y,release){
   if(!release&&code<32)popupPressed=false;
   const l=popupLayer;if(!l||!popupShown()||relay||fleetView)return false;
   const col=x-1,row=y-1,f=l.frame,inside=row>=f.top&&row<f.top+f.height&&col>=f.left&&col<f.left+f.width;
+  if(l.editor){
+    if(l.editor!==settings||release||settings.saving)return true;
+    if((code&0xc3)===64||(code&0xc3)===65){
+      if(inside)settingsEffect(settingsPopup.key(settings,(code&1)?'\x1b[B':'\x1b[A'));
+    }else if(code<32&&(code&3)===0){
+      popupPressed=true;
+      const hit=l.hits.find(h=>h.row===row&&col>=h.left&&col<=h.right);
+      if(hit)settingsEffect(settingsPopup.press(settings,hit.action));
+    }
+    return true;
+  }
   if((code&0xc3)===64||(code&0xc3)===65){if(!release&&inside){const d=(code&1)?1:-1;if(table){table.scroll=Math.max(0,table.scroll+d);if(table.kind==='ROUTE')table.follow=false;queueDisplay();}else block.wheel(d);}return true;}
   if(release||code>=32||(code&3)!==0)return true;
   popupPressed=true;

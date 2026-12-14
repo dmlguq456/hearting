@@ -172,17 +172,29 @@ the panel sits under the native area.
 
 While a session works, its working spinners (the head line's, and the owner, worker and frame-leg rows of the route box, wherever the row names its harness) turn in that harness's color, and the moving frame and the head rule's light (every `rule motion` kind) take steps of the same color; stopped, waiting, failed and finished marks and a window with no known harness keep their state colors, and a waiting session's red breath is unchanged.
 
-**⚙** (the gear at the right end of the panel's last row, left of the fold button) previews placement,
+**⚙** opens a centered settings popup over the terminal. The same list opens with the panel
+beside or below your session. Use ↑↓ to move, Tab or Shift+Tab to jump between groups, and
+`/` to find a setting, including those inside a group. Press Enter to open a group or jump to
+a search result. Use ←→ or −/+ to adjust a value.
+
+The two **Panel** groups preview placement,
 panel position (right or left), width, narrow-window behavior, bottom height,
 auxiliary detail, route line, worker box (`closed`, the default, `open`, or
 `none`: how a stage's workers stand in the route box), rule motion (`rule`, the default: the lit frame
 and the light over the rule; `border`: one arc round the frame; `scanners`: a
 wide wave round it; `off`), theme (terminal, light terminal, or monochrome),
-and shade (none, light, or medium); the line being changed leads with `▶`. Use the value arrows or keyboard arrows, then Apply; Cancel
-restores the previous view, and Defaults previews the defaults. Drag the side
-boundary to resize and save it. Only Hearting's own `session-shell.json` is
-saved, with a byte-for-byte backup; native model and permission settings are
-untouched. Existing explicit layout choices are retained.
+and shade (none, light, or medium). The panel keeps a backup when saving `session-shell.json`.
+Outside the popup, dragging the side boundary resizes and saves the panel.
+
+Under **Models**, open a harness and a profile. Select the model, then its effort. You can also
+set context length and change automatic updates where Fleet offers them. **Fleet** has the
+allocation strategy, recent attempts, usage threshold, headroom exponent, steward check interval
+and supervisors per repository. Both groups use Fleet's settings files.
+
+`▶` marks the cursor, `✓` a saved choice and `*` an unsaved change. Press `s` on a list to save
+all changes. After a partial save, `s` retries only the remaining changes. Esc goes back one
+step and cancels unsaved edits at the first list. There, `d` previews panel defaults and restores
+the opening Fleet values while keeping your model edits.
 
 ## Requests and messages
 

@@ -856,7 +856,10 @@ class ExplorerRuntime:
             sys.path[:] = original_path
 
     def _apply_model_action(self, effect, vm):
-        """Validate one MODELS hit and pass its structured values to the model utility."""
+        return self.apply_model_choice(effect, getattr(vm, "models", None))
+
+    def apply_model_choice(self, effect, models):
+        """Validate one displayed choice and pass its structured values to the model utility."""
         from collections.abc import Mapping
 
         def failed(message):
@@ -868,7 +871,6 @@ class ExplorerRuntime:
             return {"model_action": True, "status": "read-only",
                     "message": "MODELS is read-only in demo", "models": None}
         try:
-            models = getattr(vm, "models", None)
             if not isinstance(models, Mapping):
                 raise ValueError("model configuration is unavailable")
             if not isinstance(effect, (tuple, list)) or not effect or effect[0] != "models.apply":

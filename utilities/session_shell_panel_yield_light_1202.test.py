@@ -169,12 +169,9 @@ HEIGHTS = range(14, 61)
 # The forms without tabs: the bottom layout, the folded strip, the settings screen.
 FORMS = [{"side": False, "height": h} for h in (6, 8, 12, 20)] + [{"folded": True, "height": 40}, {"side": False, "folded": True, "height": 10},
                                                                   {"height": 30, "settings": 2}]
-# The settings screen gained Fleet's allocation/steward rows after the before
-# renderer, so its cases pin the new screen's digest by width instead of the old
-# bytes (the pin still catches unintended changes to the existing eleven rows'
-# order, labels and button positions). Re-pin only when that screen changes on purpose.
-PINNED_SETTINGS_DIGESTS = {36: "ad4be862be527b2b58f047d666f5ddb7c6483fd8b5655a2e8ab458f02d948a85",
-                           90: "534a216bf027caba0f0970e933135a9efbcc8b2415e2ee68f284f49b5282d358"}
+# Pin the centered settings popup separately from the old in-panel editor.
+PINNED_SETTINGS_DIGESTS = {36: "65f94da388e3f979ed184cd8f9e52f3769e0d2ae1bd61b89e26e9c25fe71f282",
+                           90: "df1f9eb64e5c2a3edc6772e95e27fbf12f0beba79b3811efd2cf1a7bc78e6262"}
 _DRAWS = {}
 
 
