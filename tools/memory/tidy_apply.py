@@ -207,19 +207,11 @@ def _matches_journal_write(mem, con, op: dict, chain=()) -> bool:
     """Compare the live row with the evidence saved by this journal's writer."""
     rid = op["id"]
     after = op.get("after") or {}
+    if str(op.get("source") or "").startswith("pref:") and not _preference_head_matches(mem, con, op, chain):
+        return False
     if "write_op" in op:
         state = mem._record_state(con, rid)
-        return (state is not None and op.get("applied_sha", {}).get(rid) == _undo_state_sha(state)
-                and _preference_head_matches(mem, con, rid, _expected_head(chain, op, rid)))
-    if str(op.get("source") or "").startswith("pref:"):
-        # Legacy journals kept only the result. Check which write produced it
-        # before comparing that result, even after an intervening undo.
-        reason = "record-write" if op["op"] == "add" else "source-upsert"
-        linked = {step["old_id"] for step in chain if step.get("op") == "supersede"
-                  and step.get("new_id") == rid and step.get("state") in ("done", "undone")
-                  and step["seq"] > op["seq"]}
-        if not _preference_head_matches(mem, con, rid, None, legacy_reason=reason, linked=linked):
-            return False
+        return state is not None and op.get("applied_sha", {}).get(rid) == _undo_state_sha(state)
     if "written" in op:
         written = op["written"]
         if not written:
@@ -1044,10 +1036,14 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
                 return t("tidy.undo.conflict", record=op["id"])
         # Only a record's last op in this batch must still hold; undoing that one brings the earlier back.
         last = {rid: op["seq"] for op in done for rid in (op.get("id"), op.get("old_id"), op.get("new_id")) if rid}
+        # Referencing the new rule advances its operation ID without writing its
+        # contents. Validate the original choice before creating any undo marker.
+        last_write = {rid: op["seq"] for op in done for rid in (op.get("id"), op.get("old_id")) if rid}
         for op in done:
             if _undone_here(mem, con, op):
                 continue  # an earlier run of this undo finished it and stopped before its journal said so
-            if op["op"] in ("add", "update", "reinforce") and last.get(op.get("id")) != op["seq"]:
+            writes = last_write if str(op.get("source") or "").startswith("pref:") else last
+            if op["op"] in ("add", "update", "reinforce") and writes.get(op.get("id")) != op["seq"]:
                 continue
             if op["op"] in ("add", "update") and "written" in op and op["written"] is None or (
                     op["op"] == "update" and "written" not in op):
@@ -1134,11 +1130,16 @@ def _expected_head(chain, op: dict, rid: str) -> Optional[str]:
     return head
 
 
-def _preference_head_matches(mem, con, rid, expected, *, legacy_reason=None, linked=()):
-    """Walk back only fully reversed tidy operations in this record's unique lineage."""
+def _preference_head_matches(mem, con, op, chain):
+    """Trace through this batch's references and fully reversed changes to the original write."""
+    rid, expected = op["id"], op.get("write_op")
     heads = _heads(con, rid)
-    if not (expected or legacy_reason) or not heads or len(heads) != 1:
+    if not heads or len(heads) != 1:
         return False
+    linked = {step["old_id"]: step.get("write_op") for step in chain if step.get("op") == "supersede"
+              and step.get("new_id") == rid and step.get("state") in ("done", "undone")
+              and step["seq"] > op["seq"]}
+    legacy_reason = "record-write" if op["op"] == "add" else "source-upsert"
     current, pending, seen = heads[0], [], set()
     reversed_writes = {"tidy-undo-update": "source-upsert", "tidy-undo-reinforce": "reinforce"}
     while current != expected:
@@ -1156,19 +1157,23 @@ def _preference_head_matches(mem, con, rid, expected, *, legacy_reason=None, lin
             return False
         if not isinstance(origin, dict) or origin.get("actor") != ACTOR:
             return False
-        if not pending and linked and payload.get("kind") == "supersede":
-            # The original journal recorded the two addresses but no operation ID.
-            # Superseding writes both rows, including the referenced new rule.
-            return any(m.get("record_id") in linked and m.get("edge", {}).get("target") == rid
-                       for m in payload["mutations"])
-        if payload.get("kind") != "put":
-            return False
+        kind = payload.get("kind")
         reason = origin.get("reason")
-        if not pending and legacy_reason and reason == legacy_reason:
+        if not expected and not pending and kind == "put" and reason == legacy_reason:
+            # Older journals identify the write by its kind and saved result.
             return True
         if not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], str):
             return False
-        if reason in reversed_writes:
+        if kind == "supersede":
+            # A link also advances its target's head. Its parent can still be a
+            # person's decision made between the original write and the link.
+            old = next((m["record_id"] for m in payload["mutations"]
+                        if m.get("edge", {}).get("target") == rid), None)
+            if old not in linked or linked.pop(old) not in (None, current):
+                return False
+        elif kind != "put":
+            return False
+        elif reason in reversed_writes:
             pending.append(reversed_writes[reason])
         elif pending and reason == pending[-1]:
             pending.pop()

@@ -330,6 +330,48 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
                     for replica in ("a", "b"):
                         self.assertEqual(current(replica, rid), restored)
 
+    def test_same_batch_link_never_hides_a_resolution_between_add_and_supersede(self):
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                key, batch = f"linked-{legacy}", f"batch-{legacy}"
+                text = f"Use the original table format for {key}."
+                self.mem("a", "add", "durable", "lesson", text, "--scope", "project")
+                with sqlite3.connect(self.root / "store-a/memory.db") as con:
+                    old, = con.execute("SELECT id FROM records WHERE body=?", (text,)).fetchone()
+                rid, = self.tidy("a", batch, LAST, SAID_LAST, T2, key=key)["added"]
+                self.tidy("b", "peer-" + batch, OTHER, SAID_OTHER, T3, key=key)
+                self.sync("a", "b", "a")
+                variants = json.loads(self.mem("a", "show-conflict", rid, "--json").stdout)["variants"]
+                self.mem("a", "resolve", rid, LAST, "--headline", "My chosen title",
+                         "--parents", *(v["op_id"] for v in variants))
+                # Continue the batch at the linked step after a person resolved its new record.
+                self.driver("a", (
+                    "import os, tidy_apply as ta\n"
+                    "os.environ['MEM_ACTOR'] = ta.ACTOR\n"
+                    f"directory = ta.run_dir({batch!r})\n"
+                    "journal = ta.Journal.load(directory)\n"
+                    f"batch = ta.Batch(mem, {batch!r}, os.getcwd(), journal.doc['project_key'], directory)\n"
+                    "batch.journal = journal\n"
+                    f"batch._supersede(1, {old!r}, {rid!r})\n"))
+                journal = self.root / "state-a/hearting/session-tidy/runs" / batch / "undo.json"
+                doc = json.loads(journal.read_text())
+                self.assertEqual([op["op"] for op in doc["ops"]], ["add", "supersede"])
+                if legacy:
+                    for step in doc["ops"]:
+                        for field in ("write_op", "applied_sha", "restored_sha", "planned", "written"):
+                            step.pop(field, None)
+                    journal.write_text(json.dumps(doc))
+                self.sync("a", "b")
+                before = self.stored("a")
+                undo = self.mem("a", "tidy-undo", batch, ok=False)
+                self.assertEqual(undo.returncode, 1, undo.stdout)
+                self.assertEqual(self.stored("a"), before)
+                self.sync("a", "b")
+                for replica in ("a", "b"):
+                    with sqlite3.connect(self.root / f"store-{replica}/memory.db") as con:
+                        actual = con.execute("SELECT status,body,headline FROM records WHERE id=?", (rid,)).fetchone()
+                    self.assertEqual(actual, ("active", LAST, "My chosen title"))
+
     def test_an_older_builds_id_is_the_rules_address_on_both_stores(self):
         rid = self.driver("a", (
             "from pathlib import Path\n"
