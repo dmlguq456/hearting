@@ -2565,7 +2565,8 @@ function displayReporter(req){
 mouseInput=require('./panel-mouse.cjs')({
   suppressed:()=>relay||!!fleetView,
   pasting:()=>paste||block.pasting||settingsPaste,
-  frameLeft:()=>harness==='codex'&&!settings&&!table&&!block.focused&&!currentDelivery,
+  frameLeft:()=>harness==='codex'&&!settings&&!table&&!block.focused&&!currentDelivery
+    &&!keyTail&&nativeDisplay.codexEmptyLeft(terminal),
   bytes:inputBytes,
   mouse:(code,x,y,release,raw)=>{
     if(popupMouse(code,x,y,release))return;
@@ -2744,7 +2745,7 @@ function inputBytes(data) {
     // for its first paint may have put text in a previously empty prompt.
     if(data[0]===27&&!paste&&!keyTail&&/^\x1b(?:\[(?:1(?:;1)?)?D|OD)$/.test(data.toString('latin1'))
         &&harness==='codex'&&!block.focused
-        &&(typed<=Math.max(0,submitted)||keyRevision!==screenRevision||eraseStreak)
+        &&(typed<=Math.max(0,submitted)||keyRevision!==screenRevision)
         &&nativeDisplay.codexEmptyLeft(terminal))return;
     const offset=data.indexOf(0x1d);
     if(offset<0){observeInput(data);child.write(data,latencyWrite());return;}

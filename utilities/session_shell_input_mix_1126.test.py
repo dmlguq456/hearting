@@ -122,16 +122,20 @@ for(const reads of [['\x1ba\x1d'],['\x1ba','\x1d'],['\x1b','a','\x1d'],['x','\x1
 // Feed the actual packet decoder and native input path. The local-command
 // PTY test exercises the same path with real VT cells and the painted hint.
 const left='\x1b[D',ss3='\x1bOD',hint='  ← for agents',id='  00000000-0000-4000-8000-000000000001';
-function route(reads,rows=['› Ask Codex','',id,hint],opts={}){
+function windowFor(rows=['› Ask Codex','',id,hint],opts={}){
   const m=make(),s=m.s;
   const getLine=i=>rows[i]===undefined?null:{translateToString:()=>rows[i],
     getCell:x=>({getChars:()=>rows[i][x]||'',isDim:()=>rows[i]==='› Ask Codex'})};
   Object.assign(s,{terminal:{rows:rows.length,cols:60,buffer:{active:{baseY:0,viewportY:0,getLine}}}},opts);
   const decoder=require(process.argv[1]+'/panel-mouse.cjs')({
     bytes:s.input,suppressed:()=>false,pasting:()=>s.paste,frameLeft:()=>s.harness==='codex'});
-  for(const chunk of reads)decoder.feed(Buffer.from(chunk,'latin1'));
-  decoder.flush();
-  return m.written.join('');
+  return {s,decoder,send:chunk=>decoder.feed(Buffer.from(chunk,'latin1')),output:()=>m.written.join('')};
+}
+function route(reads,rows,opts){
+  const w=windowFor(rows,opts);
+  for(const chunk of reads)w.send(chunk);
+  w.decoder.flush();
+  return w.output();
 }
 for(const key of [left,ss3]){
   for(let i=1;i<key.length;i++)a.equal(route([key.slice(0,i),key.slice(i)+'a']),'a');
@@ -145,6 +149,32 @@ for(const rows of [['› real draft','',id,hint],['›','line two','',id,hint],[
 for(const harness of ['claude','opencode'])a.equal(route([left],undefined,{harness}),left);
 for(const keys of ['a'+left,'\x1b[200~'+left+'\x1b[201~','\x1b[1;5D','\x1b[1;2D','\x1b[1;3D','/agents\r'])
   a.equal(route([keys]),keys);
+// Deletion does not acknowledge the draft's repaint. Partial erasure
+// must never lose cursor keys, even if the preceding frame was empty.
+for(const del of ['\x7f','\x08','\x1b[3~']){
+  const w=windowFor(),keys='ab'+del;
+  w.send(keys+left);a.equal(w.output(),keys+left,'partial erase before paint');
+}
+{
+  const rows=['› ab','',id,'  ? for shortcuts'],w=windowFor(rows);
+  w.send('ab\x7f');rows[0]='› a';w.s.screenRevision++;w.send(left);
+  a.equal(w.output(),'ab\x7f'+left);
+  w.send('\x7f');rows[0]='› Ask Codex';rows[3]=hint;w.s.screenRevision++;w.send(left);
+  a.equal(w.output(),'ab\x7f'+left+'\x7f','empty after repaint');
+}
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function fragmented(){
+  const windows=[left,ss3,'\x1b[1;1D'].map(key=>[windowFor(),key]);
+  for(const [w] of windows)w.send('\x1b');
+  await delay(20);
+  for(const [w,key] of windows)w.send(key.slice(1,-1));
+  await delay(20);
+  for(const [w] of windows){w.send('Dx');a.equal(w.output(),'x','delayed Left and text');}
+  const bare=windowFor();bare.send('\x1b');
+  await delay(175);a.equal(bare.output(),'\x1b','standalone Escape reaches Codex once');
+  a.equal(bare.decoder.pending(),false);
+}
+fragmented().catch(e=>{console.error(e);process.exitCode=1;});
 """
         result = node(script)
         self.assertEqual(result.returncode, 0, result.stderr)
