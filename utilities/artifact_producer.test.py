@@ -3432,6 +3432,109 @@ class RecoveryTest(ProducerTestBase):
         self.assertEqual(len(rows[0]), 1)
         self.assertEqual(rows[0][0]["completed_sha256"], hashlib.sha256(b"finished").hexdigest())
 
+    def test_scoped_damage_survives_normal_seal_and_recovery(self):
+        import deliverables as d
+        self.activate()
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+               "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+        for crash in (False, True):
+            with self.subTest(crash=crash):
+                project = Path(self._tmp.name) / ("recover-project" if crash else "normal-project")
+                design = Path(self._tmp.name) / ("recover-design" if crash else "normal-design")
+                project.mkdir(); design.mkdir()
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+                git("init", "-q"); git("commit", "-qm", "initial", "--allow-empty")
+                def compose(cwd, capability, mode, slug):
+                    route = R.compose_route(capability=capability, capability_mode=mode, shape="solo",
+                        graph=None, slug=slug, cwd=str(cwd), artifact_root=str(self.root), intensity="quick",
+                        registered_headless_evidence=registered_headless(), unassigned=True)
+                    return route, Path(L.admit_runtime_route(self.root, route).route_file)
+                draft, draft_path = compose(project, "autopilot-draft", "doc", project.name)
+                logo, logo_path = compose(design, "autopilot-design", "default", design.name)
+                self.close(logo, logo_path)
+                run = P.begin(self.root, route_file=draft_path, capability="autopilot-draft", intensity="quick")
+                destination = project / "guide.md"; destination.write_bytes(b"committed-guide")
+                git("add", "guide.md"); git("commit", "-qm", "guide"); commit = git("rev-parse", "HEAD")
+                self.close(draft, draft_path, commit=commit)
+                rel = "artifacts/designs/05_handoff/target.json"
+                self.write_output(run, rel.removeprefix("artifacts/"), b"damaged")
+                def capture(root, record, doc, **kwargs):
+                    rows = [row for row in doc["artifact_revisions"] if row["locator"]["path"] != rel]
+                    valid = b'{"path":"logo.svg"}'
+                    rows.append({"locator": {"path": rel}, "byte_size": len(valid),
+                        "content_digest": "sha256:" + hashlib.sha256(valid).hexdigest(),
+                        "provenance": {"producer_route_id": logo["route_id"]}})
+                    refs = [{key: route[key] for key in ("route_id", "route_hash")} for route in (draft, logo)]
+                    return d.target_membership(root, record, {**doc, "routes": refs, "artifact_revisions": rows})
+                with mock.patch("artifact_producer_finalize._capture_completion_targets", side_effect=capture):
+                    if crash:
+                        with self.assertRaises(adm.AdmissionRecoveryRequired):
+                            P.finalize(self.root, cycle_id=run["cycle_id"], crash_after_manifest=True)
+                        journal = P._read_json(P.journal_path(self.root, run["cycle_id"]))["completion_targets"]
+                        P.recover(self.root)
+                    else:
+                        P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                completion = record["completion"]
+                self.assertFalse(completion["targets_complete"])
+                self.assertEqual(completion["incomplete_target_routes"], [logo["route_id"]])
+                if crash:
+                    self.assertEqual(completion["incomplete_target_routes"], journal["incomplete_target_routes"])
+                for legacy in (False, True):
+                    state = dict(completion)
+                    if legacy:
+                        del state["candidate_ids_by_route"], state["candidate_route_order"]
+                    rows = d.cycle_results(self.root, {**record, "completion": state}, git=True)
+                    row = next(row for row in rows if row.get("path") == str(destination))
+                    self.assertEqual(row["artifact_id"], completion["candidate_ids"][0])
+                    self.assertEqual(row["version"]["commit"], commit)
+                    self.assertEqual(row["version"]["sha256"], hashlib.sha256(b"committed-guide").hexdigest())
+
+    def test_completed_document_ignores_stale_from_copy(self):
+        import deliverables as d
+        self.activate()
+        for use_git in (False, True):
+            with self.subTest(git=use_git):
+                project = Path(self._tmp.name) / ("git-doc" if use_git else "plain-doc")
+                project.mkdir()
+                env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                       "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+                if use_git:
+                    git("init", "-q"); git("commit", "-qm", "initial", "--allow-empty")
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=project.name, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                body = b"actual-completed-version"; digest = hashlib.sha256(body).hexdigest()
+                destination = project / "guide.md"; destination.write_bytes(body)
+                self.write_output(run, "draft/mirror.md", b"obsolete-mirror")
+                self.write_output(run, "draft/target.json", json.dumps({"path": "guide.md", "from": "draft/mirror.md",
+                    "version": {"sha256": digest}}).encode())
+                if use_git:
+                    git("add", "guide.md"); git("commit", "-qm", "guide"); commit = git("rev-parse", "HEAD")
+                self.close(route, route_file, **({"commit": commit} if use_git else {}))
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                self.assertTrue(record["completion"]["targets_complete"])
+                self.assertEqual(record["completion"]["targets"][0]["completed_sha256"], digest)
+                fact = next(row for row in d.cycle_results(self.root, record, git=True) if row.get("path") == str(destination))
+                self.assertEqual(fact["role"], "deliverable")
+                self.assertEqual(fact["version"]["sha256"], digest)
+                self.assertEqual(fact["version"]["source"], "commit-tree" if use_git else "writer-record")
+                document, note = d.completion_snapshot(self.root, record)
+                declaration = next(row for row in document["artifact_revisions"] if row["locator"]["path"] == "artifacts/draft/target.json")
+                self.assertEqual(fact["artifact_id"], declaration["artifact_id"])
+                if not use_git:
+                    d.update(self.root, run["cycle_id"], git=True)
+                    item = next(row for row in d.entrance_snapshot(self.root)["deliverables"] if row["name"] == "guide.md")
+                    self.assertNotEqual(item["state"], "changed-after-record")
+
     def _sealing_crash(self):
         self.activate()
         route, route_file, result = self.begin()

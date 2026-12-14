@@ -2071,6 +2071,8 @@ def _commit_sealed(
                 sealed["completion"]["candidate_route_order"] = details["candidate_route_order"]
             if "targets_complete" in details:
                 sealed["completion"]["targets_complete"] = details["targets_complete"]
+            if "incomplete_target_routes" in details:
+                sealed["completion"]["incomplete_target_routes"] = details["incomplete_target_routes"]
     excluded_roots = tuple(excluded_roots or record.get("excluded_roots") or ())
     sealed["excluded_roots"] = sorted(set(excluded_roots))
     if not already_closed:

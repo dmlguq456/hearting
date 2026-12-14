@@ -2221,6 +2221,16 @@ class PartialDeclarationReviewTest(unittest.TestCase):
                     fact = next(row for row in facts if row.get("path") == str(target))
                     self.assertEqual(fact["version"]["sha256"], hashlib.sha256(b"v2").hexdigest())
                     self.assertEqual(fact["version"]["source"], "manifest")
+                    self.assertEqual(fact["artifact_id"], rows[1]["artifact_id"])
+                # A stale from-copy is not the seal-matched evidence: the
+                # writer's matching declaration supplies both version and ID.
+                (cycle / "artifacts/draft/mirror.md").write_bytes(b"old")
+                rows[1].update(byte_size=3, content_digest="sha256:" + hashlib.sha256(b"old").hexdigest())
+                record["completion"] = d.target_membership(root, record, document)
+                fact = next(row for row in d.cycle_results(root, record) if row.get("path") == str(target))
+                self.assertEqual(fact["version"]["sha256"], hashlib.sha256(b"v2").hexdigest())
+                self.assertEqual(fact["version"]["source"], "writer-record")
+                self.assertEqual(fact["artifact_id"], rows[2]["artifact_id"])
                 target.write_bytes(b"different")
                 record["completion"] = d.target_membership(root, record, document)
                 self.assertFalse(any(row.get("path") == str(target) for row in d.cycle_results(root, record)))
@@ -2273,7 +2283,8 @@ class PartialDeclarationReviewTest(unittest.TestCase):
                                   "path": str(target), "repository": str(project / ".git"),
                                   "checkout_top": str(project), "repo_path": "guide.md", "from": "draft/mirror.md",
                                   "version": {"sha256": hashlib.sha256(b"v1").hexdigest()}}
-                bound_record = {"completion": {"targets": [target_binding]}}
+                target_binding["completed_sha256"] = hashlib.sha256(b"v2").hexdigest()
+                bound_record = {"completion": {"targets": [target_binding], "targets_complete": False}}
                 copy = ("artifacts/draft/mirror.md", hashlib.sha256(b"v2").hexdigest(), "art_" + "2" * 32, None)
                 judged = d.staged_target_change(bound_record, doc, {"head_commit": head}, target_binding, git=True, manifest_rows=[copy])
                 self.assertEqual(judged["version"]["commit"], head)

@@ -1140,22 +1140,33 @@ def _blob_at(common, commit, path):
     return {"oid": blob[0], "sha256": hashes.get(blob[0])}
 
 
+def _document_reference(record, target, manifest_rows):
+    """Choose the document version and its manifest evidence together."""
+    path = target.get("path") or "/"
+    final = [row for row in manifest_rows if "/final/" in row[0] and Path(row[0]).name == Path(path).name]
+    if len(final) == 1:
+        return final[0][1], "manifest", final[0]
+    source = target.get("from")
+    rel = (source if isinstance(source, str) and source.startswith("artifacts/") else
+           "artifacts/" + source if isinstance(source, str) else None)
+    copy = next((row for row in manifest_rows if row[0] == rel), None)
+    completion = record.get("completion") or {}
+    complete = completion.get("targets_complete", not completion.get("truncated"))
+    if not complete and copy and copy[1] == hex_sha256(target.get("completed_sha256")):
+        return copy[1], "manifest", copy
+    version = target.get("version") or {}
+    writer = hex_sha256(version.get("sha256")) if isinstance(version, dict) else None
+    evidence = next((row for row in manifest_rows if row[0] == target.get("rel")), None)
+    return writer, "writer-record", evidence
+
+
 def staged_target_change(record, route, outcome, target, *, git=False, manifest_rows=()):
     """Judge a stage document from bound membership and Git objects only."""
     path = target.get("path")
     if not isinstance(path, str):
         return None
     common = ((route.get("source_repository") or {}).get("git_common_dir") or {}).get("path")
-    bound_version = target.get("version") or {}
-    writer_hash = hex_sha256(bound_version.get("sha256")) if isinstance(bound_version, dict) else None
-    final_rows = [row for row in manifest_rows if "/final/" in row[0] and Path(row[0]).name == Path(path).name]
-    final_hash = final_rows[0][1] if len(final_rows) == 1 else None
-    declared_source = target.get("from")
-    declared_rel = (declared_source if isinstance(declared_source, str) and declared_source.startswith("artifacts/") else
-                    "artifacts/" + declared_source if isinstance(declared_source, str) else None)
-    copied = next((row for row in manifest_rows if row[0] == declared_rel), None)
-    reference_hash = final_hash or (copied[1] if copied else None) or writer_hash
-    source = "manifest" if final_hash or copied else "writer-record"
+    reference_hash, source, _ = _document_reference(record, target, manifest_rows)
     if target.get("membership") == "error" or (common and target_repo_path(route, record, path) is None):
         return {"path": path, "role": "candidate", "version": (
             {"kind": "sha256", "value": reference_hash, "sha256": reference_hash, "source": source}
@@ -1317,10 +1328,7 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                     # staged_target_change retains this as an unverified candidate.
                     safe.append(target)
                     continue
-                name = Path(target.get("path") or "/").name
-                final = [row for row in manifest_rows if "/final/" in row[0] and Path(row[0]).name == name]
-                if len(final) == 1:
-                    digest = final[0][1]
+                digest, _, _ = _document_reference(record, target, manifest_rows)
             if ((copied or folder_rows) and target.get("applied") is False
                     and route.get("capability") in ("autopilot-design", "autopilot-research")):
                 safe.append(target)
@@ -1470,14 +1478,8 @@ def cycle_results(root, record, *, git=False, dependencies=None):
             for target in targets:
                 if not isinstance(target, dict):
                     continue
-                name = Path(target.get("path") or "/").name
-                copies = [row for row in manifest_rows if "/final/" in row[0] and Path(row[0]).name == name]
-                declared_source = target.get("from")
-                declared_rel = (declared_source if isinstance(declared_source, str) and declared_source.startswith("artifacts/") else
-                                "artifacts/" + declared_source if isinstance(declared_source, str) else None)
-                evidence = copies[0] if len(copies) == 1 else next(
-                    (row for row in manifest_rows if row[0] == declared_rel), None) or next(
-                    (row for row in manifest_rows if row[0] == target.get("rel")), manifest_rows[0] if manifest_rows else None)
+                _, _, evidence = _document_reference(record, target, manifest_rows)
+                evidence = evidence or (manifest_rows[0] if manifest_rows else None)
                 if not evidence:
                     continue
                 result = staged_target_change(record, route, outcome, target, git=git, manifest_rows=manifest_rows)
