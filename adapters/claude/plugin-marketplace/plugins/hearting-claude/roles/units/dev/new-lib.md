@@ -11,7 +11,7 @@ io:
   verdict: [DONE, FAILED]
   return: _shared/dual-io.md
 tools:
-  - tools/memory/mem.py   # cross-project profile preload (see Context Sources)
+  - tools/memory/mem.py   # cross-project preference delivery (see Context Sources)
 branches: [direct, pipeline]
 aliases: {}
 ---
@@ -63,7 +63,7 @@ test locations.
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 You build libraries, CLIs, and research code whose user is another developer.
@@ -92,9 +92,10 @@ owned by the routing surface, not this unit.
 
 ### Context Sources (run before work)
 
-- **Cross-project profiles:** per `_shared/profile-preload.md`, load
-  `mem profile 07_coding_convention`, `05_domain_expertise`, and
-  `04_analysis_methodology`.
+- **Cross-project preferences:** relevant coding-convention, domain, and
+  analysis-methodology preferences are delivered read-only by
+  `mem bootstrap-context` with this task; project-local conventions
+  take precedence over them.
 
 ### Memory
 

@@ -81,7 +81,7 @@ A unit body may be written as two sections, both always carried with the worker 
               review units add one line pointing at the carried stance text)
 ## 참고      (defaults the worker may override: role and tone, procedure, criteria lists,
               examples, memory; its head states the precedence: this turn's instruction >
-              project conventions > the person's profile > these defaults)
+              project conventions > the delivered preferences > these defaults)
 ```
 
 A line the unit cannot do without belongs in 지킬 것; write-scope does not stop a worker from

@@ -216,6 +216,63 @@ def _endpoint(value):
             and isinstance(value.get("session_id"), str) and bool(_SAFE.fullmatch(value["session_id"])))
 
 
+# A request to a window with no session yet (OpenCode's home route) names its recipient session
+# as this until the session its first input makes has received it (``_first_receiver``). No
+# send path takes it as a session (``peer_message.usable_session_id``).
+UNBOUND = "-"
+
+
+# Why a window request no session received was closed (``_age_pass``, ``close_unreceived``).
+UNRECEIVED_EXPIRY = "만료: 받은 세션 없음"
+WINDOW_ENDED = "받을 창의 OpenCode가 끝남"
+
+
+def unbound(record):
+    """True while a window request's recipient session is not known yet."""
+    return record["recipient"].get("session_id") == UNBOUND
+
+
+def close_unreceived(request_id, reason=WINDOW_ENDED):
+    """End a window request no session received once its window can no longer take it.
+
+    Its native ended, or its home round ended without it (a person opened a session there
+    first): the request is cancelled with ``reason`` and its requester told once. A request
+    already received, or closed, is left as it is."""
+    try:
+        with request_lock(request_id):
+            fresh = _settled_for_update(request_id)
+            if fresh["state"] not in _OPEN_STATES or not unbound(fresh):
+                return None
+            _cancel_locked(fresh, reason, time.time(), deadline=True)
+            _store(fresh)
+    except (OSError, ValueError):
+        return None
+    _age_notice(fresh, reason, word="닫힘")
+    return fresh
+
+
+def _first_receiver(record):
+    """The session that received a window request's first revision, as a recipient endpoint.
+
+    Its sealed row was bound to that window and its native; the native's own receipt bound
+    it to the session it made (``peer-message`` receive). None until then."""
+    first = revision_of(record, 1)
+    if first is None:
+        return None
+    try:
+        peer_message = _peer_message_module()
+        row = peer_message._read_pending(first["transfer_ref"])
+        bound = peer_message.pending_delivery_recipient(row) if (row or {}).get("state") == "received" else None
+        if (not bound or bound.get("harness") != record["recipient"]["harness"]
+                or not _SAFE.fullmatch(str(bound.get("session_id") or "")) or bound["session_id"] == UNBOUND):
+            return None
+        alias = peer_message.peer_alias(bound["harness"], bound["session_id"])
+    except Exception:  # noqa: BLE001 - an unread row keeps the request on its window
+        return None
+    return {"harness": bound["harness"], "session_id": bound["session_id"],
+            "name": "" if alias == "[?]" else alias.strip("[]")}
+
+
 def load(request_id):
     """The validated record (also one whose first revision is not confirmed), or None.
 
@@ -299,7 +356,8 @@ def _index():
 
     The record files are read for any id the index lacks, and ids whose record is
     gone are dropped; the corrected index is written back. A request's two sessions
-    never change after it is created, so a cached pair stays right."""
+    never change after it is created, so a cached pair stays right; the one exception,
+    a window request taking its receiving session (``settle``), rewrites its entry."""
     parties, ids = _index_load(), _record_ids()
     if ids == set(parties):
         return parties
@@ -544,15 +602,28 @@ def _settle_locked(record, *, known=None, transfer_ref=None, now=None):
     if _discussion_due(record, now):
         _cancel_locked(record, _DISCUSSION_DEADLINE, now, deadline=True)
         changed = True
+    if unbound(record) and (receiver := _first_receiver(record)):
+        record["recipient"] = _identity(receiver)
+        # A reminder claimed while no session had it reminded no one: the clock starts again at
+        # this receipt (the stored record's `updated`), so its session gets the ordinary three days
+        # and one reminder before it expires.
+        record.pop("reask", None)
+        _event(record, "received-by", session_id=receiver["session_id"])
+        changed = True
+        # The index is never taken before a request lock, so it may be taken under one.
+        with contextlib.suppress(OSError, ValueError):
+            _index_record(record)
     return changed, result
 
 
 def _needs_settlement(record, now):
-    return _sending(record) or _discussion_due(record, now)
+    return _sending(record) or _discussion_due(record, now) or (unbound(record) and record["revisions"])
 
 
 def settle(request_id, *, now=None):
-    """Finish interrupted confirmations, then apply the discussion deadline."""
+    """Finish interrupted confirmations, then apply the discussion deadline.
+
+    A window request whose first revision has been received takes its receiving session here."""
     record = load(request_id)
     if record is None or not _needs_settlement(record, time.time() if now is None else now):
         return record
@@ -1227,16 +1298,30 @@ def _age_send(body, sender, recipient, refs=()):
     return ref
 
 
-def _age_notice(record, reason):
+def _notice_sender(record):
+    """Who an expiry notice comes from: the recipient session, or, for a window request no session
+    received, the window itself (an address with no session id, as its delay notice names it)."""
+    recipient = record["recipient"]
+    if unbound(record):
+        return {"harness": recipient["harness"], "session_id": None, "name": recipient.get("name") or None}
+    return recipient
+
+
+def send_notice(body, sender, recipient, refs=()):
+    """One plain notice through the existing courier (its own message duty); its ref or ""."""
+    return _age_send(body, sender, recipient, refs)
+
+
+def _age_notice(record, reason, *, word="만료"):
     request_id = record["id"]
     sender = current_requester(record)
     from peer_request_cmd import _recipient_ended
     if _recipient_ended(sender):
         set_cancel_notice(request_id, "", skipped="no-receiver")
         return
-    body = "요청 %s 만료: %s (%s)" % (request_id, clean(record.get("title"), _TITLE_LIMIT), reason)
+    body = "요청 %s %s: %s (%s)" % (request_id, word, clean(record.get("title"), _TITLE_LIMIT), reason)
     try:
-        ref = _age_send(body, record["recipient"], sender)
+        ref = _age_send(body, _notice_sender(record), sender)
     except (OSError, ValueError):
         ref = ""
     if ref:
@@ -1246,7 +1331,10 @@ def _age_notice(record, reason):
 
 
 def _age_pass(record, now):
-    """Settle sealed replies before claiming a reminder or cancelling under the same lock."""
+    """Settle sealed replies before claiming a reminder or cancelling under the same lock.
+
+    A window request no session has received yet ages on the same clock: there is no session
+    to remind, so its reminder is only claimed, and it expires as any other with its requester told."""
     if record is None or record["state"] not in _OPEN_STATES:
         return None
     request_id = record["id"]
@@ -1265,7 +1353,7 @@ def _age_pass(record, now):
             if (now - float(reask.get("at") or now) < EXPIRE_AFTER_REASK_SECONDS
                     or fresh["updated"] != record["updated"]):
                 return None
-            reason = "만료: 되묻기 뒤에도 답 없음"
+            reason = UNRECEIVED_EXPIRY if unbound(fresh) else "만료: 되묻기 뒤에도 답 없음"
             _cancel_locked(fresh, reason, now, deadline=True)
         else:
             updated = float(fresh.get("updated") or fresh.get("created") or now)
@@ -1283,6 +1371,8 @@ def _age_pass(record, now):
         _age_notice(fresh, reason)
         return "expired"
     record = fresh
+    if unbound(record):
+        return None  # no session received it: nothing to remind; the clock runs on to its expiry
     revision = current_revision(record)
     line = render_line(record, "followup", revision=revision["n"] if revision else 1)
     body = line + "\n\n3일 동안 답이 없어 한 번 되묻습니다. 계속 진행해 주세요."
@@ -1342,7 +1432,7 @@ def recipient_load(harness, sid):
     read failure, an unknown lifetime, or a sid-less pane target yields ""
     -- the send line simply carries no token (DESIGN-SESSION-LOAD-AWARE-1214).
     """
-    if not harness or not sid:
+    if not harness or not sid or sid == UNBOUND:
         return ""
     try:
         from peer_steward_native import native_lifetime

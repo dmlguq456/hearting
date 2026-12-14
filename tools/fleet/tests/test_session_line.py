@@ -515,10 +515,13 @@ class CommonSessionLineTest(unittest.TestCase):
         # the headline (else the snippet's start); a row without a text is left out.
         recent = [{**row, "type": "user-correction"}, {**row, "ts": "2026-11-12T08:00:00", "type": "completion", "headline": ""},
                   {**row, "type": "decision"}]
+        # 12-14: each item also carries its save time (epoch) for the records tab's new-memory dot.
+        at10, at8 = (datetime.datetime(2026, 11, 12, 10, 0, 0).timestamp(),
+                     datetime.datetime(2026, 11, 12, 8, 0, 0).timestamp())
         self.assertEqual(session_panel.session_memory_items({"memory_recent": recent}, now),
-                         [{"kind": "correction", "age": "3m", "text": "route rows read who first", "tier": "", "scope": "", "body": "body line", "group": "guide"},
-                          {"kind": "done", "age": "2h 3m", "text": "body line", "tier": "", "scope": "", "body": "", "group": ""},
-                          {"kind": "decision", "age": "3m", "text": "route rows read who first", "tier": "", "scope": "", "body": "body line", "group": "guide"}])
+                         [{"kind": "correction", "age": "3m", "text": "route rows read who first", "tier": "", "scope": "", "body": "body line", "group": "guide", "at": at10},
+                          {"kind": "done", "age": "2h 3m", "text": "body line", "tier": "", "scope": "", "body": "", "group": "", "at": at8},
+                          {"kind": "decision", "age": "3m", "text": "route rows read who first", "tier": "", "scope": "", "body": "body line", "group": "guide", "at": at10}])
         self.assertEqual(len(session_panel.session_memory_items({"memory_recent": recent * 3}, now)), 5)   # (11-18: three; 12-02: the newest five)
         # 11-20 (the MEM popup): the record's body is the snippet the journal keeps, 600 characters at most and one line of printable text;
         # nothing where it is the headline itself, a `superseded_by=` pointer or empty.

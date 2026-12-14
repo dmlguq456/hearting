@@ -415,6 +415,44 @@ def _normalize_capsule_list(value, *, limit=24, item_chars=160):
     return out
 
 
+# ``repo:<project key>`` names one repository for a work-style record. The key is written as a short
+# lowercase digest so it survives every install's topic normalization (160 characters, case-folded
+# de-duplication) and exchange unchanged; the record keeps its other labels as given.
+REPO_TOPIC_PREFIX = "repo:sha256:"
+_REPO_DIGEST_RE = re.compile(r"repo:sha256:[0-9a-f]{24}", re.ASCII | re.IGNORECASE)
+
+
+def repo_topic(project_key):
+    """The stored ``repo:`` topic for one project key (the key ``project_key`` returns)."""
+    return REPO_TOPIC_PREFIX + hashlib.sha256(str(project_key).encode("utf-8")).hexdigest()[:24]
+
+
+def canonical_repo_topics(topics):
+    """Topics as a local write stores them: each ``repo:<project key>`` becomes its digest form.
+
+    Applied where a caller hands topics to a local write, never in the shared normalization a
+    received record goes through, so every install folds the same value."""
+    if topics is None:
+        return None
+    if isinstance(topics, str):   # the same forms the shared normalization accepts
+        try:
+            decoded = json.loads(topics)
+            topics = decoded if isinstance(decoded, list) else [topics]
+        except (json.JSONDecodeError, TypeError):
+            topics = [topics]
+    if not isinstance(topics, (list, tuple)):
+        return topics
+    out = []
+    for item in topics:
+        if isinstance(item, str):
+            kind, sep, rest = item.strip().partition(":")
+            if sep and kind.strip().casefold() == "repo" and rest.strip():
+                value = "repo:" + rest.strip()
+                item = value.lower() if _REPO_DIGEST_RE.fullmatch(value) else repo_topic(rest.strip())
+        out.append(item)
+    return out
+
+
 _ENTITY_PATTERNS = (
     re.compile(r"`([^`\n]{2,80})`"),                                  # backtick identifiers
     re.compile(r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]{1,8})"),  # file paths
@@ -1011,6 +1049,12 @@ def _candidate_body_enabled():
         "1", "on", "true", "yes")
 
 
+def _embedding_enabled():
+    """Local-embedding recall neighbors are opt-in (MEM_EMBEDDING_RECALL=1)."""
+    return os.environ.get("MEM_EMBEDDING_RECALL", "").strip().lower() in (
+        "1", "on", "true", "yes")
+
+
 def _candidate_body_text(body):
     return re.sub(r"[\x00-\x1f\x7f\s]+", " ", body or "").strip()[:CANDIDATE_BODY_MAX_CHARS]
 
@@ -1155,57 +1199,6 @@ def _opencode_items(payload):
     for key in ("messages", "events", "transcript", "items", "entries", "parts", "data"):
         if key in payload:
             yield from _opencode_items(payload[key])
-
-
-# ---------- shared aspect extraction for export_profile and inject ----------
-def _derive_aspect(meta, body):
-    """Extract an aspect name from source, body marker, or record ID."""
-    src = meta.get("source") or ""
-    if src.startswith("user-profile:"):
-        stem = src[len("user-profile:"):]
-        if stem:
-            return stem
-    # Body aspect marker.
-    for line in body.splitlines():
-        if line.startswith("aspect:"):
-            val = line.split(":", 1)[1].strip()
-            if val:
-                return val
-    return None  # Unresolvable.
-
-
-# ---------- profile (read-only) ----------
-def _profile_store_state(db):
-    """``(inode, size, mtime_ns)`` of the main file, or ``None`` once a ``-wal`` exists."""
-    if Path(f"{db}-wal").exists():
-        return None
-    info = db.stat()
-    return (info.st_ino, info.st_size, info.st_mtime_ns)
-
-
-MANUAL_MEMO_HEADING = "## 사용자 수동 메모"
-
-
-def _append_manual_memo(body, text):
-    """Append one item under the exact `## 사용자 수동 메모` block.
-
-    The heading is created at the end when absent. The rest of the body is
-    byte-identical, so this is the only safe partial write to a profile.
-    """
-    item = text.strip()
-    lines = body.splitlines()
-    try:
-        head = next(i for i, line in enumerate(lines) if line.strip() == MANUAL_MEMO_HEADING)
-    except StopIteration:
-        head = None
-    if head is None:
-        base = body.rstrip("\n")
-        return f"{base}\n\n{MANUAL_MEMO_HEADING}\n- {item}\n" if base else f"{MANUAL_MEMO_HEADING}\n- {item}\n"
-    insert = head + 1
-    while insert < len(lines) and not lines[insert].strip().startswith("## "):
-        insert += 1
-    lines.insert(insert, f"- {item}")
-    return "\n".join(lines) + "\n"
 
 
 def _graveyard_prepare(con, rid, action="prune", canonical=None):

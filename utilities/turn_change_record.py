@@ -62,13 +62,21 @@ MAX_ROUNDS = 10
 # after the session's last state change before a turn end in the same folder writes it.
 ORPHAN_AFTER = 120.0
 GIT_TIMEOUT = 30
+# A work tree whose `git status --untracked-files=all` outlasted GIT_TIMEOUT (a large untracked
+# folder) is snapshotted with `--untracked-files=normal` for an hour after the first time out, so
+# one passing load does not hold it there, and for a day once the next measure confirms it.
+SLOW_UNTRACKED_FIRST = 3600
+SLOW_UNTRACKED_RECHECK = 86400
+# The `normal` listing right after a timed-out `-uall` gets this much, so one snapshot never
+# waits twice the git limit; a snapshot that goes to `normal` directly keeps GIT_TIMEOUT.
+UNTRACKED_FALLBACK_TIMEOUT = 5
 COMPOSE_TIMEOUT = 600
 FINISH_TIMEOUT = 300
 CHECKPOINT_TIMEOUT = 120
 CLOCK_SLACK = 2.0
 APPENDED = "auto-record-turns.md"
 # The open turn's start snapshot kept at the next start for its late end step.
-PRIOR_KEYS = ("turn_started_at", "turn_started_iso", "top", "root", "head", "entries", "native_anchor", "entries_total", "source_total", "entries_truncated", "tail_digest")
+PRIOR_KEYS = ("turn_started_at", "turn_started_iso", "top", "root", "head", "entries", "native_anchor", "entries_total", "source_total", "entries_truncated", "tail_digest", "untracked_folded", "untracked")
 GATE_VALUE = (f"{MARK}: changes observed at turn end and recorded after the fact; "
               "this gate was not assessed")
 # Byte code Python writes beside sources; untracked, it is never a reason for a record.
@@ -247,7 +255,8 @@ def _bound_pending(state):
             f"- first: {_iso(first.get('began'))}; last end: {_iso(last.get('ended'))}\n" + refs + "\n")
     generation = hashlib.sha256(json.dumps([first.get("began"), count, last.get("ended")]).encode()).hexdigest()[:16]
     marker = {**first, "id": "unknown-" + generation, "ended": last.get("ended"),
-              "turn_count": count, "source": [], "fresh": [], "source_count": None, "source_known": 0,
+              "turn_count": count, "source": [], "fresh": [], "written": [], "written_unnamed": 0,
+              "source_count": None, "source_known": 0,
               "tail_unknown": True, "dirty_before": None, "dirty_after": None,
               "observations": note, "section": note, "supplement": True,
               "completed_observation": True, "coverage_aggregate": True}
@@ -256,14 +265,23 @@ def _bound_pending(state):
 
 
 def _change_meta(before, after, source):
-    tail_unknown = bool(before.get('entries_truncated') or after.get('entries_truncated')) and \
-        before.get('tail_digest') != after.get('tail_digest')
+    truncated = bool(before.get('entries_truncated') or after.get('entries_truncated'))
+    same = _listing(before) == _listing(after)
+    # Tails of two different listings never compare; only the same listing's tails do.
+    tail_unknown = same and truncated and before.get('tail_digest') != after.get('tail_digest')
+    folded = _folded(before, after)
+    if (folded or truncated and not same) and (source or _compared(before, after)[1]):
+        # Files inside a folder `git status` showed whole, or in a tail the other listing
+        # cannot match, were never listed: the count stays unknown.
+        tail_unknown = True
     count = len(source)
     if tail_unknown:
         count = None
-        if before.get('head') == after.get('head') and before.get('source_total') == 0:
+        # A whole folder is one status line, so status line totals count files only unfolded.
+        same_head = before.get('head') == after.get('head') and not folded and same
+        if same_head and before.get('source_total') == 0:
             count = after.get('source_total')
-        elif before.get('head') == after.get('head') and after.get('source_total') == 0:
+        elif same_head and after.get('source_total') == 0:
             count = before.get('source_total')
     return {'source_count': count, 'source_known': len(source), 'tail_unknown': tail_unknown,
             'dirty_before': before.get('source_total', len(before.get('entries') or {})),
@@ -340,24 +358,75 @@ def _locked(lock: Path, wait: float):
 # ------------------------------------------------------------------------- git
 
 
-def _git(top: Path, args, env, *, text=True):
+def _git(top: Path, args, env, *, text=True, timeout=None):
     return subprocess.run(["git", "-C", str(top), *args], capture_output=True, text=text,
-                          timeout=GIT_TIMEOUT, check=False,
+                          timeout=GIT_TIMEOUT if timeout is None else timeout, check=False,
                           env={**env, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"})
 
 
-def snapshot(top: Path, env):
+def _status(top: Path, env, untracked: str, timeout=None):
+    return _git(top, ["status", "--porcelain=v1", "-z", f"--untracked-files={untracked}", "--no-renames",
+                      "--ignore-submodules=dirty"], env, text=False, timeout=timeout)
+
+
+def _slow_marker(env, top: Path) -> Path:
+    """One empty file per work tree whose ``-uall`` listing outlasted GIT_TIMEOUT; its age
+    says when it was measured, and every session in that work tree reads it."""
+    return _slow_dir(env) / hashlib.sha256(str(top).encode("utf-8")).hexdigest()[:12]
+
+
+def _slow_dir(env) -> Path:
+    return state_dir(env) / "slow-untracked"
+
+
+def snapshot(top: Path, env, untracked=None):
     """``{"head", "entries"}`` of work tree ``top``; dirty path counts never classify scope.
-    None when git cannot answer."""
+    None when git cannot answer.
+
+    Untracked files are listed one by one (``-uall``). When that outlasts GIT_TIMEOUT or
+    fails, ``--untracked-files=normal`` answers instead, showing each wholly untracked folder
+    as one ``dir/`` entry; ``untracked`` names the listing and ``untracked_folded`` counts
+    those folders, so no comparison reads a file list into them. ``untracked="normal"``
+    keeps a turn's end in its start's listing. A timed-out work tree is remembered as slow
+    (SLOW_UNTRACKED_FIRST, then SLOW_UNTRACKED_RECHECK once confirmed), so its later turns
+    do not wait for the limit again."""
+    marker = _slow_marker(env, top)
+    try:
+        seen = marker.stat()
+        slow = time.time() - seen.st_mtime < (SLOW_UNTRACKED_RECHECK if seen.st_size else SLOW_UNTRACKED_FIRST)
+    except OSError:
+        seen, slow = None, False
     try:
         head = _git(top, ["rev-parse", "--verify", "-q", "HEAD"], env)
-        status = _git(top, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
-                            "--ignore-submodules=dirty"], env, text=False)
     except (OSError, subprocess.SubprocessError):
         return None
-    if status.returncode != 0:
-        return None
-    entries, total, used = {}, 0, 0
+    status, limit = None, None
+    if untracked != "normal" and not slow:
+        try:
+            status = _status(top, env, "all")
+        except subprocess.TimeoutExpired:
+            limit = min(UNTRACKED_FALLBACK_TIMEOUT, GIT_TIMEOUT)
+            with contextlib.suppress(OSError):
+                marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                # A second time out (the marker outlived its first hour) confirms it for a day.
+                marker.write_bytes(b"confirmed\n" if seen is not None else b"")
+        except (OSError, subprocess.SubprocessError):
+            return None
+        else:
+            if status.returncode == 0:
+                with contextlib.suppress(OSError):
+                    marker.unlink()
+            else:
+                status = None
+    untracked = "all" if status is not None else "normal"
+    if status is None:
+        try:
+            status = _status(top, env, untracked, limit)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if status.returncode != 0:
+            return None
+    entries, total, used, folded = {}, 0, 0, 0
     tail = hashlib.sha256()
     root = gate.folder_root(top, env)
     for record in status.stdout.split(b"\0"):
@@ -370,6 +439,8 @@ def snapshot(top: Path, env):
         path = Path(os.path.realpath(top / relative))
         if _noise(relative, code) or gate._excluded(path, env, git_project=True) or gate._artifact_path(path, top, root):
             continue
+        if untracked == "normal" and code == "??" and relative.endswith("/"):
+            folded += 1
         try:
             meta = os.lstat(top / relative)
             entry = [code, meta.st_size, meta.st_mtime_ns]
@@ -384,7 +455,90 @@ def snapshot(top: Path, env):
             tail.update(raw)
     return {"head": head.stdout.strip() if head.returncode == 0 else "", "entries": entries,
             "entries_total": total, "source_total": total, "entries_truncated": total-len(entries),
-            "tail_digest": tail.hexdigest()}
+            "tail_digest": tail.hexdigest(), "untracked_folded": folded, "untracked": untracked}
+
+
+def _folded(before, after) -> bool:
+    return bool(before.get("untracked_folded") or after.get("untracked_folded"))
+
+
+def _listing(snap) -> str:
+    """``all`` or ``normal``; a state written before the key existed says it by its folds."""
+    mode = snap.get("untracked")
+    return mode if mode in ("all", "normal") else "normal" if snap.get("untracked_folded") else "all"
+
+
+def _is_untracked(entry) -> bool:
+    return isinstance(entry, list) and bool(entry) and entry[0] == "??"
+
+
+def _compared(before, after):
+    """``(paths, dropped)``: the entries that differ between two snapshots.
+
+    Both listed the same way: they compare entry by entry. When both showed wholly untracked
+    folders whole, an untracked path inside such a folder, or such a folder that the other
+    lists file by file, cannot be compared: it is left out and ``dropped`` says so.
+    One listed file by file and the other folder by folder (``-uall`` timed out at one end):
+    the listed files fold into the other's folders, which then compare by presence only, and
+    a path that a truncated side may keep in its unlisted tail is unknown, not added or
+    removed; neither is a change of its own."""
+    prev, cur = before.get("entries") or {}, after.get("entries") or {}
+    if _listing(before) != _listing(after):
+        return _compared_folding(before, after), False
+    paths = {path for path in set(prev) | set(cur) if prev.get(path) != cur.get(path)}
+    if not _folded(before, after):
+        return paths, False
+
+    def untracked(path):  # on every side that lists it; tracked paths always compare
+        return all(_is_untracked(side[path]) for side in (prev, cur) if path in side)
+
+    folders = {path for path in set(prev) | set(cur) if path.endswith("/") and untracked(path)}
+    listed = {path for path in set(prev) | set(cur) if not path.endswith("/") and untracked(path)}
+    kept = set()
+    for path in paths:
+        if untracked(path):
+            parts = path.rstrip("/").split("/")
+            inside = any("/".join(parts[:depth]) + "/" in folders for depth in range(1, len(parts)))
+            if inside or (path in folders and (path in prev) != (path in cur)
+                          and any(other.startswith(path) for other in listed)):
+                continue
+        kept.add(path)
+    return kept, kept != paths
+
+
+def _compared_folding(before, after):
+    full, whole = (before, after) if _listing(before) == "all" else (after, before)
+    folders = {path for path, entry in (whole.get("entries") or {}).items()
+               if path.endswith("/") and _is_untracked(entry)}
+
+    def view(snap):
+        seen = {}
+        for path, entry in (snap.get("entries") or {}).items():
+            if _is_untracked(entry):
+                parts = path.rstrip("/").split("/")
+                holder = next((folder for folder in ("/".join(parts[:depth]) + "/" for depth in range(1, len(parts) + 1))
+                               if folder in folders), None)
+                if holder:  # present, nothing more: one side never listed inside it
+                    seen[holder] = "present"
+                    continue
+            seen[path] = entry
+        return seen
+
+    full_view, whole_view = view(full), view(whole)
+    paths = set()
+    for path in set(full_view) | set(whole_view):
+        one, other = full_view.get(path), whole_view.get(path)
+        if one == other:
+            continue
+        if path in folders:
+            continue  # a folder only one listing shows whole: unknown
+        # Git lists tracked changes before untracked files, so a truncated listing keeps those
+        # and drops untracked ones: an untracked path missing there may sit in its tail.
+        if (_is_untracked(one) or _is_untracked(other)) and (
+                one is None and full.get("entries_truncated") or other is None and whole.get("entries_truncated")):
+            continue
+        paths.add(path)
+    return paths
 
 
 def _turn_commits(top: Path, before: str, after: str, began: float, env):
@@ -420,7 +574,7 @@ def changes(before: dict, after: dict, top: Path, root: str, began: float, env):
     """``(source_paths, commits)``: what the turn changed, without artifact, runtime or
     generated paths."""
     prev, cur = before.get("entries") or {}, after.get("entries") or {}
-    paths = {path for path in set(prev) | set(cur) if prev.get(path) != cur.get(path)}
+    paths = _compared(before, after)[0]
     commits, committed = _turn_commits(top, before.get("head", ""), after.get("head", ""), began, env)
     paths |= committed
     kept = []
@@ -524,7 +678,7 @@ def record_header(harness: str, sid: str, top: Path) -> str:
 
 
 def turn_section(harness, sid, top: Path, source, commits, before, after, began, ended,
-                 overlap, env, meta=None) -> str:
+                 overlap, env, meta=None, written=(), unnamed=0) -> str:
     meta = _change_meta(before, after, source) if meta is None else meta
     prev, cur = before.get("entries") or {}, after.get("entries") or {}
     listed = _sample_paths(source)
@@ -539,6 +693,10 @@ def turn_section(harness, sid, top: Path, source, commits, before, after, began,
              f"- dirty source paths: before {meta['dirty_before']}, after {meta['dirty_after']}",
              f"- HEAD references: before {before.get('head') or 'unknown'}, after {after.get('head') or 'unknown'}",
              f"- path coverage: listed {len(listed)}; truncated snapshot tail {meta['tail_unknown']}"]
+    folded = max(int(before.get("untracked_folded") or 0), int(after.get("untracked_folded") or 0))
+    if folded:
+        lines.append(f"- untracked folders shown whole: {folded} (`git status -uall` did not answer in time; "
+                     "files inside them are not listed)")
     if overlap:
         lines.append("- concurrent sessions in this work tree: " + ", ".join(overlap)
                      + " (some of these changes may be theirs)")
@@ -563,18 +721,63 @@ def turn_section(harness, sid, top: Path, source, commits, before, after, began,
     new_files = [path for path in listed if (cur.get(path) or [""])[0] == "??"]
     if new_files:
         lines += ["### New untracked files", "", "```"]
-        lines += [f"{max((cur.get(path) or ['', 0])[1], 0):>9} bytes  {path}" for path in new_files]
+        lines += [f"{'(folder)':>15}  {path}" if path.endswith("/") else
+                  f"{max((cur.get(path) or ['', 0])[1], 0):>9} bytes  {path}" for path in new_files]
         lines += ["```", ""]
     if commits:
         lines += ["### Commits made during the turn", "", "```"]
         lines += [f"{commit[:12]}  {subject}" for commit, subject in commits]
         lines += ["```", ""]
+    if written or unnamed:
+        shown = _sample_paths(written)
+        lines += ["### Files written outside the Git snapshot", "",
+                  "Named by this turn's native file-write tool calls (artifact root or outside the work tree). "
+                  "Their contents were not compared; files written by shell commands are not seen.", "",
+                  "```", *shown]
+        if len(written) > len(shown):
+            lines.append(f"… {len(written) - len(shown)} paths omitted")
+        lines += ["```", ""]
+        if unnamed:
+            lines += [f"- write calls naming no readable path: {unnamed}", ""]
     return _bounded("\n".join(lines), EVIDENCE_LIMIT // 2)
 
 
-def observation_section(harness, sid, before, payload=None, until=None):
+def native_facts(harness, sid, before, payload=None, until=None):
+    """The bounded native facts of the turn that ``before`` started (its own anchor)."""
     from tidy_transcripts import turn_observations
-    facts = turn_observations(harness, sid, before.get("native_anchor") or {}, payload, until=until)
+    return turn_observations(harness, sid, before.get("native_anchor") or {}, payload, until=until)
+
+
+def outside_writes(facts, top: Path, root: str, base: str, env):
+    """``(paths, unnamed)``: the files this turn's native file-write tool calls named that the
+    Git snapshot cannot see, in the artifact root or outside work tree ``top`` (relative
+    paths from ``base``), and how many such calls named no path. A call known to have failed
+    does not count; the temporary folder and harness homes stay out as everywhere else in the
+    record, and so do ``/dev/shm`` and a harness home moved by ``CLAUDE_CONFIG_DIR`` or
+    ``CODEX_HOME``; files written by shell commands are not seen."""
+    paths, unnamed = [], 0
+    homes = [Path(os.path.realpath(value)) for value in ("/dev/shm", env.get("CLAUDE_CONFIG_DIR"), env.get("CODEX_HOME"))
+             if value]
+    for item in (facts or {}).get("writes") or []:
+        if item.get("state") == "failed":
+            continue
+        targets = item.get("targets") or []
+        unnamed += not targets
+        for raw in targets:
+            path = Path(os.path.realpath(os.path.join(base, os.path.expanduser(raw))))
+            inside = path == top or top in path.parents
+            if inside and not gate._artifact_path(path, top, root):
+                continue  # a work tree file: the Git snapshot compares it
+            if gate._excluded(path, env, git_project=inside) or any(path == home or home in path.parents
+                                                                    for home in homes):
+                continue
+            if str(path) not in paths:
+                paths.append(str(path))
+    return paths, unnamed
+
+
+def observation_section(harness, sid, before, payload=None, until=None, facts=None):
+    facts = native_facts(harness, sid, before, payload, until) if facts is None else facts
     lines = ["### Observed checks and final reply", "",
              "Record saved is not a test or task PASS. Exit codes are command facts only.",
              f"- native boundary: {facts['terminal']}; turn id: {facts.get('turn_id') or 'unknown'}",
@@ -696,6 +899,27 @@ def settle(route_file: str, work: Path, env) -> dict:
             "detail": (closed.stderr or closed.stdout or (finished.stderr if finished else "")).strip()[-300:]}
 
 
+def session_campaign(harness: str, sid: str, root: str, env):
+    """The campaign key of this session's latest own route in artifact root ``root`` (its
+    route-chain ledger, without the record's own ``automatic`` lines) while that campaign is
+    active there; None otherwise, and the record stays unassigned. Nothing is created or reopened."""
+    try:
+        chain = gate._route_chain()
+        lines = [line for harness_id, sid_id in gate._identities(chain, harness, sid, env)
+                 for line in chain.read_tail(harness_id, sid_id)]
+        lines.sort(key=lambda line: line.get("ts") or 0)
+        latest = next((line for line in reversed(lines) if not line.get("automatic")
+                       and os.path.realpath(str(line.get("artifact_root") or "")) == os.path.realpath(root)), None)
+        key = (latest or {}).get("campaign_key")
+        if not isinstance(key, str) or not key or key == "_unassigned":
+            return None
+        import artifact_producer
+        rows = artifact_producer.list_campaign_summaries(Path(root), active_only=False, include_dispositions=False)
+        return key if artifact_producer.classify_campaign_key(rows, key)["mode"] == "join" else None
+    except Exception:  # noqa: BLE001 -- an unreadable ledger or campaign list keeps the record unassigned
+        return None
+
+
 def record(harness, sid, top: Path, root: str, items, env, remember=None) -> dict:
     """Compose the session's automatic direct route for this folder in place and close it,
     with the turns' sections as evidence. ``remember(route_file)`` is called as soon as the
@@ -703,10 +927,11 @@ def record(harness, sid, top: Path, root: str, items, env, remember=None) -> dic
     work = _work(env, harness, sid, root)
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     source = list(dict.fromkeys(path for item in items for path in item.get("source", [])))
+    named = source or list(dict.fromkeys(path for item in items for path in item.get("written", [])))
     from journal_finish import automatic_evidence
     (work / "evidence.md").write_text(automatic_evidence(harness, sid, items,
         _bounded(record_header(harness, sid, top) + _batch_evidence(items))), encoding="utf-8")
-    shown = ", ".join(source[:5]) + (", …" if len(source) > 5 else "")
+    shown = ", ".join(named[:5]) + (", …" if len(named) > 5 else "")
     (work / "summary.txt").write_text(
         f"Automatic record: turn change counts {[i.get('source_count', len(i['source'])) for i in items]} "
         f"({len(source)} sampled paths) during a {harness} turn without a route "
@@ -717,13 +942,14 @@ def record(harness, sid, top: Path, root: str, items, env, remember=None) -> dic
         "Done: the changed files and a diff summary are kept as this route's evidence.\n",
         encoding="utf-8")
     child_env = _child_env(env, harness, sid)
-    fresh = [path for item in items for path in item.get("fresh", [])] or source
+    fresh = [path for item in items for path in item.get("fresh", [])] or named
     slug = gate._slug_word("auto-" + (Path(fresh[0]).stem if fresh else "truncated-turn"))
     campaign = None
     if env.get("AGENT_ARTIFACT_CAMPAIGN_ID"):
         import artifact_producer
         campaign = artifact_producer.read_campaign(Path(root), env["AGENT_ARTIFACT_CAMPAIGN_ID"])
-    selection = ["--campaign-key", campaign["key"]] if campaign and campaign.get("key") != "_unassigned" else ["--unassigned"]
+    key = campaign.get("key") if campaign else session_campaign(harness, sid, root, env)
+    selection = ["--campaign-key", key] if key and key != "_unassigned" else ["--unassigned"]
     # Nobody names this automatic record's kind; it stays what compose used to default to.
     composed = _run(_route_command("compose", "--shape", "direct", "--capability", "autopilot-code",
                                    "--cwd", str(top), *selection,
@@ -1080,8 +1306,8 @@ def _retire_prior(state, harness, sid, env):
     usable = (before.get("entries") is not None and after.get("entries") is not None
               and not before.get("start_pending") and not after.get("start_pending")
               and before.get("top") == after.get("top") and before.get("root") == after.get("root"))
-    prev, cur = before.get("entries") or {}, (after.get("entries") or {}) if usable else {}
-    paths = sorted(path for path in set(prev) | set(cur) if prev.get(path) != cur.get(path)) if usable else []
+    prev = before.get("entries") or {}
+    paths = sorted(_compared(before, after)[0]) if usable else []
     meta = (_change_meta(before, after, paths) if usable else
             {"source_count": None, "source_known": 0, "tail_unknown": True,
              "dirty_before": before.get("source_total"), "dirty_after": None})
@@ -1170,6 +1396,7 @@ def turn_start(harness: str, sid: str, cwd: str, env, *, now=None, recorder=None
             return
         if not state:
             _prune(path.parent, now)
+            _prune(_slow_dir(env), now)
             _prune_markers(env)
         _retire_prior(state, harness, sid, env)
         if (state.get("turn_ended_at") is None and isinstance(state.get("turn_started_at"), (int, float))
@@ -1247,33 +1474,44 @@ def turn_end(harness: str, sid: str, cwd: str, env, *, now=None, recorder=None, 
     # can be drained by the next existing boundary too; never replay this call.
     _resume_ends(path, harness, sid, cwd, env, recorder, appender, before=now)
     observed = _read(path)
-    after, captured_root = None, ""
+    after, captured_root, observed_facts = None, "", None
     began, top = observed.get("turn_started_at"), observed.get("top")
     if (observed.get("turn_ended_at") is None and isinstance(began, (int, float))
             and began <= now and top and observed.get("entries") is not None and Path(top).is_dir()):
         mode, captured_root = _mode(harness, sid, Path(top), observed, env)
         if mode in ("record", "route-held") and captured_root == observed.get("root"):
-            after = snapshot(Path(top), env)
+            after = snapshot(Path(top), env, observed.get("untracked"))  # the start's listing
             if after is not None and after.get("entries") is None:
                 after = None
+            if after is not None and mode == "record":
+                observed_facts = native_facts(harness, sid, observed, payload)  # off-lock, like the snapshot
 
-    def queue(state, before, after, top, root, began, until=None, mode="record"):
-        """Queue the source changes between ``before`` and ``after`` as one turn."""
+    def queue(state, before, after, top, root, began, until=None, mode="record", facts=None):
+        """Queue the source changes between ``before`` and ``after`` as one turn. In record
+        mode, files its native write-tool calls named where the Git snapshot cannot see them
+        (artifact root, outside the work tree) queue it too, with its count unknown."""
         top_path = Path(top)
         source, commits = changes(before, after, top_path, root, began, env)
         result["state"] = "unchanged"
         meta = _change_meta(before, after, source)
+        written, unnamed = [], 0
+        if mode == "record":
+            facts = native_facts(harness, sid, before, payload, until) if facts is None else facts
+            written, unnamed = outside_writes(facts, top_path, root, before.get("capture_cwd") or top, env)
+            if written or unnamed:
+                meta.update(source_count=None, tail_unknown=True)
         if source or meta['tail_unknown']:
             overlap = concurrent_sessions(env, harness, sid, top, began, now)
             pending = state.setdefault("pending", [])
-            observations = observation_section(harness, sid, before, payload, until)
+            observations = observation_section(harness, sid, before, payload, until, facts=facts)
             item = {
                 "id": f"{began:.6f}", "root": root, "top": top, "began": began,
                 "at": before.get("turn_started_iso"), "ended": now,
                 **meta, "source": _sample_paths(source), "commits": commits, "observations": observations,
                 "fresh": _sample_paths(p for p in source if p not in (before.get("entries") or {})),
+                "written": _sample_paths(written), "written_unnamed": unnamed,
                 "section": _bounded(observations + "\n" + turn_section(harness, sid, top_path, source, commits,
-                    before, after, began, now, overlap, env, meta))}
+                    before, after, began, now, overlap, env, meta, written, unnamed))}
             if mode == "route-held":
                 item["supplement"] = True
             pending.append(item)
@@ -1321,7 +1559,7 @@ def turn_end(harness: str, sid: str, cwd: str, env, *, now=None, recorder=None, 
                 mode, root = _mode(harness, sid, Path(top), state, env)
                 result["root"] = root
                 if mode in ("record", "route-held") and root == prior["root"]:
-                    queue(state, prior, {key: state.get(key) for key in ("head", "entries", "entries_total", "source_total", "entries_truncated", "tail_digest")},
+                    queue(state, prior, {key: state.get(key) for key in ("head", "entries", "entries_total", "source_total", "entries_truncated", "tail_digest", "untracked_folded", "untracked")},
                           top, root, prior["turn_started_at"],
                           (state.get("native_anchor") or {}).get("cursor"), mode)
             return
@@ -1346,7 +1584,7 @@ def turn_end(harness: str, sid: str, cwd: str, env, *, now=None, recorder=None, 
                 has_start = state.get("entries") is not None and root == state.get("root")
                 result["state"] = "unreadable" if has_start else "no-start-snapshot"
                 if has_start and root == captured_root and after is not None:
-                    queue(state, state, after, top, root, began, mode=mode)
+                    queue(state, state, after, top, root, began, mode=mode, facts=observed_facts)
         state.pop("deferred_end", None)
         state.update(turn_ended_at=now, entries=None, head="")
 
@@ -1492,7 +1730,7 @@ def link_promotion(route, env=None, *, source_cwd=None):
                 and state.get("top") == str(_top(source_cwd or route.get("cwd", ""), env))):
             return None
         top = Path(state["top"])
-        after = snapshot(top, env)
+        after = snapshot(top, env, state.get("untracked"))
         if not after or after.get("entries") is None:
             return None
         now = time.time()

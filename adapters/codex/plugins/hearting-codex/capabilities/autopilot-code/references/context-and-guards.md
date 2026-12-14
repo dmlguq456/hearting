@@ -8,7 +8,7 @@ At invocation, inspect the current directory, artifact root, and spec. Read:
 
 | Source | Purpose | Priority |
 |---|---|---|
-| `mem profile 07_coding_convention` | Cross-project coding defaults | Second; fallback only |
+| Delivered coding-convention preferences (`bootstrap-context`) | Cross-project coding defaults | Second; fallback only |
 | `<artifact-root>/analysis_project/code/experiment_conventions.md` | Project-specific conventions | First; wins conflicts |
 | `<artifact-root>/spec/prd.md` | Product or system blueprint | Activates spec-mode logic |
 | `spec/design/05_handoff/handoff.md`, `design/02_tokens/tokens.md`, `design/design_state.yaml` | App tokens, components, and token version | First for UI implementation and design critique |

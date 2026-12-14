@@ -1668,12 +1668,14 @@ same-harness completions with distinct personas remain valid. Legacy
 `deep` retry, recorded as `frame_profile_degraded=top→deep`; no quota query.
 
 Owner launch requires both current markers and user approval, standard included.
-Missing legs or disagreement require a user decision. At `needs-question`
+Missing legs or disagreement require a user decision. At `needs-interview`
 depth-0 compares the two briefs and runs the receipt's `resume_command
 --interview <file>`, which raises `frame-review` with the §0.4 interview, even
 at zero questions; after the person answers, `resume_command --answers <file>`
 validates the answers, renders the intent, releases the gate, and starts the
-owner with `Intent: <absolute path>`.
+owner with `Intent: <absolute path>`. A recipe's frame pair has no runtime
+release; only a `framed` route with nothing to choose is released by the
+runtime itself, under the condition `core/WORKFLOW.md` §0.4 owns.
 
 `frame_interview.validate` checks schema, route and answer bindings, option and
 approval structure, actor provenance, question count, and finite JSON input
@@ -1795,6 +1797,11 @@ and records stay as they are and read as settled, the text is kept once (`alread
 another caller is refused. A stopped route takes no later request; a BLOCKED or FAIL route keeps its answer through
 the owner input path above. A route with review nodes keeps its review records and takes the new request as a new
 route. A shared Codex owner home drops session files no owner holds an hour after their last write.
+
+When a unit or owner resumes, Hearting compares preferences against the latest preserved delivery of each
+record in that session. A resumed input can show that nothing changed only if its dispatch facts reach the
+start of the previous result, request or recovery context. If the archive ends earlier, comparison stops
+there. Later confirmed deliveries still count, and the session continues even without a comparison.
 
 ### §5.11. Commit and Push Policy for `<agent-home>`
 
@@ -3668,8 +3675,18 @@ recipient SID and sealed ref; a new foreground PID/start of the same exact threa
 remains the same recipient. A known shell attachment that names another session
 for the thread's own process, or a shell attachment whose inner native process is
 proven on another session, is a changed identity and submits nothing. Peer
-delivery types into no window, so there is no sid-less first input: a window with
-no session yet is refused as `target-session-unresolved`.
+delivery types into no window that has a session. The one sid-less first input is an
+OpenCode window on its home route (seat `-`): a person's or supervisor's own `prompt` or
+plain `request` to it is sealed for that window and its native's birth; that native's host
+submits the earliest such row once through its `inject` (idle, empty composer); the native's
+own receipt binds it, and the window's rows sealed before that receipt, to the session it
+made. Another process in the window takes none of them, and a row is the first input only of
+the home round it was sealed in: once the person opens a session there first (typed or picked),
+or the window has moved on to a later home round, the row is closed unsent and its sender told
+once, with the window's current session address when there is one. A window request no session
+received expires on the ordinary request clock, or closes when its native ends, with its
+requester told; one received after its reminder was claimed starts that clock again. Any other window with no session yet is
+refused as `target-session-unresolved`.
 
 Sender-delay duties retain their logical body digest and match their minted
 transfer through its source digest and delay refs. Each runner checkpoint

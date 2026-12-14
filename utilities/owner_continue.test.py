@@ -43,6 +43,59 @@ def launch(**extra):
     return types.SimpleNamespace(**value)
 
 
+class OwnerMemoryResumeTest(unittest.TestCase):
+    def test_one_shot_field_owner_gets_only_eligible_previously_delivered_updates(self):
+        import worker_bootstrap as wb
+        sys.path.insert(0, str(HERE.parent / "tools" / "memory"))
+        import mem
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            worktree = root / "work"
+            worktree.mkdir()
+            logs = root / "logs"
+            logs.mkdir()
+            jobs = root / "jobs.log"
+            route = root / "route.json"
+            route.write_text(json.dumps({**ROUTE, "field": "docs", "nodes": [
+                {"id": "one-shot", "dispatch_depth": 1, "unit": "_kernel/owner"}]}))
+            store = root / "store"
+            with mock.patch.dict(os.environ, {"MEM_STORE": str(store)}), \
+                    mock.patch.object(mem, "STORE", store), mock.patch.object(mem, "DB", store / "memory.db"):
+                con = mem.get_con()
+                self.addCleanup(con.close)
+                project = mem.project_key(worktree)
+                con.executemany("INSERT INTO records(id,tier,scope,type,cwd_origin,body,headline,topics) "
+                                "VALUES(?,'durable','project','preference',?,'new',?,?)", [
+                    ("visible", project, "visible title", '["field:docs","unit:editorial/write"]'),
+                    ("unit-only", project, "private title", '["unit:editorial/write"]'),
+                    ("other-field", project, "other title", '["field:science","unit:editorial/write"]'),
+                ])
+                con.commit()
+                prompt = logs / f"fixture.{FIRST}.claude.prompt.txt"
+                lines = [wb._MEMORY_HEAD]
+                for rid in ("visible", "unit-only", "other-field"):
+                    lines += [f"## [preference] {rid} ({project}) · matched: field:docs", "  old"]
+                prompt.write_text("\n".join([*lines, wb._MEMORY_CLOSE + FIRST, "", "Assignment:", "Make a table.", ""]))
+                log = logs / f"fixture.{FIRST}.claude.jsonl"
+                meta = owner(unit="_kernel/owner", launch_started="1", log_file=str(log),
+                             attempt_schema_version="2", route_hash="h")
+                jobs.write_text(f"2026-12-01T00:00:00Z\tdone\t1\t{worktree}\tfixture\t"
+                                + ",".join(f"{k}={v}" for k, v in meta.items()) + "\n")
+                args = launch(continues_attempt_id=FIRST, worktree=worktree, route_file=route,
+                              route_id=ROUTE_ID, unit="_kernel/owner", attempt_id="att-" + "2" * 32,
+                              turn=2, continuation_text="Continue")
+                self.assertEqual(wb._work_style_labels(args), ("field:docs",))
+                plan = UC.SessionPlan("resumed", "", "session", "")
+                text = UC.owner_turn_prompt(args, plan, "metadata", "brief", "", jobs)
+                self.assertIn("- visible [이후 갱신] new", text.splitlines())
+                self.assertNotIn("unit-only", text)
+                self.assertNotIn("other-field", text)
+                args.automatic_retry_of = FIRST
+                text = UC.owner_turn_prompt(args, plan, "metadata", "brief", "retry", jobs)
+                self.assertIn("- visible [이후 갱신] new", text.splitlines())
+
+
 class OwnerSessionPlanTest(unittest.TestCase):
     """The same decision a unit turn uses, read from the owner it takes over from."""
 

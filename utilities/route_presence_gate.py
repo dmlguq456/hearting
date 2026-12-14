@@ -273,6 +273,14 @@ def _edit_targets(tool: str, args: dict, payload: dict) -> list[str]:
     return []
 
 
+def write_targets(tool: str, args):
+    """The paths one native file-write tool call names, as given (``[]`` when it names none);
+    None for any other tool. Shell commands are never read for paths."""
+    if not isinstance(tool, str) or not (tool in _EDIT_TOOLS or tool in _PATCH_TOOLS or "apply_patch" in tool):
+        return None
+    return [target for target in _edit_targets(tool, args if isinstance(args, dict) else {}, args) if target]
+
+
 # ----------------------------------------------------------------------- shell
 
 

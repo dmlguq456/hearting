@@ -20,7 +20,7 @@ fail() { echo "not ok - $*" >&2; exit 1; }
 #    create no store.
 mkdir -p "$TMP/fake-home"
 if hearting_test_derived_env env AGENT_HOME="$TMP/fake-home" XDG_DATA_HOME="$TMP/fake-data" \
-    python3 "$MEM" profile 01_paper_figure_style \
+    python3 "$MEM" topics \
     >"$TMP/out1" 2>"$TMP/err1"; then
   fail "derived empty store was accepted (guard missing)"
 fi

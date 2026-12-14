@@ -56,7 +56,7 @@ function model(o={}){
       paint:{glyph:t('⠏','g_spin'),harness:t('claude','hb_claude'),model_text:t('Opus 5.5','hb_claude'),effort:t('xhigh','dim'),ctx:t('52%','lvl_g'),gauge5:[t('━━━','lvl_g'),t('──'),t(' '),t('52%','lvl_g')]}}]:[],
     messages:o.messages===0?[]:MSG.slice(-(o.messages??7)),
     memory_items:o.mem===false?[]:[{kind:'decision',age:'10m',text:'접기 단추는 펼침 단추와 같은 자리',tier:'durable',scope:'project'},{kind:'lesson',age:'2h',text:'점멸은 1초 박자로',tier:'working',scope:'global'}],
-    tidy_notice:o.tidy||'',tidy_quiet:o.quiet===true,...(o.usage?{usage:['claude','codex'].map(harness=>({harness,parts:[t('7d ','dim'),t('61%','lvl_y')]}))}:{})};
+    tidy_notice:o.tidy||'',tidy_quiet:o.quiet===true,memory_new:o.memory_new||0,messages_new:o.messages_new||0,...(o.usage?{usage:['claude','codex'].map(harness=>({harness,parts:[t('7d ','dim'),t('61%','lvl_y')]}))}:{})};
 }
 // (11-28: each waiting question one row, `◑ 답 대기 · <its first line>`; no choices row.)
 const brief=()=>({count:1,answerable:true,label:'QUESTIONS',waits:[{word:'답 대기',answerable:true,open:'S4:t@r',line:[t('MESSAGES 몇 건까지 보일까요?','loc_repo')]}]});
@@ -375,6 +375,43 @@ assert(lines(fl)[0].includes('⚠ [정리] 압축 실패'),lines(fl)[0]);
         for note in ('pending', 'scrollback'):
             panel = project('', '', note)
             self.assertEqual((panel['tidy_quiet'], panel['tidy_notice']), (True, ui_text('session_shell.upgrade_' + note)))
+
+    def test_memory_new_counts_since_last_input(self):
+        # 12-14: the records tab's dot reads the same basis as messages_new —
+        # shown records saved after the person's last input; an unreadable
+        # save time never counts (no dot).
+        import session_shell as shell
+        display = {"human": {"at": 1000.0}}
+        items = [{"at": 999.0}, {"at": 1000.0}, {"at": 1001.0}, {"at": None}, {}, {"at": "soon"}]
+        self.assertEqual(shell.memory_since_input(items, display), 1)
+        self.assertEqual(shell.memory_since_input(items, {}), 3)
+        self.assertEqual(shell.memory_since_input([], display), 0)
+        # The producer's rows carry the saved epoch the count reads.
+        from fleet.session_panel import session_memory_items
+        rows = session_memory_items({"memory_recent": [
+            {"ts": "2026-12-14T03:00:00+00:00", "type": "decision", "headline": "새 결정",
+             "tier": "durable", "scope": "project"},
+            {"ts": "없음", "type": "fact", "headline": "시각 없음"}]})
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(type(row["at"]) in (int, float) for row in rows[:1]))
+        self.assertIsNone(rows[1]["at"])
+
+    def test_records_tab_dot_follows_memory_new(self):
+        # 12-14: a green dot after 기록 while memories are new; short of cells
+        # the records dot goes before the requests dot (the count stays).
+        out = self.node(r"""
+const tabLine=o=>lines(draw(o)).find(l=>/작업/.test(l)&&/기록/.test(l));
+let l=tabLine({memory_new:2});
+assert.match(l,/기록•/,l);
+l=tabLine({memory_new:0});
+assert(!/기록•/.test(l),l);
+l=tabLine({memory_new:2,width:36,route:true});
+assert.match(l,/작업 \d/,l);
+const narrow=tabLine({memory_new:2,messages_new:2,width:24});
+assert(!/기록•/.test(narrow),narrow);
+assert.match(narrow,/요청•/,narrow);
+""")
+        self.assertEqual(out, "")
 
     def test_the_projection_carries_the_tidy_stage(self):
         # 12-14: while no result waits, the same one line carries the tidy stage

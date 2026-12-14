@@ -658,6 +658,24 @@ class SessionShellSuccessionTest(unittest.TestCase):
         self.wait_empty_then_switch(window, first)
         self.assert_keeps_native(window, native)
 
+    def test_a_courier_reading_an_opencode_home_composer_empty_starts_no_hand_over(self):
+        # A courier delivering a first input reads the home composer (12-14): here empty. That
+        # reading is the first input's, not the hand-over's: with a new release waiting, the window
+        # still switches only once a session is selected.
+        window = self.window('opencode', extra={'SUCC_NO_SELECT': '1'})
+        first = window.wait_binding()
+        courier = {**first, 'op': 'status', 'courier': True}
+        end = time.monotonic()+15
+        while not rpc(first['socket'], courier).get('empty') and time.monotonic() < end:
+            window.pump(.2)
+        self.assertTrue(rpc(first['socket'], courier).get('empty'))
+        window.point('rel-b')
+        for _ in range(8):  # the courier keeps reading while the new release waits
+            self.assertTrue(rpc(first['socket'], courier).get('empty'))
+            window.pump(.5)
+        self.assertEqual(window.binding()['host_pid'], first['host_pid'])
+        self.assertEqual(window.spawns(), [])
+
     def test_an_opencode_plugin_reload_is_not_new_input_but_a_typed_draft_still_blocks(self):
         # A reload reports deselect then select of the same session. The submitted frontier survives
         # it, so an empty composer is proven again and the window switches; a draft typed before it
@@ -737,6 +755,27 @@ class SessionShellSuccessionTest(unittest.TestCase):
         self.switched(window, first['host_pid'])  # no other event: the stop of that prompt releases it
         self.assertEqual((window.root/'native-read').read_bytes().count(b'draft\r'), 1)
         self.assert_keeps_native(window, native)
+
+    def test_pending_draft_reason_is_published_without_a_status_request(self):
+        window = self.window()
+        first = window.wait_binding(); self.settle(window)
+        window.type('draft'); self.until_read(window, b'draft')
+        window.point('rel-b')
+        feed = Path(first['socket']).parent / 'native-display.json'
+        end = time.monotonic() + 20
+        reason = None
+        while time.monotonic() < end:
+            try:
+                reason = json.loads(feed.read_text()).get('values', {}).get('upgrade_reason')
+            except (OSError, ValueError):
+                pass
+            if reason == 'composer-unconfirmed':
+                break
+            window.pump(.05)
+        self.assertEqual(reason, 'composer-unconfirmed')
+        self.assertEqual(window.binding()['host_pid'], first['host_pid'])
+        window.until('input?')
+        self.assertTrue(any('New release waiting: input?' in line for line in window.screen()['lines']))
 
     def test_a_pending_question_does_not_hold_the_hand_over_and_is_still_answerable_after_it(self):
         # A question left open for days must not keep the window on an old release. The new host draws

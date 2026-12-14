@@ -17,10 +17,16 @@ This is the portable capability contract for `analyze-user`. It defines runtime-
 ## Invocation Semantics
 
 Scan and analyze the user's cross-project artifacts (papers, presentations,
-reports, code, and memory) in stages, then accumulate general working
-preferences in DB `type=profile` records (`mem profile <stem>`). This uses the
-same ceremony level as autopilot entrypoints because every sub-agent treats the
-resulting profile as a default, so even small errors propagate. The six phases
+reports, code, and memory) in stages, then the main session writes each
+verified general working pattern as its own durable `preference` record
+(`mem add durable preference` with a fixed `--source` subject, the exact
+audience `--topic`s, and its ground link; workers return candidates and
+evidence only), tagged for the units and fields that consume it (see
+`core/MEMORY.md §7.6`).
+Workers receive relevant preferences read-only through `bootstrap-context`;
+the main session finds them with `mem recall`. This uses the same ceremony
+level as autopilot entrypoints because every sub-agent treats the resulting
+preferences as a default, so even small errors propagate. The six phases
 are source discovery, per-aspect analysis, cross-aspect consistency checks,
 multiple QA gates, artifact creation, and pipeline summary. QA is always
 adversarial and is not user-adjustable.

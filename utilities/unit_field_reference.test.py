@@ -301,14 +301,14 @@ class WriteUnitTest(unittest.TestCase):
         self.assertIn("## 갈래의 기본 — admin", W.unit_persona_body(ROOT, self.UNIT, "admin"))
         self.assertEqual(W.unit_persona_body(ROOT, self.UNIT, None), _raw(self.UNIT))
 
-    def test_the_common_guidance_preloads_writing_profiles(self):
+    def test_the_common_guidance_receives_writing_preferences(self):
         for field in ("docs", "admin"):
             with self.subTest(field=field):
                 text = W.unit_persona_body(ROOT, self.UNIT, field)
-                self.assertIn("roles/units/_shared/profile-preload.md", text)
-                self.assertIn("02_paper_writing_style", text)
-                self.assertIn("04_analysis_methodology", text)
-                self.assertIn("wording prevail", text)   # the outline and apply list come before a profile
+                self.assertIn("mem bootstrap-context", text)
+                self.assertIn("writing style", text)
+                self.assertIn("analysis structure", text)
+                self.assertIn("wording prevail", text)   # the outline and apply list come before delivered preferences
 
     def test_the_units_own_text_stays_small(self):
         # The unit's own text is its body as written, every field's section included. A field's render
