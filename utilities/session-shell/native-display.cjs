@@ -273,6 +273,8 @@ function publisher(directory, identity) {
     const fields={};
     for(const key of ['model','effort'])if(values[key]===null||typeof values[key]==='string')
       fields[key]=values[key]===null?null:values[key].slice(0,128).replace(/[\x00-\x1f\x7f]/g,'');
+    if(values.upgrade_reason===null||typeof values.upgrade_reason==='string')
+      fields.upgrade_reason=values.upgrade_reason===null?null:values.upgrade_reason.slice(0,48).replace(/[^a-z-]/g,'');
     if(values.context_percent===null||Number.isFinite(values.context_percent)&&values.context_percent>=0&&values.context_percent<=100)
       fields.context_percent=values.context_percent;
     const raw=JSON.stringify({schema:'hearting-native-display-v1',

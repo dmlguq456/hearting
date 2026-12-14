@@ -4010,6 +4010,58 @@
    "en": "New release waiting",
    "ko": "새 판 대기"
   },
+  "session_shell.upgrade_reason_channel_unavailable": {
+   "en": "link?",
+   "ko": "채널 확인 불가"
+  },
+  "session_shell.upgrade_reason_checking": {
+   "en": "check",
+   "ko": "확인 중"
+  },
+  "session_shell.upgrade_reason_composer_unconfirmed": {
+   "en": "input?",
+   "ko": "입력 미확인"
+  },
+  "session_shell.upgrade_reason_delivery_in_flight": {
+   "en": "send",
+   "ko": "전달 중"
+  },
+  "session_shell.upgrade_reason_handover": {
+   "en": "moving",
+   "ko": "전환 중"
+  },
+  "session_shell.upgrade_reason_host_busy": {
+   "en": "busy",
+   "ko": "화면 처리 중"
+  },
+  "session_shell.upgrade_reason_host_transition": {
+   "en": "moving",
+   "ko": "화면 전환 중"
+  },
+  "session_shell.upgrade_reason_input_unsettled": {
+   "en": "input",
+   "ko": "입력 처리 중"
+  },
+  "session_shell.upgrade_reason_native_busy": {
+   "en": "busy",
+   "ko": "세션 작업 중"
+  },
+  "session_shell.upgrade_reason_paste_mode": {
+   "en": "paste?",
+   "ko": "붙여넣기 모드?"
+  },
+  "session_shell.upgrade_reason_popup_open": {
+   "en": "popup",
+   "ko": "팝업 열림"
+  },
+  "session_shell.upgrade_reason_previous_refusal": {
+   "en": "denied",
+   "ko": "이전 전환 거부"
+  },
+  "session_shell.upgrade_reason_state_unconfirmed": {
+   "en": "state?",
+   "ko": "상태 미확인"
+  },
   "session_shell.upgrade_scrollback": {
    "en": "Switched without scrollback",
    "ko": "스크롤백 없이 전환됨"

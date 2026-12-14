@@ -380,10 +380,16 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 # the route tail (one cell of gap), before AGE; the title (then
                 # the checkout) gives way to them, never cut in half.
                 flags = ""
+                reason_text = ""
                 if session.get("old_shell"):
                     flags += " " + ui_text("fleet.overview.old_shell_mark")
+                    reason = session.get("shell_upgrade_reason")
+                    if isinstance(reason, str) and reason:
+                        reason_text = " · " + ui_text("session_shell.upgrade_reason_" + reason.replace("-", "_"))
                 if session.get("number_mismatch"):
                     flags += " " + ui_text("fleet.overview.number_mark")
+                if reason_text and _seg_width(tail + flags + reason_text) <= c["title_w"]:
+                    flags += reason_text
                 flags_drawn = ""
                 if flags:
                     if _seg_width(tail + flags) <= c["title_w"]:
@@ -788,6 +794,14 @@ def _session_unfold(grid, vm, x, use, y, session, c, now_shown=False, title_whol
     tag = str(session.get("tag"))
     right = x + use + 1
     x_lab, x_val = x + c["h"], x + c["h"] + 7
+    reason = session.get("shell_upgrade_reason")
+    if session.get("old_shell") and isinstance(reason, str) and reason:
+        label = ui_text("fleet.overview.old_shell_mark")
+        detail = ui_text("session_shell.upgrade_reason_" + reason.replace("-", "_"))
+        grid.put(x_lab, y, label, "label", limit=right)
+        for line in _wrap_cells(detail, max(1, right - x_val)):
+            grid.put(x_val, y, line, "dim", limit=right)
+            y += 1
     if not title_whole:
         branch = session.get("branch")
         title = str(session.get("title") or "·") + (

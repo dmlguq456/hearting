@@ -531,6 +531,19 @@ class StatusVersionSkewTest(unittest.TestCase):
         driver.status.return_value = {"channel": "dev", "version": version, "drift_count": 0}
         return driver
 
+    def test_global_status_includes_passive_shell_wait_reason(self):
+        args = Namespace(runtimes=["claude"], target=None, scope="global", plugin=False)
+        client = mock.Mock()
+        client.bindings.return_value = [{"harness": "claude", "sid": "sid-test"}]
+        client.upgrade_wait_reason.return_value = "popup-open"
+        with mock.patch.object(runtime_activation, "status", return_value=self._fake_activation("/src/claude")), \
+             mock.patch.object(installer, "get_driver", return_value=self._fake_driver("1.0.0")), \
+             mock.patch.object(installer.distribution, "managed_status", return_value=None), \
+             mock.patch.object(installer.session_shell_install, "_client", return_value=client):
+            result = installer.cmd_status(args)
+        self.assertEqual(result["session_shell_waiting"][0]["reason"], "popup-open")
+        self.assertTrue(any("sid-test" in line for line in result["lines"]))
+
     def test_status_reports_skew_when_runtimes_disagree(self):
         args = self._status_args(["claude", "codex"])
         drivers = {"claude": self._fake_driver("1.0.0"), "codex": self._fake_driver("2.0.0")}

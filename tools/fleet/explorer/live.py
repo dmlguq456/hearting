@@ -472,6 +472,7 @@ def _session_records(snapshot, now, resolver):
             # number mismatch is claimed-vs-shared or a number claimed by
             # another live session too (judged before dedup, above).
             "old_shell": bool(_get(session, "old_shell")),
+            "shell_upgrade_reason": _text(_get(session, "shell_upgrade_reason")),
             "number_mismatch": bool(
                 (claimed_tag is not None and shared_tag is not None
                  and claimed_tag != shared_tag)

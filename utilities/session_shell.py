@@ -474,6 +474,28 @@ def release_behind(binding: dict) -> bool | None:
     return None
 
 
+UPGRADE_REASONS = frozenset({
+    "checking", "channel-unavailable", "composer-unconfirmed", "delivery-in-flight",
+    "handover", "host-busy", "host-transition", "input-unsettled", "native-busy",
+    "paste-mode", "popup-open", "previous-refusal", "state-unconfirmed",
+})
+
+
+def upgrade_wait_reason(binding: dict) -> str | None:
+    """Read the host's birth-bound display observation, without a control call."""
+    if not valid_binding(binding):
+        return None
+    try:
+        registry_root()
+        from fleet.native_refresh import _feed
+        identity = (binding["harness"], binding["sid"], str(binding["native_pid"]),
+                    binding["native_start"])
+        reason = (_feed(binding, identity) or {}).get("upgrade_reason")
+        return reason if reason in UPGRADE_REASONS else None
+    except (OSError, ValueError, TypeError, KeyError, ImportError):
+        return None
+
+
 # Why an answer the person sent still waits on them (rule 5): a resting session takes it only at
 # a prompt typed in that window. An older shell's host may not take a newer answer (11-16: a
 # v4.29.3 host refused every v4.40.0 answer), and a Claude session outside the shell has no
@@ -1588,7 +1610,7 @@ def block_labels(editor: int) -> dict:
 def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=None,
                      columns=100, rows=30, state="unknown", expanded=True, native_context=None,
                      native_badges=None, retained_questions=(), pane_binding=None, answer_busy=False,
-                     upgrade_note="", native_model=None, popup_columns=None, table_columns=None, side=False) -> dict:
+                     upgrade_note="", upgrade_reason="", native_model=None, popup_columns=None, table_columns=None, side=False) -> dict:
     """No collection pass: read the same exact native display and question APIs. ``side``: the panel stands beside the native area
     and open, so it draws RESOURCES (the shared producer takes the host sample only for such a panel)."""
     import time
@@ -1763,10 +1785,13 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     panel["tidy_upgrade"] = False
     # 11-16 (spec E9 rule 60): the same words also stand at the right end of the window's last line, in the
     # place of `hearting v<version>` (the line the shell writes over the native one, in every harness).
-    panel["footer_notice"] = ui_text("session_shell.upgrade_" + upgrade_note) if upgrade_note in ("pending", "scrollback") else ""
+    upgrade_line = ui_text("session_shell.upgrade_" + upgrade_note) if upgrade_note in ("pending", "scrollback") else ""
+    if upgrade_note == "pending" and isinstance(upgrade_reason, str) and upgrade_reason in UPGRADE_REASONS:
+        upgrade_line += ": " + ui_text("session_shell.upgrade_reason_" + upgrade_reason.replace("-", "_"))
+    panel["footer_notice"] = upgrade_line
     panel["footer_path"] = _footer_path(values.get("cwd"))
     if upgrade_note in ("pending", "scrollback") and not panel["tidy_notice"]:
-        panel["tidy_notice"] = ui_text("session_shell.upgrade_" + upgrade_note)
+        panel["tidy_notice"] = upgrade_line
         panel["tidy_upgrade"] = upgrade_note == "pending"
         panel["tidy_quiet"] = True
     watched.extend(notice_paths)
@@ -3047,6 +3072,8 @@ def _backend_operation(request: dict) -> dict:
             retained_questions=request.get("retained_questions", ()), pane_binding=binding,
             answer_busy=request.get("answer_busy") is True,
             upgrade_note=request.get("upgrade_note") if request.get("upgrade_note") in ("pending", "scrollback") else "",
+            upgrade_reason=request.get("upgrade_reason") if isinstance(request.get("upgrade_reason"), str)
+                           and request.get("upgrade_reason") in UPGRADE_REASONS else "",
             native_model=request.get("native_model"), side=request.get("side") is True)}
     if op == "answer":
         return _block_answer(binding, request)

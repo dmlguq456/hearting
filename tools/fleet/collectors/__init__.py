@@ -468,6 +468,8 @@ def shell_upgrade_view(sessions):
         binding = rows[0]
         try:
             session.old_shell = session_shell.release_behind(binding) is True
+            if session.old_shell:
+                session.shell_upgrade_reason = session_shell.upgrade_wait_reason(binding)
         except Exception:
             pass
 
