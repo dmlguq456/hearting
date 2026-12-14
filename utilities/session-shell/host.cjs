@@ -320,7 +320,7 @@ let displaySequence=0,nativeMcp;
 let succeeding=false,switched=!SUCCESSOR,running=!SUCCESSOR,upgrade=null,upgradeNote='',checkingRelease=false,checkedKey='',recheckRelease=false,releaseWake;
 let successionChannel,socketIno=-1,seedFile='',layoutDeferred=false;
 const bound=[],releaseWatchers=[],staleServers=[],nextPath=socketPath+'.next';
-let releaseWatchRetry,releaseWatchDelay=1000,releaseWatchGeneration=0,upgradeReason='';
+let releaseWatchRetry,releaseWatchStable,releaseWatchDelay=1000,releaseWatchGeneration=0,upgradeReason='';
 const myRelease=(()=>{try{return fs.realpathSync(__filename);}catch{return null;}})();
 function binding() {
   // An unselected seat (OpenCode home after /new) keeps its pane as '-': no
@@ -3105,7 +3105,7 @@ function wireDisplay() {
   child.onExit(async event=>{
     // A successor that has not taken over owns nothing outside itself.
     if(!switched)process.exit(0);
-    ended=true;heldStop();clearTimeout(frameTimer);clearTimeout(projectionTimer);clearTimeout(beatTimer);clearTimeout(releaseWatchRetry);
+    ended=true;heldStop();clearTimeout(frameTimer);clearTimeout(projectionTimer);clearTimeout(beatTimer);clearTimeout(releaseWatchRetry);clearTimeout(releaseWatchStable);
     for(const row of watchers.values())row.watch.close();watchers.clear();
     for(const watch of releaseWatchers)try{watch.close();}catch{}
     server.close();await source('unregister');backend?.stdin.end();
@@ -3145,6 +3145,7 @@ function watchRelease() {
   const hostPath=process.env.HEARTING_SHELL_HOST_PATH;
   if(ended||relay||!SUCCESSION||!hostPath||!path.isAbsolute(hostPath))return;
   const generation=++releaseWatchGeneration;
+  clearTimeout(releaseWatchStable);releaseWatchStable=undefined;
   for(const old of releaseWatchers.splice(0))try{old.close();}catch{}
   let probe=path.sep,failed=false;
   for(const part of hostPath.split(path.sep).filter(Boolean)){
@@ -3164,6 +3165,7 @@ function watchRelease() {
       });
       watch.on('error',()=>{
         if(generation!==releaseWatchGeneration)return;
+        clearTimeout(releaseWatchStable);releaseWatchStable=undefined;
         try{watch.close();}catch{}
         retryReleaseWatch(releaseWatchDelay);
         releaseWatchDelay=Math.min(60000,releaseWatchDelay*2);
@@ -3174,6 +3176,15 @@ function watchRelease() {
     probe=next;
   }
   if(failed){retryReleaseWatch(releaseWatchDelay);releaseWatchDelay=Math.min(60000,releaseWatchDelay*2);}
+  else {
+    // An asynchronously broken watch must not reset the backoff every time it
+    // opens; a full second without an error establishes a healthy attachment.
+    releaseWatchStable=setTimeout(()=>{
+      releaseWatchStable=undefined;
+      if(generation===releaseWatchGeneration)releaseWatchDelay=1000;
+    },1000);
+    releaseWatchStable.unref?.();
+  }
   // Cover a link move between the last event and installing the new watch.
   detectRelease();
 }
@@ -3181,20 +3192,21 @@ function watchRelease() {
 // by one readiness read of this exact screen. Anything a person or a delivery is in the middle of keeps this false.
 // A question waiting on the panel is not such a moment: the new host draws it again and it is answered the same way.
 function successionSafe(skipEmpty=false) {
-  const quiet=!relay&&activated&&!ended&&running&&!succeeding&&state==='idle'&&!paste&&!keyTail&&!block.focused&&!settings&&!fleetView
-    &&!currentDelivery&&!releasing&&heldBytes===0&&!table&&!actionWorker&&!dragging&&!settingsPaste
-    &&displayVTs.size===0&&!rebuilding&&!checkingNativeSelection&&!modelReading&&!mouseInput.pending()&&terminal.modes.bracketedPasteMode;
-  return quiet&&(skipEmpty||empty);
+  return !successionRefusal(skipEmpty);
 }
-// This mirrors successionSafe without changing any of its decisions. It is
-// display evidence only, never an input or permission to hand over.
+// The empty reason is the existing safety decision; a nonempty code also
+// explains it to display readers without granting any additional authority.
 function successionRefusal(skipEmpty=false) {
   if(relay||!activated||ended||!running||succeeding)return 'host-transition';
   if(state!=='idle')return state==='working'||state==='submitting'?'native-busy':'state-unconfirmed';
-  if(paste||keyTail||settingsPaste||mouseInput.pending())return 'input-unsettled';
-  if(block.focused||settings||fleetView||table)return 'popup-open';
+  if(paste||keyTail)return 'input-unsettled';
+  if(block.focused||settings||fleetView)return 'popup-open';
   if(currentDelivery||releasing||heldBytes!==0)return 'delivery-in-flight';
-  if(actionWorker||dragging||displayVTs.size!==0||rebuilding||checkingNativeSelection||modelReading)return 'host-busy';
+  if(table)return 'popup-open';
+  if(actionWorker||dragging)return 'host-busy';
+  if(settingsPaste)return 'input-unsettled';
+  if(displayVTs.size!==0||rebuilding||checkingNativeSelection||modelReading)return 'host-busy';
+  if(mouseInput.pending())return 'input-unsettled';
   if(!terminal.modes.bracketedPasteMode)return 'paste-mode';
   if(!skipEmpty&&!empty)return 'composer-unconfirmed';
   return '';

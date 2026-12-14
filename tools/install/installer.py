@@ -975,6 +975,8 @@ def cmd_status(args):
             client = session_shell_install._client()
             waiting = []
             for binding in client.bindings():
+                if binding.get("harness") not in runtimes:
+                    continue
                 reason = client.upgrade_wait_reason(binding)
                 if reason:
                     waiting.append({"harness": binding["harness"], "sid": binding["sid"], "reason": reason})

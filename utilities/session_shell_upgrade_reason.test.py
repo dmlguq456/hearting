@@ -30,7 +30,7 @@ const parent=path.join(root,'a','b');fs.mkdirSync(parent,{recursive:true});fs.wr
 let detections=0;
 const c={fs,path,process:{env:{HEARTING_SHELL_HOST_PATH:path.join(parent,'host.cjs')}},SUCCESSION:true,ended:false,relay:false,
  setTimeout,clearTimeout,detectRelease(){detections++}};
-vm.createContext(c);vm.runInContext('let releaseWatchRetry,releaseWatchDelay=1000,releaseWatchGeneration=0;const releaseWatchers=[];'+code,c);
+vm.createContext(c);vm.runInContext('let releaseWatchRetry,releaseWatchStable,releaseWatchDelay=1000,releaseWatchGeneration=0;const releaseWatchers=[];'+code,c);
 (async()=>{
  try{
   vm.runInContext('watchRelease()',c);
@@ -38,7 +38,7 @@ vm.createContext(c);vm.runInContext('let releaseWatchRetry,releaseWatchDelay=100
   await new Promise(resolve=>setTimeout(resolve,1800));
   assert(vm.runInContext('releaseWatchGeneration',c)>=2);assert(detections>=2);
  }finally{
-  vm.runInContext('clearTimeout(releaseWatchRetry);for(const w of releaseWatchers)w.close()',c);
+  vm.runInContext('clearTimeout(releaseWatchRetry);clearTimeout(releaseWatchStable);for(const w of releaseWatchers)w.close()',c);
   fs.rmSync(root,{recursive:true,force:true});
  }
 })().catch(e=>{console.error(e);process.exitCode=1});
@@ -54,18 +54,21 @@ const src=fs0.readFileSync(process.argv[1],'utf8');
 const watch=src.slice(src.indexOf('function retryReleaseWatch('),src.indexOf('// The old host\'s conditions'));
 const refusal=src.slice(src.indexOf('function successionSafe('),src.indexOf('// Every reason to look again'));
 let failed=true,serial=0,created=[],timers=[],stats={};
+const active=()=>timers.filter(t=>!t.cancelled);
+const fire=()=>{const t=active()[0];t.cancelled=true;t.fn()};
 const fake={statSync(p){return {dev:1,ino:stats[p]||1}},lstatSync(){return {}},watch(p,cb){
   if(p==='/a'&&failed){failed=false;throw Error('unavailable')}
   const w={path:p,cb,closed:false,events:{},on(k,f){this.events[k]=f},close(){this.closed=true}};created.push(w);return w;
 }};
 const c={fs:fake,path,process:{env:{HEARTING_SHELL_HOST_PATH:'/a/b/host.cjs'}},SUCCESSION:true,ended:false,relay:false,
- setTimeout(fn,ms){const t={fn,ms,unref(){}};timers.push(t);return t},detectRelease(){serial++}};
-vm.createContext(c);vm.runInContext('let releaseWatchRetry,releaseWatchDelay=1000,releaseWatchGeneration=0;const releaseWatchers=[];'+watch,c);
-vm.runInContext('watchRelease()',c);assert.equal(timers.length,1);assert.equal(timers[0].ms,1000);
-timers.shift().fn();assert(created.some(w=>w.path==='/a'&&!w.closed));
-const parent=created.findLast(w=>w.path==='/a'&&!w.closed);parent.events.error();assert.equal(timers.length,1);
-timers.shift().fn();const current=created.findLast(w=>w.path==='/a'&&!w.closed);
-stats['/a']=2;current.cb('rename','unrelated');assert.equal(timers.length,1);assert(serial>0);
+ setTimeout(fn,ms){const t={fn,ms,unref(){}};timers.push(t);return t},clearTimeout(t){if(t)t.cancelled=true},detectRelease(){serial++}};
+vm.createContext(c);vm.runInContext('let releaseWatchRetry,releaseWatchStable,releaseWatchDelay=1000,releaseWatchGeneration=0;const releaseWatchers=[];'+watch,c);
+vm.runInContext('watchRelease()',c);assert.equal(active().length,1);assert.equal(active()[0].ms,1000);
+fire();assert(created.some(w=>w.path==='/a'&&!w.closed));
+const parent=created.findLast(w=>w.path==='/a'&&!w.closed);parent.events.error();assert.equal(active().length,1);assert.equal(active()[0].ms,2000);
+fire();const current=created.findLast(w=>w.path==='/a'&&!w.closed);
+fire();assert.equal(vm.runInContext('releaseWatchDelay',c),1000); // stable attachment resets the delay
+stats['/a']=2;current.cb('rename','unrelated');assert.equal(active().length,1);assert(serial>0);
 let r={relay:false,activated:true,ended:false,running:true,succeeding:false,state:'idle',paste:false,keyTail:'',
  block:{focused:false},settings:null,fleetView:null,currentDelivery:null,releasing:false,heldBytes:0,table:null,
  actionWorker:null,dragging:false,settingsPaste:false,displayVTs:new Set(),rebuilding:false,checkingNativeSelection:false,
@@ -77,7 +80,14 @@ const cases=[{}, {state:'working'},{paste:true},{keyTail:'x'},{settingsPaste:tru
  {modelReading:true},{mouseInput:{pending:()=>true}},{terminal:{modes:{bracketedPasteMode:false}}},{empty:false},
  {relay:true},{activated:false},{ended:true},{running:false},{succeeding:true}];
 for(const changes of cases){const x={...r,...changes};vm.createContext(x);vm.runInContext(refusal,x);
- for(const skip of [true,false])assert.equal(!x.successionSafe(skip),!!x.successionRefusal(skip),JSON.stringify(changes));}
+ for(const skip of [true,false]){
+  x.skip=skip;
+  const original=vm.runInContext("!relay&&activated&&!ended&&running&&!succeeding&&state==='idle'&&!paste&&!keyTail&&!block.focused&&!settings&&!fleetView&&!currentDelivery&&!releasing&&heldBytes===0&&!table&&!actionWorker&&!dragging&&!settingsPaste&&displayVTs.size===0&&!rebuilding&&!checkingNativeSelection&&!modelReading&&!mouseInput.pending()&&terminal.modes.bracketedPasteMode&&(skip||empty)",x);
+  assert.equal(x.successionSafe(skip),!!original,JSON.stringify(changes));
+  assert.equal(!x.successionSafe(skip),!!x.successionRefusal(skip),JSON.stringify(changes));
+ }}
+const lazy={...r,block:{focused:true},mouseInput:{pending(){throw Error('must not be read')}}};
+vm.createContext(lazy);vm.runInContext(refusal,lazy);assert.equal(lazy.successionSafe(),false);
 '''
         result = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell/host.cjs")],
                                 capture_output=True, text=True, timeout=20)
@@ -133,8 +143,8 @@ for(const language of ['en','ko'])for(const [key,words] of Object.entries(catalo
     def test_fleet_collects_the_reason_without_a_control_request(self):
         from fleet.collectors import shell_upgrade_view
         session = SimpleNamespace(harness="claude", session_id="test-sid", session_aliases=None,
-                                  old_shell=False, shell_upgrade_reason=None)
-        binding = {"harness": "claude", "sid": "test-sid"}
+                                  pid=101, proc_start="start-1", old_shell=False, shell_upgrade_reason=None)
+        binding = {"harness": "claude", "sid": "test-sid", "native_pid": 101, "native_start": "start-1"}
         with mock.patch.object(session_shell, "bindings", return_value=[binding]), \
              mock.patch.object(session_shell, "release_behind", return_value=True), \
              mock.patch.object(session_shell, "upgrade_wait_reason", return_value="popup-open"), \
@@ -143,6 +153,28 @@ for(const language of ['en','ko'])for(const [key,words] of Object.entries(catalo
         self.assertTrue(session.old_shell)
         self.assertEqual(session.shell_upgrade_reason, "popup-open")
         control.assert_not_called()
+
+    def test_fleet_reason_requires_the_row_or_parked_viewer_birth(self):
+        from fleet.collectors import shell_upgrade_view
+        binding = {"harness": "claude", "sid": "test-sid", "native_pid": 101, "native_start": "start-1"}
+        def row(pid, start, viewer=None):
+            return SimpleNamespace(harness="claude", session_id="test-sid", session_aliases=None,
+                                   pid=pid, proc_start=start, old_shell=False,
+                                   shell_upgrade_reason=None, _parked_viewer_process=viewer)
+        rows = [row(101, "start-1"), row(102, "start-1"), row(101, "start-2"),
+                row(999, "held", (101, "start-1")), row(101, "start-1", (102, "start-1"))]
+        rows[3].session_id = "held-sid"
+        rows[3].session_aliases = ["test-sid"]
+        rows[3]._parked_viewer = "test-sid"
+        rows.append(row(101, "start-1"))
+        rows[-1]._parked_viewer = "test-sid"  # no viewer birth means unknown
+        with mock.patch.object(session_shell, "bindings", return_value=[binding]), \
+             mock.patch.object(session_shell, "release_behind", return_value=True), \
+             mock.patch.object(session_shell, "upgrade_wait_reason", return_value="popup-open") as read:
+            shell_upgrade_view(rows)
+        self.assertEqual([r.shell_upgrade_reason for r in rows],
+                         ["popup-open", None, None, "popup-open", None, None])
+        self.assertEqual(read.call_count, 2)
 
 
 if __name__ == "__main__":
