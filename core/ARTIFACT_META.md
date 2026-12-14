@@ -556,6 +556,7 @@ configured, and prints:
 - `http://localhost:<port>/<name>-<code>/<page>`, for the office PC through VS
   Code port forwarding and for the server's own screen;
 - `file:///.../<laptop dir>/<name>/<page>`, once the laptop copy arrived;
+- `file:///.../<laptop dir>/index.html`, the laptop's one-page list of hand-overs;
 - the server's self-check, the last browser request, the laptop arrival, and
   one state: request from the person confirmed, arrival on the laptop
   confirmed, or handed over and not yet confirmed.
@@ -604,7 +605,14 @@ did not create is left alone and `<name>-<id>` is used; `"dir": "~"` is the
 laptop's home folder. When the laptop cannot be reached the output says the
 page has not arrived; folders over 1 GB are not copied. Handing a page over
 again clears the earlier arrival: until this hand-over's copy is compared,
-`--status` says it has not arrived, also when that copy was cut off.
+`--status` says it has not arrived, also when that copy was cut off. Within the
+same ssh calls each copy reads the laptop folder (names, times, file counts,
+sizes, hand-over marks) and rewrites `<dir>/index.html` by rename: hand-overs by
+project, newest first, with the page title, the work (campaign and item from
+the source path and `meta.json`), arrival and a link to the copy; older than
+seven days folded, `/tmp` tests hidden, folders from outside Hearting listed
+only, and no auto-reload. An `index.html` it did not write is left alone, and a
+list that cannot be written is one output line, never a failed hand-over.
 
 **After a reboot** the server starts again at the next `hearting show` or
 `--status`, at the same address. No boot unit is installed: that would add an

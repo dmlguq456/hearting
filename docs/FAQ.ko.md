@@ -74,8 +74,9 @@ Code 작업자에만 적용됩니다. Codex 작업자는 Codex의 `workspace-wri
 쓰거나 `--port 8766`으로 직접 고릅니다.
 에이전트가 만든 HTML 페이지(시안, 분석 페이지)는 `hearting show`로 받습니다. 사용자
 미리보기 서버의 고정 주소 `http://localhost:<포트>/` 하나와, `~/.config/hearting/show.json`에
-노트북이 적혀 있으면 노트북 사본이 옵니다. `hearting show --status`가 브라우저에서
-열렸는지 알려 줍니다.
+노트북이 적혀 있으면 노트북 사본이 옵니다. 복사할 때마다 사본 옆 목록 한 장
+(`<노트북 폴더>/index.html`)도 새로 써지니, 이 한 장을 열어 두고 새로고침하면 모든
+전달을 찾을 수 있습니다. `hearting show --status`가 브라우저에서 열렸는지 알려 줍니다.
 
 계획이 필요한 일은 회차(cycle) 폴더 `campaigns/<campaign>/<cycle>/artifacts/`
 하나를 씁니다. 안에는 `plans/`(계획, 체크리스트, 개발·시험 로그, 근거, 최종
