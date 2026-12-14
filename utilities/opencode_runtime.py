@@ -2460,7 +2460,8 @@ def read_session_parts(session_id: str, *, db_path: str | Path | None = None,
     session_message sequence numbers. Each row also carries ``updated``, the
     row's native ``time_updated`` (``None`` when the column is absent), so a
     reader can re-read rows that changed after it saw them. The existing bounded
-    observation API is unchanged.
+    observation API is unchanged. ``created`` is the message's own ``time_created`` (V1: the
+    part's message; ``None`` when the column is absent).
 
     The optional budget arguments leave that default untouched: ``limit`` reads
     at most that many rows after ``after_cursor`` (oldest first; refreshed rows
@@ -2494,6 +2495,7 @@ def read_session_parts(session_id: str, *, db_path: str | Path | None = None,
             if not {"session_id", "type", "seq", "data"}.issubset(columns):
                 return {"state": "unknown", "reason": "session-message-schema-invalid", "parts": []}
             updated = "time_updated" if "time_updated" in columns else "NULL"
+            updated += ",time_created" if "time_created" in columns else ",NULL"
             refresh = sorted({int(v) for v in refresh_cursors if isinstance(v, int) and v >= 0})
             if limit is not None or before_cursor is not None:
                 rows = _bounded_rows(con, "SELECT type,seq,data," + updated + " FROM session_message WHERE session_id=?",
@@ -2507,10 +2509,10 @@ def read_session_parts(session_id: str, *, db_path: str | Path | None = None,
                 where += ")"
                 rows = con.execute("SELECT type,seq,data," + updated + " FROM session_message WHERE " + where +
                                    " ORDER BY seq", params).fetchall()
-            for typ, cursor, raw, changed in rows:
+            for typ, cursor, raw, changed, created in rows:
                 data = _decode_json(raw)
                 result.append({"cursor": cursor, "role": typ, "data": data,
-                               "raw": raw if data is None else None, "updated": changed})
+                               "raw": raw if data is None else None, "updated": changed, "created": created})
             return _parts_result("v2", result, [row[1] for row in rows], after_cursor, limit, before_cursor)
         if v1:
             part_cols = _table_columns(con, "part")
@@ -2523,6 +2525,8 @@ def read_session_parts(session_id: str, *, db_path: str | Path | None = None,
                          "CASE WHEN json_valid(m.data) THEN json_extract(m.data,'$.role') END"
                          if "data" in message_cols else "NULL")
             join = " LEFT JOIN message m ON m.id=p.message_id" if "id" in message_cols else ""
+            # When the message was made (its ``data.time.created``); a part's own times change as it streams.
+            updated += ",m.time_created" if join and "time_created" in message_cols else ",NULL"
             refresh = sorted({int(v) for v in refresh_cursors if isinstance(v, int) and v >= 0})
             if limit is not None or before_cursor is not None:
                 rows = _bounded_rows(con, "SELECT p.rowid," + role_expr + ",p.data," + updated + " FROM part p" + join +
@@ -2537,10 +2541,10 @@ def read_session_parts(session_id: str, *, db_path: str | Path | None = None,
                 where += ")"
                 rows = con.execute("SELECT p.rowid," + role_expr + ",p.data," + updated + " FROM part p" + join +
                                    " WHERE " + where + " ORDER BY p.rowid", params).fetchall()
-            for cursor, role, raw, changed in rows:
+            for cursor, role, raw, changed, created in rows:
                 data = _decode_json(raw)
                 result.append({"cursor": cursor, "role": role, "data": data,
-                               "raw": raw if data is None else None, "updated": changed})
+                               "raw": raw if data is None else None, "updated": changed, "created": created})
             return _parts_result("v1", result, [row[0] for row in rows], after_cursor, limit, before_cursor)
         return {"state": "missing", "reason": "exact-session-not-found", "parts": []}
     except (OSError, sqlite3.Error) as exc:

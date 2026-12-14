@@ -62,6 +62,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -578,7 +579,7 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
                              "unit": chunk.unit, "cursor_from": chunk.cursor_from, "cursor_to": chunk.cursor_to,
                              "total": chunk.total, "eof": chunk.eof, "pending_after": chunk.pending_after,
                              "rows": chunk.rows, "skipped_oversize": chunk.skipped_oversize,
-                             "blocked": chunk.blocked, "text": chunk.text})
+                             "blocked": chunk.blocked, "text": chunk.text, "said": chunk.said})
             cursors.append({"harness": target["harness"], "sid": target["sid"], "cursor": chunk.cursor_to,
                             "source": target["transcript"], "chunk": chunk})
             for choice in chunk.choices:
@@ -1055,27 +1056,31 @@ def journal_ids(run_dir: Path) -> list:
            if isinstance(op, dict) and op.get("state") == "done"]
     out = [(op["id"], "새") for op in ops if op.get("op") == "add" and op.get("id")]
     out += [(op["new_id"], "갱신") for op in ops if op.get("op") == "supersede" and op.get("new_id")]
+    out += [(op["id"], "갱신") for op in ops if op.get("op") == "update" and op.get("id")]
     out += [(op["id"], "강화") for op in ops if op.get("op") == "reinforce" and op.get("id")]
-    return out
+    first: dict = {}
+    for rid, kind in out:
+        first.setdefault(rid, kind)  # one line per record, its first kind
+    return list(first.items())
 
 
 def _current_headlines(ids: list) -> dict:
-    """``{id: headline}`` of the active records among ``ids`` (read only; best effort, never raises)."""
+    """Read each active reference's title and full body digest from one snapshot."""
     out: dict = {}
     if not ids:
         return out
     try:
         mem = td.load_mem()
-        if not mem.DB.exists():
+        if not mem.DB.is_file():
             return out
-        con = mem.get_con()
-        try:
+        with contextlib.closing(sqlite3.connect(mem.DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as con:
+            con.execute("BEGIN")
             for rid in ids:
-                row = con.execute("SELECT headline, status FROM records WHERE id=?", (rid,)).fetchone()
-                if row and row[1] == "active":
-                    out[rid] = " ".join(str(row[0] or "").split())[:120]
-        finally:
-            con.close()
+                row = con.execute("SELECT headline, body FROM records WHERE id=? AND status='active'",
+                                  (rid,)).fetchone()
+                if row:
+                    headline, body = row
+                    out[rid] = (" ".join(str(headline or "").split())[:120], mem.reference_digest(body))
     except BaseException:  # noqa: BLE001 - the list is a nicety, never a reason to fail the tidy
         return out
     return out
@@ -1093,10 +1098,11 @@ def memory_refs(run_dir: Path, bundle: Optional[Bundle]) -> tuple:
         if rid not in heads:
             continue
         total += 1
-        line = f"- {rid} [{kind}] {heads[rid]}"
+        headline, digest = heads[rid]
+        line = f"- {rid} [{kind}] {headline}"
         size = len(line.encode("utf-8")) + 1
         if len(refs) < st.MEMORY_REFS_MAX and used + size <= st.MEMORY_REFS_BYTES:
-            refs.append({"id": rid, "kind": kind, "headline": heads[rid]})
+            refs.append({"id": rid, "kind": kind, "headline": headline, "body_sha256": digest})
             used += size
     return refs, total - len(refs)
 
@@ -1106,10 +1112,12 @@ def publish_memory(item: dict, batch: str, run_dir: Path, bundle: Optional[Bundl
     """Refresh the seat card's "참고할 기억" list (never touches the card itself); best effort."""
     with contextlib.suppress(BaseException):
         refs, more = memory_refs(run_dir, bundle) if status != "failed" or journal_ids(run_dir) else ([], 0)
-        st.update_memory_refs(_card_seat(item), batch=batch, status=status, refs=refs, more=more,
+        seat = _card_seat(item)
+        st.update_memory_refs(seat, batch=batch, status=status, refs=refs, more=more,
                               coverage=coverage_note(bundle) if bundle else "", detail=detail,
                               result_path=str(run_dir / "result.json"),
-                              source_generation=item.get("card_generation"))
+                              source_generation=item.get("card_generation"),
+                              project_from_card=True)
 
 
 def _undo_cut(line: str) -> tuple:

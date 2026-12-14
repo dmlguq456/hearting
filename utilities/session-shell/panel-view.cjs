@@ -2298,14 +2298,31 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const quotaRoom=inner-BUTTONS-1;
     const usageName=u=>clean(u.harness);
     const usageWide=Math.max(0,...usageData.map(u=>measure(usageName(u))));
-    // One harness's row within `room` cells: the windows from the first, each whole, going in the order the last row
-    // gave them up (the reset times, 5h, the model windows from the last, 7d); a harness with none reported reads
-    // `?`. `values` is false where only the name was left.
+    // 12-14: the two approved shed orders, both on the producer's kinds (never a label guess).
+    // A row fitted on its own keeps the 11-13 design: short period windows (a label reading
+    // under a week) first, then model windows from the last (`7d │ fable` at 32 cells). The
+    // shared columns keep the 11-27 design: model windows from the last first, then the short
+    // periods (5h and 7d stand longest). The weekly periods (a week or more, or no readable
+    // length) go last in both, from the last listed (so `7d` outlasts `4w` and `mo`).
+    // Period-vs-model itself always comes from the producer's kinds. Items carry
+    // {kind, weekly}; the drops are the remaining lists in order.
+    const windowWeekly=label=>{const m=/^(\d+(?:\.\d+)?)(s|m|h|d|w|mo|y)$/.exec(label||'');if(!m)return true;return parseFloat(m[1])*{s:1,m:60,h:3600,d:86400,w:604800,mo:2592000,y:31536000}[m[2]]>=604800;};
+    const usageDropSequence=(items,modelsFirst)=>{
+      const out=[];let left=items.slice();
+      const dropAt=at=>{left.splice(at,1);out.push(left.slice());};
+      const dropModels=()=>{while(true){const at=left.map(x=>x.kind).lastIndexOf('model');if(at<0)break;dropAt(at);}};
+      const dropShort=()=>{while(true){const at=left.findIndex(x=>x.kind==='period'&&!x.weekly);if(at<0)break;dropAt(at);}};
+      if(modelsFirst){dropModels();dropShort();}else{dropShort();dropModels();}
+      while(true){const at=left.map(x=>!!x.weekly).lastIndexOf(true);if(at<0)break;dropAt(at);}  // the longest last-listed first: 7d stands longest
+      return out;
+    };
+    // One harness's row within `room` cells: the windows from the first, each whole, going in the order they
+    // give themselves up (12-14, the person's approved design: period-vs-model from the producer's kinds,
+    // never guessed from a label; the reset times, the short period windows, the model windows from the
+    // last, the weekly period windows standing longest; the OpenCode row keeps the person's 12-09 order:
+    // its short periods go before its reset times). A backend that sends no kinds sheds from the end. A harness with none reported
+    // reads `?`. `values` is false where only the name was left.
     // 11-28: back to the order of the design the person approved on 11-13 (`7d │ fable` at 32 cells; the model values go at 26).
-    // 12-09 (the person: "usage opencode에서 패널이 비좁으면 잔여시간 말고 5시간을 없애. 그리고 wk는 7d로 써"): the OpenCode
-    // row alone gives up the windows of time first and keeps its reset time longer, then goes on as the others do
-    // (the reset times, the model windows from the last, 7d); Claude and Codex keep the 11-13 order. The row reads
-    // `7d` where the stored record says `wk`: the producer renames it at display (`native_display.quota_windows`).
     const usageFit=(u,room)=>{
       const parts=painted(u.parts).filter(p=>p&&typeof p==='object'),groups=[];let current=[],sep=null;
       for(const part of parts){if(String(part.text)===' │ '){sep=sep||part;if(current.length)groups.push(current);current=[];}else current.push(part);}
@@ -2314,14 +2331,29 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const tries=[];
       if(!groups.length)tries.push([text('?','dim')]);
       else{
-        const kind=g=>{const label=g.map(part=>String(part.text)).join('').trim().split(/\s+/)[0];return label==='7d'?'week':/^\d+[mhd]$/.test(label)?'window':'model';};
         const join=gs=>gs.flatMap((g,i)=>i&&sep?[sep,...g]:g);
         const withoutTimes=gs=>gs.map(g=>g.filter(part=>!/^\(↻/.test(String(part.text))));
-        const withoutWindows=gs=>gs.filter(g=>kind(g)!=='window');
-        const open=u.harness==='opencode';
-        tries.push(join(groups),join(open?withoutWindows(groups):withoutTimes(groups)));
-        let left=open?withoutTimes(withoutWindows(groups)):withoutWindows(withoutTimes(groups));tries.push(join(left));
-        while(left.some(g=>kind(g)==='model')){const at=left.map(kind).lastIndexOf('model');left=left.filter((_,i)=>i!==at);tries.push(join(left));}
+        const kinds=usageKindsOf(u,groups.length);
+        const items=groups.map((g,i)=>({g,kind:kinds?kinds[i]:null}));
+        const joinNoTimes=its=>join(withoutTimes(its.map(x=>x.g)));
+        if(kinds){
+          const decorated=items.map(x=>({...x,weekly:x.kind==='period'&&windowWeekly(x.g.map(p=>String(p.text)).join('').trim().split(/\s+/)[0])}));
+          if(u.harness==='opencode'){
+            // 12-09 (the person: "usage opencode에서 패널이 비좁으면 잔여시간 말고 5시간을 없애"): the
+            // OpenCode row gives up its short period windows first and keeps its reset times longer.
+            const noShort=decorated.filter(x=>!(x.kind==='period'&&!x.weekly));
+            tries.push(join(items.map(x=>x.g)),join(noShort.map(x=>x.g)),joinNoTimes(noShort));
+            for(const rest of usageDropSequence(noShort,false))tries.push(joinNoTimes(rest));
+          }else{
+            tries.push(join(items.map(x=>x.g)),joinNoTimes(items));
+            for(const rest of usageDropSequence(decorated,false))tries.push(joinNoTimes(rest));
+          }
+        }else{
+          // No producer kinds (an older backend): shed from the end, no name guessing.
+          tries.push(join(items.map(x=>x.g)),joinNoTimes(items));
+          const left=items.slice();
+          while(left.length){left.pop();tries.push(joinNoTimes(left));}
+        }
       }
       for(const body of tries)for(const pad of inner>=30?[usageWide+1-measure(name),1]:[1]){
         if(groups.length&&!body.length)continue;   // (nothing of its windows left is the name alone, below)
@@ -2337,8 +2369,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // #1911: which is which is the producer's `columns`, never guessed from a label), each the same width in every row: its name left, its value
     // right-aligned in four cells (`?` there, dim, where the row reports none: no 0 is made up), and, where some row has its reset time, a time
     // column (`(↻ ?)` where the row has a value and no time), two cells between columns, the names one column. Short of cells the time columns
-    // go in every row together, then the model windows from the last; a window of time never goes: where those cannot all stand (or the backend
-    // sent no kinds) each row is fitted on its own. The last row is not laid out again beside the buttons: it shares their row where it fits
+    // go in every row together, then the windows shed in the 11-27 order (model from the last, short
+    // period, weekly — `usageDropSequence(…, true)`; the per-row fit keeps the 11-13 order); where those cannot all
+    // stand (or the backend sent no kinds) each row is fitted on its own. The last row is not laid out again beside the buttons: it shares their row where it fits
     // there as it is, else the buttons stand on a row of their own.
     const usageKindsOf=(u,count)=>{const k=Array.isArray(u.columns)?u.columns:null;return k&&k.length===count&&k.every(x=>x==='period'||x==='model')?k:null;};
     const usageGroupsOf=u=>{
@@ -2379,9 +2412,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         return {label,model:kind==='model',cells,nameW:measure(label),pctW:Math.max(4,...shown.map(g=>size(g.pct))),
           timeW:Math.max(0,...shown.filter(g=>g.reset).map(g=>size([g.reset])))};
       });
+      const decorated=cols.map(c=>({...c,kind:c.model?'model':'period',weekly:!c.model&&windowWeekly(c.label)}));
       const tries=[cols.map(c=>({...c,time:c.timeW>0}))];
-      let kept=cols.map(c=>({...c,time:false}));tries.push(kept);
-      while(kept.some(c=>c.model)){const at=kept.map(c=>c.model).lastIndexOf(true);kept=kept.filter((_,i)=>i!==at);tries.push(kept);}
+      tries.push(decorated.map(c=>({...c,time:false})));
+      for(const rest of usageDropSequence(decorated,true))tries.push(rest.map(c=>({...c,time:false})));
       const wide=cs=>usageWide+1+cs.reduce((n,c,i)=>n+(i?2:0)+c.nameW+1+c.pctW+(c.time?c.timeW:0),0);
       const chosen=tries.find(cs=>cs.length&&wide(cs)<=inner);
       if(!chosen)return null;

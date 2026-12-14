@@ -209,11 +209,25 @@ def labels_for_route(route_id, environ=None):
         return []
 
 
+def native_child(environ=None) -> bool:
+    """A sub-session whose native identity resolves to a different routing root."""
+    try:
+        from session_identity import identity
+        return bool(identity(environ).native_session_id)
+    except Exception:
+        return False
+
+
 def main_session(environ=None):
     """``session:<harness>:<id>`` of this depth-0 main session, the ground a manual record can name
     for the user's words in it; None for a worker or an unknown session."""
     try:
-        anchor = _chain().writer_identity(os.environ if environ is None else environ)
+        env = os.environ if environ is None else environ
+        # Routing addresses a child through its root. A manual preference needs
+        # the actual caller to be that root, even when no depth marker was set.
+        if native_child(env):
+            return None
+        anchor = _chain().writer_identity(env)
     except Exception:
         return None
     return "session:%s:%s" % anchor if anchor else None

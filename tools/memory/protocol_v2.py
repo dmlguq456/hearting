@@ -44,6 +44,7 @@ KNOWN_KINDS = frozenset({
     "restore", "resolve", "merge", "rekey",
 })
 DESTRUCTIVE_KINDS = frozenset({"supersede", "tombstone", "force-tombstone", "merge"})
+RESTORABLE_KINDS = frozenset({"tombstone", "force-tombstone"})
 COVERAGE_SENSITIVE_KINDS = DESTRUCTIVE_KINDS | frozenset({"restore"})
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 REPLICA_RE = re.compile(r"^[0-9a-f]{32,128}$")
@@ -1478,7 +1479,7 @@ def _fold_operations_unchecked(operations: Iterable[Any] | Mapping[str, Any] |
                     target_op is None
                     or not ancestry.is_ancestor(target, op_id)
                     or target not in expected
-                    or target_op.payload["kind"] not in {"tombstone", "force-tombstone"}
+                    or target_op.payload["kind"] not in RESTORABLE_KINDS
                     or not _has_tombstone(target_op, rid)
                     or (target, rid) not in effective_tombstones
                     or target in blocked

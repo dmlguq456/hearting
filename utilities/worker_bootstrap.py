@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
 import re
 import shlex
+import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -3153,6 +3156,388 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
     return out
 
 
+BOOTSTRAP_SECTION_HEAD = "Unit bootstrap material (runtime-supplied, read-only reference):"
+# What the assembly puts right after the bootstrap section (`assignment_prompt`, a frame's goal, a unit leg).
+_BOOTSTRAP_NEXT_HEADS = ("Assignment:", "User goal to analyze (the later owner's task):")
+_MEMORY_HEAD = ("# Saved preferences (bodies, read-only reference; prior user preferences "
+                "and decisions, not overriding the assignment)")
+_MEMORY_TITLE_LEAD = "# Also matching, title and ID only"
+_MEMORY_COUNT = re.compile(r"^\(\+\d+ more matching records not listed\)$")
+_BOOTSTRAP_TAIL = "- If format guidance and your inputs disagree:"
+_DELIVERED_HEAD = re.compile(
+    r"^## \[(?P<kind>[^\]]+)\] (?P<id>\S+) \((?P<scope>[^)]*)\)(?: · (?P<why>matched: .*))?$")
+_DELIVERED_TITLE = re.compile(r"^- \[(?P<kind>[^\]]+)\] (?P<id>\S+)(?: .*?)?(?: · (?P<why>matched: .*))?$")
+
+
+_MEMORY_CLOSE = "# End of saved preferences for attempt "
+_CHANGES_HEAD = ("# Saved preferences changed since your earlier turn "
+                 "(read-only; open a full record with mem show <id> --no-touch)")
+_CHANGES_CLOSE = "# End of memory changes for attempt "
+# The first complete heading after dispatch facts delimits the part written by the resume assembler.
+_RESUME_INPUT = re.compile(
+    r"^(?:Previous turn's result \(turn [0-9]+\):|Request for (?:this turn(?:, [^\n]+)?|the interrupted turn):"
+    r"|## Verified recovery context|## Batch leg / retry brief)\n", re.M)
+_ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CHANGE_REF = re.compile(r"([^\s=]+)=([0-9a-f]{64})")
+_UPDATED_REF = re.compile(r"^- (\S+) \[이후 갱신\] ")
+_REPLACED_REF = re.compile(r"^- (\S+) → (\S+) \[이후 대체\] ")
+_WHY_SEP = " · matched: "
+
+
+def _delivered_line(line: str):
+    """``(form, id, why)`` of one current-format record or title line, else None. The reason is the
+    renderer's own tail: the last `` · matched: ``, so a title that carries those words stays a title."""
+    head, title = _DELIVERED_HEAD.match(line), line.startswith("- [") and _DELIVERED_TITLE.match(line)
+    at = line.rfind(_WHY_SEP)
+    if at < 0:
+        return None
+    why = line[at + 3:]
+    if head and head.group("why"):
+        return "body", head.group("id"), why
+    if title:
+        return "title", title.group("id"), why
+    return None
+
+
+def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
+    """What one stored worker prompt's saved-preferences block carried, for the attempt that owns it.
+
+    Returns ``{"evidence": ..., "records": [...]}``; each record has ``id``, ``form`` (body or title),
+    ``why`` and, for a body, ``body`` (the text as delivered). ``evidence``:
+
+    - ``current``: the block the assembly closed with this attempt's id (``# End of saved preferences for
+      attempt <id>``), read exactly. The id exists only once the launch has begun, so no task text can carry
+      it; any other block in the prompt is not evidence.
+    - ``older-format``: a prompt from before that closing line, whose one bootstrap section (heading up to
+      the empty line before the assignment or a frame's goal) holds record headers of the older renderer.
+      Its bodies were not indented and could hold look-alike lines, so the ids are unconfirmed.
+    - ``ambiguous``: such an older prompt with more than one candidate section; nothing is claimed.
+    - ``none``: no block for this attempt (a block in the current format without this attempt's closing
+      line is a quotation, not a delivery).
+    """
+    lines = text.split("\n")
+    close = f"{_MEMORY_CLOSE}{attempt_id}" if attempt_id and _ATTEMPT_ID_RE.match(attempt_id) else None
+    if close and close in lines:
+        end = len(lines) - 1 - lines[::-1].index(close)
+        start = next((n for n in range(end - 1, -1, -1) if lines[n] == _MEMORY_HEAD), None)
+        if start is None:
+            return {"evidence": "none", "records": []}
+        records, current = [], None
+        for line in lines[start + 1:end]:
+            found = _delivered_line(line)
+            if found:
+                current = {"id": found[1], "form": found[0], "why": found[2], "body": None}
+                records.append(current)
+                current = current if found[0] == "body" else None
+            elif line.startswith("  ") and current is not None:
+                current["body"] = (current["body"] + "\n" if current["body"] is not None else "") + line[2:]
+            elif line.startswith(_MEMORY_TITLE_LEAD) or _MEMORY_COUNT.match(line):
+                current = None
+            else:   # the assembly writes nothing else here
+                return {"evidence": "none", "records": []}
+        return {"evidence": "current", "records": records}
+    # Older prompts: the bootstrap section by its structure, record headers of the older renderer only.
+    # A section whose block is in the current format but lacks this attempt's closing line is a quotation.
+    older_blocks = []
+    for n, line in enumerate(lines):
+        if line != BOOTSTRAP_SECTION_HEAD:
+            continue
+        end = next((e for e in range(n + 1, len(lines) - 1)
+                    if lines[e] == "" and lines[e + 1] in _BOOTSTRAP_NEXT_HEADS), None)
+        section = lines[n + 1:end] if end is not None else []
+        if _MEMORY_HEAD not in section:
+            continue
+        block = section[section.index(_MEMORY_HEAD) + 1:]
+        ids, quotation = [], False
+        for at, item in enumerate(block):
+            if item.startswith(_BOOTSTRAP_TAIL):
+                break
+            m = _DELIVERED_HEAD.match(item)
+            # Only the current renderer indents bodies or closes a block: such a block without this
+            # attempt's closing line is a quotation, not an older delivery.
+            if item.startswith(_MEMORY_CLOSE) or (
+                    m and m.group("why") and at + 1 < len(block) and block[at + 1].startswith("  ")):
+                quotation = True
+                break
+            if m:
+                ids.append((m.group("id"), m.group("why")))
+        if ids and not quotation:
+            older_blocks.append(ids)
+    if len(older_blocks) > 1:
+        return {"evidence": "ambiguous", "records": []}
+    if not older_blocks:
+        return {"evidence": "none", "records": []}
+    return {"evidence": "older-format",
+            "records": [{"id": rid, "form": "body", "why": why, "body": None} for rid, why in older_blocks[0]]}
+
+
+def _archived_attempt_prompt(jobs, row) -> str:
+    from dispatch_contract_roots import validate_dispatch_log_dir
+    from dispatch_log_retention import _prompt_name_for_log_name
+
+    meta = row.metadata
+    log = Path(meta["log_file"])
+    harness = meta.get("harness")
+    # Use only the registered adapter's canonical sibling, never a path from the request.
+    if not log.is_absolute() or validate_dispatch_log_dir(jobs, log.parent) != log.parent:
+        raise ValueError("attempt log directory mismatch")
+    if log.name not in {f"{row.slug}.{row.attempt_id}.{harness}.jsonl", f"{row.slug}.{harness}.jsonl"}:
+        raise ValueError("attempt log name mismatch")
+    path = log.with_name(_prompt_name_for_log_name(log.name, harness))
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="utf-8", newline="") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("attempt prompt is not a regular file")
+        return handle.read()
+
+
+def _carried_memory_baselines(text, attempt_id) -> dict[str, str | None] | None:
+    """Return {} for a quiet turn, None for broken evidence. A retired ID maps to None."""
+    lines = text.split("\n")
+    starts = [n for n, line in enumerate(lines) if line == _CHANGES_HEAD]
+    ends = [n for n, line in enumerate(lines) if line.startswith(_CHANGES_CLOSE)]
+    if not starts and not ends:
+        if not text.strip() or any(_UPDATED_REF.match(line) or _REPLACED_REF.match(line) for line in lines):
+            return None
+        return {}
+    if len(starts) != 1 or len(ends) != 1 or ends[0] <= starts[0] + 1:
+        return None
+    close = _CHANGES_CLOSE + attempt_id + " · "
+    footer = lines[ends[0]]
+    if not footer.startswith(close):
+        return None
+    refs = {}
+    for pair in footer[len(close):].split():
+        match = _CHANGE_REF.fullmatch(pair)
+        if not match or match[1] in refs:
+            return None
+        refs[match[1]] = match[2]
+    for line in lines[starts[0] + 1:ends[0]]:
+        replacement = _REPLACED_REF.match(line)
+        if replacement:
+            source, target = replacement.groups()
+            if source in refs or not refs.get(target):
+                return None
+            refs[source] = None
+        else:
+            update = _UPDATED_REF.match(line)
+            if not update or not refs.get(update[1]):
+                return None
+    return refs
+
+
+def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field_only, mem):
+    """Walk the retained chain newest first. A missing ID in a footer may have been hidden then."""
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
+    from dispatch_registry_cache import registry_read_scope
+    from unit_continue import session_id_of
+
+    baselines, seen, lineage = {}, {attempt_id}, None
+    session_id = None
+    with registry_read_scope():
+        while previous:
+            if previous in seen or not _ATTEMPT_ID_RE.fullmatch(previous):
+                return {}
+            seen.add(previous)
+            try:
+                row = exact_attempt_row(jobs, previous)
+            except JoinContractError:
+                break
+            meta = row.metadata
+            if meta.get("launch_started") != "1" or Path(row.raw.split("\t")[3]).resolve() != worktree:
+                return {}
+            worker_type = meta.get("worker_type")
+            if owner_field_only and (worker_type != "owner" or meta.get("dispatch_depth") != "1"):
+                return {}
+            binding = (meta.get("owner_route_id") or meta.get("route_id"),
+                       meta.get("owner_route_hash") or meta.get("route_hash"),
+                       meta.get("route_node"), meta.get("harness"), worker_type, meta.get("unit"))
+            if lineage is not None and lineage != binding:
+                return {}
+            lineage = binding
+            try:
+                text = _archived_attempt_prompt(jobs, row)
+            except (OSError, ValueError):
+                break  # Keep newer confirmed deliveries, but never bridge a gap in the archive.
+            recorded_session = session_id_of(meta)
+            if recorded_session:
+                if session_id and session_id != recorded_session:
+                    break
+                session_id = recorded_session
+            resumed = meta.get("session") == "resumed"
+            if resumed:
+                boundary = _RESUME_INPUT.search(text)
+                if boundary is None:
+                    break  # A torn prefix can look exactly like a turn without changes.
+                text = text[:boundary.start()]
+            delivered = parse_delivered_memory(text, previous)
+            if delivered["evidence"] == "current":
+                for record in delivered["records"]:
+                    rid, body = record["id"], record["body"]
+                    if (record["form"] == "body" and body is not None and "=" not in rid
+                            and not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX)):
+                        baselines.setdefault(rid, hashlib.sha256(body.encode("utf-8")).hexdigest())
+                break
+            if not resumed or delivered["evidence"] != "none" or _MEMORY_HEAD in text:
+                break
+            carried = _carried_memory_baselines(text, previous)
+            if carried is None:
+                break
+            for rid, digest in carried.items():
+                baselines.setdefault(rid, digest)
+            previous = (meta.get("automatic_retry_of") if worker_type == "owner" else None) or meta.get("continues_attempt_id")
+    return {rid: digest for rid, digest in baselines.items() if digest is not None}
+
+
+def memory_changes_block(jobs, prev_attempt_id, *, attempt_id, labels, worktree, owner_field_only=False) -> str:
+    """Report changes since a registered predecessor's kept input, for a resumed session only."""
+    try:
+        if not (attempt_id and _ATTEMPT_ID_RE.fullmatch(attempt_id) and prev_attempt_id):
+            return ""
+        mem_dir = str(_REPO_ROOT / "tools" / "memory")
+        if mem_dir not in sys.path:
+            sys.path.insert(0, mem_dir)
+        import mem
+
+        jobs, worktree = Path(jobs), Path(worktree or ".").resolve(strict=True)
+        if not worktree.is_dir() or not mem.DB.is_file():
+            return ""
+        baselines = _retained_memory_baselines(jobs, prev_attempt_id, attempt_id, worktree, owner_field_only, mem)
+        if not baselines:
+            return ""
+        project = mem.project_key(worktree)
+        refs = [{"id": rid, "body_sha256": digest} for rid, digest in baselines.items()]
+        visible, changes = mem.reference_view(refs, project=project, labels=labels,
+                                              owner_field_only=owner_field_only)
+        lines, reported = [], {}
+        for change, line in mem.reference_change_lines(changes):
+            lines.append(line)
+            baselines.pop(change["id"], None)
+            reported[change.get("to", change["id"])] = change["body_sha256"]
+        if not lines:
+            return ""
+        # A footer is part of the prompt too. Do not copy IDs that are no longer visible.
+        # A visible change dropped by the budget keeps its old baseline for the next turn.
+        deferred = {change["id"] for change in changes}
+        baseline = {rid: digest for rid, digest in baselines.items() if rid in visible or rid in deferred}
+        baseline.update(reported)
+        footer = " ".join(f"{rid}={digest}" for rid, digest in baseline.items())
+        return "\n".join([_CHANGES_HEAD, *lines, _CHANGES_CLOSE + attempt_id + " · " + footer])
+    except Exception:  # A missing or unreadable baseline never prevents continuation.
+        return ""
+
+
+def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
+                         evidence: str = "current") -> dict[str, str]:
+    """Each delivered record's state now, read-only, as ``<record>; <text>; <recipient>``.
+
+    ``<record>`` is the current row against the lookup's own fences: ``active``, ``expired``,
+    ``superseded by <id>``, ``merged into <id>`` (a settled split key; its last state from the log),
+    ``withheld (flagged)``, ``not found``. ``<text>`` compares what the prompt
+    carried: a whole body ``unchanged``/``changed since delivery``; a body the renderer cut is only an
+    excerpt (``delivered excerpt unchanged; full text not compared``); a title or an older prompt falls back
+    to the record's date (``changed since delivery`` or ``delivered text not recoverable``). ``<recipient>``
+    asks whether the record's conditions still hold for that worker's ``labels`` in its ``worktree``'s project
+    (the same predicate the lookup uses); without those facts, or once the worktree is gone, it is
+    ``recipient qualification unknown``. Nothing of a
+    record's text or labels is returned. Failure: ``unknown``."""
+    items = list(items)
+    states = {item["id"]: "unknown" for item in items}
+    if not items:
+        return states
+    try:
+        mem_dir = str(Path(_REPO_ROOT) / "tools" / "memory")
+        if mem_dir not in sys.path:
+            sys.path.insert(0, mem_dir)
+        import mem as _mem
+        if not _mem.DB.is_file():
+            return states
+        ids = list(dict.fromkeys(item["id"] for item in items))
+        project = (_mem.project_key(Path(worktree)) if worktree and Path(str(worktree)).is_dir() else None)
+        con = sqlite3.connect(_mem.DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        try:
+            con.execute("BEGIN")
+            placeholders = ",".join("?" * len(ids))
+            found = {row[0]: row for row in con.execute(
+                "SELECT id,status,superseded_by,updated,expires,injection_flag,body,topics,scope,cwd_origin,"
+                f"{_mem.settled_preference_sql(con, 'r.id')} FROM records r WHERE id IN ({placeholders})", ids)}
+            conflicts = {}
+            if len(found) < len(ids) and _mem.has_sync_conflicts(con):
+                conflicts = dict(con.execute(
+                    "SELECT record_id,min(json_extract(CAST(variant_bytes AS TEXT),'$.type')='preference') "
+                    "FROM sync_conflicts WHERE resolved_by IS NULL AND project_key IN ('global',?) "
+                    f"AND record_id IN ({placeholders}) GROUP BY record_id", [project, *ids]))
+            merged = {rid: _mem.merge_trail(con, rid, project=project)
+                      for rid in ids if rid not in found and rid not in conflicts}
+        finally:
+            con.close()
+        today = datetime.now().date().isoformat()
+        for item in items:
+            row = found.get(item["id"])
+            trail = merged.get(item["id"])
+            if trail and trail["visible"]:
+                target = trail["chain"][0][0] or "a record that is not visible here"
+                last = trail["prior"]
+                if last is None:
+                    text = "delivered text not recoverable"
+                    if evidence == "older-format":
+                        text += " (older prompt format: delivery unconfirmed)"
+                    states[item["id"]] = f"merged into {target}; {text}; recipient qualification unknown"
+                    continue
+                row = (item["id"], "merged", target, last.get("updated"), last.get("expires"),
+                       last.get("injection_flag"), last.get("body"), json.dumps(last.get("topics") or []),
+                       last.get("scope"), last.get("cwd_origin"), 1)
+            if row is None:
+                rid = item["id"]
+                if rid in conflicts:
+                    kind = "preference" if conflicts[rid] else "record"
+                    states[rid] = f"withheld (conflicting {kind}); current text unresolved; no longer qualifies for this recipient"
+                else:
+                    states[rid] = "not found"
+                continue
+            _id, status, successor, updated, expires, flagged, body, topics, scope, origin, settled = row
+            if status == "superseded" and successor:
+                state = f"superseded by {successor}"
+            elif status == "merged":
+                state = f"merged into {successor}"
+            elif status != "active":
+                state = str(status or "unknown")
+            elif flagged:
+                state = "withheld (flagged)"
+            elif not settled:
+                state = "withheld (conflicting preference)"
+            elif expires and str(expires) < today:
+                state = "expired"
+            else:
+                state = "active"
+            delivered = item.get("body")
+            if evidence == "current" and item.get("form") == "body" and delivered is not None:
+                same = _mem.bootstrap_clean_body(body) == delivered
+                if delivered.endswith(" … (truncated)"):
+                    text = ("delivered excerpt unchanged; full text not compared" if same
+                            else "changed since delivery")
+                else:
+                    text = "unchanged since delivery" if same else "changed since delivery"
+            elif since and updated and str(updated)[:10] > since[:10]:
+                text = "changed since delivery"
+            else:
+                text = "delivered text not recoverable"
+            if evidence == "older-format":
+                text += " (older prompt format: delivery unconfirmed)"
+            if not settled:
+                recipient = "no longer qualifies for this recipient"
+            elif labels is None or not project:
+                recipient = "recipient qualification unknown"
+            elif (scope == "global" or origin == project) and _mem.bootstrap_qualifies(topics, labels, project):
+                recipient = "still qualifies for this recipient"
+            else:
+                recipient = "no longer qualifies for this recipient"
+            states[item["id"]] = f"{state}; {text}; {recipient}"
+    except Exception:
+        pass
+    return states
+
+
 _FIELD_LABEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
@@ -3178,9 +3563,16 @@ def _work_style_labels(args) -> tuple[str, ...]:
         except Exception:
             route = {}
         nodes = route.get("nodes") or []
-        if worker_type == "owner" and any(n.get("dispatch_depth") == 2 for n in nodes):
+        # A one-shot owner does the work itself even when its route also has independent review
+        # nodes at depth 2; only an owner that runs the stages is a conductor.
+        if worker_type == "owner" and not one_shot_owner(route) and any(
+                isinstance(n, dict) and n.get("dispatch_depth") == 2 for n in nodes):
             return ()
         field = route.get("field")
+        if not field and worker_type == "frame":
+            # A frame route seals no field; the field the caller typed is recorded as a request hint.
+            hints = (route.get("work_request") or {}).get("routing_hints")
+            field = hints.get("field") if isinstance(hints, dict) else None
         if isinstance(field, str) and _FIELD_LABEL_RE.match(field):
             labels.append(f"field:{field}")
         return tuple(labels)
@@ -3231,13 +3623,17 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
                         "(after this turn's instruction and the project's conventions, before the unit's defaults; ")
             else:
                 head = "Saved preferences from memory ("
+            attempt = str(getattr(args, "attempt_id", None) or "")
+            # The closing line names the attempt this block was assembled for: the status readback takes
+            # only a block it closes, so a copy quoted in a task can never pass for the delivered one.
+            close = f"{_MEMORY_CLOSE}{attempt}\n" if _ATTEMPT_ID_RE.match(attempt) else ""
             lines.append(f"- {head}reference only; apply only what fits your assignment; "
-                         "do not write, curate, or sync memory):\n" + memory + "\n")
+                         "do not write, curate, or sync memory):\n" + memory + "\n" + close)
         if not lines:
             return ""
         tail = ("- If format guidance and your inputs disagree: content follows the inputs, "
                 "format follows these conventions.\n" if decl else "")
-        return "Unit bootstrap material (runtime-supplied, read-only reference):\n" + "".join(lines) + tail + "\n"
+        return BOOTSTRAP_SECTION_HEAD + "\n" + "".join(lines) + tail + "\n"
     except Exception:
         return ""
 

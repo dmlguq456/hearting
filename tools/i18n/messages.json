@@ -4670,13 +4670,33 @@
    "en": "You can now {command} or close it.",
    "ko": "이제 {command} 하거나 닫아도 됩니다."
   },
+  "tidy.stage_compacted": {
+   "en": "Compaction confirmed — waiting to send the continue",
+   "ko": "압축 확인됨 — 이어서해 전송 대기"
+  },
+  "tidy.stage_compacting": {
+   "en": "/compact typed — confirming compaction",
+   "ko": "/compact 입력됨 — 압축 확인 중"
+  },
+  "tidy.stage_reserved": {
+   "en": "Card saved — /compact booked, will type when the input box is empty",
+   "ko": "카드 저장됨 — /compact 예약, 입력창 비면 입력"
+  },
   "tidy.undo.already": {
    "en": "already undone",
    "ko": "이미 되돌렸습니다"
   },
+  "tidy.undo.already_back": {
+   "en": "already as before the batch, nothing written: {records}",
+   "ko": "이미 묶음 전 상태라 쓰지 않음: {records}"
+  },
   "tidy.undo.changed": {
    "en": "record {record} changed after the batch was applied",
    "ko": "{record} 기록이 묶음 적용 뒤에 바뀌었습니다"
+  },
+  "tidy.undo.conflict": {
+   "en": "record {record} has unresolved sync variants; settle them with mem resolve, then run undo again",
+   "ko": "{record} 기록에 풀리지 않은 동기화 변형이 있습니다. mem resolve로 정한 뒤 다시 되돌리세요"
   },
   "tidy.undo.done": {
    "en": "{count} undone, nothing deleted",
@@ -4713,6 +4733,10 @@
   "tidy.undo.takedown_failed": {
    "en": "could not take {record} out of use: {error}",
    "ko": "{record} 내리기 실패: {error}"
+  },
+  "tidy.undo.unknown_state": {
+   "en": "record {record}: this batch's journal does not say what it wrote, so undo left everything as it is",
+   "ko": "{record} 기록: 이 묶음의 기록에 무엇을 썼는지가 없어 되돌리지 않았습니다"
   },
   "viewer.busy": {
    "en": "Port {port} is already in use by another service or root. Try hearting view --port 0 for a free port.",
