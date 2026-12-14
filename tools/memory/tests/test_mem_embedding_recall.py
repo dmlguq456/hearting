@@ -189,5 +189,119 @@ class EmbeddingRecallTest(unittest.TestCase):
         self.assertEqual(missing, off)
 
 
+    def test_no_touch_enabled_never_downloads_or_writes(self):
+        self.seed()
+        model_dir = self.root / "no-model"
+        off = self.mem("recall", "alpha beta", "--limit", "1", "--no-touch").stdout
+        out = self.mem("recall", "alpha beta", "--limit", "1", "--no-touch",
+                       MEM_EMBEDDING_RECALL="1",
+                       MEM_EMBEDDING_MODEL_DIR=str(model_dir)).stdout
+        self.assertEqual(out, off)
+        self.assertFalse(model_dir.exists())
+        self.assertEqual(self.embedding_rows(), [])
+
+    def test_changed_body_is_reembedded_and_found_again(self):
+        self.seed()
+        first = self.mem("recall", "alpha beta", "--limit", "1", **self.enabled()).stdout
+        self.assertIn(f"{self.b} (임베딩 이웃)", first)
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            sha_before = con.execute(
+                "SELECT text_sha256 FROM record_embeddings WHERE record_id=?",
+                (self.b,)).fetchone()[0]
+        self.mem("add", "durable", "preference",
+                 "alpha beta " * 12 + "newly refreshed alpha beta",
+                 "--scope", "global", "--source", "embed-fixture-2",
+                 "--headline", "plain note")
+        second = self.mem("recall", "alpha beta", "--limit", "1", **self.enabled()).stdout
+        self.assertIn(f"{self.b} (임베딩 이웃)", second)
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            sha_after = con.execute(
+                "SELECT text_sha256 FROM record_embeddings WHERE record_id=?",
+                (self.b,)).fetchone()[0]
+        self.assertNotEqual(sha_before, sha_after)
+
+    def test_slow_download_hits_the_deadline_and_stays_fts_only(self):
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "100000000")
+                self.end_headers()
+                self.wfile.write(b"x" * 1024)
+                self.wfile.flush()
+                time.sleep(30)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.seed()
+        off = self.mem("recall", "alpha beta", "--limit", "1").stdout
+        started = time.monotonic()
+        out = self.mem("recall", "alpha beta", "--limit", "1",
+                       MEM_EMBEDDING_RECALL="1",
+                       MEM_EMBEDDING_MODEL_DIR=str(self.root / "slow-model"),
+                       MEM_EMBEDDING_MODEL_BASE=
+                       f"http://127.0.0.1:{server.server_address[1]}/").stdout
+        elapsed = time.monotonic() - started
+        self.assertEqual(out, off)
+        self.assertLess(elapsed, 40)
+        leftovers = list((self.root / "slow-model").glob("*.part")) \
+            if (self.root / "slow-model").exists() else []
+        self.assertEqual(leftovers, [])
+
+    def test_locked_cache_write_is_skipped_without_stalling(self):
+        import time
+        self.seed()
+        self.mem("recall", "alpha beta", "--limit", "1", **self.enabled())
+        self.add("note about pairing things alpha beta alpha beta alpha beta",
+                 headline="plain note")
+        db = self.root / "store" / "memory.db"
+        holder = sqlite3.connect(db)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            subprocess.run([sys.executable, str(MEM), "recall", "alpha beta", "--limit", "1"],
+                           cwd=self.root / "project", env=self.env(),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            off_started = time.monotonic()
+            locked_off = subprocess.run(
+                [sys.executable, str(MEM), "recall", "alpha beta", "--limit", "1"],
+                cwd=self.root / "project", env=self.env(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            off_elapsed = time.monotonic() - off_started
+            on_started = time.monotonic()
+            locked_on = subprocess.run(
+                [sys.executable, str(MEM), "recall", "alpha beta", "--limit", "1"],
+                cwd=self.root / "project", env=self.env(**self.enabled()),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            on_elapsed = time.monotonic() - on_started
+        finally:
+            holder.rollback()
+            holder.close()
+        self.assertEqual(locked_off.returncode, 0, locked_off.stderr)
+        self.assertEqual(locked_on.returncode, 0, locked_on.stderr)
+        self.assertIn(self.a.encode(), locked_on.stdout)
+        self.assertLess(on_elapsed, off_elapsed + 3.0,
+                        f"off={off_elapsed:.1f}s on={on_elapsed:.1f}s")
+
+    def test_delete_removes_the_embedding_row(self):
+        self.seed()
+        self.mem("recall", "alpha beta", "--limit", "1", **self.enabled())
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            self.assertIsNotNone(con.execute(
+                "SELECT 1 FROM record_embeddings WHERE record_id=?", (self.c,)).fetchone())
+        self.mem("delete", self.c)
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            self.assertIsNone(con.execute(
+                "SELECT 1 FROM record_embeddings WHERE record_id=?", (self.c,)).fetchone())
+
+
 if __name__ == "__main__":
     unittest.main()

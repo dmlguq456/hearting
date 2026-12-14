@@ -30,7 +30,6 @@ callers that go through this module. `split_module_fixture.patch_split` and
 `set_split` reach this file and every part that binds the name.
 """
 import argparse, contextlib, datetime, fcntl, functools, hashlib, io, json, math, os, re, select, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
-from array import array
 from collections import namedtuple
 from pathlib import Path
 
@@ -2381,10 +2380,16 @@ def _append_write_event(action, rid, tier=None, scope=None, rtype=None, actor=No
 # ONNX int8 multilingual-e5-small, downloaded on first enabled use. Any failure
 # (no runtime library, no model, broken weights) degrades to plain FTS recall:
 # this path must never make recall fail or change its output when it cannot run.
-_EMBEDDING_MODEL_REV = "multilingual-e5-small-onnx-int8-v1"
-_EMBEDDING_MODEL_BASE = "https://huggingface.co/intfloat/multilingual-e5-small/resolve/main/"
-_EMBEDDING_MODEL_FILES = (("model.onnx", "onnx/model_qint8_avx512_vnni.onnx"),
-                          ("tokenizer.json", "onnx/tokenizer.json"))
+_EMBEDDING_MODEL_COMMIT = "614241f622f53c4eeff9890bdc4f31cfecc418b3"
+_EMBEDDING_MODEL_REV = "multilingual-e5-small-onnx-int8-" + _EMBEDDING_MODEL_COMMIT[:12] + "-v1"
+_EMBEDDING_MODEL_BASE = ("https://huggingface.co/intfloat/multilingual-e5-small/resolve/"
+                         + _EMBEDDING_MODEL_COMMIT + "/")
+_EMBEDDING_MODEL_FILES = (
+    ("model.onnx", "onnx/model_qint8_avx512_vnni.onnx",
+     "dd476dd0c2514e9b9be83aeb3853fac0763e0bdf4a71645407587d77c48a2d88"),
+    ("tokenizer.json", "onnx/tokenizer.json",
+     "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"))
+_EMBEDDING_DOWNLOAD_SECONDS = 20.0
 _EMBEDDING_NEIGHBOR_COUNT = 3
 _EMBEDDING_MIN_COSINE = 0.85
 _EMBEDDING_BACKFILL_PER_RECALL = 100
@@ -2400,20 +2405,53 @@ def _embedding_model_dir():
     return STORE.parent / "embedding-model"
 
 
+def _embedding_file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _embedding_download_model():
-    """Fetch the quantized model and tokenizer into the model dir; raise on failure."""
+    """Fetch the pinned quantized model and tokenizer; raise on any failure.
+
+    The whole download (both files) shares one deadline: a slow-drip server
+    cannot stall recall past it, and the partial file is discarded. Each
+    completed file's sha256 must match the pinned value or the download is
+    abandoned (the caller then stays FTS-only)."""
     import urllib.request
     target = _embedding_model_dir()
     target.mkdir(parents=True, exist_ok=True)
-    for local_name, remote_path in _EMBEDDING_MODEL_FILES:
+    base = os.environ.get("MEM_EMBEDDING_MODEL_BASE") or _EMBEDDING_MODEL_BASE
+    deadline = time.monotonic() + _EMBEDDING_DOWNLOAD_SECONDS
+    for local_name, remote_path, want_sha in _EMBEDDING_MODEL_FILES:
         dest = target / local_name
-        if dest.is_file() and dest.stat().st_size > 0:
+        if dest.is_file() and _embedding_file_sha256(dest) == want_sha:
             continue
-        tmp = target / (local_name + ".part")
-        with urllib.request.urlopen(_EMBEDDING_MODEL_BASE + remote_path, timeout=300) as response, \
-                open(tmp, "wb") as stream:
-            shutil.copyfileobj(response, stream, length=1024 * 1024)
-        os.replace(tmp, dest)
+        tmp = target / f"{local_name}.{os.getpid()}.part"
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("embedding model download deadline")
+            with urllib.request.urlopen(base + remote_path, timeout=remaining) as response, \
+                    open(tmp, "wb") as stream:
+                while True:
+                    chunk = response.read(1024 * 256)
+                    if not chunk:
+                        break
+                    stream.write(chunk)
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("embedding model download deadline")
+            if _embedding_file_sha256(tmp) != want_sha:
+                raise ValueError("embedding model sha256 mismatch")
+            os.replace(tmp, dest)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     return target
 
 
@@ -2483,115 +2521,129 @@ def _embedding_passage(headline, body):
     return "passage: " + ((headline or "") + "\n" + (body or ""))[:2000]
 
 
-def _embedding_neighbors(query, exclude_ids, *, tier=None, scope=None, cwd=None,
-                         include_superseded=False, topic=None, writable=True):
+def _embedding_neighbors(query, exclude_ids, con, *, tier=None, scope=None, cwd=None,
+                         include_superseded=False, topic=None):
     """Up to 3 embedding-neighbor rows (recall 9-tuples) after the FTS results.
 
-    Fills missing/stale vectors lazily (at most _EMBEDDING_BACKFILL_PER_RECALL
-    per call, writable recalls only), then scans by cosine. Never raises."""
+    Reads (and lazily fills, at most _EMBEDDING_BACKFILL_PER_RECALL per call)
+    on the caller's own connection, so neighbors share the FTS snapshot. The
+    model is only touched after the table check shows there is work for it.
+    Never raises; a locked cache write is skipped instead of stalling."""
     try:
         return _embedding_neighbors_inner(
-            query, exclude_ids, tier=tier, scope=scope, cwd=cwd,
-            include_superseded=include_superseded, topic=topic, writable=writable)
+            query, exclude_ids, con, tier=tier, scope=scope, cwd=cwd,
+            include_superseded=include_superseded, topic=topic)
     except Exception:
         return []
 
 
-def _embedding_neighbors_inner(query, exclude_ids, *, tier, scope, cwd,
-                               include_superseded, topic, writable):
-    vectors = _embedding_encode([])  # probe: builds/downloads the runtime once
-    if vectors is None:
-        return []
-    con = get_con() if writable else _migration_read_connection()
-    try:
-        conds, params = [], []
-        if tier:
-            conds.append("r.tier=?"); params.append(tier)
-        if scope:
-            conds.append("r.scope=?"); params.append(scope)
-        if cwd:
-            conds.append("(r.scope='global' OR r.cwd_origin=?)"); params.append(cwd)
-        if not include_superseded:
-            conds.append("r.status='active'")
-            conds.append(_unexpired_sql("r")); params.append(today())
-        if topic:
-            conds.append("EXISTS (SELECT 1 FROM record_topics rt "
-                         "WHERE rt.record_id=r.id AND rt.topic=?)")
-            params.append(topic.casefold())
-        conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
-        where = " AND ".join(conds) if conds else "1"
+def _embedding_neighbors_inner(query, exclude_ids, con, *, tier, scope, cwd,
+                               include_superseded, topic):
+    from array import array
+    conds, params = [], []
+    if tier:
+        conds.append("r.tier=?"); params.append(tier)
+    if scope:
+        conds.append("r.scope=?"); params.append(scope)
+    if cwd:
+        conds.append("(r.scope='global' OR r.cwd_origin=?)"); params.append(cwd)
+    if not include_superseded:
+        conds.append("r.status='active'")
+        conds.append(_unexpired_sql("r")); params.append(today())
+    if topic:
+        conds.append("EXISTS (SELECT 1 FROM record_topics rt "
+                     "WHERE rt.record_id=r.id AND rt.topic=?)")
+        params.append(topic.casefold())
+    conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
+    where = " AND ".join(conds) if conds else "1"
 
-        has_table = con.execute(
-            "SELECT name FROM sqlite_master WHERE name='record_embeddings'").fetchone()
-        if writable and not has_table:
+    # Table check first: the model (and any download) is only touched when
+    # there is actually something to embed or scan.
+    has_table = con.execute(
+        "SELECT name FROM sqlite_master WHERE name='record_embeddings'").fetchone()
+    if not has_table:
+        try:
+            con.execute("PRAGMA busy_timeout = 0")
             con.execute(
                 "CREATE TABLE IF NOT EXISTS record_embeddings("
                 "record_id TEXT PRIMARY KEY, model_rev TEXT NOT NULL,"
                 " text_sha256 TEXT NOT NULL, vec BLOB NOT NULL)")
             con.commit()
-            has_table = True
-
-        if writable and has_table:
-            stale = con.execute(
-                f"SELECT r.id, r.headline, r.body FROM records r WHERE {where} AND NOT EXISTS ("
-                "SELECT 1 FROM record_embeddings e WHERE e.record_id=r.id AND e.model_rev=?)"
-                " ORDER BY r.updated DESC, r.id LIMIT ?",
-                [*params, _EMBEDDING_MODEL_REV, _EMBEDDING_BACKFILL_PER_RECALL]).fetchall()
-            fresh = []
-            for rid, headline, body in stale:
-                passage = _embedding_passage(headline, body)
-                fresh.append((rid, passage,
-                              hashlib.sha256(passage.encode("utf-8")).hexdigest()))
-            if fresh:
-                encoded = _embedding_encode([passage for _rid, passage, _sha in fresh])
-                if encoded is None:
-                    return []
-                con.execute("BEGIN IMMEDIATE")
-                try:
-                    for (rid, _passage, sha), vector in zip(fresh, encoded):
-                        con.execute(
-                            "INSERT OR REPLACE INTO record_embeddings VALUES (?,?,?,?)",
-                            (rid, _EMBEDDING_MODEL_REV, sha,
-                             array("f", vector).tobytes()))
-                    con.commit()
-                except Exception:
-                    con.rollback()
-                    raise
-
-        if not has_table:
+        except sqlite3.OperationalError:
             return []
-        rows = con.execute(
-            f"SELECT r.id, r.tier, r.scope, r.type, r.cwd_origin,"
-            f" substr(r.body,1,160), r.strength, r.delivery_state, r.headline, r.body,"
-            f" e.vec, e.text_sha256"
-            f" FROM record_embeddings e JOIN records r ON r.id=e.record_id"
-            f" WHERE e.model_rev=? AND {where}",
-            [_EMBEDDING_MODEL_REV, *params]).fetchall()
-        query_vector = _embedding_encode(["query: " + (query or "")])
-        if not query_vector:
+        has_table = True
+
+    # Recompute candidates: no vector yet, or the stored input hash no longer
+    # matches the current headline+body — combined, newest first, capped.
+    stale = []
+    for rid, headline, body, sha in con.execute(
+            f"SELECT r.id, r.headline, r.body, e.text_sha256 FROM records r"
+            f" LEFT JOIN record_embeddings e ON e.record_id=r.id AND e.model_rev=?"
+            f" WHERE {where} ORDER BY r.updated DESC, r.id",
+            [_EMBEDDING_MODEL_REV, *params]).fetchall():
+        passage = _embedding_passage(headline, body)
+        digest = hashlib.sha256(passage.encode("utf-8")).hexdigest()
+        if sha != digest:
+            stale.append((rid, passage, digest))
+            if len(stale) >= _EMBEDDING_BACKFILL_PER_RECALL:
+                break
+    if stale:
+        encoded = _embedding_encode([passage for _rid, passage, _sha in stale])
+        if encoded is None:
             return []
-        query_vector = query_vector[0]
-        scored = []
-        for (rid, rt, rs, rtype, cwd_orig, snip, strength, delivery_state,
-             headline, body, blob, sha) in rows:
-            if rid in exclude_ids:
-                continue
-            if hashlib.sha256(
-                    _embedding_passage(headline, body).encode("utf-8")).hexdigest() != sha:
-                continue
-            vector = array("f")
-            vector.frombytes(blob)
-            if len(vector) != _EMBEDDING_DIM:
-                continue
-            score = sum(q * float(v) for q, v in zip(query_vector, vector))
-            if score >= _EMBEDDING_MIN_COSINE:
-                scored.append((-score, rid,
-                               (rid, rt, rs, rtype, cwd_orig, snip, strength or 1,
-                                0.0, delivery_state)))
-        scored.sort()
-        return [row for _neg, _rid, row in scored[:_EMBEDDING_NEIGHBOR_COUNT]]
-    finally:
-        con.close()
+        previous_timeout = con.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            con.execute("PRAGMA busy_timeout = 0")
+            con.execute("BEGIN IMMEDIATE")
+            for (rid, _passage, sha), vector in zip(stale, encoded):
+                con.execute(
+                    "INSERT OR REPLACE INTO record_embeddings VALUES (?,?,?,?)",
+                    (rid, _EMBEDDING_MODEL_REV, sha, array("f", vector).tobytes()))
+            con.commit()
+        except Exception:
+            try:
+                con.rollback()
+            except Exception:
+                pass
+        finally:
+            try:
+                con.execute(f"PRAGMA busy_timeout = {int(previous_timeout)}")
+            except Exception:
+                pass
+
+    rows = con.execute(
+        f"SELECT r.id, r.tier, r.scope, r.type, r.cwd_origin,"
+        f" substr(r.body,1,160), r.strength, r.delivery_state, r.headline, r.body,"
+        f" e.vec, e.text_sha256"
+        f" FROM record_embeddings e JOIN records r ON r.id=e.record_id"
+        f" WHERE e.model_rev=? AND {where}",
+        [_EMBEDDING_MODEL_REV, *params]).fetchall()
+    if not rows:
+        return []
+    query_vector = _embedding_encode(["query: " + (query or "")])
+    if not query_vector:
+        return []
+    query_vector = query_vector[0]
+    scored = []
+    for (rid, rt, rs, rtype, cwd_orig, snip, strength, delivery_state,
+         headline, body, blob, sha) in rows:
+        if rid in exclude_ids:
+            continue
+        if hashlib.sha256(
+                _embedding_passage(headline, body).encode("utf-8")).hexdigest() != sha:
+            continue
+        vector = array("f")
+        vector.frombytes(blob)
+        if len(vector) != _EMBEDDING_DIM:
+            continue
+        score = sum(q * float(v) for q, v in zip(query_vector, vector))
+        if score >= _EMBEDDING_MIN_COSINE:
+            scored.append((-score, rid,
+                           (rid, rt, rs, rtype, cwd_orig, snip, strength or 1,
+                            0.0, delivery_state)))
+    scored.sort()
+    return [row for _neg, _rid, row in scored[:_EMBEDDING_NEIGHBOR_COUNT]]
+
 
 
 def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
@@ -2752,22 +2804,23 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     if nr[0] not in seen_ids:
                         seen_ids.add(nr[0])
                         tagged.append((3, nr[7], -(nr[6] or 1), nr))
+            # Lexicographic rank: bucket, ascending score, then descending strength.
+            ranked = sorted(tagged, key=lambda e: (e[0], e[1], e[2]))
+            rows_final = [e[3] for e in ranked]
+
+            # Opt-in embedding neighbors trail the FTS results (never displace
+            # them), read on this same connection. Read-only recall
+            # (--no-touch) gets none: no model call, no download, no writes.
+            neighbor_rows = []
+            if touch and _embedding_enabled():
+                neighbor_rows = _embedding_neighbors(
+                    query, {row[0] for row in rows_final[:limit]}, con,
+                    tier=tier, scope=scope, cwd=encc,
+                    include_superseded=include_superseded, topic=topic)
         finally:
             if touch:
                 con.close()
 
-        # Lexicographic rank: bucket, ascending score, then descending strength.
-        ranked = sorted(tagged, key=lambda e: (e[0], e[1], e[2]))
-        rows_final = [e[3] for e in ranked]
-
-        # Opt-in embedding neighbors trail the FTS results (never displace
-        # them); off by default, and any failure leaves rows_final untouched.
-        neighbor_rows = []
-        if _embedding_enabled():
-            neighbor_rows = _embedding_neighbors(
-                query, {row[0] for row in rows_final[:limit]},
-                tier=tier, scope=scope, cwd=project_key(Path.cwd()) if cwd else None,
-                include_superseded=include_superseded, topic=topic, writable=touch)
         display_rows = rows_final[:limit] + neighbor_rows
         neighbor_ids = {row[0] for row in neighbor_rows}
 
@@ -4309,6 +4362,12 @@ def _delete_rows(con, rid):
     if _CAPSULE_OK:
         con.execute("DELETE FROM records_capsule_fts WHERE id=?", (rid,))
     con.execute("DELETE FROM record_topics WHERE record_id=?", (rid,))
+    # The derived embedding cache exists only when the opt-in path created it;
+    # deleting a record deletes its vector row with it (no-op when absent).
+    try:
+        con.execute("DELETE FROM record_embeddings WHERE record_id=?", (rid,))
+    except sqlite3.OperationalError:
+        pass
 
 
 def delete_record(rid, quiet=False, force=False):

@@ -425,7 +425,9 @@ store; `harness memory status` reports the recorded policy.
   `MEM_EMBEDDING_RECALL=1` enables embedding neighbors on explicit `recall`
   (off by default; never on `bootstrap-context` or `inject`).
   `MEM_EMBEDDING_MODEL_DIR` overrides where the model lives (default
-  `<store-dir>/embedding-model`).
+  `embedding-model/` beside the store directory, i.e. `STORE.parent /
+  "embedding-model"`). `MEM_EMBEDDING_MODEL_BASE` overrides the download
+  base URL (default the pinned Hugging Face commit).
 - `MEM_WRITE_EVENTS`, `MEM_ACTOR`, and `MEM_SID` override telemetry metadata.
 - `mem-recall-inject.sh` is the fail-open prompt bridge for `mem candidates`.
   It exposes only active current-project/global capsule headlines and IDs (at
@@ -444,14 +446,18 @@ the FTS results, marked `(임베딩 이웃)` in text output and
 `embedding_neighbor: true` in JSON. FTS ranking is unchanged and neighbors
 never displace an FTS hit; `bootstrap-context` and `inject` never use them.
 Off by default: no imports, no table, byte-identical output. When enabled,
-the quantized model and tokenizer download on first use into
-`<store-dir>/embedding-model` (override with `MEM_EMBEDDING_MODEL_DIR`);
-`onnxruntime` and `tokenizers` must be importable by the Python running
-`mem.py` — if they, the model, or the weights are missing or broken, recall
-silently stays FTS-only. Vectors live in the derived local-only
-`record_embeddings` table (excluded from export/sync, rebuilt locally);
-writes never embed — an enabled recall lazily fills at most 100
-missing/stale rows per call, so a later recall completes the backfill.
+the quantized model and tokenizer download on first use (pinned commit,
+sha256-verified, whole-download 20-second deadline) into
+`embedding-model/` beside the store directory (override with
+`MEM_EMBEDDING_MODEL_DIR`); `onnxruntime` and `tokenizers` must be
+importable by the Python running `mem.py` — if they, the model, or the
+weights are missing or broken, recall silently stays FTS-only. Vectors
+live in the derived local-only `record_embeddings` table (excluded from
+export/sync, rebuilt locally, deleted with their record); writes never
+embed — an enabled writable recall lazily fills at most 100
+missing-or-changed rows per call on its own connection (a locked cache
+write is skipped at once rather than stalling the FTS result), so a later
+recall completes the backfill. `--no-touch` recall never gets neighbors.
 
 ## Operational contract
 
