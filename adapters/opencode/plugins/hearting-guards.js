@@ -2787,7 +2787,7 @@ function createCompletionCarrier(ctx) {
       const origin = carrierOrigin(ctx)
       const client = prompter()
       if (!origin || typeof client?.get !== "function") return
-      if (!sharedServiceProcess()) { log("skip", "", "not-shared-service-process"); return }
+      if (!sharedServiceProcess()) return
       rearming = true
       let timeout
       const bounded = async call => {
