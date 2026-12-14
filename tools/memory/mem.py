@@ -6177,7 +6177,7 @@ function renderGraph(centerId, svg, noteEl) {
     const n = GN.get(id);
     const g = gel("g", {class: "gnode" + (id === centerId ? " center" : ""), "data-id": id});
     const title = gel("title", {});
-    title.textContent = (n.headline || "") + "\n" + n.type + " · " + n.tier + " · " + (n.status || "") + "\n" + id;
+    title.textContent = (n.headline || "") + "\\n" + n.type + " · " + n.tier + " · " + (n.status || "") + "\\n" + id;
     g.appendChild(title);
     const w = id === centerId ? 260 : 240, h = id === centerId ? 64 : 64;
     g.appendChild(gel("rect", {x: p.x - w / 2, y: p.y - h / 2, width: w, height: h, rx: 10}));

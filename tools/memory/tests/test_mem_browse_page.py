@@ -259,6 +259,19 @@ console.log(JSON.stringify(out));
         self.assertIn("g-b", out["cycleA"]["ids"])
         self.assertEqual((out["cycleA"]["ov"], out["cycleA"]["clip"]), (0, 0))
 
+    @unittest.skipUnless(shutil.which("node"), "node syntax-checks the generated page script")
+    def test_generated_page_script_is_valid_javascript(self):
+        # Regression: JS "\n" escapes inside the (non-raw) page template must
+        # reach the generated HTML as backslash-n, not literal newlines, or
+        # the whole page script fails to parse in the browser.
+        page, _data = self.browse_page()
+        script = re.search(r"<script>\n(.*?)</script>", page, re.S).group(1)
+        js = self.root / "page-script.js"
+        js.write_text(script, encoding="utf-8")
+        result = subprocess.run(["node", "--check", str(js)], text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
