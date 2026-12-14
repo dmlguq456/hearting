@@ -58,10 +58,12 @@ def _reset_for_tests():
 def _run(argv, runner=None):
     """Command output, or None when the read itself failed (distinct from an
     empty-but-successful answer, so failures never masquerade as absence)."""
-    if runner is not None:
-        return runner(argv)
+    fake_output = runner  # the test seam returns text; it starts no child process
+    if fake_output is not None:
+        return fake_output(argv)
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return proc.stdout if proc.returncode == 0 else None
