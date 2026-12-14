@@ -3324,6 +3324,47 @@ class CodexPeerReceiptTest(_TmpRootMixin, unittest.TestCase):
         for name in ("foreign", "handoff", "steered", "started", "later"):
             self.assertNotEqual(peer_message._read_pending(refs[name]).get("steer_turn_id"), "turn-1")
 
+    def test_prior_promotion_uses_current_recipient_index_without_full_scan(self):
+        first = self.queued_row("first", 1_000_001.0)
+        _text, new_ref = self.pending("newest")
+        with peer_message.pending_lock(new_ref):
+            peer_message._save_pending(dict(peer_message._read_pending(new_ref), created=1_000_100.0))
+        for i in range(5):
+            self.pending("unrelated %d" % i,
+                         recipient={"harness": "codex", "session_id": "other-%d" % i})
+        list(peer_message._pending_rows(recipient=self.recipient))  # publish the index
+        root = peer_message._recipient_index_write_root()
+        self.assertTrue(peer_message.read_recipient_index(root, "codex", "recipient").complete)
+        with mock.patch.object(peer_message, "_raw_pending_row", wraps=peer_message._raw_pending_row) as raw, \
+             mock.patch.object(peer_message, "deliver_pending_codex", return_value={"status": "queued"}):
+            promoted = peer_message._promote_prior_codex_rows(new_ref, timeout=1, start_interrupted=False)
+        self.assertEqual([item["ref"] for item in promoted], [first])
+        raw.assert_not_called()
+
+    def test_prior_promotion_stale_index_keeps_sender_scan_selection_and_order(self):
+        second = self.queued_row("second", 1_000_002.0)
+        self.queued_row("foreign", 1_000_000.0, sender=self.other_sender)
+        _text, new_ref = self.pending("newest")
+        with peer_message.pending_lock(new_ref):
+            peer_message._save_pending(dict(peer_message._read_pending(new_ref), created=1_000_100.0))
+        list(peer_message._pending_rows(recipient=self.recipient))
+        with mock.patch.object(peer_message, "_update_recipient_index"):
+            first = self.queued_row("first", 1_000_001.0)
+        root = peer_message._recipient_index_write_root()
+        self.assertFalse(peer_message.read_recipient_index(root, "codex", "recipient").complete)
+        original = peer_message._pending_rows
+        with mock.patch.object(peer_message, "deliver_pending_codex", return_value={"status": "queued"}), \
+             mock.patch.object(peer_message, "_pending_rows", side_effect=lambda **_kw: original(sender=self.sender)):
+            before = peer_message._promote_prior_codex_rows(new_ref, timeout=1, start_interrupted=False)
+        with mock.patch.object(peer_message, "deliver_pending_codex", return_value={"status": "queued"}), \
+             mock.patch.object(peer_message, "_indexed_pending_rows", wraps=peer_message._indexed_pending_rows) as indexed, \
+             mock.patch.object(peer_message, "_raw_pending_row", wraps=peer_message._raw_pending_row) as raw:
+            after = peer_message._promote_prior_codex_rows(new_ref, timeout=1, start_interrupted=False)
+        indexed.assert_called_once()
+        self.assertGreater(raw.call_count, 0)
+        self.assertEqual(after, before)
+        self.assertEqual([item["ref"] for item in after], [first, second])
+
     def test_prior_promotion_is_capped_and_reports_the_rest(self):
         rows = {"r%d" % i: ("older %d" % i, i, {}) for i in range(1, 7)}
         refs, new_ref, order, outcome = self.run_with_prior(rows)

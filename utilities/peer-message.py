@@ -3743,7 +3743,7 @@ def _promote_prior_codex_rows(ref, *, timeout, start_interrupted):
     if not recipient or recipient.get("harness") != "codex" or not recipient.get("session_id"):
         return []
     candidates = []
-    for other in _pending_rows(sender=row["from"]):
+    for other in _pending_rows(recipient=recipient):
         receipt = other.get("receipt")
         if (other["ref"] != ref
                 and _same_transfer_session(other.get("from"), row["from"])

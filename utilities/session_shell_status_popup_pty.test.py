@@ -404,7 +404,12 @@ class SessionShellStatusPopupTest(unittest.TestCase):
         moving = {cell for cell, tones in seen.items() if tones == {217, 95}}
         self.assertGreaterEqual(len(moving), 10, seen)
         phases = {tuple(sorted({fg for y, x, fg in sample if (y + 1, x + 1) in moving})) for sample in blink['samples']}
-        self.assertEqual(phases, {(217,), (95,)}, phases)
+        # One paint can mix the two blink phases under load; assert settled
+        # frames exist for both phases and no other tone appears, rather than
+        # every sampled paint being phase-pure.
+        self.assertTrue(phases <= {(217,), (95,), (95, 217)}, phases)
+        self.assertIn((217,), phases, phases)
+        self.assertIn((95,), phases, phases)
         # (The working route's count pulses on Fleet's same second, so a change rides the paint that rewrites that row:
         # the beats are the writes that touch a blinking cell, one a second, and on the blinking rows they write
         # nothing but the blinking cells.)

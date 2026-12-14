@@ -1961,11 +1961,17 @@ function scheduleInitialPaneProjection(ctx, binding, sid) {
 }
 
 function collectPreflight(command, args) {
+  // This runs inside the shared `opencode serve` service: a stuck preflight
+  // must time out into "no preflight text", never freeze every window. The
+  // 3000 ms bound matches the neighbouring mem.py call below.
   const result = spawnSync(preflight, [command, ...args], {
     cwd: root,
     env: { ...process.env, AGENT_HOME: root },
     encoding: "utf8",
+    timeout: 3000,
+    killSignal: "SIGKILL",
   })
+  if (result.error || result.signal) return ""
 
   return [result.stdout, result.stderr].filter(Boolean).join("\n").trim()
 }
