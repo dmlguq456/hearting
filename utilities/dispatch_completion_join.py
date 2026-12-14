@@ -949,6 +949,34 @@ def notice_ttl_eligible(record, observation: NoticeOwnerObservation) -> bool:
         return False
 
 
+def _codex_queue_ttl_eligible(record, observation: NoticeOwnerObservation) -> bool:
+    """The codex-native-queue TTL's eligibility rule, mirroring the notice core.
+
+    True only for a pending codex-native-queue record whose named attempts
+    (its attempt ids and parent attempt) appear in no successful, valid
+    registry observation -- live or archived. Anything unobserved, unparsed
+    or still present keeps the record; sent-ambiguous and claimed records
+    are never eligible here."""
+    try:
+        if observation.attempts is None or not isinstance(record, dict):
+            return False
+        if (record.get("state") != "pending"
+                or record.get("recipient_kind") != "codex-native-queue"):
+            return False
+        names = record.get("attempt_ids")
+        parent = record.get("parent_attempt_id")
+        if (not isinstance(names, list)
+                or not all(isinstance(name, str) and name for name in names)):
+            return False
+        names = set(names) | ({parent} if isinstance(parent, str) and parent else set())
+        if not names or names & observation.attempts:
+            return False
+        archived = observation.archived_attempts()
+        return archived is not None and not (names & archived)
+    except Exception:  # noqa: BLE001 -- an unjudged record is kept
+        return False
+
+
 def _notice_owner_row_unreceivable(attempt_id: str, observation: NoticeOwnerObservation) -> bool:
     """Whether the owner-session delivery of one observed attempt is refused for good.
 
@@ -1171,6 +1199,18 @@ def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
                         expiry = pending_delivery.expire_notice_past_ttl(
                             record_file, actor="dispatch-reconcile",
                             eligible=lambda value: notice_ttl_eligible(value, notice_owners))
+                    except (pending_delivery.PendingDeliveryError, OSError):
+                        expiry = "skipped"
+                elif (notice_owners.attempts is not None
+                        and record.get("recipient_kind") == "codex-native-queue"):
+                    # Same TTL + confirmed-absence rule as notices: a pending
+                    # codex-native-queue record whose thread attempts are in
+                    # no valid observation expires; claimed records follow
+                    # after the claim-deadline reset, sent-ambiguous never.
+                    try:
+                        expiry = pending_delivery.expire_codex_queue_past_ttl(
+                            record_file, actor="dispatch-reconcile",
+                            eligible=lambda value: _codex_queue_ttl_eligible(value, notice_owners))
                     except (pending_delivery.PendingDeliveryError, OSError):
                         expiry = "skipped"
                 result["expired" if expiry == "expired" else "skipped"] += 1

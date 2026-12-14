@@ -1925,6 +1925,25 @@ def expire_notice_past_ttl(path: Path, *, actor: str, eligible,
     lets the record expire. Anything else -- unread, unparsed, protected,
     raised -- keeps it as it is. Returns expired, fresh, or skipped.
     """
+    return _expire_past_ttl(path, actor=actor, eligible=eligible,
+                            reason="pending-delivery-ttl-exceeded", now=now)
+
+
+def expire_codex_queue_past_ttl(path: Path, *, actor: str, eligible,
+                                now: float | None = None) -> str:
+    """Expire one pending codex-native-queue record past the same TTL.
+
+    Identical contract to ``expire_notice_past_ttl``: the caller's
+    ``eligible(record)`` must literally confirm thread absence on a valid
+    registry observation. Claimed records reach here only after the claim
+    deadline reset returned them to pending; sent-ambiguous records are
+    never eligible (the caller's rule keeps them) and stay for audit."""
+    return _expire_past_ttl(path, actor=actor, eligible=eligible,
+                            reason="pending-delivery-ttl-exceeded", now=now)
+
+
+def _expire_past_ttl(path: Path, *, actor: str, eligible, reason: str,
+                     now: float | None = None) -> str:
     if actor != EXPIRY_ACTOR:
         raise PendingDeliveryError("pending-delivery-expiry-actor-invalid", actor)
     now = time.time() if now is None else now
@@ -1943,7 +1962,7 @@ def expire_notice_past_ttl(path: Path, *, actor: str, eligible,
                 return "skipped"
             updated = dict(value)
             updated["state"] = "expired"
-            updated["expiry_reason"] = "pending-delivery-ttl-exceeded"
+            updated["expiry_reason"] = reason
             _write_unlocked(path, updated)
             return "expired"
     except (PendingDeliveryError, OSError):

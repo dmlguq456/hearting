@@ -5944,6 +5944,60 @@ class ReconcilePendingDeliveryTest(unittest.TestCase):
                 self.assertEqual(JOIN.pending_delivery.read(
                     jobs.parent, sid, delivery)["state"], "pending")
 
+    def _codex_queue_record(self, td, *, ambiguous=False, age_days=8):
+        root = Path(td)
+        pd = JOIN.pending_delivery
+        receipt = {"kind": "parent-completion", "source": "fixture"}
+        kwargs = dict(recipient_kind="codex-native-queue", recipient_key="thread-cnq-1",
+                      delivery_id="delivery-cnq-fixture-1", session_generation="1",
+                      session_generation_supported="1", attempt_ids=["att-cnq-gone"],
+                      parent_attempt_id="att-cnq-parent", route_id="rt-cnq-fixture",
+                      route_node="execute", receipt=receipt,
+                      receipt_digest=pd._canonical_receipt_digest(receipt),
+                      row_revisions={"att-cnq-gone": "1"})
+        pd.create(root, **kwargs)
+        if ambiguous:
+            pd.claim(root, "thread-cnq-1", "delivery-cnq-fixture-1",
+                     claim_owner="carrier-fixture", lease_seconds=30)
+            pd.mark_sent_ambiguous(root, "thread-cnq-1", "delivery-cnq-fixture-1",
+                                   claim_owner="carrier-fixture")
+        path = pd.record_path(root, "thread-cnq-1", "delivery-cnq-fixture-1")
+        old = time.time() - age_days * 86400
+        os.utime(path, (old, old))
+        jobs = root / "jobs.log"
+        jobs.write_text("")
+        (root / "archive" / "registry-2026-08").mkdir(parents=True)
+        (root / "archive" / "registry-2026-08" / "rows.jsonl").write_text("")
+        return jobs, path
+
+    def test_codex_queue_ttl_expires_a_stale_pending_with_confirmed_absence(self):
+        with tempfile.TemporaryDirectory() as td:
+            jobs, path = self._codex_queue_record(td)
+            result = JOIN.reconcile_pending_delivery(jobs)
+            self.assertEqual(result["expired"], 1)
+            record = JOIN.pending_delivery.read(
+                Path(td), "thread-cnq-1", "delivery-cnq-fixture-1")
+            self.assertEqual(record["state"], "expired")
+
+    def test_codex_queue_ttl_keeps_pending_when_registry_unobserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            jobs, _path = self._codex_queue_record(td)
+            jobs.rename(jobs.with_name("jobs.log.fixture-backup"))
+            result = JOIN.reconcile_pending_delivery(jobs)
+            self.assertEqual(result["expired"], 0)
+            record = JOIN.pending_delivery.read(
+                Path(td), "thread-cnq-1", "delivery-cnq-fixture-1")
+            self.assertEqual(record["state"], "pending")
+
+    def test_codex_queue_ttl_never_expires_sent_ambiguous(self):
+        with tempfile.TemporaryDirectory() as td:
+            jobs, _path = self._codex_queue_record(td, ambiguous=True)
+            result = JOIN.reconcile_pending_delivery(jobs)
+            self.assertEqual(result["expired"], 0)
+            record = JOIN.pending_delivery.read(
+                Path(td), "thread-cnq-1", "delivery-cnq-fixture-1")
+            self.assertEqual(record["state"], "sent-ambiguous")
+
     def test_materializes_a_row_intent_stamped_but_not_yet_materialized(self):
         with tempfile.TemporaryDirectory() as td:
             jobs = Path(td) / "jobs.log"
