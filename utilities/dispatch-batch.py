@@ -141,10 +141,14 @@ class BatchError(RuntimeError):
         *,
         degradation_reason: str | None = None,
         route_node: str | None = None,
+        exit_code: int | None = None,
     ):
         super().__init__(detail or reason)
         self.reason = reason
         self.detail = detail or reason
+        # Set only where the failure site knows a code other than its caller's
+        # default (a deterministic governor entry refusal, see reserve_batch).
+        self.exit_code = exit_code
         # Set only for the two assign_harnesses failures that carry typed
         # degradation evidence. They remain part of the failure receipt;
         # failures never write an outcome ledger row because no child launched.
@@ -1953,6 +1957,14 @@ def reserve_batch(
     )
     if result.returncode or not valid_payload:
         detail = (result.stderr or result.stdout).strip()[:512]
+        typed = governor_entry_refusal(result.stdout) if result.returncode else None
+        if typed:
+            # The governor's entry (`frame_repository.process_entry`) refused
+            # before reserving anything, with its own typed receipt and exit 65
+            # (for example a replaced repository binding). Repeating the batch
+            # repeats it, so it keeps that reason and 65 rather than reading as
+            # a transient governor denial (75).
+            raise BatchError(typed, detail or typed, exit_code=65)
         # AC 6/7: a capacity/budget shortfall is a full-N atomic admission
         # shortfall (typed reason), not a general governor denial. The batch
         # never partially admits (row 0 / model process 0) and never narrows
@@ -1970,6 +1982,17 @@ def reserve_batch(
             )
         raise BatchError("model-worker-governor-denied", detail or "atomic-reserve-failed")
     return tokens
+
+
+def governor_entry_refusal(output: str) -> str | None:
+    """The `reason=` of the governor's own last `check=failed` line receipt, if any."""
+    lines = output.splitlines()
+    starts = [index for index, line in enumerate(lines) if line == "check=failed"]
+    for line in lines[starts[-1] + 1:] if starts else []:
+        key, sep, value = line.partition("=")
+        if sep and key == "reason":
+            return value or None
+    return None
 
 
 def cancel_unclaimed(governor: Path, governor_root: Path, token: str) -> None:
@@ -3962,7 +3985,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 return fail(
                     exc.reason,
-                    75,
+                    exc.exit_code or 75,
                     detail=exc.detail,
                     admitted=0,
                     spawned=0,

@@ -4366,6 +4366,66 @@ class DispatchBatchTest(unittest.TestCase):
                         )
                 self.assertEqual(ctx.exception.reason, expected)
 
+    GOVERNOR_ENTRY_REFUSAL = (
+        "check=failed\n"
+        "reason=repository-preparation-manual: approved parent, destination or Git directory "
+        "was replaced; first-leg handoff stopped\n"
+        "child_spawned=0\n"
+    )
+
+    def test_governor_entry_refusal_keeps_its_typed_reason(self):
+        # The governor's `process_entry` refuses a repository binding with its
+        # own line receipt and exit 65 before reserving anything.
+        refusal = SimpleNamespace(stdout=self.GOVERNOR_ENTRY_REFUSAL, stderr="", returncode=65)
+        with tempfile.TemporaryDirectory() as governor_root, \
+                mock.patch.object(BATCH.subprocess, "run", return_value=refusal), \
+                self.assertRaises(BATCH.BatchError) as ctx:
+            BATCH.reserve_batch(
+                Path("/tmp/governor"), Path(governor_root),
+                [{"attempt_id": "att-x"}],
+                manifest={"parallel_group": "plan"},
+                manifest_digest="sha256:" + "a" * 64,
+            )
+        self.assertTrue(ctx.exception.reason.startswith("repository-preparation-manual: "),
+                        ctx.exception.reason)
+        self.assertIn("child_spawned=0", ctx.exception.detail)
+
+    def test_governor_entry_refusal_is_not_a_transient_denial(self):
+        stack, assignments = self.common_patches()
+        output = io.StringIO()
+        real_reserve = BATCH.reserve_batch
+        refusal = SimpleNamespace(stdout=self.GOVERNOR_ENTRY_REFUSAL, stderr="", returncode=65)
+
+        def governor_refuses(*args, **kwargs):
+            with mock.patch.object(BATCH.subprocess, "run", return_value=refusal):
+                return real_reserve(*args, **kwargs)
+
+        with stack:
+            stack.enter_context(mock.patch.object(BATCH, "load_route", return_value=self.route))
+            stack.enter_context(mock.patch.object(BATCH, "assign_harnesses", return_value=(assignments, "cross-harness", {"families_considered": [], "usable_families": [], "family_exclusions": {}, "capacity": {}, "degradation_cause": ""})))
+            stack.enter_context(mock.patch.object(BATCH, "resolve_agent_home", return_value=self.base))
+            stack.enter_context(mock.patch.object(BATCH, "resolve_global_registry", return_value=SimpleNamespace(path=self.jobs)))
+            stack.enter_context(mock.patch.object(BATCH, "resolve_live_parent_attempt"))
+            stack.enter_context(patch_split(BATCH, "completion_marker_gate"))
+            stack.enter_context(mock.patch.object(BATCH.subprocess, "check_output", return_value=str(self.base)))
+            stack.enter_context(mock.patch.object(BATCH, "reserve_batch", side_effect=governor_refuses))
+            popen = stack.enter_context(mock.patch.object(BATCH.subprocess, "Popen"))
+            stack.enter_context(mock.patch.dict(os.environ, {
+                "AGENT_DISPATCH_SELF_SLUG": "owner",
+                "AGENT_DISPATCH_ATTEMPT_ID": PARENT_FIXTURE,
+                "AGENT_DISPATCH_CURRENT_HARNESS": "codex",
+                "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write",
+            }))
+            with contextlib.redirect_stdout(output):
+                rc = BATCH.main(self.argv())
+        # Repeating the batch repeats the refusal, so it is not the transient 75.
+        self.assertEqual(rc, 65)
+        popen.assert_not_called()
+        receipt = json.loads(output.getvalue())
+        self.assertEqual((receipt["admitted"], receipt["spawned"]), (0, 0))
+        self.assertTrue(receipt["reason"].startswith("repository-preparation-manual: "), receipt)
+
     def test_ac6_shortfall_fails_closed_with_no_partial_admit(self):
         output = io.StringIO()
         stack = contextlib.ExitStack()

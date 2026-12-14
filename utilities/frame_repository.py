@@ -56,6 +56,35 @@ def _persistent_identity(fd):
     return None
 
 
+def _nfs_server(source):
+    """The server of an NFS mount source `server:/export[/subpath]`."""
+    # Split at ":/" so a bracketed IPv6 server keeps its own colons; any other
+    # shape stays whole and is compared exactly.
+    return source.split(":/", 1)[0]
+
+
+def _same_persistent_identity(live, recorded):
+    """Whether a live directory identity names the recorded object.
+
+    The handle must match exactly. An NFS mount source is compared only up to
+    its server: a bind mount (for example a Codex workspace-write sandbox)
+    shows the same export with a subpath appended, which is a view of the
+    handle's object, not a different one. Other filesystems compare exactly.
+    """
+    if not isinstance(live, dict) or not isinstance(recorded, dict):
+        return False
+    if ({k: v for k, v in live.items() if k != "filesystem"}
+            != {k: v for k, v in recorded.items() if k != "filesystem"}):
+        return False
+    live_fs, recorded_fs = live.get("filesystem"), recorded.get("filesystem")
+    if (isinstance(live_fs, list) and isinstance(recorded_fs, list)
+            and len(live_fs) == len(recorded_fs) == 2 and live_fs[0] == recorded_fs[0]
+            and live_fs[0] in ("nfs", "nfs4")
+            and isinstance(live_fs[1], str) and isinstance(recorded_fs[1], str)):
+        return _nfs_server(live_fs[1]) == _nfs_server(recorded_fs[1])
+    return live_fs == recorded_fs
+
+
 def _device_inode(stamp):
     return stamp.st_dev, stamp.st_ino
 
@@ -109,7 +138,7 @@ class RepositoryBinding:
         if persistent is not None:
             if fd not in self.physical_identities:
                 self.physical_identities[fd] = _persistent_identity(fd)
-            if self.physical_identities[fd] != persistent:
+            if not _same_persistent_identity(self.physical_identities[fd], persistent):
                 raise self.changed()
         elif (stamp.st_dev != evidence.get("device")
               and (type(evidence.get("device")) is not int
