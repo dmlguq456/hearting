@@ -3,9 +3,10 @@
 The host (this checkout's, or an older release's from git) runs a synthetic native with a
 private HOME; no model, user pane or account is used. The native acts as its harness does:
 lifecycle events over the shell socket, its composer painted as the readiness reader expects,
-the real Claude UserPromptSubmit hooks (or OpenCode's plugin receive helper) on every prompt it
-takes, and local commands (``/model``) that open and close a menu with no prompt event (OpenCode's
-``/models`` paints the real dialog of ``fixtures/opencode-2.0.32-dialogs``; its ``/new`` goes back to the home
+the real Claude UserPromptSubmit hooks (or OpenCode's plugin receive helper, run as OpenCode 2.0
+runs its plugin: in a shared service process outside the native's tree, ``OPENCODE_SERVICE``) on
+every prompt it takes, and local commands (``/model``) that open and close a menu with no prompt
+event (OpenCode's ``/models`` paints the real dialog of ``fixtures/opencode-2.0.32-dialogs``; its ``/new`` goes back to the home
 route with a deselect). ``ARI_NATIVE_MODE`` makes
 it slow to call back after an Enter (``slow``) or slow to paint a key (``lag``). It reads its keys as a
 terminal app does: cursor keys, focus and mouse reports and the terminal's own replies are taken without a
@@ -107,6 +108,19 @@ def run(argv,line,payload=None):
     done=subprocess.run([sys.executable,*argv],input=payload if payload is not None else line,
         capture_output=True,text=True,timeout=30,env=dict(os.environ,AGENT_HOME=root))
     return done.stdout
+def service(argv,line):
+    # OpenCode 2.0 runs its plugin in the shared `opencode serve` service: chat.message's helper is
+    # that service's child, never this TUI's (ARI_OPENCODE_SERVICE: the rig's stand-in's socket).
+    import socket
+    with socket.socket(socket.AF_UNIX) as channel:
+        channel.settimeout(40);channel.connect(os.environ['ARI_OPENCODE_SERVICE'])
+        channel.sendall((json.dumps({'argv':argv,'input':line})+'\n').encode())
+        data=b''
+        while not data.endswith(b'\n'):
+            chunk=channel.recv(65536)
+            if not chunk:break
+            data+=chunk
+    return json.loads(data or b'{}').get('stdout','')
 def take(line):
     if harness=='claude':
         # Claude's UserPromptSubmit order: the session sweep, then the peer-message recorder.
@@ -115,8 +129,8 @@ def take(line):
                 +run([os.path.join(root,'hooks','peer-message-record.py'),'prompt'],line,payload))
     # The OpenCode plugin's chat.message callback (`spawnPeerNotice`): the same helper and arguments.
     if 'peer-from:' in line or 'runtime-from:' in line or re.search(r'(?m)^— (?:\[[0-9a-f?]{1,2}\]|claude|codex|opencode)( .*)?$',line) or line.lstrip().startswith('↳ '):
-        run([os.path.join(root,'utilities','peer-message.py'),'receive','--from-project',os.path.basename(os.getcwd()),
-             '--to-harness','opencode','--to-session-id',sid],line)
+        service([os.path.join(root,'utilities','peer-message.py'),'receive','--from-project',os.path.basename(os.getcwd()),
+                 '--to-harness','opencode','--to-session-id',sid],line)
     return ''
 menu=False
 def close_menu(word):
@@ -197,6 +211,32 @@ while True:
 """
 
 
+# OpenCode 2.0's shared service, as the native's plugin host: one process outside the window's tree
+# (started by the rig, not by the native or its shell) runs each `chat.message` helper as its own
+# child, with its own environment, never the window's.
+OPENCODE_SERVICE = r"""
+import json,os,socket,subprocess,sys
+path,root=sys.argv[1],sys.argv[2]
+server=socket.socket(socket.AF_UNIX);server.bind(path);server.listen(8)
+while True:
+    channel,_=server.accept()
+    with channel:
+        data=b''
+        while not data.endswith(b'\n'):
+            chunk=channel.recv(65536)
+            if not chunk:break
+            data+=chunk
+        try:
+            request=json.loads(data)
+            done=subprocess.run([sys.executable,*request['argv']],input=request['input'],capture_output=True,
+                                text=True,timeout=30,env=dict(os.environ,AGENT_HOME=root))
+            reply={'stdout':done.stdout}
+        except Exception as error:
+            reply={'error':repr(error)}
+        channel.sendall((json.dumps(reply)+'\n').encode())
+"""
+
+
 # The outer terminal's screen as a person sees it: the window's bytes through the shell's own
 # headless xterm (its painter writes only changed cells, so the raw bytes do not hold whole words).
 SCREEN = r"""
@@ -253,6 +293,7 @@ class ShellRig:
         self.raw = bytearray()
         self.lock = threading.Lock()
         self.process = None
+        self.service = None
         self.master = None
         self.binding = None
 
@@ -261,16 +302,19 @@ class ShellRig:
 
         ``selected=False`` (a native started with ``ARI_NATIVE_UNSELECTED``): stop at the seat's
         unselected attachment (``sid="-"``), before any key or turn."""
+        self.test.addCleanup(self.stop)
+        env = dict(self.env)
+        if self.harness == "opencode":
+            env["ARI_OPENCODE_SERVICE"] = self._start_service()
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
         command = [sys.executable, str(self.entry), self.harness, sys.executable, str(self.test.root / "native.py"),
                    self.harness, SID, str(ROOT), str(self.log)]
-        self.process = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=self.env,
+        self.process = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=env,
                                         cwd=self.test.root / "project", start_new_session=True, close_fds=True)
         os.close(slave)
         self.master = master
         threading.Thread(target=self._drain, daemon=True).start()
-        self.test.addCleanup(self.stop)
         self.wait_for(b"READY", "the native never painted")
         if not selected:
             self.binding = self.wait(lambda: next((row for row in self.session_shell.bindings(
@@ -283,6 +327,17 @@ class ShellRig:
         if idle:
             self.wait(self.idle_empty, "the window never became idle with an empty composer")
         return self
+
+    def _start_service(self):
+        """OpenCode 2.0's shared plugin service for this window: the rig's child, never the window's."""
+        script, socket_path = self.directory / "service.py", self.directory / "service.sock"
+        script.write_text(OPENCODE_SERVICE)
+        self.service = subprocess.Popen([sys.executable, str(script), str(socket_path), str(ROOT)],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        env=self.env, cwd=self.test.root / "project", start_new_session=True,
+                                        close_fds=True)
+        self.wait(socket_path.exists, "the OpenCode service never listened", timeout=10)
+        return str(socket_path)
 
     @property
     def session_shell(self):
@@ -352,6 +407,11 @@ class ShellRig:
         return [row["local"] for row in self.notes() if "local" in row]
 
     def stop(self):
+        service, self.service = self.service, None
+        if service is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(service.pid, signal.SIGKILL)
+            service.wait(timeout=10)
         if self.process is None:
             return
         process, self.process = self.process, None

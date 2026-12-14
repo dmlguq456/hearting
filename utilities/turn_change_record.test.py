@@ -1891,5 +1891,602 @@ class DeferredEndRotationTest(Fixture):
                         fixture.tearDown()
 
 
+class SlowUntrackedTest(Fixture):
+    """A large untracked folder that `git status -uall` cannot list within the git time limit
+    (a 74,764-file output folder took over 120 s): the turn is still recorded from
+    `--untracked-files=normal`, whose folded folders never yield an invented file list, and
+    the folder is remembered as slow so later turns do not wait for the limit again."""
+
+    def setUp(self):
+        super().setUp()
+        real = shutil.which("git")
+        shim = self.tmp / "bin"
+        shim.mkdir()
+        # `exec` keeps the stand-in a single process, so the time limit's kill ends it.
+        (shim / "git").write_text(
+            "#!/bin/sh\n"
+            'case " $* " in *" status "*) [ -e "$SLOW_STATUS" ] && exec sleep 30;; esac\n'
+            'case " $* " in *" --untracked-files=all "*) [ -e "$SLOW_FLAG" ] && exec sleep 30;; esac\n'
+            f'exec "{real}" "$@"\n')
+        (shim / "git").chmod(0o755)
+        self.slow = self.tmp / "slow-uall"
+        self.slow.touch()
+        self.slow_status = self.tmp / "slow-status"  # absent: `normal` answers in time
+        self.env = {**self.env, "PATH": f"{shim}{os.pathsep}{self.env['PATH']}", "SLOW_FLAG": str(self.slow),
+                    "SLOW_STATUS": str(self.slow_status)}
+        (self.repo / "outputs" / "run1").mkdir(parents=True)
+        for index in range(3):
+            (self.repo / "outputs" / "run1" / f"wav-{index}.txt").write_text("x\n")
+        self.uall, self.items, self.limits = [], [], []
+        original = T._git
+
+        def counted(top, args, env, **kwargs):
+            if "--untracked-files=all" in args:
+                self.uall.append(args)
+            if "status" in args:
+                self.limits.append((next(a for a in args if a.startswith("--untracked-files=")), kwargs.get("timeout")))
+            return original(top, args, env, **kwargs)
+        self._patches = [mock.patch.object(T, "GIT_TIMEOUT", 1), mock.patch.object(T, "_git", side_effect=counted)]
+        for patch in self._patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in reversed(self._patches):
+            patch.stop()
+        super().tearDown()
+
+    def recorder(self, harness, sid, top, root, items, env, remember=None):
+        self.items.extend(items)
+        return super().recorder(harness, sid, top, root, items, env, remember)
+
+    def appender(self, harness, sid, top, root, entry, items, env):
+        self.items.extend(items)
+        return super().appender(harness, sid, top, root, entry, items, env)
+
+    def test_a_long_turn_is_recorded_without_a_file_list_inside_folded_folders(self):
+        self.start()
+        (self.repo / "greet.py").write_text('print("Hello")\n')
+        (self.repo / "notes.txt").write_text("new\n")
+        (self.repo / "newpkg").mkdir()
+        (self.repo / "newpkg" / "mod.py").write_text("x = 1\n")
+        (self.repo / "outputs" / "run1" / "wav-0.txt").write_text("changed deep inside\n")
+        self.assertEqual(self.end()["state"], "recorded")  # before: no-start-snapshot
+        self.assertEqual(len(self.uall), 1)  # the start waited once; the end went straight to `normal`
+        # The new folder is shown whole; nothing is listed from inside `outputs/`.
+        self.assertEqual(self.calls[0]["sources"], [["greet.py", "newpkg/", "notes.txt"]])
+        item = self.items[0]
+        self.assertIsNone(item["source_count"])
+        self.assertTrue(item["tail_unknown"])
+        self.assertIn("unknown (at least 3 observed)", item["section"])
+        self.assertIn("untracked folders shown whole: 2", item["section"])
+        self.assertIn("(folder)  newpkg/", item["section"])
+        self.assertFalse(self.state()["records"][str(self.root)]["last_turn"]["changed_files_exact"])
+
+    def test_an_idle_turn_stays_unrecorded(self):
+        self.start()
+        self.assertEqual(self.end()["state"], "unchanged")  # before: no-start-snapshot
+        self.assertEqual(self.calls, [])
+
+    def test_a_full_and_a_folded_snapshot_compare_without_invented_paths(self):
+        self.slow.unlink()  # `-uall` answers at the start ...
+        self.assertEqual(self.start()["state"], "baseline")
+        self.assertIn("outputs/run1/wav-0.txt", self.state()["entries"])
+        self.slow.touch()  # ... and outlasts the limit at the end
+        (self.repo / "greet.py").write_text('print("Hello")\n')
+        self.assertEqual(self.end()["state"], "recorded")  # before: unreadable
+        self.assertEqual(self.calls[0]["sources"], [["greet.py"]])
+        self.assertIsNone(self.items[0]["source_count"])
+        # A folded start keeps its end folded too, even where `-uall` would answer again.
+        self.assertEqual(self.start()["state"], "baseline")
+        self.assertIn("outputs/", self.state()["entries"])
+        T._slow_marker(self.env, self.repo).unlink()
+        self.slow.unlink()
+        asked = len(self.uall)
+        (self.repo / "README.md").write_text("notes, revised\n")
+        self.assertEqual(self.end()["state"], "appended")
+        self.assertEqual(len(self.uall), asked)
+        self.assertEqual(self.appended, [[["README.md"]]])
+        self.assertIsNone(self.items[-1]["source_count"])
+
+    def bulk(self):
+        (self.repo / "aaa").mkdir()
+        for index in range(6):
+            (self.repo / "aaa" / f"f{index}.txt").write_text("x\n")
+        (self.repo / "zzz").mkdir()
+        (self.repo / "zzz" / "keep.txt").write_text("y\n")
+
+    def snaps(self):
+        """The same unchanged tree listed both ways: ``(all, normal)``."""
+        self.slow.unlink(missing_ok=True)
+        T._slow_marker(self.env, self.repo).unlink(missing_ok=True)
+        full = T.snapshot(self.repo, self.env)
+        self.slow.touch()
+        whole = T.snapshot(self.repo, self.env)
+        self.assertEqual((full["untracked"], whole["untracked"]), ("all", "normal"))
+        return full, whole
+
+    def test_a_mixed_idle_turn_stays_unchanged_in_either_order(self):
+        self.slow.unlink()
+        self.assertEqual(self.start()["state"], "baseline")  # `-uall` at the start ...
+        self.slow.touch()
+        self.assertEqual(self.end()["state"], "unchanged")  # ... timed out at the end. Before: recorded
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.start()["state"], "baseline")  # a folded start ...
+        T._slow_marker(self.env, self.repo).unlink()
+        self.slow.unlink()
+        self.assertEqual(self.end()["state"], "unchanged")  # ... and an end that could list it all
+        self.assertEqual(self.calls, [])
+        full, whole = self.snaps()
+        for before, after in ((full, whole), (whole, full)):  # a late end compares two starts
+            self.assertEqual(T._compared(before, after), (set(), False))
+            self.assertFalse(T._change_meta(before, after, [])["tail_unknown"])
+
+    def test_a_truncated_listing_never_makes_up_folders(self):
+        self.bulk()
+        with mock.patch.object(T, "MAX_ENTRIES", 4):
+            full, whole = self.snaps()
+            self.assertTrue(full["entries_truncated"])
+            self.assertEqual(sorted(path for path in whole["entries"] if path.endswith("/")), ["aaa/", "outputs/", "zzz/"])
+            for before, after in ((full, whole), (whole, full)):
+                self.assertEqual(T._compared(before, after), (set(), False))  # before: outputs/ and zzz/ made up
+            self.slow.unlink()
+            T._slow_marker(self.env, self.repo).unlink()
+            self.assertEqual(self.start()["state"], "baseline")
+            self.slow.touch()
+            (self.repo / "greet.py").write_text('print("Hello")\n')
+            self.assertEqual(self.end()["state"], "recorded")
+        self.assertEqual(self.calls[0]["sources"], [["greet.py"]])
+        self.assertIsNone(self.items[0]["source_count"])
+
+    def test_one_passing_time_out_holds_for_an_hour_and_a_confirmed_one_for_a_day(self):
+        self.start()
+        self.end()
+        marker = T._slow_marker(self.env, self.repo)
+        self.assertEqual(marker.read_bytes(), b"")  # the first time out
+        later = time.time() - T.SLOW_UNTRACKED_FIRST - 60
+        os.utime(marker, (later, later))
+        asked = len(self.uall)
+        self.start()  # measured again after the hour: still too slow, now confirmed
+        self.end()
+        self.assertEqual(len(self.uall), asked + 1)
+        self.assertTrue(marker.read_bytes())
+        os.utime(marker, (later, later))
+        self.start()  # confirmed: no new measure for a day
+        self.end()
+        self.assertEqual(len(self.uall), asked + 1)
+        marker.write_bytes(b"")  # a passing first time out, an hour later, then answered in time
+        os.utime(marker, (later, later))
+        self.slow.unlink()
+        self.assertEqual(self.start()["state"], "baseline")
+        self.assertFalse(marker.exists())
+
+    def test_one_snapshot_never_waits_twice_the_limit(self):
+        self.slow_status.touch()  # even `normal` is slow (a folder of ignored files only)
+        with mock.patch.object(T, "UNTRACKED_FALLBACK_TIMEOUT", 0.3):
+            began = time.monotonic()
+            self.assertIsNone(T.snapshot(self.repo, self.env))
+            took = time.monotonic() - began
+        self.assertEqual(self.limits, [("--untracked-files=all", None), ("--untracked-files=normal", 0.3)])
+        self.assertLess(took, 1.8)  # before: 2 x GIT_TIMEOUT
+        self.slow_status.unlink()
+        self.limits.clear()
+        self.assertEqual(T.snapshot(self.repo, self.env)["untracked"], "normal")
+        self.assertEqual(self.limits, [("--untracked-files=normal", None)])  # remembered: full limit
+
+    def test_the_slow_folder_is_remembered_for_every_session_then_measured_again(self):
+        self.start()
+        self.end()
+        self.assertEqual(len(self.uall), 1)
+        self.start()
+        self.end()
+        self.start(sid="sess-auto-2")
+        self.end(sid="sess-auto-2")
+        self.assertEqual(len(self.uall), 1)  # no later turn, in this session or another, waited again
+        marker = T._slow_marker(self.env, self.repo)
+        self.assertTrue(marker.is_file())
+        old = time.time() - T.SLOW_UNTRACKED_RECHECK - 60
+        os.utime(marker, (old, old))
+        self.slow.unlink()  # the folder is listed in time again (ignored or removed meanwhile)
+        self.assertEqual(self.start()["state"], "baseline")
+        self.assertEqual(len(self.uall), 2)
+        self.assertFalse(marker.exists())
+        entries = self.state()["entries"]
+        self.assertIn("outputs/run1/wav-0.txt", entries)
+        self.assertNotIn("outputs/", entries)
+        self.assertFalse(self.state().get("untracked_folded"))
+
+
+class NativeWriteTest(Fixture):
+    """A turn whose native file-write tool calls named files the Git snapshot cannot see
+    (in the artifact root, or outside the work tree) is queued as an unknown change with
+    those paths. A read-only turn, a shell write, a failed write and a source-only edit
+    stay as they were. Shapes are each harness's own native record."""
+
+    PATCH = "*** Begin Patch\n*** Add File: ../../videos/cut-01.txt\n+frame\n*** End Patch\n"
+
+    def setUp(self):
+        super().setUp()
+        self.items = []
+        self.outside = self.tmp / "videos"
+        self.outside.mkdir()
+        self.note = self.root / "campaigns" / "2026-12-08_demo" / "R12-RESULT.md"
+
+    def recorder(self, harness, sid, top, root, items, env, remember=None):
+        self.items.extend(items)
+        return super().recorder(harness, sid, top, root, items, env, remember)
+
+    def appender(self, harness, sid, top, root, entry, items, env):
+        self.items.extend(items)
+        return super().appender(harness, sid, top, root, entry, items, env)
+
+    def jsonl(self):
+        path = self.tmp / f"{SID}.jsonl"
+        path.touch()
+        return path
+
+    def row(self, path, **fields):
+        from datetime import datetime, timezone
+        with path.open("a") as stream:
+            stream.write(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(), **fields}) + "\n")
+
+    def claude_tool(self, path, name, tool_input, *, call="w1", error=False):
+        self.row(path, type="assistant", message={"role": "assistant", "content": [
+            {"type": "tool_use", "name": name, "id": call, "input": tool_input}]})
+        self.row(path, type="user", message={"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": call, "is_error": error, "content": "done"}]})
+
+    def codex_patch(self, path, patch=PATCH, *, call="p1", exit_code=0):
+        self.row(path, type="response_item", payload={"type": "custom_tool_call", "name": "apply_patch",
+                                                        "call_id": call, "input": patch})
+        self.row(path, type="response_item", payload={"type": "custom_tool_call_output", "call_id": call,
+                 "output": json.dumps({"output": "Success.", "metadata": {"exit_code": exit_code}})})
+
+    @staticmethod
+    def exec_patch(target, *, escaped=False):
+        """A code-mode `exec` input that applies a patch, as Codex writes it here."""
+        patch = f"*** Begin Patch\n*** Add File: {target}\n+frame\n*** End Patch\n"
+        if escaped:  # the patch inside a JSON string of the script
+            return "text(await tools.apply_patch(" + json.dumps({"input": patch}) + "));"
+        return "text(await tools.apply_patch(`" + patch + "`));"
+
+    def opencode_db(self):
+        import sqlite3
+        db = self.tmp / "opencode.db"
+        with sqlite3.connect(db) as con:
+            con.executescript("CREATE TABLE message(id TEXT,session_id TEXT,data TEXT);"
+                              "CREATE TABLE part(session_id TEXT,message_id TEXT,data TEXT,time_created INT);")
+            con.execute("INSERT INTO message VALUES(?,?,?)", ("u", SID, '{"role":"user"}'))
+            con.execute("INSERT INTO message VALUES(?,?,?)", ("a", SID, '{"role":"assistant"}'))
+            con.execute("INSERT INTO part VALUES(?,?,?,?)", (SID, "u", '{"type":"text","text":"cut"}', 1))
+        return db
+
+    def opencode_tool(self, db, tool, tool_input, *, status="completed", call="o1"):
+        import sqlite3
+        with sqlite3.connect(db) as con:
+            con.execute("INSERT INTO part VALUES(?,?,?,?)", (SID, "a", json.dumps(
+                {"type": "tool", "tool": tool, "callID": call, "state": {"status": status, "input": tool_input}}),
+                int(time.time() * 1000) + 1000))
+
+    def turn(self, harness, native, act):
+        T.turn_start(harness, SID, str(self.repo), self.env, recorder=self.recorder, appender=self.appender,
+                     payload={"transcript_path": str(native)})
+        act()
+        return T.turn_end(harness, SID, str(self.repo), self.env, recorder=self.recorder,
+                          appender=self.appender)["state"]
+
+    def write_note(self):
+        self.note.parent.mkdir(parents=True, exist_ok=True)
+        self.note.write_text("result of the revision\n")
+
+    def assert_unknown_with(self, *paths):
+        item = self.items[-1]
+        self.assertEqual(item["source"], [])
+        self.assertIsNone(item["source_count"])
+        self.assertTrue(item["tail_unknown"])
+        self.assertEqual(item["written"], [str(path) for path in paths])
+        self.assertIn("### Files written outside the Git snapshot", item["section"])
+        for path in paths:
+            self.assertIn(str(path), item["section"])
+        return item
+
+    def test_a_claude_write_in_the_artifact_root_is_queued(self):
+        native = self.jsonl()
+
+        def act():
+            self.write_note()
+            self.claude_tool(native, "Write", {"file_path": str(self.note), "content": "SECRET-BODY"})
+        self.assertEqual(self.turn("claude", native, act), "recorded")  # before: unchanged
+        item = self.assert_unknown_with(self.note)
+        self.assertNotIn("SECRET-BODY", item["section"])
+        self.assertIn("unknown (at least 0 observed)", item["section"])
+
+    def test_a_codex_patch_outside_the_work_tree_is_queued(self):
+        native = self.jsonl()
+
+        def act():
+            (self.outside / "cut-01.txt").write_text("frame\n")
+            self.codex_patch(native)
+        self.assertEqual(self.turn("codex", native, act), "recorded")  # before: unchanged
+        self.assert_unknown_with(self.outside / "cut-01.txt")
+
+    def test_a_codex_exec_patch_outside_the_work_tree_is_queued(self):
+        native = self.jsonl()
+        target = self.outside / "cut-02.txt"
+
+        def act():
+            target.write_text("frame\n")
+            self.row(native, type="response_item", payload={"type": "custom_tool_call", "name": "exec",
+                     "call_id": "e1", "input": self.exec_patch(target, escaped=True)})
+        self.assertEqual(self.turn("codex", native, act), "recorded")  # before: unchanged
+        self.assert_unknown_with(target)
+
+    def test_a_path_computed_in_code_is_kept_without_a_path(self):
+        native = self.jsonl()
+
+        def act():
+            self.row(native, type="response_item", payload={"type": "custom_tool_call", "name": "exec",
+                     "call_id": "e1", "input": self.exec_patch("${root}/notes/cut.md")})
+        self.assertEqual(self.turn("codex", native, act), "recorded")
+        item = self.items[-1]
+        self.assertEqual(item["written"], [])
+        self.assertIn("write calls naming no readable path: 1", item["section"])
+        self.assertNotIn("${root}", item["section"])
+
+    def test_a_read_only_turn_after_a_write_turn_stays_unchanged_with_a_replayed_request(self):
+        native = self.jsonl()
+
+        def write_turn():
+            self.write_note()
+            self.claude_tool(native, "Write", {"file_path": str(self.note), "content": "x"}, call="w-early")
+        self.assertEqual(self.turn("claude", native, write_turn), "recorded")
+
+        def read_only_turn():
+            self.row(native, type="user", message={"role": "user", "content": "what did you change?"})
+            # Claude logs the API request it sends; the copy replays the earlier turn's Write.
+            with native.open("a") as stream:
+                stream.write(json.dumps({"type": "api-request-blob", "hash": "h1", "sessionId": SID, "message": {
+                    "role": "assistant", "content": [{"type": "tool_use", "name": "Write", "id": "w-early",
+                                                      "input": {"file_path": str(self.note)}}]}}) + "\n")
+            self.row(native, type="assistant", message={"role": "assistant", "content": [
+                {"type": "text", "text": "I changed R12-RESULT.md earlier."}]})
+        self.assertEqual(self.turn("claude", native, read_only_turn), "unchanged")  # before: appended
+        self.assertEqual(len(self.items), 1)
+
+    def test_an_opencode_write_outside_the_work_tree_is_queued(self):
+        db = self.opencode_db()
+
+        def act():
+            (self.outside / "cover.txt").write_text("cover\n")
+            self.opencode_tool(db, "write", {"filePath": str(self.outside / "cover.txt"), "content": "cover"})
+        self.assertEqual(self.turn("opencode", db, act), "recorded")  # before: unchanged
+        self.assert_unknown_with(self.outside / "cover.txt")
+
+    def test_a_write_beside_a_source_edit_makes_the_count_unknown(self):
+        native = self.jsonl()
+
+        def act():
+            (self.repo / "greet.py").write_text('print("Hello")\n')
+            self.write_note()
+            self.claude_tool(native, "Edit", {"file_path": str(self.repo / "greet.py")}, call="e1")
+            self.claude_tool(native, "Write", {"file_path": str(self.note)}, call="w2")
+        self.assertEqual(self.turn("claude", native, act), "recorded")
+        item = self.items[-1]
+        self.assertEqual(item["source"], ["greet.py"])
+        self.assertIsNone(item["source_count"])  # before: 1
+        self.assertEqual(item["written"], [str(self.note)])
+
+    def test_a_write_naming_no_path_is_kept_without_one(self):
+        native = self.jsonl()
+        self.assertEqual(self.turn("claude", native, lambda: self.claude_tool(native, "Write", {"content": "x"})),
+                         "recorded")  # before: unchanged
+        item = self.items[-1]
+        self.assertEqual(item["written"], [])
+        self.assertIsNone(item["source_count"])
+        self.assertIn("write calls naming no readable path: 1", item["section"])
+
+    def test_read_only_shell_failed_and_source_only_turns_stay_as_they_were(self):
+        native = self.jsonl()
+        self.write_note()
+
+        def read_only():
+            self.claude_tool(native, "Read", {"file_path": str(self.note)}, call="r1")
+            self.claude_tool(native, "Bash", {"command": f"echo x > {self.outside}/shell.txt"}, call="b1")
+            (self.outside / "shell.txt").write_text("x\n")  # what the shell wrote: never read for paths
+            self.claude_tool(native, "Write", {"file_path": str(self.outside / "denied.txt")}, call="w3", error=True)
+            # A scratch file in the temporary folder stays out, as everywhere else in the record,
+            # and so do /dev/shm and harness homes moved by CLAUDE_CONFIG_DIR or CODEX_HOME.
+            self.claude_tool(native, "Write", {"file_path": str(Path(tempfile.gettempdir()) / "scratch.txt")}, call="w4")
+            self.claude_tool(native, "Write", {"file_path": "/dev/shm/never-written.txt"}, call="w5")
+            self.claude_tool(native, "Write", {"file_path": str(moved_claude / "projects" / "p" / "memory" / "MEMORY.md")},
+                             call="w6")
+            self.claude_tool(native, "Write", {"file_path": str(moved_codex / "AGENTS.md")}, call="w7")
+        moved_claude, moved_codex = self.tmp / "home" / ".claude-work", self.tmp / "codex-home"
+        self.env = {**self.env, "CLAUDE_CONFIG_DIR": str(moved_claude), "CODEX_HOME": str(moved_codex)}
+        self.assertEqual(self.turn("claude", native, read_only), "unchanged")
+        self.assertEqual(self.calls, [])
+
+        def source_only():
+            (self.repo / "greet.py").write_text('print("Hello")\n')
+            self.claude_tool(native, "Edit", {"file_path": str(self.repo / "greet.py")}, call="e2")
+        self.assertEqual(self.turn("claude", native, source_only), "recorded")
+        item = self.items[-1]
+        self.assertEqual((item["source"], item["source_count"], item["tail_unknown"]), (["greet.py"], 1, False))
+        self.assertEqual(item.get("written", []), [])
+
+    def test_a_turn_holding_its_own_route_is_unchanged(self):
+        native = self.jsonl()
+        self.ledger_line("claude", SID, "rt-own")
+
+        def act():
+            self.write_note()
+            self.claude_tool(native, "Write", {"file_path": str(self.note)})
+        self.assertEqual(self.turn("claude", native, act), "unchanged")
+        self.assertEqual(self.items, [])
+
+    def test_the_three_native_shapes_name_their_write_targets(self):
+        import tidy_transcripts as tt
+        claude = self.jsonl()
+        anchor = tt.turn_anchor("claude", SID, str(claude))
+        self.claude_tool(claude, "Write", {"file_path": "/a/w.md", "content": "body"}, call="1")
+        self.claude_tool(claude, "Edit", {"file_path": "/a/e.md"}, call="2", error=True)
+        self.claude_tool(claude, "MultiEdit", {"file_path": "/a/m.md", "edits": []}, call="3")
+        self.claude_tool(claude, "NotebookEdit", {"notebook_path": "/a/n.ipynb"}, call="4")
+        self.claude_tool(claude, "Read", {"file_path": "/a/r.md"}, call="5")
+        writes = tt.turn_observations("claude", SID, anchor)["writes"]
+        self.assertEqual([(w["tool"], w["targets"], w["state"]) for w in writes],
+                         [("Write", ["/a/w.md"], "completed"), ("Edit", ["/a/e.md"], "failed"),
+                          ("MultiEdit", ["/a/m.md"], "completed"), ("NotebookEdit", ["/a/n.ipynb"], "completed")])
+        self.assertNotIn("body", json.dumps(writes))
+
+        codex = self.tmp / f"rollout-{SID}.jsonl"
+        codex.touch()
+        anchor = tt.turn_anchor("codex", SID, str(codex))
+        self.codex_patch(codex, call="p1")
+        self.codex_patch(codex, "*** Begin Patch\n*** Update File: a.py\n*** Move to: b.py\n*** End Patch\n",
+                         call="p2", exit_code=1)
+        self.row(codex, type="response_item", payload={"type": "function_call", "name": "apply_patch", "call_id": "p3",
+                 "arguments": json.dumps({"input": "*** Begin Patch\n*** Delete File: /a/gone.py\n*** End Patch\n"})})
+        self.row(codex, type="response_item", payload={"type": "function_call", "name": "functions.exec_command",
+                 "call_id": "x", "arguments": json.dumps({"cmd": "sed -i s/a/b/ /a/c.py"})})
+        # How Codex writes here: apply_patch inside the code-mode `exec` tool, or a shell call.
+        self.row(codex, type="response_item", payload={"type": "custom_tool_call", "name": "exec", "call_id": "e1",
+                 "input": self.exec_patch("/a/x.md")})
+        self.row(codex, type="response_item", payload={"type": "custom_tool_call", "name": "exec", "call_id": "e2",
+                 "input": self.exec_patch("/a/y.md", escaped=True)})
+        self.row(codex, type="response_item", payload={"type": "function_call", "name": "functions.exec_command",
+                 "call_id": "e3", "arguments": json.dumps({"cmd": "apply_patch <<'EOF'\n" + self.PATCH + "EOF"})})
+        self.row(codex, type="response_item", payload={"type": "custom_tool_call_output", "call_id": "e1",
+                 "output": "Script completed\nOutput:\nDone"})
+        facts = tt.turn_observations("codex", SID, anchor)
+        self.assertEqual([(w["tool"], w["targets"], w["state"]) for w in facts["writes"]],
+                         [("apply_patch", ["../../videos/cut-01.txt"], "completed"),
+                          ("apply_patch", ["a.py", "b.py"], "failed"),
+                          ("apply_patch", ["/a/gone.py"], "unknown"),
+                          ("exec (apply_patch)", ["/a/x.md"], "unknown"),
+                          ("exec (apply_patch)", ["/a/y.md"], "unknown"),
+                          ("functions.exec_command (apply_patch)", ["../../videos/cut-01.txt"], "unknown")])
+        self.assertEqual(len(facts["commands"]), 4)
+
+        db = self.opencode_db()
+        anchor = tt.turn_anchor("opencode", SID, str(db))
+        self.opencode_tool(db, "edit", {"filePath": "/a/o.md", "oldString": "x"}, call="1")
+        self.opencode_tool(db, "write", {"filePath": "/a/w.md"}, status="error", call="2")
+        self.opencode_tool(db, "patch", {"patchText": "*** Begin Patch\n*** Add File: /a/p.md\n*** End Patch\n"},
+                           status="running", call="3")
+        self.opencode_tool(db, "read", {"filePath": "/a/r.md"}, call="4")
+        writes = tt.turn_observations("opencode", SID, anchor)["writes"]
+        self.assertEqual([(w["tool"], w["targets"], w["state"]) for w in writes],
+                         [("edit", ["/a/o.md"], "completed"), ("write", ["/a/w.md"], "failed"),
+                          ("patch", ["/a/p.md"], "unknown")])
+
+
+class SessionCampaignTest(Fixture):
+    """The automatic record joins the active campaign of this session's latest own route in
+    the same artifact root; anything else keeps the record unassigned, as before."""
+
+    def own_route(self, key, *, route_id="rt-own", root=None, automatic=False, ts=1.0):
+        directory = self.ledgers / "claude"
+        directory.mkdir(parents=True, exist_ok=True)
+        line = {"v": 1, "ts": ts, "event": "compose", "harness": "claude", "session_id": SID,
+                "route_id": route_id, "route_file": f"/r/{route_id}.json",
+                "artifact_root": str(root or self.root), "campaign_key": key,
+                "campaign_unassigned": key is None}
+        if automatic:
+            line["automatic"] = True
+        with open(directory / f"{SID}.jsonl", "a") as stream:
+            stream.write(json.dumps(line) + "\n")
+
+    def selection(self, rows=(), env=None):
+        commands = []
+
+        def run(args, child_env, timeout):
+            commands.append(args)
+            return subprocess.CompletedProcess(args, 1, "", "fixture: compose stops here")
+        item = {"id": "1.000000", "root": str(self.root), "top": str(self.repo), "began": 1.0, "ended": 2.0,
+                "source": ["greet.py"], "fresh": ["greet.py"], "section": "turn\n", "source_count": 1}
+        with mock.patch.object(T, "_run", side_effect=run), \
+                mock.patch("artifact_producer.list_campaign_summaries", return_value=list(rows)):
+            self.assertEqual(T.record("claude", SID, self.repo, str(self.root), [item], {**self.env, **(env or {})})["reason"],
+                             "compose-failed")
+        compose = commands[0]
+        self.assertEqual(compose[1], "compose")
+        if "--unassigned" in compose:
+            self.assertNotIn("--campaign-key", compose)
+            return None
+        return compose[compose.index("--campaign-key") + 1]
+
+    ACTIVE = ({"key": "demo-stream", "state": "active", "campaign_id": "camp_demo"},)
+
+    def test_the_latest_own_route_names_the_campaign(self):
+        self.own_route("older-stream", route_id="rt-old", ts=1.0)
+        self.own_route("demo-stream", ts=2.0)
+        self.own_route(None, route_id="rt-auto", automatic=True, ts=3.0)  # the record's own line
+        self.assertEqual(self.selection(self.ACTIVE), "demo-stream")  # before: None (unassigned)
+
+    def test_without_an_eligible_own_route_the_record_stays_unassigned(self):
+        self.assertIsNone(self.selection(self.ACTIVE))  # no ledger
+        self.own_route(None, route_id="rt-auto", automatic=True)
+        self.assertIsNone(self.selection(self.ACTIVE))  # only automatic lines
+        self.own_route("demo-stream", root=self.tmp / "elsewhere" / ".agent_reports", ts=2.0)
+        self.assertIsNone(self.selection(self.ACTIVE))  # another artifact root
+        self.own_route("demo-stream", ts=3.0)
+        self.assertIsNone(self.selection(({"key": "demo-stream", "state": "satisfied", "campaign_id": "camp_demo"},)))
+        self.assertIsNone(self.selection(()))  # no registered campaign of that key: none is created
+        self.own_route(None, route_id="rt-latest", ts=4.0)  # the latest own route named no campaign
+        self.assertIsNone(self.selection(self.ACTIVE))
+
+    def test_the_hook_campaign_still_comes_first(self):
+        self.own_route("demo-stream")
+        with mock.patch("artifact_producer.read_campaign", return_value={"key": "_unassigned"}):
+            self.assertIsNone(self.selection(self.ACTIVE, env={"AGENT_ARTIFACT_CAMPAIGN_ID": "camp_unassigned"}))
+
+
+class SessionCampaignEndToEndTest(Fixture):
+    """The real compose and finish: a person's session that ran an explicit route in a
+    campaign keeps its later automatic records in that campaign's day journal."""
+
+    def setUp(self):
+        super().setUp()
+        self.env = {**self.env, "AGENT_HOME": str(ROOT)}
+
+    turn = EndToEndTest.turn
+    wait_for_entrance = EndToEndTest.wait_for_entrance
+
+    def tearDown(self):
+        self.wait_for_entrance()
+        super().tearDown()
+
+    def test_the_record_lands_in_the_campaign_journal_of_the_sessions_own_route(self):
+        child = T._child_env(self.env, "claude", SID)
+        request = self.tmp / "request.md"
+        request.write_text("Intent: tidy the greeting.\nScope: greet.py\nDone: greeting reads Hello.\n")
+        composed = T._run(T._route_command("compose", "--shape", "direct", "--capability", "autopilot-code",
+                                           "--cwd", str(self.repo), "--campaign-key", "demo-stream",
+                                           "--slug", "tidy-greeting", "--prompt-file", str(request)),
+                          child, T.COMPOSE_TIMEOUT)
+        route_file = T._last_json(composed.stdout).get("route_file")
+        self.assertTrue(route_file and Path(route_file).is_file(), composed.stderr[-2000:])
+        evidence, summary = self.tmp / "evidence.md", self.tmp / "summary.txt"
+        evidence.write_text("Checked the greeting by reading greet.py.\n")
+        summary.write_text("Explicit route of the person's session\n")
+        finished = T._run(T._route_command("finish", "--route", route_file, "--evidence", str(evidence),
+                                           "--summary-file", str(summary)), child, T.FINISH_TIMEOUT)
+        self.assertEqual(finished.returncode, 0, finished.stderr[-2000:])
+        self.wait_for_entrance()
+        campaign_dirs = [p for p in (self.root / "campaigns").iterdir() if (p / "campaign.json").is_file()
+                         and json.loads((p / "campaign.json").read_text()).get("key") == "demo-stream"]
+        self.assertEqual(len(campaign_dirs), 1, sorted(p.name for p in (self.root / "campaigns").iterdir()))
+
+        result = self.turn(lambda: (self.repo / "greet.py").write_text('print("Hello")\n'))
+        self.assertEqual(result["state"], "recorded", result)
+        route = json.loads(Path(result["records"][str(self.root)]["route_file"]).read_text())
+        self.assertTrue(T.is_automatic_route(route))
+        self.assertEqual(route.get("campaign_key"), "demo-stream")  # before: None, in `_unassigned`
+        self.assertFalse(route.get("campaign_unassigned"))
+        self.assertFalse(list((self.root / "campaigns").glob("*unassigned*/journals/*.md")))
+        bodies = "".join(p.read_text() for p in campaign_dirs[0].glob("journals/*.md"))
+        self.assertIn("greet.py", bodies)
+
+
 if __name__ == "__main__":
     unittest.main()

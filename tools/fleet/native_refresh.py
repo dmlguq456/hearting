@@ -117,6 +117,9 @@ def _feed(binding, identity):
         result = {key: fields[key] for key in ("model", "effort")
                   if key in fields and (fields[key] is None or isinstance(fields[key], str)
                                         and len(fields[key]) <= 128)}
+        reason = fields.get("upgrade_reason")
+        if isinstance(reason, str) and 0 < len(reason) <= 48 and all(c in "abcdefghijklmnopqrstuvwxyz-" for c in reason):
+            result["upgrade_reason"] = reason
         percent = fields.get("context_percent")
         if "context_percent" in fields and (percent is None or native_display.percentage(percent) is not None):
             result["context_percent"] = percent

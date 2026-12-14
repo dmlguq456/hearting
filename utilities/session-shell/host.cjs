@@ -320,6 +320,7 @@ let displaySequence=0,nativeMcp;
 let succeeding=false,switched=!SUCCESSOR,running=!SUCCESSOR,upgrade=null,upgradeNote='',checkingRelease=false,checkedKey='',recheckRelease=false,releaseWake;
 let successionChannel,socketIno=-1,seedFile='',layoutDeferred=false;
 const bound=[],releaseWatchers=[],staleServers=[],nextPath=socketPath+'.next';
+let releaseWatchRetry,releaseWatchStable,releaseWatchDelay=1000,releaseWatchGeneration=0,upgradeReason='';
 const myRelease=(()=>{try{return fs.realpathSync(__filename);}catch{return null;}})();
 function binding() {
   // An unselected seat (OpenCode home after /new) keeps its pane as '-': no
@@ -336,7 +337,7 @@ function identity() {
 }
 const publishDisplay=nativeDisplay.publisher(dir,identity);
 function publishNativeDisplay() {
-  publishDisplay({...displayValues,...(typeof nativeContext?.percent==='number'
+  publishDisplay({...displayValues,upgrade_reason:upgrade?upgradeReason||'checking':null,...(typeof nativeContext?.percent==='number'
     ?{context_percent:nativeContext.percent}:{})});
 }
 function live() { const row = native && processRow(native.pid); return !!row && row.start === native.start; }
@@ -2213,7 +2214,7 @@ async function projection() {
   projecting=true;projectionPending=false;const selected=selection;
   try{
     const asked=++clock;
-    const data=await source('projection',{side:geometry().side,columns:openColumns(),popup_columns:panelView.popupWidth(cols,'question'),table_columns:panelView.popupWidth(cols,'table')-4,rows,state,expanded,native_context:nativeContext?.percent,native_badges:nativeMcp?{...(nativeContext||{}),mcp:nativeMcp}:nativeContext,retained_questions:block.references(),answer_busy:!!actionWorker||!!currentDelivery,upgrade_note:upgradeNoteNow(),
+    const data=await source('projection',{side:geometry().side,columns:openColumns(),popup_columns:panelView.popupWidth(cols,'question'),table_columns:panelView.popupWidth(cols,'table')-4,rows,state,expanded,native_context:nativeContext?.percent,native_badges:nativeMcp?{...(nativeContext||{}),mcp:nativeMcp}:nativeContext,retained_questions:block.references(),answer_busy:!!actionWorker||!!currentDelivery,upgrade_note:upgradeNoteNow(),upgrade_reason:upgradeReason,
       ...(typeof displayValues.model==='string'&&displayValues.model?{native_model:displayValues.model}:{})});
     if(relay||selected!==selection)return;if(!data.ok){sourceError=data;return;}sourceError=undefined;
     turnRecord=harness==='claude'&&typeof data.turn_record==='string'&&path.isAbsolute(data.turn_record)?data.turn_record:'';
@@ -3120,7 +3121,7 @@ function wireDisplay() {
   child.onExit(async event=>{
     // A successor that has not taken over owns nothing outside itself.
     if(!switched)process.exit(0);
-    ended=true;heldStop();clearTimeout(frameTimer);clearTimeout(projectionTimer);clearTimeout(beatTimer);
+    ended=true;heldStop();clearTimeout(frameTimer);clearTimeout(projectionTimer);clearTimeout(beatTimer);clearTimeout(releaseWatchRetry);clearTimeout(releaseWatchStable);
     for(const row of watchers.values())row.watch.close();watchers.clear();
     for(const watch of releaseWatchers)try{watch.close();}catch{}
     server.close();await source('unregister');backend?.stdin.end();
@@ -3133,44 +3134,101 @@ function wireDisplay() {
 // ---- release detection (H1) and the safe moment (H2) ----
 function installedRelease() {try{return fs.realpathSync(process.env.HEARTING_SHELL_HOST_PATH);}catch{return null;}}
 function upgradeNoteNow() {return upgradeNote||(upgrade?'pending':'');}
+function setUpgradeReason(reason) {
+  reason=reason||'';
+  if(upgradeReason===reason)return;
+  upgradeReason=reason;
+  publishNativeDisplay();queueProjection();
+}
 // A newer installed release is noticed when its link moves (an event, not a poll) and when
 // the session goes idle. A link that cannot be watched leaves only the idle check.
 function detectRelease() {
   if(!SUCCESSION||!activated||ended||relay||succeeding||!running)return;
   const target=installedRelease();
   if(!target||target===myRelease){
-    if(upgrade&&!upgrade.requested){upgrade=null;queueProjection();}
+    if(upgrade&&!upgrade.requested){upgrade=null;setUpgradeReason('');publishNativeDisplay();queueProjection();}
     return;
   }
   if(upgrade&&upgrade.target===target)return;
-  upgrade={target,requested:false,blocked:''};queueProjection();checkRelease();
+  upgrade={target,requested:false,blocked:''};setUpgradeReason('checking');publishNativeDisplay();queueProjection();checkRelease();
+}
+function retryReleaseWatch(delay) {
+  if(ended||relay||!SUCCESSION||releaseWatchRetry)return;
+  releaseWatchRetry=setTimeout(()=>{releaseWatchRetry=undefined;watchRelease();},delay);
+  releaseWatchRetry.unref?.();
 }
 function watchRelease() {
   const hostPath=process.env.HEARTING_SHELL_HOST_PATH;
-  if(!SUCCESSION||!hostPath||!path.isAbsolute(hostPath))return;
-  let probe=path.sep;const links=[];
+  if(ended||relay||!SUCCESSION||!hostPath||!path.isAbsolute(hostPath))return;
+  const generation=++releaseWatchGeneration;
+  clearTimeout(releaseWatchStable);releaseWatchStable=undefined;
+  for(const old of releaseWatchers.splice(0))try{old.close();}catch{}
+  let probe=path.sep,failed=false;
   for(const part of hostPath.split(path.sep).filter(Boolean)){
+    const directory=probe;
     const next=path.join(probe,part);
-    try{if(fs.lstatSync(next).isSymbolicLink())links.push([probe,part]);}catch{break;}
+    // Watching each parent also observes a replaced parent directory: its
+    // own watch stays on the old inode after a rename or removal.
+    try{
+      const identity=fs.statSync(directory);
+      const watch=fs.watch(directory,(_event,changed)=>{
+        if(generation!==releaseWatchGeneration)return;
+        let replaced=false;
+        try{const now=fs.statSync(directory);replaced=now.dev!==identity.dev||now.ino!==identity.ino;}
+        catch{replaced=true;}
+        if(!replaced&&changed&&String(changed)!==part)return;
+        releaseWatchDelay=1000;detectRelease();retryReleaseWatch(1000);
+      });
+      watch.on('error',()=>{
+        if(generation!==releaseWatchGeneration)return;
+        clearTimeout(releaseWatchStable);releaseWatchStable=undefined;
+        try{watch.close();}catch{}
+        retryReleaseWatch(releaseWatchDelay);
+        releaseWatchDelay=Math.min(60000,releaseWatchDelay*2);
+      });
+      releaseWatchers.push(watch);
+    }catch{failed=true;}
+    try{fs.lstatSync(next);}catch{failed=true;break;}
     probe=next;
   }
-  for(const [directory,name] of links.slice(0,4)){
-    try{
-      const watch=fs.watch(directory,(_event,changed)=>{if(!changed||String(changed)===name)detectRelease();});
-      watch.on('error',()=>{try{watch.close();}catch{}});releaseWatchers.push(watch);
-    }catch{}
+  if(failed){retryReleaseWatch(releaseWatchDelay);releaseWatchDelay=Math.min(60000,releaseWatchDelay*2);}
+  else {
+    // An asynchronously broken watch must not reset the backoff every time it
+    // opens; a full second without an error establishes a healthy attachment.
+    releaseWatchStable=setTimeout(()=>{
+      releaseWatchStable=undefined;
+      if(generation===releaseWatchGeneration)releaseWatchDelay=1000;
+    },1000);
+    releaseWatchStable.unref?.();
   }
+  // Cover a link move between the last event and installing the new watch.
+  detectRelease();
 }
 // The old host's conditions for starting the hand-over. `empty` is not assumed: it is proven
 // by one readiness read of this exact screen. Anything a person or a delivery is in the middle of keeps this false.
 // A question waiting on the panel is not such a moment: the new host draws it again and it is answered the same way.
 function successionSafe(skipEmpty=false) {
-  const quiet=!relay&&activated&&!ended&&running&&!succeeding&&state==='idle'&&!paste&&!keyTail&&!block.focused&&!settings&&!fleetView
-    &&!currentDelivery&&!releasing&&heldBytes===0&&!table&&!actionWorker&&!dragging&&!settingsPaste
-    &&displayVTs.size===0&&!rebuilding&&!checkingNativeSelection&&!modelReading&&!mouseInput.pending()&&terminal.modes.bracketedPasteMode;
+  return !successionRefusal(skipEmpty);
+}
+// The empty reason is the existing safety decision; a nonempty code also
+// explains it to display readers without granting any additional authority.
+function successionRefusal(skipEmpty=false) {
+  if(relay||!activated||ended||!running||succeeding)return 'host-transition';
+  if(state!=='idle')return state==='working'||state==='submitting'?'native-busy':'state-unconfirmed';
+  if(paste||keyTail)return 'input-unsettled';
+  if(block.focused||settings||fleetView)return 'popup-open';
+  if(currentDelivery||releasing||heldBytes!==0)return 'delivery-in-flight';
+  if(table)return 'popup-open';
+  if(actionWorker||dragging)return 'host-busy';
+  if(settingsPaste)return 'input-unsettled';
+  if(displayVTs.size!==0||rebuilding||checkingNativeSelection||modelReading)return 'host-busy';
+  if(mouseInput.pending())return 'input-unsettled';
+  if(!terminal.modes.bracketedPasteMode)return 'paste-mode';
+  if(!skipEmpty&&!empty)return 'composer-unconfirmed';
   // A seat with no session (OpenCode's home route) hands over only once one is selected: a courier's
   // reading of its composer is for its first input, not for this.
-  return quiet&&(skipEmpty||empty&&!!sid);
+  if(!skipEmpty&&!sid)return 'state-unconfirmed';
+  return '';
 }
 // Every reason to look again is kept until a look has seen it: one that comes while a look is under
 // way is taken up when that look ends (it may have read a screen that changed since), and the second's
@@ -3178,10 +3236,13 @@ function successionSafe(skipEmpty=false) {
 // its own, since an idle window has no other event to look again on. Neither polls the link.
 function checkRelease() {
   if(checkingRelease){recheckRelease=true;return;}
-  if(!upgrade||upgrade.requested||upgrade.blocked||succeeding||!successionChannel)return;
+  if(!upgrade)return;
+  if(upgrade.blocked){setUpgradeReason('previous-refusal');return;}
+  if(upgrade.requested||succeeding){setUpgradeReason('handover');return;}
+  if(!successionChannel){setUpgradeReason('channel-unavailable');return;}
   const pause=(upgrade.retryAfter||0)-Date.now();
   if(pause>0){if(!releaseWake)releaseWake=setTimeout(()=>{releaseWake=undefined;checkRelease();},pause);return;}
-  if(!successionSafe(true))return;
+  if(!successionSafe(true)){setUpgradeReason(successionRefusal(true)||'checking');return;}
   checkingRelease=true;
   (async()=>{
     const key=[screenRevision,epoch,selection,state].join(':');
@@ -3192,7 +3253,8 @@ function checkRelease() {
       const unread=await refreshReadiness();
       if(unread){checkedKey='';if(unread==='unavailable'&&upgrade)upgrade.retryAfter=Date.now()+1000;}
     }
-    if(upgrade&&!upgrade.requested&&successionSafe()){upgrade.requested=true;succSend({op:'request',release:myRelease});}
+    if(upgrade&&!upgrade.requested&&successionSafe()){upgrade.requested=true;setUpgradeReason('handover');succSend({op:'request',release:myRelease});}
+    else if(upgrade)setUpgradeReason(successionRefusal()||'checking');
   })().catch(()=>{}).finally(()=>{
     checkingRelease=false;
     if(recheckRelease||upgrade&&!upgrade.requested&&Date.now()<(upgrade.retryAfter||0)){recheckRelease=false;checkRelease();}
@@ -3277,7 +3339,7 @@ async function freeze() {
     return {ok:true,seed:seedFile};
   }catch(error){
     await resumeHost();
-    if(upgrade)upgrade.blocked='capture';
+    if(upgrade){upgrade.blocked='capture';setUpgradeReason('previous-refusal');}
     return {ok:false,reason:'capture'};
   }
 }

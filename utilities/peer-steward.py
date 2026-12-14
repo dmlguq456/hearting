@@ -2086,7 +2086,8 @@ def _tidy_after_start(args, started, surface):
     try:
         # A pane split into another tab leaves the reference tab as the start found it.
         layout = surface.layout(args.beside)
-        if layout and args.pane not in [p.get("pane_id") for p in layout["panes"]]:
+        pane = surface._target(args.pane) if isinstance(surface, terminal_surface.TmuxSurface) else args.pane
+        if pane is None or (layout and pane not in [p.get("pane_id") for p in layout["panes"]]):
             return ""
     except Exception:  # noqa: BLE001 - an unreadable tab is the tidy's own note
         pass

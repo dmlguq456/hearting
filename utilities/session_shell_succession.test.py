@@ -756,6 +756,27 @@ class SessionShellSuccessionTest(unittest.TestCase):
         self.assertEqual((window.root/'native-read').read_bytes().count(b'draft\r'), 1)
         self.assert_keeps_native(window, native)
 
+    def test_pending_draft_reason_is_published_without_a_status_request(self):
+        window = self.window()
+        first = window.wait_binding(); self.settle(window)
+        window.type('draft'); self.until_read(window, b'draft')
+        window.point('rel-b')
+        feed = Path(first['socket']).parent / 'native-display.json'
+        end = time.monotonic() + 20
+        reason = None
+        while time.monotonic() < end:
+            try:
+                reason = json.loads(feed.read_text()).get('values', {}).get('upgrade_reason')
+            except (OSError, ValueError):
+                pass
+            if reason == 'composer-unconfirmed':
+                break
+            window.pump(.05)
+        self.assertEqual(reason, 'composer-unconfirmed')
+        self.assertEqual(window.binding()['host_pid'], first['host_pid'])
+        window.until('input?')
+        self.assertTrue(any('New release waiting: input?' in line for line in window.screen()['lines']))
+
     def test_a_pending_question_does_not_hold_the_hand_over_and_is_still_answerable_after_it(self):
         # A question left open for days must not keep the window on an old release. The new host draws
         # the QUESTIONS box again from the next projection, and the same keys answer it.

@@ -36,6 +36,13 @@ def _marked_sessions():
 
 
 class OverviewMarksTest(unittest.TestCase):
+    def test_old_shell_reason_is_visible_in_the_expanded_session(self):
+        sessions = _marked_sessions()
+        sessions[0]["shell_upgrade_reason"] = "popup-open"
+        tag = sessions[0]["tag"]
+        text = "\n".join(_frame(_vm(sessions=sessions), cols=140, opened=tag).text_rows())
+        self.assertIn("popup", text)
+
     def test_summary_and_row_marks_at_100_cols(self):
         text = "\n".join(_frame(_vm(sessions=_marked_sessions()), cols=100).text_rows())
         self.assertIn("old shell 2", text)

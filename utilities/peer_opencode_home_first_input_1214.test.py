@@ -9,9 +9,11 @@ found (`target-name-not-found`). Now the window resolves to itself and its nativ
 row sealed for it is submitted once by that native's host, and the native's own receipt binds it
 (and the window's other rows, and a request's record) to the session it made.
 
-Real live children and birth-bound attachments (the wrapped-pane fixture); only the window value,
-the host socket answers and the native's receipt proof are synthetic. No user terminal, model or
-queue is touched.
+Real live children and birth-bound attachments (the wrapped-pane fixture); only the window value
+and the host socket answers are synthetic. The native's receipt runs as OpenCode 2.0 runs it: in its
+shared service, a process that is not the native's descendant (here, this test process), and its
+proof is the native's own TUI selection record, written as OpenCode's TUI plugin writes it. No user
+terminal, model or queue is touched.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -19,8 +21,11 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import contextlib
 import importlib.util
 import io
+import json
 import re
 from pathlib import Path
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -28,6 +33,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
 import peer_address
 import session_shell
+from fleet import process_identity
+
+READ_IDENTITY = process_identity.process_identity  # the real reader: the fixture replaces it per test
 
 spec = importlib.util.spec_from_file_location("opencode_home_fixture", ROOT / "utilities/peer_shell_resolution.test.py")
 fixture = importlib.util.module_from_spec(spec)
@@ -69,6 +77,11 @@ class _Home(unittest.TestCase):
         import peer_request_cmd
         mock.patch.object(peer_obligations, "ensure_normal_runner", return_value=False).start()
         mock.patch.object(peer_request_cmd, "_recipient_ended", return_value=False).start()
+        # An OpenCode process proves its session by its TUI's own selection record (`select`), read
+        # for real; the fixture's other harnesses stay unproven.
+        mock.patch("fleet.process_identity.process_identity",
+                   side_effect=lambda pid, harness, **kw: READ_IDENTITY(pid, harness, **kw) if harness == "opencode"
+                   else SimpleNamespace(confidence="unknown", session_id="")).start()
         self.publish("opencode", sid="-")
 
     def control(self, binding, op, **fields):
@@ -116,11 +129,34 @@ class _Home(unittest.TestCase):
         """The first input made a session: the native's selection republishes its seat."""
         self.publish("opencode", sid=MADE)
 
-    def receive(self, text, session=MADE):
-        """The native's own receipt of the submitted text (its plugin's `chat.message` → receive)."""
-        with mock.patch.object(pm, "_first_input_process_is_current",
-                               side_effect=lambda proof, sid: proof["pid"] == self.native["pid"] and sid == session):
-            return pm.receive_peer_message(text, {"harness": "opencode", "session_id": session})
+    def select(self, session, start=None):
+        """OpenCode's TUI identity record for the native (by its pid and ``start``, its birth): the
+        session its route shows; ``None`` is the home route, which removes the record."""
+        start = self.native["start"] if start is None else start
+        folder = Path(os.environ["XDG_STATE_HOME"]) / "hearting" / "tui-identity"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ("%d-%s.json" % (self.native["pid"], start))
+        if session is None:
+            path.unlink(missing_ok=True)
+            return
+        path.write_text(json.dumps({"schema": "hearting-tui-selection-v1", "sessionID": session,
+                                    "pid": self.native["pid"], "start": start,
+                                    "writtenAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
+        path.chmod(0o600)
+
+    def receive(self, text, session=MADE, selected=None):
+        """The native's own receipt of the submitted text: its plugin's `chat.message` → receive.
+
+        OpenCode 2.0 runs that plugin in its shared service, so the receipt runs here, in this test
+        process (the native's parent, never its descendant), after the native's TUI selected
+        ``selected`` (default: the session received)."""
+        self.select(session if selected is None else selected)
+        return pm.receive_peer_message(text, {"harness": "opencode", "session_id": session})
+
+    def home_again(self):
+        """The person's `/new`: the same native is on its home route again (its record removed)."""
+        self.select(None)
+        self.publish("opencode", sid="-")
 
     def notices(self):
         """Rows sealed to the requester (``_current_session_identity`` of the fixture: codex/sender)."""
@@ -333,6 +369,89 @@ class FirstReceiptTest(_Home):
         self.assertEqual([item["id"] for item in pr.session_requests("opencode", MADE)["in"]], [request_id])
 
 
+class ServiceReceiptTest(_Home):
+    """The receipt runs outside the native's process tree and still binds, by the sealed native's own proof.
+
+    OpenCode 2.0.32 runs every window's plugin in one shared `opencode serve` service, so the
+    `chat.message` → receive of a window's first input is that service's child, never its TUI's
+    (12-14 field check ③: the row stayed `queued` with no receipt and the receiving session read
+    `not-a-party`). The proof is read for the pid and birth the row was sealed with."""
+
+    def setUp(self):
+        super().setUp()
+        _code, line = self.request("please look")
+        self.request_id = REQUEST.match(line)[1]
+        (self.row,) = self.rows()
+        self.made()
+        # As in the field, the receiving process is not under the native: the native is its child.
+        pid, chain = os.getpid(), []
+        while pid > 1:
+            chain.append(pid)
+            with open("/proc/%d/stat" % pid) as handle:
+                pid = int(handle.read().rsplit(") ", 1)[1].split()[1])
+        self.assertNotIn(self.native["pid"], chain)
+
+    def assert_unbound(self):
+        import peer_request as pr
+        row = pm._read_pending(self.row["ref"])
+        self.assertEqual((row["state"], row["receipt"], row.get("bound_to")),
+                         ("queued", "native-first-input-submitted", None))
+        self.assertEqual(pr.load(self.request_id)["recipient"]["session_id"], pr.UNBOUND)
+        self.assertEqual(pr.session_requests("opencode", MADE)["in"], [])
+
+    def test_the_receipt_binds_the_row_and_the_request_to_the_session_the_native_selected(self):
+        import peer_request as pr
+        self.assertEqual(self.receive(self.payloads[0]["text"]), 0)
+        row = pm._read_pending(self.row["ref"])
+        self.assertEqual((row["state"], row["receipt"]), ("received", "exact-peer-ref"))
+        self.assertEqual(row["bound_to"], {"harness": "opencode", "session_id": MADE, "pane_id": self.pane})
+        record = pr.load(self.request_id)
+        self.assertEqual((record["recipient"]["harness"], record["recipient"]["session_id"]), ("opencode", MADE))
+        # The receiving session is the request's party (its `show` no longer reads not-a-party).
+        self.assertEqual([item["id"] for item in pr.session_requests("opencode", MADE)["in"]], [self.request_id])
+
+    def test_a_native_showing_another_session_binds_nothing(self):
+        self.assertEqual(self.receive(self.payloads[0]["text"], selected=AGAIN), 0)
+        self.assert_unbound()
+
+    def test_another_birth_binds_nothing(self):
+        # A record an earlier process with the same pid left (another birth) proves nothing.
+        self.select(MADE, start=str(int(self.native["start"]) + 1))
+        self.assertEqual(pm.receive_peer_message(self.payloads[0]["text"],
+                                                 {"harness": "opencode", "session_id": MADE}), 0)
+        self.assert_unbound()
+        # Nor does the live process's own record when the row was sealed for another birth.
+        proof = dict(self.row["first_input_process"], start=str(int(self.native["start"]) + 1))
+        pm._save_pending(dict(pm._read_pending(self.row["ref"]), first_input_process=proof))
+        self.assertEqual(self.receive(self.payloads[0]["text"]), 0)
+        self.assert_unbound()
+
+    def test_a_handoff_to_the_home_window_binds_its_successor_by_the_same_proof(self):
+        # `bind_pending_recipient`'s hand-off branch asks the same question of the native.
+        proof = self.proof()
+        foreground = {"pid": self.native["pid"], "start": self.native["start"]}
+        context = {"card_id": "home-card", "target": "private:p0",
+                   "predecessor": {"harness": "codex", "session_id": "sender", "pane": "private:p0",
+                                   "server": self.server, "foreground": {"pid": 11, "start": "101"}},
+                   "successor": {"harness": "opencode", "session_id": None, "pane": self.pane,
+                                 "server": self.server, "foreground": foreground},
+                   "requester": {"harness": "opencode", "session_id": None, "pane": self.pane,
+                                 "server": self.server}}
+        _text, ref = pm.prepare_peer_message(
+            "[handoff] home card", {"harness": "codex", "session_id": "sender"},
+            {"harness": "opencode", "session_id": None, "name": self.pane, "pane_id": self.pane},
+            defer=True, first_input_process=proof, handoff=context)
+        made = {"harness": "opencode", "session_id": MADE, "pane_id": self.pane}
+        self.select(AGAIN)
+        self.assertIsNone(pm.bind_pending_recipient(ref, made, process_proof=proof))
+        self.select(MADE)
+        bound = pm.bind_pending_recipient(ref, made, process_proof=proof)
+        self.assertIsNotNone(bound)
+        self.assertEqual(bound["bound_to"], made)
+        self.assertEqual((bound["handoff"]["successor"]["session_id"], bound["handoff"]["requester"]["session_id"]),
+                         (MADE, MADE))
+
+
 class StartNameTest(_Home):
     """(e) The name a supervisor started the window under finds that window while its native holds it."""
 
@@ -376,7 +495,7 @@ class SecondHomeRoundTest(_Home):
         self.prompt("first look")
         self.made()
         self.assertEqual(self.receive(self.payloads[0]["text"]), 0)
-        self.publish("opencode", sid="-")  # the person's `/new`: home again, the same native
+        self.home_again()
 
     def test_a_session_picked_again_never_takes_the_later_rounds_row(self):
         import peer_request as pr
@@ -521,6 +640,7 @@ class HomeRoundTest(_Home):
         self.publish("opencode", sid="-", round=0)  # the host names the home round it is in
 
     def new_round(self, number):
+        self.select(None)
         self.publish("opencode", sid="-", round=number)  # `/new`: home again, the next round
 
     def test_a_row_held_while_the_person_opened_a_session_is_closed_and_never_enters_a_later_round(self):
