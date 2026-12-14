@@ -1174,6 +1174,16 @@ def _document_reference(record, route, target, manifest_rows, *, owned_rows=None
     nodes = [node for node in route.get("nodes") or []
              if node.get("kind") == "capability-owner" or "target-artifact" in (node.get("write_scope") or [])]
     if not common and complete and isinstance(declaration, str) and declaration.startswith("artifacts/"):
+        # A unique final copy belongs to the target even when an older `from`
+        # points elsewhere. It must still be owned by this route and node.
+        final_owned = [row for row in (owned_rows if owned_rows is not None else manifest_rows)
+                       if "/final/" in row[0] and Path(row[0]).name == Path(path).name
+                       and row[0] not in claimed and (not same_name_other or rel == row[0])
+                       and any(artifact_context.scope_matches(declaration.removeprefix("artifacts/"), node.get("write_scope"))
+                               and artifact_context.scope_matches(row[0].removeprefix("artifacts/"), node.get("write_scope"))
+                               for node in nodes)]
+        if len(final_owned) == 1:
+            return final_owned[0][1], "manifest", final_owned[0]
         same_node = [row for row in (owned_rows if owned_rows is not None else manifest_rows)
                      if not _cycle_record_path(row[0]) and row[0] not in claimed
                      and ((rel is not None and row[0] == rel and

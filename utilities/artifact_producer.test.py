@@ -3611,6 +3611,46 @@ class RecoveryTest(ProducerTestBase):
                     self.assertEqual(len({row["id"] for row in entries}), len(examples))
                     self.assertTrue(all(row.get("state") != "changed-after-record" for row in entries))
 
+    def test_final_document_survives_stale_from_and_prior(self):
+        import deliverables as d
+        self.activate()
+        digest = lambda body: hashlib.sha256(body).hexdigest()
+        for case in ("writer-mirror", "other-mirror", "no-mirror"):
+            with self.subTest(case=case):
+                project = Path(self._tmp.name) / case
+                project.mkdir()
+                actual, previous = b"released guide", b"previous guide"
+                destination = project / "guide.md"
+                destination.write_bytes(actual)
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=case, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                self.write_output(run, "draft/final/guide.md", actual)
+                target = {"path": "guide.md", "version": {"sha256": digest(previous)},
+                          "prior": {"sha256": digest(previous)}}
+                if case != "no-mirror":
+                    self.write_output(run, "draft/mirror.md", previous if case == "writer-mirror" else b"discarded")
+                    target["from"] = "draft/mirror.md"
+                self.write_output(run, "draft/target.json", json.dumps(target).encode())
+                self.close(route, route_file)
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                copy = next(row for row in manifest["artifact_revisions"]
+                            if row["locator"]["path"] == "artifacts/draft/final/guide.md")
+                fact = next(row for row in d.cycle_results(self.root, record, git=True)
+                            if row.get("path") == str(destination))
+                self.assertEqual(fact["version"]["sha256"], digest(actual))
+                self.assertEqual(fact["artifact_id"], copy["artifact_id"])
+                d.update(self.root, run["cycle_id"], git=True)
+                entry = next(row for row in d.entrance_snapshot(self.root)["deliverables"]
+                             if row.get("target") == str(destination))
+                self.assertEqual(entry["id"], copy["artifact_id"])
+                self.assertEqual(entry["state"], "current")
+
     def test_completed_document_ignores_stale_from_copy(self):
         import deliverables as d
         self.activate()
