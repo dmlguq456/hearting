@@ -3758,7 +3758,7 @@ class RecoveryTest(ProducerTestBase):
         import shutil
         self.activate()
         digest = lambda data: hashlib.sha256(data).hexdigest()
-        for case in ("distinct-copies", "uncertain-copies", "shared-copy", "shared-uncertain", "final-pair"):
+        for case in ("distinct-copies", "uncertain-copies", "shared-copy", "shared-uncertain", "shared-mixed", "final-pair"):
             with self.subTest(case=case):
                 project = Path(self._tmp.name) / case
                 project.mkdir()
@@ -3776,7 +3776,8 @@ class RecoveryTest(ProducerTestBase):
                     source = ("draft/shared.md" if case.startswith("shared-") else
                               f"draft/final/{area}/guide.md" if case == "final-pair" else f"draft/{area}/guide.md")
                     self.write_output(run, source, body if case == "final-pair" else b"discarded copy")
-                    writer = b"other writer" if case in ("uncertain-copies", "shared-uncertain") else body
+                    writer = (b"other writer" if case in ("uncertain-copies", "shared-uncertain")
+                              or (case == "shared-mixed" and area == "mobile") else body)
                     declarations.append({"path": f"{area}/guide.md", "from": source,
                                          "version": {"sha256": digest(writer)}})
                     expected[str(path)] = digest(body)
@@ -3787,15 +3788,24 @@ class RecoveryTest(ProducerTestBase):
                 P.recover(self.root)
                 record = P.read_cycle_record(self.root, run["cycle_id"])
                 self.assertEqual(len({row["artifact_id"] for row in record["completion"]["targets"]}), 2)
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                revisions = {row[0]: row[3] for row in d._manifest_facts(manifest)}
                 facts = [row for row in d.cycle_results(self.root, record, git=True) if row.get("path") in expected]
                 self.assertEqual(len(facts), 2)
                 self.assertEqual(len({row["artifact_id"] for row in facts}), 2)
                 for fact in facts:
-                    if case in ("uncertain-copies", "shared-uncertain"):
+                    area = Path(fact["path"]).parent.name
+                    evidence_path = (f"artifacts/draft/final/{area}/guide.md" if case == "final-pair"
+                                     else "artifacts/draft/target.json")
+                    self.assertEqual(fact["artifact_revision_id"], revisions[evidence_path])
+                    if case in ("uncertain-copies", "shared-uncertain") or (case == "shared-mixed" and area == "mobile"):
                         self.assertEqual((fact["role"], fact["note"]), ("candidate", "target-mismatch"))
                     else:
                         self.assertEqual((fact["role"], fact["version"]["sha256"]),
                                          ("deliverable", expected[fact["path"]]))
+                        if case == "distinct-copies":
+                            self.assertEqual(fact["version"]["source"], "writer-record")
                 identities = {fact["path"]: fact["artifact_id"] for fact in facts}
                 # Older completion records have no per-target fallback IDs.
                 # They can still reuse distinct copy identities, but must not
@@ -3819,6 +3829,69 @@ class RecoveryTest(ProducerTestBase):
                         self.assertEqual(len(matches), 1)
                         self.assertEqual(matches[0][1]["path"], path)
                         self.assertEqual(d.open_target(self.root, identifier)["path"], path)
+                        expected_revision = next(fact["artifact_revision_id"] for fact in facts if fact["path"] == path)
+                        entrance = d.entrance_snapshot(self.root)
+                        entry = next(row for row in entrance["deliverables"] + entrance["candidates"]
+                                     if row["id"] == identifier)
+                        self.assertEqual(entry["works"][0]["artifact_revision_id"], expected_revision)
+                        output = io.StringIO()
+                        with contextlib.redirect_stdout(output):
+                            self.assertEqual(d.main(["--artifact-root", str(self.root), "show", identifier, "--json"]), 0)
+                        shown = json.loads(output.getvalue())
+                        self.assertEqual(shown["works"][0]["artifact_revision_id"], expected_revision)
+                        if case == "distinct-copies":
+                            self.assertEqual((shown["version"]["sha256"], shown["version"]["source"]),
+                                             (expected[path], "writer-record"))
+                            self.assertEqual(entry["works"][0]["version_short"], expected[path][:12])
+
+    def test_legacy_multi_document_unchanged_target_does_not_hide_changed_target(self):
+        import deliverables as d
+        self.activate()
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        project = Path(self._tmp.name) / "legacy-one-change"
+        project.mkdir()
+        route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+            graph=None, slug="legacy-one-change", cwd=str(project), artifact_root=str(self.root), intensity="quick",
+            registered_headless_evidence=registered_headless(), unassigned=True)
+        route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+        run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+        declarations = []
+        for area in ("web", "mobile"):
+            path = project / area / "guide.md"
+            path.parent.mkdir()
+            body = (area + " released").encode()
+            path.write_bytes(body)
+            prior = body if area == "web" else b"previous guide"
+            declarations.append({"path": f"{area}/guide.md", "version": {"sha256": digest(body)},
+                                 "prior": {"sha256": digest(prior)}})
+        self.write_output(run, "draft/target.json", json.dumps(declarations).encode())
+        self.close(route, route_file)
+        membership = d.target_membership
+        def legacy_membership(*args, **kwargs):
+            result = membership(*args, **kwargs)
+            for target in result["targets"]:
+                target.pop("artifact_id", None)
+            return result
+        with mock.patch.object(d, "target_membership", side_effect=legacy_membership):
+            P.finalize(self.root, cycle_id=run["cycle_id"])
+        record = P.read_cycle_record(self.root, run["cycle_id"])
+        self.assertTrue(record["completion"]["targets_complete"])
+        self.assertTrue(all("artifact_id" not in row for row in record["completion"]["targets"]))
+        manifest, note = d.completion_snapshot(self.root, record)
+        self.assertIsNone(note)
+        declaration = next(row for row in d._manifest_facts(manifest) if row[0] == "artifacts/draft/target.json")
+        for rebuild in (False, True):
+            if rebuild:
+                shutil.rmtree(self.root / d.LIST_DIR)
+            d.update(self.root, run["cycle_id"], git=True)
+            entrance = d.entrance_snapshot(self.root)
+            rows = [row for row in entrance["deliverables"] + entrance["candidates"]
+                    if row.get("target") in {str(project / area / "guide.md") for area in ("web", "mobile")}]
+            self.assertEqual([(row["id"], row["target"], row["state"]) for row in rows],
+                             [(declaration[2], str(project / "mobile/guide.md"), "current")])
+            self.assertEqual(rows[0]["version_short"], digest(b"mobile released")[:12])
+            self.assertEqual(rows[0]["works"][0]["artifact_revision_id"], declaration[3])
+            self.assertEqual(d.open_target(self.root, declaration[2])["path"], str(project / "mobile/guide.md"))
 
     def test_completed_document_ignores_stale_from_copy(self):
         import deliverables as d

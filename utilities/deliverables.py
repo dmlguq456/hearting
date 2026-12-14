@@ -1559,18 +1559,24 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                 for row in inferred:
                     row.update(record_link=str(directory / "manifest.json"), material_link=str(directory))
                 facts.extend(inferred)
+            document_results = []
             for target in targets:
                 if not isinstance(target, dict):
                     continue
-                _, _, evidence = _document_reference(record, route, target, manifest_rows, owned_rows=owned_rows(route))
-                evidence = evidence or (manifest_rows[0] if manifest_rows else None)
+                result = staged_target_change(record, route, outcome, target, git=git, manifest_rows=manifest_rows,
+                                              owned_rows=owned_rows(route))
+                if result is None:
+                    continue
+                _, _, version_evidence = _document_reference(record, route, target, manifest_rows, owned_rows=owned_rows(route))
+                evidence = version_evidence or (manifest_rows[0] if manifest_rows else None)
                 if not evidence:
                     continue
-                other_targets = [item for item in targets if isinstance(item, dict)
-                                 and item.get("path") != target.get("path")]
-                other_evidence = [(_document_reference(record, route, item, manifest_rows,
-                                   owned_rows=owned_rows(route))[2] or (manifest_rows[0] if manifest_rows else None))
-                                  for item in other_targets]
+                document_results.append((target, result, evidence, version_evidence))
+            for target, result, evidence, version_evidence in document_results:
+                other_results = [(item, row) for item, _, row, _ in document_results
+                                 if item.get("path") != target.get("path")]
+                other_targets = [item for item, _ in other_results]
+                other_evidence = [row for _, row in other_results]
                 identifier = evidence[2]
                 if any(row and row[2] == identifier for row in other_evidence):
                     source = target.get("from")
@@ -1589,11 +1595,8 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                         facts.append({"source_key": f"cycle:{record['cycle_id']}:unbound:{route.get('route_id')}:{target.get('path')}",
                                       "coverage": {"failed": True}, "completion_targets_incomplete": True})
                         continue
-                result = staged_target_change(record, route, outcome, target, git=git, manifest_rows=manifest_rows,
-                                              owned_rows=owned_rows(route))
-                if result is None:
-                    continue
                 facts.append({**result, "artifact_id": identifier, "unit": "file", "kind": "document",
+                              "artifact_revision_id": version_evidence[3] if version_evidence else None,
                               "observed": "cycle", "source_key": f"cycle:{record['cycle_id']}:document:{target.get('rel')}:{target.get('path')}",
                               "finished_at": record["completion"].get("at"),
                               "record_link": str(directory / "manifest.json"), "material_link": str(directory)})
@@ -1679,7 +1682,7 @@ def cycle_results(root, record, *, git=False, dependencies=None):
         by_artifact = {row[2]: row[3] for row in manifest_rows}
         for fact in facts:
             fact["completion_revision_id"] = revision
-            fact["artifact_revision_id"] = by_artifact.get(fact.get("artifact_id"))
+            fact.setdefault("artifact_revision_id", by_artifact.get(fact.get("artifact_id")))
             fact["completion_link"] = f"__hearting_completion__/{record['cycle_id']}/{revision}"
             fact["completion_file"] = (f".runtime/artifact-producer/v1/manifests/{record['cycle_id']}/{revision}.json")
     return facts
