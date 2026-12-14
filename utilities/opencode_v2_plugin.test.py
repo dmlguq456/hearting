@@ -2361,6 +2361,59 @@ try {
             self.assertIn("read /spec/ses_worker/prd.md ses_worker", reads)
             self.assertIn("read /spec/ses_main/prd.md ses_main", reads)
 
+    def test_v2_stuck_preflight_times_out_into_no_text(self):
+        # collectPreflight runs inside the shared serve process: a preflight
+        # that sleeps past the bound must come back empty in time, not hang.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is unavailable for the V2 plugin module contract")
+        with tempfile.TemporaryDirectory() as tmp:
+            home, project, harness = Path(tmp) / "home", Path(tmp) / "project", Path(tmp) / "harness"
+            for directory in (home, project, harness / "core", harness / "adapters" / "opencode" / "bin"):
+                directory.mkdir(parents=True)
+            (harness / "core" / "CORE.md").write_text("fixture\n")
+            preflight = harness / "adapters" / "opencode" / "bin" / "preflight.sh"
+            preflight.write_text("#!/bin/sh\nsleep 30\n")
+            preflight.chmod(0o755)
+            script = r"""
+import { pathToFileURL } from "node:url"
+const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH))).default
+const hooks = new Map()
+const ctx = {
+  location: { directory: process.env.TEMP_ROOT, project: { id: "fixture" } },
+  app: { log: async () => {} },
+  session: {
+    get: async ({ sessionID }) => ({ data: { id: sessionID, agent: "build", title: "Main",
+                                             parentID: null } }),
+    prompt: async () => ({ data: null }), context: async () => ({ data: [] }),
+    hook: async (name, fn) => hooks.set("session." + name, fn),
+  },
+  tool: { hook: async (name, fn) => hooks.set("tool." + name, fn) },
+  shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
+  event: { subscribe: async function* ({ signal }) {
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }))
+  } },
+  permission: { hook: async (name, fn) => hooks.set("permission." + name, fn) },
+}
+const cleanup = await plugin.setup(ctx)
+try {
+  const began = Date.now()
+  await hooks.get("session.prompt")({ sessionID: "ses_main", messageID: "msg_w", agent: "build",
+                                      prompt: { text: "hello" } })
+  console.log(JSON.stringify({ elapsed_ms: Date.now() - began }))
+} finally { await cleanup() }
+"""
+            env = {**BASE_ENV, "PLUGIN_PATH": str(ROOT / "adapters/opencode/plugins/hearting-guards.js"),
+                   "TEMP_ROOT": str(project), "HOME": str(home), "AGENT_HOME": str(harness),
+                   "PYTHONDONTWRITEBYTECODE": "1", "XDG_STATE_HOME": str(home / ".state"),
+                   "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".data"),
+                   "XDG_CACHE_HOME": str(home / ".cache")}
+            result = subprocess.run([node, "--input-type=module", "-e", script],
+                                    cwd=ROOT, env=env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            elapsed = json.loads(result.stdout.strip().splitlines()[-1])["elapsed_ms"]
+            self.assertLess(elapsed, 15000)
+
     def test_v2_registers_guards_and_worker_hooks_are_silent(self):
         node = shutil.which("node")
         if not node:
