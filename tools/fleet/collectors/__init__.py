@@ -861,6 +861,13 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
                 s.session_tag = resolve_tag(s.harness, s.session_id)
     except Exception:
         pass
+    # Keep a claim only where assignment overwrote it. An equal claim says
+    # nothing the shared tag does not, and whether a collector read it before
+    # the passes depends on that collector's warm cache, so a warm process and
+    # a new one would publish different snapshots for the same sessions.
+    for s in sessions:
+        if getattr(s, "claimed_tag", None) == getattr(s, "session_tag", None):
+            s.claimed_tag = None
 
     # F-100c: the badge is optional for first-screen readiness. The detail
     # worker attaches it after the required screen has completed.
