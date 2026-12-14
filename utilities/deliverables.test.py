@@ -1583,6 +1583,24 @@ class ReviewRegressionTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "completion-targets-incomplete"):
                 d.cycle_results(Path("/unused"), record)
 
+    def test_verified_refinement_receipt_is_a_document_result_declaration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            route = {"capability": "autopilot-refine", "nodes": [{"id": "execute"}], "route_id": "rt-1"}
+            receipt = {"source": "snapshot-receipt", "rel": "artifacts/documents/x/_internal/versions/v1/.snapshot-receipt.json",
+                       "path": "/document.md", "repository": None, "preimage_sha256": "1" * 64,
+                       "completed_sha256": "2" * 64}
+            record = {"state": "sealed", "cycle_state": "completed", "cycle_id": "cyc_" + "a" * 32,
+                      "campaign_id": "camp_" + "b" * 32, "completion": {"targets": [receipt]}}
+            document = {"artifact_revisions": [{"locator": {"path": "artifacts/documents/x/final/document.md"},
+                        "content_digest": "2" * 64, "artifact_id": "art_" + "3" * 32}]}
+            with (mock.patch.object(d, "completion_snapshot", return_value=(document, None)),
+                  mock.patch.object(d, "_cycle_routes", return_value=[(route, {})]),
+                  mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=root / "cycle")):
+                facts = d.cycle_results(root, record)
+            self.assertEqual([(row["path"], row["role"], row["prior"]["sha256"]) for row in facts],
+                             [("/document.md", "deliverable", "1" * 64)])
+
     def test_native_symlink_keeps_original_name_and_is_not_a_candidate(self):
         import turn_change_record as turn
         with tempfile.TemporaryDirectory() as tmp:

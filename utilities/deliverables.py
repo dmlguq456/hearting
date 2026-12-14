@@ -347,6 +347,8 @@ def _target_belongs_to_result(route, target):
     if not isinstance(rel, str):
         return False
     capability = route.get("capability")
+    if target.get("source") == "snapshot-receipt" and capability in ("autopilot-draft", "autopilot-refine"):
+        return True
     nodes = route.get("nodes") or []
     if "_internal" in rel.split("/") or (capability == "autopilot-design" and
             any(part in ("01_refs", "02_tokens", "04_review") for part in rel.split("/"))):
