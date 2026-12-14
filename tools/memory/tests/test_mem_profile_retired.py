@@ -152,6 +152,23 @@ class ProfileRetiredTest(unittest.TestCase):
         self.assertIn("refused profile", refused.stdout)
         self.assertEqual(self.status(self.profile_id), "active")
 
+    def test_candidates_never_offer_an_archived_profile(self):
+        # The prompt-time candidate probe must not surface retired profile
+        # records (they stay archived for an explicit show only), while a
+        # preference matching the same token is still offered.
+        token = "archivedprobe9x"
+        profile_id = self.written_id(self.mem(
+            "add", "durable", "profile", f"{token} archived profile body.",
+            "--scope", "global", "--source", "user-profile:candidate-archive"))
+        pref_id = self.written_id(self.mem(
+            "add", "durable", "preference", f"{token} preference rule body.",
+            "--scope", "global", "--source", "test:candidate-pref"))
+        out = self.mem("candidates", token).stdout
+        self.assertNotIn(profile_id, out)
+        self.assertIn(pref_id, out)
+        shown = self.mem("show", profile_id, "--no-touch").stdout
+        self.assertIn(token, shown)
+
     def test_pending_delivery_stays_protected_from_supersede(self):
         pending_id = self.written_id(self.mem(
             "add", "working", "handoff", "아직 소비하지 않은 의무 한 줄.",
