@@ -630,7 +630,7 @@ def target_membership(root, record, document):
     failure yields no guessed target and must never prevent cycle sealing.
     """
     deadline = time.monotonic() + 2.0
-    result = {"targets": [], "publication": None, "truncated": False}
+    result = {"targets": [], "publication": None, "truncated": False, "targets_complete": True}
     try:
         route_path = Path(record["route_file"])
         artifact_journal.safe_path(Path(root), route_path, missing=False)
@@ -638,6 +638,7 @@ def target_membership(root, record, document):
         if (route.get("route_id") != record.get("route_id")
                 or route.get("route_hash") != route_identity.route_hash(route)):
             result["truncated"] = True
+            result["targets_complete"] = False
             return result
         route = _completion_route(root, document, route)
         # Earlier routes must have a proved terminal outcome. The sealing route
@@ -650,25 +651,35 @@ def target_membership(root, record, document):
         if any(not isinstance(ref, dict) or ref.get("route_id") not in route_ids
                for ref in document.get("routes") or []):
             result["truncated"] = True
+            result["targets_complete"] = False
         directory = artifact_producer_store.cycle_dir(Path(root), record["campaign_id"], record["cycle_id"], record)
     except (OSError, ValueError, KeyError, TypeError, artifact_journal.JournalError,
             artifact_producer_store.ProducerError):
         result["truncated"] = True
+        result["targets_complete"] = False
         return result
 
     # Commit-diff candidates without a declaration still need opaque IDs that
     # survive cache deletion and retries. Allocate a bounded pool once in the
     # existing pre-publication journal, even if Git is temporarily unreadable.
-    if any(item.get("capability") in ("autopilot-draft", "autopilot-refine", "autopilot-apply")
+    candidate_routes = [item for item in routes if item.get("capability") in ("autopilot-draft", "autopilot-refine", "autopilot-apply")
             and (item.get("source_repository") or {}).get("git_common_dir")
-            and any("target-artifact" in (node.get("write_scope") or []) for node in item.get("nodes") or [])
-            for item in routes):
+            and any("target-artifact" in (node.get("write_scope") or []) for node in item.get("nodes") or [])]
+    if candidate_routes:
         allocator = artifact_identity.IdAllocator()
-        result["candidate_ids"] = [allocator.allocate("artifact") for _ in range(CANDIDATES_PER_TURN)]
+        pools = {item["route_id"]: [allocator.allocate("artifact") for _ in range(CANDIDATES_PER_TURN)]
+                 for item in candidate_routes[:CANDIDATES_PER_TURN]}
+        result["candidate_ids_by_route"] = pools
+        result["candidate_route_order"] = list(pools)
+        if len(candidate_routes) == 1:
+            result["candidate_ids"] = pools[candidate_routes[0]["route_id"]]
+        if len(candidate_routes) > CANDIDATES_PER_TURN:
+            result["truncated"] = True
     declarations = []
     for fact in document.get("artifact_revisions") or []:
         if time.monotonic() >= deadline:
             result["truncated"] = True
+            result["targets_complete"] = False
             break
         if not isinstance(fact, dict) or not isinstance(fact.get("locator"), dict):
             continue
@@ -679,9 +690,13 @@ def target_membership(root, record, document):
             continue
         matching = [item for item in routes if _target_belongs_to_result(item, {"rel": rel})]
         if Path(rel).name == "target.json":
+            provenance = fact.get("provenance")
+            producer = provenance.get("producer_route_id") if isinstance(provenance, dict) else None
+            if producer is not None:
+                matching = [item for item in matching if item.get("route_id") == producer]
             if len(matching) != 1:
-                if matching:
-                    result["truncated"] = True
+                result["truncated"] = True
+                result["targets_complete"] = False
                 continue
             owner = matching[0]
         try:
@@ -689,10 +704,12 @@ def target_membership(root, record, document):
             data = _read_regular(path, limit=LINE_BYTES)
             if len(data) != fact.get("byte_size") or "sha256:" + hashlib.sha256(data).hexdigest() != fact.get("content_digest"):
                 result["truncated"] = True
+                result["targets_complete"] = False
                 continue
             payload = json.loads(data)
         except (OSError, ValueError, TypeError, artifact_journal.JournalError):
             result["truncated"] = True
+            result["targets_complete"] = False
             continue
         if Path(rel).name == "bundle-publication.json":
             if isinstance(payload, dict):
@@ -706,8 +723,10 @@ def target_membership(root, record, document):
             declarations.extend(("target.json", rel, row, owner) for row in payload if isinstance(row, dict))
             if any(not isinstance(row, dict) for row in payload):
                 result["truncated"] = True
+                result["targets_complete"] = False
         else:
             result["truncated"] = True
+            result["targets_complete"] = False
 
     # Snapshot receipts are outside the manifest; bind the route and preimage
     # bytes before accepting them as completion evidence.
@@ -729,15 +748,15 @@ def target_membership(root, record, document):
                 continue
             except (OSError, ValueError, artifact_journal.JournalError):
                 result["truncated"] = True
+                result["targets_complete"] = False
     try:
         for receipt_path in sorted(receipt_paths):
             if time.monotonic() >= deadline:
                 result["truncated"] = True
+                result["targets_complete"] = False
                 break
-            receipt_loaded = False
             try:
                 receipt = json.loads(_read_regular(receipt_path, limit=LINE_BYTES))
-                receipt_loaded = True
                 owner = next((item for item in routes if item.get("capability") in ("autopilot-draft", "autopilot-refine")
                               and receipt.get("route_id") == item.get("route_id")
                               and receipt.get("route_hash") == item.get("route_hash")), None)
@@ -745,28 +764,37 @@ def target_membership(root, record, document):
                     continue
                 for relative, target in (receipt.get("targets") or {}).items():
                     if not isinstance(target, dict) or not isinstance(relative, str):
+                        result["truncated"] = True
+                        result["targets_complete"] = False
                         continue
-                    preimage = declared_path(relative, receipt_path.parent)
-                    data = _read_regular(preimage, limit=HASH_FILE_BYTES)
-                    if hashlib.sha256(data).hexdigest() != hex_sha256(target.get("preimage_sha256")):
+                    try:
+                        preimage = declared_path(relative, receipt_path.parent)
+                        data = _read_regular(preimage, limit=HASH_FILE_BYTES)
+                        verified = hashlib.sha256(data).hexdigest() == hex_sha256(target.get("preimage_sha256"))
+                    except (OSError, ValueError, TypeError, artifact_journal.JournalError):
+                        verified = False
+                    if not verified:
                         result["truncated"] = True
                         declarations.append(("snapshot-receipt", receipt_path.relative_to(directory).as_posix(),
                                              {"path": target.get("path"), "unverified_preimage": True}, owner))
                         continue
                     declarations.append(("snapshot-receipt", receipt_path.relative_to(directory).as_posix(), target, owner))
             except FileNotFoundError:
-                if receipt_loaded:
-                    result["truncated"] = True
+                result["truncated"] = True
+                result["targets_complete"] = False
                 continue
             except (OSError, ValueError, TypeError, AttributeError, artifact_journal.JournalError):
                 result["truncated"] = True
+                result["targets_complete"] = False
                 continue
     except OSError:
         result["truncated"] = True
+        result["targets_complete"] = False
 
     for source, rel, declaration, owner in declarations:
         if len(result["targets"]) >= CANDIDATES_PER_TURN or time.monotonic() >= deadline:
             result["truncated"] = True
+            result["targets_complete"] = False
             break
         raw = declaration.get("path")
         cwd = owner["cwd"]
@@ -774,6 +802,7 @@ def target_membership(root, record, document):
         if evidence is None:
             if not isinstance(raw, str) or not raw or "\0" in raw:
                 result["truncated"] = True
+                result["targets_complete"] = False
                 continue
             try:
                 original = str(_lexical_path(raw, cwd))
@@ -795,6 +824,7 @@ def target_membership(root, record, document):
         if len(json.dumps(result, ensure_ascii=False).encode()) > LINE_BYTES:
             result["targets"].pop()
             result["truncated"] = True
+            result["targets_complete"] = False
             break
     return result
 
@@ -1164,7 +1194,15 @@ def staged_target_change(record, route, outcome, target, *, git=False, manifest_
 
 def _stage_undeclared_candidates(root, record, route, outcome, *, git):
     """Use the seal-bound opaque pool for commit changes with no target record."""
-    identifiers = (record.get("completion") or {}).get("candidate_ids") or []
+    completion = record.get("completion") or {}
+    pools = completion.get("candidate_ids_by_route")
+    identifiers = (pools.get(route.get("route_id")) if isinstance(pools, dict)
+                   else completion.get("candidate_ids")) or []
+    order = completion.get("candidate_route_order")
+    if isinstance(pools, dict):
+        if not isinstance(order, list) or route.get("route_id") not in order:
+            raise ValueError("candidate-route-order-unbound")
+        route_index = order.index(route["route_id"])
     locations = route.get("repository_paths") or {}
     checkout = locations.get("checkout_top")
     common = ((route.get("source_repository") or {}).get("git_common_dir") or {}).get("path")
@@ -1201,7 +1239,8 @@ def _stage_undeclared_candidates(root, record, route, outcome, *, git):
         row = {"path": str(Path(primary or checkout) / path), "declared_path": str(Path(checkout) / path),
                "role": "candidate", "unit": "file", "kind": "document", "artifact_id": identifier,
                "observed": "cycle", "finished_at": record["completion"].get("at"),
-               "source_key": f"cycle:{record['cycle_id']}:inferred:{path}",
+               "source_key": (f"cycle:{record['cycle_id']}:inferred:{route_index:08d}:{route.get('route_id')}:{path}"
+                              if isinstance(pools, dict) else f"cycle:{record['cycle_id']}:inferred:{path}"),
                "version": ({"kind": "blob", "value": blob[0], "commit": head, "sha256": digest,
                             "source": "commit-tree"} if blob and digest else {"kind": "unknown"})}
         notes = (["object-unavailable"] if blob and not digest else []) + (["location-unverified"] if not primary else [])
@@ -1230,6 +1269,18 @@ def cycle_results(root, record, *, git=False, dependencies=None):
     output_rows = [row for row in manifest_rows if not _cycle_record_path(row[0])]
     routes = _cycle_routes(root, record, document, dependencies=dependencies)
     facts = []
+    completion = record["completion"]
+    targets_complete = completion.get("targets_complete", not completion.get("truncated"))
+    legacy_candidate_routes = [route for route, _ in routes
+                               if route.get("capability") in ("autopilot-draft", "autopilot-refine", "autopilot-apply")
+                               and (route.get("source_repository") or {}).get("git_common_dir")
+                               and any("target-artifact" in (node.get("write_scope") or [])
+                                       for node in route.get("nodes") or [])]
+    ambiguous_legacy_pool = (not isinstance(completion.get("candidate_ids_by_route"), dict)
+                             and len(legacy_candidate_routes) > 1)
+    if ambiguous_legacy_pool:
+        facts.append({"source_key": f"cycle:{record['cycle_id']}:unbound-candidates", "coverage": {"failed": True},
+                      "completion_targets_incomplete": True})
     for route, outcome in routes:
         capability = route.get("capability")
         nodes = route.get("nodes") or []
@@ -1305,7 +1356,7 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                     for fact in facts:
                         if fact.get("kind") == "design":
                             fact["record_link"] = str(directory / handoff_record)
-            render_declared = any(isinstance(target, dict) and
+            render_declared = targets_complete and any(isinstance(target, dict) and
                                   str(target.get("rel") or "").startswith("artifacts/designs/03_components/render/")
                                   and _target_belongs_to_result(route, target)
                                   for target in record["completion"].get("targets") or [])
@@ -1349,8 +1400,15 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                         facts.append(fact)
         targets = [target for target in record["completion"].get("targets") or []
                    if isinstance(target, dict) and _target_belongs_to_result(route, target)]
+        if not targets_complete:
+            targets = []
         if capability in ("autopilot-draft", "autopilot-refine", "autopilot-apply"):
-            if not targets:
+            if not targets and route in legacy_candidate_routes and not ambiguous_legacy_pool:
+                pools = completion.get("candidate_ids_by_route")
+                if isinstance(pools, dict) and route.get("route_id") not in pools:
+                    facts.append({"source_key": f"cycle:{record['cycle_id']}:unbound:{route.get('route_id')}",
+                                  "coverage": {"failed": True}, "completion_targets_incomplete": True})
+                    continue
                 inferred = _stage_undeclared_candidates(root, record, route, outcome, git=git)
                 for row in inferred:
                     row.update(record_link=str(directory / "manifest.json"), material_link=str(directory))
@@ -2677,9 +2735,15 @@ def _append_repository(base, group_id, group, rows):
     item = group["items"][0]
     latest = rows[-1]
     verified = next((row for row in reversed(rows) if not _has_note(row, "location-unverified")), None)
-    was_verified = item.get("location_verified", any(
-        work.get("path") == item.get("path") and not _has_note(work, "location-unverified")
-        for work in item.get("works") or []))
+    was_verified = item.get("location_verified")
+    if was_verified is None:
+        # Older bounded summaries keep only five works. Recover the representative
+        # location from the integrity-checked group history, not that short tail.
+        history = _read_pieces(base / "groups" / group_id, group.get("pieces") or [], "facts")
+        was_verified = any(isinstance(entry.get("fact"), dict)
+                           and entry["fact"].get("path") == item.get("path")
+                           and entry["fact"].get("repository") == item.get("repository")
+                           and not _has_note(entry["fact"], "location-unverified") for entry in history)
     item = {**item, "aliases": list(dict.fromkeys([*item["aliases"],
               *(row["artifact_id"] for row in rows if row["artifact_id"] != item["id"])])),
             "path": verified["path"] if verified else item["path"],

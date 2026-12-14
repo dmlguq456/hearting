@@ -3382,14 +3382,21 @@ class RecoveryTest(ProducerTestBase):
         self.write_output(result)
         self.close(route, route_file)
         ids = ["art_" + format(index, "032x") for index in range(20)]
-        evidence = {"targets": [], "publication": None, "truncated": False, "candidate_ids": ids}
+        pools = {route["route_id"]: ids}
+        evidence = {"targets": [], "publication": None, "truncated": False, "candidate_ids": ids,
+                    "candidate_ids_by_route": pools, "candidate_route_order": [route["route_id"]], "targets_complete": True}
         with mock.patch("artifact_producer_finalize._capture_completion_targets", return_value=evidence):
             with self.assertRaises(adm.AdmissionRecoveryRequired):
                 P.finalize(self.root, cycle_id=result["cycle_id"], crash_after_manifest=True)
         journal = P._read_json(P.journal_path(self.root, result["cycle_id"]))
         self.assertEqual(journal["completion_targets"]["candidate_ids"], ids)
+        self.assertEqual(journal["completion_targets"]["candidate_ids_by_route"], pools)
         P.recover(self.root)
         self.assertEqual(P.read_cycle_record(self.root, result["cycle_id"])["completion"]["candidate_ids"], ids)
+        completion = P.read_cycle_record(self.root, result["cycle_id"])["completion"]
+        self.assertEqual(completion["candidate_ids_by_route"], pools)
+        self.assertEqual(completion["candidate_route_order"], [route["route_id"]])
+        self.assertTrue(completion["targets_complete"])
 
     def test_completion_targets_are_identical_after_crash_and_recovery(self):
         self.activate()

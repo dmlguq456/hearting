@@ -2065,6 +2065,12 @@ def _commit_sealed(
                                     "truncated": details.get("truncated", False)}
             if details.get("candidate_ids"):
                 sealed["completion"]["candidate_ids"] = details["candidate_ids"]
+            if "candidate_ids_by_route" in details:
+                sealed["completion"]["candidate_ids_by_route"] = details["candidate_ids_by_route"]
+            if "candidate_route_order" in details:
+                sealed["completion"]["candidate_route_order"] = details["candidate_route_order"]
+            if "targets_complete" in details:
+                sealed["completion"]["targets_complete"] = details["targets_complete"]
     excluded_roots = tuple(excluded_roots or record.get("excluded_roots") or ())
     sealed["excluded_roots"] = sorted(set(excluded_roots))
     if not already_closed:
