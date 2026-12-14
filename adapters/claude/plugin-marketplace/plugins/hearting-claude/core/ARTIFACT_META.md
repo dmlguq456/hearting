@@ -613,6 +613,10 @@ the source path and `meta.json`), arrival and a link to the copy; older than
 seven days folded, `/tmp` tests hidden, folders from outside Hearting listed
 only, and no auto-reload. An `index.html` it did not write is left alone, and a
 list that cannot be written is one output line, never a failed hand-over.
+Outside folders are counted for at most five seconds after their names are
+read, so a large one (or `"dir": "~"`, which lists the whole home folder) never
+holds the copy; one not counted in time shows that instead of a size. A folder
+with a hand-over mark the record lacks is listed apart and not counted.
 
 **After a reboot** the server starts again at the next `hearting show` or
 `--status`, at the same address. No boot unit is installed: that would add an

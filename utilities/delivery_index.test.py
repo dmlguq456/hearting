@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -182,11 +183,66 @@ class DeliveryIndexTests(unittest.TestCase):
         self.assertTrue(complete)
         by_name = {f['dir']: f for f in folders}
         self.assertEqual(sorted(by_name), ['ours', '그 폴더'])
-        self.assertEqual((by_name['ours']['marker'], by_name['ours']['files']), ('cccccccc', 0))   # not walked
+        self.assertEqual((by_name['ours']['marker'], by_name['ours']['files']), ('cccccccc', None))   # not walked
         self.assertEqual((by_name['그 폴더']['marker'], by_name['그 폴더']['files']), (None, 1))
         self.assertGreater(by_name['그 폴더']['mtime'], 0)
-        cut, complete = X.parse_listing('@@ent\t1\t-\t1\t4\tA\n@@ent\tbad\n')
-        self.assertEqual(([f['dir'] for f in cut], complete), (['A'], False))
+        self.assertIn('@@sized', done.stdout)
+        # Names arrive first; counts may be cut short and then stay unknown.
+        cut, complete = X.parse_listing('@@ent\t1\t-\tA\n@@ent\t2\t-\tB\n@@end\n@@size\t1\t 4\tA\n@@ent\tbad\n')
+        self.assertEqual([(f['dir'], f['files'], f['bytes']) for f in cut], [('A', 1, 4096), ('B', None, None)])
+        self.assertTrue(complete)
+        self.assertFalse(X.parse_listing('@@ent\t1\t-\tA\n')[1])
+
+    def test_a_broken_meta_json_empties_only_its_own_row(self):
+        broken = self.base / 'P' / '.agent_reports' / 'campaigns' / '2026-12-10_broken'
+        (broken / '2026-12-11_cyc').mkdir(parents=True)
+        (broken / 'meta.json').write_text(json.dumps({'campaign': 'oops', 'cycles': ['x']}))
+        (broken / '2026-12-11_cyc' / '.cycle.json').write_text(json.dumps({'cycle_id': ['not', 'a', 'name']}))
+        page_dir = self.page(broken / '2026-12-11_cyc' / 'artifacts' / 'R1', '망가진 메타 옆 페이지')
+        bundles = {**self.registry(),
+                   'b1': self.record('bbbbbbb1', 'broken-meta', page_dir, 30),
+                   'b2': self.record('bbbbbbb2', 'bad-about', self.r33, 40, about='not a mapping'),
+                   'b3': self.record('bbbbbbb3', 'title-raises', self.model, 50)}
+        folders = self.laptop() + [{'dir': n, 'mtime': int(self.now), 'marker': m, 'files': 0, 'bytes': 0}
+                                   for n, m in (('broken-meta', 'bbbbbbb1'), ('bad-about', 'bbbbbbb2'),
+                                                ('title-raises', 'bbbbbbb3'))]
+        real_title = X.page_title
+
+        def title(path):
+            if 'phase03-split' in str(path):
+                raise RuntimeError('unreadable')
+            return real_title(path)
+
+        with mock.patch.object(X, 'page_title', side_effect=title):
+            page = self.build(bundles, folders)
+        broken_row = self.row(page, 'bbbbbbb1')
+        self.assertIn('망가진 메타 옆 페이지', broken_row)                 # the page's own title still shows
+        # meta.json fields empty, path fields kept: a cycle id that is not a name is no cycle, so the item is its folder
+        self.assertIn('>broken · 2026-12-11_cyc</button>', broken_row)
+        self.assertNotIn('oops', page)
+        self.assertIn('ClearNote 시작 화면', self.row(page, 'bbbbbbb2'))     # a bad recorded about is inferred again
+        self.assertIn('>title-raises</div>', self.row(page, 'bbbbbbb3'))    # that row's fields empty, its name shown
+        self.assertEqual(len(re.findall(r'data-id="', page)), 8)            # every other row is still listed
+
+    def test_a_marked_folder_missing_from_the_record_is_not_called_foreign(self):
+        base = self.base / 'laptop'
+        (base / 'old-hand-over').mkdir(parents=True)
+        (base / 'old-hand-over' / '.hearting-show').write_text('dddddddd\n')
+        (base / 'old-hand-over' / 'index.html').write_text('x' * 4000)
+        (base / 'AX_delivery').mkdir()
+        (base / 'AX_delivery' / 'deck.pdf').write_text('pdf')
+        done = subprocess.run(['sh', '-c', f'base={base}' + X.LISTING], capture_output=True, text=True, timeout=30)
+        folders, complete = X.parse_listing(done.stdout)
+        self.assertTrue(complete)
+        page = self.build({}, folders)
+        foreign = self.section(page, f'data-proj="{X.OTHER}"><h3>')
+        self.assertIn('AX_delivery', foreign)
+        self.assertNotIn('old-hand-over', foreign)
+        orphan = self.section(page, f'data-proj="{X.ORPHAN}"><h3>')
+        self.assertIn('기록 없는 하팅 폴더', orphan)
+        self.assertIn('old-hand-over', orphan)
+        self.assertNotIn('0 파일 · 0 B', orphan)                           # not counted, so not shown as empty
+        self.assertIn('<span class="c">2</span>', page[:page.index('<section')])  # both counted as other folders
 
     def test_english_page_and_empty_laptop(self):
         page = X.build({}, [], base='/home/me/', now=self.now, t=ui_text.translator('en'), lang='en')
