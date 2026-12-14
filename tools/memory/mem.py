@@ -6089,21 +6089,20 @@ function graphReachable(centerId, adj) {
   return seen.size - 1;
 }
 function graphLayout(centerId, nodeMap, adj) {
+  const maxNodes = 30;
   const deg = id => (adj.get(id) ? adj.get(id).size : 0);
   const fit = r => Math.floor(Math.PI / Math.asin(Math.min(1, 178 / (2 * r))));
   const pos = new Map([[centerId, {x: GCX, y: GCY, ring: 0}]]);
   const place = (ids, r, ring) => {
-    const taken = ids.slice(0, Math.min(ids.length, fit(r)));
+    const taken = ids.slice(0, Math.min(maxNodes - pos.size, fit(r)));
     taken.forEach((id, i) => {
       const a = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(taken.length, 1);
       pos.set(id, {x: GCX + r * Math.cos(a), y: GCY + r * Math.sin(a), ring});
     });
-    return taken.length;
   };
   const ring1 = [...(adj.get(centerId) || new Map()).keys()].sort((a, b) => deg(b) - deg(a));
   place(ring1, GR1, 1);
-  let budget = 30 - pos.size;
-  if (gMaxDepth >= 2 && budget > 0) {
+  if (gMaxDepth >= 2 && pos.size < maxNodes) {
     const cand = [];
     for (const parent of [...pos.keys()]) {
       if (parent === centerId) continue;
@@ -6112,11 +6111,11 @@ function graphLayout(centerId, nodeMap, adj) {
         .sort((a, b) => deg(b) - deg(a));
       for (const id of sibs) if (!cand.includes(id)) cand.push(id);
     }
-    budget -= place(cand, GR2, 2);
+    place(cand, GR2, 2);
   }
-  if (gShowWeak && budget > 0) {
+  if (gShowWeak && pos.size < maxNodes) {
     const weakIds = [...nodeMap.keys()].filter(id => id !== centerId && !pos.has(id) && gWeakShared(centerId, id, nodeMap));
-    place(weakIds.slice(0, budget), GRW, 3);
+    place(weakIds, GRW, 3);
   }
   return pos;
 }

@@ -167,6 +167,15 @@ class BrowseGraphTest(unittest.TestCase):
         for i in range(4):
             rows.append(row(f"g2-c{i:02d}", "durable", "project", "note", "active",
                             f"Child {i}", f"SECRET-G2C{i}"))
+        # Both rings can fit more nodes together than the whole view allows.
+        rows.append(row("dense", "durable", "project", "note", "active", "Dense", ""))
+        for i in range(16):
+            parent = f"dense-p{i}"
+            rows.append(row(parent, "durable", "project", "note", "active",
+                            "Parent", "", canonical_id="dense"))
+            for j in range(2):
+                rows.append(row(f"{parent}-c{j}", "durable", "project", "note", "active",
+                                "Child", "", canonical_id=parent))
         con.executemany(f"INSERT INTO records VALUES({','.join('?' * 25)})", rows)
         con.commit(); con.close()
         def grave(rid, headline, canonical_id, survivor):
@@ -241,11 +250,11 @@ class BrowseGraphTest(unittest.TestCase):
     def test_graph_layout_defaults_depth_weak_cap_and_cycles(self):
         page, _data = self.browse_page()
         block = re.search(r"/\* graph-block-start \*/([\s\S]*?)/\* graph-block-end \*/", page).group(1)
-        harness = """
+        harness = r"""
 const fs = require("fs");
 const page = fs.readFileSync(process.argv[2], "utf8");
-const DATA = JSON.parse(page.match(/id="data">(.*?)<\/script>/s)[1].replaceAll("<\\/", "</"));
-""" + block + """
+const DATA = JSON.parse(page.match(/id="data">(.*?)<\/script>/s)[1]);
+""" + block + r"""
 const vb = page.match(/gel\("svg", \{viewBox: "0 0 (\d+) (\d+)"/);
 const W = +vb[1], H = +vb[2];
 const bw = page.match(/const w = id === centerId \? (\d+) : (\d+), h = id === centerId \? (\d+) : (\d+)/).slice(1).map(Number);
@@ -272,7 +281,11 @@ gMaxDepth = 1; out.rootDepth1 = check("g-root"); gMaxDepth = 2;
 out.cycleA = check("g-a");
 out.reachableRoot = graphReachable("g-root", GADJ);
 out.g2root = check("g2-root");
-gShowWeak = true; out.rootWeak = check("g-root"); gShowWeak = false;
+out.dense = check("dense");
+gShowWeak = true;
+out.denseWeak = check("dense");
+out.rootWeak = check("g-root");
+gShowWeak = false;
 let worstOv = 0, worstClip = 0, worstId = null;
 for (const id of GN.keys()) {
   const r = check(id);
@@ -304,6 +317,11 @@ console.log(JSON.stringify(out));
         self.assertEqual((out["g2root"]["ov"], out["g2root"]["clip"]), (0, 0))
         self.assertLessEqual(out["g2root"]["shown"], 30)
         self.assertIn("g2-c00", out["g2root"]["ids"])
+        for view in (out["dense"], out["denseWeak"]):
+            self.assertEqual(view["shown"], 30)
+            self.assertEqual(view["rings"].count(1), 16)
+            self.assertEqual(view["rings"].count(2), 13)
+            self.assertEqual((view["ov"], view["clip"]), (0, 0))
         self.assertEqual((out["rootWeak"]["ov"], out["rootWeak"]["clip"]), (0, 0))
         ep = out["edgePoint"]
         self.assertTrue(abs(abs(ep["x"] - 300) - 120) < 0.01 or abs(abs(ep["y"] - 80) - 32) < 0.01, ep)
