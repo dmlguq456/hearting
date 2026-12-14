@@ -2660,11 +2660,13 @@ to the remote GPU ancestry's exact OpenSSH `SSH_CONNECTION` four-tuple. Both
 sides are bounded and PID/start-stable. When a `ProxyCommand` leaves the `ssh`
 only pipes, its same-EUID direct child's socket is the transport while that child
 names the same one session and keeps its start and parent (an `ssh -W` child is
-read as its own client). A session variable the remote process's
+read as its own client; a kernel without `/proc/<pid>/task/<pid>/children` forms
+no proxy bridge). A session variable the remote process's
 own ancestry names comes first; the bridge is used only where none does. Distinct owners for one tuple,
 unreadable procfs, an SSH process that owns a Unix listener (including a
-detected ControlMaster), proxy/NAT rewriting, or a disconnected transport
-fails closed. Connection addresses are correlation evidence only and never
+detected ControlMaster) or shares a pipe or socket with one (ControlPersist's
+foreground client and its `ProxyCommand` child), proxy/NAT rewriting, or a
+disconnected transport fails closed. Connection addresses are correlation evidence only and never
 enter Fleet's public process
 model. This bridge exists only while the direct SSH connection is live, so a
 probe that attributes a remote GPU process through it alone (the process itself

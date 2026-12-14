@@ -1700,8 +1700,9 @@ def _record_compute_outputs(run_dir, meta):
     return document
 
 
-def _socket_inodes(pid, proc_root=Path("/proc")):
-    inodes = set()
+def _fd_objects(pid, proc_root=Path("/proc")):
+    """Bounded `{("socket" | "pipe", inode)}` a process holds; None when unreadable."""
+    objects = set()
     try:
         entries = sorted((Path(proc_root) / str(pid) / "fd").iterdir(),
                          key=lambda entry: int(entry.name) if entry.name.isdigit() else 1 << 30)
@@ -1714,12 +1715,65 @@ def _socket_inodes(pid, proc_root=Path("/proc")):
             target = os.readlink(entry)
         except OSError:
             continue
-        if target.startswith("socket:[") and target.endswith("]"):
+        kind, separator, rest = target.partition(":[")
+        if separator and kind in ("socket", "pipe") and rest.endswith("]"):
             try:
-                inodes.add(int(target[8:-1]))
+                objects.add((kind, int(rest[:-1])))
             except ValueError:
                 continue
-    return inodes
+    return objects
+
+
+def _socket_inodes(pid, proc_root=Path("/proc")):
+    objects = _fd_objects(pid, proc_root)
+    return None if objects is None else {inode for kind, inode in objects if kind == "socket"}
+
+
+def _ssh_client_pids(proc_root=Path("/proc")):
+    """Bounded PIDs of ssh processes, or None when procfs cannot be listed."""
+    try:
+        pids = sorted(int(entry.name) for entry in Path(proc_root).iterdir()
+                      if entry.name.isdigit())[:SSH_BRIDGE_MAX_PROCESSES]
+    except OSError:
+        return None
+    return [pid for pid in pids if _is_ssh_process(pid, proc_root)]
+
+
+def _ssh_master_objects(ssh_pids, unix_listener_inodes, proc_root=Path("/proc")):
+    """Pipes and sockets held by this user's ssh processes that own a Unix listener.
+
+    ControlPersist forks the master off the first client, which keeps the master's
+    TCP socket (direct) or the pipes to its ProxyCommand child while the master
+    carries other sessions' channels over that one connection. Whatever shares
+    one of these objects forms no bridge. An unreadable ssh of this user may be
+    such a master, so it yields None: no bridge at all.
+    """
+    shared = set()
+    for pid in ssh_pids:
+        if _local_proc_stat(pid, proc_root) is None:
+            continue
+        objects = _fd_objects(pid, proc_root)
+        if objects is None:
+            if _local_proc_stat(pid, proc_root) is None:
+                continue  # it ended
+            return None
+        if any(kind == "socket" and inode in unix_listener_inodes for kind, inode in objects):
+            shared |= objects
+    return shared
+
+
+def _shares_master_objects(pid, master_objects, proc_root=Path("/proc")):
+    objects = _fd_objects(pid, proc_root)
+    return objects is None or bool(objects & master_objects)
+
+
+def _unshared_socket_inodes(pid, unix_listener_inodes, master_objects, proc_root=Path("/proc")):
+    """Socket inodes a process holds, or None when it holds a Unix listener or a master's object."""
+    objects = _fd_objects(pid, proc_root)
+    if objects is None or objects & master_objects:
+        return None
+    inodes = {inode for kind, inode in objects if kind == "socket"}
+    return None if inodes & unix_listener_inodes else inodes
 
 
 def _ssh_proxy_children(pid, proc_root=Path("/proc")):
@@ -1737,13 +1791,15 @@ def _ssh_proxy_children(pid, proc_root=Path("/proc")):
     return [int(token) for token in tokens if token.isdigit()][:SSH_BRIDGE_MAX_PROXY_CHILDREN]
 
 
-def _ssh_proxy_carrier(child, ssh_pid, owner, unix_listener_inodes, proc_root=Path("/proc")):
+def _ssh_proxy_carrier(child, ssh_pid, owner, unix_listener_inodes, master_objects,
+                       proc_root=Path("/proc")):
     """Return (start, socket inodes) when a ProxyCommand child carries this ssh's transport.
 
     With `ProxyCommand` the ssh client keeps only pipes and its direct child holds the
     TCP socket. The socket counts only when that child is this user's, names the same
-    one session as the ssh, holds no Unix listener, and keeps its start time and
-    parent across the read. An `ssh -W` (ProxyJump) child is read as its own client.
+    one session as the ssh, holds no Unix listener and nothing a master holds, and
+    keeps its start time and parent across the read. An `ssh -W` (ProxyJump) child
+    is read as its own client.
     """
     if _is_ssh_process(child, proc_root):
         return None
@@ -1752,8 +1808,8 @@ def _ssh_proxy_carrier(child, ssh_pid, owner, unix_listener_inodes, proc_root=Pa
         return None
     if _unique_session_owner(_local_identity_env(child, proc_root)) != owner:
         return None
-    inodes = _socket_inodes(child, proc_root)
-    if inodes is None or inodes & unix_listener_inodes:
+    inodes = _unshared_socket_inodes(child, unix_listener_inodes, master_objects, proc_root)
+    if inodes is None:
         return None
     if _local_proc_stat(child, proc_root) != before:
         return None
@@ -1761,7 +1817,7 @@ def _ssh_proxy_carrier(child, ssh_pid, owner, unix_listener_inodes, proc_root=Pa
 
 
 def _ssh_session_bridges_for_pid(pid, sockets, unix_listener_inodes,
-                                 proc_root=Path("/proc")):
+                                 proc_root=Path("/proc"), master_objects=frozenset()):
     # The ssh test is the cheaper filter for the host's many other processes.
     # Identity is read afterwards and re-verified, with the ssh test, below.
     if not _is_ssh_process(pid, proc_root):
@@ -1775,9 +1831,12 @@ def _ssh_session_bridges_for_pid(pid, sockets, unix_listener_inodes,
     inodes = _socket_inodes(pid, proc_root)
     if inodes is None or inodes & unix_listener_inodes:
         return []
+    if master_objects and _shares_master_objects(pid, master_objects, proc_root):
+        return []
     holders = [({"_pid": pid, "_proc_start": before}, inodes)]
     for child in _ssh_proxy_children(pid, proc_root):
-        carrier = _ssh_proxy_carrier(child, pid, owner, unix_listener_inodes, proc_root)
+        carrier = _ssh_proxy_carrier(child, pid, owner, unix_listener_inodes, master_objects,
+                                     proc_root)
         if carrier is not None:
             holders.append(({"_pid": child, "_proc_start": carrier[0],
                              "_ssh_pid": pid, "_ssh_start": before}, carrier[1]))
@@ -1832,24 +1891,35 @@ def collect_ssh_session_bridges(proc_root=Path("/proc")):
     """Collect transient exact session evidence for live direct SSH transports.
 
     The transport socket is the ssh client's own or, under `ProxyCommand`, its
-    direct child's; either way the ssh client's session names the owner.
+    direct child's; either way the ssh client's session names the owner. An ssh
+    sharing a pipe or socket with an ssh that owns a Unix listener (a ControlMaster,
+    such as the one ControlPersist forks off its first client) forms none, nor does
+    its ProxyCommand child.
     """
     sockets_before = _established_tcp_sockets(proc_root)
     unix_listeners_before = _unix_listener_inodes(proc_root)
     if not sockets_before or unix_listeners_before is None:
         return []
-    try:
-        pids = sorted(int(entry.name) for entry in Path(proc_root).iterdir()
-                      if entry.name.isdigit())[:SSH_BRIDGE_MAX_PROCESSES]
-    except OSError:
+    ssh_pids = _ssh_client_pids(proc_root)
+    masters_before = (None if ssh_pids is None
+                      else _ssh_master_objects(ssh_pids, unix_listeners_before, proc_root))
+    if masters_before is None:
         return []
     rows = []
-    for pid in pids:
+    for pid in ssh_pids:
         rows.extend(_ssh_session_bridges_for_pid(
-            pid, sockets_before, unix_listeners_before, proc_root))
+            pid, sockets_before, unix_listeners_before, proc_root, masters_before))
+    if not rows:
+        return []
     sockets_after = _established_tcp_sockets(proc_root)
     unix_listeners_after = _unix_listener_inodes(proc_root)
     if unix_listeners_after is None:
+        return []
+    # A master forked during the pass has a new PID: list the ssh processes again.
+    ssh_after = _ssh_client_pids(proc_root)
+    masters_after = (None if ssh_after is None
+                     else _ssh_master_objects(ssh_after, unix_listeners_after, proc_root))
+    if masters_after is None:
         return []
     stable = []
     for row in rows:
@@ -1864,15 +1934,17 @@ def collect_ssh_session_bridges(proc_root=Path("/proc")):
         if (_local_proc_identity(ssh_pid, proc_root) != ssh_start
                 or not _is_ssh_process(ssh_pid, proc_root)):
             continue
-        current_inodes = _socket_inodes(ssh_pid, proc_root)
-        if current_inodes is None or current_inodes & unix_listeners_after:
+        current_inodes = _unshared_socket_inodes(
+            ssh_pid, unix_listeners_after, masters_after, proc_root)
+        if current_inodes is None:
             continue
         if ssh_pid != pid:
             # A ProxyCommand child: the same process, still this ssh's child.
             if _local_proc_stat(pid, proc_root) != (row.get("_proc_start"), ssh_pid):
                 continue
-            current_inodes = _socket_inodes(pid, proc_root)
-            if current_inodes is None or current_inodes & unix_listeners_after:
+            current_inodes = _unshared_socket_inodes(
+                pid, unix_listeners_after, masters_after, proc_root)
+            if current_inodes is None:
                 continue
         if inode not in current_inodes:
             continue

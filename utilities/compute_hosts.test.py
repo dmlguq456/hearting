@@ -119,6 +119,44 @@ def write_ssh_client(proc_root, environ, client, server, *, pid=4321, inode=9101
     (proc_root / "net" / "unix").write_text(unix, encoding="ascii")
 
 
+def write_proc_process(proc_root, pid, comm, *, parent=1, environ=None, fds=(), children=()):
+    """One process of this user in a synthetic procfs; `fds` are readlink targets from fd 0."""
+    entry = proc_root / str(pid)
+    (entry / "fd").mkdir(parents=True)
+    fields = ["S", str(parent), str(pid), str(pid), "0", "-1"] + ["0"] * 13 + [str(700 + pid % 97)]
+    (entry / "stat").write_text("%d (%s) %s\n" % (pid, comm, " ".join(fields)), encoding="ascii")
+    uid = os.geteuid()
+    (entry / "status").write_text("Name:\t%s\nUid:\t%d\t%d\t%d\t%d\n" % ((comm,) + (uid,) * 4),
+                                  encoding="ascii")
+    (entry / "comm").write_text(comm + "\n", encoding="ascii")
+    (entry / "cmdline").write_bytes(comm.encode() + b"\0")
+    (entry / "environ").write_bytes(b"\0".join(
+        ("%s=%s" % item).encode() for item in (environ or {}).items()) + b"\0")
+    for number, target in enumerate(fds):
+        (entry / "fd" / str(number)).symlink_to(target)
+    if children:
+        task = entry / "task" / str(pid)
+        task.mkdir(parents=True)
+        (task / "children").write_text(" ".join(map(str, children)) + " ", encoding="ascii")
+
+
+def write_proc_net(proc_root, tcp=(), unix=()):
+    """`tcp` rows are (client, server, inode); `unix` rows are (inode, listening)."""
+    (proc_root / "net").mkdir(parents=True, exist_ok=True)
+    uid = os.geteuid()
+    (proc_root / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
+        "   uid  timeout inode\n" + "".join(
+            "   0: %s %s 01 00000000:00000000 00:00000000 00000000  %d        0 %d\n"
+            % (proc_net_endpoint(*client), proc_net_endpoint(*server), uid, inode)
+            for client, server, inode in tcp), encoding="ascii")
+    (proc_root / "net" / "unix").write_text(
+        "Num       RefCount Protocol Flags    Type St Inode Path\n" + "".join(
+            "0000000000000000: 00000002 00000000 %s 0001 %s %d\n"
+            % ("00010000" if listening else "00000000", "01" if listening else "03", inode)
+            for inode, listening in unix), encoding="ascii")
+
+
 def write_ssh_proxy_client(proc_root, ssh_environ, proxy_environ, client, server, *,
                            ssh_pid=4321, proxy_pid=4322, inode=9101, control_master=False,
                            proxy_uid=None, proxy_parent=None,
@@ -1389,6 +1427,7 @@ class ComputeHostsTest(unittest.TestCase):
 
         proc_root = self.root / "proc"
         (proc_root / "12").mkdir(parents=True)
+        (proc_root / "12" / "comm").write_text("ssh\n", encoding="ascii")
         candidate = {
             "_pid": 12,
             "_proc_start": 77,
@@ -1404,8 +1443,9 @@ class ComputeHostsTest(unittest.TestCase):
                 mock.patch.object(module, "_unix_listener_inodes",
                                   side_effect=[set(), set()]), \
                 mock.patch.object(module, "_ssh_session_bridges_for_pid",
-                                  return_value=[candidate]):
+                                  return_value=[candidate]) as bridges_for_pid:
             self.assertEqual(module.collect_ssh_session_bridges(proc_root), [])
+        bridges_for_pid.assert_called_once()
 
     def test_empty_session_aliases_read_as_absent_for_the_ssh_bridge(self):
         """A headless worker's lineage carries the other harnesses' aliases as empty values.
@@ -1519,6 +1559,91 @@ class ComputeHostsTest(unittest.TestCase):
                 write_ssh_proxy_client(proc_root, ssh_environ, proxy_environ, client, server,
                                        **change)
                 self.assertEqual(module.collect_ssh_session_bridges(proc_root), [])
+
+    def test_control_persist_first_client_forms_no_bridge(self):
+        """ControlPersist forks the master off the first client P. P keeps no Unix listener but
+        still holds what the master holds: the TCP socket itself (direct) or the pipes to its
+        ProxyCommand child, which keeps the TCP socket under P. The master carries another
+        session B's channels over that one connection, so neither shape may bridge P's session.
+
+        The shapes follow a real OpenSSH 9.6 run (review A of #2441, `fx.sh`/`fx2.sh`)."""
+        module = load_module()
+        a = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "fx-session-A"}
+        b = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "fx-session-B"}
+        client, server = ("127.0.0.1", 38538), ("127.0.0.1", 38857)
+        tty = ["/dev/pts/3"] * 3
+        quiet = ["/dev/null"] * 3
+        expected = [{"client_address": client[0], "client_port": client[1],
+                     "server_address": server[0], "server_port": server[1],
+                     "owner": {"kind": "session", "harness": "claude", "id": "fx-session-A"}}]
+
+        def proxy_shape(root, master_pipes):
+            # P: the mux client socket and the pipes to nc; nc: those pipes and the TCP socket.
+            write_proc_process(root, 4321, "ssh", environ=a, children=[4322],
+                               fds=tty + ["socket:[9301]", "pipe:[9201]", "pipe:[9202]"])
+            write_proc_process(root, 4322, "nc", parent=4321, environ=a,
+                               fds=["pipe:[9201]", "pipe:[9202]", "/dev/pts/3", "socket:[9101]"])
+            write_proc_process(root, 4400, "ssh", environ=a,
+                               fds=quiet + ["socket:[9300]"] + master_pipes + ["socket:[9302]"])
+            write_proc_process(root, 4500, "ssh", environ=b, fds=tty + ["socket:[9303]"])
+            write_proc_net(root, tcp=[(client, server, 9101)],
+                           unix=[(9300, True), (9301, False), (9302, False), (9303, False)])
+
+        def direct_shape(root, master_tcp):
+            # P and the master hold the one TCP socket; P also holds its mux client socket.
+            write_proc_process(root, 4321, "ssh", environ=a,
+                               fds=tty + ["socket:[9101]", "socket:[9301]"])
+            write_proc_process(root, 4400, "ssh", environ=a,
+                               fds=quiet + [master_tcp, "socket:[9300]", "socket:[9302]"])
+            write_proc_process(root, 4500, "ssh", environ=b, fds=tty + ["socket:[9303]"])
+            write_proc_net(root, tcp=[(client, server, 9101), (client, ("127.0.0.1", 38858), 9102)],
+                           unix=[(9300, True), (9301, False), (9302, False), (9303, False)])
+
+        cases = {
+            "proxy, master shares the pipes": (proxy_shape, ["pipe:[9201]", "pipe:[9202]"], []),
+            "direct, master shares the socket": (direct_shape, "socket:[9101]", []),
+            # Controls: a master holding only its own objects leaves P's bridge as it was.
+            "proxy, unrelated master": (proxy_shape, ["pipe:[9211]", "pipe:[9212]"], expected),
+            "direct, unrelated master": (direct_shape, "socket:[9102]", expected),
+        }
+        for index, (name, (shape, master_objects, bridges)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                proc_root = self.root / ("proc-persist-%d" % index)
+                shape(proc_root, master_objects)
+                self.assertEqual(module.collect_ssh_session_bridges(proc_root), bridges)
+
+        # A same-user ssh whose descriptors cannot be read may be such a master: no bridge.
+        proc_root = self.root / "proc-persist-unreadable"
+        proxy_shape(proc_root, ["pipe:[9211]", "pipe:[9212]"])
+        shutil.rmtree(proc_root / "4400" / "fd")
+        self.assertEqual(module.collect_ssh_session_bridges(proc_root), [])
+
+    def test_a_master_forked_during_the_pass_is_found_on_the_reread(self):
+        """ControlPersist detaches its master while the probe walks /proc: the master is a new
+        PID the pass never listed, so the re-read lists the ssh processes again."""
+        module = load_module()
+        a = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "fx-session-A"}
+        client, server = ("127.0.0.1", 38538), ("127.0.0.1", 38857)
+        proc_root = self.root / "proc-persist-late"
+        write_proc_process(proc_root, 4321, "ssh", environ=a, children=[4322],
+                           fds=["/dev/pts/3"] * 3 + ["pipe:[9201]", "pipe:[9202]"])
+        write_proc_process(proc_root, 4322, "nc", parent=4321, environ=a,
+                           fds=["pipe:[9201]", "pipe:[9202]", "/dev/pts/3", "socket:[9101]"])
+        write_proc_net(proc_root, tcp=[(client, server, 9101)], unix=[(9300, True)])
+        listeners = module._unix_listener_inodes
+        calls = []
+
+        def between_passes(root):
+            calls.append(root)
+            if len(calls) == 2:
+                write_proc_process(root, 4400, "ssh", environ=a,
+                                   fds=["/dev/null"] * 3 + ["socket:[9300]", "pipe:[9201]",
+                                                            "pipe:[9202]"])
+            return listeners(root)
+
+        with mock.patch.object(module, "_unix_listener_inodes", side_effect=between_passes):
+            self.assertEqual(module.collect_ssh_session_bridges(proc_root), [])
+        self.assertEqual(len(calls), 2)
 
     def test_proxy_bridge_rereads_the_child_after_the_pass(self):
         """The proxy child must be the same process, still the ssh's child, still holding the
