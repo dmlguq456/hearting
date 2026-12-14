@@ -72,17 +72,17 @@ stats['/a']=2;current.cb('rename','unrelated');assert.equal(active().length,1);a
 let r={relay:false,activated:true,ended:false,running:true,succeeding:false,state:'idle',paste:false,keyTail:'',
  block:{focused:false},settings:null,fleetView:null,currentDelivery:null,releasing:false,heldBytes:0,table:null,
  actionWorker:null,dragging:false,settingsPaste:false,displayVTs:new Set(),rebuilding:false,checkingNativeSelection:false,
- modelReading:false,mouseInput:{pending:()=>false},terminal:{modes:{bracketedPasteMode:true}},empty:true};
+ modelReading:false,mouseInput:{pending:()=>false},terminal:{modes:{bracketedPasteMode:true}},empty:true,sid:'s'};
 vm.createContext(r);vm.runInContext(refusal,r);
 const cases=[{}, {state:'working'},{paste:true},{keyTail:'x'},{settingsPaste:true},{block:{focused:true}},
  {settings:{}},{fleetView:{}},{table:{}},{currentDelivery:'x'},{releasing:true},{heldBytes:1},
  {actionWorker:{}},{dragging:true},{displayVTs:new Set([1])},{rebuilding:true},{checkingNativeSelection:true},
- {modelReading:true},{mouseInput:{pending:()=>true}},{terminal:{modes:{bracketedPasteMode:false}}},{empty:false},
+ {modelReading:true},{mouseInput:{pending:()=>true}},{terminal:{modes:{bracketedPasteMode:false}}},{empty:false},{sid:''},{empty:false,sid:''},
  {relay:true},{activated:false},{ended:true},{running:false},{succeeding:true}];
 for(const changes of cases){const x={...r,...changes};vm.createContext(x);vm.runInContext(refusal,x);
  for(const skip of [true,false]){
   x.skip=skip;
-  const original=vm.runInContext("!relay&&activated&&!ended&&running&&!succeeding&&state==='idle'&&!paste&&!keyTail&&!block.focused&&!settings&&!fleetView&&!currentDelivery&&!releasing&&heldBytes===0&&!table&&!actionWorker&&!dragging&&!settingsPaste&&displayVTs.size===0&&!rebuilding&&!checkingNativeSelection&&!modelReading&&!mouseInput.pending()&&terminal.modes.bracketedPasteMode&&(skip||empty)",x);
+  const original=vm.runInContext("!relay&&activated&&!ended&&running&&!succeeding&&state==='idle'&&!paste&&!keyTail&&!block.focused&&!settings&&!fleetView&&!currentDelivery&&!releasing&&heldBytes===0&&!table&&!actionWorker&&!dragging&&!settingsPaste&&displayVTs.size===0&&!rebuilding&&!checkingNativeSelection&&!modelReading&&!mouseInput.pending()&&terminal.modes.bracketedPasteMode&&(skip||empty&&!!sid)",x);
   assert.equal(x.successionSafe(skip),!!original,JSON.stringify(changes));
   assert.equal(!x.successionSafe(skip),!!x.successionRefusal(skip),JSON.stringify(changes));
  }}

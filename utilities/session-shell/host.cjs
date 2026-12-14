@@ -325,12 +325,15 @@ const myRelease=(()=>{try{return fs.realpathSync(__filename);}catch{return null;
 function binding() {
   // An unselected seat (OpenCode home after /new) keeps its pane as '-': no
   // session lookup can match it, so nothing is ever delivered to an old session.
+  // Its `round` (this host's selection count) tells one home round of the native from the next:
+  // a first input sealed in one round never enters another. It is no part of the seat's identity.
   return {schema:'hearting-session-shell-v1',harness,sid:sid||'-',incarnation,host_pid:host.pid,host_start:host.start,
     native_pid:native?.pid,native_start:native?.start,socket:socketPath,
-    broker_pid:Number(process.env.HEARTING_SHELL_BROKER_PID),broker_start:process.env.HEARTING_SHELL_BROKER_START};
+    broker_pid:Number(process.env.HEARTING_SHELL_BROKER_PID),broker_start:process.env.HEARTING_SHELL_BROKER_START,
+    ...(sid?{}:{round:selection})};
 }
 function identity() {
-  const b = binding(); delete b.schema; delete b.socket; return b;
+  const b = binding(); delete b.schema; delete b.socket; delete b.round; return b;
 }
 const publishDisplay=nativeDisplay.publisher(dir,identity);
 function publishNativeDisplay() {
@@ -402,10 +405,13 @@ function projectionAnswered(data){
 // MAX_SCREEN_BYTES is the same number): a 300 × 800 window filled to the width is about 440 KB.
 // Past it the screen is `screen-large`, its input box not read; a cut screen is never judged.
 const SCREEN_BYTES=1024*1024;
-function source(op, extra={}) {
+// `home`: OpenCode's home route (no session yet) reads its own composer and takes its first input
+// for a courier's delivery (`status` with `courier`, then `inject`); the backend admits only that
+// seat's own native's first-input claim. Any other reading of a seat with no session asks nothing.
+function source(op, extra={}, home=false) {
   const SCREEN_OPS=new Set(['readiness','payload']),limit=SCREEN_OPS.has(op)?1024*1024:65536;
   if(op==='action'||op==='answer')return readAction(extra,op);
-  if (!backend || backend.exitCode !== null || !sid&&!['display-settings','fleet-settings','display-bootstrap','display-model','register','unregister'].includes(op)) return Promise.resolve({ok:false,reason:'source-unavailable'});
+  if (!backend || backend.exitCode !== null || !sid&&!(home&&SCREEN_OPS.has(op))&&!['display-settings','fleet-settings','display-bootstrap','display-model','register','unregister'].includes(op)) return Promise.resolve({ok:false,reason:'source-unavailable'});
   return new Promise(resolve => {
     const id=++callID;
     // Startup display replies are finite, asynchronous reads. A busy backend
@@ -2341,6 +2347,8 @@ function screenSnapshot() {
 // Returns why the reading gave no answer for the screen it was asked about ('moved': the screen,
 // input or lifecycle changed meanwhile; 'unavailable': the backend did not answer), or '' when it did.
 async function refreshReadiness() {
+  // `arguments[0]` true: a courier's reading of OpenCode's home route before its first input (`source`).
+  const home=arguments[0]===true;
   // A previous empty frame cannot acknowledge bytes still waiting inside the
   // native input loop. Untouched startup or an exact submitted frontier can be
   // corroborated by the screen/native-idle observation; so can keys the native
@@ -2381,9 +2389,9 @@ async function refreshReadiness() {
     // draft the layout read cannot tell from empty (a draft row that mimics
     // the closing rule). An Enter that ran a local command (`/model`) starts
     // no turn, yet it emptied the box all the same.
-    composerTouched:edited>Math.max(submitted,lastEnter,0)&&!eraseStreak});
+    composerTouched:edited>Math.max(submitted,lastEnter,0)&&!eraseStreak},home);
   if(before!==epoch||selected!==selection||revision!==screenRevision||observed!==sequence||currentDelivery){empty=false;return 'moved';}
-  empty=result.ok===true&&result.ready===true;
+  empty=result.ok===true&&result.ready===true&&retireKeys.size===0;
   lastHold=empty?'':HOLD_OF[result.reason]||'unobserved';
   if(empty&&!inputSettled){submitted=frontier;lastEnter=Math.max(lastEnter,frontier);if(loneEscape)keyTail='';}
   if(empty&&state!=='idle'){state='idle';queueDisplay();queueProjection();}
@@ -2905,6 +2913,10 @@ async function lifecycle(req) {
   if(req.event==='deselect'){
     resetLatency();
     unselected={sid:req.sid,nativeEpoch,table,routeScroll};
+    // OpenCode's `/new` leaves its session for the home route: as with a selection, the bytes up to
+    // the Enter that chose it were taken, so the reading of the home composer can settle that
+    // frontier. Keys or clicks after it still wait for the next submitted turn.
+    submitted=Math.max(submitted,lastEnter);
     selection++;sid='';state=harness==='opencode'?'idle':'unknown';nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;footer='';footerSegments=[];panelLines=[];panelSections=undefined;panelModel={};displayValues={};nativeContext=undefined;table=null;heldStop();block.update([]);
     for(const row of watchers.values())row.watch.close();watchers.clear();
     source('register');rebuildDisplay();return {ok:true};
@@ -2942,7 +2954,7 @@ async function request(req) {
   if(req.op==='input-latency')return {ok:true,input_latency:readLatency()};
   if(req.op==='native-selection')return {ok:!relay,native_frame:nativeSelectionFrame()};
   if(req.op==='status'){
-    await refreshReadiness();if(empty)checkRelease();
+    await refreshReadiness(req.courier===true&&!sid&&harness==='opencode');if(empty)checkRelease();
     const now=status();
     // A courier's own reading (`courier`): a hold now owes it a wake when the window frees.
     if(req.courier===true&&now.hold)owe();
@@ -2978,6 +2990,10 @@ async function request(req) {
     }
     if(!valid)return {ok:false,reason:'invalid-key',not_started:true};
     for(const b of bytes)child.write(b);
+    // The exit keys are gone: from this moment the window is ending, so it
+    // must not read idle-and-empty (or accept a delivery or a succession)
+    // while the native is still on its way out.
+    state='submitting';empty=false;epoch++;eventMark=++clock;queueDisplay();queueProjection();
     retireKeys.add(req.ref);
     if(retireKeys.size>=128)retireKeys.delete(retireKeys.keys().next().value);
     return {ok:true,sent:bytes.length};
@@ -2989,7 +3005,7 @@ async function request(req) {
   const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode;
   if(!safe())return refused(req);
   const selected=selection,revision=screenRevision;
-  const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state});
+  const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state},!sid&&harness==='opencode');
   // The window moved while the backend read the payload: owed a wake like any refusal. A payload the
   // backend refused (its authority, not the window) keeps its own reason.
   if(data.ok&&(selected!==selection||revision!==screenRevision||!safe()))return {...refused(req,injectRefusal(req)||'input-changed'),reason:'input-changed'};
@@ -3209,6 +3225,9 @@ function successionRefusal(skipEmpty=false) {
   if(mouseInput.pending())return 'input-unsettled';
   if(!terminal.modes.bracketedPasteMode)return 'paste-mode';
   if(!skipEmpty&&!empty)return 'composer-unconfirmed';
+  // A seat with no session (OpenCode's home route) hands over only once one is selected: a courier's
+  // reading of its composer is for its first input, not for this.
+  if(!skipEmpty&&!sid)return 'state-unconfirmed';
   return '';
 }
 // Every reason to look again is kept until a look has seen it: one that comes while a look is under

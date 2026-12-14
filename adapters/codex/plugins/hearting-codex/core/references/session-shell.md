@@ -96,10 +96,12 @@ reads empty (a dialog such as `/models` over the transcript, its terminal pane).
 delivery a Claude session record that says `shell` (the turn ended while a background shell
 it started still runs) is at rest as `idle` is; tidy and Fleet read that record as before.
 A start or selection (a resume picker's Enter, `/clear`,
-OpenCode's plugin reload) counts the bytes up to the last Enter as submitted, as
-delivery readiness does; keys after that Enter are settled as above.
-A window with no selected session (OpenCode on its home route) has
-no such proof and waits for one; OpenCode's plugin reload (deselect, then select of the
+OpenCode's plugin reload), or OpenCode's return to its home route (`/new`: its deselect),
+counts the bytes up to the last Enter as submitted, as delivery readiness does; keys after
+that Enter are settled as above. A window with no selected session (OpenCode on its home
+route) reads its own composer only to take its first input (the host asks nothing else about
+input there), so a click or keys after that Enter keep it waiting for the next submitted turn;
+OpenCode's plugin reload (deselect, then select of the
 same session, no keys between) keeps an open popup. The owner starts the successor from the same installed path. The old host stops
 reading, withdraws its binding and writes a private seed: the native screen
 with every line above the viewport, cursor, modes, scroll region and display

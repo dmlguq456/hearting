@@ -448,6 +448,13 @@ function selected(file){return new Promise((resolve,reject)=>{
    child.write('\r');
    await waitFor(/DONE_x/);
    assert.ok(!raw.includes('DONE_x\x04'),'refused key reached the native');
+   // After the exit keys, the window must no longer read idle-and-empty:
+   // status stops claiming a deliverable window and a fresh inject is refused.
+   const afterExit=await status();
+   assert.equal(afterExit.empty,false);
+   assert.notEqual(afterExit.hold,'');
+   const injected=await rpc(pin.socket,{...pin,op:'inject',ref:'retire-after-exit',epoch:afterExit.epoch,claim:'retire-test'});
+   assert.equal(injected.ok,false);
    console.log(JSON.stringify({sent:true,duplicate:true,refused:refused.refused||refused.reason}));
    return;
  }
