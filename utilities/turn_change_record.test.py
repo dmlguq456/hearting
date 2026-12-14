@@ -2004,6 +2004,220 @@ class SlowUntrackedTest(Fixture):
         self.assertFalse(self.state().get("untracked_folded"))
 
 
+class NativeWriteTest(Fixture):
+    """A turn whose native file-write tool calls named files the Git snapshot cannot see
+    (in the artifact root, or outside the work tree) is queued as an unknown change with
+    those paths. A read-only turn, a shell write, a failed write and a source-only edit
+    stay as they were. Shapes are each harness's own native record."""
+
+    PATCH = "*** Begin Patch\n*** Add File: ../../videos/cut-01.txt\n+frame\n*** End Patch\n"
+
+    def setUp(self):
+        super().setUp()
+        self.items = []
+        self.outside = self.tmp / "videos"
+        self.outside.mkdir()
+        self.note = self.root / "campaigns" / "2026-12-08_demo" / "R12-RESULT.md"
+
+    def recorder(self, harness, sid, top, root, items, env, remember=None):
+        self.items.extend(items)
+        return super().recorder(harness, sid, top, root, items, env, remember)
+
+    def appender(self, harness, sid, top, root, entry, items, env):
+        self.items.extend(items)
+        return super().appender(harness, sid, top, root, entry, items, env)
+
+    def jsonl(self):
+        path = self.tmp / f"{SID}.jsonl"
+        path.touch()
+        return path
+
+    def row(self, path, **fields):
+        from datetime import datetime, timezone
+        with path.open("a") as stream:
+            stream.write(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(), **fields}) + "\n")
+
+    def claude_tool(self, path, name, tool_input, *, call="w1", error=False):
+        self.row(path, type="assistant", message={"role": "assistant", "content": [
+            {"type": "tool_use", "name": name, "id": call, "input": tool_input}]})
+        self.row(path, type="user", message={"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": call, "is_error": error, "content": "done"}]})
+
+    def codex_patch(self, path, patch=PATCH, *, call="p1", exit_code=0):
+        self.row(path, type="response_item", payload={"type": "custom_tool_call", "name": "apply_patch",
+                                                        "call_id": call, "input": patch})
+        self.row(path, type="response_item", payload={"type": "custom_tool_call_output", "call_id": call,
+                 "output": json.dumps({"output": "Success.", "metadata": {"exit_code": exit_code}})})
+
+    def opencode_db(self):
+        import sqlite3
+        db = self.tmp / "opencode.db"
+        with sqlite3.connect(db) as con:
+            con.executescript("CREATE TABLE message(id TEXT,session_id TEXT,data TEXT);"
+                              "CREATE TABLE part(session_id TEXT,message_id TEXT,data TEXT,time_created INT);")
+            con.execute("INSERT INTO message VALUES(?,?,?)", ("u", SID, '{"role":"user"}'))
+            con.execute("INSERT INTO message VALUES(?,?,?)", ("a", SID, '{"role":"assistant"}'))
+            con.execute("INSERT INTO part VALUES(?,?,?,?)", (SID, "u", '{"type":"text","text":"cut"}', 1))
+        return db
+
+    def opencode_tool(self, db, tool, tool_input, *, status="completed", call="o1"):
+        import sqlite3
+        with sqlite3.connect(db) as con:
+            con.execute("INSERT INTO part VALUES(?,?,?,?)", (SID, "a", json.dumps(
+                {"type": "tool", "tool": tool, "callID": call, "state": {"status": status, "input": tool_input}}),
+                int(time.time() * 1000) + 1000))
+
+    def turn(self, harness, native, act):
+        T.turn_start(harness, SID, str(self.repo), self.env, recorder=self.recorder, appender=self.appender,
+                     payload={"transcript_path": str(native)})
+        act()
+        return T.turn_end(harness, SID, str(self.repo), self.env, recorder=self.recorder,
+                          appender=self.appender)["state"]
+
+    def write_note(self):
+        self.note.parent.mkdir(parents=True, exist_ok=True)
+        self.note.write_text("result of the revision\n")
+
+    def assert_unknown_with(self, *paths):
+        item = self.items[-1]
+        self.assertEqual(item["source"], [])
+        self.assertIsNone(item["source_count"])
+        self.assertTrue(item["tail_unknown"])
+        self.assertEqual(item["written"], [str(path) for path in paths])
+        self.assertIn("### Files written outside the Git snapshot", item["section"])
+        for path in paths:
+            self.assertIn(str(path), item["section"])
+        return item
+
+    def test_a_claude_write_in_the_artifact_root_is_queued(self):
+        native = self.jsonl()
+
+        def act():
+            self.write_note()
+            self.claude_tool(native, "Write", {"file_path": str(self.note), "content": "SECRET-BODY"})
+        self.assertEqual(self.turn("claude", native, act), "recorded")  # before: unchanged
+        item = self.assert_unknown_with(self.note)
+        self.assertNotIn("SECRET-BODY", item["section"])
+        self.assertIn("unknown (at least 0 observed)", item["section"])
+
+    def test_a_codex_patch_outside_the_work_tree_is_queued(self):
+        native = self.jsonl()
+
+        def act():
+            (self.outside / "cut-01.txt").write_text("frame\n")
+            self.codex_patch(native)
+        self.assertEqual(self.turn("codex", native, act), "recorded")  # before: unchanged
+        self.assert_unknown_with(self.outside / "cut-01.txt")
+
+    def test_an_opencode_write_outside_the_work_tree_is_queued(self):
+        db = self.opencode_db()
+
+        def act():
+            (self.outside / "cover.txt").write_text("cover\n")
+            self.opencode_tool(db, "write", {"filePath": str(self.outside / "cover.txt"), "content": "cover"})
+        self.assertEqual(self.turn("opencode", db, act), "recorded")  # before: unchanged
+        self.assert_unknown_with(self.outside / "cover.txt")
+
+    def test_a_write_beside_a_source_edit_makes_the_count_unknown(self):
+        native = self.jsonl()
+
+        def act():
+            (self.repo / "greet.py").write_text('print("Hello")\n')
+            self.write_note()
+            self.claude_tool(native, "Edit", {"file_path": str(self.repo / "greet.py")}, call="e1")
+            self.claude_tool(native, "Write", {"file_path": str(self.note)}, call="w2")
+        self.assertEqual(self.turn("claude", native, act), "recorded")
+        item = self.items[-1]
+        self.assertEqual(item["source"], ["greet.py"])
+        self.assertIsNone(item["source_count"])  # before: 1
+        self.assertEqual(item["written"], [str(self.note)])
+
+    def test_a_write_naming_no_path_is_kept_without_one(self):
+        native = self.jsonl()
+        self.assertEqual(self.turn("claude", native, lambda: self.claude_tool(native, "Write", {"content": "x"})),
+                         "recorded")  # before: unchanged
+        item = self.items[-1]
+        self.assertEqual(item["written"], [])
+        self.assertIsNone(item["source_count"])
+        self.assertIn("write calls naming no readable path: 1", item["section"])
+
+    def test_read_only_shell_failed_and_source_only_turns_stay_as_they_were(self):
+        native = self.jsonl()
+        self.write_note()
+
+        def read_only():
+            self.claude_tool(native, "Read", {"file_path": str(self.note)}, call="r1")
+            self.claude_tool(native, "Bash", {"command": f"echo x > {self.outside}/shell.txt"}, call="b1")
+            (self.outside / "shell.txt").write_text("x\n")  # what the shell wrote: never read for paths
+            self.claude_tool(native, "Write", {"file_path": str(self.outside / "denied.txt")}, call="w3", error=True)
+            # A scratch file in the temporary folder stays out, as everywhere else in the record.
+            self.claude_tool(native, "Write", {"file_path": str(Path(tempfile.gettempdir()) / "scratch.txt")}, call="w4")
+        self.assertEqual(self.turn("claude", native, read_only), "unchanged")
+        self.assertEqual(self.calls, [])
+
+        def source_only():
+            (self.repo / "greet.py").write_text('print("Hello")\n')
+            self.claude_tool(native, "Edit", {"file_path": str(self.repo / "greet.py")}, call="e2")
+        self.assertEqual(self.turn("claude", native, source_only), "recorded")
+        item = self.items[-1]
+        self.assertEqual((item["source"], item["source_count"], item["tail_unknown"]), (["greet.py"], 1, False))
+        self.assertEqual(item.get("written", []), [])
+
+    def test_a_turn_holding_its_own_route_is_unchanged(self):
+        native = self.jsonl()
+        self.ledger_line("claude", SID, "rt-own")
+
+        def act():
+            self.write_note()
+            self.claude_tool(native, "Write", {"file_path": str(self.note)})
+        self.assertEqual(self.turn("claude", native, act), "unchanged")
+        self.assertEqual(self.items, [])
+
+    def test_the_three_native_shapes_name_their_write_targets(self):
+        import tidy_transcripts as tt
+        claude = self.jsonl()
+        anchor = tt.turn_anchor("claude", SID, str(claude))
+        self.claude_tool(claude, "Write", {"file_path": "/a/w.md", "content": "body"}, call="1")
+        self.claude_tool(claude, "Edit", {"file_path": "/a/e.md"}, call="2", error=True)
+        self.claude_tool(claude, "MultiEdit", {"file_path": "/a/m.md", "edits": []}, call="3")
+        self.claude_tool(claude, "NotebookEdit", {"notebook_path": "/a/n.ipynb"}, call="4")
+        self.claude_tool(claude, "Read", {"file_path": "/a/r.md"}, call="5")
+        writes = tt.turn_observations("claude", SID, anchor)["writes"]
+        self.assertEqual([(w["tool"], w["targets"], w["state"]) for w in writes],
+                         [("Write", ["/a/w.md"], "completed"), ("Edit", ["/a/e.md"], "failed"),
+                          ("MultiEdit", ["/a/m.md"], "completed"), ("NotebookEdit", ["/a/n.ipynb"], "completed")])
+        self.assertNotIn("body", json.dumps(writes))
+
+        codex = self.tmp / f"rollout-{SID}.jsonl"
+        codex.touch()
+        anchor = tt.turn_anchor("codex", SID, str(codex))
+        self.codex_patch(codex, call="p1")
+        self.codex_patch(codex, "*** Begin Patch\n*** Update File: a.py\n*** Move to: b.py\n*** End Patch\n",
+                         call="p2", exit_code=1)
+        self.row(codex, type="response_item", payload={"type": "function_call", "name": "apply_patch", "call_id": "p3",
+                 "arguments": json.dumps({"input": "*** Begin Patch\n*** Delete File: /a/gone.py\n*** End Patch\n"})})
+        self.row(codex, type="response_item", payload={"type": "function_call", "name": "functions.exec_command",
+                 "call_id": "x", "arguments": json.dumps({"cmd": "sed -i s/a/b/ /a/c.py"})})
+        facts = tt.turn_observations("codex", SID, anchor)
+        self.assertEqual([(w["tool"], w["targets"], w["state"]) for w in facts["writes"]],
+                         [("apply_patch", ["../../videos/cut-01.txt"], "completed"),
+                          ("apply_patch", ["a.py", "b.py"], "failed"),
+                          ("apply_patch", ["/a/gone.py"], "unknown")])
+        self.assertEqual(len(facts["commands"]), 1)
+
+        db = self.opencode_db()
+        anchor = tt.turn_anchor("opencode", SID, str(db))
+        self.opencode_tool(db, "edit", {"filePath": "/a/o.md", "oldString": "x"}, call="1")
+        self.opencode_tool(db, "write", {"filePath": "/a/w.md"}, status="error", call="2")
+        self.opencode_tool(db, "patch", {"patchText": "*** Begin Patch\n*** Add File: /a/p.md\n*** End Patch\n"},
+                           status="running", call="3")
+        self.opencode_tool(db, "read", {"filePath": "/a/r.md"}, call="4")
+        writes = tt.turn_observations("opencode", SID, anchor)["writes"]
+        self.assertEqual([(w["tool"], w["targets"], w["state"]) for w in writes],
+                         [("edit", ["/a/o.md"], "completed"), ("write", ["/a/w.md"], "failed"),
+                          ("patch", ["/a/p.md"], "unknown")])
+
+
 class SessionCampaignTest(Fixture):
     """The automatic record joins the active campaign of this session's latest own route in
     the same artifact root; anything else keeps the record unassigned, as before."""

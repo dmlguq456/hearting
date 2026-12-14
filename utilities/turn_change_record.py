@@ -250,7 +250,8 @@ def _bound_pending(state):
             f"- first: {_iso(first.get('began'))}; last end: {_iso(last.get('ended'))}\n" + refs + "\n")
     generation = hashlib.sha256(json.dumps([first.get("began"), count, last.get("ended")]).encode()).hexdigest()[:16]
     marker = {**first, "id": "unknown-" + generation, "ended": last.get("ended"),
-              "turn_count": count, "source": [], "fresh": [], "source_count": None, "source_known": 0,
+              "turn_count": count, "source": [], "fresh": [], "written": [], "written_unnamed": 0,
+              "source_count": None, "source_known": 0,
               "tail_unknown": True, "dirty_before": None, "dirty_after": None,
               "observations": note, "section": note, "supplement": True,
               "completed_observation": True, "coverage_aggregate": True}
@@ -612,7 +613,7 @@ def record_header(harness: str, sid: str, top: Path) -> str:
 
 
 def turn_section(harness, sid, top: Path, source, commits, before, after, began, ended,
-                 overlap, env, meta=None) -> str:
+                 overlap, env, meta=None, written=(), unnamed=0) -> str:
     meta = _change_meta(before, after, source) if meta is None else meta
     prev, cur = before.get("entries") or {}, after.get("entries") or {}
     listed = _sample_paths(source)
@@ -662,12 +663,52 @@ def turn_section(harness, sid, top: Path, source, commits, before, after, began,
         lines += ["### Commits made during the turn", "", "```"]
         lines += [f"{commit[:12]}  {subject}" for commit, subject in commits]
         lines += ["```", ""]
+    if written or unnamed:
+        shown = _sample_paths(written)
+        lines += ["### Files written outside the Git snapshot", "",
+                  "Named by this turn's native file-write tool calls (artifact root or outside the work tree). "
+                  "Their contents were not compared; files written by shell commands are not seen.", "",
+                  "```", *shown]
+        if len(written) > len(shown):
+            lines.append(f"… {len(written) - len(shown)} paths omitted")
+        lines += ["```", ""]
+        if unnamed:
+            lines += [f"- write calls naming no readable path: {unnamed}", ""]
     return _bounded("\n".join(lines), EVIDENCE_LIMIT // 2)
 
 
-def observation_section(harness, sid, before, payload=None, until=None):
+def native_facts(harness, sid, before, payload=None, until=None):
+    """The bounded native facts of the turn that ``before`` started (its own anchor)."""
     from tidy_transcripts import turn_observations
-    facts = turn_observations(harness, sid, before.get("native_anchor") or {}, payload, until=until)
+    return turn_observations(harness, sid, before.get("native_anchor") or {}, payload, until=until)
+
+
+def outside_writes(facts, top: Path, root: str, base: str, env):
+    """``(paths, unnamed)``: the files this turn's native file-write tool calls named that the
+    Git snapshot cannot see, in the artifact root or outside work tree ``top`` (relative
+    paths from ``base``), and how many such calls named no path. A call known to have failed
+    does not count; the temporary folder and harness homes stay out as everywhere else in the
+    record; files written by shell commands are not seen."""
+    paths, unnamed = [], 0
+    for item in (facts or {}).get("writes") or []:
+        if item.get("state") == "failed":
+            continue
+        targets = item.get("targets") or []
+        unnamed += not targets
+        for raw in targets:
+            path = Path(os.path.realpath(os.path.join(base, os.path.expanduser(raw))))
+            inside = path == top or top in path.parents
+            if inside and not gate._artifact_path(path, top, root):
+                continue  # a work tree file: the Git snapshot compares it
+            if gate._excluded(path, env, git_project=inside):
+                continue
+            if str(path) not in paths:
+                paths.append(str(path))
+    return paths, unnamed
+
+
+def observation_section(harness, sid, before, payload=None, until=None, facts=None):
+    facts = native_facts(harness, sid, before, payload, until) if facts is None else facts
     lines = ["### Observed checks and final reply", "",
              "Record saved is not a test or task PASS. Exit codes are command facts only.",
              f"- native boundary: {facts['terminal']}; turn id: {facts.get('turn_id') or 'unknown'}",
@@ -817,10 +858,11 @@ def record(harness, sid, top: Path, root: str, items, env, remember=None) -> dic
     work = _work(env, harness, sid, root)
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     source = list(dict.fromkeys(path for item in items for path in item.get("source", [])))
+    named = source or list(dict.fromkeys(path for item in items for path in item.get("written", [])))
     from journal_finish import automatic_evidence
     (work / "evidence.md").write_text(automatic_evidence(harness, sid, items,
         _bounded(record_header(harness, sid, top) + _batch_evidence(items))), encoding="utf-8")
-    shown = ", ".join(source[:5]) + (", …" if len(source) > 5 else "")
+    shown = ", ".join(named[:5]) + (", …" if len(named) > 5 else "")
     (work / "summary.txt").write_text(
         f"Automatic record: turn change counts {[i.get('source_count', len(i['source'])) for i in items]} "
         f"({len(source)} sampled paths) during a {harness} turn without a route "
@@ -831,7 +873,7 @@ def record(harness, sid, top: Path, root: str, items, env, remember=None) -> dic
         "Done: the changed files and a diff summary are kept as this route's evidence.\n",
         encoding="utf-8")
     child_env = _child_env(env, harness, sid)
-    fresh = [path for item in items for path in item.get("fresh", [])] or source
+    fresh = [path for item in items for path in item.get("fresh", [])] or named
     slug = gate._slug_word("auto-" + (Path(fresh[0]).stem if fresh else "truncated-turn"))
     campaign = None
     if env.get("AGENT_ARTIFACT_CAMPAIGN_ID"):
@@ -1363,7 +1405,7 @@ def turn_end(harness: str, sid: str, cwd: str, env, *, now=None, recorder=None, 
     # can be drained by the next existing boundary too; never replay this call.
     _resume_ends(path, harness, sid, cwd, env, recorder, appender, before=now)
     observed = _read(path)
-    after, captured_root = None, ""
+    after, captured_root, observed_facts = None, "", None
     began, top = observed.get("turn_started_at"), observed.get("top")
     if (observed.get("turn_ended_at") is None and isinstance(began, (int, float))
             and began <= now and top and observed.get("entries") is not None and Path(top).is_dir()):
@@ -1372,24 +1414,35 @@ def turn_end(harness: str, sid: str, cwd: str, env, *, now=None, recorder=None, 
             after = snapshot(Path(top), env)
             if after is not None and after.get("entries") is None:
                 after = None
+            if after is not None and mode == "record":
+                observed_facts = native_facts(harness, sid, observed, payload)  # off-lock, like the snapshot
 
-    def queue(state, before, after, top, root, began, until=None, mode="record"):
-        """Queue the source changes between ``before`` and ``after`` as one turn."""
+    def queue(state, before, after, top, root, began, until=None, mode="record", facts=None):
+        """Queue the source changes between ``before`` and ``after`` as one turn. In record
+        mode, files its native write-tool calls named where the Git snapshot cannot see them
+        (artifact root, outside the work tree) queue it too, with its count unknown."""
         top_path = Path(top)
         source, commits = changes(before, after, top_path, root, began, env)
         result["state"] = "unchanged"
         meta = _change_meta(before, after, source)
+        written, unnamed = [], 0
+        if mode == "record":
+            facts = native_facts(harness, sid, before, payload, until) if facts is None else facts
+            written, unnamed = outside_writes(facts, top_path, root, before.get("capture_cwd") or top, env)
+            if written or unnamed:
+                meta.update(source_count=None, tail_unknown=True)
         if source or meta['tail_unknown']:
             overlap = concurrent_sessions(env, harness, sid, top, began, now)
             pending = state.setdefault("pending", [])
-            observations = observation_section(harness, sid, before, payload, until)
+            observations = observation_section(harness, sid, before, payload, until, facts=facts)
             item = {
                 "id": f"{began:.6f}", "root": root, "top": top, "began": began,
                 "at": before.get("turn_started_iso"), "ended": now,
                 **meta, "source": _sample_paths(source), "commits": commits, "observations": observations,
                 "fresh": _sample_paths(p for p in source if p not in (before.get("entries") or {})),
+                "written": _sample_paths(written), "written_unnamed": unnamed,
                 "section": _bounded(observations + "\n" + turn_section(harness, sid, top_path, source, commits,
-                    before, after, began, now, overlap, env, meta))}
+                    before, after, began, now, overlap, env, meta, written, unnamed))}
             if mode == "route-held":
                 item["supplement"] = True
             pending.append(item)
@@ -1462,7 +1515,7 @@ def turn_end(harness: str, sid: str, cwd: str, env, *, now=None, recorder=None, 
                 has_start = state.get("entries") is not None and root == state.get("root")
                 result["state"] = "unreadable" if has_start else "no-start-snapshot"
                 if has_start and root == captured_root and after is not None:
-                    queue(state, state, after, top, root, began, mode=mode)
+                    queue(state, state, after, top, root, began, mode=mode, facts=observed_facts)
         state.pop("deferred_end", None)
         state.update(turn_ended_at=now, entries=None, head="")
 

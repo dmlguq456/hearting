@@ -1256,7 +1256,7 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
     from work_intent import redact_secrets
 
     payload = payload or {}
-    result = {'commands': [], 'reply': '', 'terminal': 'stop-observed',
+    result = {'commands': [], 'writes': [], 'reply': '', 'terminal': 'stop-observed',
               'coverage': 'unknown', 'source': anchor.get('source', ''), 'error': anchor.get('error', '')}
     def text(value, cap=1200):
         return redact_secrets(value if isinstance(value, str) else '')[:cap]
@@ -1270,6 +1270,22 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
         item = {'tool': name, 'id': str(key), 'command': text(label, 240),
                 'state': 'unknown', 'exit_codes': [], 'reference': ref}
         result['commands'].append(item)
+        return item
+    def write(name, key, args, ref):
+        """A file-write tool call: the paths its input names (never its content), or None."""
+        import route_presence_gate
+        if isinstance(args, str):
+            try:
+                parsed = json.loads(args)
+                args = parsed if isinstance(parsed, dict) else args
+            except ValueError:
+                pass  # a freeform patch stays text
+        targets = route_presence_gate.write_targets(name, args)
+        if targets is None:
+            return None
+        item = {'tool': name, 'id': str(key), 'targets': [target[:4096] for target in targets],
+                'state': 'unknown', 'reference': ref}
+        result['writes'].append(item)
         return item
     def output(item, value, *, failed=False):
         codes, running = [], False
@@ -1337,7 +1353,7 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
                 except ValueError:
                     result['coverage'] = 'malformed row; partial observations'
                 offset += len(line)
-        calls = {}
+        calls, writes = {}, {}
         for ref, row, message in rows:
             if not isinstance(row, dict):
                 continue
@@ -1349,6 +1365,11 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
                     item.update(state='running' if state.get('status') in ('pending', 'running') else
                         'failed' if state.get('status') == 'error' else 'exited' if isinstance(code, int) else 'unknown',
                         exit_codes=[code] if isinstance(code, int) and not isinstance(code, bool) else [])
+                elif row.get('type') == 'tool':
+                    state = row.get('state') or {}
+                    item = write(row.get('tool'), row.get('callID', ''), state.get('input'), ref)
+                    if item is not None:
+                        item['state'] = {'error': 'failed', 'completed': 'completed'}.get(state.get('status'), 'unknown')
                 if row.get('type') == 'text' and message.get('role') == 'assistant' and not row.get('synthetic'):
                     result.update(reply=text(row.get('text')), reply_reference=ref)
             elif harness == 'claude':
@@ -1360,10 +1381,16 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
                         continue
                     if block.get('type') == 'tool_use' and block.get('name') in ('Bash', 'bash', 'shell'):
                         calls[block.get('id')] = command(block['name'], block.get('id'), block.get('input'), ref)
+                    elif block.get('type') == 'tool_use':
+                        item = write(block.get('name'), block.get('id'), block.get('input'), ref)
+                        if item is not None:
+                            writes[block.get('id')] = item
                     elif block.get('type') == 'tool_result' and block.get('tool_use_id') in calls:
                         item = calls[block['tool_use_id']]
                         output(item, row.get('toolUseResult') or block.get('content'), failed=block.get('is_error', False))
                         item['result_reference'] = ref
+                    elif block.get('type') == 'tool_result' and block.get('tool_use_id') in writes:
+                        writes[block['tool_use_id']]['state'] = 'failed' if block.get('is_error') else 'completed'
                     elif block.get('type') == 'text' and msg.get('role') == 'assistant':
                         result.update(reply=text(block.get('text')), reply_reference=ref)
             else:
@@ -1373,10 +1400,21 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
                 kind = p.get('type')
                 if kind in ('function_call', 'custom_tool_call') and re.search(r'(?:^|\.)(?:exec|exec_command|write_stdin|wait)$', p.get('name', '')):
                     calls[p.get('call_id')] = command(p['name'], p.get('call_id'), p.get('arguments') or p.get('input'), ref)
+                elif kind in ('function_call', 'custom_tool_call'):
+                    item = write(p.get('name'), p.get('call_id'), p.get('arguments') or p.get('input'), ref)
+                    if item is not None:
+                        writes[p.get('call_id')] = item
                 elif kind in ('function_call_output', 'custom_tool_call_output') and p.get('call_id') in calls:
                     item = calls[p['call_id']]
                     output(item, p.get('output'))
                     item['result_reference'] = ref
+                elif kind in ('function_call_output', 'custom_tool_call_output') and p.get('call_id') in writes:
+                    try:  # only the native exit field decides; any other output stays unknown
+                        code = (json.loads(p.get('output')).get('metadata') or {}).get('exit_code')
+                    except (ValueError, TypeError, AttributeError):
+                        code = None
+                    if isinstance(code, int) and not isinstance(code, bool):
+                        writes[p['call_id']]['state'] = 'completed' if code == 0 else 'failed'
                 elif kind == 'message' and p.get('role') == 'assistant' and p.get('channel') in (None, 'final'):
                     result.update(reply=text('\n'.join(_rt._codex_text(row))), reply_reference=ref)
                 elif kind in ('turn_aborted', 'task_aborted'):
