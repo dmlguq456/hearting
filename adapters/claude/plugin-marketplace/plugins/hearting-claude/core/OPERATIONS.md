@@ -1668,12 +1668,14 @@ same-harness completions with distinct personas remain valid. Legacy
 `deep` retry, recorded as `frame_profile_degraded=top→deep`; no quota query.
 
 Owner launch requires both current markers and user approval, standard included.
-Missing legs or disagreement require a user decision. At `needs-question`
+Missing legs or disagreement require a user decision. At `needs-interview`
 depth-0 compares the two briefs and runs the receipt's `resume_command
 --interview <file>`, which raises `frame-review` with the §0.4 interview, even
 at zero questions; after the person answers, `resume_command --answers <file>`
 validates the answers, renders the intent, releases the gate, and starts the
-owner with `Intent: <absolute path>`.
+owner with `Intent: <absolute path>`. A recipe's frame pair has no runtime
+release; only a `framed` route with nothing to choose is released by the
+runtime itself, under the condition `core/WORKFLOW.md` §0.4 owns.
 
 `frame_interview.validate` checks schema, route and answer bindings, option and
 approval structure, actor provenance, question count, and finite JSON input
