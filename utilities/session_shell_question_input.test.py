@@ -265,7 +265,7 @@ const body=source.slice(source.indexOf('function wireDisplay() {'),source.indexO
   const ctx={terminal:{onData(){},onWriteParsed(){},onTitleChange(){},buffer:{onBufferChange(){}}},nativeReply(){},
    child:{onData(){},onExit(fn){exit=fn}},process:{on(){},stdin:{on(){}},stdout:{on(){}},exit(n){code=n}},
    userInput(){},switched:true,ended:false,heldStop(){},clearTimeout(){},frameTimer:0,projectionTimer:0,beatTimer:0,
-   watchers:new Map(),releaseWatchers:[],server:{close(){}},source:async()=>{},backend:null,
+   watchers:new Map(),releaseWatchers:[],releaseWatchRetry:undefined,releaseWatchStable:undefined,server:{close(){}},source:async()=>{},backend:null,
    paintedModes:new Map([[1,enabled],[9,enabled]]),emit(s){output+=s},fs:{rmSync(){}},socketPath:'fixture',nextPath:'fixture-next',seedFile:null};
   vm.runInNewContext(body+'\nwireDisplay();',ctx);await exit({exitCode:7});
   const extra=enabled?'\x1b[?1l\x1b[?9l':'';

@@ -460,6 +460,7 @@ def shell_upgrade_view(sessions):
     for row in session_shell.bindings():
         by_key.setdefault((row.get("harness"), row.get("sid")), []).append(row)
     for session in sessions:
+        session.shell_upgrade_reason = None
         sids = [sid for sid in (session.session_id,
                                 *(getattr(session, "session_aliases", None) or ())) if sid]
         rows = [row for sid in sids for row in by_key.get((session.harness, sid), ())]
@@ -468,6 +469,18 @@ def shell_upgrade_view(sessions):
         binding = rows[0]
         try:
             session.old_shell = session_shell.release_behind(binding) is True
+            # A merged background row describes the viewer's window. For all
+            # other rows the row's own native birth must match the binding.
+            viewer = getattr(session, "_parked_viewer_process", None)
+            if viewer is not None or getattr(session, "_parked_viewer", None):
+                if not isinstance(viewer, (tuple, list)) or len(viewer) != 2:
+                    continue
+                pid, start = viewer
+            else:
+                pid, start = getattr(session, "pid", None), getattr(session, "proc_start", None)
+            if (session.old_shell and type(pid) is int and pid > 1 and isinstance(start, str) and start
+                    and binding.get("native_pid") == pid and binding.get("native_start") == start):
+                session.shell_upgrade_reason = session_shell.upgrade_wait_reason(binding)
         except Exception:
             pass
 

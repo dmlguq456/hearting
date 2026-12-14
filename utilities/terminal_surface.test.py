@@ -1256,6 +1256,36 @@ class OpenPaneTmuxTest(_IsolatedMixin, unittest.TestCase):
             time.sleep(.05)
         self.fail(f"pane {pane} never ran its command")
 
+    def test_socket_address_uses_short_id_on_the_pinned_server(self):
+        near = self.start_server()
+        surface = near.surface
+        qualified = f"{self.reference}@{self.socket}"
+        self.assertEqual(surface.layout(qualified), surface.layout(self.reference))
+        # A full tab exercises the explicit-beside fallback's own comparison.
+        for _ in range(3):
+            result = self.tmux("split-window", "-d", "-t", self.reference, "-h", "sleep 600")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(ts.place(surface, qualified, same_tab=True, explicit_beside=True)[:2],
+                         ("split", self.reference))
+        opened = ts.open_pane(near=ts.Near(surface, pane=qualified, same_tab=True,
+                                           explicit_beside=True), launch=lambda _pane, _created: True)
+        self.assertEqual(opened.placement, "split")
+        self.assertIsNotNone(opened.pane)
+
+        other_socket = self.root / "other.sock"
+        def foreign(*args):
+            return subprocess.run(["tmux", "-S", str(other_socket), *args], capture_output=True,
+                                  text=True, env=self.env, timeout=10, check=False)
+        started = foreign("-f", "/dev/null", "new-session", "-d", "-s", "foreign", "sleep 600")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.addCleanup(lambda: foreign("kill-server"))
+        foreign_id = foreign("display-message", "-p", "-t", "foreign", "#{pane_id}").stdout.strip()
+        self.assertEqual(foreign_id, self.reference)  # the same short id exists on both servers
+        other = f"{foreign_id}@{other_socket}"
+        self.assertIsNone(surface.layout(other))
+        self.assertIsNone(ts.place(surface, other, same_tab=True, explicit_beside=True))
+        self.assertIsNone(ts.TmuxSurface(socket=None)._target(qualified))
+
     def test_a_window_of_four_takes_no_fifth_pane_and_three_still_do(self):
         near = self.start_server()
         ids = [self.reference]
@@ -1334,6 +1364,27 @@ class TidyTmuxTest(_IsolatedMixin, unittest.TestCase):
         ids = self.tmux("list-panes", "-t", self.reference, "-F", "#{pane_id}").stdout.split()
         self.tmux("select-pane", "-t", ids[-1])
         return near, ids
+
+    def test_socket_address_tidy_keeps_server_and_focus(self):
+        near, ids = self.make_panes(3)
+        surface = near.surface
+        qualified = f"{ids[1]}@{self.socket}"
+        before = surface.tidy_snapshot(ids[1])
+        self.assertEqual(surface.tidy_snapshot(qualified), before)
+        focus = self.focus()
+        result = ts.tidy_panes(near=ts.Near(surface, pane=qualified))
+        self.assertEqual(result.notes, [], result)
+        self.assertEqual(self.focus(), focus)
+        after = surface.tidy_snapshot(qualified)
+        self.assertEqual(after["identity"], before["identity"])
+        post_exit = ts.tidy_tab(surface, after["workspace_id"], after["tab_id"], [qualified])
+        self.assertIsNotNone(post_exit)
+        self.assertEqual(post_exit.notes, [], post_exit)
+        other = f"{ids[1]}@{self.root / 'other.sock'}"
+        with self.assertRaises(ts._TidyError):
+            surface.tidy_snapshot(other)
+        self.assertTrue(ts.tidy_panes(near=ts.Near(surface, pane=other)).notes)
+        self.assertIsNone(ts.tidy_tab(surface, after["workspace_id"], after["tab_id"], [other]))
 
     def test_required_shapes_ids_process_focus_borders_and_idempotence(self):
         for n, counts in ((2, [2]), (4, [2, 2]), (5, [3, 2]), (6, [3, 3])):

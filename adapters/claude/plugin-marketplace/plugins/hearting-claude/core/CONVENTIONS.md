@@ -873,7 +873,7 @@ Pipeline lock, git preflight, worktree dispatch, and `<agent-home>` push policy 
 | Visual design | — | `autopilot-design` | Repeat design cycles |
 | User profile | — | `analyze-user --mode init` | `analyze-user --mode update` |
 
-Project experiment conventions are the first source for coding behavior; `mem profile 07_coding_convention` is the cross-project fallback.
+Project experiment conventions are the first source for coding behavior; the saved coding-convention preferences delivered by bootstrap-context are the cross-project fallback.
 
 ### §6.2. Common Invocation Shapes
 

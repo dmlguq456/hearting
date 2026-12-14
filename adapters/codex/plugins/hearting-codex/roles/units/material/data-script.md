@@ -70,7 +70,7 @@ analysis/loss_comparison.md -- ✅ table generated
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 Invocation: `analyze <data path> <objective>` or an equivalent natural-language request.
@@ -107,10 +107,10 @@ Invocation: `analyze <data path> <objective>` or an equivalent natural-language 
 | Continuous speech separation | WER(%) on LibriCSS, overlap 0S/0L/10/20/30/40 |
 | ASR robustness | WER(%) on CHiME-4 dt/et/sim/real |
 
-Analysis conventions follow `mem profile 04_analysis_methodology`
-(`python3 <agent-home>/tools/memory/mem.py profile 04_analysis_methodology`); domain
-abbreviations and terminology for labels follow `mem profile 05_domain_expertise`.
-Current-turn user instructions override the profile defaults.
+Analysis conventions follow the delivered analysis-methodology preferences
+(`mem bootstrap-context`); domain abbreviations and terminology for labels
+follow the delivered domain-terminology preferences. Current-turn user
+instructions override the preference defaults.
 
 ### Automatic Entry Points
 

@@ -81,7 +81,7 @@ Write four flat files at the `code/` root. `autopilot-lab` reads them on every S
 
 ### 3.5.1 `experiment_conventions.md`
 
-This is the project's experiment-pattern source of truth. Project-local conventions take priority; `mem profile 07_coding_convention` fills only missing entries. autopilot-lab, autopilot-spec, and the `dev/new-lib` unit receive this file first and the cross-project profile second.
+This is the project's experiment-pattern source of truth. Project-local conventions take priority; the delivered coding-convention preferences fill only missing entries. autopilot-lab, autopilot-spec, and the `dev/new-lib` unit receive this file first and the cross-project preferences second.
 
 Extract the project's actual structure:
 
