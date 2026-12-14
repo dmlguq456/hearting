@@ -15,6 +15,7 @@ import importlib.util
 import contextlib
 import hashlib
 import io
+import http.server
 import json
 import os
 import shutil
@@ -27,6 +28,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 import uuid
 from unittest import mock
 from types import SimpleNamespace
@@ -2972,6 +2974,13 @@ try {
     def test_v2_service_rearm_delivers_a_lineage_row_to_the_successor_when_the_origin_is_archived(self):
         self.v2_service_rearm_case("lineage-archived")
 
+    def test_v2_service_rearm_never_arms_a_session_from_another_directory(self):
+        # The owed foreign record exists, but enumeration is scoped to this location's
+        # directory and the per-session native proof agrees: the foreign session is
+        # never a candidate in this instance, so 15 location instances cannot arm
+        # (and double-send) the same resting session.
+        self.v2_service_rearm_case("other-directory")
+
     def v2_service_rearm_case(self, scenario):
         owed = {"ses-oc-parent": "delivery-" + "a" * 32}
         peer_rows = {}
@@ -3010,6 +3019,8 @@ try {
         if scenario == "mixed":
             owed.update({"ses-oc-child": "delivery-" + "c" * 32, "ses-oc-worker": "delivery-" + "d" * 32,
                          "ses-oc-foreign": "delivery-" + "e" * 32, "ses-oc-hidden-child": "delivery-" + "f" * 32})
+        if scenario == "other-directory":
+            owed.update({"ses-oc-foreign": "delivery-" + "0" * 32})
         if scenario == "crowded":
             for number in range(1, 121):
                 settled = f"delivery-{number:032x}"
@@ -3018,6 +3029,63 @@ try {
                 PD.ack(self.root, self.SID, settled, acked_by="fixture")
         for sid, delivery_id in owed.items():
             self._seed(sid, recipient_kind="opencode-turn", delivery_id=delivery_id)
+        # The real v2.0.32 plugin ctx has no session.list (probe 2026-12-14: ctx.session
+        # keys are hook/create/get/remove/switchAgent/switchModel/prompt/generate/command/
+        # compact/synthetic/interrupt/update/move/wait/context). Enumeration therefore
+        # reaches the shared service's own HTTP session API through the service
+        # registration (`<state>/opencode/service.json`: url + password) the shim reads.
+        # A stub on an ephemeral port stands in for that API here; HOME/XDG_STATE_HOME
+        # point at this fixture, so the real service is never consulted.
+        stub_here = str(self.root)
+        stub_rows = {
+            "ses-oc-parent": {"title": "Main work"},
+            "ses-oc-sleeper": {"title": "No record here"},
+            "ses-oc-child": {"title": "child", "parentID": "ses-oc-parent"},
+            "ses-oc-worker": {"title": "hearting-worker-att-0000000000000000000000000000bbbb"},
+            "ses-oc-foreign": {"title": "elsewhere", "directory": os.environ["HOME"]},
+            "ses-oc-hidden-child": {"title": "child the list does not mark", "parentID": "ses-oc-parent"},
+        }
+        if scenario.startswith("lineage"):
+            stub_rows["ses-oc-before"] = {"title": "Before the clear"}
+
+        def _stub_row(sid, meta):
+            row = {"id": sid, "projectID": "fixture", "agent": "build", "title": meta["title"],
+                   "time": {"created": 1, "updated": 1},
+                   "location": {"directory": meta.get("directory", stub_here)}}
+            if meta.get("parentID") and not (scenario == "mixed" and sid == "ses-oc-hidden-child"):
+                row["parentID"] = meta["parentID"]
+            if scenario == "lineage-archived" and sid == "ses-oc-before":
+                row["time"]["archived"] = 2
+            return row
+
+        class _StubHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if scenario == "unavailable":
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                directory = (query.get("directory") or [None])[0]
+                limit = int((query.get("limit") or ["100"])[0])
+                rows = [_stub_row(sid, meta) for sid, meta in stub_rows.items()
+                        if directory is None or meta.get("directory", stub_here) == directory]
+                body = json.dumps({"data": rows[:limit], "cursor": {}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        registration = Path(os.environ["XDG_STATE_HOME"]) / "opencode" / "service.json"
+        registration.parent.mkdir(parents=True, exist_ok=True)
+        registration.write_text(json.dumps({
+            "url": f"http://127.0.0.1:{stub.server_address[1]}",
+            "password": "fixture-password"}), encoding="utf-8")
         plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
         js = r'''
 import assert from "node:assert/strict";
@@ -3045,15 +3113,8 @@ const ctx = {
   location: { directory: here, project: { id: "fixture" } },
   app: { log: async (entry) => { logs.push(entry.body); } },
   session: {
-    list: async (query) => {
-      assert.equal(query.directory, here);
-      if (SCENARIO === "unavailable") throw new Error("list refused");
-      const listed = (SCENARIO === "mixed" || SCENARIO === "peer") ? Object.keys(table)
-        : SCENARIO.startsWith("lineage") ? ["ses-oc-before", "ses-oc-parent"]
-        : ["ses-oc-parent", "ses-oc-sleeper"];
-      return { data: listed.map((sid) => { const r = row(sid);
-        if (sid === "ses-oc-hidden-child") delete r.parentID; return r; }), cursor: {} };
-    },
+    // No list: shaped as the real v2.0.32 plugin ctx (see the stub comment above).
+    // Enumeration arrives through the service registration the plugin shim reads.
     get: async ({ sessionID: sid }) => row(sid),
     wait: async () => {},
     prompt: async (request) => {
@@ -3103,8 +3164,12 @@ try {
 } finally { await cleanup(); }
 '''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario))
         js = self.admitted_plugin_script(js, selection=False)
-        run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
-                             env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
+        try:
+            run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
+                                 env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
+        finally:
+            stub.shutdown()
+            stub.server_close()
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
         result = json.loads(run.stdout.strip().splitlines()[-1])
         if scenario == "unavailable":

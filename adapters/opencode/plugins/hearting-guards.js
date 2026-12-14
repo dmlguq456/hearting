@@ -1349,13 +1349,48 @@ async function setupOpenCodeV2(ctx) {
           return { data: result?.data ?? result, response: { ok: true, status: 200 } }
         },
         // The service's native session list, as the array the carrier reads (never a guess on failure).
-        ...(typeof ctx.session?.list === "function" ? { list: async (query = {}) => {
-          const result = await ctx.session.list(query)
-          const rows = Array.isArray(result) ? result : Array.isArray(result?.data) ? result.data
-            : Array.isArray(result?.data?.data) ? result.data.data : null
-          return result?.error || !rows ? { error: result?.error || true }
-            : { data: rows, response: { ok: true, status: 200 } }
-        } } : {}),
+        // The v2.0.32 plugin ctx has no session.list (its session keys are hook/create/get/
+        // remove/switchAgent/switchModel/prompt/generate/command/compact/synthetic/interrupt/
+        // update/move/wait/context), so a conditional passthrough never existed there and
+        // rearmIdleOwed died silently at its list gate: a session resting across a plugin
+        // reload was never re-armed. Fall back to the shared service's own HTTP session
+        // API, discovered from its registration file (url + password under the state
+        // root), the same endpoint the CLI reads. Rows another server lists are still
+        // filtered by the per-session native get proof before anything is armed.
+        list: async (query = {}) => {
+          const normalize = (result) => {
+            const rows = Array.isArray(result) ? result : Array.isArray(result?.data) ? result.data
+              : Array.isArray(result?.data?.data) ? result.data.data : null
+            return result?.error || !rows ? { error: result?.error || true }
+              : { data: rows, response: { ok: true, status: 200 } }
+          }
+          if (typeof ctx.session?.list === "function") {
+            try { return normalize(await ctx.session.list(query)) } catch (error) { return { error } }
+          }
+          try {
+            const home = process.env.HOME || ""
+            const base = process.env.XDG_STATE_HOME || (home ? path.join(home, ".local", "state") : "")
+            if (!base) return { error: true }
+            const registration = JSON.parse(readFileSync(path.join(base, "opencode", "service.json"), "utf8"))
+            const url = typeof registration?.url === "string" ? registration.url.replace(/\/+$/, "") : ""
+            const password = typeof registration?.password === "string" ? registration.password : ""
+            if (!url) return { error: true }
+            const params = new URLSearchParams()
+            for (const key of ["directory", "limit", "order"]) {
+              if (query?.[key] !== undefined && query?.[key] !== null) params.set(key, String(query[key]))
+            }
+            const controller = new AbortController()
+            const timer = setTimeout(() => controller.abort(), 5000)
+            try {
+              const response = await fetch(`${url}/api/session?${params}`, {
+                headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` },
+                signal: controller.signal,
+              })
+              if (!response?.ok) return { error: true }
+              return normalize(await response.json().catch(() => null))
+            } finally { clearTimeout(timer) }
+          } catch (error) { return { error } }
+        },
         wait: async ({ sessionID: sid }) => {
           // V2 has no session.status query. Its exact session.wait resolves
           // only after native execution is idle; the common carrier bounds it.
