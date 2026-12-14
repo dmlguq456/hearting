@@ -1,8 +1,8 @@
 """12-14: the USAGE rows shed windows by the producer's kinds, in the approved
-order (reset times, model windows from the last, short period windows, the
-last period window standing longest), the same for every harness, and never
-by guessing a kind from the label. Rendered with the real panel renderer at
-64/48/36 columns; the no-`columns` fallback sheds from the end."""
+order (reset times, short period windows, model windows from the last, the
+weekly period windows standing longest), the same for every harness, and
+never by guessing a kind from the label. Rendered with the real panel
+renderer at 64/48/36 columns; the no-`columns` fallback sheds from the end."""
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
@@ -76,18 +76,23 @@ class UsageOrderTests(unittest.TestCase):
         self.assertEqual(at["codex"], "5h 71% │ 7d 54% │ 4w 23% │ 45s 80% │ gpt-5 39%")
         self.assertEqual(at["opencode"], "5h 12%(↻ 4h05m) │ 7d 30%(↻ 5d) │ muse 61%")
 
-    def test_width_48_sheds_times_then_models(self):
+    def test_width_48_sheds_times_then_short_periods(self):
         at = self.sections["=== kinds=true width=48"]
         self.assertEqual(at["claude"], "5h 42% │ 7d 63% │ opus 88%")
-        # The model window goes before any period window fetches `4w`/`45s` as models.
-        self.assertEqual(at["codex"], "5h 71% │ 7d 54% │ 4w 23% │ 45s 80%")
+        # `4w`/`45s` are period windows by duration now, not models by label:
+        # the short 5h goes, both stay.
+        self.assertEqual(at["codex"], "7d 54% │ 4w 23% │ 45s 80% │ gpt-5 39%")
+        # OpenCode's special order is gone (now the common order): at 48 its
+        # reset times go before its 5h, where the old special order kept them.
         self.assertEqual(at["opencode"], "5h 12% │ 7d 30% │ muse 61%")
 
-    def test_width_36_sheds_models_then_short_periods(self):
+    def test_width_36_sheds_short_periods_then_models(self):
         at = self.sections["=== kinds=true width=36"]
-        self.assertEqual(at["claude"], "5h 42% │ 7d 63%")
-        self.assertEqual(at["codex"], "7d 54% │ 4w 23% │ 45s 80%")
-        self.assertEqual(at["opencode"], "5h 12% │ 7d 30%")
+        self.assertEqual(at["claude"], "7d 63% │ opus 88%")
+        # 45s is a short period window now, so it gives way before the model
+        # window (the old label guess dropped gpt-5 first and kept 45s).
+        self.assertEqual(at["codex"], "7d 54% │ 4w 23%")
+        self.assertEqual(at["opencode"], "7d 30% │ muse 61%")
 
     def test_no_columns_fallback_sheds_from_the_end(self):
         at = self.sections["=== kinds=false width=36"]

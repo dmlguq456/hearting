@@ -2301,11 +2301,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const usageName=u=>clean(u.harness);
     const usageWide=Math.max(0,...usageData.map(u=>measure(usageName(u))));
     // One harness's row within `room` cells: the windows from the first, each whole, going in the order they
-    // give themselves up (12-14, the person's approved design: the producer's kinds — never guessed from a
-    // label — the reset times, the model windows from the last, the short period windows, the last period
-    // window standing longest; the same order for every harness, OpenCode's old special order gone). A
-    // backend that sends no kinds sheds from the end. A harness with none reported reads `?`. `values` is
-    // false where only the name was left.
+    // give themselves up (12-14, the person's approved design: period-vs-model from the producer's kinds,
+    // never guessed from a label; the reset times, the short period windows, the model windows from the
+    // last, the weekly period windows standing longest — the same order for every harness, OpenCode's old
+    // special order gone). A backend that sends no kinds sheds from the end. A harness with none reported
+    // reads `?`. `values` is false where only the name was left.
     // 11-28: back to the order of the design the person approved on 11-13 (`7d │ fable` at 32 cells; the model values go at 26).
     const usageFit=(u,room)=>{
       const parts=painted(u.parts).filter(p=>p&&typeof p==='object'),groups=[];let current=[],sep=null;
@@ -2324,11 +2324,17 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         let left=items.slice();
         const dropAt=at=>{left.splice(at,1);tries.push(joinNoTimes(left));};
         if(kinds){
+          // 12-14 R2 (the person, approving the design as drawn): the reset times go, then the
+          // short period windows (a window whose label reads under a week: 5h, 45s), then the
+          // model windows from the last, and the weekly period windows (7d, 4w: a week or more,
+          // or a label with no readable length) stand longest. The pictures stay as they were;
+          // only 4w/45s classification (now period, by duration) and the end of OpenCode's
+          // special order change anything.
+          const durOf=g=>{const m=/^(\d+(?:\.\d+)?)(s|m|h|d|w|mo|y)$/.exec(g.map(p=>String(p.text)).join('').trim().split(/\s+/)[0]||'');return m?parseFloat(m[1])*{s:1,m:60,h:3600,d:86400,w:604800,mo:2592000,y:31536000}[m[2]]:null;};
+          const isWeekly=x=>x.kind==='period'&&(durOf(x.g)===null||durOf(x.g)>=604800);
+          while(true){const at=left.findIndex(x=>x.kind==='period'&&!isWeekly(x));if(at<0)break;dropAt(at);}
           while(true){const at=left.map(x=>x.kind).lastIndexOf('model');if(at<0)break;dropAt(at);}
-          const weekly=left.filter(x=>x.kind==='period').at(-1);
-          while(true){const at=left.findIndex(x=>x.kind==='period'&&x!==weekly);if(at<0)break;dropAt(at);}
-          const at=left.findIndex(x=>x===weekly);
-          if(at>=0)dropAt(at);
+          while(true){const at=left.findIndex(isWeekly);if(at<0)break;dropAt(at);}
         }else{
           // No producer kinds (an older backend): shed from the end, no name guessing.
           while(left.length)dropAt(left.length-1);
