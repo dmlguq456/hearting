@@ -6053,11 +6053,14 @@ def cached_statusline(harness, session_id, *, display_reads=None):
 
 
 def statusline_tidy_notice(harness, session_id):
-    """The session-tidy result line still waiting for this session, display only."""
+    """The session-tidy result line still waiting for this session, display only;
+    while no result waits, the in-progress stage line stands in the same place."""
     try:
         import session_tidy
-        text, _paths = session_tidy.waiting_notice_display(
-            session_tidy.resolve_seat(harness, env={}, sid=session_id), harness, session_id)
+        seat = session_tidy.resolve_seat(harness, env={}, sid=session_id)
+        text, _paths = session_tidy.waiting_notice_display(seat, harness, session_id)
+        if not text:
+            text, _paths = session_tidy.stage_notice_display(seat, harness, session_id)
     except Exception:
         return ""
     return " ".join(str(text or "").split())[:300]

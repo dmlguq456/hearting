@@ -1631,9 +1631,20 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # 11-16 (the person: "알림이 알림이 아니라 경고 같아서"): a line the writer marked as work that ended well
     # (`done`) shows quietly (`tidy_quiet`: dim, no `⚠`), its inner words left out of the panel's line; the line
     # the session receives stays whole. What leaves the person something to do keeps the caution look.
+    # 12-14: while no result waits, the same line carries the tidy stage in progress
+    # (카드 저장됨 — /compact 예약 … → 압축 확인됨 — 이어서해 전송 대기), read from the
+    # existing reservation record; the finished result line above still wins.
+    stage = ""
+    if not notice and seat is not None:
+        try:
+            stage, stage_paths = session_tidy.stage_notice_display(seat, harness, sid)
+        except Exception:
+            stage, stage_paths = "", []
+        if stage:
+            notice_paths = [*notice_paths, *stage_paths]
     quiet = bool(notice) and notice_level == "done"
-    panel["tidy_notice"] = _plain(quiet_notice_line(notice) if quiet else notice, 400)
-    panel["tidy_quiet"] = quiet and bool(panel["tidy_notice"])
+    panel["tidy_notice"] = _plain(stage if stage else (quiet_notice_line(notice) if quiet else notice), 400)
+    panel["tidy_quiet"] = bool(panel["tidy_notice"]) and (quiet or bool(stage))
     # A newer installed release this window has not switched to yet, or a switch that could
     # not carry the scrollback: the lowest-priority line, never over another notice (quiet too).
     panel["tidy_upgrade"] = False

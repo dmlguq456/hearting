@@ -2300,14 +2300,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const quotaRoom=inner-BUTTONS-1;
     const usageName=u=>clean(u.harness);
     const usageWide=Math.max(0,...usageData.map(u=>measure(usageName(u))));
-    // One harness's row within `room` cells: the windows from the first, each whole, going in the order the last row
-    // gave them up (the reset times, 5h, the model windows from the last, 7d); a harness with none reported reads
-    // `?`. `values` is false where only the name was left.
+    // One harness's row within `room` cells: the windows from the first, each whole, going in the order they
+    // give themselves up (12-14, the person's approved design: the producer's kinds — never guessed from a
+    // label — the reset times, the model windows from the last, the short period windows, the last period
+    // window standing longest; the same order for every harness, OpenCode's old special order gone). A
+    // backend that sends no kinds sheds from the end. A harness with none reported reads `?`. `values` is
+    // false where only the name was left.
     // 11-28: back to the order of the design the person approved on 11-13 (`7d │ fable` at 32 cells; the model values go at 26).
-    // 12-09 (the person: "usage opencode에서 패널이 비좁으면 잔여시간 말고 5시간을 없애. 그리고 wk는 7d로 써"): the OpenCode
-    // row alone gives up the windows of time first and keeps its reset time longer, then goes on as the others do
-    // (the reset times, the model windows from the last, 7d); Claude and Codex keep the 11-13 order. The row reads
-    // `7d` where the stored record says `wk`: the producer renames it at display (`native_display.quota_windows`).
     const usageFit=(u,room)=>{
       const parts=painted(u.parts).filter(p=>p&&typeof p==='object'),groups=[];let current=[],sep=null;
       for(const part of parts){if(String(part.text)===' │ '){sep=sep||part;if(current.length)groups.push(current);current=[];}else current.push(part);}
@@ -2316,14 +2315,24 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const tries=[];
       if(!groups.length)tries.push([text('?','dim')]);
       else{
-        const kind=g=>{const label=g.map(part=>String(part.text)).join('').trim().split(/\s+/)[0];return label==='7d'?'week':/^\d+[mhd]$/.test(label)?'window':'model';};
         const join=gs=>gs.flatMap((g,i)=>i&&sep?[sep,...g]:g);
         const withoutTimes=gs=>gs.map(g=>g.filter(part=>!/^\(↻/.test(String(part.text))));
-        const withoutWindows=gs=>gs.filter(g=>kind(g)!=='window');
-        const open=u.harness==='opencode';
-        tries.push(join(groups),join(open?withoutWindows(groups):withoutTimes(groups)));
-        let left=open?withoutTimes(withoutWindows(groups)):withoutWindows(withoutTimes(groups));tries.push(join(left));
-        while(left.some(g=>kind(g)==='model')){const at=left.map(kind).lastIndexOf('model');left=left.filter((_,i)=>i!==at);tries.push(join(left));}
+        const kinds=usageKindsOf(u,groups.length);
+        const items=groups.map((g,i)=>({g,kind:kinds?kinds[i]:null}));
+        const joinNoTimes=its=>join(withoutTimes(its.map(x=>x.g)));
+        tries.push(join(items.map(x=>x.g)),joinNoTimes(items));
+        let left=items.slice();
+        const dropAt=at=>{left.splice(at,1);tries.push(joinNoTimes(left));};
+        if(kinds){
+          while(true){const at=left.map(x=>x.kind).lastIndexOf('model');if(at<0)break;dropAt(at);}
+          const weekly=left.filter(x=>x.kind==='period').at(-1);
+          while(true){const at=left.findIndex(x=>x.kind==='period'&&x!==weekly);if(at<0)break;dropAt(at);}
+          const at=left.findIndex(x=>x===weekly);
+          if(at>=0)dropAt(at);
+        }else{
+          // No producer kinds (an older backend): shed from the end, no name guessing.
+          while(left.length)dropAt(left.length-1);
+        }
       }
       for(const body of tries)for(const pad of inner>=30?[usageWide+1-measure(name),1]:[1]){
         if(groups.length&&!body.length)continue;   // (nothing of its windows left is the name alone, below)

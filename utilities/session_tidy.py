@@ -3668,6 +3668,48 @@ def waiting_notice_display(seat: Seat, harness: str, sid: str, *,
     return text, paths, (str(notices[-1].get("level") or "") if notices else "")
 
 
+def stage_notice_display(seat: Seat, harness: str, sid: str) -> tuple:
+    """Read-only: the in-progress tidy stage line for this session, or "".
+
+    The stages ride the existing reservation record (no new record is made):
+    a booked card whose /compact is not sent yet, the compact being sent and
+    confirmed, then the compaction confirmed with the continue still to send.
+    A finished result notice (``waiting_notice_display``) always takes
+    precedence at the callers, so this only paints while no result waits."""
+    try:
+        import session_tidy_clear
+        req = session_tidy_clear.read_reservation(seat.key)
+    except Exception:
+        return "", []
+    if not isinstance(req, dict):
+        return "", []
+    if req.get("harness") not in (None, harness):
+        return "", []
+    if sid not in (req.get("sid"), req.get("new_session")):
+        return "", []
+    status = req.get("status")
+    claim = req.get("clear_claim") if isinstance(req.get("clear_claim"), dict) else {}
+    idle_request = req.get("idle_request") if isinstance(req.get("idle_request"), dict) else {}
+    continued = req.get("continued") if isinstance(req.get("continued"), dict) else {}
+    t = _ui_translator()
+    if status == "compacted" or (status == "cleared"
+                                 and continued.get("state") in ("pending", "sending")):
+        text = t("tidy.stage_compacted")
+    elif status in ("reserved", "unverified") and (
+            (claim.get("command") == "compact" and claim.get("state") in ("sending", "preparing"))
+            or idle_request.get("state") in ("sending", "preparing")):
+        text = t("tidy.stage_compacting")
+    elif status in ("reserved", "unverified"):
+        text = t("tidy.stage_reserved")
+    else:
+        return "", []
+    try:
+        paths = [str(session_tidy_clear.reservation_path(seat.key))]
+    except Exception:
+        paths = []
+    return text, paths
+
+
 def _appeared_after(sessions: dict, harness: str, sid: str, author_key: tuple[str, str]) -> bool:
     """Whether this session began after the author's last recorded activity."""
     author = sessions.get(author_key)
