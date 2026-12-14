@@ -67,7 +67,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `candidates "<prompt>" --session-id <id> [--turn-id <id>] [--hook]` | Main-prompt mechanical capsule lookup. By default exposes at most three active current-project/global headline-and-ID candidates within 600 UTF-8 bytes; the explicit `MEM_CANDIDATE_BODY=1` opt-in adds at most 600 characters for one clearly leading new candidate, paid for by half of the bytes the session already saved. A successful probe publishes a same-turn opportunity receipt. A session is shown each record once: the ranked top three is chosen as before and the ones already shown are dropped, so a repeat prompt can print nothing (the receipt is still written). The history is `<runtime-state>/candidate-seen/`, one 0600 file per session hash and project (512 ids, 24 hours), and every failure to read or write it lets the candidate through. `--session-id` empty or a bridge placeholder means no session and no de-duplication. Compact and `/clear` empty the history; resume and start keep it. |
 | `bootstrap-context --query <q>... [--topic <label>...] --cwd <dir> [--limit 4] [--max-bytes 6144]` | Runtime-only; read by the runtime while it assembles a worker prompt (the node's `unit:` and the route's `field:` labels, plus the query groups a unit declares in `bootstrap.memory`). Each `--topic` is an exact capsule label (see Work-style records): matching records print first, `unit:` before `field:`, then strength and update order; query groups fill the rest. Prints at most four active global/current-project feedback, decision, convention, preference, and user-correction bodies within 6,144 UTF-8 bytes (query groups rank in order). It opens the database read-only and writes no access date, recall event, or receipt, and leaves a pending sync-failure notice for the next foreground command; a missing or unreadable store prints nothing and exits 0. |
 | `recall-gate --decision recall\|skip --reason … [--query …]` | Record the work-start opportunity decision without raw prompts; recall executes immediately. Applied outcomes require `--gate-id` and at least one `--record-id`; miss has no record ID. |
-| `recall "<query>" [--topic] [--include-superseded] …` | Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. |
+| `recall "<query>" [--topic] [--include-superseded] …` | Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". |
 | `topics [topic] [--include-superseded]` | List normalized topics or visible records for one exact topic. |
 | `show <id> [--all] [--include-superseded]` | Show one visible record with capsule, temporal metadata, and full body. |
 | `consume <id>` | Move a pending handoff/thread to consumed. Retrieval and injection never consume records implicitly. |
@@ -422,6 +422,10 @@ store; `harness memory status` reports the recorded policy.
   tests. `MEM_CANDIDATE_BODY=1` enables the short candidate body (off by default).
   `MEM_CANDIDATE_SEEN` moves the candidate history; `MEM_CANDIDATE_DEDUP=0`
   disables it and exists only for the replay measurement.
+  `MEM_EMBEDDING_RECALL=1` enables embedding neighbors on explicit `recall`
+  (off by default; never on `bootstrap-context` or `inject`).
+  `MEM_EMBEDDING_MODEL_DIR` overrides where the model lives (default
+  `<store-dir>/embedding-model`).
 - `MEM_WRITE_EVENTS`, `MEM_ACTOR`, and `MEM_SID` override telemetry metadata.
 - `mem-recall-inject.sh` is the fail-open prompt bridge for `mem candidates`.
   It exposes only active current-project/global capsule headlines and IDs (at
@@ -431,6 +435,23 @@ store; `harness memory status` reports the recorded policy.
   record in full before applying it. Registered worker sessions stay silent.
 - `MEM_RECALL_EVENTS` and `MEM_RECALL_RECEIPTS` override the bounded telemetry
   and same-turn receipt locations for tests or private runtime projection.
+
+## Embedding neighbors (opt-in)
+
+With `MEM_EMBEDDING_RECALL=1`, an explicit `recall` appends up to three
+ONNX int8 neighbors (`intfloat/multilingual-e5-small`, cosine ≥ 0.85) after
+the FTS results, marked `(임베딩 이웃)` in text output and
+`embedding_neighbor: true` in JSON. FTS ranking is unchanged and neighbors
+never displace an FTS hit; `bootstrap-context` and `inject` never use them.
+Off by default: no imports, no table, byte-identical output. When enabled,
+the quantized model and tokenizer download on first use into
+`<store-dir>/embedding-model` (override with `MEM_EMBEDDING_MODEL_DIR`);
+`onnxruntime` and `tokenizers` must be importable by the Python running
+`mem.py` — if they, the model, or the weights are missing or broken, recall
+silently stays FTS-only. Vectors live in the derived local-only
+`record_embeddings` table (excluded from export/sync, rebuilt locally);
+writes never embed — an enabled recall lazily fills at most 100
+missing/stale rows per call, so a later recall completes the backfill.
 
 ## Operational contract
 

@@ -1011,6 +1011,12 @@ def _candidate_body_enabled():
         "1", "on", "true", "yes")
 
 
+def _embedding_enabled():
+    """Local-embedding recall neighbors are opt-in (MEM_EMBEDDING_RECALL=1)."""
+    return os.environ.get("MEM_EMBEDDING_RECALL", "").strip().lower() in (
+        "1", "on", "true", "yes")
+
+
 def _candidate_body_text(body):
     return re.sub(r"[\x00-\x1f\x7f\s]+", " ", body or "").strip()[:CANDIDATE_BODY_MAX_CHARS]
 

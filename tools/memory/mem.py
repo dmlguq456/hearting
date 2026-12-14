@@ -29,7 +29,8 @@ looks the name up; patching it here reaches only the code in this file and
 callers that go through this module. `split_module_fixture.patch_split` and
 `set_split` reach this file and every part that binds the name.
 """
-import argparse, contextlib, datetime, fcntl, functools, hashlib, io, json, os, re, select, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
+import argparse, contextlib, datetime, fcntl, functools, hashlib, io, json, math, os, re, select, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
+from array import array
 from collections import namedtuple
 from pathlib import Path
 
@@ -81,6 +82,7 @@ import sync_v2
 from mem_base import (  # noqa: F401
     _APID_CAPACITY_REASONS, _apid_set, _APID_SLOTS, _APID_TARGET_SLOTS, _append_inject_line,
     _append_manual_memo, _assistant_text, _candidate_body_enabled, _candidate_body_text,
+    _embedding_enabled,
     _candidate_dedup_enabled, _candidate_defer_requested, _canonical_record_state,
     _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
     _decode_enc_cwd, _default_headline, _derive_aspect, _doctor_check,
@@ -2375,6 +2377,223 @@ def _append_write_event(action, rid, tier=None, scope=None, rtype=None, actor=No
         pass
 
 
+# ---- local embedding neighbors (explicit recall only; off unless MEM_EMBEDDING_RECALL=1) ----
+# ONNX int8 multilingual-e5-small, downloaded on first enabled use. Any failure
+# (no runtime library, no model, broken weights) degrades to plain FTS recall:
+# this path must never make recall fail or change its output when it cannot run.
+_EMBEDDING_MODEL_REV = "multilingual-e5-small-onnx-int8-v1"
+_EMBEDDING_MODEL_BASE = "https://huggingface.co/intfloat/multilingual-e5-small/resolve/main/"
+_EMBEDDING_MODEL_FILES = (("model.onnx", "onnx/model_qint8_avx512_vnni.onnx"),
+                          ("tokenizer.json", "onnx/tokenizer.json"))
+_EMBEDDING_NEIGHBOR_COUNT = 3
+_EMBEDDING_MIN_COSINE = 0.85
+_EMBEDDING_BACKFILL_PER_RECALL = 100
+_EMBEDDING_MAX_TOKENS = 512
+_EMBEDDING_DIM = 384
+_embedding_runtime_cache = {}
+
+
+def _embedding_model_dir():
+    override = os.environ.get("MEM_EMBEDDING_MODEL_DIR")
+    if override:
+        return Path(override)
+    return STORE.parent / "embedding-model"
+
+
+def _embedding_download_model():
+    """Fetch the quantized model and tokenizer into the model dir; raise on failure."""
+    import urllib.request
+    target = _embedding_model_dir()
+    target.mkdir(parents=True, exist_ok=True)
+    for local_name, remote_path in _EMBEDDING_MODEL_FILES:
+        dest = target / local_name
+        if dest.is_file() and dest.stat().st_size > 0:
+            continue
+        tmp = target / (local_name + ".part")
+        with urllib.request.urlopen(_EMBEDDING_MODEL_BASE + remote_path, timeout=300) as response, \
+                open(tmp, "wb") as stream:
+            shutil.copyfileobj(response, stream, length=1024 * 1024)
+        os.replace(tmp, dest)
+    return target
+
+
+def _embedding_encode(texts):
+    """Embed `texts` (already `query:`/`passage:` prefixed) to unit vectors.
+
+    Returns a list of float lists, or None when the runtime, the downloaded
+    model, or the weights are unavailable or unusable."""
+    try:
+        import onnxruntime
+        import tokenizers
+        model_dir = _embedding_model_dir()
+        onnx_path = model_dir / "model.onnx"
+        tokenizer_path = model_dir / "tokenizer.json"
+        if not (onnx_path.is_file() and tokenizer_path.is_file()):
+            model_dir = _embedding_download_model()
+            onnx_path = model_dir / "model.onnx"
+            tokenizer_path = model_dir / "tokenizer.json"
+        key = (str(onnx_path), str(tokenizer_path))
+        runtime = _embedding_runtime_cache.get(key)
+        if runtime is None:
+            tokenizer = tokenizers.Tokenizer.from_file(str(tokenizer_path))
+            session = onnxruntime.InferenceSession(
+                str(onnx_path), providers=["CPUExecutionProvider"])
+            input_names = [item.name for item in session.get_inputs()]
+            output_name = session.get_outputs()[0].name
+            pad_id = tokenizer.token_to_id("[PAD]") or 0
+            runtime = (session, tokenizer, input_names, output_name, pad_id)
+            _embedding_runtime_cache[key] = runtime
+        session, tokenizer, input_names, output_name, pad_id = runtime
+        if not texts:
+            return []
+        encoded = []
+        for text in texts:
+            ids = list(tokenizer.encode(text).ids)[:_EMBEDDING_MAX_TOKENS]
+            encoded.append(ids or [pad_id])
+        width = max(len(ids) for ids in encoded)
+        feed = {}
+        if "input_ids" in input_names:
+            feed["input_ids"] = [ids + [pad_id] * (width - len(ids)) for ids in encoded]
+        if "attention_mask" in input_names:
+            feed["attention_mask"] = [[1] * len(ids) + [0] * (width - len(ids))
+                                      for ids in encoded]
+        if "token_type_ids" in input_names:
+            feed["token_type_ids"] = [[0] * width for _ in encoded]
+        output = session.run([output_name], feed)[0]
+        rows = output.tolist() if hasattr(output, "tolist") else output
+        vectors = []
+        for batch_index, ids in enumerate(encoded):
+            sequence = rows[batch_index]
+            dim = len(sequence[0]) if sequence else 0
+            pooled = [0.0] * dim
+            for position in range(len(ids)):
+                hidden = sequence[position]
+                for axis in range(dim):
+                    pooled[axis] += float(hidden[axis])
+            norm = math.sqrt(sum(value * value for value in pooled)) or 1.0
+            vectors.append([value / norm for value in pooled])
+        if any(len(vector) != _EMBEDDING_DIM for vector in vectors):
+            return None
+        return vectors
+    except Exception:
+        return None
+
+
+def _embedding_passage(headline, body):
+    return "passage: " + ((headline or "") + "\n" + (body or ""))[:2000]
+
+
+def _embedding_neighbors(query, exclude_ids, *, tier=None, scope=None, cwd=None,
+                         include_superseded=False, topic=None, writable=True):
+    """Up to 3 embedding-neighbor rows (recall 9-tuples) after the FTS results.
+
+    Fills missing/stale vectors lazily (at most _EMBEDDING_BACKFILL_PER_RECALL
+    per call, writable recalls only), then scans by cosine. Never raises."""
+    try:
+        return _embedding_neighbors_inner(
+            query, exclude_ids, tier=tier, scope=scope, cwd=cwd,
+            include_superseded=include_superseded, topic=topic, writable=writable)
+    except Exception:
+        return []
+
+
+def _embedding_neighbors_inner(query, exclude_ids, *, tier, scope, cwd,
+                               include_superseded, topic, writable):
+    vectors = _embedding_encode([])  # probe: builds/downloads the runtime once
+    if vectors is None:
+        return []
+    con = get_con() if writable else _migration_read_connection()
+    try:
+        conds, params = [], []
+        if tier:
+            conds.append("r.tier=?"); params.append(tier)
+        if scope:
+            conds.append("r.scope=?"); params.append(scope)
+        if cwd:
+            conds.append("(r.scope='global' OR r.cwd_origin=?)"); params.append(cwd)
+        if not include_superseded:
+            conds.append("r.status='active'")
+            conds.append(_unexpired_sql("r")); params.append(today())
+        if topic:
+            conds.append("EXISTS (SELECT 1 FROM record_topics rt "
+                         "WHERE rt.record_id=r.id AND rt.topic=?)")
+            params.append(topic.casefold())
+        conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
+        where = " AND ".join(conds) if conds else "1"
+
+        has_table = con.execute(
+            "SELECT name FROM sqlite_master WHERE name='record_embeddings'").fetchone()
+        if writable and not has_table:
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS record_embeddings("
+                "record_id TEXT PRIMARY KEY, model_rev TEXT NOT NULL,"
+                " text_sha256 TEXT NOT NULL, vec BLOB NOT NULL)")
+            con.commit()
+            has_table = True
+
+        if writable and has_table:
+            stale = con.execute(
+                f"SELECT r.id, r.headline, r.body FROM records r WHERE {where} AND NOT EXISTS ("
+                "SELECT 1 FROM record_embeddings e WHERE e.record_id=r.id AND e.model_rev=?)"
+                " ORDER BY r.updated DESC, r.id LIMIT ?",
+                [*params, _EMBEDDING_MODEL_REV, _EMBEDDING_BACKFILL_PER_RECALL]).fetchall()
+            fresh = []
+            for rid, headline, body in stale:
+                passage = _embedding_passage(headline, body)
+                fresh.append((rid, passage,
+                              hashlib.sha256(passage.encode("utf-8")).hexdigest()))
+            if fresh:
+                encoded = _embedding_encode([passage for _rid, passage, _sha in fresh])
+                if encoded is None:
+                    return []
+                con.execute("BEGIN IMMEDIATE")
+                try:
+                    for (rid, _passage, sha), vector in zip(fresh, encoded):
+                        con.execute(
+                            "INSERT OR REPLACE INTO record_embeddings VALUES (?,?,?,?)",
+                            (rid, _EMBEDDING_MODEL_REV, sha,
+                             array("f", vector).tobytes()))
+                    con.commit()
+                except Exception:
+                    con.rollback()
+                    raise
+
+        if not has_table:
+            return []
+        rows = con.execute(
+            f"SELECT r.id, r.tier, r.scope, r.type, r.cwd_origin,"
+            f" substr(r.body,1,160), r.strength, r.delivery_state, r.headline, r.body,"
+            f" e.vec, e.text_sha256"
+            f" FROM record_embeddings e JOIN records r ON r.id=e.record_id"
+            f" WHERE e.model_rev=? AND {where}",
+            [_EMBEDDING_MODEL_REV, *params]).fetchall()
+        query_vector = _embedding_encode(["query: " + (query or "")])
+        if not query_vector:
+            return []
+        query_vector = query_vector[0]
+        scored = []
+        for (rid, rt, rs, rtype, cwd_orig, snip, strength, delivery_state,
+             headline, body, blob, sha) in rows:
+            if rid in exclude_ids:
+                continue
+            if hashlib.sha256(
+                    _embedding_passage(headline, body).encode("utf-8")).hexdigest() != sha:
+                continue
+            vector = array("f")
+            vector.frombytes(blob)
+            if len(vector) != _EMBEDDING_DIM:
+                continue
+            score = sum(q * float(v) for q, v in zip(query_vector, vector))
+            if score >= _EMBEDDING_MIN_COSINE:
+                scored.append((-score, rid,
+                               (rid, rt, rs, rtype, cwd_orig, snip, strength or 1,
+                                0.0, delivery_state)))
+        scored.sort()
+        return [row for _neg, _rid, row in scored[:_EMBEDDING_NEIGHBOR_COUNT]]
+    finally:
+        con.close()
+
+
 def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
            full=False, touch=True, json_output=False, topic=None,
            include_superseded=False, gate_id=None):
@@ -2541,11 +2760,22 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
         ranked = sorted(tagged, key=lambda e: (e[0], e[1], e[2]))
         rows_final = [e[3] for e in ranked]
 
+        # Opt-in embedding neighbors trail the FTS results (never displace
+        # them); off by default, and any failure leaves rows_final untouched.
+        neighbor_rows = []
+        if _embedding_enabled():
+            neighbor_rows = _embedding_neighbors(
+                query, {row[0] for row in rows_final[:limit]},
+                tier=tier, scope=scope, cwd=project_key(Path.cwd()) if cwd else None,
+                include_superseded=include_superseded, topic=topic, writable=touch)
+        display_rows = rows_final[:limit] + neighbor_rows
+        neighbor_ids = {row[0] for row in neighbor_rows}
+
         full_bodies = {}
-        if full and rows_final:
+        if full and display_rows:
             con_body = get_con() if touch else con
             try:
-                ids = [row[0] for row in rows_final[:limit]]
+                ids = [row[0] for row in display_rows]
                 ph = ",".join("?" for _ in ids)
                 fence, fence_params = _visibility_clause(
                     "", all_projects=not bool(cwd), include_superseded=include_superseded)
@@ -2559,7 +2789,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
         # Preserve the legacy five-field return while retaining auxiliary output fields.
         hit_ids = []
         hit_states = {}
-        for rid, rt, rs, rtype, cwd_orig, snip, _strength, _score, state in rows_final[:limit]:
+        for rid, rt, rs, rtype, cwd_orig, snip, _strength, _score, state in display_rows:
             rendered = full_bodies.get(rid, snip) if full else snip.replace("\n", " ")
             hits.append((rt, rs, rtype, rid, rendered))
             hit_ids.append(rid)
@@ -2585,13 +2815,16 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
         if json_output:
             print(json.dumps({"results": [
                 {"tier": rt, "scope": rs, "type": rtype, "id": rid,
-                 "delivery_state": hit_states.get(rid, "ordinary"), "body": snip}
+                 "delivery_state": hit_states.get(rid, "ordinary"), "body": snip,
+                 **({"embedding_neighbor": True} if rid in neighbor_ids else {})}
                 for rt, rs, rtype, rid, snip in hits]}, sort_keys=True, ensure_ascii=False))
         else:
             if not hits:
                 print("(no store matches)")
             for rt, rs, rtype, rid, snip in hits:
                 identifier = f"[pending:{rid}]" if hit_states.get(rid) == "pending" else rid
+                if rid in neighbor_ids:
+                    identifier += " (임베딩 이웃)"
                 if full:
                     print(f"  [{rt}/{rs}/{rtype}] {identifier}:\n{snip}")
                 else:
