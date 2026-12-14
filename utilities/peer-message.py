@@ -1734,8 +1734,11 @@ def _first_input_process_is_current(proof, session_id):
                        and str(binding.get("pid_start")) == proof["start"]
                        and binding.get("pane") == proof["pane_id"]
                        for binding in bindings)
-        from fleet.process_identity import current_launch_context
-        launch = current_launch_context(proof["harness"], session_id)
+        from fleet.process_identity import current_launch_context, launch_context
+        # OpenCode 2.0 runs its plugin, and so this receipt, in its shared `opencode serve`
+        # service, never under the TUI: read the sealed TUI's own proof by its pid, as Codex does.
+        launch = (launch_context(proof["pid"], "opencode", session_id) if proof["harness"] == "opencode"
+                  else current_launch_context(proof["harness"], session_id))
         return bool(launch and launch.get("pid") == proof["pid"]
                     and str(launch.get("proc_start")) == proof["start"])
     except Exception:
