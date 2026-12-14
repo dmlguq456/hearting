@@ -437,7 +437,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 | First task, common questions, contributing | [QUICKSTART.md](docs/QUICKSTART.md), [FAQ.md](docs/FAQ.md), [CONTRIBUTING.md](CONTRIBUTING.md) |
 | The session panel: keys, settings, layouts, per-runtime details | [docs/session-panel.md](docs/session-panel.md) |
 | How the parts fit together | [MANUAL.md](docs/MANUAL.md) |
-| User manual (한국어 설명서) | [MANUAL.ko.md](docs/MANUAL.ko.md) |
+| User manual, in Korean | [MANUAL.ko.md](docs/MANUAL.ko.md) |
 | Installation and runtime projections | [INSTALL_LAYOUT.md](docs/INSTALL_LAYOUT.md) |
 | Releases and versioning | [RELEASE_POLICY.md](docs/RELEASE_POLICY.md) |
 | Capabilities and roles | [capabilities/README.md](capabilities/README.md), [roles/README.md](roles/README.md), [roles/MODES.md](roles/MODES.md) |
