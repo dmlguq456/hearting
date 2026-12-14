@@ -476,6 +476,19 @@ class FrameLaunchGateTest(unittest.TestCase):
 
 
 class DispatchContractTest(unittest.TestCase):
+ def test_repository_diagnosis_shares_a_deadline_between_both_git_calls(self):
+  result=types.SimpleNamespace(returncode=0,stdout="/repo\n",stderr="")
+  bare=types.SimpleNamespace(returncode=0,stdout="false\n",stderr="")
+  with mock.patch.object(D.time,"monotonic",side_effect=[10.0,10.22]), \
+       mock.patch.object(D.subprocess,"run",side_effect=[result,subprocess.TimeoutExpired("git",0.14)]) as run:
+   self.assertEqual(D.diagnose_repository_start("/repo",deadline=10.36)["state"],"error")
+   self.assertEqual(run.call_count,2)
+   self.assertAlmostEqual(run.call_args_list[0].kwargs["timeout"],0.36)
+   self.assertAlmostEqual(run.call_args_list[1].kwargs["timeout"],0.14)
+  with mock.patch.object(D.subprocess,"run",side_effect=[result,bare]) as run:
+   self.assertEqual(D.diagnose_repository_start("/repo")["state"],"git")
+   self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list],[60,60])
+
  def test_repository_diagnosis_keeps_git_non_git_and_broken_git_distinct(self):
   with tempfile.TemporaryDirectory() as td:
    root=Path(td);repo=root/"repo";repo.mkdir()

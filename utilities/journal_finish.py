@@ -21,7 +21,8 @@ def automatic_evidence(harness, sid, items, text):
     # Existing bounded native/Git observations remain the source of the facts.
     data = {"session": {"harness": harness, "sid": sid}, "items": [
         {k: item.get(k) for k in ("id", "began", "at", "ended", "section", "source", "commits", "top",
-                                 "observations", "tail_unknown", "source_count")} for item in items]}
+                                 "observations", "tail_unknown", "source_count", "written", "written_unnamed",
+                                 "written_versions", "written_eligible", "written_truncated")} for item in items]}
     return AUTO + json.dumps(data, ensure_ascii=False) + " -->\n" + text
 
 
@@ -33,15 +34,45 @@ def dated(binding, at):
 
 
 def record_items(root, binding, session, items, *, summary=None):
+    import deliverables
+    import route_lineage
+    import route_identity
+    try:
+        route_path = route_lineage.canonical_route_path(root, binding["route_id"])
+        route = json.loads(deliverables._read_regular(route_path, limit=4 * 1024 * 1024))
+        if (not isinstance(route, dict) or route.get("route_id") != binding["route_id"]
+                or route.get("route_hash") != binding.get("route_hash")
+                or route_identity.route_hash(route) != route.get("route_hash")):
+            route = {}
+    except (OSError, ValueError, KeyError, TypeError, journal.JournalError):
+        route = {}
     found = []
     for index, item in enumerate(items):
         at = item.get("at") or datetime.fromtimestamp(item["began"]).astimezone().isoformat()
         results = result_versions(item.get("top"), item.get("source") or [], item.get("commits") or [])
+        finished_at = (datetime.fromtimestamp(item["ended"]).astimezone().isoformat()
+                       if isinstance(item.get("ended"), (float, int)) else at)
+        for row in results:
+            row.update(role="changed", unit="file", observed="git-snapshot", finished_at=finished_at)
+        candidate_route = {"cwd": item.get("top") or "/", **route}
+        candidates = deliverables.candidate_rows(candidate_route, item.get("written") or [],
+            item.get("written_unnamed") or 0, versions=item.get("written_versions"),
+            eligible=item.get("written_eligible"), truncated=item.get("written_truncated"), root=root)
+        for row in candidates:
+            row["finished_at"] = finished_at
+        results.extend(candidates)
         origin = {"route": binding["route_id"], "session": session, "turn": item["id"]}
         day = Path(root) / dated(binding, at)["path"]
         previous = [r for r in journal.read_day(day)["rows"] if r.get("origin") == origin] if day.exists() else []
         if previous and previous[-1]["body"] == journal._body(item.get("section") or "Observation unavailable\n"):
             results = previous[-1]["results"]  # retry never reattributes newer working bytes
+        elif previous:
+            ids = {(row.get("path"), row.get("observed")): row.get("artifact_id")
+                   for row in previous[-1]["results"] if row.get("artifact_id")}
+            for row in results:
+                prior_id = ids.get((row.get("path"), row.get("observed")))
+                if prior_id:
+                    row["artifact_id"] = prior_id
         row = journal.append(root, dated(binding, at),
             origin=origin,
             session=session, turn=item["id"], at=at,
@@ -182,11 +213,18 @@ def finish(args, route, route_file, api, admission, binding):
                     raise inline.InlineFinishError("finish-intent-conflict")
                 records = record_items(root, binding, auto["session"], auto["items"], summary=summary_text)
             else:
-                committed_result = bool(commit and not dirt and
-                    "unchanged-starting-tree" not in (observation or {}).get("warnings", []))
-                results = [{"path": str(cwd or route.get("cwd")),
-                            "version": {"kind": "commit", "value": commit} if committed_result else {"kind": "unknown"},
-                            "observed_commit": commit, "source": "finish-result-selection"}]
+                import deliverables
+                origin = {"route": route["route_id"], "node": node["id"]}
+                day = root / binding["path"]
+                previous = ([row for row in journal.read_day(day)["rows"] if row.get("origin") == origin]
+                            if day.exists() else [])
+                prior_results = previous[-1].get("results", []) if previous else []
+                if (prior_results and any(row.get("role") for row in prior_results)
+                        and not any((row.get("coverage") or {}).get("failed") for row in prior_results)):
+                    results = prior_results
+                else:
+                    results = deliverables.finish_rows(route, node, commit, cwd,
+                        {**(observation or {}), "tracked_dirt": dirt if source_sha else []}, root=root)
                 records = [journal.append(root, binding, origin={"route": route["route_id"], "node": node["id"]},
                     session=caller, summary=summary_text, body=text, results=results,
                     correction={"actor": caller, "source": str(args.evidence), "reason": "unclaimed-evidence-update"})]
@@ -252,9 +290,13 @@ def finish(args, route, route_file, api, admission, binding):
                       "summary_sha256": inline._digest(summary), "session": sid,
                       "at": datetime.now().astimezone().isoformat()}
             # Follow-up evidence stays in the same journal, never a sidecar.
+            import deliverables
+            follow_route = {**route, "source_commit": update["previous_commit"]}
+            follow_results = deliverables.finish_rows(follow_route, node, commit, cwd,
+                {**(observation or {}), "tracked_dirt": dirt if source_sha else []}, root=root)
             journal.append(root, binding, origin={"route": route["route_id"], "follow_up": commit},
                 summary=summary.decode(), body=summary.decode(), session=caller,
-                results=[{"path": str(cwd), "version": {"kind": "commit", "value": commit}}])
+                results=follow_results)
             prior.setdefault("updates", []).append(update); inline._atomic(state_path, prior)
         journal.publish_views(root)
         return {**prior["receipt"], "commit": inline.recorded_head(prior)[0], "replay": replay, "unscoped_tracked_dirt": dirt,

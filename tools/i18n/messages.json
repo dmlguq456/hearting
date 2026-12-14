@@ -422,6 +422,306 @@
    "en": "{label} · {name} · transcript {status}: {reason}",
    "ko": "{label} · {name} · 원문 {status}: {reason}"
   },
+  "deliverables.apply_hint": {
+   "en": "To apply it, open a code task with `--parent-cycle {cycle} --apply {path}`.",
+   "ko": "반영하려면 `--parent-cycle {cycle} --apply {path}`로 코드 작업을 엽니다."
+  },
+  "deliverables.cli_already_listed": {
+   "en": "Already listed as {id}.",
+   "ko": "이미 {id}로 목록에 있습니다."
+  },
+  "deliverables.cli_ambiguous": {
+   "en": "Several results match {query}. Use an ID.",
+   "ko": "{query}에 맞는 결과물이 여러 개입니다. ID를 사용하세요."
+  },
+  "deliverables.cli_check_mismatch": {
+   "en": "{path}: mismatch · copy {copy} · sealed {sealed} · current {current}",
+   "ko": "{path}: 불일치 · 사본 {copy} · 봉인 {sealed} · 현재 {current}"
+  },
+  "deliverables.cli_check_ok": {
+   "en": "{path}: match · copy {copy} · sealed {sealed} · current {current}",
+   "ko": "{path}: 일치 · 사본 {copy} · 봉인 {sealed} · 현재 {current}"
+  },
+  "deliverables.cli_check_route_unreadable": {
+   "en": "Could not check the route: {reason}",
+   "ko": "작업 경로를 확인하지 못했습니다: {reason}"
+  },
+  "deliverables.cli_confirm_missing": {
+   "en": "There is no result or candidate to confirm at {query}.",
+   "ko": "{query}에는 확인할 결과물이나 후보가 없습니다."
+  },
+  "deliverables.cli_location": {
+   "en": "{path} · {state} · version {version}",
+   "ko": "{path} · {state} · 판 {version}"
+  },
+  "deliverables.cli_not_found": {
+   "en": "No result matches {query}.",
+   "ko": "{query}에 맞는 결과물이 없습니다."
+  },
+  "deliverables.cli_occupied": {
+   "en": "That location has a result. Retire it before moving another result there.",
+   "ko": "그 위치에는 이미 결과물이 있습니다. 먼저 그 결과물의 사용을 종료하세요."
+  },
+  "deliverables.cli_publication": {
+   "en": "Published bundle {bundle} · version {version} · {entry}",
+   "ko": "발행 묶음 {bundle} · 판 {version} · {entry}"
+  },
+  "deliverables.cli_recorded": {
+   "en": "Decision recorded for {id}.",
+   "ko": "{id}의 결정을 기록했습니다."
+  },
+  "deliverables.cli_recorded_later": {
+   "en": "Decision recorded for {id}. It will appear after the next refresh.",
+   "ko": "{id}의 결정을 기록했습니다. 목록에는 다음 갱신 때 보입니다."
+  },
+  "deliverables.cli_refused": {
+   "en": "Could not record or read the result ({reason}).",
+   "ko": "결과물을 기록하거나 읽을 수 없습니다 ({reason})."
+  },
+  "deliverables.cli_unsafe": {
+   "en": "The location for {query} could not be opened safely.",
+   "ko": "{query}의 위치를 안전하게 열 수 없습니다."
+  },
+  "deliverables.continuity_applied": {
+   "en": "Applied by a code task",
+   "ko": "코드 작업에서 반영됨"
+  },
+  "deliverables.continuity_chosen": {
+   "en": "Selected at handoff",
+   "ko": "인계에서 선택됨"
+  },
+  "deliverables.continuity_confirmed": {
+   "en": "Version confirmed",
+   "ko": "판 확인됨"
+  },
+  "deliverables.continuity_conflict": {
+   "en": "Current version undetermined. The work used different starting versions.",
+   "ko": "현재 판을 정하지 못했습니다. 작업이 서로 다른 판에서 시작했습니다."
+  },
+  "deliverables.continuity_pending": {
+   "en": "New version awaiting confirmation. Run `hearting run deliverables confirm {id}`.",
+   "ko": "새 판 확인 대기. `hearting run deliverables confirm {id}`로 확인합니다."
+  },
+  "deliverables.continuity_verified": {
+   "en": "Previous version verified",
+   "ko": "선행 판 확인됨"
+  },
+  "deliverables.kind_code": {
+   "en": "Code",
+   "ko": "코드"
+  },
+  "deliverables.kind_design": {
+   "en": "Design",
+   "ko": "디자인"
+  },
+  "deliverables.kind_document": {
+   "en": "Document",
+   "ko": "문서"
+  },
+  "deliverables.kind_experiment": {
+   "en": "Experiment",
+   "ko": "실험"
+  },
+  "deliverables.kind_other": {
+   "en": "Other",
+   "ko": "기타"
+  },
+  "deliverables.kind_research": {
+   "en": "Research",
+   "ko": "조사"
+  },
+  "deliverables.location_artifact_root": {
+   "en": "In the artifact folder",
+   "ko": "산출물 폴더 안"
+  },
+  "deliverables.location_bundle": {
+   "en": "Published experiment bundle",
+   "ko": "발행된 실험 묶음"
+  },
+  "deliverables.location_other": {
+   "en": "Outside this project",
+   "ko": "이 프로젝트 밖"
+  },
+  "deliverables.location_project": {
+   "en": "In this project",
+   "ko": "프로젝트 안"
+  },
+  "deliverables.location_worktree": {
+   "en": "In a worktree",
+   "ko": "작업 트리 안"
+  },
+  "deliverables.made_by": {
+   "en": "Work that made this",
+   "ko": "만든 작업"
+  },
+  "deliverables.material": {
+   "en": "Working material",
+   "ko": "작업 자료"
+  },
+  "deliverables.more": {
+   "en": "Run `hearting run deliverables list --all` for the other {count}.",
+   "ko": "나머지 {count}개는 `hearting run deliverables list --all`로 봅니다."
+  },
+  "deliverables.note_applied_bytes_differ": {
+   "en": "Committed bytes differ from the completion copy",
+   "ko": "커밋에 저장된 바이트가 완료 사본과 다름"
+  },
+  "deliverables.note_chosen_changed": {
+   "en": "Selection changed after completion",
+   "ko": "완료 뒤 고른 시안이 바뀜"
+  },
+  "deliverables.note_chosen_unverified": {
+   "en": "Selection version unverified",
+   "ko": "고른 시안의 판을 확인할 수 없음"
+  },
+  "deliverables.note_copy_missing": {
+   "en": "Completion copy missing",
+   "ko": "완료 사본이 없음"
+  },
+  "deliverables.note_corrected": {
+   "en": "Record corrected later",
+   "ko": "나중에 정정된 기록"
+  },
+  "deliverables.note_deleted": {
+   "en": "Deleted at finish",
+   "ko": "마칠 때 삭제됨"
+  },
+  "deliverables.note_dirty": {
+   "en": "Uncommitted at finish",
+   "ko": "마칠 때 미커밋"
+  },
+  "deliverables.note_in_linked_worktree": {
+   "en": "In a linked worktree",
+   "ko": "연결된 작업 트리 안"
+  },
+  "deliverables.note_location_unverified": {
+   "en": "Location unverified",
+   "ko": "위치 미확인"
+  },
+  "deliverables.note_not_applied_tracked": {
+   "en": "Project file awaiting application",
+   "ko": "프로젝트 파일에 아직 반영되지 않음"
+  },
+  "deliverables.note_object_unavailable": {
+   "en": "Required Git object could not be read locally",
+   "ko": "필요한 Git 객체를 로컬에서 읽을 수 없음"
+  },
+  "deliverables.note_path_unsafe": {
+   "en": "Path could not be verified",
+   "ko": "경로를 확인할 수 없음"
+  },
+  "deliverables.note_published_unverified": {
+   "en": "Published copy unverified",
+   "ko": "발행 사본을 확인할 수 없음"
+  },
+  "deliverables.note_purpose_ambiguous": {
+   "en": "Research purpose unconfirmed",
+   "ko": "조사 목적이 확인되지 않음"
+  },
+  "deliverables.note_refreshed_after_seal": {
+   "en": "Cycle changed after completion",
+   "ko": "마친 뒤 사이클이 갱신됨"
+  },
+  "deliverables.note_source_unreadable": {
+   "en": "Work evidence could not be read",
+   "ko": "작업 근거를 읽을 수 없음"
+  },
+  "deliverables.note_staged_differs": {
+   "en": "Staged version differs from the worktree",
+   "ko": "스테이징된 판이 작업 트리와 다름"
+  },
+  "deliverables.note_target_mismatch": {
+   "en": "Version differs from the declared target",
+   "ko": "선언한 대상의 판과 다름"
+  },
+  "deliverables.note_tracked_written": {
+   "en": "Tracked file was written",
+   "ko": "추적 파일을 씀"
+  },
+  "deliverables.note_unbound_completion": {
+   "en": "Completion evidence unavailable",
+   "ko": "완료 근거를 확인할 수 없음"
+  },
+  "deliverables.note_unbound_revision": {
+   "en": "Finish revision unverified",
+   "ko": "마침 때 기록 판을 확인할 수 없음"
+  },
+  "deliverables.note_version_unbound": {
+   "en": "Version unverified",
+   "ko": "판을 확인할 수 없음"
+  },
+  "deliverables.open_hint": {
+   "en": "Find its location with `hearting open {id}`.",
+   "ko": "`hearting open {id}`로 위치를 확인합니다."
+  },
+  "deliverables.record": {
+   "en": "Record",
+   "ko": "기록"
+  },
+  "deliverables.section_candidates": {
+   "en": "Unconfirmed candidates",
+   "ko": "확인 안 된 후보"
+  },
+  "deliverables.section_current": {
+   "en": "Results in use",
+   "ko": "지금 쓰는 결과물"
+  },
+  "deliverables.section_retired": {
+   "en": "Retired results",
+   "ko": "그만 쓰는 결과물"
+  },
+  "deliverables.state_changed": {
+   "en": "Changed since this version",
+   "ko": "이 판을 기록한 뒤 바뀜"
+  },
+  "deliverables.state_current": {
+   "en": "Current",
+   "ko": "현재"
+  },
+  "deliverables.state_included": {
+   "en": "Included in checkout",
+   "ko": "checkout에 포함됨"
+  },
+  "deliverables.state_missing": {
+   "en": "Missing now",
+   "ko": "현재 없음"
+  },
+  "deliverables.state_not_included": {
+   "en": "Absent from checkout history",
+   "ko": "checkout 이력에 없음"
+  },
+  "deliverables.state_not_observed": {
+   "en": "Current state unverified",
+   "ko": "현재 상태 미확인"
+  },
+  "deliverables.state_pending": {
+   "en": "New version pending",
+   "ko": "새 판 확인 대기"
+  },
+  "deliverables.state_retired": {
+   "en": "Retired",
+   "ko": "그만 씀"
+  },
+  "deliverables.state_undetermined": {
+   "en": "Current version undetermined",
+   "ko": "현재 판 미정"
+  },
+  "deliverables.state_unreadable": {
+   "en": "Unreadable now",
+   "ko": "현재 읽을 수 없음"
+  },
+  "deliverables.title": {
+   "en": "Project results",
+   "ko": "프로젝트 결과물"
+  },
+  "deliverables.version": {
+   "en": "Version {value}",
+   "ko": "판 {value}"
+  },
+  "deliverables.work_more": {
+   "en": "Full work history is available with `hearting run deliverables show {id}`.",
+   "ko": "전체 작업 이력은 `hearting run deliverables show {id}`로 봅니다."
+  },
   "delivery_line.answered": {
    "en": "↳ Answered: {answer}",
    "ko": "↳ 질문에 답함: {answer}"
@@ -461,6 +761,10 @@
   "entrance.all_campaigns_line": {
    "en": "All {count} campaigns",
    "ko": "전체 캠페인 {count}개"
+  },
+  "entrance.all_deliverables_line": {
+   "en": "All results and candidates ({count})",
+   "ko": "결과물과 후보 전체 ({count}개)"
   },
   "entrance.all_spec": {
    "en": "All spec topics",
@@ -518,6 +822,34 @@
    "en": "routes {count}",
    "ko": "route {count}개"
   },
+  "entrance.deliverables_building": {
+   "en": "The results list is being built.",
+   "ko": "결과물 목록을 만드는 중입니다."
+  },
+  "entrance.deliverables_candidates": {
+   "en": "{count} candidates are waiting for confirmation.",
+   "ko": "확인하지 않은 후보 {count}개."
+  },
+  "entrance.deliverables_dropped": {
+   "en": "{count} more files written outside were omitted from the list.",
+   "ko": "바깥에 쓴 파일 {count}개는 목록에 올리지 못했습니다."
+  },
+  "entrance.deliverables_empty": {
+   "en": "No results listed yet.",
+   "ko": "목록에 오른 결과물이 아직 없습니다."
+  },
+  "entrance.deliverables_note": {
+   "en": "Find the results you asked for and their versions. Results stay where the project keeps them. This folder holds the records and materials from the work.",
+   "ko": "요청하신 결과물이 있는 곳과 판입니다. 결과물은 프로젝트가 두는 자리에 있고, 이 폴더에는 그것을 만든 작업 자료와 기록이 있습니다."
+  },
+  "entrance.deliverables_partial": {
+   "en": "Results list incomplete. Sources remaining: {count}. Read errors: {errors}.",
+   "ko": "목록을 아직 다 읽지 못했습니다. 남은 원천 {count}개, 읽기 오류 {errors}개."
+  },
+  "entrance.deliverables_pending": {
+   "en": "{count} results have a new version waiting for confirmation.",
+   "ko": "새 판 확인을 기다리는 결과물 {count}개."
+  },
   "entrance.empty": {
    "en": "No documents yet.",
    "ko": "아직 문서가 없습니다."
@@ -565,6 +897,10 @@
   "entrance.section_campaigns": {
    "en": "Campaigns",
    "ko": "캠페인"
+  },
+  "entrance.section_deliverables": {
+   "en": "Results",
+   "ko": "결과물"
   },
   "entrance.section_records": {
    "en": "Records",
@@ -3705,6 +4041,10 @@
   "route.advice.protected-path": {
    "en": "the request names {detail}",
    "ko": "과제에 {detail}"
+  },
+  "route.advice.result-path": {
+   "en": "to replace {detail} with the result, use --replace {detail} or a frame with a code leg",
+   "ko": "결과로 {detail}을 교체하려면 --replace {detail}, 또는 코드 다리를 포함한 방향 잡기"
   },
   "route.campaign.blocked": {
    "en": "Campaign {key} (begin will refuse: {reason})",

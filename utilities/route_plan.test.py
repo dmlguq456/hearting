@@ -49,6 +49,19 @@ def fenced(text):
 
 
 class ExtractionTest(unittest.TestCase):
+    def test_optional_deliverable_purpose_and_approved_paths(self):
+        leg = {**DIRECT, "delivers": "deliverable", "applies": ["assets/logo.svg", "assets/logo.svg", "doc/a.md"]}
+        proposal, _, notes = RP.parse_proposal_with_notes(brief([leg]))
+        self.assertEqual(proposal["legs"][0]["delivers"], "deliverable")
+        self.assertEqual(proposal["legs"][0]["applies"], ["assets/logo.svg", "doc/a.md"])
+        self.assertEqual(notes, [])
+        for paths in (["/absolute"], ["a/../b"], ["a//b"], ["./a"], ["a/"], ["a\x00b"], ["p"] * 21, "a"):
+            with self.subTest(paths=paths):
+                notes = []
+                fields = RP._plan_fields({"delivers": "maybe", "applies": paths}, 0, notes)
+                self.assertEqual(fields, {})
+                self.assertEqual(notes, ["ignored:legs[0].delivers", "ignored:legs[0].applies"])
+
     def test_frame_leg_decision_defaults_guards_and_normalizes_reasons(self):
         decide = RP.frame_leg_decision
         self.assertEqual(decide(None), (2, "default", "기본"))
@@ -1052,6 +1065,24 @@ class SecondLegCommandTest(S.OwnCheckout, PlanFixture):
     # It is a source start: its child process prepares in the frame's own checkout.
     LEGS = [DIRECT, {"capability": "autopilot-code", "shape": "direct", "why": "second"}]
 
+    def test_cli_research_leg_keeps_approved_purpose_over_explicit_argument(self):
+        record = self.record()
+        leg = record["decision"]["proposal"]["legs"][1]
+        leg.update(capability="autopilot-research", mode="market", delivers="reference")
+        record["digest"] = RP.decision_digest(record["decision"])
+        self.decision_path.write_bytes(RP.render(record))
+        command = [sys.executable, str(HERE / "capability-route.py"), "compose", "--shape", "direct",
+                   "--slug", "research-purpose", "--capability", "autopilot-research", "--capability-mode", "market",
+                   "--artifact-root", str(self.root), "--campaign-key", "framed-key", "--spec-read", "fixture",
+                   "--route-plan", f"{self.decision_path}#1", "--delivers", "deliverable"]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_DISPATCH_")}
+        done = subprocess.run(command, cwd=self.root, text=True, capture_output=True, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(done.stdout)
+        route = json.loads(Path(result["route_file"]).read_text())
+        self.assertEqual(route["delivers"], "reference")
+        self.assertIn("approved leg value kept: delivers=reference", done.stderr)
+
     def test_route_plan_cli_without_cwd_uses_the_legs_folder_relative_to_the_original_frame(self):
         record = self.record()
         context = record["decision"]["first_leg_compose"]["context"]
@@ -1087,6 +1118,8 @@ class SecondLegCommandTest(S.OwnCheckout, PlanFixture):
         # Both legs run in the one worktree the first leg prepared from the frame's checkout.
         self.assertEqual(Path(route["cwd"]).parent, (self.primary.parent / "repo-wt").resolve())
         self.assertEqual(second["cwd"], route["cwd"])
+        self.assertEqual(route["repository_paths"]["checkout_top"], route["cwd"])
+        self.assertEqual(route["repository_paths"]["primary_top"], str(self.primary))
         # Every leg of the same decision carries the frozen task and the start's execution scope.
         self.assertEqual(second["work_request"]["text"], route["work_request"]["text"])
         self.assertEqual(route["entry_execution_scope"], "complete")

@@ -372,7 +372,7 @@ def _text(value, *, name, required=False):
 
 
 _LEG_FIELDS = frozenset({"capability", "mode", "field", "shape", "size", "graph", "intensity", "cwd", "why",
-                         "done_when", "verify", "hands_over", "parallel", "extra_stages"})
+                         "done_when", "verify", "hands_over", "parallel", "extra_stages", "delivers", "applies"})
 
 
 def field_vocabulary() -> tuple:
@@ -413,6 +413,20 @@ def _plan_fields(raw, index, notes):
 
     def line(value, limit=MAX_TEXT):
         return value.strip() if isinstance(value, str) and value.strip() and len(value) <= limit else None
+    if "delivers" in raw:
+        if raw["delivers"] in ("deliverable", "reference"):
+            fields["delivers"] = raw["delivers"]
+        else:
+            bad("delivers")
+    if "applies" in raw:
+        paths = raw["applies"]
+        if (isinstance(paths, list) and len(paths) <= 20
+                and all(isinstance(path, str) and "\x00" not in path
+                        and all(part not in ("", ".", "..") for part in path.split("/"))
+                        for path in paths)):
+            fields["applies"] = list(dict.fromkeys(paths))
+        else:
+            bad("applies")
     if "done_when" in raw:
         items, rows = raw["done_when"], []
         if isinstance(items, (str, dict)):

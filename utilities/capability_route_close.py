@@ -1012,6 +1012,12 @@ def route_status(artifact_root, *, diagnostics=None, open_only=False, only=None)
                     next_leg=RP.next_leg_for_route(raw)
                     if next_leg is not None:
                         row["next_leg"]=next_leg
+                if (raw.get("route_plan") is None and closure.get("terminal_gate_proven") is True
+                        and not closure.get("autoclose") and not row["stale_closure"]):
+                    import deliverables
+                    followup = deliverables.apply_followup(raw)
+                    if followup is not None:
+                        row["apply_followup"] = followup
             rows.append(row)
             by_route_id.setdefault(row["route_id"],[]).append(row["route_file"])
     for row in rows:

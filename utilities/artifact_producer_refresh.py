@@ -849,7 +849,10 @@ def _refresh_journal_resume(root: Path, record: Mapping[str, Any], journal: Mapp
         # History lines the refresh could not hand over before it stopped belong to the record.
         record = _with_pending(record, _merge_pending(record.get("history_pending") or [],
                                [entry for entry in carried if isinstance(entry, dict)]))
-    _commit_sealed(root, record, current, new_digest, now=now, previous_digest=previous_digest)
+    previous = artifact_lifecycle.find_manifest_snapshot(root, cycle_id, manifest_digest=previous_digest) if previous_digest else None
+    previous_state = (previous.get("cycle") or {}).get("state") if isinstance(previous, Mapping) else None
+    _commit_sealed(root, record, current, new_digest, now=now, previous_digest=previous_digest,
+                   previous_cycle_state=previous_state, completion_targets=journal.get("completion_targets"))
     return True
 
 
@@ -1269,9 +1272,12 @@ def _refresh_cycle_locked(root: Path, record: Mapping[str, Any], *, now: Optiona
     pending = _merge_pending(record.get("history_pending") or [], lines)
     if _history_deliver_locked(root, pending):
         pending = []
+    previous_state = (document.get("cycle") or {}).get("state")
+    completion_targets = _capture_completion_targets(root, record, refreshed, previous_cycle_state=previous_state)
     _write_journal(root, cycle_id, state="refreshing", manifest_digest=new_digest,
                    previous_manifest_digest=digest, cycle_path=cycle_path,
-                   manifest_revision_id=refreshed["manifest_revision_id"], history_pending=pending)
+                   manifest_revision_id=refreshed["manifest_revision_id"], history_pending=pending,
+                   completion_targets=completion_targets)
     artifact_lifecycle.preserve_manifest_snapshot(root, cycle_id, new_raw)
     # COMMIT POINT: atomic replacement of the current document.
     _write_atomic(manifest_path, new_raw)
@@ -1279,7 +1285,8 @@ def _refresh_cycle_locked(root: Path, record: Mapping[str, Any], *, now: Optiona
         raise artifact_admission.AdmissionRecoveryRequired("simulated crash after manifest refresh")
     try:
         _commit_sealed(root, _with_pending(record, pending), refreshed, new_digest, now=now, index=index,
-                       previous_digest=digest, excluded_roots=prescan.excluded_roots if prescan else ())
+                       previous_digest=digest, excluded_roots=prescan.excluded_roots if prescan else (),
+                       previous_cycle_state=previous_state, completion_targets=completion_targets)
     except BaseException as exc:
         raise artifact_admission.AdmissionRecoveryRequired(
             f"cycle {cycle_id} manifest refreshed but post-publish update failed; run recover") from exc
@@ -1885,9 +1892,11 @@ def _publish_refresh(root: Path, cycle_id: str, manifest_path: Path, raw: bytes,
             if not _history_deliver_locked(root, pending):
                 return "history-unavailable"  # history first, manifest second: the same change is found again
             pending = []
+        completion_targets = _capture_completion_targets(root, record, refreshed, previous_cycle_state=previous_state)
         _write_journal(root, cycle_id, state="refreshing", manifest_digest=new_digest,
                        previous_manifest_digest=digest, cycle_path=cycle_path,
-                       manifest_revision_id=refreshed["manifest_revision_id"], history_pending=pending)
+                       manifest_revision_id=refreshed["manifest_revision_id"], history_pending=pending,
+                       completion_targets=completion_targets)
         artifact_lifecycle.preserve_manifest_snapshot(root, cycle_id, new_raw)
         # COMMIT POINT: atomic replacement of the current document.
         _write_atomic(manifest_path, new_raw)
@@ -1895,7 +1904,8 @@ def _publish_refresh(root: Path, cycle_id: str, manifest_path: Path, raw: bytes,
             raise artifact_admission.AdmissionRecoveryRequired("simulated crash after manifest refresh")
         try:
             _commit_sealed(root, _with_pending(record, pending), refreshed, new_digest, now=now,
-                           index=index, previous_digest=digest, excluded_roots=scan.excluded_roots)
+                           index=index, previous_digest=digest, excluded_roots=scan.excluded_roots,
+                           previous_cycle_state=previous_state, completion_targets=completion_targets)
         except BaseException as exc:
             raise artifact_admission.AdmissionRecoveryRequired(
                 f"cycle {cycle_id} manifest refreshed but post-publish update failed; run recover") from exc
@@ -1991,11 +2001,22 @@ def refresh_sweep(
     return out
 
 
+def _capture_completion_targets(root, record, document, *, previous_cycle_state=None):
+    if ((document.get("cycle") or {}).get("state") != "completed" or record.get("completion")
+            or (record.get("state") == "sealed" and previous_cycle_state in (None, "completed"))):
+        return None
+    try:
+        import deliverables
+        return deliverables.target_membership(root, record, document)
+    except Exception:  # best effort: target evidence never blocks publication
+        return {"targets": [], "publication": None, "truncated": False}
+
+
 def _commit_sealed(
     root: Path, record: Mapping[str, Any], document: Mapping[str, Any], digest: str, *, now: Optional[float],
     index: Optional[artifact_index.IndexDocument] = None, previous_digest: Optional[str] = None,
     excluded_count: Optional[int] = None, excluded_roots: Sequence[str] = (),
-    prepared=None,
+    prepared=None, previous_cycle_state=None, completion_targets=None,
 ) -> None:
     """Apply a published manifest to the index and the cycle record.
 
@@ -2030,6 +2051,20 @@ def _commit_sealed(
         sealed["sealed_on"] = _rfc3339(now)
     sealed["manifest_digest"] = digest
     sealed["cycle_state"] = document["cycle"]["state"]
+    if (sealed["cycle_state"] == "completed" and "completion" not in sealed
+            and (not already_closed or (previous_cycle_state is not None and previous_cycle_state != "completed"))):
+        times = [event.get("recorded_at") for event in document.get("events", [])
+                 if isinstance(event, Mapping) and event.get("event_type") == "cycle.completed"
+                 and isinstance(event.get("recorded_at"), str)]
+        if times:
+            details = completion_targets if isinstance(completion_targets, Mapping) else {}
+            sealed["completion"] = {"revision_id": document["manifest_revision_id"],
+                                    "manifest_digest": digest, "at": min(times),
+                                    "targets": details.get("targets", []),
+                                    "publication": details.get("publication"),
+                                    "truncated": details.get("truncated", False)}
+            if details.get("candidate_ids"):
+                sealed["completion"]["candidate_ids"] = details["candidate_ids"]
     excluded_roots = tuple(excluded_roots or record.get("excluded_roots") or ())
     sealed["excluded_roots"] = sorted(set(excluded_roots))
     if not already_closed:

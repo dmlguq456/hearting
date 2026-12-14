@@ -5029,6 +5029,23 @@ class NextLegReceiptTest(unittest.TestCase):
     OLD_CHILD_KEYS = frozenset({"attempt_id", "status", "readiness", "reason", "required_action", "harness",
                                 "delivery_classification"})
 
+    def test_apply_followup_is_informational_and_does_not_change_receipt_identity(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        jobs = Path(tmp.name) / "jobs.log"
+        jobs.write_text(row("done", "owner", "parent", "task", process_metadata={
+            "dispatch_depth": "1", "worker_type": "owner", "workflow_completion": "runtime-v1"}))
+        followup = {"targets": [{"path": "logo.svg"}], "unrequested": ["icon.svg"],
+                    "display": "command --apply logo.svg"}
+        receipt = {"children": [{"attempt_id": "owner", "required_action": "advance-completed", "apply_followup": followup}]}
+        text = JOIN.completion_followup_text(receipt, jobs=str(jobs))
+        self.assertIn("command --apply logo.svg", text)
+        self.assertIn("icon.svg", text)
+        self.assertIn("Nothing starts it from receipt alone", text)
+        self.assertNotIn("--apply icon.svg", text)
+        plain = self._receipt()
+        with_info = self._receipt(apply_followup=followup)
+        self.assertEqual(JOIN.canonical_receipt_digest(plain), JOIN.canonical_receipt_digest(with_info))
+
     def _receipt(self, **child_extra):
         child = {"attempt_id": "att-0000000000000000000000000000bbbb", "status": "done", "readiness": "ready",
                  "reason": "registry-closed", "required_action": "advance-completed", "harness": "claude",

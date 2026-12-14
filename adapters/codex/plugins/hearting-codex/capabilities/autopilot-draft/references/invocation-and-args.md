@@ -171,6 +171,10 @@ Use the already named project materials and existing analysis records. Normalize
 
 The first draft and every revision of the deliverable stay at the project target. This tree holds records; it does not contain a second canonical document.
 
+`target.json` names the declared `path` (without empty, `.` or `..` components),
+optional cycle copy `from`, `applied` status, finished `version.sha256`, and
+prior `prior.sha256` where available. Digests are lowercase hex without a prefix.
+
 ```text
 <artifact-root>/documents/{YYYY-MM-DD}_{short-name}/
 ├─ pipeline_summary.md

@@ -902,7 +902,8 @@
         "worker_kind": "capability-owner",
         "write_scope": [
           "designs/**",
-          "spec/design/**"
+          "spec/design/**",
+          "render-output"
         ],
         "owner_dispatch_depth": 1,
         "max_dispatch_depth": 1,
@@ -1138,7 +1139,8 @@
             ],
             "write_scope": [
               "designs/05_handoff/**",
-              "spec/design/05_handoff/**"
+              "spec/design/05_handoff/**",
+              "render-output"
             ],
             "resource_class": "normal",
             "completion_gate": "design-handoff",
@@ -2772,7 +2774,8 @@
         "topology": "one-shot-owner",
         "worker_kind": "capability-owner",
         "write_scope": [
-          "research/<topic>/**"
+          "research/<topic>/**",
+          "render-output"
         ],
         "owner_dispatch_depth": 1,
         "max_dispatch_depth": 1,
@@ -2864,7 +2867,8 @@
               "research-artifact"
             ],
             "write_scope": [
-              "report/**"
+              "report/**",
+              "render-output"
             ],
             "resource_class": "normal",
             "completion_gate": "research-report",

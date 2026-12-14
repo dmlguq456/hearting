@@ -689,6 +689,7 @@ def project_parent_close(root, record, *, jobs=None) -> None:
             child = dict(child, status="done", readiness="ready", reason="cancelled-by-parent",
                          required_action="advance-completed", delivery_classification="cancelled")
             child.pop("next_leg", None)
+            child.pop("apply_followup", None)
         children.append(child)
     if projected:
         record["receipt"] = dict(receipt, children=children,

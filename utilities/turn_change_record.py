@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -776,6 +777,31 @@ def outside_writes(facts, top: Path, root: str, base: str, env):
     return paths, unnamed
 
 
+def _capture_written_versions(paths):
+    """Capture only immediate Stop observations; delayed ends do not call this."""
+    import artifact_journal
+    from deliverables import _read_regular
+    versions, eligible = {}, {}
+    for raw in paths:
+        path = Path(raw)
+        try:
+            artifact_journal.safe_path(Path("/"), path, missing=False)
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                eligible[raw] = "other"
+                continue
+            eligible[raw] = "regular"
+            try:
+                versions[raw] = hashlib.sha256(_read_regular(path, limit=1024 * 1024)).hexdigest()
+            except (OSError, ValueError, artifact_journal.JournalError):
+                pass
+        except FileNotFoundError:
+            eligible[raw] = "missing"
+        except (OSError, ValueError, artifact_journal.JournalError):
+            eligible[raw] = "symlink"
+    return versions, eligible
+
+
 def observation_section(harness, sid, before, payload=None, until=None, facts=None):
     facts = native_facts(harness, sid, before, payload, until) if facts is None else facts
     lines = ["### Observed checks and final reply", "",
@@ -1504,14 +1530,18 @@ def turn_end(harness: str, sid: str, cwd: str, env, *, now=None, recorder=None, 
             overlap = concurrent_sessions(env, harness, sid, top, began, now)
             pending = state.setdefault("pending", [])
             observations = observation_section(harness, sid, before, payload, until, facts=facts)
+            sampled_written = _sample_paths(written)
             item = {
                 "id": f"{began:.6f}", "root": root, "top": top, "began": began,
                 "at": before.get("turn_started_iso"), "ended": now,
                 **meta, "source": _sample_paths(source), "commits": commits, "observations": observations,
                 "fresh": _sample_paths(p for p in source if p not in (before.get("entries") or {})),
-                "written": _sample_paths(written), "written_unnamed": unnamed,
+                "written": sampled_written, "written_unnamed": unnamed,
+                "written_truncated": len(written) - len(sampled_written),
                 "section": _bounded(observations + "\n" + turn_section(harness, sid, top_path, source, commits,
                     before, after, began, now, overlap, env, meta, written, unnamed))}
+            if mode == "record" and before is state and _record_wait is None and not before.get("deferred_end"):
+                item["written_versions"], item["written_eligible"] = _capture_written_versions(sampled_written)
             if mode == "route-held":
                 item["supplement"] = True
             pending.append(item)

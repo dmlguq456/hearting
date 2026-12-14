@@ -1,0 +1,1365 @@
+#!/usr/bin/env python3
+"""Bound evidence helpers, using synthetic paths and data only."""
+import os
+import sys
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+import hashlib
+import json
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import io
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import artifact_journal
+import artifact_lifecycle
+import artifact_manifest
+import deliverables as d
+import route_identity
+
+
+class BoundEvidenceTest(unittest.TestCase):
+    def test_digest_and_folder_digest_are_deterministic(self):
+        a, b = "a" * 64, "b" * 64
+        self.assertEqual(d.hex_sha256("sha256:" + a), a)
+        self.assertIsNone(d.hex_sha256("A" * 64))
+        expected = hashlib.sha256(("a\0" + a + "\nb\0" + b + "\n").encode()).hexdigest()
+        self.assertEqual(d.folder_digest([("b", b), ("a", "sha256:" + a)]), expected)
+        with self.assertRaises(ValueError):
+            d.folder_digest([("../a", a)])
+        with self.assertRaises(ValueError):
+            d.folder_digest([("a", a), ("a", b)])
+
+    def test_declared_components_and_symlinks_are_rejected_before_use(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "docs/a.md").write_text("text")
+            (root / "alias").symlink_to(root / "docs")
+            self.assertEqual(d.declared_path("docs/a.md", root), root / "docs/a.md")
+            for name in ("./docs/a.md", "docs//a.md", "docs/../docs/a.md", "docs/a.md/"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    d.declared_path(name, root)
+            with self.assertRaises(artifact_journal.JournalError):
+                d.declared_path("alias/a.md", root)
+            with self.assertRaises(FileNotFoundError):
+                d.declared_path("docs/missing", root)
+
+    def test_observation_does_not_change_the_recorded_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "doc.md"
+            target.write_bytes(b"original")
+            digest = hashlib.sha256(b"original").hexdigest()
+            entry = {"path": str(target), "unit": "file", "version": {"kind": "sha256", "sha256": digest}}
+            self.assertEqual(d.observe(entry), "current")
+            target.write_bytes(b"later")
+            self.assertEqual(d.observe(entry), "changed-after-record")
+            self.assertEqual(entry["version"]["sha256"], digest)
+            target.unlink()
+            self.assertEqual(d.observe(entry), "missing")
+            target.symlink_to(root / "elsewhere")
+            self.assertEqual(d.observe(entry), "unreadable")
+
+    def test_missing_lookup_key_requests_repair_and_outside_open_only_returns_path(self):
+        import artifact_entrance
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / ".agent_reports"
+            root.mkdir()
+            outside = base / "other/result.md"
+            outside.parent.mkdir()
+            outside.write_bytes(b"result")
+            identifier, group_id = "art_" + "a" * 32, "b" * 32
+            key = "id:" + identifier
+            group = root / ".runtime/deliverables/groups" / group_id
+            group.mkdir(parents=True)
+            digest = hashlib.sha256(b"result").hexdigest()
+            summary = {"keys": [key], "items": [{"id": identifier, "path": str(outside), "unit": "file",
+                       "version": {"kind": "sha256", "sha256": digest}}]}
+            (group / "summary.json").write_text(json.dumps(summary))
+            with mock.patch.object(artifact_entrance, "request_refresh") as wake:
+                result = d.open_target(root, identifier)
+            self.assertEqual((result["ok"], result["path"], result["state"]), (True, str(outside), "current"))
+            self.assertEqual(result["location_class"], "project")
+            wake.assert_called_once()
+            key_digest = hashlib.sha256(key.encode()).hexdigest()
+            self.assertFalse((root / ".runtime/deliverables/keys" / key_digest[:2] / (key_digest + ".json")).exists())
+            self.assertTrue((root / ".runtime/deliverables/repair" / (key_digest + ".json")).is_file())
+
+    def test_purpose_is_taken_only_from_sealed_route(self):
+        self.assertEqual(d.research_purpose({"delivers": "deliverable"}), "deliverable")
+        self.assertEqual(d.research_purpose({"delivers": "reference"}), "reference")
+        self.assertEqual(d.research_purpose({"parent_cycle_id": "example"}), "candidate")
+
+    def test_research_purpose_is_sealed_from_approved_leg_or_parent_once(self):
+        research = {"capability": "autopilot-research"}
+        design = {"capability": "autopilot-design"}
+        self.assertEqual(d.derive_research_delivers("/unused", {}, {"leg": research, "legs": [research]}), "deliverable")
+        self.assertIsNone(d.derive_research_delivers("/unused", {}, {"leg": research, "legs": [research, design]}))
+        self.assertEqual(d.derive_research_delivers("/unused", {"delivers": "deliverable"},
+                         {"leg": {**research, "delivers": "reference"}, "legs": [research, design]}), "reference")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = {**research, "delivers": "reference"}
+            parent["route_hash"] = route_identity.route_hash(parent)
+            parent["route_id"] = route_identity.route_id_from_hash(parent["route_hash"])
+            path = root / "route.json"
+            path.write_text(json.dumps(parent))
+            record = {"route_file": str(path), "route_id": parent["route_id"]}
+            with mock.patch.object(d.artifact_producer_store, "read_cycle_record", return_value=record):
+                self.assertEqual(d.derive_research_delivers(root, {"parent_cycle_id": "cyc"}, None), "reference")
+                path.unlink()
+                self.assertIsNone(d.derive_research_delivers(root, {"parent_cycle_id": "cyc"}, None))
+
+    def test_git_object_reader_ignores_replace_refs_and_rejects_other_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            def blob(data):
+                return subprocess.run(["git", "-C", str(root), "hash-object", "-w", "--stdin"],
+                                      input=data, stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+            original, replacement = blob(b"original"), blob(b"replacement")
+            subprocess.run(["git", "-C", str(root), "replace", original, replacement], check=True)
+            result = d._git_read(root / ".git", ["cat-file", "blob", original], timeout=2)
+            self.assertEqual((result.returncode, result.stdout), (0, b"original"))
+            with self.assertRaises(ValueError):
+                d._git_read(root / ".git", ["status"], timeout=2)
+
+    def test_partial_clone_object_read_leaves_pack_store_unchanged(self):
+        with tempfile.TemporaryDirectory(prefix="missing-git-object-") as tmp:
+            base = Path(tmp)
+            origin = base / "origin"
+            clone = base / "partial"
+            subprocess.run(["git", "init", "-q", str(origin)], check=True)
+
+            def git(cwd, *args, data=None):
+                return subprocess.run(["git", "-C", str(cwd), *args], input=data, capture_output=True, check=True).stdout.strip()
+
+            payload = b"approved design bytes\n"
+            (origin / "logo.svg").write_bytes(payload)
+            git(origin, "config", "uploadpack.allowFilter", "true")
+            git(origin, "add", "logo.svg")
+            git(origin, "-c", "user.name=Fixture", "-c", "user.email=f@example.test", "commit", "-qm", "initial")
+            git(base, "clone", "--no-checkout", "--filter=blob:none", origin.as_uri(), str(clone))
+            common = clone / ".git"
+            commit = git(clone, "rev-parse", "HEAD").decode()
+            packs = sorted(path.name for path in (common / "objects/pack").iterdir())
+            self.assertTrue(any(name.endswith(".promisor") for name in packs))
+            self.assertIsNone(d._blob_at(common, commit, "logo.svg")["sha256"])
+            self.assertEqual(packs, sorted(path.name for path in (common / "objects/pack").iterdir()))
+            git(clone, "hash-object", "-w", "--stdin", data=payload)
+            self.assertEqual(d._blob_at(common, commit, "logo.svg")["sha256"], hashlib.sha256(payload).hexdigest())
+            self.assertEqual(packs, sorted(path.name for path in (common / "objects/pack").iterdir()))
+
+    def test_only_exact_completed_manifest_proves_a_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cycle, revision = "cyc_" + "a" * 32, "mrev_" + "b" * 32
+            document = {"manifest_revision_id": revision, "cycle": {"cycle_id": cycle, "state": "completed"}}
+            record = {"cycle_id": cycle, "completion": {"revision_id": revision,
+                      "manifest_digest": artifact_manifest.manifest_digest(document), "at": "2026-12-14T00:00:00Z"}}
+            path = artifact_lifecycle.manifest_snapshot_path(root, cycle, revision)
+            self.assertEqual(d.completion_snapshot(root, record), (None, "completion-copy-missing"))
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(document))
+            self.assertEqual(d.completion_snapshot(root, record), (document, None))
+            self.assertEqual(d.completion_time(root, record), "2026-12-14T00:00:00Z")
+            path.write_text(json.dumps({**document, "extra": "changed"}))
+            self.assertEqual(d.completion_snapshot(root, record), (None, "refreshed-after-seal"))
+            self.assertEqual(d.completion_snapshot(root, {"cycle_id": cycle}), (None, "unbound-completion"))
+
+    def test_apply_check_is_read_only_and_rejects_tampering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "copy").mkdir()
+            copy = root / "copy/logo.svg"
+            copy.write_bytes(b"logo")
+            route = {"artifact_root": str(root), "applies": [{"path": "assets/logo.svg", "copy": "copy/logo.svg",
+                     "sha256": hashlib.sha256(b"logo").hexdigest()}]}
+            route["route_hash"] = route_identity.route_hash(route)
+            self.assertTrue(d.apply_check(route)["ok"])
+            route_path = root / "route.json"
+            route_path.write_text(json.dumps(route))
+            cmd = [sys.executable, str(Path(d.__file__)), "apply-check", "--route", str(route_path), "--json"]
+            result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(json.loads(result.stdout)["ok"])
+            localized = subprocess.run(cmd[:-1], text=True, capture_output=True, check=False,
+                                       env={**os.environ, "FLEET_NOW_LANG": "Korean"})
+            self.assertEqual(localized.returncode, 0, localized.stderr)
+            self.assertIn("일치", localized.stdout)
+            copy.write_bytes(b"changed")
+            self.assertFalse(d.apply_check(route)["ok"])
+            result = subprocess.run(cmd, text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(copy.read_bytes(), b"changed")
+            route["applies"][0]["sha256"] = hashlib.sha256(b"changed").hexdigest()
+            self.assertEqual(d.apply_check(route)["reason"], "route-changed")
+
+    def test_apply_resolution_uses_only_parent_completed_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, project = base / "root", base / "project"
+            root.mkdir(); (project / "assets").mkdir(parents=True)
+            (project / "assets/logo.svg").write_bytes(b"old")
+            cycle_id, revision = "cyc_" + "a" * 32, "mrev_" + "b" * 32
+            copy = "artifacts/designs/05_handoff/logo.svg"
+            digest = hashlib.sha256(b"new logo").hexdigest()
+            doc = {"manifest_revision_id": revision, "cycle": {"cycle_id": cycle_id, "state": "completed"},
+                   "artifact_revisions": [{"locator": {"path": copy}, "content_digest": "sha256:" + digest}]}
+            snapshot = artifact_lifecycle.manifest_snapshot_path(root, cycle_id, revision)
+            snapshot.parent.mkdir(parents=True)
+            snapshot.write_text(json.dumps(doc))
+            parent = {"cwd": str(project), "capability": "autopilot-design"}
+            parent["route_hash"] = route_identity.route_hash(parent)
+            parent["route_id"] = route_identity.route_id_from_hash(parent["route_hash"])
+            route_path = root / "route.json"
+            route_path.write_text(json.dumps(parent))
+            cycle_dir = root / "cycle"
+            record = {"state": "sealed", "cycle_state": "completed", "cycle_id": cycle_id, "campaign_id": "camp",
+                      "route_id": parent["route_id"], "route_file": str(route_path),
+                      "completion": {"revision_id": revision, "manifest_digest": artifact_manifest.manifest_digest(doc),
+                                     "targets": [{"path": str(project / "assets/logo.svg"),
+                                                  "from": "designs/05_handoff/logo.svg", "applied": False}]}}
+            with mock.patch.object(d.artifact_producer_store, "read_cycle_record", return_value=record), \
+                 mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle_dir):
+                rows, missing = d.resolve_applies(root, cycle_id, ["assets/logo.svg"], cwd=project)
+                self.assertEqual(missing, [])
+                self.assertEqual(rows[0]["copy"], "cycle/" + copy)
+                self.assertEqual(rows[0]["sha256"], digest)
+                record["completion"]["truncated"] = True
+                self.assertEqual(d.resolve_applies(root, cycle_id, ["assets/logo.svg"], cwd=project),
+                                 ([], ["assets/logo.svg"]))
+
+    def test_chosen_compares_current_bytes_to_finished_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cycle = root / "cycle"
+            target = cycle / "artifacts/designs/03_components/option.html"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"selected")
+            cycle_id, revision = "cyc_" + "a" * 32, "mrev_" + "b" * 32
+            digest = hashlib.sha256(b"selected").hexdigest()
+            doc = {"manifest_revision_id": revision, "cycle": {"cycle_id": cycle_id, "state": "completed"},
+                   "artifact_revisions": [{"locator": {"path": target.relative_to(cycle).as_posix()},
+                                           "content_digest": "sha256:" + digest}]}
+            snap = artifact_lifecycle.manifest_snapshot_path(root, cycle_id, revision)
+            snap.parent.mkdir(parents=True)
+            snap.write_text(json.dumps(doc))
+            record = {"cycle_id": cycle_id, "campaign_id": "camp", "completion": {
+                "revision_id": revision, "manifest_digest": artifact_manifest.manifest_digest(doc)}}
+            with mock.patch.object(d.artifact_producer_store, "read_cycle_record", return_value=record), \
+                 mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle):
+                row = d.read_chosen(root, [str(target)], cwd=root, parent_cycle_id=cycle_id)[0]
+                self.assertEqual((row["match"], row["completed_sha256"]), ("completed-copy", digest))
+                self.assertEqual(row["unit"], "file")
+                fact = d.chosen_results(root, {"route_id": "rt-selected", "chosen": [row]})[0]
+                self.assertEqual(fact["finished_at"], row["at"])
+                self.assertEqual(fact["target_source"], f"cycle:{cycle_id}:design:{row['rel']}")
+                target.write_bytes(b"later")
+                row = d.read_chosen(root, [str(target)], cwd=root, parent_cycle_id=cycle_id)[0]
+                self.assertEqual(row["match"], "changed-after-completion")
+                self.assertEqual(row["completed_sha256"], digest)
+
+    def test_target_probe_binds_repository_and_bytes_and_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, plain = root / "repo", root / "plain"
+            repo.mkdir(); plain.mkdir()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "docs").mkdir()
+            (repo / "docs/a.md").write_bytes(b"a")
+            row = d._probe_target("docs/a.md", repo, deadline=time.monotonic() + 2)
+            self.assertEqual(row["repo_path"], "docs/a.md")
+            self.assertEqual(row["repository"], str((repo / ".git").resolve()))
+            self.assertEqual(row["checkout_top"], str(repo))
+            self.assertEqual(row["completed_sha256"], hashlib.sha256(b"a").hexdigest())
+            plain_file = plain / "a.md"
+            plain_file.write_bytes(b"b")
+            self.assertIsNone(d._probe_target("a.md", plain, deadline=time.monotonic() + 2)["repository"])
+            (repo / "alias").symlink_to(repo / "docs")
+            self.assertIsNone(d._probe_target("alias/a.md", repo, deadline=time.monotonic() + 2))
+            nested = repo / "nested"
+            nested.mkdir()
+            subprocess.run(["git", "init", "-q", str(nested)], check=True)
+            (nested / "guide.md").write_bytes(b"nested")
+            nested_row = d._probe_target(str(nested / "guide.md"), repo, deadline=time.monotonic() + 2)
+            self.assertEqual(nested_row["repository"], str((nested / ".git").resolve()))
+            (nested / ".git/config").write_text("invalid git configuration\n")
+            broken = d._probe_target(str(nested / "guide.md"), repo, deadline=time.monotonic() + 2)
+            self.assertEqual(broken["membership"], "error")
+            self.assertNotIn("repository", broken)
+
+    def test_target_membership_uses_only_manifest_bound_declarations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "artifacts-root"
+            root.mkdir()
+            project = Path(tmp) / "project"
+            project.mkdir()
+            (project / "guide.md").write_bytes(b"finished")
+            cycle = root / "cycle"
+            output = cycle / "artifacts/draft"
+            output.mkdir(parents=True)
+            declaration = {"path": "guide.md", "version": {"sha256": hashlib.sha256(b"finished").hexdigest()}}
+            data = json.dumps(declaration).encode()
+            (output / "target.json").write_bytes(data)
+            route = {"cwd": str(project), "capability": "autopilot-draft"}
+            route["route_hash"] = route_identity.route_hash(route)
+            route["route_id"] = route_identity.route_id_from_hash(route["route_hash"])
+            route_path = root / "route.json"
+            route_path.write_text(json.dumps(route))
+            record = {"route_file": str(route_path), "route_id": route["route_id"], "campaign_id": "camp", "cycle_id": "cyc"}
+            doc = {"artifact_revisions": [{"locator": {"path": "artifacts/draft/target.json"},
+                   "byte_size": len(data), "content_digest": "sha256:" + hashlib.sha256(data).hexdigest()}]}
+            with mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle):
+                result = d.target_membership(root, record, doc)
+                self.assertEqual(len(result["targets"]), 1)
+                self.assertEqual(result["targets"][0]["completed_sha256"], hashlib.sha256(b"finished").hexdigest())
+                self.assertIsNone(result["targets"][0]["repository"])
+                (output / "target.json").write_text('{"path": "another.md"}')
+                self.assertEqual(d.target_membership(root, record, doc)["targets"], [])
+
+    def test_refine_receipt_uses_exact_preserved_preimage_without_scanning_other_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, project = Path(tmp) / "root", Path(tmp) / "project"
+            root.mkdir(); project.mkdir()
+            target = project / "doc.md"
+            target.write_bytes(b"after")
+            route = {"cwd": str(project), "capability": "autopilot-refine"}
+            route["route_hash"] = route_identity.route_hash(route)
+            route["route_id"] = route_identity.route_id_from_hash(route["route_hash"])
+            route_file = root / "route.json"
+            route_file.write_text(json.dumps(route))
+            cycle = root / "cycle"
+            version = cycle / "artifacts/_internal/versions/v1"
+            version.mkdir(parents=True)
+            (version / "doc.md").write_bytes(b"before")
+            receipt = {"route_id": route["route_id"], "route_hash": route["route_hash"],
+                       "targets": {"doc.md": {"path": str(target), "preimage_sha256": hashlib.sha256(b"before").hexdigest()}}}
+            (version / ".snapshot-receipt.json").write_text(json.dumps(receipt))
+            record = {"route_file": str(route_file), "route_id": route["route_id"], "campaign_id": "camp", "cycle_id": "cyc"}
+            with mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle):
+                rows = d.target_membership(root, record, {"artifact_revisions": []})["targets"]
+                self.assertEqual(rows[0]["preimage_sha256"], hashlib.sha256(b"before").hexdigest())
+                (version / "doc.md").write_bytes(b"tampered")
+                self.assertEqual(d.target_membership(root, record, {"artifact_revisions": []})["targets"], [])
+
+    def test_sealing_keeps_unsafe_document_declaration_without_promoting_a_git_path(self):
+        with tempfile.TemporaryDirectory(prefix="unsafe-declaration-") as temporary:
+            base = Path(temporary)
+            root, project, cycle = [base / part for part in ("artifacts", "project", "cycle")]
+            root.mkdir()
+            (project / "docs").mkdir(parents=True)
+            (project / "docs/guide.md").write_text("another document")
+            (project / "alias").symlink_to(project / "docs", target_is_directory=True)
+            route = {"cwd": str(project), "capability": "autopilot-draft",
+                     "source_repository": {"git_common_dir": {"path": str(project / ".git")}}}
+            route["route_hash"] = route_identity.route_hash(route)
+            route["route_id"] = route_identity.route_id_from_hash(route["route_hash"])
+            route_file = root / "route.json"
+            d._write_projection(route_file, route)
+            relative = "artifacts/final/target.json"
+            declaration = cycle / relative
+            declaration.parent.mkdir(parents=True)
+            original = hashlib.sha256(b"recorded writer bytes").hexdigest()
+            declaration.write_text(json.dumps([
+                {"path": "alias/guide.md", "version": {"sha256": original}},
+                {"path": "alias/../guide.md"},
+            ]))
+            payload = declaration.read_bytes()
+            document = {"artifact_revisions": [{"locator": {"path": relative}, "byte_size": len(payload),
+                         "content_digest": "sha256:" + hashlib.sha256(payload).hexdigest()}]}
+            record = {"route_file": str(route_file), "route_id": route["route_id"],
+                      "campaign_id": "camp_" + "e" * 32, "cycle_id": "cyc_" + "f" * 32}
+            with mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle):
+                record["completion"] = d.target_membership(root, record, document)
+            with mock.patch.object(d, "_git_read", side_effect=AssertionError("guessed target Git path")):
+                first, second = [d.staged_target_change(record, route, {}, row, git=True)
+                                 for row in record["completion"]["targets"]]
+            self.assertEqual((first["role"], first["path"], first["version"]["sha256"]),
+                             ("candidate", str(project / "alias/guide.md"), original))
+            self.assertEqual((second["role"], second["path"], second["note"]),
+                             ("candidate", str(project) + "/alias/../guide.md", "path-unsafe"))
+            self.assertEqual(d.observe(first), "unreadable")
+            self.assertEqual(d.observe(second), "unreadable")
+
+    def test_git_document_seal_allocates_bounded_opaque_candidate_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, project = Path(tmp) / "root", Path(tmp) / "project"
+            root.mkdir(); project.mkdir()
+            route = {"cwd": str(project), "capability": "autopilot-draft",
+                     "source_repository": {"git_common_dir": {"path": str(project / ".git")}},
+                     "nodes": [{"write_scope": ["target-artifact"]}]}
+            route["route_hash"] = route_identity.route_hash(route)
+            route["route_id"] = route_identity.route_id_from_hash(route["route_hash"])
+            path = root / "route.json"
+            path.write_text(json.dumps(route))
+            record = {"route_file": str(path), "route_id": route["route_id"], "campaign_id": "camp", "cycle_id": "cyc"}
+            with mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=root / "cycle"):
+                ids = d.target_membership(root, record, {"artifact_revisions": []})["candidate_ids"]
+            self.assertEqual(len(ids), d.CANDIDATES_PER_TURN)
+            self.assertEqual(len(set(ids)), len(ids))
+            self.assertTrue(all(d.artifact_identity.is_well_formed(value, "artifact") for value in ids))
+
+    def test_target_repository_path_requires_the_exact_bound_checkout(self):
+        route = {"source_repository": {"git_common_dir": {"path": "/repo/.git"}},
+                 "repository_paths": {"checkout_top": "/repo/worktree"}}
+        target = {"path": "/repo/worktree/docs/a.md", "repository": "/repo/.git",
+                  "checkout_top": "/repo/worktree", "repo_path": "docs/a.md"}
+        record = {"completion": {"targets": [target]}}
+        self.assertEqual(d.target_repo_path(route, record, target["path"]), "docs/a.md")
+        target["checkout_top"] = "/repo/other-worktree"
+        self.assertIsNone(d.target_repo_path(route, record, target["path"]))
+        target["checkout_top"] = "/repo/worktree"
+        record["completion"]["truncated"] = True
+        self.assertIsNone(d.target_repo_path(route, record, target["path"]))
+
+    def test_start_inventory_keeps_the_first_untracked_file_hash(self):
+        for git in (False, True):
+            with self.subTest(git=git), tempfile.TemporaryDirectory() as tmp:
+                project = Path(tmp) / "project"
+                project.mkdir()
+                root = project / ".agent_reports"
+                root.mkdir()
+                route = {"route_id": "rt-" + "a" * 16, "artifact_root": str(root), "cwd": str(project)}
+                if git:
+                    subprocess.run(["git", "init", "-q", str(project)], check=True)
+                    route["source_repository"] = {"git_common_dir": {"path": str(project / ".git")}}
+                    route["repository_paths"] = {"checkout_top": str(project)}
+                original = project / "guide.md"
+                original.write_bytes(b"start")
+                self.assertTrue(d.capture_start_files(route))
+                snapshot = root / ".runtime/inline-finish/v1" / route["route_id"] / "start-files.json"
+                before = json.loads(snapshot.read_text())
+                row = next(row for row in before["files"] if row["path"] == "guide.md")
+                self.assertEqual(row["sha256"], hashlib.sha256(b"start").hexdigest())
+                original.write_bytes(b"after")
+                self.assertFalse(d.capture_start_files(route))
+                self.assertEqual(json.loads(snapshot.read_text()), before)
+
+    def test_direct_document_finish_records_real_worktree_bytes_and_start_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            project.mkdir()
+            root = project / ".agent_reports"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            (project / "docs").mkdir()
+            doc = project / "docs/guide.md"
+            doc.write_bytes(b"A")
+            subprocess.run(["git", "-C", str(project), "add", "docs/guide.md"], check=True)
+            subprocess.run(["git", "-C", str(project), "-c", "user.name=Fixture", "-c", "user.email=f@example.test",
+                            "commit", "-qm", "initial"], check=True)
+            head = subprocess.check_output(["git", "-C", str(project), "rev-parse", "HEAD"]).decode().strip()
+            old = project / "old.txt"
+            old.write_bytes(b"old")
+            route = {"route_id": "rt-" + "a" * 16, "artifact_root": str(root), "cwd": str(project),
+                     "source_commit": head, "source_repository": {"git_common_dir": {"path": str(project / ".git")}},
+                     "repository_paths": {"checkout_top": str(project), "primary_top": str(project)}}
+            self.assertTrue(d.capture_start_files(route))
+            old.write_bytes(b"old edited")
+            (project / "new.txt").write_bytes(b"new")
+            doc.write_bytes(b"B")
+            subprocess.run(["git", "-C", str(project), "add", "docs/guide.md"], check=True)
+            doc.write_bytes(b"C")
+            rows = d.finish_rows(route, {"write_scope": ["target-artifact"]}, head, str(project), {}, root=root)
+            candidates = {Path(row["path"]).name: row for row in rows if row.get("role") == "candidate"}
+            self.assertEqual(set(candidates), {"guide.md", "old.txt", "new.txt"}, rows)
+            self.assertEqual(candidates["guide.md"]["version"]["sha256"], hashlib.sha256(b"C").hexdigest())
+            self.assertEqual(candidates["guide.md"]["note"], ["dirty", "staged-differs"])
+            self.assertEqual(candidates["guide.md"]["prior"]["sha256"], hashlib.sha256(b"A").hexdigest())
+            summary = next(row for row in rows if row.get("unit") == "folder")
+            self.assertFalse(summary["coverage"]["failed"])
+
+    def test_stage_document_version_comes_from_bound_commit_not_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            project.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            (project / "docs").mkdir()
+            target = project / "docs/guide.md"
+            target.write_bytes(b"A")
+            env = {**os.environ, "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "f@example.test",
+                   "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "f@example.test"}
+            def commit(message):
+                subprocess.run(["git", "-C", str(project), "add", "-A"], check=True, env=env)
+                subprocess.run(["git", "-C", str(project), "commit", "-qm", message], check=True, env=env)
+                return subprocess.check_output(["git", "-C", str(project), "rev-parse", "HEAD"], env=env).decode().strip()
+            first = commit("first")
+            target.write_bytes(b"B")
+            second = commit("second")
+            target.write_bytes(b"edited later")
+            common = str(project / ".git")
+            route = {"source_commit": first, "source_repository": {"git_common_dir": {"path": common}},
+                     "repository_paths": {"checkout_top": str(project), "primary_top": str(project)}}
+            declaration = {"path": str(target), "repository": common, "checkout_top": str(project), "repo_path": "docs/guide.md"}
+            record = {"completion": {"targets": [declaration]}}
+            row = d.staged_target_change(record, route, {"head_commit": second}, declaration, git=True)
+            self.assertEqual(row["version"]["sha256"], hashlib.sha256(b"B").hexdigest())
+            self.assertEqual(row["prior"]["sha256"], hashlib.sha256(b"A").hexdigest())
+            declaration["version"] = {"sha256": hashlib.sha256(b"different").hexdigest()}
+            self.assertEqual(d.staged_target_change(record, route, {"head_commit": second}, declaration, git=True)
+                             ["note"], "target-mismatch")
+            same_commit = {**route, "source_commit": second}
+            dirty = d.staged_target_change(record, same_commit, {"head_commit": second}, declaration, git=True)
+            self.assertEqual((dirty["version"]["sha256"], dirty["note"]), (hashlib.sha256(b"different").hexdigest(), "dirty"))
+            declaration.pop("version")
+            target.unlink()
+            deleted = commit("delete")
+            row = d.staged_target_change(record, same_commit, {"head_commit": deleted}, declaration, git=True)
+            self.assertEqual((row["version"]["kind"], row["note"]), ("unknown", "deleted"))
+
+    def test_undeclared_stage_candidates_keep_seal_bound_ids_after_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            project.mkdir()
+            root = project / ".agent_reports"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            (project / "initial.txt").write_text("initial")
+            env = {**os.environ, "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "f@example.test",
+                   "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "f@example.test"}
+            def commit(message):
+                subprocess.run(["git", "-C", str(project), "add", "-A", "--", ".", ":!.agent_reports"], check=True, env=env)
+                subprocess.run(["git", "-C", str(project), "commit", "-qm", message], check=True, env=env)
+                return subprocess.check_output(["git", "-C", str(project), "rev-parse", "HEAD"], env=env).decode().strip()
+            source = commit("initial")
+            (project / "a.md").write_text("A")
+            (project / "b.md").write_text("B")
+            head = commit("two documents")
+            ids = ["art_" + "1" * 32, "art_" + "2" * 32]
+            record = {"cycle_id": "cyc_" + "a" * 32, "completion": {"candidate_ids": ids, "at": "2026-12-14T00:00:00Z"}}
+            route = {"source_commit": source, "source_repository": {"git_common_dir": {"path": str(project / ".git")}},
+                     "repository_paths": {"checkout_top": str(project), "primary_top": str(project)}}
+            outcome = {"head_commit": head}
+            first = d._stage_undeclared_candidates(root, record, route, outcome, git=True)
+            (project / "a.md").unlink()
+            again = d._stage_undeclared_candidates(root, record, route, outcome, git=True)
+            self.assertEqual(first, again)
+            self.assertEqual([row["artifact_id"] for row in first], ids)
+            self.assertEqual([Path(row["path"]).name for row in first], ["a.md", "b.md"])
+
+    def test_applied_result_compares_committed_blob_to_sealed_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, project = base / "root", base / "project"
+            root.mkdir(); project.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            (project / "assets").mkdir()
+            logo = project / "assets/logo.svg"
+            env = {**os.environ, "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "f@example.test",
+                   "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "f@example.test"}
+            def commit(data):
+                logo.write_bytes(data)
+                subprocess.run(["git", "-C", str(project), "add", "assets/logo.svg"], check=True, env=env)
+                subprocess.run(["git", "-C", str(project), "commit", "-qm", "change"], check=True, env=env)
+                return subprocess.check_output(["git", "-C", str(project), "rev-parse", "HEAD"], env=env).decode().strip()
+            source, head = commit(b"old"), commit(b"new")
+            cycle_id, revision = "cyc_" + "a" * 32, "mrev_" + "b" * 32
+            digest = hashlib.sha256(b"new").hexdigest()
+            doc = {"manifest_revision_id": revision, "cycle": {"cycle_id": cycle_id, "state": "completed"},
+                   "artifact_revisions": [{"locator": {"path": "artifacts/designs/logo.svg"},
+                       "content_digest": "sha256:" + digest, "artifact_id": "art_" + "c" * 32}]}
+            snap = artifact_lifecycle.manifest_snapshot_path(root, cycle_id, revision)
+            snap.parent.mkdir(parents=True)
+            snap.write_text(json.dumps(doc))
+            parent_route = {"cwd": str(project), "capability": "autopilot-design"}
+            parent_route["route_hash"] = route_identity.route_hash(parent_route)
+            parent_path = root / "route.json"
+            parent_path.write_text(json.dumps(parent_route))
+            declaration = {"path": str(logo), "from": "designs/logo.svg", "applied": False, "rel": "artifacts/target.json"}
+            parent = {"cycle_id": cycle_id, "route_file": str(parent_path), "completion": {
+                "revision_id": revision, "manifest_digest": artifact_manifest.manifest_digest(doc), "targets": [declaration]}}
+            route = {"route_id": "rt-test", "route_hash": "test-hash", "cwd": str(project), "source_commit": source,
+                     "source_repository": {"git_common_dir": {"path": str(project / ".git")}},
+                     "repository_paths": {"primary_top": str(project)},
+                     "applies": [{"path": "assets/logo.svg", "repo_path": "assets/logo.svg", "cycle_id": cycle_id, "sha256": digest}]}
+            outcome = {"route_hash": "test-hash", "terminal_gate_proven": True, "head_commit": head, "closed_at": "2026-12-14T00:00:00Z"}
+            with mock.patch.object(d.artifact_producer_store, "read_cycle_record", return_value=parent):
+                result = d.applied_results(root, route, outcome, git=True)
+                self.assertEqual(result[0]["continuity"], "applied")
+                self.assertEqual(result[0]["version"]["sha256"], digest)
+                self.assertEqual(logo.read_bytes(), b"new")
+                observed_filter = base / "filter-observed"
+                git = ["git", "-C", str(project)]
+                subprocess.run([*git, "config", "filter.observed.clean", f"tee {shlex.quote(str(observed_filter))}"],
+                               check=True, env=env)
+                (project / ".gitattributes").write_text("*.svg text eol=crlf filter=observed\n")
+                subprocess.run([*git, "add", ".gitattributes"], check=True, env=env)
+                normalized = b"normalized logo\n"
+                working = b"normalized logo\r\n"
+                normalized_commit = commit(working)
+                self.assertTrue(observed_filter.is_file())
+                observed_filter.unlink()
+                route["source_commit"] = head
+                outcome["head_commit"] = normalized_commit
+                for sealed, expected in ((normalized, "applied"), (working, "unverified")):
+                    with self.subTest(expected=expected):
+                        seal = hashlib.sha256(sealed).hexdigest()
+                        route["applies"][0]["sha256"] = seal
+                        doc["artifact_revisions"][0]["content_digest"] = "sha256:" + seal
+                        snap.write_text(json.dumps(doc))
+                        parent["completion"]["manifest_digest"] = artifact_manifest.manifest_digest(doc)
+                        read = d.applied_results(root, route, outcome, git=True)[0]
+                        self.assertEqual(read["continuity"], expected)
+                        self.assertEqual(read["version"]["sha256"], hashlib.sha256(normalized).hexdigest())
+                        if expected != "applied":
+                            self.assertEqual(read["note"], "applied-bytes-differ")
+                        self.assertFalse(observed_filter.exists())
+                        self.assertEqual(logo.read_bytes(), working)
+
+    def test_apply_followup_names_only_requested_replacements(self):
+        import route_plan
+        with tempfile.TemporaryDirectory() as tmp:
+            root, project = Path(tmp) / "root", Path(tmp) / "project"
+            root.mkdir(); project.mkdir()
+            cycle = root / "cycle"
+            record = {"state": "sealed", "cycle_state": "completed", "cycle_id": "cyc_" + "a" * 32,
+                      "campaign_id": "camp_" + "b" * 32, "completion": {"targets": [
+                          {"path": str(project / "logo.svg"), "from": "design/logo.svg", "applied": False},
+                          {"path": str(project / "icon.svg"), "from": "design/icon.svg", "applied": False}]}}
+            document = {"artifact_revisions": [
+                {"locator": {"path": "artifacts/design/logo.svg"}, "content_digest": "sha256:" + "a" * 64,
+                 "artifact_id": "art_" + "a" * 32},
+                {"locator": {"path": "artifacts/design/icon.svg"}, "content_digest": "sha256:" + "b" * 64,
+                 "artifact_id": "art_" + "b" * 32}]}
+            route = {"capability": "autopilot-design", "cwd": str(project), "artifact_root": str(root), "replaces": ["logo.svg"]}
+            with mock.patch.object(route_plan, "completed_cycle", return_value=record), \
+                 mock.patch.object(d, "completion_snapshot", return_value=(document, None)), \
+                 mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle):
+                followup = d.apply_followup(route)
+                self.assertEqual([row["path"] for row in followup["targets"]], ["logo.svg"])
+                self.assertEqual(followup["unrequested"], ["icon.svg"])
+                self.assertEqual(followup["argv"].count("--apply"), 1)
+                self.assertEqual(followup["argv"][followup["argv"].index("--apply") + 1], "logo.svg")
+                self.assertIsNone(d.apply_followup({**route, "capability": "autopilot-research", "delivers": "reference"}))
+
+    def test_direct_non_git_finish_distinguishes_changed_and_unchanged_existing_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            project.mkdir()
+            root = project / ".agent_reports"
+            root.mkdir()
+            (project / "changed.md").write_bytes(b"start")
+            (project / "unchanged.md").write_bytes(b"same")
+            route = {"route_id": "rt-" + "a" * 16, "artifact_root": str(root), "cwd": str(project),
+                     "source_commit": "unversioned"}
+            self.assertTrue(d.capture_start_files(route))
+            (project / "changed.md").write_bytes(b"after")
+            (project / "new.md").write_bytes(b"new")
+            rows = d.finish_rows(route, {"write_scope": ["target-artifact"]}, None, str(project), {}, root=root)
+            candidates = {Path(row["path"]).name for row in rows if row.get("role") == "candidate"}
+            self.assertEqual(candidates, {"changed.md", "new.md"}, rows)
+            self.assertFalse(next(row for row in rows if row.get("unit") == "folder")["coverage"]["failed"])
+
+    def test_unhashed_existing_file_is_counted_only_in_its_finish_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            project.mkdir()
+            root = project / ".agent_reports"
+            root.mkdir()
+            (project / "unknown.md").write_bytes(b"same")
+            route = {"route_id": "rt-" + "a" * 16, "artifact_root": str(root), "cwd": str(project),
+                     "source_commit": "unversioned"}
+            self.assertTrue(d.capture_start_files(route))
+            snapshot = root / ".runtime/inline-finish/v1" / route["route_id"] / "start-files.json"
+            start = json.loads(snapshot.read_text())
+            start["files"][0]["sha256"] = None
+            snapshot.write_text(json.dumps(start))
+            rows = d.finish_rows(route, {"write_scope": ["target-artifact"]}, None, str(project), {}, root=root)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["coverage"]["unverified_existing"], 1)
+
+    def test_finish_git_calls_share_one_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            artifact_root = project / ".agent_reports"
+            artifact_root.mkdir()
+            (project / "doc.md").write_text("doc")
+            executable = root / "git"
+            executable.write_text("#!/usr/bin/python3\nimport os,sys,time\n"
+                "with open(os.environ['FAKE_GIT_LOG'],'a') as f: f.write('call\\n')\n"
+                "time.sleep(4)\n"
+                "if 'diff' in sys.argv: sys.stdout.buffer.write(b'M\\0doc.md\\0')\n")
+            executable.chmod(0o755)
+            log = root / "git-calls.log"
+            route = {"route_id": "rt-" + "a" * 16, "cwd": str(project), "source_commit": "a" * 40,
+                     "source_repository": {"git_common_dir": {"path": str(root / "gitdir")}},
+                     "repository_paths": {"checkout_top": str(project), "primary_top": str(project)}}
+            with mock.patch.dict(os.environ, {"PATH": str(root), "FAKE_GIT_LOG": str(log)}):
+                started = time.monotonic()
+                rows = d.finish_rows(route, {"write_scope": ["target-artifact"]}, "b" * 40,
+                                     str(project), {}, root=artifact_root)
+                elapsed = time.monotonic() - started
+            self.assertTrue(rows[0]["coverage"]["failed"])
+            self.assertLess(elapsed, 11.5)
+            self.assertLessEqual(len(log.read_text().splitlines()), 5)
+    def test_candidates_use_stop_evidence_not_later_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project, outside = base / "project", base / "elsewhere"
+            project.mkdir(); outside.mkdir()
+            artifact_root = project / ".agent_reports"
+            artifact_root.mkdir()
+            file = outside / "summary.md"
+            file.write_bytes(b"later")
+            digest = hashlib.sha256(b"at stop").hexdigest()
+            rows = d.candidate_rows({"cwd": str(project)}, [str(file)], 0,
+                                    versions={str(file): digest}, eligible={str(file): "regular"}, root=artifact_root)
+            self.assertEqual(rows[0]["version"]["sha256"], digest)
+            file.unlink()
+            self.assertEqual(d.candidate_rows({"cwd": str(project)}, [str(file)], 0,
+                             versions={str(file): digest}, eligible={str(file): "regular"}, root=artifact_root)[0]
+                             ["version"]["sha256"], digest)
+            self.assertEqual(d.candidate_rows({"cwd": str(project)}, [str(file)], 0,
+                             eligible={str(file): "other"}, root=artifact_root), [])
+            old = d.candidate_rows({"cwd": str(project)}, [str(file)], 0, root=artifact_root)[0]
+            self.assertEqual((old["version"]["kind"], old["note"]), ("unknown", "version-unbound"))
+
+    def test_decision_ledger_keeps_history_and_refuses_occupied_move(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(d.artifact_lifecycle, "read_root_identity", return_value=SimpleNamespace(artifact_root_id="root_" + "a" * 32)), \
+             mock.patch.object(d, "DECISIONS_PIECE_BYTES", 600):
+            root = Path(tmp)
+            first, second = "art_" + "1" * 32, "art_" + "2" * 32
+            base = {"actor": {"kind": "cli"}, "result": {"version": {"kind": "unknown"}}}
+            self.assertEqual(d.append_decision(root, {**base, "action": "add", "deliverable_id": first,
+                                                      "path": "/first"})["status"], "recorded")
+            self.assertEqual(d.append_decision(root, {**base, "action": "add", "deliverable_id": second,
+                                                      "path": "/first"})["status"], "already-listed")
+            d.append_decision(root, {**base, "action": "add", "deliverable_id": second, "path": "/second"})
+            with self.assertRaisesRegex(ValueError, "location-occupied"):
+                d.append_decision(root, {**base, "action": "move", "deliverable_id": second,
+                                         "from": "/second", "path": "/first"})
+            d.append_decision(root, {**base, "action": "retire", "deliverable_id": first})
+            d.append_decision(root, {**base, "action": "move", "deliverable_id": second,
+                                     "from": "/second", "path": "/first"})
+            ledger = d.read_decisions(root)
+            self.assertEqual([row["action"] for row in ledger["events"]], ["add", "add", "retire", "move"])
+            self.assertGreater(len(d._decision_pieces(root)), 1)
+            with mock.patch.object(d.artifact_lifecycle, "read_root_identity", return_value=SimpleNamespace(artifact_root_id="root_" + "b" * 32)):
+                with self.assertRaisesRegex(ValueError, "foreign-root"):
+                    d.read_decisions(root)
+
+    def test_journal_results_use_finish_bound_revision_not_later_correction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".agent_reports"
+            campaign = root / "campaigns/example"
+            campaign.mkdir(parents=True)
+            camp_id = "camp_" + "a" * 32
+            (campaign / "campaign.json").write_text(json.dumps({"campaign_id": camp_id}))
+            route_id = "rt-" + "a" * 16
+            route = {"route_id": route_id, "route_hash": "sha256:" + "b" * 64, "capability": "autopilot-code"}
+            binding = {"path": "campaigns/example/journals/2026-12-14.md", "campaign_id": camp_id,
+                       "route_id": route_id, "route_hash": route["route_hash"], "at": "2026-12-14T00:00:00Z"}
+            artifact_id = "art_" + "c" * 32
+            row = {"path": "/synthetic/result.md", "role": "candidate", "unit": "file",
+                   "artifact_id": artifact_id, "version": {"kind": "sha256", "sha256": "d" * 64}}
+            first = artifact_journal.append(root, binding, origin={"route": route_id}, body="first", summary="first", results=[row])
+            later = artifact_journal.append(root, binding, origin={"route": route_id}, body="changed", summary="changed",
+                   results=[{**row, "version": {"kind": "sha256", "sha256": "e" * 64}}],
+                   correction={"actor": {"kind": "cli"}, "source": "fixture", "reason": "correction"})
+            intent = {"route_hash": route["route_hash"], "entries": [{"path": first["reference"], "digest": first["digest"]}]}
+            finish_id = hashlib.sha256(artifact_journal.canonical(intent)).hexdigest()
+            finish = root / ".runtime/inline-finish/v1" / route_id / "finish.json"
+            finish.parent.mkdir(parents=True)
+            finish.write_text(json.dumps({"intent": intent, "inline_finish_id": finish_id}))
+            outcome = {"terminal_gate_proven": True, "route_hash": route["route_hash"], "inline_finish_id": finish_id}
+            day = root / binding["path"]
+            facts = d.journal_results(root, {**later, "_day_path": str(day)}, route, outcome)
+            self.assertEqual(facts[0]["version"]["sha256"], "d" * 64)
+            finish.unlink()
+            facts = d.journal_results(root, {**later, "_day_path": str(day)}, route, outcome)
+            self.assertIn("unbound-revision", facts[0]["note"])
+
+    def test_source_listing_accepts_absent_directories_and_refuses_symlinked_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            self.assertEqual(d._source_listing(root, {}), [])
+            (root / "campaigns/demo/journals").mkdir(parents=True)
+            day = root / "campaigns/demo/journals/2026-12-14.md"
+            day.write_text("# Work journal 2026-12-14\n")
+            rows = d._source_listing(root, {})
+            self.assertEqual([row["key"] for row in rows], ["day:campaigns/demo/journals/2026-12-14.md"])
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (root / ".runtime").symlink_to(outside)
+            with self.assertRaises(artifact_journal.JournalError):
+                d._source_listing(root, {})
+
+    def test_concurrent_adds_at_one_location_have_one_owner(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(d.artifact_lifecycle, "read_root_identity", return_value=SimpleNamespace(artifact_root_id="root_" + "a" * 32)):
+            root = Path(tmp)
+            def add(digit):
+                return d.append_decision(root, {"actor": {"kind": "cli"}, "action": "add",
+                                                "deliverable_id": "art_" + digit * 32, "path": "/same", "result": {}})
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(add, ["1", "2"]))
+            self.assertEqual(sorted(row["status"] for row in results), ["already-listed", "recorded"])
+            self.assertEqual(len(d.read_decisions(root)["events"]), 1)
+
+    def test_missing_location_key_does_not_allow_duplicate_result(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(d.artifact_lifecycle, "read_root_identity", return_value=SimpleNamespace(artifact_root_id="root_" + "a" * 32)):
+            root = Path(tmp)
+            group = root / ".runtime/deliverables/groups" / ("b" * 32)
+            group.mkdir(parents=True)
+            existing = "art_" + "1" * 32
+            (group / "summary.json").write_text(json.dumps({"keys": ["location:/same"],
+                "items": [{"id": existing, "path": "/same", "state": "current"}]}))
+            result = d.append_decision(root, {"actor": {"kind": "cli"}, "action": "add",
+                                      "deliverable_id": "art_" + "2" * 32, "path": "/same", "result": {}})
+            self.assertEqual(result, {"status": "already-listed", "deliverable_id": existing})
+            self.assertFalse((root / d.DECISIONS_REL).exists())
+
+    def test_fold_keeps_verified_pending_and_conflicting_versions_distinct(self):
+        ids = ["art_" + digit * 32 for digit in "1234"]
+        def fact(index, version, previous=None):
+            return {"path": "/project/doc.md", "artifact_id": ids[index], "role": "deliverable", "unit": "file",
+                    "source_key": f"source:{index}", "finished_at": f"2026-12-14T00:00:0{index}Z",
+                    "version": {"kind": "sha256", "sha256": version * 64},
+                    **({"prior": {"sha256": previous * 64}} if previous else {})}
+        facts = [fact(0, "a"), fact(1, "b", "a"), fact(2, "c")]
+        folded = d.fold_group(list(reversed(facts)), [])
+        item = folded["deliverables"][0]
+        self.assertEqual(item["id"], ids[0])
+        self.assertEqual(item["version"]["sha256"], "b" * 64)
+        self.assertEqual(item["state"], "pending")
+        self.assertEqual(item["pending"][0]["version"]["sha256"], "c" * 64)
+        confirm = {"event_id": "evt_" + "a" * 32, "action": "confirm", "deliverable_id": ids[0],
+                   "at": "2026-12-14T00:00:04Z"}
+        self.assertEqual(d.fold_group(facts, [confirm])["deliverables"][0]["version"]["sha256"], "c" * 64)
+        conflict = d.fold_group([*facts[:2], fact(3, "d", "a")], [])["deliverables"][0]
+        self.assertEqual(conflict["state"], "undetermined")
+        self.assertEqual(conflict["continuity"], "conflict")
+
+    def test_choice_before_candidate_uses_the_same_source_identity(self):
+        candidate = {"source_key": "cycle:source", "artifact_id": "art_" + "1" * 32, "path": "/design/option",
+                     "role": "candidate", "unit": "file", "version": {"kind": "sha256", "sha256": "a" * 64},
+                     "finished_at": "2026-12-14T00:00:03Z"}
+        choice = {"source_key": "chosen:source", "target_source": "cycle:source", "artifact_id": "art_" + "2" * 32,
+                  "observed": "chosen", "match": "completed-copy", "finished_at": "2026-12-14T00:00:01Z"}
+        result = d.fold_group([candidate, choice], [])["deliverables"][0]
+        self.assertEqual((result["id"], result["role"], result["continuity"]), (candidate["artifact_id"], "deliverable", "chosen"))
+        self.assertIn(choice["artifact_id"], result["aliases"])
+
+    def test_grouping_joins_move_chains_and_retains_work_ids(self):
+        first = {"source_key": "cycle:first", "artifact_id": "art_" + "1" * 32, "path": "/a",
+                 "role": "deliverable", "unit": "file", "version": {"kind": "sha256", "sha256": "a" * 64},
+                 "finished_at": "2026-12-14T00:00:01Z"}
+        second = {"source_key": "cycle:second", "artifact_id": "art_" + "2" * 32, "path": "/b",
+                  "role": "deliverable", "unit": "file", "version": {"kind": "sha256", "sha256": "b" * 64},
+                  "prior": {"sha256": "a" * 64}, "finished_at": "2026-12-14T00:00:03Z"}
+        move = {"event_id": "evt_" + "a" * 32, "action": "move", "deliverable_id": first["artifact_id"],
+                "from": "/a", "path": "/b", "at": "2026-12-14T00:00:02Z"}
+        groups, pending = d._group_facts([second, first], [move])
+        self.assertEqual(len(groups), 1)
+        item = next(iter(groups.values()))["items"][0]
+        self.assertEqual((item["id"], item["path"], item["version"]["sha256"]), (first["artifact_id"], "/b", "b" * 64))
+        self.assertIn(second["artifact_id"], item["aliases"])
+        self.assertEqual(pending, [])
+
+    def test_cycle_results_distinguish_design_options_and_research_purpose(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cycle = root / "cycle"
+            record = {"state": "sealed", "cycle_state": "completed", "cycle_id": "cyc_" + "a" * 32,
+                      "campaign_id": "camp_" + "b" * 32, "completion": {"at": "2026-12-14T00:00:00Z"}}
+            def revision(path, digit):
+                return {"locator": {"path": path}, "content_digest": "sha256:" + digit * 64,
+                        "artifact_id": "art_" + digit * 32}
+            document = {"artifact_revisions": [revision("artifacts/designs/03_components/a.html", "1"),
+                        revision("artifacts/designs/03_components/b.html", "2"),
+                        revision("artifacts/designs/03_components/summary.md", "3"),
+                        revision("artifacts/designs/05_handoff/exports/logo.svg", "4"),
+                        revision("artifacts/designs/05_handoff/handoff.md", "5")]}
+            route = {"capability": "autopilot-design", "route_id": "rt-1", "nodes": [{"id": "build"}]}
+            with mock.patch.object(d, "completion_snapshot", return_value=(document, None)), \
+                 mock.patch.object(d, "_cycle_routes", return_value=[(route, {})]), \
+                 mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle):
+                facts = d.cycle_results(root, record)
+                self.assertEqual({Path(row["path"]).name for row in facts}, {"a.html", "b.html"})
+                self.assertTrue(all(row["role"] == "candidate" for row in facts))
+                route["nodes"].append({"id": "handoff"})
+                facts = d.cycle_results(root, record)
+                self.assertEqual({Path(row["path"]).name for row in facts}, {"03_components", "logo.svg"})
+                self.assertTrue(all(row["role"] == "deliverable" for row in facts))
+                research = {"capability": "autopilot-research", "route_id": "rt-2", "nodes": []}
+                doc = {"artifact_revisions": [revision("artifacts/report/00_briefing.md", "6")]}
+                with mock.patch.object(d, "completion_snapshot", return_value=(doc, None)), \
+                     mock.patch.object(d, "_cycle_routes", return_value=[(research, {})]):
+                    self.assertEqual(d.cycle_results(root, record)[0]["role"], "candidate")
+                    record["completion"]["targets"] = [{"path": "/other-project/report.md",
+                        "from": "report/00_briefing.md", "rel": "artifacts/report/target.json"}]
+                    facts = d.cycle_results(root, record)
+                    self.assertTrue(all(row["role"] == "candidate" for row in facts))
+                    self.assertTrue(all(str(row["path"]).startswith(str(cycle)) for row in facts))
+                    research["delivers"] = "deliverable"
+                    self.assertEqual(d.cycle_results(root, record)[0]["role"], "deliverable")
+                    research["delivers"] = "reference"
+                    self.assertEqual(d.cycle_results(root, record), [])
+
+    def test_lab_report_takes_precedence_over_run_output_and_run_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cycle = root / "cycle"
+            record = {"state": "sealed", "cycle_state": "completed", "cycle_id": "cyc_" + "a" * 32,
+                      "campaign_id": "camp_" + "b" * 32, "completion": {"at": "2026-12-14T00:00:00Z"}}
+            route = {"capability": "autopilot-lab", "route_id": "rt-a", "nodes": [{"id": "full-run"}]}
+            run = "artifacts/experiments/trial/"
+            stored = ["output/model.pt", "output/table.csv", "logs/output.log", "run.json", "summary.md", "STORY.md"]
+            report = ["report/index.html", "report/REPORT.md", "report/report_manifest.json"]
+
+            def revisions(names):
+                return {"artifact_revisions": [{"locator": {"path": run + name},
+                        "content_digest": hashlib.sha256(name.encode()).hexdigest(), "artifact_id": f"art_{index:032x}"}
+                        for index, name in enumerate(names, 1)]}
+
+            with (mock.patch.object(d, "completion_snapshot", return_value=(revisions(stored), None)) as snapshot,
+                  mock.patch.object(d, "_cycle_routes", return_value=[(route, {})]),
+                  mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle)):
+                rows = d.cycle_results(root, record)
+                self.assertEqual([(row["path"], row["unit"], row["role"]) for row in rows],
+                                 [(str(cycle / run / "output"), "folder", "deliverable")])
+                snapshot.return_value = (revisions(stored + report), None)
+                route["nodes"].append({"id": "report"})
+                rows = d.cycle_results(root, record)
+                self.assertEqual([(row["path"], row["primary"]) for row in rows],
+                                 [(str(cycle / run / "report"), "index.html")])
+
+    def test_a_sibling_worktree_is_not_an_external_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary, sibling = root / "primary", root / "sibling"
+            primary.mkdir(); sibling.mkdir()
+            common = primary / ".git"
+            worktree_gitdir = common / "worktrees/sibling"
+            worktree_gitdir.mkdir(parents=True)
+            (worktree_gitdir / "commondir").write_text("../..\n")
+            (sibling / ".git").write_text("gitdir: " + str(worktree_gitdir) + "\n")
+            path = sibling / "source.py"
+            path.write_text("x")
+            route = {"cwd": str(primary), "source_repository": {"git_common_dir": {"path": str(common)}}}
+            self.assertEqual(d.candidate_rows(route, [str(path)], 0, root=primary / ".agent_reports"), [])
+
+    def test_target_probe_supports_separate_git_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project, gitdir = root / "project", root / "metadata/git-store"
+            project.mkdir(); gitdir.parent.mkdir()
+            subprocess.run(["git", "init", "-q", "--separate-git-dir", str(gitdir), str(project)], check=True)
+            (project / "ui").mkdir()
+            (project / "ui/doc.md").write_bytes(b"doc")
+            row = d._probe_target("doc.md", project / "ui", deadline=time.monotonic() + 2)
+            self.assertEqual(row["repository"], str(gitdir))
+            self.assertEqual(row["checkout_top"], str(project))
+            self.assertEqual(row["repo_path"], "ui/doc.md")
+            sealed = d.repository_paths(project / "ui", {"git_common_dir": {"path": str(gitdir)}},
+                                        artifact_root=root, source_commit="a" * 40)
+            self.assertEqual(sealed, {"prefix": "ui/", "checkout_top": str(project), "primary_top": str(project)})
+            self.assertIsNone(d.repository_paths(project / "ui", {"git_common_dir": {"path": str(root / "wrong")}},
+                                                artifact_root=root))
+
+    def test_linked_checkout_finds_primary_without_scanning_worktrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project, linked = root / "project", root / "linked"
+            project.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            (project / "doc.md").write_text("initial")
+            subprocess.run(["git", "-C", str(project), "add", "doc.md"], check=True)
+            subprocess.run(["git", "-C", str(project), "-c", "user.name=Fixture", "-c", "user.email=f@example.test",
+                            "commit", "-qm", "initial"], check=True)
+            subprocess.run(["git", "-C", str(project), "worktree", "add", "-q", "-b", "fixture", str(linked)], check=True)
+            real_run, commands = subprocess.run, []
+            def observed(argv, **kwargs):
+                commands.append(argv)
+                return real_run(argv, **kwargs)
+            with mock.patch.object(d.subprocess, "run", side_effect=observed):
+                locations = d.repository_paths(linked, {"git_common_dir": {"path": str(project / ".git")}}, artifact_root=root)
+            self.assertEqual(locations["primary_top"], str(project))
+            self.assertEqual(locations["checkout_top"], str(linked))
+            self.assertFalse(any("worktree" in command and "list" in command for command in commands))
+
+
+    def test_separate_git_directory_uses_preparation_and_parent_without_listing_worktrees(self):
+        import capability_route_worktree as worktrees
+        with tempfile.TemporaryDirectory(prefix="separate-git-location-") as tmp:
+            base = Path(tmp)
+            project, common, origin, artifacts = [base / part for part in ("project", "git-data", "origin", "artifacts")]
+            (project / "ui").mkdir(parents=True)
+            artifacts.mkdir()
+
+            def git(cwd, *args):
+                return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+            git(project, "init", "-q", "-b", "main", "--separate-git-dir", str(common))
+            (project / "ui/logo.svg").write_text("old logo\n")
+            git(project, "add", "ui/logo.svg")
+            git(project, "-c", "user.name=Fixture", "-c", "user.email=f@example.test", "commit", "-qm", "initial")
+            git(base, "clone", "--bare", str(project), str(origin))
+            git(project, "remote", "add", "origin", str(origin))
+            original = worktrees._worktree_git
+
+            def observe(cwd, *args):
+                self.assertNotEqual(args[:2], ("worktree", "list"))
+                return original(cwd, *args)
+
+            repo = {"git_common_dir": {"path": str(common)}}
+            normal = worktrees.prepare_isolated_worktree(project / "ui", "new-work",
+                artifact_root=artifacts, preparation_key={"fixture": "normal start"})
+            self.assertEqual(normal["state"], "created", normal)
+            with mock.patch.object(worktrees, "_worktree_git", side_effect=observe):
+                before = d.repository_paths(normal["cwd"], repo, artifact_root=artifacts,
+                                            source_commit=normal["base"], preparation_key=normal["preparation_key"])
+                self.assertEqual(before, {"prefix": "ui/", "checkout_top": normal["path"], "primary_top": str(project)})
+                reuse = worktrees.prepare_isolated_worktree(normal["cwd"], "reuse",
+                    artifact_root=artifacts, preparation_key={"fixture": "approved checkout"}, explicitly_approved=True)
+                self.assertEqual(reuse["state"], "reused", reuse)
+                args = {"artifact_root": artifacts, "source_commit": normal["base"], "preparation_key": reuse["preparation_key"]}
+                self.assertIsNone(d.repository_paths(reuse["cwd"], repo, **args)["primary_top"])
+                parent = {"route_id": "rt-parent", "source_repository": repo, "repository_paths": before}
+                parent["route_hash"] = route_identity.route_hash(parent)
+                path = artifacts / "parent.json"
+                d._write_projection(path, parent)
+                with mock.patch.object(d.artifact_producer_store, "read_cycle_record",
+                                       return_value={"route_id": "rt-parent", "route_file": str(path)}):
+                    bound = d.repository_paths(reuse["cwd"], repo, parent_cycle_id="cyc_" + "a" * 32, **args)
+                self.assertEqual(bound["primary_top"], str(project))
+
+
+class ProjectionTest(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="deliverables-projection-"))
+        self.project = Path(temporary)
+        self.root = self.project / ".agent_reports"
+        self.base = self.root / d.LIST_DIR
+        self.root_id = "root_" + "a" * 32
+        identity = d.artifact_identity.RootIdentity(1, self.root_id, "repo_" + "b" * 32,
+                                                   "2026-12-14T00:00:00Z", "1")
+        d._write_projection(self.root / d.artifact_identity.ADMISSION_REL / "root-identity.json",
+                            identity.to_payload())
+
+    def result(self, index, *, path=None, role="candidate"):
+        return {"path": str(path or self.project / f"result-{index}.md"), "role": role, "kind": "document",
+                "artifact_id": f"art_{index:032x}", "unit": "file", "observed": "finish",
+                "version": {"kind": "sha256", "sha256": hashlib.sha256(str(index).encode()).hexdigest()}}
+
+    def journal(self, rows, *, proven=True, date="2026-12-14"):
+        campaign = self.root / "campaigns/fixture"
+        camp_id = "camp_" + "b" * 32
+        d._write_projection(campaign / "campaign.json", {"campaign_id": camp_id})
+        route = {"capability": "autopilot-draft", "cwd": str(self.project), "slug": "fixture-" + date}
+        route["route_hash"] = route_identity.route_hash(route)
+        rid = route_identity.route_id_from_hash(route["route_hash"])
+        route["route_id"] = rid
+        route_path = self.root / ".runtime/routes" / (rid + ".json")
+        d._write_projection(route_path, route)
+        binding = {"path": f"campaigns/fixture/journals/{date}.md", "campaign_id": camp_id,
+                   "route_id": rid, "route_hash": route["route_hash"], "at": date + "T00:00:00Z"}
+        d._write_projection(artifact_journal._target_path(self.root, rid),
+                            {**binding, "schema": "journal-target/v1"})
+        first = artifact_journal.append(self.root, binding, origin={"route": rid}, body="first", summary="First",
+                                        results=rows)
+        intent = {"route_hash": route["route_hash"], "entries": [{"path": first["reference"], "digest": first["digest"]}]}
+        finish_id = hashlib.sha256(artifact_journal.canonical(intent)).hexdigest()
+        finish = self.root / ".runtime/inline-finish/v1" / rid / "finish.json"
+        d._write_projection(finish, {"intent": intent, "inline_finish_id": finish_id})
+        outcome = route_path.with_suffix(".outcome.json")
+        d._write_projection(outcome, {"route_id": rid, "route_hash": route["route_hash"],
+                                     "inline_finish_id": finish_id, "terminal_gate_proven": proven})
+        return self.root / binding["path"], finish, outcome
+
+    def due_for_absence(self):
+        state = d._read_projection(self.base / "state.json")
+        state["checked_absence_at"] = 0
+        d._write_projection(self.base / "state.json", state)
+
+    def test_outcome_finish_and_absence_change_only_the_affected_journal_facts(self):
+        row = self.result(1)
+        day, finish, outcome = self.journal([row], proven=False)
+        with mock.patch.object(d, "_source_listing", wraps=d._source_listing):
+            self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        self.assertIsNone(d.lookup(self.root, row["artifact_id"]))
+        close = d._read_projection(outcome)
+        d._write_projection(outcome, {**close, "terminal_gate_proven": True})
+        self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        self.assertEqual(d.lookup(self.root, row["artifact_id"])["items"][0]["version"], row["version"])
+        finish.unlink()
+        self.due_for_absence()
+        d.update(self.root, git=False)
+        self.assertIn("unbound-revision", d.lookup(self.root, row["artifact_id"])["items"][0]["note"])
+        real_read = d._read_regular
+
+        def deny_outcome(path, **kwargs):
+            if path == outcome:
+                raise PermissionError("outcome fixture")
+            return real_read(path, **kwargs)
+
+        os.utime(outcome, None)
+        self.due_for_absence()
+        with mock.patch.object(d, "_read_regular", side_effect=deny_outcome):
+            self.assertEqual(d.update(self.root, git=False)["coverage"], "partial")
+            self.assertIsNotNone(d.lookup(self.root, row["artifact_id"]))
+        self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        outcome.unlink()
+        self.due_for_absence()
+        self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        self.assertIsNone(d.lookup(self.root, row["artifact_id"]))
+        self.assertEqual(d.entrance_snapshot(self.root)["total"], 0)
+        self.assertTrue(day.is_file())
+
+    def test_foreground_decisions_and_cli_history_survive_rebuild_and_ledger_removal(self):
+        old = self.project / "draft.md"
+        new = self.project / "guide.md"
+        old.write_text("1")
+        new.write_text("1")
+        row = self.result(1, path=old)
+        self.journal([row])
+        d.update(self.root, git=False)
+        identifier = row["artifact_id"]
+        # The foreground applies decisions without looking for new source files.
+        with mock.patch.object(d, "_source_listing", side_effect=AssertionError("foreground scanned sources")):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(d.main(["confirm", str(old), "--artifact-root", str(self.root)]), 0)
+                self.assertEqual(d.main(["move", identifier, str(new), "--artifact-root", str(self.root)]), 0)
+                self.assertIn(identifier, output.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(d.main(["show", identifier, "--json", "--artifact-root", str(self.root)]), 0)
+                item = json.loads(output.getvalue())
+                self.assertEqual((item["id"], item["path"], item["role"], item["continuity"]),
+                                 (identifier, str(new), "deliverable", "same-bytes"))
+                self.assertEqual([work["path"] for work in item["works"]], [str(old), str(new)])
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(d.main(["retire", identifier, "--reason", "superseded", "--artifact-root", str(self.root)]), 0)
+        self.assertEqual(old.read_text(), new.read_text())
+        self.assertEqual(d.entrance_snapshot(self.root)["retired"][0]["id"], identifier)
+        shutil.rmtree(self.base)
+        self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        self.assertEqual(d.entrance_snapshot(self.root)["retired"][0]["id"], identifier)
+        for piece in d._decision_pieces(self.root):
+            piece.unlink()
+        self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        rebuilt = d.entrance_snapshot(self.root)
+        self.assertEqual([(item["id"], item["target"]) for item in rebuilt["candidates"]], [(identifier, str(old))])
+
+    def test_state_write_interruption_replays_facts_and_repairs_missing_alias_key(self):
+        import artifact_entrance
+        first = self.result(1)
+        second = self.result(2, path=first["path"])
+        self.journal([first, second])
+        real_write = d._write_projection
+
+        def fail_state(path, value):
+            if path.name == "state.json":
+                raise OSError("state fixture")
+            real_write(path, value)
+
+        with mock.patch.object(d, "_write_projection", side_effect=fail_state):
+            self.assertEqual(d.update(self.root, git=False)["coverage"], "partial")
+        self.assertEqual(d.entrance_snapshot(self.root)["coverage"], "partial")
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: d.update(self.root, git=False), range(2)))
+        self.assertEqual([result["coverage"] for result in results], ["complete", "complete"])
+        self.assertEqual(d.entrance_snapshot(self.root)["total"], 1)
+        key = d._key_path(self.base, "id:" + second["artifact_id"])
+        key.unlink()
+        with mock.patch.object(artifact_entrance, "request_refresh") as wake:
+            self.assertIsNotNone(d.lookup(self.root, second["artifact_id"]))
+        wake.assert_called_once_with(self.root)
+        self.assertFalse(key.exists())
+        self.assertTrue(list((self.base / "repair").glob("*.json")))
+        d.update(self.root, git=False)
+        self.assertTrue(key.exists())
+        self.assertFalse(list((self.base / "repair").glob("*.json")))
+
+    def test_many_results_use_bounded_recent_and_history_pieces(self):
+        rows = [self.result(index) for index in range(1, 507)]
+        common = str(self.project / ".git")
+        for index in range(507, 527):
+            rows.append({**self.result(index, path=self.project, role="deliverable"), "unit": "repository",
+                         "repository": common, "kind": "code", "version": {"kind": "commit", "value": f"{index:040x}"}})
+        self.journal(rows)
+        with mock.patch.object(d, "FACT_PIECE_BYTES", 4200):
+            updated = d.update(self.root, git=False, budget={"seconds": 20})
+            self.assertEqual(updated["coverage"], "complete", updated)
+            recent = d.entrance_snapshot(self.root)
+            self.assertEqual((recent["total"], len(recent["deliverables"]) + len(recent["candidates"])), (507, 500))
+            group = d.lookup(self.root, rows[-1]["artifact_id"])
+            self.assertEqual(group["items"][0]["history_total"], 20)
+            self.assertGreater(len(group["pieces"]), 1)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(d.main(["show", rows[-1]["artifact_id"], "--json", "--artifact-root", str(self.root)]), 0)
+                self.assertEqual(len(json.loads(output.getvalue())["works"]), 20)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(d.main(["list", "--all", "--json", "--artifact-root", str(self.root)]), 0)
+                self.assertEqual(len(json.loads(output.getvalue())["candidates"]), 506)
+
+    def test_same_mtime_sources_resume_and_future_mtime_does_not_skip_late_source(self):
+        routes = self.root / ".runtime/routes"
+        routes.mkdir()
+        mtime = time.time_ns() + 180 * 1_000_000_000
+        for index in range(2003):
+            path = routes / f"rt-{index:016x}.json"
+            path.write_text("{}")
+            os.utime(path, ns=(mtime, mtime))
+        extracted = []
+
+        def read(root, source, *, git):
+            extracted.append(source["key"])
+            return [], []
+
+        with mock.patch.object(d, "_source_facts", side_effect=read):
+            first = d.update(self.root, git=False)
+            self.assertEqual(first["remaining"], 3, first)
+            self.assertEqual(first["processed"], 2000)
+            cursor = d._read_projection(self.base / "state.json")["cursor_ns"]
+            self.assertLessEqual(cursor, (self.root / d.CLOCK_REL).stat().st_mtime_ns - d.RESCAN_WINDOW_NS)
+            (routes / "rt-feed.json").write_text("{}")
+            self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        self.assertEqual(len(extracted), 2004)
+        self.assertEqual(len(set(extracted)), 2004)
+
+    def test_repository_summary_appends_new_work_without_rereading_older_facts(self):
+        common = str(self.project / ".git")
+        first = {**self.result(1, path=self.project, role="deliverable"), "unit": "repository",
+                 "kind": "code", "repository": common, "finished_at": "2026-12-14T00:00:01Z",
+                 "version": {"kind": "commit", "value": "a" * 40}}
+        self.journal([first])
+        self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        old = d.lookup(self.root, first["artifact_id"])
+        second = {**first, "artifact_id": self.result(2)["artifact_id"], "finished_at": "2026-12-15T00:00:01Z",
+                  "version": {"kind": "commit", "value": "b" * 40}}
+        self.journal([second], date="2026-12-15")
+        with mock.patch.object(d, "_read_pieces", side_effect=AssertionError("history was reread")):
+            self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        current = d.lookup(self.root, second["artifact_id"])
+        item = current["items"][0]
+        self.assertEqual(current["pieces"][:-1], old["pieces"])
+        self.assertEqual((item["id"], item["version"], item["history_total"]),
+                         (first["artifact_id"], second["version"], 2))
+
+    def test_inside_links_are_relative_and_reserved_path_characters_are_encoded(self):
+        import artifact_entrance
+        path = self.root / "A#B (결과).md"
+        path.write_text("result")
+        self.journal([self.result(1, path=path, role="deliverable")])
+        self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        artifact_entrance.refresh(self.root)
+        markdown = (self.root / "all-deliverables.md").read_text()
+        html = (self.root / "all-deliverables.html").read_text()
+        self.assertIn("A%23B%20%28결과%29.md", markdown)
+        self.assertIn("A%23B%20%28%EA%B2%B0%EA%B3%BC%29.md", html)
+        self.assertRegex(markdown, r"\.md#art_[0-9a-f]{32}-arev_[0-9a-f]{32}")
+        self.assertRegex(html, r"\.md#art_[0-9a-f]{32}-arev_[0-9a-f]{32}")
+        self.assertNotIn(str(self.root), markdown + html)
+
+    def test_person_can_add_an_old_result_without_changing_or_duplicating_it(self):
+        path = self.project / "existing.md"
+        path.write_bytes(b"existing local document")
+        d.update(self.root, git=False)
+        command = ["add", str(path), "--title", "Existing result", "--kind", "document",
+                   "--reason", "older work", "--artifact-root", str(self.root)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(d.main(command), 0)
+            self.assertEqual(d.main(command), 0)
+        ledger = d.read_decisions(self.root)
+        self.assertEqual(len(ledger["events"]), 1)
+        event = ledger["events"][0]
+        item = d.lookup(self.root, event["deliverable_id"])["items"][0]
+        self.assertEqual((event["reason"], item["role"], item["title"]), ("older work", "deliverable", "Existing result"))
+        self.assertEqual(item["version"]["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_ledger_rollover_preserves_an_incomplete_line_and_applies_later_events(self):
+        d.update(self.root, git=False)
+        path = self.root / d.DECISIONS_REL
+        previous = path.read_bytes()
+        event = {"schema": "deliverable-decision/v1", "at": "2026-12-14T00:00:00Z",
+                 "actor": {"kind": "cli"}, "action": "add", "deliverable_id": "art_" + "c" * 32,
+                 "result": self.result(6, role="deliverable"), "path": self.result(6)["path"]}
+        lines = []
+        size = len(previous)
+        for index in range(67):
+            record = {**event, "event_id": f"evt_{index:032x}", "reason": "x" * 63_400}
+            line = artifact_journal.canonical(record) + b"\n"
+            if size + len(line) + 2 >= d.DECISIONS_PIECE_BYTES:
+                break
+            lines.append(line)
+            size += len(line)
+        torn = b"{" + b"x" * (d.DECISIONS_PIECE_BYTES - size - 20)
+        before = previous + b"".join(lines) + torn
+        path.write_bytes(before)
+        # The broken suffix is left as read evidence. The next event starts
+        # a new piece and the previous complete decisions still apply.
+        result = d.append_decision(self.root, {"action": "retire", "deliverable_id": event["deliverable_id"],
+                                              "actor": {"kind": "cli"}, "reason": "ended"})
+        self.assertEqual(result["status"], "recorded")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(len(d._decision_pieces(self.root)), 2)
+        ledger = d.read_decisions(self.root)
+        self.assertEqual((ledger["errors"], len(ledger["events"])), (1, len(lines) + 1))
+        self.assertEqual(d.update(self.root, git=False)["coverage"], "partial")
+        self.assertEqual(d.lookup(self.root, event["deliverable_id"])["items"][0]["state"], "retired")
+
+    def test_a_document_keeps_all_bound_work_when_later_versions_need_confirmation(self):
+        path = self.project / "guide.md"
+        ids = []
+        for day, number, prior in (("10", 1, None), ("11", 2, 1), ("12", 3, None), ("13", 4, 1)):
+            date = "2026-12-" + day
+            fact = {**self.result(number, path=path, role="deliverable"), "finished_at": date + "T10:00:00Z"}
+            if prior is not None:
+                fact["prior"] = {"sha256": hashlib.sha256(str(prior).encode()).hexdigest()}
+            self.journal([fact], date=date)
+            ids.append(fact["artifact_id"])
+            self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        item = d.lookup(self.root, ids[-1])["items"][0]
+        self.assertEqual((item["id"], item["state"], item["continuity"]), (ids[0], "undetermined", "conflict"))
+        self.assertEqual(item["aliases"], ids[1:])
+        self.assertEqual([row["continuity"] for row in item["works"]], ["initial", "verified", "unverified", "conflict"])
+        self.assertEqual(len({row["record_link"] for row in item["works"]}), 4)
+        d.append_decision(self.root, {"action": "confirm", "deliverable_id": ids[-1], "actor": {"kind": "cli"}})
+        self.assertEqual(d.update(self.root, mode="foreground")["coverage"], "complete")
+        item = d.lookup(self.root, ids[0])["items"][0]
+        self.assertEqual((item["continuity"], item["pending_total"], item["history_total"]), ("confirmed", 0, 4))
+        self.assertEqual(item["version"]["sha256"], hashlib.sha256(b"4").hexdigest())
+
+    def test_only_one_concurrent_move_claims_an_empty_location(self):
+        originals = [self.result(index, role="deliverable") for index in (1, 2)]
+        self.journal(originals)
+        self.assertEqual(d.update(self.root, git=False)["coverage"], "complete")
+        destination = self.project / "moved.md"
+        destination.write_text("new location")
+
+        def move(item):
+            try:
+                result = d.append_decision(self.root, {"action": "move", "actor": {"kind": "cli"},
+                    "path": str(destination), "from": item["path"], "deliverable_id": item["artifact_id"],
+                    "result": d._checked_result(str(destination))})
+                return result["status"]
+            except ValueError as exc:
+                return str(exc)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(move, originals)), ["location-occupied", "recorded"])
+        self.assertEqual(d.update(self.root, mode="foreground")["coverage"], "complete")
+        self.assertEqual(len(d.read_decisions(self.root)["events"]), 1)
+        self.assertEqual(d.lookup(self.root, str(destination))["items"][0]["path"], str(destination))
+
+
+if __name__ == "__main__":
+    unittest.main()
