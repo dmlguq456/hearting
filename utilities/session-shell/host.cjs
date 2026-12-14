@@ -261,8 +261,6 @@ let keyRevision = -1, keyAt = performance.now();
 // Up, Down, Right and End are not among them: they can bring a past prompt or a suggestion into the
 // composer, so the native must paint once after them (a slow one repaints its old, empty screen first).
 let typed = 0;
-// A background repaint does not settle keys still in the native input queue.
-const codexPrompt={draft:false,cleared:0};
 // The draft frontier: as `typed`, but the caret-only keys (CURSOR_KEY, Ctrl-A/E/B/F) do not move
 // it. It alone says whether the person may have left a draft (`composerTouched`); `typed` keeps
 // deciding whether the native owes a repaint (R2 review: one frontier served both before).
@@ -1870,7 +1868,7 @@ function render() {
     const footerMask=fleetView?{rows:new Set(),cells:new Map()}:nativeDisplay.footerConcealment(harness,nativeLines,sid,nativeFooter,paintedCommon,(panelModel.status||[]).map(row=>row.map(p=>p.text).join('')));
     const concealed=footerMask.rows;
     if(!fleetView&&harness==='codex'){
-      const left=nativeDisplay.codexEmptyLeft(terminal,codexPrompt,typed);
+      const left=nativeDisplay.codexComposer(terminal);
       if(left?.mask)footerMask.cells.set(left.y,left.mask);
     }
     let notice=-1,ownLine=-1;
@@ -2568,7 +2566,7 @@ mouseInput=require('./panel-mouse.cjs')({
   suppressed:()=>relay||!!fleetView,
   pasting:()=>paste||block.pasting||settingsPaste,
   frameLeft:()=>harness==='codex'&&!settings&&!table&&!block.focused&&!currentDelivery
-    &&!keyTail&&nativeDisplay.codexEmptyLeft(terminal),
+    &&!keyTail&&nativeDisplay.codexComposer(terminal)?.empty,
   bytes:inputBytes,
   mouse:(code,x,y,release,raw)=>{
     if(popupMouse(code,x,y,release))return;
@@ -2743,12 +2741,18 @@ function inputBytes(data) {
       view.child.write('\x1b\x1bq');
       const rest=data.subarray(exit+1);if(rest.length){observeInput(rest);child.write(rest);}return;
     }
-    // The mouse decoder has framed this key. A keystroke still waiting
-    // for its first paint may have put text in a previously empty prompt.
+    // An empty frame can predate typed bytes, or a deletion can still be
+    // awaiting paint. Codex handles Left repeat as a cursor move but only
+    // a press opens Agents (chat_composer/agents_navigation.rs). Account
+    // for the physical cursor key, not a synthetic edit.
     if(data[0]===27&&!paste&&!keyTail&&/^\x1b(?:\[(?:1(?:;1)?)?D|OD)$/.test(data.toString('latin1'))
-        &&harness==='codex'&&!block.focused
-        &&typed<=Math.max(codexPrompt.cleared,submitted)
-        &&nativeDisplay.codexEmptyLeft(terminal))return;
+        &&harness==='codex'&&!block.focused){
+      const composer=nativeDisplay.codexComposer(terminal);
+      if(composer?.empty&&typed<=Math.max(0,submitted))return;
+      if(composer&&(composer.empty||eraseStreak)){
+        observeInput(data);child.write(Buffer.from('\x1b[1;1:2D'),latencyWrite());return;
+      }
+    }
     const offset=data.indexOf(0x1d);
     if(offset<0){observeInput(data);child.write(data,latencyWrite());return;}
     const prefix=data.subarray(0,offset);
