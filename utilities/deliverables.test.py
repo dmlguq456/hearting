@@ -2183,5 +2183,170 @@ class ReviewRegressionTest(unittest.TestCase):
             normal.assert_called_once()
 
 
+class PartialDeclarationReviewTest(unittest.TestCase):
+    def test_document_copy_is_the_seal_checked_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); cycle = root / "cycle"; project = root / "project"; project.mkdir()
+            doc = {"cwd": str(project), "capability": "autopilot-draft", "nodes": [{"write_scope": ["target-artifact"]}]}
+            design = {"cwd": str(root / "design"), "capability": "autopilot-design", "nodes": [{"id": "handoff"}]}
+            for route in (doc, design):
+                route["route_hash"] = route_identity.route_hash(route)
+                route["route_id"] = route_identity.route_id_from_hash(route["route_hash"])
+            route_file = root / "route.json"; route_file.write_text(json.dumps(doc))
+            rows = []
+            def add(rel, data, owner, *, sealed=None):
+                path = cycle / rel; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data)
+                content = data if sealed is None else sealed
+                rows.append({"locator": {"path": rel}, "byte_size": len(content),
+                             "content_digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+                             "artifact_id": "art_" + str(len(rows) + 1) * 32,
+                             "provenance": {"producer_route_id": owner["route_id"]}})
+            add("artifacts/designs/05_handoff/target.json", b"broken", design, sealed=b"expected")
+            target = project / "guide.md"; target.write_bytes(b"v2")
+            add("artifacts/draft/mirror.md", b"v2", doc)
+            declaration = {"path": "guide.md", "from": "draft/mirror.md", "version": {"sha256": hashlib.sha256(b"v1").hexdigest()}}
+            add("artifacts/draft/target.json", json.dumps(declaration).encode(), doc)
+            document = {"artifact_revisions": rows}
+            record = {"route_file": str(route_file), "route_id": doc["route_id"], "campaign_id": "camp", "cycle_id": "cyc",
+                      "state": "sealed", "cycle_state": "completed"}
+            with (mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle),
+                  mock.patch.object(d, "_cycle_routes", return_value=[(doc, {}), (design, {})]),
+                  mock.patch.object(d, "completion_snapshot", return_value=(document, None))):
+                for writer in (b"v1", b"v2"):
+                    declaration["version"]["sha256"] = hashlib.sha256(writer).hexdigest()
+                    data = json.dumps(declaration).encode(); (cycle / "artifacts/draft/target.json").write_bytes(data)
+                    rows[-1].update(byte_size=len(data), content_digest="sha256:" + hashlib.sha256(data).hexdigest())
+                    record["completion"] = d.target_membership(root, record, document)
+                    facts = d.cycle_results(root, json.loads(json.dumps(record)))
+                    fact = next(row for row in facts if row.get("path") == str(target))
+                    self.assertEqual(fact["version"]["sha256"], hashlib.sha256(b"v2").hexdigest())
+                    self.assertEqual(fact["version"]["source"], "manifest")
+                target.write_bytes(b"different")
+                record["completion"] = d.target_membership(root, record, document)
+                self.assertFalse(any(row.get("path") == str(target) for row in d.cycle_results(root, record)))
+
+    def test_git_candidate_survives_only_separately_owned_damage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "reports"; root.mkdir(); cycle = root / "cycle"; project = Path(tmp) / "project"; project.mkdir()
+            env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                   "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "f@example.test",
+                   "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "f@example.test"}
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+            git("init", "-q"); git("commit", "-qm", "initial", "--allow-empty"); initial = git("rev-parse", "HEAD")
+            target = project / "guide.md"; target.write_bytes(b"v2"); git("add", "guide.md"); git("commit", "-qm", "guide")
+            head = git("rev-parse", "HEAD")
+            doc = {"cwd": str(project), "capability": "autopilot-draft", "source_commit": initial,
+                   "source_repository": {"git_common_dir": {"path": str(project / ".git")}},
+                   "repository_paths": {"checkout_top": str(project), "primary_top": str(project)},
+                   "nodes": [{"write_scope": ["target-artifact"]}]}
+            design = {"cwd": str(root / "design"), "capability": "autopilot-design", "nodes": [{"id": "handoff"}]}
+            for route in (doc, design):
+                route["route_hash"] = route_identity.route_hash(route)
+                route["route_id"] = route_identity.route_id_from_hash(route["route_hash"])
+            route_file = root / "route.json"; route_file.write_text(json.dumps(doc))
+            record = {"route_file": str(route_file), "route_id": doc["route_id"], "campaign_id": "camp", "cycle_id": "cyc",
+                      "state": "sealed", "cycle_state": "completed"}
+            rel = "artifacts/designs/05_handoff/target.json"
+            path = cycle / rel; path.parent.mkdir(parents=True); path.write_bytes(b"corrupt")
+            fact = {"locator": {"path": rel}, "byte_size": 4, "content_digest": "sha256:" + hashlib.sha256(b"good").hexdigest(),
+                    "artifact_id": "art_" + "1" * 32, "provenance": {"producer_route_id": design["route_id"]}}
+            document = {"artifact_revisions": [fact]}
+            with (mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle),
+                  mock.patch.object(d, "_cycle_routes", return_value=[(doc, {"head_commit": head}), (design, {})]),
+                  mock.patch.object(d, "completion_snapshot", return_value=(document, None))):
+                complete = d.target_membership(root, record, document)
+                self.assertEqual(complete["incomplete_target_routes"], [design["route_id"]])
+                for legacy in (False, True):
+                    state = json.loads(json.dumps(complete))
+                    if legacy:
+                        del state["candidate_ids_by_route"], state["candidate_route_order"]
+                    record["completion"] = state
+                    facts = d.cycle_results(root, json.loads(json.dumps(record)), git=True)
+                    candidate = next(row for row in facts if row.get("path") == str(target))
+                    self.assertEqual(candidate["role"], "candidate")
+                    self.assertEqual(candidate["artifact_id"], complete["candidate_ids"][0])
+                    self.assertEqual(candidate["version"]["commit"], head)
+                    self.assertEqual(candidate["version"]["sha256"], hashlib.sha256(b"v2").hexdigest())
+                # A declared Git target is judged against the same copied bytes and commit tree.
+                target_binding = {"source": "target.json", "rel": "artifacts/draft/target.json", "route_id": doc["route_id"],
+                                  "path": str(target), "repository": str(project / ".git"),
+                                  "checkout_top": str(project), "repo_path": "guide.md", "from": "draft/mirror.md",
+                                  "version": {"sha256": hashlib.sha256(b"v1").hexdigest()}}
+                bound_record = {"completion": {"targets": [target_binding]}}
+                copy = ("artifacts/draft/mirror.md", hashlib.sha256(b"v2").hexdigest(), "art_" + "2" * 32, None)
+                judged = d.staged_target_change(bound_record, doc, {"head_commit": head}, target_binding, git=True, manifest_rows=[copy])
+                self.assertEqual(judged["version"]["commit"], head)
+                self.assertEqual(judged["version"]["sha256"], copy[1])
+                wrong_copy = (copy[0], hashlib.sha256(b"v3").hexdigest(), *copy[2:])
+                judged = d.staged_target_change(bound_record, doc, {"head_commit": head}, target_binding, git=True, manifest_rows=[wrong_copy])
+                self.assertEqual(judged["version"]["kind"], "unknown")
+                self.assertEqual(judged["note"], "target-mismatch")
+                # A damaged declaration owned by this document route cannot prove absence.
+                doc_rel = "artifacts/draft/target.json"; doc_path = cycle / doc_rel; doc_path.parent.mkdir(parents=True)
+                doc_path.write_bytes(b"bad")
+                document["artifact_revisions"].append({**fact, "locator": {"path": doc_rel},
+                    "provenance": {"producer_route_id": doc["route_id"]}})
+                complete = d.target_membership(root, record, document)
+                self.assertIn(doc["route_id"], complete["incomplete_target_routes"])
+                for legacy in (False, True):
+                    state = json.loads(json.dumps(complete))
+                    if legacy:
+                        del state["candidate_ids_by_route"], state["candidate_route_order"]
+                    record["completion"] = state
+                    self.assertFalse(any(row.get("path") == str(target) for row in d.cycle_results(root, record, git=True)))
+                # Older completion records without scoped evidence remain uncertain.
+                complete.pop("incomplete_target_routes")
+                record["completion"] = complete
+                self.assertFalse(any(row.get("path") == str(target) for row in d.cycle_results(root, record, git=True)))
+
+    def test_partial_unapplied_folder_preserves_copy_and_not_external_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); cycle = root / "cycle"; project = root / "project"; project.mkdir()
+            design = {"cwd": str(project), "capability": "autopilot-design", "nodes": [{"id": "handoff"}]}
+            render = {"cwd": str(root / "other"), "capability": "autopilot-design", "nodes": [{"id": "render"}]}
+            for route in (design, render):
+                route["route_hash"] = route_identity.route_hash(route)
+                route["route_id"] = route_identity.route_id_from_hash(route["route_hash"])
+            route_file = root / "route.json"; route_file.write_text(json.dumps(design))
+            rows = []
+            def add(rel, data, owner, *, sealed=None):
+                path = cycle / rel; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data)
+                content = data if sealed is None else sealed
+                rows.append({"locator": {"path": rel}, "byte_size": len(content),
+                             "content_digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+                             "artifact_id": "art_" + str(len(rows) + 1) * 32,
+                             "provenance": {"producer_route_id": owner["route_id"]}})
+            folder = "artifacts/designs/05_handoff/exports/brand"
+            add(folder + "/logo.svg", b"logo", design); add(folder + "/icon.svg", b"icon", design)
+            rel = "artifacts/designs/05_handoff/target.json"
+            declaration = {"path": "brand", "from": folder, "applied": False}
+            add(rel, json.dumps(declaration).encode(), design)
+            add("artifacts/designs/03_components/render/target.json", b"broken", render, sealed=b"good")
+            document = {"artifact_revisions": rows}
+            record = {"route_file": str(route_file), "route_id": design["route_id"], "campaign_id": "camp", "cycle_id": "cyc",
+                      "state": "sealed", "cycle_state": "completed"}
+            with (mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=cycle),
+                  mock.patch.object(d, "_cycle_routes", return_value=[(design, {}), (render, {})]),
+                  mock.patch.object(d, "completion_snapshot", return_value=(document, None))):
+                record["completion"] = d.target_membership(root, record, document)
+                facts = d.cycle_results(root, json.loads(json.dumps(record)))
+                item = next(row for row in facts if row.get("path") == str(cycle / folder))
+                self.assertEqual(item["unit"], "folder")
+                self.assertEqual(item["note"], "not-applied-tracked")
+                self.assertEqual(item["apply_path"], "brand")
+                self.assertEqual(item["version"]["sha256"], d.folder_digest([
+                    ("icon.svg", hashlib.sha256(b"icon").hexdigest()), ("logo.svg", hashlib.sha256(b"logo").hexdigest())]))
+                self.assertTrue(any(row.get("path") == str(cycle / folder / "logo.svg") for row in facts))
+                self.assertFalse(any(row.get("path") == str(project / "brand") for row in facts))
+                self.assertEqual(facts, d.cycle_results(root, record))
+                declaration["applied"] = True
+                data = json.dumps(declaration).encode(); (cycle / rel).write_bytes(data)
+                rows[2].update(byte_size=len(data), content_digest="sha256:" + hashlib.sha256(data).hexdigest())
+                (project / "brand").mkdir(); (project / "brand/logo.svg").write_bytes(b"overwritten")
+                record["completion"] = d.target_membership(root, record, document)
+                self.assertFalse(any(row.get("path") == str(project / "brand") for row in d.cycle_results(root, record)))
+
+
 if __name__ == "__main__":
     unittest.main()
