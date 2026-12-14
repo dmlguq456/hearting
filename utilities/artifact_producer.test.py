@@ -4039,7 +4039,10 @@ class RecoveryTest(ProducerTestBase):
                 entrance = d.entrance_snapshot(self.root)
                 candidate = next(row for row in entrance["candidates"] if row.get("target") == str(outside))
                 self.assertEqual(candidate["id"], copy_id)
-                self.assertEqual(d.open_target(self.root, copy_id)["path"], str(outside))
+                self.assertEqual(candidate["version_short"], digest(outside.read_bytes())[:12])
+                opened = d.open_target(self.root, copy_id)
+                self.assertEqual(opened["path"], str(outside))
+                self.assertEqual(opened["version"]["sha256"], digest(outside.read_bytes()))
                 self.assertEqual(entrance["coverage"], "complete" if restore else "partial")
                 rows = entrance["deliverables"] + entrance["candidates"]
                 self.assertFalse(any(row.get("target") == str(project / "web/guide.md") for row in rows))
@@ -4055,6 +4058,127 @@ class RecoveryTest(ProducerTestBase):
                     self.assertIsNone(failure)
                 else:
                     self.assertEqual((failure["reason"], failure["needs_git"]), ("git-diff-unavailable", True))
+
+    def test_document_partial_git_failure_keeps_stable_links_and_prior_facts(self):
+        import artifact_entrance
+        import deliverables as d
+        self.activate()
+        digest = lambda body: hashlib.sha256(body).hexdigest()
+        for legacy, web_changed in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(legacy=legacy, web_changed=web_changed), mock.patch.object(artifact_entrance, "request_refresh"):
+                project = Path(self._tmp.name) / f"retry-{legacy}-{web_changed}"
+                project.mkdir()
+                env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                       "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+                git("init", "-q")
+                (project / "web").mkdir()
+                (project / "web/guide.md").write_bytes(b"web before")
+                git("add", "web")
+                git("commit", "-qm", "initial")
+                initial = git("rev-parse", "HEAD")
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=project.name, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                membership = d.target_membership
+                def seal(*args, **kwargs):
+                    result = membership(*args, **kwargs)
+                    if legacy:
+                        for target in result["targets"]:
+                            target.pop("artifact_id", None)
+                    return result
+                with mock.patch.object(d, "target_membership", side_effect=seal):
+                    run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                    if web_changed:
+                        (project / "web/guide.md").write_bytes(b"web after")
+                    (project / "mobile").mkdir()
+                    (project / "mobile/guide.md").write_bytes(b"mobile after")
+                    git("add", "web", "mobile")
+                    git("commit", "-qm", "published")
+                    declarations = [{"path": f"{area}/guide.md", "version": {"sha256": digest((project / area / "guide.md").read_bytes())}}
+                                    for area in ("web", "mobile")]
+                    self.write_output(run, "draft/target.json", json.dumps(declarations).encode())
+                    self.close(route, route_file, commit=git("rev-parse", "HEAD"))
+                    P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                declaration_id = next(row[2] for row in d._manifest_facts(manifest) if row[0] == "artifacts/draft/target.json")
+                sealed_id = next(row.get("artifact_id") for row in record["completion"]["targets"] if row["path"] == str(project / "mobile/guide.md"))
+                expected = sealed_id if web_changed and not legacy else declaration_id
+                original = d._git_read
+                def unreadable_web(repo, args, **kwargs):
+                    if args[0] == "ls-tree" and "web/guide.md" in args:
+                        return subprocess.CompletedProcess(args, 128, b"", b"fixture unavailable")
+                    return original(repo, args, **kwargs)
+                def row():
+                    view = d.entrance_snapshot(self.root)
+                    return view, next((item for item in view["deliverables"] + view["candidates"]
+                                       if item.get("target") == str(project / "mobile/guide.md")), None)
+                if (self.root / d.LIST_DIR).exists():
+                    shutil.rmtree(self.root / d.LIST_DIR)
+                with mock.patch.object(d, "_git_read", side_effect=unreadable_web):
+                    d.update(self.root, run["cycle_id"], git=True)
+                    view, mobile = row()
+                    self.assertEqual(view["coverage"], "partial")
+                    self.assertIsNone(mobile)
+                    if sealed_id:
+                        self.assertEqual(d.open_target(self.root, sealed_id)["reason"], "not-found")
+                d.update(self.root, run["cycle_id"], git=True)
+                view, mobile = row()
+                if legacy and web_changed:
+                    self.assertIsNone(mobile)
+                    self.assertEqual(view["coverage"], "partial")
+                    self.assertEqual(d.open_target(self.root, declaration_id)["reason"], "not-found")
+                    shutil.rmtree(self.root / d.LIST_DIR)
+                    d.update(self.root, run["cycle_id"], git=True)
+                    self.assertIsNone(row()[1])
+                    continue
+                self.assertEqual(view["coverage"], "complete")
+                self.assertEqual(mobile["id"], expected)
+                self.assertEqual(d.open_target(self.root, expected)["path"], str(project / "mobile/guide.md"))
+                with mock.patch.object(d, "_git_read", side_effect=unreadable_web):
+                    d.update(self.root, run["cycle_id"], git=True)
+                    view, mobile = row()
+                    self.assertEqual(view["coverage"], "partial")
+                    self.assertEqual(mobile["id"], expected)
+                    self.assertEqual(mobile["version_short"], digest(b"mobile after")[:12])
+                    self.assertEqual(d.open_target(self.root, expected)["path"], str(project / "mobile/guide.md"))
+                if not legacy and not web_changed:
+                    # A whole-source failure did not reverify any saved row,
+                    # even if it was verified in an earlier refresh.
+                    with mock.patch.object(d, "_collect_facts", side_effect=ValueError("git-diff-unavailable")):
+                        d.update(self.root, run["cycle_id"], git=True)
+                    self.assertEqual(d.open_target(self.root, expected)["version"], {"kind": "unknown"})
+                    d.update(self.root, run["cycle_id"], git=True)
+                # A transient failure cannot erase a link already published
+                # from this very same seal. An unreadable Git version is unknown.
+                obj = project / ".git" / "objects" / initial[:2] / initial[2:]
+                saved = project.parent / (project.name + "-initial-object")
+                obj.rename(saved)
+                try:
+                    d.update(self.root, run["cycle_id"], git=True)
+                    view, mobile = row()
+                    self.assertEqual(view["coverage"], "partial")
+                    self.assertEqual(mobile["id"], expected)
+                    self.assertIsNone(mobile["version_short"])
+                    opened = d.open_target(self.root, expected)
+                    self.assertEqual(opened["path"], str(project / "mobile/guide.md"))
+                    self.assertEqual(opened["version"], {"kind": "unknown"})
+                finally:
+                    saved.rename(obj)
+                for rebuild in (False, True):
+                    if rebuild:
+                        shutil.rmtree(self.root / d.LIST_DIR)
+                    d.update(self.root, run["cycle_id"] if rebuild else None, git=True)
+                    view, mobile = row()
+                    self.assertEqual(view["coverage"], "complete")
+                    self.assertEqual(mobile["id"], expected)
+                    self.assertEqual(mobile["version_short"], digest(b"mobile after")[:12])
+                    self.assertEqual(d.open_target(self.root, expected)["path"], str(project / "mobile/guide.md"))
 
     def test_completed_document_ignores_stale_from_copy(self):
         import deliverables as d

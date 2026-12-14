@@ -1583,7 +1583,9 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                     uncertain_evidence.append((target, evidence))
                     facts.append({"source_key": f"cycle:{record['cycle_id']}:unbound:{route.get('route_id')}:{target.get('path')}",
                                   "coverage": {"failed": True}, "completion_targets_incomplete": True,
-                                  "document_retry_reason": retry_reason})
+                                  "document_retry_reason": retry_reason,
+                                  "document_deferred_source_key": f"cycle:{record['cycle_id']}:document:{target.get('rel')}:{target.get('path')}",
+                                  "document_evidence_verified": False})
                     continue
                 if result is None:
                     continue
@@ -1601,6 +1603,15 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                                  and item.get("path") != target.get("path")]
                 other_evidence = [row for _, row in other_results]
                 identifier = evidence[2]
+                if any(row and row[2] == identifier for _, row in uncertain_evidence):
+                    # Once the unreadable target is judged, this shared ID may
+                    # belong to one target or require target-specific IDs. Do
+                    # not publish an ID that would change on the same seal.
+                    facts.append({"source_key": f"cycle:{record['cycle_id']}:unbound:{route.get('route_id')}:{target.get('path')}",
+                                  "coverage": {"failed": True}, "completion_targets_incomplete": True,
+                                  "document_deferred_source_key": f"cycle:{record['cycle_id']}:document:{target.get('rel')}:{target.get('path')}",
+                                  "document_evidence_verified": True})
+                    continue
                 if any(row and row[2] == identifier for row in other_evidence):
                     source = target.get("from")
                     rel = (source if isinstance(source, str) and source.startswith("artifacts/") else
@@ -1619,6 +1630,7 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                                       "coverage": {"failed": True}, "completion_targets_incomplete": True})
                         continue
                 facts.append({**result, "artifact_id": identifier, "unit": "file", "kind": "document",
+                              "document_evidence_verified": True,
                               "artifact_revision_id": version_evidence[3] if version_evidence else None,
                               "observed": "cycle", "source_key": f"cycle:{record['cycle_id']}:document:{target.get('rel')}:{target.get('path')}",
                               "finished_at": record["completion"].get("at"),
@@ -3212,6 +3224,16 @@ def _update_locked(root, root_id, base, *, worker, cycle_id, listing, git, budge
         count += 1
         try:
             signature, facts, dependencies = _collect_facts(root, source, git=git, git_budget=git_budget)
+            deferred = {row["document_deferred_source_key"]: row.get("document_evidence_verified", False)
+                        for row in facts if row.get("document_deferred_source_key")}
+            if deferred and signature is not None:
+                old = _cached_source(base, root_id, key)
+                # Only reuse facts bound to the same unchanged source and
+                # dependencies. A changed seal or removed source replaces them.
+                if old and old.get("signature") == signature and old.get("dependencies") == dependencies:
+                    prior_facts = _read_pieces(base / "sources" / _digest_key(key), old["pieces"], "facts")
+                    facts.extend({**row, "document_evidence_verified": deferred[row["source_key"]]}
+                                 for row in prior_facts if row.get("source_key") in deferred)
             no_objects = any("object-unavailable" in (row.get("note") or ()) for row in facts)
             changes[key] = (source, signature, facts, dependencies)
             if no_objects:
@@ -3221,6 +3243,9 @@ def _update_locked(root, root_id, base, *, worker, cycle_id, listing, git, budge
                 reason = next((row["document_retry_reason"] for row in facts if row.get("document_retry_reason")),
                               "completion-targets-incomplete")
                 _source_retry(failures, source, reason, now=now)
+                if reason.startswith("git-"):
+                    failures[key]["document_verified_keys"] = [row["source_key"] for row in facts
+                        if row.get("kind") == "document" and row.get("document_evidence_verified") is True]
                 continue
             processed += 1
             failures.pop(key, None)
@@ -3371,6 +3396,9 @@ def _evidence_state(root, item, failures=None):
     if not isinstance(failure, dict):
         return item
     reason = failure.get("reason")
+    if (reason in ("git-diff-unavailable", "git-tree-unavailable", "git-budget", "git-read-unavailable")
+            and current.get("source_key") in (failure.get("document_verified_keys") or [])):
+        return item
     if reason == "completion-targets-incomplete":
         # These rows were independently proved by the completed manifest or
         # commit; the source's partial status reports the missing declarations.
