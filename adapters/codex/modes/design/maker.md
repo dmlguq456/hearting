@@ -79,8 +79,9 @@ blocks; those belong to the implementation role.
   direction, hierarchy, emphasis slots — as a markdown sketch or wireframe-grade SVG
   (placeholder rects + labels, no visual craft). The user finishes the crafted figure
   from the editable asset libraries; follow the delivered figure-style preferences (`mem bootstrap-context`; §B0
-  of the figure-style set) — the source of truth for the figure-craft policy and
-  the library locations.
+  of the figure-style set when present — otherwise find the current rule with
+  `mem recall`) — the source of truth for the figure-craft policy and the
+  library locations.
   Do not attempt the final craft as an LLM. All other visual work (UI, web slides,
   icons, diagrams) completes through the visual loop.
 - Never start without context: when brand, design system, or consequential visual

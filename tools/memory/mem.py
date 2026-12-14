@@ -3632,11 +3632,9 @@ def supersede(rid, by_rid, *, allow_origin_downgrade=False):
             return False
         old_meta, _ = _row_to_meta(old)
         new_meta, _ = _row_to_meta(new)
-        # Legacy profile records may be superseded by preferences (the
-        # profile-retirement road); pending delivery stays protected.
         for meta in (old_meta, new_meta):
-            if meta.get("delivery_state") == "pending":
-                print("[supersede] refused pending-delivery record")
+            if meta.get("type") == "profile" or meta.get("delivery_state") == "pending":
+                print("[supersede] refused profile or pending-delivery record")
                 return False
         if old_meta.get("status") != "active" or new_meta.get("status") != "active":
             print("[supersede] both records must be active")
@@ -3700,8 +3698,8 @@ def activate(rid):
         if meta.get("status") != "superseded":
             print(f"[activate] refused non-superseded record: {rid}")
             return False
-        if meta.get("delivery_state") == "pending":
-            print("[activate] refused pending-delivery record")
+        if meta.get("type") == "profile" or meta.get("delivery_state") == "pending":
+            print("[activate] refused profile or pending-delivery record")
             return False
         successor = meta.get("superseded_by")
         if successor and con.execute(

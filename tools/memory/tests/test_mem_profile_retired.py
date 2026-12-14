@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The profile path is retired: commands guide and exit 2, inject omits it,
-and legacy profile records can be superseded by preferences and reactivated.
+and legacy profile records stay archived (supersede still refuses them).
 
 Preferences (durable `preference` records) replace per-aspect profile bodies.
 Workers receive relevant preferences through `bootstrap-context`; the main
@@ -144,14 +144,12 @@ class ProfileRetiredTest(unittest.TestCase):
         self.assertNotIn("user profile", out)
         self.assertNotIn("profile aspects", out)
 
-    def test_profile_can_be_superseded_by_preference_and_activated_back(self):
-        done = self.mem("supersede", self.profile_id, "--by", self.pref1_id)
-        self.assertIn("[supersede]", done.stdout)
-        self.assertEqual(self.status(self.profile_id), "superseded")
-        # The way back opens once the successor is itself superseded.
-        self.mem("supersede", self.pref1_id, "--by", self.pref2_id)
-        back = self.mem("activate", self.profile_id)
-        self.assertIn("[activate]", back.stdout)
+    def test_profile_supersede_stays_refused(self):
+        # Archived profile records cannot be superseded or reactivated; the
+        # v2 sync graph refuses profile endpoints, so the CLI refuses too.
+        refused = self.mem("supersede", self.profile_id, "--by", self.pref1_id, check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("refused profile", refused.stdout)
         self.assertEqual(self.status(self.profile_id), "active")
 
     def test_pending_delivery_stays_protected_from_supersede(self):

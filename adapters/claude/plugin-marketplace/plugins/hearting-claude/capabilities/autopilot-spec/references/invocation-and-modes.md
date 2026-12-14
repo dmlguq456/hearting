@@ -53,7 +53,7 @@ At invocation, inspect the request and cwd to distinguish a new run from re-entr
 | Material | Purpose | Priority |
 |---|---|---|
 | Delivered coding-convention preferences (`bootstrap-context`) | User's cross-project conventions: model directories, configs, prefixes, preferred layers, frameworks | Second: cross-project default/fallback |
-| `<artifact-root>/analysis_project/code/experiment_conventions.md` | Actual conventions for this project | **First**: wins on conflict; memory profile 07 only fills gaps |
+| `<artifact-root>/analysis_project/code/experiment_conventions.md` | Actual conventions for this project | **First**: wins on conflict; delivered coding-convention preferences only fill gaps |
 | `<artifact-root>/analysis_project/code/similar_models.md` | Similarity among models in this project | First reference-source candidate for scaffold Phase 0 |
 | `<artifact-root>/research/<topic>/` | External repository cards and Quick verify commands from `07_resources` | Second reference-source candidate for Phase 0 and verification source for Phase 1.5 |
 

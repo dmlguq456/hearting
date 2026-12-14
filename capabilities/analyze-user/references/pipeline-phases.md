@@ -150,9 +150,9 @@ Procedure:
 2. For each aspect:
    - `init`: snapshot the preferences the aspect previously wrote (found by topic recall) under `_internal/versions/v{N}/`, then supersede them with the new verified set.
    - `update`: recall the current preferences for the aspect's topics, merge verified patterns, and label additions, replacements, and removals.
-   - Write each pattern with `python3 <agent-home>/tools/memory/mem.py add durable preference <body> --scope global` plus topic and origin tags. The preference write path keys each rule so re-running the same aspect updates rather than duplicates it.
+   - Workers return each verified pattern with its evidence; only the main session writes. For each pattern the main session runs `python3 <agent-home>/tools/memory/mem.py add durable preference <body> --scope global --source <fixed subject for this rule> --topic <audience topics> --tags preference-origin:<direct|observed> --links <evidence:<ref> for a direct instruction; approval:<ref> only when the user's consent to keep the observed pattern is on record>`. The fixed subject plus the exact audience topics key the rule, so re-running the aspect with reworded bodies updates the same record; without the ground link the origin drops and the write stays unkeyed.
    - Never splice into a legacy `type=profile` record: profiles are retired (see `MEMORY.md §7.6`), and a partial body through a source upsert would destroy the rest.
-3. Read back each written preference with `mem recall` / `mem show` and compare topics and body. A mismatch fails loudly for manual inspection.
+3. Read back each written preference with `mem show <id>` and verify the saved source, origin tag, links, topics, and body; report the resulting ID line. A mismatch (dropped origin, empty links, unexpected source) fails loudly for manual inspection — do not silently accept an unkeyed copy.
 
 ### Phase 5b: Extract PPTX Objects — figure aspect only
 
@@ -160,7 +160,7 @@ Extract vector slide objects as a user reference library. The LLM does not recre
 
 1. Convert every slide in `figure_ppt/*.pptx`, or the corresponding converted PDF, with `pdftocairo -svg -f N -l N <pdf> out.svg`.
 2. Store `<agent-home>/user_profile/assets/figure/svg/<base>_slide-N.svg` and optionally copy representative slides to canonical `ex1_*.svg` anchors.
-3. Update profile 01 §B0 to point to the SVG library rather than raster previews.
+3. Point the delivered figure-style preference about asset libraries at the SVG library rather than raster previews (supersede that one preference; do not rewrite unrelated rules).
 
 Return extracted-slide count and canonical anchors. If the source library is absent, report it and provide layout guidance only; do not attempt LLM reconstruction.
 
@@ -176,7 +176,7 @@ Append to `<agent-home>/user_profile/_internal/pipeline_summary.md`:
 **Consensus distribution**: confidence 1.0 = {n_high} · 0.6 = {n_medium} · 0.3 (quarantine) = {n_low}
 **Quarantine outcome (Phase 4 QA)**: promoted {n_up} · dropped {n_drop} · open question {n_oq}
 **QA findings**: 🔴 {n_red} 🟡 {n_yellow} 🟢 {n_green} (resolved {res})
-**Affected records**: {profile record source list in user-profile:<stem> form}
+**Affected records**: {preference record IDs written this run, with their fixed --source subjects}
 **Retry count**: {0 / 1 / 2 if any}
 **Figure reproduction gap**: {convergence by axis, loop count, residual source-replication-only / open question}
 **Total time**: ~{minutes}
