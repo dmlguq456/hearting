@@ -1227,6 +1227,58 @@ class PeerHistoryCleanupTest(IsolatedCase):
         self.assertEqual(result["removed"], 0)
         self.assertTrue(all(path.exists() for path in kept.values()))
 
+    def _unfinished(self, ref, state, created, sid="A"):
+        pending_dir = peer_steward.peer_message._pending_dir()
+        pending_dir.mkdir(parents=True, exist_ok=True)
+        row = {"ref": ref, "state": state, "created": created,
+               "to": {"harness": "claude", "session_id": sid},
+               "from": {"harness": "runtime", "session_id": None}}
+        path = pending_dir / (ref + ".json")
+        path.write_text(json.dumps(row))
+        return path
+
+    def test_stale_unfinished_row_with_absent_recipient_is_archived(self):
+        import peer_steward_duties as duties
+        now = time.time()
+        stale = self._unfinished("a" * 32, "pending", now - 31 * 86400)
+        young = self._unfinished("b" * 32, "queued", now - 86400)
+        with mock.patch.object(duties, "_peer_archive_observation",
+                               return_value=(set(), {})):
+            result = peer_steward._prune_received_peer_history(now=now)
+        self.assertEqual(result["archived"], 1)
+        self.assertFalse(stale.exists())
+        archive = peer_steward.peer_message._pending_dir().parent / "archive"
+        self.assertTrue((archive / ("a" * 32 + ".json")).exists())
+        self.assertTrue(young.exists())
+        self.assertNotIn("a" * 32 + ".json",
+                         {p.name for p in peer_steward.peer_message._pending_dir().glob("*.json")})
+
+    def test_stale_unfinished_row_stays_when_absence_is_unconfirmed(self):
+        import peer_steward_duties as duties
+        now = time.time()
+        stale = self._unfinished("c" * 32, "unverified", now - 31 * 86400)
+        with mock.patch.object(duties, "_peer_archive_observation",
+                               return_value=(None, None)):
+            result = peer_steward._prune_received_peer_history(now=now)
+        self.assertEqual(result["archived"], 0)
+        self.assertTrue(stale.exists())
+
+    def test_stale_unfinished_row_stays_for_live_or_parked_recipient(self):
+        import peer_steward_duties as duties
+        now = time.time()
+        live_row = self._unfinished("d" * 32, "pending", now - 31 * 86400)
+        parked_row = self._unfinished("e" * 32, "queued", now - 31 * 86400, sid="A")
+        with mock.patch.object(duties, "_peer_archive_observation",
+                               return_value=({("claude", "A")}, {})):
+            self.assertEqual(
+                peer_steward._prune_received_peer_history(now=now)["archived"], 0)
+        with mock.patch.object(duties, "_peer_archive_observation",
+                               return_value=(set(), {"successor": {"a": {"session_id": "B"}}})):
+            self.assertEqual(
+                peer_steward._prune_received_peer_history(now=now)["archived"], 0)
+        self.assertTrue(live_row.exists())
+        self.assertTrue(parked_row.exists())
+
     def _lock(self, ref, mtime):
         path = peer_steward.peer_message._pending_dir() / (".lock-" + ref)
         path.touch(mode=0o600)

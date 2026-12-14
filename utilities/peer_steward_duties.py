@@ -344,6 +344,10 @@ RECONCILE_DUE_SECONDS = 6 * 3600
 RECONCILE_MAX_ROWS = 500
 RECONCILE_TIME_BUDGET_S = 5.0
 PEER_HISTORY_RETENTION_SECONDS = 7 * 86400
+# Unfinished rows (queued/pending/unverified) whose recipient is confirmed
+# absent move to peer-messages/archive/ at this age instead of being read by
+# every scan forever. Archive, never delete: the row stays recoverable.
+PEER_ARCHIVE_AFTER_SECONDS = 30 * 86400
 RETIRE_ACTIVITY_SECONDS = 14 * 86400
 RETIRE_ARCHIVE_SECONDS = 30 * 86400
 MAINTENANCE_DUE_SECONDS = 6 * 3600
@@ -636,8 +640,106 @@ def _peer_history_order(name):
     return (name.startswith(".lock-"), name)
 
 
+def _peer_archive_observation(dispatch_root):
+    """(live recipients, parked-link table) for the archive rule, or (None, None).
+
+    Strict counterpart of ``_live_recipients``: an unreadable native table, an
+    unreadable jobs registry or an unreadable parked-link table observes
+    nothing, so the caller keeps every row it cannot judge."""
+    try:
+        import peer_address
+        sessions = peer_address.native_sessions()
+    except Exception:  # noqa: BLE001 - unobserved is not absent
+        return None, None
+    from harness_capabilities import HARNESSES, parent_completion
+    from dispatch_seat_handover import _registered_parent_harness
+    live = set()
+    for row in sessions or []:
+        harness, value = row.get("harness"), row.get("sid")
+        if (harness in HARNESSES and isinstance(value, str) and value
+                and parent_completion(harness).get("carrier")):
+            live.add((harness, value))
+    try:
+        from dispatch_supervision import _rows
+        for status, meta in _rows(dispatch_root / "jobs.log").values():
+            if status not in {"open", "running"}:
+                continue
+            sid = str(meta.get("parent_sid") or "")
+            harness = _registered_parent_harness(meta)
+            if sid and harness in HARNESSES and parent_completion(harness).get("carrier"):
+                live.add((harness, sid))
+    except Exception:  # noqa: BLE001 - unobserved is not absent
+        return None, None
+    try:
+        tools = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        from fleet import session_registry
+        parked = session_registry.parked_links("claude")
+    except Exception:  # noqa: BLE001 - unobserved is not absent
+        return None, None
+    return live, parked
+
+
+def _peer_recipient_confirmed_absent(row, live, parked):
+    recipient = peer_message.pending_delivery_recipient(row)
+    if not isinstance(recipient, dict):
+        return False
+    harness, sid = recipient.get("harness"), recipient.get("session_id")
+    if harness not in ("claude", "codex", "opencode") or not isinstance(sid, str) or not sid:
+        return False
+    if (harness, sid) in live:
+        return False
+    if harness == "claude" and isinstance(parked, dict):
+        lowered = sid.lower()
+        for key in ("origin", "successor"):
+            table = parked.get(key)
+            if isinstance(table, dict) and lowered in table:
+                return False
+    return True
+
+
+def _archive_stale_peer_row(pending_dir, ref, *, cutoff_created, absent):
+    """Move one stale unfinished row to peer-messages/archive; never deletes.
+
+    Re-reads the row under its pending lock and re-checks state, age and the
+    recipient before the move, so a row changed since the walk read it keeps
+    its place. The rowless ref lock goes with the existing prune helper."""
+    archive_dir = pending_dir.parent / "archive"
+    try:
+        with peer_message.pending_lock(ref):
+            row = json.loads((pending_dir / (ref + ".json")).read_text(encoding="utf-8"))
+            if not row or row.get("state") not in ("queued", "pending", "unverified"):
+                return False
+            created = row.get("created")
+            if (not isinstance(created, (int, float)) or isinstance(created, bool)
+                    or not created < cutoff_created):
+                return False
+            if not absent(row):
+                return False
+            if archive_dir.is_symlink() or archive_dir.parent.is_symlink():
+                return False
+            archive_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if archive_dir.is_symlink():
+                return False
+            os.replace(pending_dir / (ref + ".json"), archive_dir / (ref + ".json"))
+            directory_fd = os.open(pending_dir, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+    except Exception:  # noqa: BLE001 - any doubt keeps the row where it is
+        return False
+    peer_message.remove_rowless_ref_lock(pending_dir, ref, created_before=cutoff_created)
+    return True
+
+
 def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None):
     """Drop received queue rows past the 7-day history window; transfers stay.
+
+    The same walk archives unfinished (queued/pending/unverified) rows older
+    than 30 days whose recipient is confirmed absent and unparked to
+    ``peer-messages/archive/`` (moved, never deleted), counted in ``archived``.
 
     A dropped row's visible-text fingerprint hint (`.display/<sha256>/<ref>`) goes with it, and
     the fingerprint folder once empty.
@@ -656,8 +758,9 @@ def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None
     """
     now = time.time() if now is None else float(now)
     cutoff = now - PEER_HISTORY_RETENTION_SECONDS
-    result = {"removed": 0, "locks_removed": 0, "examined": 0, "cursor": None,
-              "complete": True}
+    archive_cutoff = now - PEER_ARCHIVE_AFTER_SECONDS
+    result = {"removed": 0, "archived": 0, "locks_removed": 0, "examined": 0,
+              "cursor": None, "complete": True}
     try:
         pending_dir = peer_message._pending_dir()
         with os.scandir(pending_dir) as entries:
@@ -670,6 +773,13 @@ def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None
                    key=_peer_history_order)
     start_after = start_after if isinstance(start_after, str) and start_after else None
     last = start_after
+    observation_box = []
+
+    def archive_observation():
+        if not observation_box:
+            observation_box.append(
+                _peer_archive_observation(pending_dir.parent.parent))
+        return observation_box[0]
     for name in names:
         if (start_after is not None
                 and _peer_history_order(name) <= _peer_history_order(start_after)):
@@ -691,6 +801,18 @@ def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None
             row = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        if isinstance(row, dict) and row.get("state") in ("queued", "pending", "unverified"):
+            # Unfinished rows are never deleted; a stale one whose recipient
+            # is confirmed absent (and unparked) leaves the scanned folder
+            # for the archive instead of being read by every scan forever.
+            live, parked = archive_observation()
+            if live is not None and _archive_stale_peer_row(
+                    pending_dir, name[:-5], cutoff_created=archive_cutoff,
+                    absent=lambda fresh: _peer_recipient_confirmed_absent(
+                        fresh, live, parked)):
+                result["archived"] += 1
+                rows.discard(name)
+            continue
         if not isinstance(row, dict) or row.get("state") != "received":
             continue
         received = row.get("received_at")
@@ -707,7 +829,7 @@ def _prune_received_peer_history(*, now=None, deadline_ns=None, start_after=None
         shown = row.get("display")
         if isinstance(shown, dict):
             peer_message.remove_display_hint(row.get("ref"), shown.get("sha256"))
-    if result["removed"]:
+    if result["removed"] or result["archived"]:
         try:
             import dispatch_recipient_inbox as inbox
             peer_message.rebuild_recipient_index(
