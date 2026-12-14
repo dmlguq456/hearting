@@ -73,6 +73,7 @@ SSH_BRIDGE_MAX_SOCKET_ROWS = 32768
 SSH_BRIDGE_MAX_FDS = 256
 SSH_BRIDGE_MAX_CONNECTIONS = 256
 SSH_BRIDGE_ENV_BYTES = 1024 * 1024
+SSH_BRIDGE_MAX_PROXY_CHILDREN = 8
 def _declared_session_env():
     """`{harness: (variable, ...)}` as the readable adapters declare it (`session_identity`)."""
     here = str(Path(__file__).resolve().parent)
@@ -605,11 +606,17 @@ def _unix_listener_inodes(proc_root=Path("/proc")):
 
 def _local_proc_identity(pid, proc_root=Path("/proc")):
     """Read the stable process start time only for this effective user."""
+    stat = _local_proc_stat(pid, proc_root)
+    return None if stat is None else stat[0]
+
+
+def _local_proc_stat(pid, proc_root=Path("/proc")):
+    """Read (start time, parent PID) only for a process of this effective user."""
     root = Path(proc_root) / str(pid)
     try:
         text = (root / "stat").read_text(encoding="utf-8", errors="replace")
         rest = text[text.rfind(")") + 2:].split()
-        start = int(rest[19])
+        start, parent = int(rest[19]), int(rest[1])
         status = (root / "status").read_text(encoding="utf-8", errors="replace")
         effective = None
         for line in status.splitlines():
@@ -619,7 +626,7 @@ def _local_proc_identity(pid, proc_root=Path("/proc")):
                 break
     except (OSError, ValueError, IndexError):
         return None
-    return start if effective == os.geteuid() else None
+    return (start, parent) if effective == os.geteuid() else None
 
 
 def _is_ssh_process(pid, proc_root=Path("/proc")):
@@ -1715,6 +1722,44 @@ def _socket_inodes(pid, proc_root=Path("/proc")):
     return inodes
 
 
+def _ssh_proxy_children(pid, proc_root=Path("/proc")):
+    """Bounded direct-child PIDs of an ssh client: its ProxyCommand candidates.
+
+    The kernel's children list only nominates; a candidate's own stat must still
+    name this ssh as its parent before any of its sockets count.
+    """
+    path = os.path.join(os.fspath(proc_root), str(pid), "task", str(pid), "children")
+    try:
+        with open(path, "rb") as handle:
+            tokens = handle.read(4096).split()
+    except OSError:
+        return []
+    return [int(token) for token in tokens if token.isdigit()][:SSH_BRIDGE_MAX_PROXY_CHILDREN]
+
+
+def _ssh_proxy_carrier(child, ssh_pid, owner, unix_listener_inodes, proc_root=Path("/proc")):
+    """Return (start, socket inodes) when a ProxyCommand child carries this ssh's transport.
+
+    With `ProxyCommand` the ssh client keeps only pipes and its direct child holds the
+    TCP socket. The socket counts only when that child is this user's, names the same
+    one session as the ssh, holds no Unix listener, and keeps its start time and
+    parent across the read. An `ssh -W` (ProxyJump) child is read as its own client.
+    """
+    if _is_ssh_process(child, proc_root):
+        return None
+    before = _local_proc_stat(child, proc_root)
+    if before is None or before[1] != ssh_pid:
+        return None
+    if _unique_session_owner(_local_identity_env(child, proc_root)) != owner:
+        return None
+    inodes = _socket_inodes(child, proc_root)
+    if inodes is None or inodes & unix_listener_inodes:
+        return None
+    if _local_proc_stat(child, proc_root) != before:
+        return None
+    return before[0], inodes
+
+
 def _ssh_session_bridges_for_pid(pid, sockets, unix_listener_inodes,
                                  proc_root=Path("/proc")):
     # The ssh test is the cheaper filter for the host's many other processes.
@@ -1730,22 +1775,28 @@ def _ssh_session_bridges_for_pid(pid, sockets, unix_listener_inodes,
     inodes = _socket_inodes(pid, proc_root)
     if inodes is None or inodes & unix_listener_inodes:
         return []
+    holders = [({"_pid": pid, "_proc_start": before}, inodes)]
+    for child in _ssh_proxy_children(pid, proc_root):
+        carrier = _ssh_proxy_carrier(child, pid, owner, unix_listener_inodes, proc_root)
+        if carrier is not None:
+            holders.append(({"_pid": child, "_proc_start": carrier[0],
+                             "_ssh_pid": pid, "_ssh_start": before}, carrier[1]))
     after = _local_proc_identity(pid, proc_root)
     if before != after or not _is_ssh_process(pid, proc_root):
         return []
     rows = []
-    for inode in sorted(inodes):
-        connection = sockets.get(inode)
-        if connection is None:
-            continue
-        rows.append({
-            "_pid": pid,
-            "_proc_start": before,
-            "_socket_inode": inode,
-            "client_address": connection[0], "client_port": connection[1],
-            "server_address": connection[2], "server_port": connection[3],
-            "owner": dict(owner),
-        })
+    for holder, held in holders:
+        for inode in sorted(held):
+            connection = sockets.get(inode)
+            if connection is None:
+                continue
+            rows.append({
+                **holder,
+                "_socket_inode": inode,
+                "client_address": connection[0], "client_port": connection[1],
+                "server_address": connection[2], "server_port": connection[3],
+                "owner": dict(owner),
+            })
     return rows
 
 
@@ -1778,7 +1829,11 @@ def _deduplicate_ssh_session_bridges(rows):
 
 
 def collect_ssh_session_bridges(proc_root=Path("/proc")):
-    """Collect transient exact session evidence for live direct SSH transports."""
+    """Collect transient exact session evidence for live direct SSH transports.
+
+    The transport socket is the ssh client's own or, under `ProxyCommand`, its
+    direct child's; either way the ssh client's session names the owner.
+    """
     sockets_before = _established_tcp_sockets(proc_root)
     unix_listeners_before = _unix_listener_inodes(proc_root)
     if not sockets_before or unix_listeners_before is None:
@@ -1804,12 +1859,22 @@ def collect_ssh_session_bridges(proc_root=Path("/proc")):
                       row.get("server_address"), row.get("server_port"))
         if sockets_after.get(inode) != connection:
             continue
-        if (_local_proc_identity(pid, proc_root) != row.get("_proc_start")
-                or not _is_ssh_process(pid, proc_root)):
+        ssh_pid = row.get("_ssh_pid", pid)
+        ssh_start = row.get("_ssh_start", row.get("_proc_start"))
+        if (_local_proc_identity(ssh_pid, proc_root) != ssh_start
+                or not _is_ssh_process(ssh_pid, proc_root)):
             continue
-        current_inodes = _socket_inodes(pid, proc_root)
-        if (current_inodes is None or inode not in current_inodes
-                or current_inodes & unix_listeners_after):
+        current_inodes = _socket_inodes(ssh_pid, proc_root)
+        if current_inodes is None or current_inodes & unix_listeners_after:
+            continue
+        if ssh_pid != pid:
+            # A ProxyCommand child: the same process, still this ssh's child.
+            if _local_proc_stat(pid, proc_root) != (row.get("_proc_start"), ssh_pid):
+                continue
+            current_inodes = _socket_inodes(pid, proc_root)
+            if current_inodes is None or current_inodes & unix_listeners_after:
+                continue
+        if inode not in current_inodes:
             continue
         stable.append(row)
     return _deduplicate_ssh_session_bridges(stable)

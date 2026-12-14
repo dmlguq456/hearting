@@ -2657,7 +2657,10 @@ process's allowlisted unique session identity (every declared session variable,
 legacy names included, with an empty one counted as absent, as in the process
 probe) and established socket four-tuple
 to the remote GPU ancestry's exact OpenSSH `SSH_CONNECTION` four-tuple. Both
-sides are bounded and PID/start-stable. A session variable the remote process's
+sides are bounded and PID/start-stable. When a `ProxyCommand` leaves the `ssh`
+only pipes, its same-EUID direct child's socket is the transport while that child
+names the same one session and keeps its start and parent (an `ssh -W` child is
+read as its own client). A session variable the remote process's
 own ancestry names comes first; the bridge is used only where none does. Distinct owners for one tuple,
 unreadable procfs, an SSH process that owns a Unix listener (including a
 detected ControlMaster), proxy/NAT rewriting, or a disconnected transport

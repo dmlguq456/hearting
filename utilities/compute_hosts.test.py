@@ -119,6 +119,43 @@ def write_ssh_client(proc_root, environ, client, server, *, pid=4321, inode=9101
     (proc_root / "net" / "unix").write_text(unix, encoding="ascii")
 
 
+def write_ssh_proxy_client(proc_root, ssh_environ, proxy_environ, client, server, *,
+                           ssh_pid=4321, proxy_pid=4322, inode=9101, control_master=False,
+                           proxy_uid=None, proxy_parent=None,
+                           proxy_argv=(b"/usr/bin/sss_ssh_knownhostsproxy", b"-p", b"1689",
+                                       b"gpu-host")):
+    """An `ssh` client whose ProxyCommand child holds the TCP transport.
+
+    The ssh keeps only pipes; its direct child (by default the
+    `sss_ssh_knownhostsproxy` a host-wide `ProxyCommand` starts) holds the one
+    established socket. `proxy_parent` rewrites the child's stat parent and
+    `proxy_uid` its owner; `control_master` gives the ssh a Unix listener.
+    """
+    write_ssh_client(proc_root, ssh_environ, client, server, pid=ssh_pid, inode=inode,
+                     control_master=control_master)
+    (proc_root / str(ssh_pid) / "fd" / "3").unlink()
+    (proc_root / str(ssh_pid) / "fd" / "3").symlink_to("pipe:[%d]" % (inode + 10))
+    task = proc_root / str(ssh_pid) / "task" / str(ssh_pid)
+    task.mkdir(parents=True)
+    (task / "children").write_text("%d " % proxy_pid, encoding="ascii")
+    entry = proc_root / str(proxy_pid)
+    (entry / "fd").mkdir(parents=True)
+    parent = ssh_pid if proxy_parent is None else proxy_parent
+    fields = ["S", str(parent), str(ssh_pid), str(ssh_pid), "0", "-1"] + ["0"] * 13 + ["778"]
+    comm = os.path.basename(proxy_argv[0].decode())[:15]
+    (entry / "stat").write_text("%d (%s) %s\n" % (proxy_pid, comm, " ".join(fields)),
+                                encoding="ascii")
+    uid = os.geteuid() if proxy_uid is None else proxy_uid
+    (entry / "status").write_text("Name:\t%s\nUid:\t%d\t%d\t%d\t%d\n" % ((comm,) + (uid,) * 4),
+                                  encoding="ascii")
+    (entry / "comm").write_text(comm + "\n", encoding="ascii")
+    (entry / "cmdline").write_bytes(b"\0".join(proxy_argv) + b"\0")
+    (entry / "environ").write_bytes(b"\0".join(
+        ("%s=%s" % item).encode() for item in proxy_environ.items()) + b"\0")
+    (entry / "fd" / "0").symlink_to("pipe:[%d]" % (inode + 11))
+    (entry / "fd" / "3").symlink_to("socket:[%d]" % inode)
+
+
 def terminate_and_reap(process, timeout=2):
     if process.poll() is None:
         try:
@@ -1422,6 +1459,130 @@ class ComputeHostsTest(unittest.TestCase):
                                  ("ssh-connection+ancestry", "claude", "parent-7f-session"))
                 self.assertEqual((session_owner["harness"], session_owner["id"]),
                                  ("claude", "parent-7f-session"))
+
+    @staticmethod
+    def _remote_owner_through(bridges, ssh_connection):
+        """The remote probe's owner for one GPU process carrying `ssh_connection` only."""
+        remote = probe_namespace()
+        remote["SSH_SESSION_BRIDGES"] = remote["load_ssh_session_bridges"](bridges)
+        remote["OWNER_CLAIMS"] = []
+        remote["proc_stat"] = mock.Mock(return_value={"ppid": 0, "pgid": 7, "start": 99,
+                                                      "state": "S"})
+        remote["same_euid"] = mock.Mock(return_value=True)
+        remote["harness_process"] = mock.Mock(return_value=None)
+        remote["identity_env"] = mock.Mock(return_value={"SSH_CONNECTION": ssh_connection})
+        return remote["process_owner"](7, 99)
+
+    def test_proxy_command_child_carries_the_ssh_session_bridge(self):
+        """A host-wide `ProxyCommand` leaves the ssh client only pipes; its child holds the socket.
+
+        The child's established socket bridges the ssh's session only when both name the same
+        one session, the child is this user's and still the ssh's child, and the ssh holds no
+        ControlMaster listener.
+        """
+        module = load_module()
+        empty = {key: "" for key, _harness in module.SESSION_ENV_KEYS}
+        session = {**empty, "PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "parent-7f-session"}
+        client, server = ("192.0.2.10", 41000), ("198.51.100.20", 1689)
+
+        proc_root = self.root / "proc-proxy"
+        write_ssh_proxy_client(proc_root, session, session, client, server)
+        bridges = module.collect_ssh_session_bridges(proc_root)
+        self.assertEqual(bridges, [{
+            "client_address": client[0], "client_port": client[1],
+            "server_address": server[0], "server_port": server[1],
+            "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"},
+        }])
+        owner, reason, session_owner = self._remote_owner_through(
+            bridges, "%s %d %s %d" % (*client, *server))
+        self.assertIsNone(reason)
+        self.assertEqual((owner["source"], owner["harness"], owner["id"]),
+                         ("ssh-connection+ancestry", "claude", "parent-7f-session"))
+        self.assertEqual((session_owner["harness"], session_owner["id"]),
+                         ("claude", "parent-7f-session"))
+
+        other = {**session, "CLAUDE_CODE_SESSION_ID": "other-session"}
+        cases = {
+            "control-master parent": {"control_master": True},
+            "proxy without session": {"proxy_environ": {"PATH": "/usr/bin"}},
+            "proxy with another session": {"proxy_environ": other},
+            "proxy with two sessions": {"proxy_environ": {**session, "CODEX_THREAD_ID": "sid-two"}},
+            "ssh without session": {"ssh_environ": {"PATH": "/usr/bin"}},
+            "another user's proxy": {"proxy_uid": os.geteuid() + 1},
+            "reparented proxy": {"proxy_parent": 1},
+        }
+        for index, (name, change) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                proc_root = self.root / ("proc-proxy-%d" % index)
+                ssh_environ = change.pop("ssh_environ", session)
+                proxy_environ = change.pop("proxy_environ", session)
+                write_ssh_proxy_client(proc_root, ssh_environ, proxy_environ, client, server,
+                                       **change)
+                self.assertEqual(module.collect_ssh_session_bridges(proc_root), [])
+
+    def test_proxy_bridge_rereads_the_child_after_the_pass(self):
+        """The proxy child must be the same process, still the ssh's child, still holding the
+        socket when the pass is re-read; otherwise its socket forms no bridge."""
+        module = load_module()
+        session = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "parent-7f-session"}
+        client, server = ("192.0.2.10", 41000), ("198.51.100.20", 1689)
+        listeners = module._unix_listener_inodes
+
+        def rewrite_stat(entry, index, value):
+            head, rest = (entry / "stat").read_text(encoding="ascii").rsplit(")", 1)
+            fields = rest.split()
+            fields[index] = value
+            (entry / "stat").write_text(head + ") " + " ".join(fields) + "\n", encoding="ascii")
+
+        changes = {
+            "unchanged": lambda proxy: None,
+            "restarted": lambda proxy: rewrite_stat(proxy, 19, "779"),
+            "reparented": lambda proxy: rewrite_stat(proxy, 1, "1"),
+            "socket closed": lambda proxy: (proxy / "fd" / "3").unlink(),
+        }
+        for index, (name, change) in enumerate(changes.items()):
+            with self.subTest(change=name):
+                proc_root = self.root / ("proc-reread-%d" % index)
+                write_ssh_proxy_client(proc_root, session, session, client, server)
+                calls = []
+
+                def between_passes(root, change=change, proxy=proc_root / "4322"):
+                    calls.append(root)
+                    if len(calls) == 2:  # after the pass, before its re-read
+                        change(proxy)
+                    return listeners(root)
+
+                with mock.patch.object(module, "_unix_listener_inodes",
+                                       side_effect=between_passes):
+                    bridges = module.collect_ssh_session_bridges(proc_root)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(bridges), 1 if name == "unchanged" else 0, bridges)
+
+    def test_relayed_proxies_attribute_nothing_without_the_remote_tuple(self):
+        """ProxyJump's `ssh -W` child and a relaying proxy (`nc` through SOCKS) hold a socket to
+        the relay, not to the GPU host: the GPU host's `SSH_CONNECTION` names the relay's side,
+        so no bridge matches it and nothing is attributed, as before."""
+        module = load_module()
+        session = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "parent-7f-session"}
+        client = ("192.0.2.10", 41000)
+        shapes = {
+            "proxy-jump": (("203.0.113.5", 22),
+                           (b"ssh", b"-W", b"[198.51.100.20]:22", b"jump")),
+            "socks-nc": (("203.0.113.6", 1080),
+                         (b"nc", b"-X", b"5", b"-x", b"203.0.113.6:1080",
+                          b"198.51.100.20", b"22")),
+        }
+        for index, (name, (relay, argv)) in enumerate(shapes.items()):
+            with self.subTest(shape=name):
+                proc_root = self.root / ("proc-relay-%d" % index)
+                write_ssh_proxy_client(proc_root, session, session, client, relay,
+                                       proxy_argv=argv)
+                bridges = module.collect_ssh_session_bridges(proc_root)
+                self.assertEqual([(row["server_address"], row["server_port"]) for row in bridges],
+                                 [relay])
+                owner, reason, session_owner = self._remote_owner_through(
+                    bridges, "%s 52000 198.51.100.20 22" % relay[0])
+                self.assertEqual((owner, reason, session_owner), (None, "no-exact-owner", None))
 
     def test_remote_session_alias_takes_precedence_over_the_ssh_bridge(self):
         """A remote process that names its own session keeps it; the bridge only fills a gap.
