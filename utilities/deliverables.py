@@ -688,8 +688,21 @@ def target_membership(root, record, document):
             continue
         if Path(rel).name not in ("target.json", "bundle-publication.json"):
             continue
+        if (Path(rel).name == "target.json" and rel.startswith("artifacts/designs/")
+                and any(part in ("01_refs", "02_tokens", "04_review") for part in rel.split("/"))):
+            continue
         matching = [item for item in routes if _target_belongs_to_result(item, {"rel": rel})]
         if Path(rel).name == "target.json":
+            # A same-named reference is not a result declaration at all.
+            if not matching:
+                # A result location without an eligible producer is different:
+                # it must not silently turn into an ordinary reference.
+                if (any(item.get("capability") == "autopilot-design" for item in routes)
+                        and rel.startswith(("artifacts/designs/05_handoff/",
+                                            "artifacts/designs/03_components/render/"))):
+                    result["truncated"] = True
+                    result["targets_complete"] = False
+                continue
             provenance = fact.get("provenance")
             producer = provenance.get("producer_route_id") if isinstance(provenance, dict) else None
             if producer is not None:
@@ -1276,8 +1289,42 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                                and (route.get("source_repository") or {}).get("git_common_dir")
                                and any("target-artifact" in (node.get("write_scope") or [])
                                        for node in route.get("nodes") or [])]
+    def route_targets(route):
+        targets = [target for target in completion.get("targets") or []
+                   if isinstance(target, dict) and _target_belongs_to_result(route, target)]
+        if targets_complete:
+            return targets
+        # With an incomplete declaration set, the only external file version
+        # safe to publish is one independently observed at the final seal and
+        # bound to the manifest copy or writer's declared digest.  An unknown
+        # later declaration may have written the same path.
+        safe = []
+        for target in targets:
+            source = target.get("from")
+            rel = (source if isinstance(source, str) and source.startswith("artifacts/") else
+                   "artifacts/" + source if isinstance(source, str) else None)
+            copied = next((row for row in output_rows if row[0] == rel), None)
+            writer = target.get("version")
+            digest = copied[1] if copied else hex_sha256(writer.get("sha256")) if isinstance(writer, dict) else None
+            if route.get("capability") in ("autopilot-draft", "autopilot-refine", "autopilot-apply"):
+                if target.get("membership") == "error":
+                    # staged_target_change retains this as an unverified candidate.
+                    safe.append(target)
+                    continue
+                name = Path(target.get("path") or "/").name
+                final = [row for row in manifest_rows if "/final/" in row[0] and Path(row[0]).name == name]
+                if len(final) == 1:
+                    digest = final[0][1]
+            if (copied and target.get("applied") is False
+                    and route.get("capability") in ("autopilot-design", "autopilot-research")):
+                safe.append(target)
+            elif digest and digest == hex_sha256(target.get("completed_sha256")):
+                safe.append(target)
+        return safe
+
+    legacy_pool_users = [route for route in legacy_candidate_routes if not route_targets(route)]
     ambiguous_legacy_pool = (not isinstance(completion.get("candidate_ids_by_route"), dict)
-                             and len(legacy_candidate_routes) > 1)
+                             and len(legacy_pool_users) > 1)
     if ambiguous_legacy_pool:
         facts.append({"source_key": f"cycle:{record['cycle_id']}:unbound-candidates", "coverage": {"failed": True},
                       "completion_targets_incomplete": True})
@@ -1356,10 +1403,9 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                     for fact in facts:
                         if fact.get("kind") == "design":
                             fact["record_link"] = str(directory / handoff_record)
-            render_declared = targets_complete and any(isinstance(target, dict) and
+            render_declared = any(isinstance(target, dict) and
                                   str(target.get("rel") or "").startswith("artifacts/designs/03_components/render/")
-                                  and _target_belongs_to_result(route, target)
-                                  for target in record["completion"].get("targets") or [])
+                                  for target in route_targets(route))
             if any(node.get("id") == "render" for node in nodes) and not render_declared:
                 render_files = [row for row in output_rows if "/render/" in row[0] and
                                 not row[0].endswith(("/report_manifest.json", "/metadata.json"))]
@@ -1398,12 +1444,9 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                     fact = _cycle_fact(record, directory, path, run_rows, kind="experiment", role="deliverable", unit="folder")
                     if fact:
                         facts.append(fact)
-        targets = [target for target in record["completion"].get("targets") or []
-                   if isinstance(target, dict) and _target_belongs_to_result(route, target)]
-        if not targets_complete:
-            targets = []
+        targets = route_targets(route)
         if capability in ("autopilot-draft", "autopilot-refine", "autopilot-apply"):
-            if not targets and route in legacy_candidate_routes and not ambiguous_legacy_pool:
+            if targets_complete and not targets and route in legacy_candidate_routes and not ambiguous_legacy_pool:
                 pools = completion.get("candidate_ids_by_route")
                 if isinstance(pools, dict) and route.get("route_id") not in pools:
                     facts.append({"source_key": f"cycle:{record['cycle_id']}:unbound:{route.get('route_id')}",

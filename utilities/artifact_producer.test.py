@@ -3184,11 +3184,17 @@ class RecoveryTest(ProducerTestBase):
         design_file = Path(L.admit_runtime_route(self.root, design).route_file)
         result = P.begin(self.root, route_file=design_file, capability="autopilot-design", intensity="quick")
         payload = b"approved-logo"
+        self.write_output(result, "designs/01_refs/target.json", b'{"palette":"blue"}')
         self.write_output(result, "designs/05_handoff/exports/logo.svg", payload)
         self.write_output(result, "designs/05_handoff/target.json", json.dumps({
             "path": "assets/logo.svg", "from": "designs/05_handoff/exports/logo.svg", "applied": False}).encode())
         self.close(design, design_file)
         P.finalize(self.root, cycle_id=result["cycle_id"])
+        bound = deliverables.artifact_producer_store.read_cycle_record(self.root, result["cycle_id"])
+        self.assertFalse(bound["completion"]["truncated"])
+        copies, missing = deliverables.resolve_applies(self.root, result["cycle_id"], ["assets/logo.svg"], cwd=project)
+        self.assertFalse(missing)
+        self.assertEqual(copies[0]["sha256"], hashlib.sha256(payload).hexdigest())
         self.assertEqual(deliverables.update(self.root, git=True)["coverage"], "complete")
         copy_path = Path(result["cycle_dir"]) / "artifacts/designs/05_handoff/exports/logo.svg"
         listed = deliverables.lookup(self.root, str(copy_path))["items"][0]
