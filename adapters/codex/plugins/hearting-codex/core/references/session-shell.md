@@ -9,6 +9,20 @@ enable` to enable it again. Noninteractive commands
 and an unavailable shell runtime execute the original CLI without starting a
 second native session. Herdr, cmux and tmux remain optional attachments.
 
+**Left stays in the conversation.** In a wrapped Codex chat the shell ignores
+plain Left on an empty prompt and hides the corresponding agents hint. Use
+`/agents` to switch deliberately. Draft editing, modified arrows, pastes and
+menus keep their keys. When editing may still be in flight the shell sends
+one Left repeat (CSI 1;1:2 D). Codex moves its own caret for that event but
+opens the agents overview only on a press. This leaves the draft decision
+with Codex even when typing and erasing were painted in one frame.
+The shell allows up to 100 ms between fragments of a possible Left key in
+an empty Codex prompt. A lone Escape then passes through once. The shell
+reads the native composer without changing Codex's keymap, shared server
+or update settings. The Claude Code installer
+already defaults `leftArrowOpensAgents` to false when unset. OpenCode
+keeps its own bindings.
+
 A wrapped pane is its native session's seat. The one attachment whose PTY owner
 (with its exact birth) leads the pane's foreground names the native process and
 session; retire, session tidy and agent discovery use that join once instead of
@@ -1020,7 +1034,9 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   MODEL, in its value column, after the MCP count (`MCP 2/3 │ $1.23`; 11-27: the context gauge and percent end the MODEL row). A window started without the shell is untouched. The row is found only in the
   harness's own layout, and what is not found is not covered (review of #1662): Codex's footer is the status row and the help
   row (or the one thread-id status row) after the composer's last `›` row, the status row opening with a word, a number or a
-  path, not a sign (`↳ queued`, `⏎ to send`, `■ stream error`) and not a draft line that begins with an id; OpenCode's bar is the
+  path, not a sign (`↳ queued`, `⏎ to send`, `■ stream error`) and not a draft line that begins with an id. A row with only the
+  selected thread id and optional spinner also carries the folder and version after the composer's blank or ruled separator.
+  This works with the full help row, a compact agents hint or no help row. OpenCode's bar is the
   row with `ctrl+p commands` and the folder row right above it, never a `/`- or `~`-led row without that bar.
 
 The panel paints no clock and no last-input row. A value that was not

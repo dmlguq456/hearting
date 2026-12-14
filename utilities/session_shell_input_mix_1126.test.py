@@ -91,6 +91,7 @@ const code=text.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(text.match(/^const CURS
 function make(){
   const written=[],opened=[];
   const s={Buffer,String,epoch:0,nativeEpoch:0,lastEnter:-1,typed:0,edited:0,moused:0,empty:true,keyTail:'',paste:false,relay:false,
+    harness:'codex',submitted:0,eraseStreak:false,nativeDisplay:require(process.argv[1]+'/native-display.cjs'),
     currentDelivery:null,screenRevision:0,keyRevision:-1,keyAt:0,performance:{now:()=>0},settings:undefined,table:null,
     fleetView:undefined,heldBytes:0,activated:true,ended:false,succeeding:false,
     block:{focused:false,question:null,answeredEscape:()=>false},popupShown:()=>false,sections:()=>['FLEET'],
@@ -118,6 +119,81 @@ for(const reads of [['\x1ba\x1d'],['\x1ba','\x1d'],['\x1b','a','\x1d'],['x','\x1
 {const m=make();m.s.input(Buffer.from('\x1b\x1d'));a.deepEqual(m.opened,['FLEET']);}
 // A typed Alt+letter is typing for readiness (not a quiet key).
 {const m=alt('\x1ba');a.equal(m.s.typed,m.s.nativeEpoch);}
+// Feed the actual packet decoder and native input path. The local-command
+// PTY test exercises the same path with real VT cells and the painted hint.
+const left='\x1b[D',ss3='\x1bOD',repeat='\x1b[1;1:2D',hint='  ← for agents',id='  00000000-0000-4000-8000-000000000001';
+function windowFor(rows=['› Ask Codex','',id,hint],opts={}){
+  const m=make(),s=m.s;
+  const getLine=i=>rows[i]===undefined?null:{translateToString:()=>rows[i],
+    getCell:x=>({getChars:()=>rows[i][x]||'',isDim:()=>rows[i]==='› Ask Codex'})};
+  Object.assign(s,{terminal:{rows:rows.length,cols:60,buffer:{active:{baseY:0,viewportY:0,getLine}}}},opts);
+  const decoder=require(process.argv[1]+'/panel-mouse.cjs')({
+    bytes:s.input,suppressed:()=>false,pasting:()=>s.paste,frameLeft:()=>s.harness==='codex'});
+  const paint=()=>{s.screenRevision++;};
+  return {s,decoder,paint,send:chunk=>decoder.feed(Buffer.from(chunk,'latin1')),output:()=>m.written.join('')};
+}
+function route(reads,rows,opts){
+  const w=windowFor(rows,opts);
+  for(const chunk of reads)w.send(chunk);
+  w.decoder.flush();
+  return w.output();
+}
+for(const key of [left,ss3]){
+  for(let i=1;i<key.length;i++)a.equal(route([key.slice(0,i),key.slice(i)+'a']),'a');
+  a.equal(route([key+key]),'');
+}
+a.equal(route([left],['› Ask Codex','',id]),''); // narrow, no help row
+a.equal(route([left],['› Ask Codex','─'.repeat(60),'  localtest default · ~',hint]),'');
+a.equal(route([left],['›','',hint]),'');
+for(const rows of [['› real draft','',id,hint],['›','line two','',id,hint],['› Select a chat','',hint],
+                   ['› Ask Codex','','  /agents','  Enter to select'],['›','',id,'  f12 for agents']])
+  a.equal(route([left],rows),left);
+for(const harness of ['claude','opencode'])a.equal(route([left],undefined,{harness}),left);
+for(const keys of ['\x1b[200~'+left+'\x1b[201~','\x1b[1;5D','\x1b[1;2D','\x1b[1;3D','/agents\r'])
+  a.equal(route([keys]),keys);
+a.equal(route(['a'+left]),'a'+repeat);
+// Deletion does not acknowledge the draft's repaint. Partial erasure
+// must never lose cursor keys, even if the preceding frame was empty.
+for(const del of ['\x7f','\x08','\x1b[3~']){
+  const w=windowFor(),keys='ab'+del;
+  w.send(keys+left);a.equal(w.output(),keys+repeat,'partial erase before paint');
+  const rows=['working','› Ask Codex','',id,hint],bg=windowFor(rows);
+  bg.send(keys);rows[0]='still working';bg.paint();bg.send(left);
+  a.equal(bg.output(),keys+repeat,'background output does not acknowledge a draft');
+}
+{
+  const rows=['› Ask Codex','',id,hint],w=windowFor(rows);
+  w.send('ab\x7f');rows[0]='› a';rows[3]='  ? for shortcuts';w.paint();w.send(left);
+  a.equal(w.output(),'ab\x7f'+repeat);
+  w.send('\x7f');rows[0]='› Ask Codex';rows[3]=hint;w.paint();w.send(left);
+  a.equal(w.output(),'ab\x7f'+repeat+'\x7f'+repeat,'empty after repaint');
+  w.send('cd\x7f');w.paint();w.send(left);
+  a.equal(w.output(),'ab\x7f'+repeat+'\x7f'+repeat+'cd\x7f'+repeat);
+}
+// The same cursor event covers both races. It moves in an unpainted
+// draft and cannot open Agents if Codex coalesced the draft with its erase.
+for(const next of ['b','']){
+  const rows=['› Ask Codex','',id,hint],w=windowFor(rows);
+  w.send('a');
+  if(next){rows[0]='› a';rows[3]='  ? for shortcuts';w.paint();}
+  w.send('\x7f'+next);rows[0]='› Ask Codex';rows[3]=hint;w.paint();w.send(left);
+  a.equal(w.output(),'a\x7f'+next+repeat,'erase followed by '+JSON.stringify(next));
+  w.s.submitted=w.s.nativeEpoch;w.send(left);
+  a.equal(w.output(),'a\x7f'+next+repeat,'confirmed empty');
+}
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function fragmented(){
+  const windows=[left,ss3,'\x1b[1;1D'].map(key=>[windowFor(),key]);
+  for(const [w] of windows)w.send('\x1b');
+  await delay(20);
+  for(const [w,key] of windows)w.send(key.slice(1,-1));
+  await delay(20);
+  for(const [w] of windows){w.send('Dx');a.equal(w.output(),'x','delayed Left and text');}
+  const bare=windowFor();bare.send('\x1b');
+  await delay(175);a.equal(bare.output(),'\x1b','standalone Escape reaches Codex once');
+  a.equal(bare.decoder.pending(),false);
+}
+fragmented().catch(e=>{console.error(e);process.exitCode=1;});
 """
         result = node(script)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -117,6 +117,18 @@ assert.deepEqual(rows(['› draft',idRow]),[1]);
 assert.deepEqual(rows(['› first line','  second line','',idRow]),[3]);
 assert.deepEqual(rows(['› hi','',status,'  ctrl+c copy · enter copy & follow · esc clear']),[2]);
 assert.deepEqual(rows(['› hi',idRow,help]),[1]);
+// Current Codex can show only the thread ID, without the old " · fields".
+// Keep the folder and version in that row while typing and on narrow panes.
+const visible=(lines,sid=uuid)=>display.footerRows('codex',lines,sid);
+for(const suffix of [[],[help],['  ← for agents'],['  ← for agents · ? for shortcuts']]){
+  for(const spin of ['',' ⠋'])
+    assert.deepEqual(visible(['› draft','',`  ${uuid}${spin}`,...suffix]),[2]);
+}
+assert.deepEqual(visible(['› first',`  ${uuid}`,help]),[]);
+assert.deepEqual(visible(['› first','',`  ${uuid} is draft text`,help]),[]);
+assert.deepEqual(visible(['› first','',`  ${uuid}`,help],'other'),[]);
+assert.deepEqual(visible(['› first','',`  ${uuid}`,'  Enter to select']),[]);
+assert.deepEqual(visible(['title','',`  ${uuid}`,help]),[]);
 // The review's loose shapes: a sign-led row above the help row is not the footer.
 for(const sign of ['  ↳ queued follow-up','  ⏎ to send pasted text','  ■ stream error · retrying later','  • Working (3s · esc to interrupt)'])
   assert.deepEqual(rows(['› draft',sign,help]),[],sign);
