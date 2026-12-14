@@ -806,21 +806,42 @@ def _capture_written_versions(paths, *, original_paths=None):
                     child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
                     os.close(parent)
                     parent = child
-                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                before = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                if stat.S_ISLNK(before.st_mode):
+                    eligible[raw] = "symlink"
+                    continue
+                if not stat.S_ISREG(before.st_mode):
+                    eligible[raw] = "other"
+                    continue
+                eligible[raw] = "regular"
+                try:
+                    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                except OSError:
+                    after = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                    if (after.st_dev, after.st_ino, after.st_mode) != (before.st_dev, before.st_ino, before.st_mode):
+                        eligible[raw] = "replaced"
+                    continue
                 try:
                     info = os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode):
-                        eligible[raw] = "other"
+                    if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+                        eligible[raw] = "replaced"
                         continue
-                    eligible[raw] = "regular"
+                    data, after = None, None
                     if info.st_size <= 1024 * 1024:
-                        with os.fdopen(os.dup(fd), "rb") as stream:
-                            data = stream.read(info.st_size + 1)
-                        after = os.fstat(fd)
-                        if (len(data) == info.st_size and
-                                (info.st_mtime_ns, info.st_ctime_ns, info.st_ino) ==
-                                (after.st_mtime_ns, after.st_ctime_ns, after.st_ino)):
-                            versions[raw] = hashlib.sha256(data).hexdigest()
+                        try:
+                            with os.fdopen(os.dup(fd), "rb") as stream:
+                                data = stream.read(info.st_size + 1)
+                            after = os.fstat(fd)
+                        except OSError:
+                            pass  # Eligibility remains; a failed read proves no version.
+                    named = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                    if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
+                        eligible[raw] = "replaced"
+                        continue
+                    if (data is not None and after is not None and len(data) == info.st_size and
+                            (info.st_mtime_ns, info.st_ctime_ns, info.st_ino) ==
+                            (after.st_mtime_ns, after.st_ctime_ns, after.st_ino)):
+                        versions[raw] = hashlib.sha256(data).hexdigest()
                 finally:
                     os.close(fd)
             finally:

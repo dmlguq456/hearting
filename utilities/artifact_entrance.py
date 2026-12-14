@@ -1092,14 +1092,13 @@ def _result_chapters(snapshot, t):
                                 work.get("completion_link") or ""):
                     links.append((t("deliverables.record") + " · viewer · " + str(work.get("completion_revision_id") or ""),
                                   work["completion_link"]))
-                if re.fullmatch(r"\.runtime/artifact-producer/v1/manifests/cyc_[0-9a-f]{32}/mrev_[0-9a-f]{32}\.json",
-                                work.get("completion_file") or ""):
-                    links.append((t("deliverables.record") + " · file", work["completion_file"]))
                 capability = work.get("capability") or ""
                 title = _result_title(work.get("title"), capability) if row.get("location_class") != "other-location" else capability
                 description = " · ".join(str(value) for value in (
                     work.get("at"), title, work.get("location_name"), work.get("version_short"),
                     work.get("artifact_revision_id"), work.get("continuity")) if value)
+                if work.get("completion_revision_id") and work.get("completion_link"):
+                    description += " · " + t("deliverables.completion_viewer_hint", revision=work["completion_revision_id"])
                 works.append((description, links))
             rows.append({**row, "title": _display_result_title(row),
                          "description": _result_description(row, t), "explanation": _result_explanation(row, t),

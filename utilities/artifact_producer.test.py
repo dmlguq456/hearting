@@ -3404,11 +3404,17 @@ class RecoveryTest(ProducerTestBase):
             if crash:
                 with self.assertRaises(adm.AdmissionRecoveryRequired):
                     P.finalize(self.root, cycle_id=result["cycle_id"], crash_after_manifest=True)
+                journal = P._read_json(P.journal_path(self.root, result["cycle_id"]))
+                journaled = journal["completion_targets"]["targets"]
                 target.write_text("changed after publication")
                 P.recover(self.root)
             else:
                 P.finalize(self.root, cycle_id=result["cycle_id"])
-            rows.append(P.read_cycle_record(self.root, result["cycle_id"])["completion"]["targets"])
+            captured = P.read_cycle_record(self.root, result["cycle_id"])["completion"]["targets"]
+            self.assertEqual(captured[0]["route_id"], route["route_id"])
+            if crash:
+                self.assertEqual(captured, journaled)
+            rows.append([{key: value for key, value in row.items() if key != "route_id"} for row in captured])
         self.assertEqual(rows[0], rows[1])
         self.assertEqual(len(rows[0]), 1)
         self.assertEqual(rows[0][0]["completed_sha256"], hashlib.sha256(b"finished").hexdigest())

@@ -238,6 +238,51 @@ class ViewerTests(unittest.TestCase):
             self.assertEqual(self.request(path)[0], 404)
             self.assertEqual(self.request('/.runtime/secret')[0], 404)
 
+    def test_completion_evidence_page_and_cli_never_link_unverified_snapshot(self):
+        import artifact_entrance
+        import artifact_lifecycle
+        import artifact_manifest
+        import artifact_producer_store
+        import deliverables
+        from types import SimpleNamespace
+        cycle, revision = 'cyc_' + 'a' * 32, 'mrev_' + 'b' * 32
+        document = {'manifest_revision_id': revision, 'cycle': {'cycle_id': cycle, 'state': 'completed'}}
+        snapshot = artifact_lifecycle.manifest_snapshot_path(self.root, cycle, revision)
+        snapshot.parent.mkdir(parents=True, exist_ok=True); snapshot.write_text(json.dumps(document))
+        record = {'cycle_id': cycle, 'completion': {'revision_id': revision,
+                  'manifest_digest': artifact_manifest.manifest_digest(document)}}
+        link = '__hearting_completion__/' + cycle + '/' + revision
+        work = {'completion_link': link, 'completion_revision_id': revision,
+                'completion_file': str(snapshot.relative_to(self.root)), 'path': str(self.root),
+                'version': {'kind': 'unknown'}, 'continuity': 'initial'}
+        row = {'id': 'art_' + '1' * 32, 'name': 'Example', 'title': 'Example', 'state': 'current',
+               'location_class': 'artifact-root', 'kind': 'design', 'version_short': None, 'works': [work],
+               'path': str(self.root), 'unit': 'folder', 'version': {'kind': 'unknown'}, 'note': None}
+        data = {'deliverables': {'deliverables': [row]}}
+        def t(key, **values):
+            return key + (' ' + ' '.join(str(v) for v in values.values()) if values else '')
+        page = artifact_entrance.render_deliverables_html(data, t)
+        self.assertNotIn('.runtime/artifact-producer', page)
+        self.assertIn('deliverables.completion_viewer_hint', page)
+        self.assertIn(revision, page)
+        (self.root / 'deliverables.html').write_text(page)
+        output = io.StringIO()
+        with (mock.patch.object(artifact_producer_store, 'read_cycle_record', return_value=record),
+              mock.patch.object(deliverables, '_match_results', return_value=[({}, row)]),
+              mock.patch.object(deliverables, '_evidence_state', side_effect=lambda root, item: item),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(self.request('/deliverables.html')[0], 200)
+            self.assertEqual(self.request('/' + link)[0], 200)
+            self.assertEqual(deliverables._show_command(self.root, SimpleNamespace(query=['Example'], json=False), t), 0)
+            self.assertIn('deliverables.completion_verified', output.getvalue())
+            self.assertNotIn(str(snapshot), output.getvalue())
+            snapshot.write_text('{"replacement": true}')
+            output.seek(0); output.truncate(0)
+            self.assertEqual(self.request('/' + link)[0], 404)
+            self.assertEqual(deliverables._show_command(self.root, SimpleNamespace(query=['Example'], json=False), t), 0)
+            self.assertIn('deliverables.completion_unavailable', output.getvalue())
+            self.assertNotIn('.runtime/artifact-producer', (self.root / 'deliverables.html').read_text())
+
     def test_viewer_imports_no_producer_modules(self):
         code = ('import sys; sys.path.insert(0, sys.argv[1]); import artifact_viewer; '
                 'bad = [m for m in ("artifact_entrance", "artifact_meta", "artifact_producer_store", '
