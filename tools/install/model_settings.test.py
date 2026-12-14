@@ -366,6 +366,36 @@ class ModelSettingsCliTest(unittest.TestCase):
         self.assertEqual(values["CFG_TIER_BALANCED_DEEP_MODEL"], shipped["CFG_TIER_BALANCED_DEEP_MODEL"])
         self.assertEqual(path.with_name("models.conf.bak").read_bytes(), raw)
 
+    def test_detached_profile_inherits_the_effective_tier_state(self):
+        import model_follow_mark as mark
+
+        date = "2026-12-14"
+        for adapter in ("claude", "codex", "opencode"):
+            path = self.user_path(adapter)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shipped = model_config.shipped_path(adapter).read_text()
+            values = settings.parse_text(shipped)
+            profile = "CFG_MODEL_PROFILE_DEEP"
+            tier, effort = values[profile].split(":")
+            key = "CFG_TIER_" + tier.upper().replace("-", "_") + "_MODEL"
+            old = values[key]
+            for record, new, expected in (
+                    (mark.keep_record(date), "other", mark.keep_record(date)),
+                    (mark.follow_record(date, old, "newer"), "other", mark.keep_record(date)),
+                    (mark.held_record(date, "rejected", old), "other", mark.held_record(date, "rejected", "other")),
+                    (mark.follow_record(date, "earlier", old), "other", None),
+                    (mark.follow_record(date, "earlier", old), old, mark.follow_record(date, "earlier", old))):
+                with self.subTest(adapter=adapter, record=record, new=new):
+                    text = settings.edit_text(shipped, {}, {key: record})
+                    path.write_text(text)
+                    same = settings.set_model(adapter, "profile/deep", old + "@" + effort)
+                    self.assertEqual(same["status"], "unchanged")
+                    self.assertEqual(path.read_text(), text)
+                    settings.set_model(adapter, "profile/deep", new + ("@low" if effort != "low" else "@high"))
+                    marks = mark.read_marks(path.read_text())
+                    self.assertEqual(marks[key], record)
+                    self.assertEqual(marks.get(profile), expected)
+
     def test_profile_edit_is_independent_and_omitted_budget_is_preserved(self):
         adapter, home = "codex", self.root / "codex"
         path = self.user_path(adapter, home)

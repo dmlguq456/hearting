@@ -65,13 +65,13 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `add <tier> <type> "<body>" [--headline] [--alias] [--entity] [--topic] [--artifact-ref] …` | Add a record and bounded retrieval capsule after mechanical validation. Repeat capsule-list options as needed. |
 | `note "<body>" [--type] [--requires-consume]` | Shorthand for a working record. Use `--requires-consume` for delivery-bearing threads. |
 | `candidates "<prompt>" --session-id <id> [--turn-id <id>] [--hook]` | Main-prompt mechanical capsule lookup. By default exposes at most three active current-project/global headline-and-ID candidates within 600 UTF-8 bytes; the explicit `MEM_CANDIDATE_BODY=1` opt-in adds at most 600 characters for one clearly leading new candidate, paid for by half of the bytes the session already saved. A successful probe publishes a same-turn opportunity receipt. A session is shown each record once: the ranked top three is chosen as before and the ones already shown are dropped, so a repeat prompt can print nothing (the receipt is still written). The history is `<runtime-state>/candidate-seen/`, one 0600 file per session hash and project (512 ids, 24 hours), and every failure to read or write it lets the candidate through. `--session-id` empty or a bridge placeholder means no session and no de-duplication. Compact and `/clear` empty the history; resume and start keep it. |
-| `bootstrap-context --query <q>... [--topic <label>...] --cwd <dir> [--limit 4] [--max-bytes 6144]` | Runtime-only; read by the runtime while it assembles a worker prompt (the node's `unit:` and the route's `field:` labels, plus the query groups a unit declares in `bootstrap.memory`). Each `--topic` is an exact capsule label (see Work-style records): matching records print first, `unit:` before `field:`, then strength and update order; query groups fill the rest. Prints at most four active global/current-project feedback, decision, convention, preference, and user-correction bodies within 6,144 UTF-8 bytes (query groups rank in order). It opens the database read-only and writes no access date, recall event, or receipt, and leaves a pending sync-failure notice for the next foreground command; a missing or unreadable store prints nothing and exits 0. |
+| `bootstrap-context --query <q>... [--topic <label>...] --cwd <dir> [--limit 4] [--max-bytes 6144]` | Runtime-only; read by the runtime while it assembles a worker prompt (the node's `unit:` and the route's `field:` labels, plus the query groups a unit declares in `bootstrap.memory`). Each `--topic` is an exact capsule label (see Work-style records): matching records print first (every condition a record states must hold; see Work-style records), direct instruction before unmarked before observed, then `unit:` before `field:`, then strength and update order; query groups fill the rest. Prints at most four active global/current-project feedback, decision, convention, preference, and user-correction bodies within 6,144 UTF-8 bytes (query groups rank in order); a record past either limit stays as a title-and-ID line, and each line ends with what it matched. It opens the database read-only and writes no access date, recall event, or receipt, and leaves a pending sync-failure notice for the next foreground command; a missing or unreadable store prints nothing and exits 0. |
 | `recall-gate --decision recall\|skip --reason … [--query …]` | Record the work-start opportunity decision without raw prompts; recall executes immediately. Applied outcomes require `--gate-id` and at least one `--record-id`; miss has no record ID. |
 | `recall "<query>" [--topic] [--include-superseded] …` | Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". |
 | `topics [topic] [--include-superseded]` | List normalized topics or visible records for one exact topic. |
-| `show <id> [--all] [--include-superseded]` | Show one visible record with capsule, temporal metadata, and full body. |
+| `show <id> [--all] [--include-superseded]` | Show one visible record with capsule, temporal metadata, and full body. An ID a merge took out of the table prints where it went and the command for its earlier body; `--include-superseded` prints that body as merged, with `merged_into` (and `current_id` after a later merge). |
 | `consume <id>` | Move a pending handoff/thread to consumed. Retrieval and injection never consume records implicitly. |
-| `restore <id>` | Restore one record from the graveyard while preserving action/canonical metadata. |
+| `restore <id>` | Restore one deleted record. A v2 merge stays in effect. Use `show <id> --include-superseded` to read the retired source. |
 | `history <id> [--show N \| --restore N]` | A `--source` write with a different body replaces the record's body in place (same ID); the replaced body, headline, tags and metadata are kept in the local, append-only `<STORE>/source-history.jsonl` (mode 0600, not part of the dump or the exchange; rotated to `source-history.<timestamp>.jsonl` past 1 MiB, never trimmed). `history <id>` lists them newest first, `--show N` prints one, `--restore N` writes it back — that write keeps the body it displaces, so the change can be undone the same way. A repeated identical body keeps nothing. Only global records and the current project's own are visible. |
 | `profile-append <aspect> "<text>"` | Append one item under a profile aspect's `## 사용자 수동 메모` block, preserving the rest of the body. The only safe partial write to a user profile: same record ID via source upsert, prior body kept in history. A raw `mem add --source user-profile:<stem>` with a partial body would overwrite. |
 | `index [--rebuild]` | Rebuild the FTS5 tables embedded in `memory.db`. |
@@ -105,7 +105,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. |
 | `activate <id>` | Guardedly reactivate a historical row only when its successor is no longer active and no canonical ambiguity exists. |
 | `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce; no delete, graveyard unchanged), after recording answered-question decisions. Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
-| `tidy-undo <batch-id>` | Reverse one tidy batch from its journal; refuses without changing anything if a touched record changed after the batch. |
+| `tidy-undo <batch-id>` | Reverse one tidy batch from its journal (a preference it updated gets back the words, grounds and time it replaced); refuses without changing anything if a touched record changed after the batch. |
 | `register-postit <path>` | Deprecated legacy-migration-only registry command. Working notes write DB working records directly. |
 
 ## Existing-store migration
@@ -284,7 +284,75 @@ casefolded label). `bootstrap-context --topic` matches labels exactly, keeps the
 existing fences (active, global or current project, not flagged, type fence) and
 limits (four records, 1.6 KB each, 6 KB total, a three-second lookup), and
 prints nothing when no label matches or the lookup fails. Without `--topic` its
-output is unchanged. The runtime calls it with the node's `unit:` label and the route's `field:` label
+output differs only by the matched-condition tail on each record line.
+
+A labelled record may state three kinds of condition: `unit:`, `field:`, and
+`repo:<project key>` (the key `mem` gives a project record's origin, for a rule that
+holds in one repository only; no `repo:` label means every repository, as before).
+All kinds a record states must hold, for a record found by a declared query as well as
+by a label; several values of one kind are alternatives.
+
+`mem add --topic repo:<project key>` (and `resolve --topic`) stores the target as
+`repo:sha256:<24 hex>`: short and lowercase, so the topic normalization every install
+applies (160 characters, case-folded de-duplication), exchange, a same-source update
+on an older install, and dump restore all keep it whole, and keys that differ only by
+case or after a long shared prefix stay different repositories. A raw `repo:<key>`
+that a writer without the digest left counts only when it is shorter than the
+160-character cap; at the cap it may be a clipped longer key and holds for no
+repository. `repo:` is a filter the reading install honors: an older install ignores
+it and delivers the record wherever its other labels match, so the boundary every
+install enforces is still a project record (`scope=project`, its origin).
+
+For `mem recall --topic` and `mem topics`, use the same repository topic supplied to
+`mem add` or its stored digest. An explicit digest accepts upper- or lowercase
+letters on both write and lookup. Project keys keep their original case, including
+when looking up a short legacy topic.
+
+The worker answers only the kinds it knows: a single owner carries a field and no
+unit, a frame carries a unit and (today) no field, the project is always known. A
+kind the worker cannot answer never drops the record, so a record that names both
+a unit and a field still reaches a worker that knows only one of them. Ranking is
+direct instruction (`preference-origin:direct` in the record's tags), then a record
+with no stated origin, then an observation (`preference-origin:observed`); inside a
+rank, `unit:` before `field:`, then strength and update order. A record that does
+not fit the four bodies or 6 KB is kept as one `- [tier/type] <id> <title> · <why>`
+line (at most eight, then an exact count of the qualifying records not listed) that
+always keeps its room inside the byte cap and is never cut mid-line; when the cap is
+too small for even one whole line, the block is the heading and that count. A declared
+query's hits are judged in rank order without a fixed window, so rejected hits never
+push out an eligible one. Body lines are indented two spaces. A record line reads
+`## [tier/type] <id> (scope) · matched: <labels> [· direct|observed]`, and the
+assembly closes the block with `# End of saved preferences for attempt <attempt id>`;
+the stored worker prompt therefore shows what each attempt was given and why.
+
+`python3 utilities/workflow-supervisor.py status --route <id> --memory [--attempt <id>]`
+is for the person and the main session (the adopted direction): a registered worker
+(the session-tidy worker markers or `AGENT_SESSION_ROLE` owner/worker/auxiliary/reviewer)
+gets exit 64 for `--memory`/`--attempt`, in text and JSON alike, and keeps the ordinary
+`status`. It reads the stored prompts back (read-only) and lists, per attempt, the
+records carried, whether each came as a body or a title, why, the launch evidence the
+registry holds (`launched`: true once the launch fence recorded `launch_started=1`,
+false for a typed never-launched or reaped-before-publish outcome, else unknown; a log
+or prompt file is not start evidence, since both are written before launch), and one
+state line per record: `<record>; <text>; <recipient>`. `<record>` is the current row
+against the lookup's fences (`active`, `expired`, `superseded by <id>`,
+`withheld (flagged)`, `not found`). `<text>` compares what the prompt carried: a whole
+body `unchanged`/`changed since delivery`, a body the renderer cut only as
+`delivered excerpt unchanged; full text not compared`, a title or older prompt by the
+record's date. `<recipient>` says whether the record's conditions still hold for that
+attempt's labels and worktree project (`still` / `no longer qualifies for this
+recipient`, or `unknown` once the worktree is gone). Evidence levels: `current` is the
+block the assembly closed with that attempt's id, which no task text can carry, so a
+quoted copy is never read as delivered; `older-format` is a prompt from before that
+closing line whose one bootstrap section holds the older renderer's record headers
+(unconfirmed: its unindented bodies could hold look-alike lines); `ambiguous` (two such
+sections) and `none` claim nothing. What the model then read and used is not observed.
+No record text or label leaves the status. A pruned or unreadable prompt is that
+attempt's own `prompt-not-kept`/`prompt-unreadable`. `--attempt <id>` alone resolves
+the attempt's route through the same lookup `--route` accepts (a stale recorded path
+falls back to the route id; a settled row in the registry archive is read there, not
+restored).
+The runtime calls it with the node's `unit:` label and the route's `field:` label
 when it assembles a worker prompt (a route's one-shot owner: the field label only; an owner that runs stages: none); records tagged with those labels, attached read-only, are not automatic
 memory injection (2026-11-17 user direction).
 
@@ -309,10 +377,75 @@ the user said it; a main session's own write adds `evidence:session:<harness>:<i
 observed; it stays an observation). Without its ground the tag is dropped with one stderr line and
 the write is the earlier one. With it, `source` and ID come from scope, project, audience labels
 (`field:`, `unit:`, `audience:`) and subject (`--source`, else the body): a retry finds the same
-record, another audience stays separate, an observation never replaces a direct instruction, and a
-later write of the same or a higher origin replaces the body (`mem history <id>` keeps the old one).
-Session tidy writes one only when the quoted words are in its own input, and never changes one. One
-`route:<id>` link of this session's own route fills a missing `field:`/`unit:` even among several routes.
+record, another audience stays separate, and an observation never replaces a direct instruction.
+One key is one ID on every store (the subject is compared case-folded): a key keeps the ID any
+store already gave it, an older build's included, and writing a rule's key again after a tidy undo
+brings that ID back (session tidy never brings back a rule a person retired: `preference-retired`).
+Two stores that gave one key different IDs before they met hold it in several active records: `mem
+conflicts` lists that as a `split-key` conflict, `mem show-conflict <id>` shows each record with its
+head, and session tidy reports `preference-conflict`. If one address has concurrent versions,
+inspect and resolve those versions at that ID first. The other address stays withheld until
+the remaining address conflict is settled. Worker inputs, session summaries, candidates
+and recall omit the disputed records until resolution. The original prompt remains evidence of
+what an earlier worker was given. `mem resolve <id> [words] --parents
+<every head>` records the whole decision as one `merge` operation (D-62): the chosen words at
+`<id>`, every other address a merged source that leaves the record table for the graveyard and the
+operation log. Every replica applies it whole or not at all: a concurrent change to any of the
+addresses elsewhere (a pending write, say) holds back both the retirements and the new words as
+D-63 `blocked-concurrency`, and the split stays listed until it is settled again. A pending record
+must be consumed first. A merged address an earlier task named stays readable without coming back:
+`mem show <old id>` says which ID it was merged into (and, after a later merge, which ID holds it
+now) and how to read its body, and `mem show <old id> --include-superseded` prints the body and
+fields it had when merged, never the kept record's later words, under the same fences as any
+record (a flagged record, or one outside the project without `--all`, is not found, and a hidden
+record's ID is not named). A body the operation log cannot reproduce exactly as the merge recorded
+it is not shown; only the merge is. Reading writes, restores and consumes nothing. `preference-said:<UTC time>` records when the user said the kept words. A
+manual write is said now and replaces the body (`mem history <id>` keeps the old body, tags and
+links in the store that replaced it). Session tidy writes only words quoted from its own input,
+timed by the transcript row that holds them (the input's `said` list; an answer's `answered_at`;
+an OpenCode message's own `time_created`, never its `time_updated`, which moves on later edits). It changes a kept
+rule, same ID, only with direct words said later, through `add` with the rule's key or `supersede`
+with its `old_id` and a body (a part of the key it leaves out — subject or audience — is the kept
+rule's; another subject or audience given there is another rule, and another audience without a
+subject is refused, `preference-key-unknown`, since a rule's subject survives only in its hashed
+source): older words, the same words again, an observation, a quote found in rows
+of different times or any unknown time leave it (`preference-stale`, `source-exists`,
+`preference-kept`, `preference-order-unknown`), and so do a pending or flagged rule and one with
+unresolved sync variants (`preference-conflict`: D-63 leaves them to `mem resolve`, which keeps the
+chosen variant's own tags and links, keeps no time when same-worded variants differ in it, gives new
+words given there no time or ground, and keeps a pending variant pending). Each tidy write links
+`tidy-batch:<id>`, writes the exact state it will store into its journal before it runs, and checks
+inside its transaction that the rule is still what the batch read. `mem tidy-undo` puts back the
+words, grounds and time a batch replaced only while the rule, inside that restoring write, still
+holds what the batch wrote, strength and pending delivery included (lists compared as sets: an
+exchange may reorder them); a run that stopped before its journal said done is judged by that
+planned state, so a later edit is never taken for its own, and a journal that does not say what
+it wrote leaves its record as it is. An entry whose write may sit among sync variants, or an earlier
+build's entry whose record is no longer what it read, keeps the journal open with its reason
+(`mem tidy-undo` again after `mem resolve`); a resumed undo never takes down a record the batch
+added that was written again since. Whether an interrupted write committed is read from the store's
+operation log, written in the same transaction as the write (then from kept previous bodies; the
+journal stays open when neither can be read), never from the current row alone: a later `mem history
+--restore` to the batch's starting words is reported and kept, one to other words refuses. Each undo
+step writes into its journal, before it writes the record, the full state it will leave (words,
+title, tags, links, status, successor, strength, delivery, access date); a retry closes a step
+without writing only when the record holds exactly that state, and after any later change — a
+same-words write, a pending mark, a new title or ground, a read that moved the access date —
+refuses with the journal open and the record as it is. For reinforcement and replacement, the
+journal records the applied state and its operation inside the applying transaction, and each
+restore records its own operation inside the restoring one. Undo checks, under its write lock, the
+state and the record's current head together: still to undo only while the head is the batch's
+operation (or this undo's restore of a later step on the same record), already undone only while
+it is this undo's restore — a later write that recreates the same state, such as a same-day `mem
+reinforce`, is a person's and leaves the journal open. A later read that advances the access date
+is protected even if it occurs before the restoring commit. An older journal that stopped at
+reinforcement intent without an operation ID stays open if the strength changed or the ledger
+cannot rule out a matching write. All tidy batches use the same writer. A change to a kept rule does not use the batch's ten new
+records. Times compare as UTC: in one session the harness's own clock orders its rows; across
+sessions and servers the order is only as good as their clocks agree. One `route:<id>` link of this
+session's own route fills a missing `field:`/`unit:` even among several routes. Only stated
+labels and labels from that explicit link enter the key. The current route can supply delivery
+labels on the record without changing its identity when another session updates it.
 
 ```bash
 mem add durable preference "Put the date in the first column of every table." \

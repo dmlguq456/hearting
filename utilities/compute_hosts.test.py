@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import datetime
+import hashlib
 import json
 import os
 import signal
@@ -33,8 +34,11 @@ sys.path.insert(0, str(ROOT.parent / "tools"))
 from fixture_processes import unique_attempt_id  # noqa: E402
 
 
-def controlled_proc_root(root, processes):
-    """Keep live fixture PID data while placing ancestry behind a test root."""
+def controlled_proc_root(root, processes, parent_name="probe-fixture-root"):
+    """Keep live fixture PID data while placing ancestry behind a test root.
+
+    `parent_name` names that root (for example `sshd-session`, a live connection).
+    """
     proc_root = root / "proc"
     proc_root.mkdir()
     fixture_parent_pid = 2_000_000_000
@@ -46,31 +50,73 @@ def controlled_proc_root(root, processes):
     parent_fields = ["S", "0", str(os.getpgrp())] + ["0"] * 17
     parent_fields[19] = "1"
     (parent / "stat").write_text(
-        f"{fixture_parent_pid} (probe-fixture-root) {' '.join(parent_fields)}\n",
+        f"{fixture_parent_pid} ({parent_name}) {' '.join(parent_fields)}\n",
         encoding="utf-8",
     )
     uid = os.geteuid()
     (parent / "status").write_text(
-        f"Name:\tprobe-fixture-root\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+        f"Name:\t{parent_name}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
         encoding="utf-8",
     )
     (parent / "environ").write_bytes(b"")
     (parent / "cmdline").write_bytes(b"")
-    (parent / "comm").write_text("probe-fixture-root\n", encoding="utf-8")
+    (parent / "comm").write_text(parent_name + "\n", encoding="utf-8")
 
+    fixture_pids = {str(process.pid) for process in processes}
     for process in processes:
         live = Path("/proc") / str(process.pid)
         raw_stat = (live / "stat").read_text(encoding="utf-8")
         prefix, suffix = raw_stat.rsplit(")", 1)
         fields = suffix.split()
-        fields[1] = str(fixture_parent_pid)
+        # A fixture's own fixture parent stays its parent; any other parent is fenced.
+        if fields[1] not in fixture_pids:
+            fields[1] = str(fixture_parent_pid)
         fixture = proc_root / str(process.pid)
         fixture.mkdir()
         (fixture / "stat").write_text(
             prefix + ") " + " ".join(fields) + "\n", encoding="utf-8")
         for name in ("status", "environ", "cmdline", "comm"):
             (fixture / name).symlink_to(live / name)
+        with contextlib.suppress(OSError):
+            (fixture / "exe").symlink_to(os.readlink(live / "exe"))
     return proc_root
+
+
+def proc_net_endpoint(address, port):
+    import socket
+    return "%08X:%04X" % (int.from_bytes(socket.inet_aton(address), "little"), port)
+
+
+def write_ssh_client(proc_root, environ, client, server, *, pid=4321, inode=9101,
+                     control_master=False):
+    """A local `ssh` client in a synthetic procfs: one established TCP socket.
+
+    `control_master` gives it the Unix listener an OpenSSH ControlMaster holds.
+    """
+    entry = proc_root / str(pid)
+    (entry / "fd").mkdir(parents=True)
+    (proc_root / "net").mkdir(exist_ok=True)
+    fields = ["S", "1", str(pid), str(pid), "0", "-1"] + ["0"] * 13 + ["777"]
+    (entry / "stat").write_text("%d (ssh) %s\n" % (pid, " ".join(fields)), encoding="ascii")
+    uid = os.geteuid()
+    (entry / "status").write_text("Name:\tssh\nUid:\t%d\t%d\t%d\t%d\n" % ((uid,) * 4),
+                                  encoding="ascii")
+    (entry / "comm").write_text("ssh\n", encoding="ascii")
+    (entry / "cmdline").write_bytes(b"ssh\0gpu-host\0")
+    (entry / "environ").write_bytes(b"\0".join(
+        ("%s=%s" % item).encode() for item in environ.items()) + b"\0")
+    (entry / "fd" / "3").symlink_to("socket:[%d]" % inode)
+    (proc_root / "net" / "tcp").write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
+        "   uid  timeout inode\n"
+        "   0: %s %s 01 00000000:00000000 00:00000000 00000000  %d        0 %d\n"
+        % (proc_net_endpoint(*client), proc_net_endpoint(*server), uid, inode),
+        encoding="ascii")
+    unix = "Num       RefCount Protocol Flags    Type St Inode Path\n"
+    if control_master:
+        (entry / "fd" / "4").symlink_to("socket:[%d]" % (inode + 1))
+        unix += "0000000000000000: 00000002 00000000 00010000 0001 01 %d /tmp/cm\n" % (inode + 1)
+    (proc_root / "net" / "unix").write_text(unix, encoding="ascii")
 
 
 def terminate_and_reap(process, timeout=2):
@@ -1344,32 +1390,6 @@ class ComputeHostsTest(unittest.TestCase):
 
         client, server = ("192.0.2.10", 41000), ("198.51.100.20", 22)
 
-        def endpoint(address, port):
-            import socket
-            return "%08X:%04X" % (int.from_bytes(socket.inet_aton(address), "little"), port)
-
-        def ssh_client(proc_root, environ, pid=4321, inode=9101):
-            entry = proc_root / str(pid)
-            (entry / "fd").mkdir(parents=True)
-            (proc_root / "net").mkdir(exist_ok=True)
-            fields = ["S", "1", str(pid), str(pid), "0", "-1"] + ["0"] * 13 + ["777"]
-            (entry / "stat").write_text("%d (ssh) %s\n" % (pid, " ".join(fields)), encoding="ascii")
-            uid = os.geteuid()
-            (entry / "status").write_text("Name:\tssh\nUid:\t%d\t%d\t%d\t%d\n" % ((uid,) * 4),
-                                          encoding="ascii")
-            (entry / "comm").write_text("ssh\n", encoding="ascii")
-            (entry / "cmdline").write_bytes(b"ssh\0gpu-host\0")
-            (entry / "environ").write_bytes(b"\0".join(
-                ("%s=%s" % item).encode() for item in environ.items()) + b"\0")
-            (entry / "fd" / "3").symlink_to("socket:[%d]" % inode)
-            (proc_root / "net" / "tcp").write_text(
-                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt"
-                "   uid  timeout inode\n"
-                "   0: %s %s 01 00000000:00000000 00:00000000 00000000  %d        0 %d\n"
-                % (endpoint(*client), endpoint(*server), uid, inode), encoding="ascii")
-            (proc_root / "net" / "unix").write_text(
-                "Num       RefCount Protocol Flags    Type St Inode Path\n", encoding="ascii")
-
         shapes = {
             # What a lease-free payload inherits once resource-runner pins its route parent.
             "pinned-parent": {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "parent-7f-session"},
@@ -1380,7 +1400,7 @@ class ComputeHostsTest(unittest.TestCase):
         for shape, environ in shapes.items():
             with self.subTest(shape=shape):
                 proc_root = self.root / ("proc-" + shape)
-                ssh_client(proc_root, environ)
+                write_ssh_client(proc_root, environ, client, server)
                 bridges = module.collect_ssh_session_bridges(proc_root)
                 self.assertEqual(bridges, [{
                     "client_address": client[0], "client_port": client[1],
@@ -1514,6 +1534,466 @@ class ComputeHostsTest(unittest.TestCase):
         self.assertIn("HEARTING_SSH_SESSION_BRIDGES_JSON", captured["script"])
         self.assertIn("sid-one", captured["script"])
         self.assertEqual(captured["timeout"], module.GPU_PROBE_TIMEOUT)
+
+    BRIDGE_CONNECTION = "192.0.2.10 41000 198.51.100.20 22"
+    BRIDGE_ROW = {"client_address": "192.0.2.10", "client_port": 41000,
+                  "server_address": "198.51.100.20", "server_port": 22,
+                  "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"}}
+
+    def _bridge_probe(self, table, bridges, claims=()):
+        """The probe helpers over a process table (pid -> stat, env, flags)."""
+        probe = probe_namespace()
+        probe["SSH_SESSION_BRIDGES"] = probe["load_ssh_session_bridges"](list(bridges))
+        probe["OWNER_CLAIMS"] = list(claims)
+        probe["proc_stat"] = lambda pid: dict(table[pid]["stat"]) if pid in table else None
+        probe["same_euid"] = lambda pid: table.get(pid, {}).get("own", True)
+        probe["identity_env"] = lambda pid: (dict(table.get(pid, {}).get("env", {}))
+                                             if table.get(pid, {}).get("own", True) else {})
+        probe["harness_process"] = lambda pid: table.get(pid, {}).get("harness")
+        probe["channel_login_shell"] = lambda pid, start: table[pid].get("login_shell", False)
+        probe["sshd_process"] = lambda pid: table.get(pid, {}).get("sshd", False)
+        probe["proc_cmdline_sha256"] = lambda pid: "%064x" % pid
+        return probe
+
+    def test_bridge_claim_names_the_launched_root_and_refuses_any_other_attribution(self):
+        """Only a row the live bridge alone attributes proposes a claim, for its work's root,
+        and only while that root still runs under the connection's live sshd."""
+        C = self.BRIDGE_CONNECTION
+        D = "192.0.2.10 41001 198.51.100.20 22"
+
+        def proc(pid, ppid, sid, env=None, start=None, **flags):
+            return {"stat": {"ppid": ppid, "pgid": sid, "sid": sid,
+                             "start": pid * 10 if start is None else start, "state": "S"},
+                    "env": {"SSH_CONNECTION": C} if env is None else env, **flags}
+
+        # The connection's sshd (the user-side session process): started first, no SSH_CONNECTION.
+        sshd = {50: proc(50, 1, 50, env={}, start=5, sshd=True)}
+        roots = {
+            # sshd's channel shell (login shell, session leader) -> python -> GPU child.
+            "channel login shell above": ({103: proc(103, 102, 101), 102: proc(102, 101, 101),
+                                           101: proc(101, 50, 101, login_shell=True)}, 102),
+            # bash exec'd into the launcher (torchrun, mp.spawn): the leader is the work.
+            "exec'd leader": ({103: proc(103, 102, 102), 102: proc(102, 50, 102)}, 102),
+            "the row is its own leader": ({103: proc(103, 50, 103)}, 103),
+            "login shell right above the row": ({103: proc(103, 101, 101),
+                                                 101: proc(101, 50, 101, login_shell=True)}, 103),
+            # `& wait` keeps the channel open while nohup/setsid detach the work below it.
+            "setsid below a shell": ({103: proc(103, 102, 102), 102: proc(102, 101, 102),
+                                      101: proc(101, 50, 101, login_shell=True)}, 102),
+            "harness process above": ({103: proc(103, 102, 101), 102: proc(102, 101, 101),
+                                       101: proc(101, 50, 101, harness="claude")}, 102),
+        }
+        for name, (table, root) in roots.items():
+            with self.subTest(root=name):
+                probe = self._bridge_probe({**sshd, **table}, [self.BRIDGE_ROW])
+                owner, reason, session_owner = probe["process_owner"](103, 1030)
+                self.assertIsNone(reason)
+                self.assertEqual(owner["source"], "ssh-connection+ancestry")
+                claim = probe["bridge_claim"](103, 1030, owner, session_owner)
+                self.assertEqual(claim, {
+                    "root_pid": root, "root_start": root * 10,
+                    "root_cmdline_sha256": "%064x" % root,
+                    "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"}})
+
+        chain = {**sshd, 103: proc(103, 102, 101), 102: proc(102, 101, 101),
+                 101: proc(101, 50, 101, login_shell=True)}
+
+        def with_env(pid, **env):
+            table = {key: dict(value) for key, value in chain.items()}
+            table[pid] = {**table[pid], "env": {**table[pid]["env"], **env}}
+            return table
+
+        other_owner = {"kind": "session", "harness": "codex", "id": "other-T"}
+        refusals = {
+            "env alias on the row": (with_env(103, CODEX_THREAD_ID="remote-R"), [self.BRIDGE_ROW], ()),
+            "env alias above": (with_env(101, CLAUDE_CODE_SESSION_ID="remote-R"),
+                                [self.BRIDGE_ROW], ()),
+            "existing claim on the root": (chain, [self.BRIDGE_ROW], [{
+                "root_pid": 102, "root_start": 1020, "root_cmdline_sha256": "%064x" % 102,
+                "owner": {"kind": "session", "harness": "codex", "id": "claimed-session"}}]),
+            "two owners for one connection": (chain, [self.BRIDGE_ROW,
+                                                      {**self.BRIDGE_ROW, "owner": other_owner}], ()),
+            "two bridged connections": (with_env(101, SSH_CONNECTION=D), [
+                self.BRIDGE_ROW, {**self.BRIDGE_ROW, "client_port": 41001, "owner": other_owner}], ()),
+            "job above": (with_env(101, AGENT_DISPATCH_ATTEMPT_ID="att-remote-job"),
+                          [self.BRIDGE_ROW], ()),
+            "run above": (with_env(102, HEARTING_RESOURCE_RUN_ID="remote-run"), [self.BRIDGE_ROW], ()),
+            "row without the connection": ({**chain, 103: {**chain[103], "env": {}}},
+                                           [self.BRIDGE_ROW], ()),
+            "another user's row": ({**chain, 103: {**chain[103], "own": False}}, [self.BRIDGE_ROW], ()),
+            "another user above": ({**chain, 101: {**chain[101], "own": False}}, [self.BRIDGE_ROW], ()),
+            "no bridge": (chain, [], ()),
+            # Review A of #2429, A: a job detached long ago under session OLD (parent init,
+            # its ssh gone before any probe); a later connection of session NEW reuses the
+            # same local port, so the stale SSH_CONNECTION matches NEW's live bridge.
+            "port reused by a later connection": (
+                {103: proc(103, 1, 101), 900: proc(900, 1, 900, env={}, start=90000, sshd=True)},
+                [{**self.BRIDGE_ROW, "owner": {"kind": "session", "harness": "codex",
+                                               "id": "NEW-unrelated-session"}}], ()),
+            "detached after the shell exited": ({**sshd, 103: proc(103, 102, 101),
+                                                 102: proc(102, 1, 101)}, [self.BRIDGE_ROW], ()),
+            # Review A of #2429, A2: B's connection made the tmux session; A's ssh opened a
+            # window in it, so the window carries B's four-tuple under a daemonized server.
+            "tmux window of another connection": (
+                {**sshd, 200: proc(200, 1, 200), 201: proc(201, 200, 201, login_shell=True),
+                 103: proc(103, 201, 201)},
+                [self.BRIDGE_ROW, {**self.BRIDGE_ROW, "client_port": 41001,
+                                   "owner": {"kind": "session", "harness": "claude",
+                                             "id": "A-session-launcher"}}], ()),
+            "channel of another connection": (
+                {**chain, 101: proc(101, 50, 101, env={"SSH_CONNECTION": "192.0.2.99 5 198.51.100.20 22"},
+                                    login_shell=True)}, [self.BRIDGE_ROW], ()),
+            "sshd younger than the root": ({**chain, 50: proc(50, 1, 50, env={}, start=99999, sshd=True)},
+                                           [self.BRIDGE_ROW], ()),
+        }
+        for name, (table, bridges, claims) in refusals.items():
+            with self.subTest(refused=name):
+                probe = self._bridge_probe(table, bridges, claims)
+                owner, _reason, session_owner = probe["process_owner"](103, 1030)
+                self.assertIsNone(probe["bridge_claim"](103, 1030, owner, session_owner))
+                probe["record_bridge_claim"](103, 1030, owner, session_owner)
+                self.assertEqual(probe["BRIDGE_CLAIMS"], {})
+
+        # Two GPU children of one root propose that root once.
+        table = {**chain, 104: proc(104, 102, 101)}
+        probe = self._bridge_probe(table, [self.BRIDGE_ROW])
+        for pid in (103, 104):
+            owner, _reason, session_owner = probe["process_owner"](pid, pid * 10)
+            probe["record_bridge_claim"](pid, pid * 10, owner, session_owner)
+        self.assertEqual(list(probe["BRIDGE_CLAIMS"]), [(102, 1020)])
+
+    def test_a_recorded_handover_claim_comes_before_a_probe_claim(self):
+        """Review A of #2429 (🔴2): `claim` on the GPU pid after the probe claimed its root
+        names the new session, with the ssh still live and after it ended."""
+        module = load_module()
+        C = self.BRIDGE_CONNECTION
+
+        def proc(pid, ppid, sid, **flags):
+            return {"stat": {"ppid": ppid, "pgid": sid, "sid": sid, "start": pid * 10,
+                             "state": "S"}, "env": {"SSH_CONNECTION": C}, **flags}
+
+        # zsh login shell 101 -> `bash train.sh` 102 -> python 103 (GPU), under sshd 50.
+        table = {50: {**proc(50, 1, 50, sshd=True), "env": {}},
+                 101: proc(101, 50, 101, login_shell=True), 102: proc(102, 101, 101),
+                 103: proc(103, 102, 101)}
+        probe = self._bridge_probe(table, [self.BRIDGE_ROW])
+        owner, _reason, session_owner = probe["process_owner"](103, 1030)
+        auto = probe["bridge_claim"](103, 1030, owner, session_owner)
+        self.assertEqual(auto["root_pid"], 102)
+        auto = {**auto, "host": "gpu", "recorded_by": "probe-ssh-bridge"}
+        handover = {"host": "gpu", "root_pid": 103, "root_start": 1030,
+                    "root_cmdline_sha256": "%064x" % 103,
+                    "owner": {"kind": "session", "harness": "codex", "id": "B-took-over"}}
+        for live in (True, False):
+            with self.subTest(ssh_live=live):
+                probe = self._bridge_probe(table, [self.BRIDGE_ROW] if live else [], [auto])
+                owner, reason, _session_owner = probe["process_owner"](103, 1030)
+                self.assertEqual(((owner or {}).get("id"), (owner or {}).get("source"), reason),
+                                 ("parent-7f-session", "persistent-claim+ancestry", None))
+                probe = self._bridge_probe(table, [self.BRIDGE_ROW] if live else [],
+                                           [auto, handover])
+                owner, reason, session_owner = probe["process_owner"](103, 1030)
+                self.assertEqual(((owner or {}).get("id"), (owner or {}).get("source"), reason),
+                                 ("B-took-over", "persistent-claim+ancestry", None))
+                self.assertEqual((session_owner or {}).get("id"), "B-took-over")
+                # Two recorded claims that disagree stay ambiguous, as before.
+                rival = {**handover, "root_pid": 102, "root_start": 1020,
+                         "root_cmdline_sha256": "%064x" % 102,
+                         "owner": {"kind": "session", "harness": "claude", "id": "C-also"}}
+                probe = self._bridge_probe(table, [self.BRIDGE_ROW] if live else [],
+                                           [auto, handover, rival])
+                owner, reason, _session_owner = probe["process_owner"](103, 1030)
+                self.assertEqual((owner, reason), (None, "ambiguous-session"))
+        self.assertEqual(probe_namespace()["PROBE_CLAIM_RECORDER"], module.BRIDGE_CLAIM_RECORDER)
+
+    def test_channel_login_shell_reads_the_account_shell_and_exact_start(self):
+        import pwd
+        shell = pwd.getpwuid(os.geteuid()).pw_shell
+        if not shell or not os.access(shell, os.X_OK) or Path(shell).name in {"nologin", "false"}:
+            self.skipTest("this account has no runnable login shell")
+        probe = probe_namespace()
+        leader = subprocess.Popen([shell, "-c", "sleep 30; :"], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=True)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            leader_start = probe["proc_stat"](leader.pid)["start"]
+            child_start = probe["proc_stat"](child.pid)["start"]
+            self.assertTrue(probe["channel_login_shell"](leader.pid, leader_start))
+            self.assertFalse(probe["channel_login_shell"](leader.pid, leader_start + 1))
+            self.assertFalse(probe["channel_login_shell"](child.pid, child_start))
+        finally:
+            os.killpg(leader.pid, signal.SIGTERM)
+            leader.wait(timeout=2)
+            terminate_and_reap(child)
+
+    def test_probe_records_a_bridge_attributed_root_once_and_keeps_it_after_ssh_ends(self):
+        """(a) one claim while the ssh is live, the same session after it ends;
+        (c) a reused root PID is not attributed by that claim; (d) no rewrite;
+        a ControlMaster connection forms no bridge and records nothing."""
+        module = load_module()
+        fakebin = self.root / "bridge-bin"
+        fakebin.mkdir()
+        fake_smi = fakebin / "nvidia-smi"
+        fake_smi.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "if any(a.startswith('--query-gpu=') for a in sys.argv):\n"
+            " print('0, GPU-A, NVIDIA A100, 61, 40960, 12288')\n"
+            "else:\n"
+            " print('GPU-A, %s, python, 12288' % os.environ['BRIDGED_GPU_PID'])\n",
+            encoding="utf-8")
+        fake_smi.chmod(0o755)
+        identity = ({key for key, _harness in module.SESSION_ENV_KEYS}
+                    | {"AGENT_DISPATCH_ATTEMPT_ID", "AGENT_DISPATCH_SELF_SLUG",
+                       "HEARTING_COMPUTE_RUN_ID", "HEARTING_RESOURCE_RUN_ID", "SSH_CONNECTION"})
+        clean = {key: value for key, value in os.environ.items() if key not in identity}
+        gpu_pid_file = self.root / "bridged-gpu.pid"
+        root_code = ("import pathlib, subprocess, sys; "
+                     "gpu = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                     "pathlib.Path(sys.argv[1]).write_text(str(gpu.pid)); gpu.wait()")
+        # The remote work as an ssh channel leaves it: its own session, no session variable,
+        # only the transport's SSH_CONNECTION.
+        root = subprocess.Popen([sys.executable, "-c", root_code, str(gpu_pid_file)],
+                                env={**clean, "SSH_CONNECTION": self.BRIDGE_CONNECTION},
+                                start_new_session=True)
+        try:
+            for _ in range(200):
+                if gpu_pid_file.is_file() and gpu_pid_file.read_text():
+                    break
+                time.sleep(0.01)
+            gpu_pid = int(gpu_pid_file.read_text())
+            # The fixture root's parent plays the connection's live `sshd-session`.
+            proc_root = controlled_proc_root(self.root, [root, SimpleNamespace(pid=gpu_pid)],
+                                             parent_name="sshd-session")
+            probe_env = {**clean, "BRIDGED_GPU_PID": str(gpu_pid),
+                         "PATH": str(fakebin) + os.pathsep + clean.get("PATH", "")}
+
+            def fake_remote(_host, command, *, timeout, input):
+                self.assertEqual(command, "bash -s")
+                done = subprocess.run(["bash", "-s"], input=input, text=True,
+                                      capture_output=True, env=probe_env, timeout=timeout)
+                return done
+
+            ssh_proc = self.root / "local-proc"
+            collect = module.collect_ssh_session_bridges
+            local_ssh = {"PATH": "/usr/bin", "CLAUDE_CODE_SESSION_ID": "parent-7f-session"}
+            client, server = ("192.0.2.10", 41000), ("198.51.100.20", 22)
+            run_root = self.root / "bridge-runs"
+            run_root.mkdir()
+            claims_path = run_root / module.OWNER_CLAIMS
+            selected = [("gpu", {"ssh_host": "gpu.invalid"})]
+
+            def probe():
+                with mock.patch.object(module, "PROBE_SCRIPT", module.PROBE_SCRIPT.replace(
+                        'Path("/proc")', f"Path({str(proc_root)!r})")), \
+                        mock.patch.object(module, "remote", side_effect=fake_remote), \
+                        mock.patch.object(module, "collect_ssh_session_bridges",
+                                          side_effect=lambda: collect(ssh_proc)):
+                    rows = module._probe_selected(selected, run_root)
+                self.assertTrue(rows[0]["reachable"], rows)
+                self.assertNotIn("_ssh_bridge_claims", rows[0])
+                return rows[0]["gpus"][0]["processes"][0]
+
+            # A ControlMaster-held connection: no bridge, so nothing to record.
+            write_ssh_client(ssh_proc, local_ssh, client, server, control_master=True)
+            row = probe()
+            self.assertIsNone(row.get("session_owner"))
+            self.assertFalse(claims_path.exists())
+            shutil.rmtree(ssh_proc)
+
+            write_ssh_client(ssh_proc, local_ssh, client, server)
+            row = probe()
+            self.assertEqual((row["session_owner"]["id"], row["session_owner"]["source"]),
+                             ("parent-7f-session", "ssh-connection+ancestry"))
+            claims = json.loads(claims_path.read_text())["claims"]
+            root_start = int((proc_root / str(root.pid) / "stat").read_text()
+                             .rsplit(")", 1)[1].split()[19])
+            self.assertEqual(len(claims), 1)
+            self.assertEqual({key: claims[0][key] for key in
+                              ("host", "root_pid", "root_start", "root_cmdline_sha256", "owner")}, {
+                "host": "gpu", "root_pid": root.pid, "root_start": root_start,
+                "root_cmdline_sha256": hashlib.sha256(
+                    Path(f"/proc/{root.pid}/cmdline").read_bytes()).hexdigest(),
+                "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session",
+                          "label": "claude:parent-7"}})
+            written = claims_path.stat()
+
+            # The same bridge on the next probe: the claim now attributes it, nothing is rewritten.
+            row = probe()
+            self.assertEqual((row["session_owner"]["id"], row["session_owner"]["source"]),
+                             ("parent-7f-session", "persistent-claim+ancestry"))
+            # The ssh client ends: no bridge, the claim keeps the session.
+            shutil.rmtree(ssh_proc)
+            row = probe()
+            self.assertEqual((row["owner"]["id"], row["session_owner"]["id"],
+                              row["session_owner"]["source"]),
+                             ("parent-7f-session", "parent-7f-session", "persistent-claim+ancestry"))
+            self.assertEqual((claims_path.stat().st_mtime_ns, claims_path.stat().st_ino),
+                             (written.st_mtime_ns, written.st_ino))
+
+            # The root PID now names another process (a new start): the old claim does not attach.
+            stat_path = proc_root / str(root.pid) / "stat"
+            prefix, suffix = stat_path.read_text().rsplit(")", 1)
+            fields = suffix.split()
+            fields[19] = str(root_start + 7)
+            stat_path.write_text(prefix + ") " + " ".join(fields) + "\n")
+            row = probe()
+            self.assertIsNone(row["owner"])
+            self.assertIsNone(row.get("session_owner"))
+            self.assertEqual(row["attribution_reason"], "no-exact-owner")
+            # A live bridge for that new process records its own claim beside the old one.
+            write_ssh_client(ssh_proc, {"PATH": "/usr/bin", "CODEX_THREAD_ID": "next-session"},
+                             client, server)
+            row = probe()
+            self.assertEqual(row["session_owner"]["id"], "next-session")
+            claims = json.loads(claims_path.read_text())["claims"]
+            self.assertEqual([(claim["root_start"], claim["owner"]["id"]) for claim in claims],
+                             [(root_start, "parent-7f-session"), (root_start + 7, "next-session")])
+        finally:
+            os.killpg(root.pid, signal.SIGTERM)
+            root.wait(timeout=2)
+
+    def test_bridge_claim_write_never_replaces_a_claim_or_changes_the_probe(self):
+        """(b) an existing claim is kept; (d) a known claim is not rewritten;
+        (e) a failed or refused write leaves the probe rows as they were."""
+        module = load_module()
+        proposal = {"root_pid": 4242, "root_start": 777, "root_cmdline_sha256": "ab" * 32,
+                    "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"}}
+
+        def fake_remote(_host, _command, *, timeout, input):
+            payload = {"hostname": "gpu", "gpus": [], "observed_at": 1.0,
+                       "ssh_bridge_claims": [proposal]}
+            return subprocess.CompletedProcess([], 0, json.dumps(payload), "")
+
+        def probe(run_root, bridges=(self.BRIDGE_ROW,)):
+            with mock.patch.object(module, "remote", side_effect=fake_remote), \
+                    mock.patch.object(module, "collect_ssh_session_bridges",
+                                      return_value=list(bridges)):
+                return module._probe_selected([("gpu", {"ssh_host": "gpu.invalid"})], run_root)
+
+        expected = probe(None)
+        self.assertNotIn("_ssh_bridge_claims", expected[0])
+        expected[0].pop("observed_at")
+
+        def same_rows(rows):
+            self.assertEqual([{k: v for k, v in row.items() if k != "observed_at"} for row in rows],
+                             expected)
+
+        run_root = self.root / "write-runs"
+        run_root.mkdir()
+        claims_path = run_root / module.OWNER_CLAIMS
+        same_rows(probe(run_root))
+        claims = json.loads(claims_path.read_text())["claims"]
+        self.assertEqual([(claim["host"], claim["root_pid"], claim["owner"]["id"],
+                           claim["recorded_by"]) for claim in claims],
+                         [("gpu", 4242, "parent-7f-session", "probe-ssh-bridge")])
+        with mock.patch.object(module, "_write_claims", wraps=module._write_claims) as write:
+            same_rows(probe(run_root))
+            # Another process recorded it after this probe read the claims: still no rewrite.
+            with mock.patch.object(module, "_load_claims", return_value=[]):
+                same_rows(probe(run_root))
+        write.assert_not_called()
+
+        held = {"schema_version": 1, "claims": [{
+            "host": "gpu", "root_pid": 4242, "root_start": 777, "root_cmdline_sha256": "cd" * 32,
+            "owner": {"kind": "session", "harness": "codex", "id": "claimed-session",
+                      "label": "codex:claimed-"}}]}
+        unreadable = "{not json"
+        for name, content in (("held claim", json.dumps(held)), ("unreadable record", unreadable)):
+            with self.subTest(record=name):
+                claims_path.write_text(content)
+                same_rows(probe(run_root))
+                self.assertEqual(claims_path.read_text(), content)
+
+        claims_path.unlink()
+        with mock.patch.object(module, "_write_claims", side_effect=OSError("read-only")):
+            same_rows(probe(run_root))
+        self.assertFalse(claims_path.exists())
+        missing = self.root / "missing-runs"
+        same_rows(probe(missing))
+        self.assertFalse(missing.exists())
+        # A proposal whose owner is not among the bridges this probe sent is ignored.
+        same_rows(probe(run_root, bridges=[{**self.BRIDGE_ROW, "owner": {
+            "kind": "session", "harness": "codex", "id": "someone-else"}}]))
+        self.assertFalse(claims_path.exists())
+        for bad in ({"root_pid": 0}, {"root_start": -1}, {"root_cmdline_sha256": "ab"},
+                    {"owner": {"kind": "session", "harness": "claude", "id": " padded"}}):
+            with self.subTest(bad=bad):
+                self.assertEqual(module._bridge_claim_proposals(
+                    "gpu", [{**proposal, **bad}], [self.BRIDGE_ROW]), [])
+
+    def test_bridge_claim_write_skips_a_busy_lock_and_keeps_recorded_claims_at_the_cap(self):
+        """Review A of #2429 (🟡1, 🟡2): a held claim lock never stalls the probe, and at the
+        1024-row cap probe-recorded claims go first, never a claim a person recorded."""
+        module = load_module()
+        proposal = {"root_pid": 4242, "root_start": 777, "root_cmdline_sha256": "ab" * 32,
+                    "owner": {"kind": "session", "harness": "claude", "id": "parent-7f-session"}}
+
+        def fake_remote(_host, _command, *, timeout, input):
+            payload = {"hostname": "gpu", "gpus": [], "observed_at": 1.0,
+                       "ssh_bridge_claims": [proposal]}
+            return subprocess.CompletedProcess([], 0, json.dumps(payload), "")
+
+        def probe(run_root):
+            with mock.patch.object(module, "remote", side_effect=fake_remote), \
+                    mock.patch.object(module, "collect_ssh_session_bridges",
+                                      return_value=[self.BRIDGE_ROW]):
+                return module._probe_selected([("gpu", {"ssh_host": "gpu.invalid"})], run_root)
+
+        run_root = self.root / "lock-runs"
+        run_root.mkdir()
+        claims_path = run_root / module.OWNER_CLAIMS
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl, sys, time; handle = open(sys.argv[1], 'a+'); "
+             "fcntl.flock(handle, fcntl.LOCK_EX); print('held', flush=True); time.sleep(30)",
+             str(run_root / module.OWNER_CLAIMS_LOCK)],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "held")
+            began = time.monotonic()
+            rows = probe(run_root)
+            self.assertLess(time.monotonic() - began, 2.0)
+            self.assertTrue(rows[0]["reachable"])
+            self.assertFalse(claims_path.exists())
+        finally:
+            terminate_and_reap(holder)
+        probe(run_root)
+        self.assertEqual([claim["root_pid"] for claim in
+                          json.loads(claims_path.read_text())["claims"]], [4242])
+
+        def recorded(index):
+            return {"host": "gpu", "root_pid": 10 + index, "root_start": index,
+                    "root_cmdline_sha256": "cd" * 32,
+                    "owner": {"kind": "session", "harness": "codex", "id": "manual-%d" % index}}
+
+        def probe_recorded(index):
+            return {**recorded(index), "recorded_by": module.BRIDGE_CLAIM_RECORDER}
+
+        def write(rows):
+            claims_path.write_text(json.dumps({"schema_version": 1, "claims": rows}))
+
+        # Full of recorded claims: the probe's claim is not added and nothing is rewritten.
+        full = [recorded(index) for index in range(module.OWNER_CLAIMS_MAX)]
+        write(full)
+        before = claims_path.read_bytes()
+        probe(run_root)
+        self.assertEqual(claims_path.read_bytes(), before)
+        # The oldest probe-recorded claim makes room; every recorded claim stays.
+        write([probe_recorded(5000)] + full[1:])
+        probe(run_root)
+        after = json.loads(claims_path.read_text())["claims"]
+        self.assertEqual(len(after), module.OWNER_CLAIMS_MAX)
+        self.assertEqual(after[:-1], full[1:])
+        self.assertEqual((after[-1]["root_pid"], after[-1]["recorded_by"]),
+                         (4242, module.BRIDGE_CLAIM_RECORDER))
+        # A person's `claim` at the cap also drops a probe-recorded claim, even a newer one.
+        write(full[1:] + [probe_recorded(5000)])
+        module._record_claim(run_root, recorded(7000))
+        after = json.loads(claims_path.read_text())["claims"]
+        self.assertEqual(after, full[1:] + [recorded(7000)])
 
     def test_options_before_the_separator_are_not_swallowed(self):
         # argparse.REMAINDER would capture --name/--dry-run as part of the

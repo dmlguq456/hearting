@@ -176,6 +176,11 @@ def _shared_tag(harness, sid):
         return None
 
 
+def _claimed_tag(session):
+    """The number this session's collector claimed before assignment overwrote it."""
+    return _text(_get(session, "claimed_tag")) or _text(_get(session, "session_tag", "tag"))
+
+
 def _tag_for(session, used):
     """The collector's tag, else the shared rule for the native session id, else ``None``.
 
@@ -425,6 +430,15 @@ def _session_records(snapshot, now, resolver):
     # A collector tag is authoritative wherever its row sits: a tag minted for an earlier row must
     # never take it, or the row that owns it is dropped as a duplicate below.
     reserved = {tag for tag in (_text(_get(session, "session_tag", "tag")) for session in sessions) if tag}
+    # Number mismatch is judged on the claimed numbers before dedup drops a
+    # second claim: every live session claiming a number another live session
+    # also claims is mismatched, even when only one row survives below.
+    claimed_sids = {}
+    for session in sessions:
+        claimed = _claimed_tag(session)
+        sid_value = _text(_get(session, "session_id", "sid", "id"))
+        if claimed and sid_value:
+            claimed_sids.setdefault(claimed, set()).add(sid_value)
     pending = 0
     for session in sessions:
         tag = _tag_for(session, used | reserved)
@@ -448,8 +462,21 @@ def _session_records(snapshot, now, resolver):
         age = _dur(elapsed) if _num(elapsed) is not None else _text(_get(session, "age"))
         model, effort = _session_model_effort(session, state)
         context, window = _context_gauge(session)
+        sid = _text(_get(session, "session_id", "sid", "id"))
+        claimed_tag = _claimed_tag(session)
+        shared_tag = _shared_tag(harness, sid) if sid else None
         record = {
             "tag": tag, "harness": harness, "model": model, "effort": effort,
+            "sid": sid, "cwd": _text(cwd),
+            # Old-shell fact comes from the collector's shell binding read; the
+            # number mismatch is claimed-vs-shared or a number claimed by
+            # another live session too (judged before dedup, above).
+            "old_shell": bool(_get(session, "old_shell")),
+            "number_mismatch": bool(
+                (claimed_tag is not None and shared_tag is not None
+                 and claimed_tag != shared_tag)
+                or (claimed_tag is not None
+                    and len(claimed_sids.get(claimed_tag, ())) > 1)),
             "state": state, "steward": bool(_get(session, "steward", default=False)),
             "title": _text(_get(session, "title", "name")),
             "context": context, "window": window,
@@ -488,7 +515,26 @@ def _session_records(snapshot, now, resolver):
     for row in rows:
         row["received_inputs"] = _received_inputs(
             _get(by_key[row["tag"]]["session"], "_prompt_display"), tags)
+    _flag_duplicate_tags(rows)
     return rows, by_key
+
+
+def _flag_duplicate_tags(rows):
+    """Mark rows whose shown number is shared by another live row.
+
+    The dedup above drops a second claim on a collector tag, but the shown
+    number can still collide through the shared-tag rule or a restored
+    snapshot: every live row displaying a duplicated number is a mismatch,
+    on top of the claimed-vs-shared check made per row.
+    """
+    counts = {}
+    for row in rows:
+        tag = row.get("tag")
+        if tag:
+            counts[tag] = counts.get(tag, 0) + 1
+    for row in rows:
+        if counts.get(row.get("tag"), 0) > 1:
+            row["number_mismatch"] = True
 
 
 # -- routes -------------------------------------------------------------------------------

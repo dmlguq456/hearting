@@ -376,12 +376,33 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 if restart_text and _seg_width(" " + restart_text + route_tail) <= c["title_w"]:
                     restart_inline = True
                     tail = " " + restart_text + route_tail
-                room = max(0, c["title_w"] - _seg_width(tail))
+                # Old-shell / number-mismatch marks are their own segment after
+                # the route tail (one cell of gap), before AGE; the title (then
+                # the checkout) gives way to them, never cut in half.
+                flags = ""
+                if session.get("old_shell"):
+                    flags += " " + ui_text("fleet.overview.old_shell_mark")
+                if session.get("number_mismatch"):
+                    flags += " " + ui_text("fleet.overview.number_mark")
+                flags_drawn = ""
+                if flags:
+                    if _seg_width(tail + flags) <= c["title_w"]:
+                        flags_drawn = flags
+                    else:
+                        branch_prefix = " (%s)" % _clip(str(branch), 12) if branch not in (None, "") else ""
+                        if (branch_prefix and tail.startswith(branch_prefix)
+                                and _seg_width(tail[len(branch_prefix):] + flags) <= c["title_w"]):
+                            tail = tail[len(branch_prefix):]
+                            flags_drawn = flags
+                        # Too narrow for the marks beside the route count: the
+                        # count stays whole and the marks are left out (the
+                        # header chip and summary still carry the counts).
+                room = max(0, c["title_w"] - _seg_width(tail) - _seg_width(flags_drawn))
                 branch_tail = " (%s)" % _clip(str(branch), 12) if branch not in (None, "") else ""
                 if branch_tail and tail.startswith(branch_tail) and room < min(TITLE_MIN, _seg_width(title)):
                     # The title keeps its minimum before the checkout; the unfolded TITLE line has both.
                     tail = tail[len(branch_tail):]
-                    room = max(0, c["title_w"] - _seg_width(tail))
+                    room = max(0, c["title_w"] - _seg_width(tail) - _seg_width(flags_drawn))
                 title_whole = (_seg_width(title) <= room and (
                     not branch_tail or tail.startswith(branch_tail) and branch_tail == " (%s)" % branch))
                 title_text = _clip(title, room)
@@ -390,26 +411,31 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                              "opencode": "hb_opencode"}.get(harness, "unknown"))
                 title_end = grid.put(x + c["title"], y, title_text, bold_key,
                                      limit=x + c["title"] + room)
-                if tail:
+                if tail or flags_drawn:
                     # An open count pulses on the shared working beat between the bright and
                     # dark green of the g_work/g_work_off pair; its text stays, so the title
                     # and columns never move. A finished count stays a steady dim note.
+                    # Each segment (checkout, route count, marks) is drawn in its
+                    # own span so no segment's end is guessed from the others.
                     tail_key = "g_idle" if session.get("restart") == "stopped" else "dim"
-                    route_x = title_end + _seg_width(tail) - _seg_width(route_tail)
                     plain = tail[:len(tail) - len(route_tail)] if route_tail else tail
+                    cursor = title_end
                     if plain:
-                        grid.put(title_end, y, plain, tail_key if not route_tail or restart_inline else "dim",
-                                 limit=x + c["title"] + c["title_w"])
+                        cursor = grid.put(cursor, y, plain, tail_key if not route_tail or restart_inline else "dim",
+                                          limit=x + c["title"] + c["title_w"])
                     if route_tail:
                         route_key = "g_idle" if session.get("restart") == "stopped" else "dim"
                         if tag in open_current_routes and session.get("restart") != "stopped":
                             route_key = "g_work" if getattr(grid, "beat", 1) else "g_work_off"
-                        grid.put(route_x, y, route_tail, route_key,
+                        cursor = grid.put(cursor, y, route_tail, route_key,
+                                          limit=x + c["title"] + c["title_w"])
+                    if flags_drawn:
+                        grid.put(cursor, y, flags_drawn, "dim",
                                  limit=x + c["title"] + c["title_w"])
                 # Routes not known are said only in the room the title, checkout and count
                 # left: with or without this mark they are drawn the same.
                 mark = session_route_mark(session, current_routes.get(tag, 0)) if state.opened != tag else ""
-                mark_x = title_end + _seg_width(tail)
+                mark_x = title_end + _seg_width(tail) + _seg_width(flags_drawn)
                 if mark and mark_x + _seg_width(mark) <= x + c["title"] + c["title_w"]:
                     grid.put(mark_x, y, mark, "dim", limit=x + c["title"] + c["title_w"])
             grid.put(x + use - len(str(session.get("age") or "")), y,
@@ -467,8 +493,15 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
     if not waits:
         questions = sum(1 for item in (vm.questions or ()) if not item.get("older"))
     from .chrome import count_word
-    summary = (f"{count_word(sessions_total, 'session')} · {working_sessions} working · "
-               f"{answer_wait_word()} {questions if questions is not None else '?'} · {count_word(sum(1 for repo in repos if repo_label(repo.get('name', '·'))), 'project')}")
+    old_shells = sum(1 for item in sessions if item.get("old_shell"))
+    mismatched = sum(1 for item in sessions if item.get("number_mismatch"))
+    summary = f"{count_word(sessions_total, 'session')} · {working_sessions} working"
+    if old_shells:
+        summary += " · " + ui_text("fleet.overview.old_shells", count=old_shells)
+    if mismatched:
+        summary += " · " + ui_text("fleet.overview.number_mismatched", count=mismatched)
+    summary += (f" · {answer_wait_word()} {questions if questions is not None else '?'} · "
+                f"{count_word(sum(1 for repo in repos if repo_label(repo.get('name', '·'))), 'project')}")
     grid.put(x + 1, y, summary, "dim")                # the summary runs to the screen edge and is cut there
     if sticky:
         pin(y + 1, tail_height, lambda target, top: _draw_overview_tail(

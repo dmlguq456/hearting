@@ -235,7 +235,7 @@ class AnswerMultilineTest(unittest.TestCase):
         # the native turned it off, so a pasted line break never reaches the popup as Enter (12-10: and while the memo board's input
         # line stands).
         source = (SHELL / "host.cjs").read_text(encoding="utf-8")
-        self.assertIn("[2004,m.bracketedPasteMode||owning&&(block.focused||boardTyping())]", source)
+        self.assertIn("[2004,m.bracketedPasteMode||owning&&(block.focused||boardTyping()||!!settings)]", source)
 
 
 class PrivateTmuxScenesTest(unittest.TestCase):

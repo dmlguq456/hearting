@@ -274,17 +274,12 @@ const graphemes=s=>SEGMENTER&&JOINS.test(s)?Array.from(SEGMENTER.segment(s),x=>x
 // keeps its keys.
 const fields=['layout','position','side_width','narrow','auxiliary','bottom_rows','theme','shade','route_line','worker_box','rule_motion',
   'allocation_strategy','allocation_window','allocation_gate','allocation_exponent','steward_interval','steward_max'];
-const names=['layout','position','width','narrow','auxiliary','height','theme','shade','route_line','worker_box','rule_motion',
-  'strategy','window','usage gate','headroom','steward check','supervisors'];
 const OPTIONS={layout:['side','bottom'],position:['right','left'],narrow:['bottom','compact'],auxiliary:['summary','detail'],
   theme:['terminal','light','mono'],shade:['none','light','medium'],route_line:['time','model'],worker_box:['closed','open','none'],rule_motion:['rule','border','scanners','off'],
   allocation_strategy:['capacity-aware','balanced','least-recent-attempts']};
-// Fleet's allocation/steward values as shipped (profiles/dispatch-defaults.yaml), shown
-// until the backend's fleet-settings read answers; the host replaces them with the
-// applied values Fleet MODELS reads. Ranges are dispatch-defaults' own.
+// Shipped allocation/steward values (profiles/dispatch-defaults.yaml).
 const fleetDefaults={allocation_strategy:'balanced',allocation_window:30,allocation_gate:85,
   allocation_exponent:2,steward_interval:7200,steward_max:2};
-const APPEARANCE_KEYS=['position','theme','shade'];
 // The session's own state, as Fleet's session row judges and draws it
 // (render_cells `_LIVE_GLYPH`/`_state_key`): a working session spins.
 const SPIN='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
@@ -409,9 +404,10 @@ function tabView(tab,model,on){
   return {...view,model:{...base,requests:[],messages:[],memory_items:[],memory:[]}};
 }
 function render({frame=0,since,width,height,side,fill=side,model={},native={},state,sid,brief,sent,sections,configuration,settings,routeScroll=0,focused=false,cwd='',harness='',cellWidth,background='',ground='',folded=false,resourcesOpen=false,tab='work'},fromTab=false){
+  if(settings)return require('./settings-popup.cjs').draw({width,height,settings,model,configuration,cellWidth,background});
   // Spec rule 49 (c): a folded panel is the strip under the native area, in every placement.
-  folded=folded===true&&!settings;
-  const view=tabView(tab,model,!!side&&!folded&&!settings);model=view.model;
+  folded=folded===true;
+  const view=tabView(tab,model,!!side&&!folded);model=view.model;
   width=Math.max(folded?1:12,width);height=Math.max(folded?1:4,height);
   const cfg={...defaults,...configuration};
   const labels=model.labels||{},styles=model.styles||{},t=(k,f)=>labels[k]||f;
@@ -423,7 +419,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   let inner=width-4,routeArea=null,answerTarget='';const content=[],hits=[],edge=[];
   // 11-15: what waits for the person's answer blinks between two reds on Fleet's one-second beat (11-16; spec
   // rule 47's tick; not with `rule motion` off, mono, NO_COLOR, fewer than 256 colors or the settings).
-  const waitBlinks=!settings&&cfg.rule_motion!=='off'&&model.no_color!==true&&cfg.theme!=='mono'&&(model.colors??256)>=256;
+  const waitBlinks=cfg.rule_motion!=='off'&&model.no_color!==true&&cfg.theme!=='mono'&&(model.colors??256)>=256;
   const blinking=part=>waitBlinks&&part.role==='accent'?{...part,blink:true}:part;
   // 11-15 (popup design A): the questions waiting here, as the editor sums them up (it reads each whole in the
   // popup): `count` boxes, `waits` (11-28: each waiting request's word, first line, `answerable` and `open`),
@@ -681,8 +677,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   const borderColors=model.colors??256;
   const motionSetting=OPTIONS.rule_motion.includes(cfg.rule_motion)?cfg.rule_motion:'rule';
   const borderStill=motionSetting==='off'||model.no_color===true||cfg.theme==='mono'||borderColors<256;
-  const running=!settings&&!borderStill&&LIVE[state]?.[0]==='spin';
-  const moving=settings||borderStill?'':state==='blocked'?'breathe':running&&motionSetting!=='rule'?motionSetting:'';
+  const running=!borderStill&&LIVE[state]?.[0]==='spin';
+  const moving=borderStill?'':state==='blocked'?'breathe':running&&motionSetting!=='rule'?motionSetting:'';
   const ruleMoving=running&&motionSetting==='rule';
   const breathSteps=borderColors>256?BORDER_BREATHE_STEPS:BORDER_BREATHE_STEPS_256;
   // Correction 8 (11-13): `since` is the frame this state began (the host's). The motion is already
@@ -726,27 +722,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     return [...won,...(won.length&&name?[text(' · ','dim')]:[]),...(name?line(name,'loc_repo'):[])];};
   const join=(groups,sep=' · ')=>groups.filter(g=>g&&g.length).flatMap((g,i)=>i?[text(sep),...g]:g);
   const asking=!!model.answerable;
-  if(settings){
-    add(line(t('settings_title','Hearting shell settings'),'loc_repo'));
-    const start=Math.max(0,settings.index-Math.max(0,height-7));
-    for(let i=start;i<fields.length&&content.length<height-4;i++){
-      const key=fields[i],value=settings.value[key]??fleetDefaults[key],v=typeof value==='string'?t((APPEARANCE_KEYS.includes(key)?key+'_':'')+value,value):value;
-      // 11-27 (the eight marks): the setting this screen is on leads with `▶`, the place every list marks.
-      const prefix=`${i===settings.index?'▶':' '} ${t(names[i],names[i])}  `,left=2+measure(prefix);
-      hits.push({row:content.length+1,left,right:left+1,action:'setting:'+i+':down'});
-      hits.push({row:content.length+1,left:left+measure('‹ '+v+' '),right:left+measure('‹ '+v+' ›'),action:'setting:'+i+':up'});
-      add(line(prefix+`‹ ${v} ›`,i===settings.index?'loc_repo':'dim'),'setting:'+i+':select');
-    }
-    const buttons=['apply','cancel','defaults'];let offset=2;
-    const buttonLabels=buttons.map(key=>t(key,key));
-    for(let i=0;i<buttons.length;i++){
-      hits.push({row:content.length+1,left:offset,right:offset+measure(buttonLabels[i])-1,action:buttons[i]});
-      offset+=measure(buttonLabels[i]+'  ·  ');
-    }
-    add(line(buttonLabels.join('  ·  '),'loc_repo'));
-    if(settings.error)add(line(t('save_failed','Could not save'),'lvl_r'));
-    else add(line('Tab ↑↓ · ←/→ · Enter · Esc'));
-  }else{
+  {
     // Spec C3 (2026-11-11): session, model/context, the answer wait and the task
     // first; then one row per route and per message, each opened in place by a
     // press; 5h/7d last. Groups are divided by `│`; sections by plain rules.
@@ -2322,14 +2298,31 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const quotaRoom=inner-BUTTONS-1;
     const usageName=u=>clean(u.harness);
     const usageWide=Math.max(0,...usageData.map(u=>measure(usageName(u))));
-    // One harness's row within `room` cells: the windows from the first, each whole, going in the order the last row
-    // gave them up (the reset times, 5h, the model windows from the last, 7d); a harness with none reported reads
-    // `?`. `values` is false where only the name was left.
+    // 12-14: the two approved shed orders, both on the producer's kinds (never a label guess).
+    // A row fitted on its own keeps the 11-13 design: short period windows (a label reading
+    // under a week) first, then model windows from the last (`7d │ fable` at 32 cells). The
+    // shared columns keep the 11-27 design: model windows from the last first, then the short
+    // periods (5h and 7d stand longest). The weekly periods (a week or more, or no readable
+    // length) go last in both, from the last listed (so `7d` outlasts `4w` and `mo`).
+    // Period-vs-model itself always comes from the producer's kinds. Items carry
+    // {kind, weekly}; the drops are the remaining lists in order.
+    const windowWeekly=label=>{const m=/^(\d+(?:\.\d+)?)(s|m|h|d|w|mo|y)$/.exec(label||'');if(!m)return true;return parseFloat(m[1])*{s:1,m:60,h:3600,d:86400,w:604800,mo:2592000,y:31536000}[m[2]]>=604800;};
+    const usageDropSequence=(items,modelsFirst)=>{
+      const out=[];let left=items.slice();
+      const dropAt=at=>{left.splice(at,1);out.push(left.slice());};
+      const dropModels=()=>{while(true){const at=left.map(x=>x.kind).lastIndexOf('model');if(at<0)break;dropAt(at);}};
+      const dropShort=()=>{while(true){const at=left.findIndex(x=>x.kind==='period'&&!x.weekly);if(at<0)break;dropAt(at);}};
+      if(modelsFirst){dropModels();dropShort();}else{dropShort();dropModels();}
+      while(true){const at=left.map(x=>!!x.weekly).lastIndexOf(true);if(at<0)break;dropAt(at);}  // the longest last-listed first: 7d stands longest
+      return out;
+    };
+    // One harness's row within `room` cells: the windows from the first, each whole, going in the order they
+    // give themselves up (12-14, the person's approved design: period-vs-model from the producer's kinds,
+    // never guessed from a label; the reset times, the short period windows, the model windows from the
+    // last, the weekly period windows standing longest; the OpenCode row keeps the person's 12-09 order:
+    // its short periods go before its reset times). A backend that sends no kinds sheds from the end. A harness with none reported
+    // reads `?`. `values` is false where only the name was left.
     // 11-28: back to the order of the design the person approved on 11-13 (`7d │ fable` at 32 cells; the model values go at 26).
-    // 12-09 (the person: "usage opencode에서 패널이 비좁으면 잔여시간 말고 5시간을 없애. 그리고 wk는 7d로 써"): the OpenCode
-    // row alone gives up the windows of time first and keeps its reset time longer, then goes on as the others do
-    // (the reset times, the model windows from the last, 7d); Claude and Codex keep the 11-13 order. The row reads
-    // `7d` where the stored record says `wk`: the producer renames it at display (`native_display.quota_windows`).
     const usageFit=(u,room)=>{
       const parts=painted(u.parts).filter(p=>p&&typeof p==='object'),groups=[];let current=[],sep=null;
       for(const part of parts){if(String(part.text)===' │ '){sep=sep||part;if(current.length)groups.push(current);current=[];}else current.push(part);}
@@ -2338,14 +2331,29 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       const tries=[];
       if(!groups.length)tries.push([text('?','dim')]);
       else{
-        const kind=g=>{const label=g.map(part=>String(part.text)).join('').trim().split(/\s+/)[0];return label==='7d'?'week':/^\d+[mhd]$/.test(label)?'window':'model';};
         const join=gs=>gs.flatMap((g,i)=>i&&sep?[sep,...g]:g);
         const withoutTimes=gs=>gs.map(g=>g.filter(part=>!/^\(↻/.test(String(part.text))));
-        const withoutWindows=gs=>gs.filter(g=>kind(g)!=='window');
-        const open=u.harness==='opencode';
-        tries.push(join(groups),join(open?withoutWindows(groups):withoutTimes(groups)));
-        let left=open?withoutTimes(withoutWindows(groups)):withoutWindows(withoutTimes(groups));tries.push(join(left));
-        while(left.some(g=>kind(g)==='model')){const at=left.map(kind).lastIndexOf('model');left=left.filter((_,i)=>i!==at);tries.push(join(left));}
+        const kinds=usageKindsOf(u,groups.length);
+        const items=groups.map((g,i)=>({g,kind:kinds?kinds[i]:null}));
+        const joinNoTimes=its=>join(withoutTimes(its.map(x=>x.g)));
+        if(kinds){
+          const decorated=items.map(x=>({...x,weekly:x.kind==='period'&&windowWeekly(x.g.map(p=>String(p.text)).join('').trim().split(/\s+/)[0])}));
+          if(u.harness==='opencode'){
+            // 12-09 (the person: "usage opencode에서 패널이 비좁으면 잔여시간 말고 5시간을 없애"): the
+            // OpenCode row gives up its short period windows first and keeps its reset times longer.
+            const noShort=decorated.filter(x=>!(x.kind==='period'&&!x.weekly));
+            tries.push(join(items.map(x=>x.g)),join(noShort.map(x=>x.g)),joinNoTimes(noShort));
+            for(const rest of usageDropSequence(noShort,false))tries.push(joinNoTimes(rest));
+          }else{
+            tries.push(join(items.map(x=>x.g)),joinNoTimes(items));
+            for(const rest of usageDropSequence(decorated,false))tries.push(joinNoTimes(rest));
+          }
+        }else{
+          // No producer kinds (an older backend): shed from the end, no name guessing.
+          tries.push(join(items.map(x=>x.g)),joinNoTimes(items));
+          const left=items.slice();
+          while(left.length){left.pop();tries.push(joinNoTimes(left));}
+        }
       }
       for(const body of tries)for(const pad of inner>=30?[usageWide+1-measure(name),1]:[1]){
         if(groups.length&&!body.length)continue;   // (nothing of its windows left is the name alone, below)
@@ -2361,8 +2369,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // #1911: which is which is the producer's `columns`, never guessed from a label), each the same width in every row: its name left, its value
     // right-aligned in four cells (`?` there, dim, where the row reports none: no 0 is made up), and, where some row has its reset time, a time
     // column (`(↻ ?)` where the row has a value and no time), two cells between columns, the names one column. Short of cells the time columns
-    // go in every row together, then the model windows from the last; a window of time never goes: where those cannot all stand (or the backend
-    // sent no kinds) each row is fitted on its own. The last row is not laid out again beside the buttons: it shares their row where it fits
+    // go in every row together, then the windows shed in the 11-27 order (model from the last, short
+    // period, weekly — `usageDropSequence(…, true)`; the per-row fit keeps the 11-13 order); where those cannot all
+    // stand (or the backend sent no kinds) each row is fitted on its own. The last row is not laid out again beside the buttons: it shares their row where it fits
     // there as it is, else the buttons stand on a row of their own.
     const usageKindsOf=(u,count)=>{const k=Array.isArray(u.columns)?u.columns:null;return k&&k.length===count&&k.every(x=>x==='period'||x==='model')?k:null;};
     const usageGroupsOf=u=>{
@@ -2403,9 +2412,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         return {label,model:kind==='model',cells,nameW:measure(label),pctW:Math.max(4,...shown.map(g=>size(g.pct))),
           timeW:Math.max(0,...shown.filter(g=>g.reset).map(g=>size([g.reset])))};
       });
+      const decorated=cols.map(c=>({...c,kind:c.model?'model':'period',weekly:!c.model&&windowWeekly(c.label)}));
       const tries=[cols.map(c=>({...c,time:c.timeW>0}))];
-      let kept=cols.map(c=>({...c,time:false}));tries.push(kept);
-      while(kept.some(c=>c.model)){const at=kept.map(c=>c.model).lastIndexOf(true);kept=kept.filter((_,i)=>i!==at);tries.push(kept);}
+      tries.push(decorated.map(c=>({...c,time:false})));
+      for(const rest of usageDropSequence(decorated,true))tries.push(rest.map(c=>({...c,time:false})));
       const wide=cs=>usageWide+1+cs.reduce((n,c,i)=>n+(i?2:0)+c.nameW+1+c.pctW+(c.time?c.timeW:0),0);
       const chosen=tries.find(cs=>cs.length&&wide(cs)<=inner);
       if(!chosen)return null;
@@ -2968,9 +2978,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // Spec rules 16-17, 29 (a): the top border carries Fleet's session-row head on the
   // left: the state glyph, the session number (`[e9]`), the harness name in its Fleet
   // hue and, for a steward, Fleet's `⚑` (spec rule 49 (a): no gear there). The state
-  // has no word: glyph, number and frame share its color. `HEARTING` names the
-  // settings screen alone. An unknown state has no glyph; an unknown number is left out.
-  const own=settings?null:LIVE[state];
+  // has no word: glyph, number and frame share its color.
+  // An unknown state has no glyph; an unknown number is left out.
+  const own=LIVE[state];
   // Spec rule 25: the outer frame takes the color of that state: running and waiting
   // their Fleet session key, idle and an unknown state the neutral frame gray (the
   // terminal's dim on an unknown face). Route failures and results stay on their own
@@ -2984,7 +2994,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // color, bold ↔ plain. Its number keeps the steward color without blinking, as on
   // Fleet's session row (`tag_steward`); without color, plain weight.
   const cellsOf=parts=>parts.reduce((n,p)=>n+measure(clean(p.text)),0);
-  const steward=!settings&&model.steward===true;
+  const steward=model.steward===true;
   const plain=model.no_color===true||cfg.theme==='mono';
   const stewardPart=v=>({...text(v,beat?'tag_steward':'tag_steward_dim'),beat:true,role:'steward',...(plain?{bold:beat,dim:false}:{})});
   const stewardTag=v=>({...text(v,'tag_steward'),role:'steward',...(plain?{bold:false,dim:false}:{})});
@@ -2998,16 +3008,16 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // harness goes first; the number and the flag stay with the glyph.
   // 11-18: the flag is followed by one more cell: `⚑` (U+2691) is drawn two cells wide in some terminals and would
   // touch what follows; the width still counts it as one cell and the second cell is counted as a cell.
-  const flagPart=settings?[]:[{...(steward?stewardPart('⚑'):text('⚐','dim')),button:'steward'},text(' ')];
+  const flagPart=[{...(steward?stewardPart('⚑'):text('⚐','dim')),button:'steward'},text(' ')];
   const headParts=pieces=>{const shown=pieces.filter(x=>x.length);return shown.length?[frameText(' '),...shown.flatMap((x,i)=>i?[text(' '),...x]:x),frameText(' ')]:[];};
   // Spec rule 49 (a): right of the head the top border is the line alone; the gear stands
   // inside, at the right end of the last row.
   const room=Math.max(0,width-3);
-  const leftParts=settings?[{...text(' HEARTING ','loc_repo'),bold:true}]:
+  const leftParts=
     [[glyphPart,tagPart,flagPart,harnessPart],[glyphPart,tagPart,flagPart],[tagPart,flagPart],[flagPart]].map(headParts).find(x=>cellsOf(x)<=room)||[];
   const label=clip(leftParts,room);
   {let at=1;for(const p of label.parts){if(p.button==='steward'){hits.push({row:0,left:at,right:at+1,action:'steward'});break;}at+=cellsOf([p]);}}
-  const foot=clip(settings?line(' Esc · '+t('cancel','Cancel')+' '):edge.length?[text(' '),...edge,text(' ')]:[],width-4);
+  const foot=clip(edge.length?[text(' '),...edge,text(' ')]:[],width-4);
   // Spec rule 47: the frame's line cells, each at its place round the frame, clockwise from the
   // top-left corner. The head's words on the top border and the foot's on the bottom one are no
   // line: the scanners pass behind them (they keep their own colors).
@@ -3077,7 +3087,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   const groups=[...new Set(contentGroups.slice(0,Math.max(0,count-2)).flat())];
   if(routeArea&&routeArea.bottom>count-2)routeArea=null;
   if(answerTarget&&!hits.some(h=>h.action==='question:'+answerTarget))answerTarget='';
-  return {rows:painted,hits:hits.filter(h=>h.row<count),color,routeArea,answerTarget,groups,animated:animated&&!settings,blinks:blinks&&!settings,spins,motion};
+  return {rows:painted,hits:hits.filter(h=>h.row<count),color,routeArea,answerTarget,groups,animated,blinks,spins,motion};
 }
 // 11-15 (small fixes): key words packed into rows of `inner` cells, broken only between their pieces
 // (` · ` stands between them); a piece wider than a row breaks at its spaces, a word wider than a

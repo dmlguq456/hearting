@@ -1518,6 +1518,30 @@
    "en": "could not read · {reason}",
    "ko": "읽지 못함 · {reason}"
   },
+  "fleet.overview.number_chip": {
+   "en": "mismatch {count}",
+   "ko": "번 {count}"
+  },
+  "fleet.overview.number_mark": {
+   "en": "number",
+   "ko": "번호"
+  },
+  "fleet.overview.number_mismatched": {
+   "en": "number mismatch {count}",
+   "ko": "번호 어긋남 {count}"
+  },
+  "fleet.overview.old_chip": {
+   "en": "old {count}",
+   "ko": "옛 {count}"
+  },
+  "fleet.overview.old_shell_mark": {
+   "en": "old",
+   "ko": "옛판"
+  },
+  "fleet.overview.old_shells": {
+   "en": "old shell {count}",
+   "ko": "옛 판 셸 {count}"
+  },
   "fleet.owner_note.action": {
    "en": "Note",
    "ko": "한마디"
@@ -2109,6 +2133,170 @@
   "fleet.session_panel.gate_unproven": {
    "en": "Completion unverified",
    "ko": "마감 미확인"
+  },
+  "fleet.session_panel.gear_allocation_exponent": {
+   "en": "Headroom exponent",
+   "ko": "여유 가중 지수"
+  },
+  "fleet.session_panel.gear_allocation_gate": {
+   "en": "Usage threshold",
+   "ko": "사용량 문턱"
+  },
+  "fleet.session_panel.gear_allocation_strategy": {
+   "en": "Allocation strategy",
+   "ko": "배분 방식"
+  },
+  "fleet.session_panel.gear_allocation_window": {
+   "en": "Recent attempts",
+   "ko": "최근 시도"
+  },
+  "fleet.session_panel.gear_appearance": {
+   "en": "Appearance & details",
+   "ko": "모양과 정보"
+  },
+  "fleet.session_panel.gear_attempts": {
+   "en": " attempts",
+   "ko": "회"
+  },
+  "fleet.session_panel.gear_back": {
+   "en": "Back",
+   "ko": "뒤로"
+  },
+  "fleet.session_panel.gear_choose": {
+   "en": "Select",
+   "ko": "선택"
+  },
+  "fleet.session_panel.gear_cols": {
+   "en": " cols",
+   "ko": "열"
+  },
+  "fleet.session_panel.gear_context_window": {
+   "en": "Context window",
+   "ko": "문맥 길이"
+  },
+  "fleet.session_panel.gear_effort": {
+   "en": "Effort",
+   "ko": "노력"
+  },
+  "fleet.session_panel.gear_empty": {
+   "en": "No matches",
+   "ko": "일치하는 항목 없음"
+  },
+  "fleet.session_panel.gear_find": {
+   "en": "Find",
+   "ko": "찾기"
+  },
+  "fleet.session_panel.gear_follow": {
+   "en": "Automatic updates · follow",
+   "ko": "자동 갱신 · follow"
+  },
+  "fleet.session_panel.gear_hours": {
+   "en": "h",
+   "ko": "시간"
+  },
+  "fleet.session_panel.gear_interval_hint": {
+   "en": "10 min steps · 10 min–24 h",
+   "ko": "10분씩 조절 · 10분~24시간"
+  },
+  "fleet.session_panel.gear_keys": {
+   "en": "↑↓ Move · Tab Group · ←→ Adjust · Enter Open",
+   "ko": "↑↓ 이동 · Tab 묶음 · ←→ 조절 · Enter 열기"
+  },
+  "fleet.session_panel.gear_loading": {
+   "en": "Loading…",
+   "ko": "읽는 중…"
+  },
+  "fleet.session_panel.gear_minutes": {
+   "en": "m",
+   "ko": "분"
+  },
+  "fleet.session_panel.gear_model": {
+   "en": "Model",
+   "ko": "모델"
+  },
+  "fleet.session_panel.gear_models": {
+   "en": "Models",
+   "ko": "모델"
+  },
+  "fleet.session_panel.gear_panel": {
+   "en": "Panel",
+   "ko": "패널"
+  },
+  "fleet.session_panel.gear_people": {
+   "en": " stewards",
+   "ko": "명"
+  },
+  "fleet.session_panel.gear_pick_hint": {
+   "en": "↑↓ Move · ←→ Read full name",
+   "ko": "↑↓ 이동 · ←→ 전체 이름 보기"
+  },
+  "fleet.session_panel.gear_placement": {
+   "en": "Layout & size",
+   "ko": "배치와 크기"
+  },
+  "fleet.session_panel.gear_profiles": {
+   "en": "Profiles",
+   "ko": "프로필"
+  },
+  "fleet.session_panel.gear_restore": {
+   "en": "Restore",
+   "ko": "복원"
+  },
+  "fleet.session_panel.gear_rows": {
+   "en": " rows",
+   "ko": "행"
+  },
+  "fleet.session_panel.gear_save": {
+   "en": "Save",
+   "ko": "저장"
+  },
+  "fleet.session_panel.gear_save_failed": {
+   "en": "Save failed",
+   "ko": "저장 실패"
+  },
+  "fleet.session_panel.gear_saved": {
+   "en": "Saved",
+   "ko": "저장됨"
+  },
+  "fleet.session_panel.gear_saving": {
+   "en": "Saving…",
+   "ko": "저장 중…"
+  },
+  "fleet.session_panel.gear_search_hint": {
+   "en": "↑↓ Move · Enter Go to setting",
+   "ko": "↑↓ 이동 · Enter 항목으로"
+  },
+  "fleet.session_panel.gear_seconds": {
+   "en": "s",
+   "ko": "초"
+  },
+  "fleet.session_panel.gear_steward_interval": {
+   "en": "Steward check interval",
+   "ko": "감독 점검 간격"
+  },
+  "fleet.session_panel.gear_steward_max": {
+   "en": "Stewards per repo",
+   "ko": "저장소당 감독"
+  },
+  "fleet.session_panel.gear_title": {
+   "en": "Settings",
+   "ko": "설정"
+  },
+  "fleet.session_panel.gear_tokens": {
+   "en": "tokens",
+   "ko": "토큰"
+  },
+  "fleet.session_panel.gear_unread": {
+   "en": "Unavailable",
+   "ko": "읽기 실패"
+  },
+  "fleet.session_panel.gear_unsaved": {
+   "en": "unsaved",
+   "ko": "미저장"
+  },
+  "fleet.session_panel.gear_window_group": {
+   "en": "Context",
+   "ko": "문맥 길이"
   },
   "fleet.session_panel.height": {
    "en": "Bottom rows",
@@ -4482,13 +4670,33 @@
    "en": "You can now {command} or close it.",
    "ko": "이제 {command} 하거나 닫아도 됩니다."
   },
+  "tidy.stage_compacted": {
+   "en": "Compaction confirmed — waiting to send the continue",
+   "ko": "압축 확인됨 — 이어서해 전송 대기"
+  },
+  "tidy.stage_compacting": {
+   "en": "/compact typed — confirming compaction",
+   "ko": "/compact 입력됨 — 압축 확인 중"
+  },
+  "tidy.stage_reserved": {
+   "en": "Card saved — /compact booked, will type when the input box is empty",
+   "ko": "카드 저장됨 — /compact 예약, 입력창 비면 입력"
+  },
   "tidy.undo.already": {
    "en": "already undone",
    "ko": "이미 되돌렸습니다"
   },
+  "tidy.undo.already_back": {
+   "en": "already as before the batch, nothing written: {records}",
+   "ko": "이미 묶음 전 상태라 쓰지 않음: {records}"
+  },
   "tidy.undo.changed": {
    "en": "record {record} changed after the batch was applied",
    "ko": "{record} 기록이 묶음 적용 뒤에 바뀌었습니다"
+  },
+  "tidy.undo.conflict": {
+   "en": "record {record} has unresolved sync variants; settle them with mem resolve, then run undo again",
+   "ko": "{record} 기록에 풀리지 않은 동기화 변형이 있습니다. mem resolve로 정한 뒤 다시 되돌리세요"
   },
   "tidy.undo.done": {
    "en": "{count} undone, nothing deleted",
@@ -4525,6 +4733,10 @@
   "tidy.undo.takedown_failed": {
    "en": "could not take {record} out of use: {error}",
    "ko": "{record} 내리기 실패: {error}"
+  },
+  "tidy.undo.unknown_state": {
+   "en": "record {record}: this batch's journal does not say what it wrote, so undo left everything as it is",
+   "ko": "{record} 기록: 이 묶음의 기록에 무엇을 썼는지가 없어 되돌리지 않았습니다"
   },
   "viewer.busy": {
    "en": "Port {port} is already in use by another service or root. Try hearting view --port 0 for a free port.",
