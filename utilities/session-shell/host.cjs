@@ -2382,7 +2382,7 @@ async function refreshReadiness() {
     // no turn, yet it emptied the box all the same.
     composerTouched:edited>Math.max(submitted,lastEnter,0)&&!eraseStreak});
   if(before!==epoch||selected!==selection||revision!==screenRevision||observed!==sequence||currentDelivery){empty=false;return 'moved';}
-  empty=result.ok===true&&result.ready===true;
+  empty=result.ok===true&&result.ready===true&&retireKeys.size===0;
   lastHold=empty?'':HOLD_OF[result.reason]||'unobserved';
   if(empty&&!inputSettled){submitted=frontier;lastEnter=Math.max(lastEnter,frontier);if(loneEscape)keyTail='';}
   if(empty&&state!=='idle'){state='idle';queueDisplay();queueProjection();}
@@ -2977,6 +2977,10 @@ async function request(req) {
     }
     if(!valid)return {ok:false,reason:'invalid-key',not_started:true};
     for(const b of bytes)child.write(b);
+    // The exit keys are gone: from this moment the window is ending, so it
+    // must not read idle-and-empty (or accept a delivery or a succession)
+    // while the native is still on its way out.
+    state='submitting';empty=false;epoch++;eventMark=++clock;queueDisplay();queueProjection();
     retireKeys.add(req.ref);
     if(retireKeys.size>=128)retireKeys.delete(retireKeys.keys().next().value);
     return {ok:true,sent:bytes.length};
