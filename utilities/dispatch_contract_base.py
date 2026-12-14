@@ -219,6 +219,8 @@ ATTEMPT_MUTABLE_METADATA = {
 }
 ATTEMPT_TERMINAL_EVIDENCE_KEYS = {
     "api_status",
+    # The short kind a worker's BLOCKED text names (dispatch_supervisor_terminal._blocked_kind).
+    "blocked_kind",
     # Where an invalid artifact path was looked for (codex_dispatch_terminal.artifact_hint).
     "artifact_base_root_b64",
     "artifact_candidates_b64",

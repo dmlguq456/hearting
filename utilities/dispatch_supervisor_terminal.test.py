@@ -263,7 +263,7 @@ class SupervisorTerminalIntegrationTest(unittest.TestCase):
         self.assertEqual(parse_registry_metadata(fields[5])["provider_failure_kind"], "cyberPolicy")
         # An earlier reader builds SupervisorTerminal(**payload) without this field.
         names = {field.name for field in dataclasses.fields(SUPERVISOR.SupervisorTerminal)}
-        self.assertEqual(set(events[0]["terminal"]), names - {"provider_failure_kind"})
+        self.assertEqual(set(events[0]["terminal"]), names - {"provider_failure_kind", "blocked_kind"})
         self.assertEqual(events[0].get("provider_failure_kind"), "cyberPolicy")
         self.assertEqual(SUPERVISOR.supervisor_terminal_from_event(
             {**events[0], "provider_failure_kind": "private-fixture-token"}).provider_failure_kind, "")
