@@ -16,6 +16,9 @@ count), files verified on the laptop, or handed over and not yet confirmed.
 ``hearting show --status`` answers the same later. This is output only: no
 step waits on it and nothing refuses work because of it. The server starts
 again at the next ``hearting show`` or ``--status``; no boot unit is installed.
+Each laptop copy also rewrites the laptop folder's one-page list
+(``delivery_index.py``) inside the same ssh calls; a list that cannot be
+written is one output line and never fails the hand-over.
 """
 from __future__ import annotations
 
@@ -26,6 +29,7 @@ import fcntl
 import hashlib
 import html.parser
 import http.client
+import io
 import json
 import mimetypes
 import os
@@ -50,6 +54,7 @@ from urllib.parse import quote, unquote
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_nofollow as nofollow  # noqa: E402
 import artifact_viewer as viewer  # noqa: E402
+import delivery_index as index_page  # noqa: E402
 
 PROTOCOL = 'hearting-show/v1'
 PROBE = '__hearting_show__'
@@ -98,6 +103,14 @@ def _translator():
         return ui_text.translator()
     except Exception:  # the command still works without the catalog
         return lambda key, **kw: key + ''.join(f' {k}={v}' for k, v in kw.items())
+
+
+def _language() -> str:
+    try:
+        import ui_text
+        return ui_text.language()
+    except Exception:
+        return 'en'
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -480,6 +493,10 @@ def register(state: Path, root: Path, entry: str, name: str | None, files: dict[
     name = name or record.get('name') or _default_name(root, entry, from_page)
     record.update({'id': _bundle_id(token), 'name': name, 'source': str(root), 'entry': entry, 'page': page,
                    'updated': now, 'files': len(files), 'bytes': sum(files.values())})
+    try:    # title, project and work for the laptop list; an unreadable page or meta.json leaves fields empty
+        record['about'] = index_page.about(str(root), entry)
+    except Exception:
+        record.pop('about', None)
     record.pop('only', None)
     # The last copy was of earlier content: until this hand-over's copy is
     # compared, the laptop has not been confirmed (an interrupted or removed
@@ -871,11 +888,18 @@ def _remote(laptop: dict, script: str, *, stdin=None, timeout: float = 30) -> su
                           capture_output=True, timeout=timeout)
 
 
-def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]) -> dict:
+def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int], index=None) -> dict:
     """Copy the folder to `<laptop dir>/<name>/` and compare count and sizes there.
 
     Files only: nothing is opened on the laptop. A folder of that name that this
     command did not create is left alone and `<name>-<id>` is used instead.
+
+    With `index(folders, laptop_dir) -> text`, the call that chooses the folder
+    also lists the laptop folder, and the copy carries the list page as one
+    more member that is renamed over `<laptop dir>/index.html` (no other ssh
+    call; two hand-overs at once never leave a half-written list). An
+    `index.html` this command did not write is left alone. The outcome is
+    `result['index']`; it never changes the copy's own state.
     """
     total = sum(files.values())
     if total > MAX_LAPTOP_BYTES:
@@ -887,19 +911,43 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
               f'target="$base/$name"; '
               f'if [ ! -e "$target" ] || [ "$(head -n 1 "$target/.hearting-show" 2>/dev/null)" = {marker} ]; then '
               f'mkdir -p "$target"; printf "%s\\n" {marker} > "$target/.hearting-show"; '
-              f'cd "$target"; pwd -P; exit 0; fi; done; exit 3')
+              f'cd "$target"; printf "@@dir\\t%s\\n" "$(pwd -P)"; '
+              + (index_page.LISTING if index else '') + 'exit 0; fi; done; exit 3')
     try:
         chosen = _remote(laptop, choose)
-    except (OSError, subprocess.TimeoutExpired):
+        stdout, code = chosen.stdout, chosen.returncode
+    except subprocess.TimeoutExpired as exc:     # the folder may be chosen with the listing cut short
+        stdout, code = exc.stdout or b'', None
+    except OSError:
         return {'state': 'missing', 'reason': 'unreachable'}
-    if chosen.returncode == 3:
+    if code == 3:
         return {'state': 'missing', 'reason': 'name-taken'}
-    remote_dir = chosen.stdout.decode('utf-8', 'replace').strip().splitlines()[-1:] if chosen.returncode == 0 else []
-    if not remote_dir or not remote_dir[0].startswith('/'):
+    text = stdout.decode('utf-8', 'replace')
+    remote_dir = [line[6:] for line in text.splitlines() if line.startswith('@@dir\t')][-1:]
+    if code not in (0, None) or not remote_dir or not remote_dir[0].startswith('/'):
         return {'state': 'missing', 'reason': 'unreachable'}
     remote_dir = remote_dir[0]
-    receive = (f'set -e; cd {shlex.quote(remote_dir)}; tar -xf -; '
-               'find . -type f ! -name .hearting-show -print | while IFS= read -r f; do '
+    page, index_state = None, None
+    if index:
+        folders, complete = index_page.parse_listing(text)
+        if not complete:
+            index_state = {'state': 'unwritten', 'reason': 'listing'}
+        else:
+            try:
+                page = index(folders, posixpath.dirname(remote_dir)).encode('utf-8')
+            except Exception:       # a list that cannot be made never stops the copy
+                index_state = {'state': 'unwritten', 'reason': 'error'}
+    member = f'.hearting-index-{secrets.token_hex(4)}.tmp'
+    list_path = posixpath.join(posixpath.dirname(remote_dir), 'index.html')
+    listed = shlex.quote(list_path)
+    place = (f'i={member}; if [ -f "$i" ]; then '
+             f'if [ -L {listed} ] || {{ [ -e {listed} ] && ! head -c 4096 {listed} 2>/dev/null | grep -q {index_page.MARK}; }}; '
+             f'then echo @@index-taken; elif mv -f "$i" {listed}; then echo @@index-ok; else echo @@index-failed; fi; fi; '
+             if page is not None else '')
+    receive = (f'set -e; cd {shlex.quote(remote_dir)}; '
+               + (f"trap 'rm -f {member}' EXIT; " if page is not None else '')
+               + 'tar -xf -; ' + place +
+               'find . -type f ! -name .hearting-show ! -name ".hearting-index-*.tmp" -print | while IFS= read -r f; do '
                's=$(wc -c < "$f"); printf "%s\\t%s\\n" $s "$f"; done')
     process = subprocess.Popen(_ssh(laptop) + ['/bin/sh -c ' + shlex.quote(receive)],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -921,21 +969,32 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
                     meta = os.fstat(handle.fileno())
                     info.size, info.mtime, info.mode = meta.st_size, int(meta.st_mtime), 0o644
                     archive.addfile(info, handle)
+            if page is not None:
+                info = tarfile.TarInfo(member)
+                info.size, info.mtime, info.mode = len(page), int(time.time()), 0o644
+                archive.addfile(info, io.BytesIO(page))
     except OSError:
         pass
     finally:
         os.close(root_fd)
         with contextlib.suppress(OSError): process.stdin.close()
+    if page is not None:
+        index_state = {'state': 'unwritten', 'reason': 'copy'}
     try:
         process.wait(timeout=max(120, total / 500_000))
     except subprocess.TimeoutExpired:
         process.kill(); process.wait()
-        return {'state': 'missing', 'reason': 'timeout'}
+        return _with_index({'state': 'missing', 'reason': 'timeout'}, index_state)
     for reader in readers: reader.join(timeout=5)
     if process.returncode != 0:
-        return {'state': 'missing', 'reason': 'copy-failed'}
+        return _with_index({'state': 'missing', 'reason': 'copy-failed'}, index_state)
     arrived = {}
     for line in output.get('out', b'').decode('utf-8', 'replace').splitlines():
+        if page is not None and line.startswith('@@index-'):
+            outcome = line[len('@@index-'):]
+            index_state = ({'state': 'written', 'url': 'file://' + quote(list_path, safe='/')} if outcome == 'ok'
+                           else {'state': 'unwritten', 'reason': 'taken' if outcome == 'taken' else 'failed'})
+            continue
         size, _, name = line.partition('\t')
         if size.strip().isdigit() and name.startswith('./'):
             arrived[unicodedata.normalize('NFC', name[2:])] = int(size)
@@ -945,6 +1004,12 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     result = {'dir': remote_dir, 'url': entry_url, 'matched': matched, 'expected': len(expected),
               'bytes': total, 'extra': len(set(arrived) - set(expected)), 't': time.time()}
     result['state'] = 'arrived' if matched == len(expected) else 'mismatch'
+    return _with_index(result, index_state)
+
+
+def _with_index(result: dict, index_state: dict | None) -> dict:
+    if index_state is not None:
+        result['index'] = index_state
     return result
 
 
@@ -957,8 +1022,8 @@ def browser_seen(rows: list[dict], bundle: dict) -> dict | None:
     return seen[-1] if seen else None
 
 
-def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None) -> dict:
-    """One bundle's links and states, the same for `show` and `--status`."""
+def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None) -> dict:
+    """One bundle's links and states, the same for `show` and `--status` (`index`: `show` only)."""
     browser = browser_seen(rows, bundle)
     laptop = bundle.get('laptop')
     if laptop and laptop.get('t', 0) < bundle.get('updated', 0):
@@ -981,6 +1046,10 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None) -> dic
     lines.append('  ' + t('show.link.server', url=report['url']))
     if laptop and laptop.get('url'):
         lines.append('  ' + t('show.link.laptop', url=laptop['url']))
+    if index and index.get('state') == 'written':
+        lines.append('  ' + t('show.link.index', url=index['url']))
+    elif index:
+        lines.append('  ' + t('show.index.unwritten', reason=t('show.index.reason.' + index.get('reason', 'failed'))))
     if not report['source_present']:
         lines.append('  ' + t('show.source_gone', source=bundle['source']))
     if check is not None:
@@ -1003,12 +1072,7 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None) -> dic
     return report
 
 
-def _size(count: int) -> str:
-    for unit in ('B', 'KB', 'MB', 'GB'):
-        if count < 1024 or unit == 'GB':
-            return f'{count} {unit}' if unit == 'B' else f'{count:.1f} {unit}'
-        count /= 1024
-    return str(count)
+_size = index_page.size_text
 
 
 def _server_line(server: dict, t) -> list[str]:
@@ -1040,8 +1104,13 @@ def cmd_show(target: str, name: str | None, as_json: bool) -> int:
         server = ensure_server(state)
     check = self_check(server['port'], bundle, root, files)
     laptop = config.get('laptop')
+    index = None
     if laptop:
-        result = copy_to_laptop(laptop, bundle, root, files)
+        def page(folders, laptop_dir):
+            return index_page.build(_registry(state), folders, base=laptop_dir, now=time.time(), t=t,
+                                    lang=_language())
+        result = copy_to_laptop(laptop, bundle, root, files, index=page)
+        index = result.pop('index', None)
         result.setdefault('t', time.time())
         with _locked(state):
             bundles = _registry(state)
@@ -1051,11 +1120,11 @@ def cmd_show(target: str, name: str | None, as_json: bool) -> int:
         bundle['laptop'] = result
     else:
         bundle.pop('laptop', None)
-    report = describe(bundle, server['port'], read_log(state), t, check=check)
+    report = describe(bundle, server['port'], read_log(state), t, check=check, index=index)
     if as_json:
         print(json.dumps({'server': server, 'bundle': {k: v for k, v in report.items() if k != 'text'},
                           'self_check': {'ok': check[0], 'failed': check[1], 'checked': check[2]},
-                          'warnings': warnings},
+                          'laptop_index': index, 'warnings': warnings},
                          ensure_ascii=False, indent=1))
     else:
         print('\n'.join(_server_line(server, t) + report['text']))

@@ -4086,6 +4086,114 @@
    "en": "not served: {file}",
    "ko": "받아지지 않음: {file}"
   },
+  "show.index.all": {
+   "en": "All",
+   "ko": "전체"
+  },
+  "show.index.clear": {
+   "en": "clear",
+   "ko": "해제"
+  },
+  "show.index.files": {
+   "en": "{files} files · {size}",
+   "ko": "{files} 파일 · {size}"
+  },
+  "show.index.folders": {
+   "en": "{count} folders on the laptop",
+   "ko": "노트북 폴더 {count}개"
+  },
+  "show.index.hidden": {
+   "en": "{count} test deliveries from /tmp hidden ({names})",
+   "ko": "/tmp 원본 시험 전달 {count}건 숨김 ({names})"
+  },
+  "show.index.incomplete": {
+   "en": "Copy incomplete",
+   "ko": "복사 불완전"
+  },
+  "show.index.no_project": {
+   "en": "No project",
+   "ko": "프로젝트 모름"
+  },
+  "show.index.not_on_laptop": {
+   "en": "Not on laptop",
+   "ko": "노트북에 없음"
+  },
+  "show.index.on_laptop": {
+   "en": "On laptop ✓",
+   "ko": "노트북 ✓"
+  },
+  "show.index.open": {
+   "en": "Open",
+   "ko": "열기"
+  },
+  "show.index.open_folder": {
+   "en": "Open folder",
+   "ko": "폴더 열기"
+  },
+  "show.index.other_chip": {
+   "en": "Other folders",
+   "ko": "하팅 밖 폴더"
+  },
+  "show.index.others": {
+   "en": "Folders placed outside Hearting",
+   "ko": "하팅 밖에서 넣은 폴더"
+  },
+  "show.index.others_note": {
+   "en": "Not made by Hearting · listed only, never changed",
+   "ko": "하팅이 만들지 않은 폴더 · 목록만 표시, 건드리지 않음"
+  },
+  "show.index.past": {
+   "en": "Older deliveries (over 7 days) {count} — folders are kept",
+   "ko": "지난 전달(7일 넘음) {count} — 폴더는 그대로 둠"
+  },
+  "show.index.reason.copy": {
+   "en": "the copy did not finish",
+   "ko": "복사가 끝나지 않음"
+  },
+  "show.index.reason.error": {
+   "en": "the list could not be made",
+   "ko": "목록을 만들지 못함"
+  },
+  "show.index.reason.failed": {
+   "en": "writing on the laptop failed",
+   "ko": "노트북에 쓰기 실패"
+  },
+  "show.index.reason.listing": {
+   "en": "the laptop folder could not be read in time",
+   "ko": "노트북 폴더를 제때 읽지 못함"
+  },
+  "show.index.reason.taken": {
+   "en": "an index.html not made by Hearting is there; it is left alone",
+   "ko": "하팅이 만들지 않은 index.html이 있어 그대로 둠"
+  },
+  "show.index.search": {
+   "en": "Search title, name, work",
+   "ko": "제목 · 이름 · 한 일 검색"
+  },
+  "show.index.source_gone": {
+   "en": "source removed",
+   "ko": "원본 없음"
+  },
+  "show.index.summary": {
+   "en": "{shown} Hearting deliveries · {others} other folders · updated {when}",
+   "ko": "하팅 전달 {shown} · 다른 폴더 {others} · {when} 갱신"
+  },
+  "show.index.title": {
+   "en": "{folder} — handed pages",
+   "ko": "{folder} — 전달 목록"
+  },
+  "show.index.unwritten": {
+   "en": "List (laptop): not written ({reason}); the page itself was handed over",
+   "ko": "목록(노트북): 쓰지 못함 ({reason}) — 전달 자체는 됨"
+  },
+  "show.index.weekdays": {
+   "en": "Mon,Tue,Wed,Thu,Fri,Sat,Sun",
+   "ko": "월,화,수,목,금,토,일"
+  },
+  "show.index.work": {
+   "en": "Only this work:",
+   "ko": "한 일 걸러 보기:"
+  },
   "show.laptop.arrived": {
    "en": "Laptop: arrival confirmed ({files} files, {size} match)",
    "ko": "노트북: 도착 확인됨 (파일 {files}개, {size} 일치)"
@@ -4097,6 +4205,10 @@
   "show.laptop.missing": {
    "en": "Laptop: not delivered ({reason})",
    "ko": "노트북: 미도착 ({reason})"
+  },
+  "show.link.index": {
+   "en": "List (laptop): {url}",
+   "ko": "목록(노트북): {url}"
   },
   "show.link.laptop": {
    "en": "Link (laptop file): {url}",
