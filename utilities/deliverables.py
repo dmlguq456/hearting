@@ -1560,22 +1560,45 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                     row.update(record_link=str(directory / "manifest.json"), material_link=str(directory))
                 facts.extend(inferred)
             document_results = []
+            uncertain_evidence = []
             for target in targets:
                 if not isinstance(target, dict):
                     continue
-                result = staged_target_change(record, route, outcome, target, git=git, manifest_rows=manifest_rows,
-                                              owned_rows=owned_rows(route))
-                if result is None:
-                    continue
                 _, _, version_evidence = _document_reference(record, route, target, manifest_rows, owned_rows=owned_rows(route))
                 evidence = version_evidence or (manifest_rows[0] if manifest_rows else None)
+                try:
+                    result = staged_target_change(record, route, outcome, target, git=git, manifest_rows=manifest_rows,
+                                                  owned_rows=owned_rows(route))
+                except ValueError as exc:
+                    if str(exc) not in ("git-diff-unavailable", "git-tree-unavailable", "git-budget"):
+                        raise
+                    retry_reason = str(exc)
+                except (OSError, subprocess.SubprocessError):
+                    retry_reason = "git-read-unavailable"
+                else:
+                    retry_reason = None
+                if retry_reason:
+                    # An unreadable target may still own its evidence ID. Keep
+                    # that ambiguity until the existing source retry succeeds.
+                    uncertain_evidence.append((target, evidence))
+                    facts.append({"source_key": f"cycle:{record['cycle_id']}:unbound:{route.get('route_id')}:{target.get('path')}",
+                                  "coverage": {"failed": True}, "completion_targets_incomplete": True,
+                                  "document_retry_reason": retry_reason})
+                    continue
+                if result is None:
+                    continue
                 if not evidence:
                     continue
                 document_results.append((target, result, evidence, version_evidence))
             for target, result, evidence, version_evidence in document_results:
                 other_results = [(item, row) for item, _, row, _ in document_results
-                                 if item.get("path") != target.get("path")]
-                other_targets = [item for item, _ in other_results]
+                                 if item.get("path") != target.get("path")] + [
+                                     (item, row) for item, row in uncertain_evidence
+                                     if item.get("path") != target.get("path")]
+                # A copy is not target-specific if *any* other declaration
+                # claims it, even one that produced no displayed result.
+                other_targets = [item for item in completion.get("targets") or [] if isinstance(item, dict)
+                                 and item.get("path") != target.get("path")]
                 other_evidence = [row for _, row in other_results]
                 identifier = evidence[2]
                 if any(row and row[2] == identifier for row in other_evidence):
@@ -3195,7 +3218,9 @@ def _update_locked(root, root_id, base, *, worker, cycle_id, listing, git, budge
                 _source_retry(failures, source, "object-unavailable", now=now)
                 continue
             if any(row.get("completion_targets_incomplete") for row in facts):
-                _source_retry(failures, source, "completion-targets-incomplete", now=now)
+                reason = next((row["document_retry_reason"] for row in facts if row.get("document_retry_reason")),
+                              "completion-targets-incomplete")
+                _source_retry(failures, source, reason, now=now)
                 continue
             processed += 1
             failures.pop(key, None)
