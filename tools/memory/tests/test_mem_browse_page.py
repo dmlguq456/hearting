@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -115,6 +116,148 @@ class BrowsePageTest(unittest.TestCase):
         out = self.state / "agent-memory" / "browse.html"
         self.assertTrue(out.exists(), result.stdout)
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+
+
+class BrowseGraphTest(unittest.TestCase):
+    """The connection view: strong edges, defaults, cap, cycles, escaping."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mem-browse-graph-", dir="/tmp")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"; self.home.mkdir()
+        self.store = self.root / "store"; self.store.mkdir()
+        self.state = self.root / "state"
+        self.db = self.store / "memory.db"
+        con = sqlite3.connect(self.db)
+        con.execute("CREATE TABLE records(id TEXT, tier TEXT, scope TEXT, type TEXT, status TEXT,"
+                    " delivery_state TEXT, cwd_origin TEXT, headline TEXT, body TEXT, created TEXT,"
+                    " updated TEXT, strength INTEGER, last_accessed TEXT, expires TEXT, source TEXT,"
+                    " canonical_id TEXT, superseded_by TEXT, injection_flag INTEGER,"
+                    " capsule_version INTEGER, tags TEXT, links TEXT, entities TEXT, topics TEXT,"
+                    " artifact_refs TEXT, aliases TEXT)")
+        rows = [
+            row("g-root", "durable", "project", "decision", "active", "Root decision", "SECRET-ROOT"),
+            row("g-child1", "working", "project", "task", "superseded", "Child one", "SECRET-C1",
+                canonical_id="g-root", superseded_by="g-root"),
+            row("g-child2", "working", "project", "task", "superseded", "Child two", "SECRET-C2",
+                canonical_id="g-root", superseded_by="g-root", links='["g-child1"]'),
+            row("g-a", "durable", "project", "lesson", "active", "Alpha lesson", "SECRET-A",
+                links='["g-b"]', topics='["t1"]'),
+            row("g-b", "durable", "project", "lesson", "active",
+                'Evil </script><b>& "q" headline', "SECRET-B",
+                links='["g-a","g-b","g-missing"]', topics='["t1"]'),
+            row("g-orphan", "durable", "project", "note", "active", "Orphan note", "SECRET-O",
+                topics='["t1"]'),
+            row("g-ghost", "durable", "project", "note", "active", "Ghost ref", "SECRET-G",
+                canonical_id="g-missing-root"),
+        ]
+        rows += [row(f"g-many-{i:02d}", "working", "project", "task", "superseded",
+                     f"Many child {i}", f"SECRET-M{i}",
+                     canonical_id="g-root", superseded_by="g-root") for i in range(35)]
+        con.executemany(f"INSERT INTO records VALUES({','.join('?' * 25)})", rows)
+        con.commit(); con.close()
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("MEM_", "AGENT_", "CODEX_", "OPENCODE_", "FLEET_"))}
+        self.env.pop("PYTHONPYCACHEPREFIX", None)
+        self.env.update({"HOME": str(self.home), "XDG_STATE_HOME": str(self.state),
+                         "MEM_STORE": str(self.store), "MEM_EXCHANGE_AUTO": "0", "TMPDIR": "/tmp"})
+
+    def browse_page(self):
+        out = self.root / "browse.html"
+        result = subprocess.run([sys.executable, str(MEM), "browse", "--out", str(out)],
+                                cwd=self.root, env=self.env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = out.read_text(encoding="utf-8")
+        raw = re.search(r'<script type="application/json" id="data">(.*?)</script>', page, re.S).group(1)
+        return page, json.loads(raw.replace("<\\/", "</"))
+
+    def test_graph_edges_direction_dedupe_missing_and_cycle(self):
+        page, data = self.browse_page()
+        edges = {(e["a"], e["b"], e["t"]) for e in data["graph"]["edges"]}
+        # canonical + superseded_by naming the same successor dedupe to one canon edge
+        self.assertEqual(sum(1 for e in edges if e == ("g-root", "g-child1", "canon")), 1)
+        self.assertIn(("g-root", "g-child2", "canon"), edges)
+        self.assertIn(("g-child2", "g-child1", "link"), edges)
+        # cycle stored both ways; self-link and dangling link target excluded
+        self.assertIn(("g-a", "g-b", "link"), edges)
+        self.assertIn(("g-b", "g-a", "link"), edges)
+        self.assertNotIn(("g-b", "g-b", "link"), edges)
+        self.assertNotIn(("g-b", "g-missing", "link"), edges)
+        self.assertEqual(data["graph"]["missing"], {"canonical": 1, "superseded_by": 0})
+        for secret in ("SECRET-ROOT", "SECRET-C1", "SECRET-A", "SECRET-B", "SECRET-M0"):
+            self.assertNotIn(secret, page)
+        # special characters in a headline cannot break out of the data script
+        self.assertEqual(page.count("</script>"), 2)
+        by_id = {r["id"]: r for r in data["rows"]}
+        self.assertIn("</script>", by_id["g-b"]["headline"])
+        # defaults chosen by the user: same-topic dashed off, depth 2
+        self.assertIn("let gShowWeak = false;", page)
+        self.assertIn("let gMaxDepth = 2;", page)
+        self.assertIn("연결 따라가기", page)
+        self.assertIn("약한 간선 보이기", page)
+        self.assertIn("따라갈 단계", page)
+        # exact legend sentence for the canon edge
+        self.assertIn("대체·합침 — 정본으로 가는 간선, 화살표는 대체된 옛 기록을 가리킵니다", page)
+        # list + filters + back-to-list control survive
+        self.assertIn('id="show-superseded"', page)
+        self.assertIn("\uBAA9\uB85D\uC73C\uB85C", page)  # back-to-list label in the page JS
+        self.assertIn("scrollIntoView", page)
+
+    @unittest.skipUnless(shutil.which("node"), "node logs layout geometry")
+    def test_graph_layout_defaults_depth_weak_cap_and_cycles(self):
+        page, _data = self.browse_page()
+        block = re.search(r"/\* graph-block-start \*/([\s\S]*?)/\* graph-block-end \*/", page).group(1)
+        harness = """
+const fs = require("fs");
+const page = fs.readFileSync(process.argv[2], "utf8");
+const DATA = JSON.parse(page.match(/id="data">(.*?)<\/script>/s)[1].replaceAll("<\\/", "</"));
+""" + block + """
+const vb = page.match(/viewBox: "0 0 (\d+) (\d+)"/);
+const W = +vb[1], H = +vb[2];
+const bw = page.match(/const w = id === centerId \? (\d+) : (\d+), h = id === centerId \? (\d+) : (\d+)/).slice(1).map(Number);
+function check(center) {
+  const pos = graphLayout(center, GN, GADJ);
+  const a = [...pos.entries()]; let ov = 0, clip = 0;
+  for (const [id, p] of a) {
+    const w = id === center ? bw[0] : bw[1], h = id === center ? bw[2] : bw[3];
+    if (p.x - w / 2 < 0 || p.x + w / 2 > W || p.y - h / 2 < 0 || p.y + h / 2 > H) clip++;
+  }
+  for (let i = 0; i < a.length; i++) for (let j = i + 1; j < a.length; j++) {
+    const [ia, pa] = a[i], [ib, pb] = a[j];
+    const wa = ia === center ? bw[0] : bw[1], wb = ib === center ? bw[0] : bw[1];
+    const ha = ia === center ? bw[2] : bw[3], hb = ib === center ? bw[2] : bw[3];
+    if (Math.abs(pa.x - pb.x) < (wa + wb) / 2 && Math.abs(pa.y - pb.y) < (ha + hb) / 2) ov++;
+  }
+  return {shown: pos.size, ov, clip, rings: [...pos.values()].map(p => p.ring), ids: [...pos.keys()]};
+}
+const out = {};
+out.rootDefault = check("g-root");
+out.orphanDefault = check("g-orphan");
+gShowWeak = true; out.orphanWeak = check("g-orphan"); gShowWeak = false;
+gMaxDepth = 1; out.rootDepth1 = check("g-root"); gMaxDepth = 2;
+out.cycleA = check("g-a");
+out.reachableRoot = graphReachable("g-root", GADJ);
+console.log(JSON.stringify(out));
+"""
+        script = self.root / "harness.js"
+        page_path = self.root / "browse.html"
+        script.write_text(harness, encoding="utf-8")
+        result = subprocess.run(["node", str(script), str(page_path)], text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        root = out["rootDefault"]
+        self.assertLessEqual(root["shown"], 30)
+        self.assertEqual((root["ov"], root["clip"]), (0, 0))
+        self.assertEqual(out["reachableRoot"], 37)  # 35 many + child1 + child2, over the cap
+        self.assertEqual(out["orphanDefault"]["shown"], 1)  # weak off by default: isolated
+        self.assertGreater(out["orphanWeak"]["shown"], 1)
+        self.assertIn("g-a", out["orphanWeak"]["ids"])
+        self.assertTrue(all(r <= 1 for r in out["rootDepth1"]["rings"]))
+        self.assertIn("g-b", out["cycleA"]["ids"])
+        self.assertEqual((out["cycleA"]["ov"], out["cycleA"]["clip"]), (0, 0))
 
 
 if __name__ == "__main__":
