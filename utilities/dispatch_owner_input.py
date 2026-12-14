@@ -891,7 +891,13 @@ class OwnerInput:
             return ""
         return ("\n<owner-corrections>\nUser corrections relayed by the parent/operator. "
                 "Acknowledge what changes in the current work and preserve valid prior work; "
-                "do not duplicate active children, forge completed gates, or widen permissions.\n" +
+                "do not duplicate active children, forge completed gates, or widen permissions. "
+                # core/WORKFLOW.md §0.4: a mid-run request is held against the approved scope first.
+                "Hold each against the approved scope: work inside it continues. A new choice one opens "
+                "that changes the result, cost, or compatibility is not applied silently: finish what does "
+                "not depend on it and return only that choice, with its impact, options, and recommendation, "
+                "on the blocker line of a BLOCKED final response. An answer to an open decision, or a "
+                "restatement of what is already agreed, is no new choice.\n" +
                 "\n".join(json.dumps({"id": i["id"], "text": i["text"]}, ensure_ascii=False)
                           for i in items) + "\n</owner-corrections>")
 
