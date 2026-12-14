@@ -3,6 +3,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import hashlib
+import json
 import contextlib
 import io
 import http.client
@@ -212,6 +213,30 @@ class ViewerTests(unittest.TestCase):
             self.assertEqual(self.request('/campaigns')[0], 404)
         shared.assert_called()
         self.assertEqual(shared.call_args.args[2], V.HIDDEN)
+
+    def test_completion_view_accepts_only_the_bound_verified_revision(self):
+        import artifact_producer_store
+        import artifact_lifecycle
+        import artifact_manifest
+        import deliverables
+        cycle, revision = 'cyc_' + 'a' * 32, 'mrev_' + 'b' * 32
+        path = '/__hearting_completion__/' + cycle + '/' + revision
+        document = {'manifest_revision_id': revision, 'cycle': {'cycle_id': cycle, 'state': 'completed'},
+                    'artifact_revisions': [{'artifact_id': 'art_' + '1' * 32, 'artifact_revision_id': 'arev_' + '2' * 32}]}
+        snapshot = artifact_lifecycle.manifest_snapshot_path(self.root, cycle, revision)
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        snapshot.write_text(json.dumps(document))
+        record = {'cycle_id': cycle, 'completion': {'revision_id': revision,
+                  'manifest_digest': artifact_manifest.manifest_digest(document)}}
+        with mock.patch.object(artifact_producer_store, 'read_cycle_record', return_value=record):
+            status, _, body = self.request(path)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['artifact_revisions'][0]['artifact_revision_id'], 'arev_' + '2' * 32)
+            self.assertEqual(self.request(path, 'HEAD')[2], b'')
+            self.assertEqual(self.request(path.replace(revision, 'mrev_' + 'c' * 32))[0], 404)
+            snapshot.write_text('{}')
+            self.assertEqual(self.request(path)[0], 404)
+            self.assertEqual(self.request('/.runtime/secret')[0], 404)
 
     def test_viewer_imports_no_producer_modules(self):
         code = ('import sys; sys.path.insert(0, sys.argv[1]); import artifact_viewer; '

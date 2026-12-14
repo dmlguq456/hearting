@@ -1088,10 +1088,18 @@ def _result_chapters(snapshot, t):
                     link = work.get(field)
                     if link and not any(part in ("", ".", "..") for part in link.split("/")):
                         links.append((t("deliverables." + label), link))
+                if re.fullmatch(r"__hearting_completion__/cyc_[0-9a-f]{32}/mrev_[0-9a-f]{32}",
+                                work.get("completion_link") or ""):
+                    links.append((t("deliverables.record") + " · viewer · " + str(work.get("completion_revision_id") or ""),
+                                  work["completion_link"]))
+                if re.fullmatch(r"\.runtime/artifact-producer/v1/manifests/cyc_[0-9a-f]{32}/mrev_[0-9a-f]{32}\.json",
+                                work.get("completion_file") or ""):
+                    links.append((t("deliverables.record") + " · file", work["completion_file"]))
                 capability = work.get("capability") or ""
                 title = _result_title(work.get("title"), capability) if row.get("location_class") != "other-location" else capability
                 description = " · ".join(str(value) for value in (
-                    work.get("at"), title, work.get("location_name"), work.get("version_short"), work.get("continuity")) if value)
+                    work.get("at"), title, work.get("location_name"), work.get("version_short"),
+                    work.get("artifact_revision_id"), work.get("continuity")) if value)
                 works.append((description, links))
             rows.append({**row, "title": _display_result_title(row),
                          "description": _result_description(row, t), "explanation": _result_explanation(row, t),
@@ -1519,6 +1527,7 @@ def _worker_pass(root: Path, cycle_id: Optional[str] = None, *, ask_git: bool = 
         progress = deliverables.update(root, cycle_id, mode="worker", listing=listing, git=None if ask_git else False)
     except Exception as exc:  # a reading copy failure does not stop the existing entrance
         print(f"deliverables skipped error={type(exc).__name__}", file=sys.stderr)
+        progress = {"status": "partial", "coverage": "partial", "reason": type(exc).__name__}
     try:
         campaign_document.catch_up(root, cycle_id, git=None if ask_git else campaign_document._GitPass(budget=0),
                                    listing=None if isinstance(listing, Exception) else listing)
@@ -1526,6 +1535,10 @@ def _worker_pass(root: Path, cycle_id: Optional[str] = None, *, ask_git: bool = 
         print(f"campaign_document skipped error={type(exc).__name__}", file=sys.stderr)
     failure = progress if progress.get("status") == "partial" else None
     if failure:
+        try:
+            deliverables.mark_interrupted_update(root)
+        except Exception as exc:  # retain the visible failure even if its marker cannot be written
+            print(f"deliverables failure marker error={type(exc).__name__}", file=sys.stderr)
         _refresh_and_snapshot(root, cycle_id, results_failure=failure)
     else:
         refresh(root, cycle_id=cycle_id)

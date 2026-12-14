@@ -50,6 +50,7 @@ WORKER_SOURCES = 2000
 WORKER_GIT_SECONDS = 10
 FOREGROUND_SECONDS = 2
 _GIT_BUDGET = ContextVar("deliverables_git_budget", default=None)
+_READ_SIGNATURES = ContextVar("deliverables_read_signatures", default=None)
 FINISH_DEADLINE = 10
 CANDIDATES_PER_TURN = 20
 HASH_FILE_BYTES = 16 * 1024 * 1024
@@ -66,6 +67,11 @@ def hex_sha256(value):
     if value.startswith("sha256:"):
         value = value[len("sha256:"):]
     return value if re.fullmatch(r"[0-9a-f]{64}", value) else None
+
+
+def _has_note(row, value):
+    notes = row.get("note") or []
+    return value in (notes if isinstance(notes, list) else [notes])
 
 
 def _lexical_path(raw, base):
@@ -113,6 +119,25 @@ def check_replaces(paths, *, cwd):
     return result
 
 
+def _completion_route(root, document, fallback):
+    """Use the manifest's sealing route, which can be a continuation."""
+    refs = document.get("routes") or []
+    if not refs:
+        return fallback
+    reference = refs[-1]
+    if not isinstance(reference, dict):
+        raise ValueError("completion-route-invalid")
+    rid = reference.get("route_id")
+    if not isinstance(rid, str) or not re.fullmatch(r"rt-[A-Za-z0-9-]+", rid):
+        raise ValueError("completion-route-invalid")
+    path = Path(root) / ".runtime/routes" / (rid + ".json")
+    route = json.loads(_read_regular(path, limit=4 * 1024 * 1024))
+    if (route.get("route_id") != rid or route.get("route_hash") != route_identity.route_hash(route)
+            or reference.get("route_hash", route["route_hash"]) != route["route_hash"]):
+        raise ValueError("completion-route-mismatch")
+    return route
+
+
 def resolve_applies(root, parent_cycle_id, paths, *, cwd):
     """Resolve approved paths to copies and digests from one completed parent."""
     root = Path(root)
@@ -130,6 +155,7 @@ def resolve_applies(root, parent_cycle_id, paths, *, cwd):
         if (parent.get("route_id") != record.get("route_id")
                 or parent.get("route_hash") != route_identity.route_hash(parent)):
             return [], requests
+        parent = _completion_route(root, document, parent)
         cycle = artifact_producer_store.cycle_dir(root, record["campaign_id"], record["cycle_id"], record)
         revisions = {row["locator"]["path"]: row for row in document.get("artifact_revisions") or []
                      if isinstance(row, dict) and isinstance(row.get("locator"), dict)
@@ -139,6 +165,7 @@ def resolve_applies(root, parent_cycle_id, paths, *, cwd):
             source_path = str(Path(parent["cwd"]) / requested)
             target = next((item for item in record["completion"].get("targets") or []
                            if isinstance(item, dict) and item.get("path") == source_path
+                           and _target_belongs_to_result(parent, item)
                            and item.get("applied") is False), None)
             if target is None:
                 missing.append(requested)
@@ -159,7 +186,7 @@ def resolve_applies(root, parent_cycle_id, paths, *, cwd):
         return [], requests
 
 
-def _current_digest(path, *, deadline=None, strict=False):
+def _current_digest(path, *, deadline=None, strict=False, folder_filter=None):
     """Bound current file/folder observation; None means it could not be checked."""
     try:
         info = path.lstat()
@@ -187,6 +214,11 @@ def _current_digest(path, *, deadline=None, strict=False):
                     info = child.stat(follow_symlinks=False)
                     mode = info.st_mode
                     relative = prefix + child.name
+                    if folder_filter and (_cycle_record_path(relative) or
+                            (folder_filter == "design-components" and relative.split("/")[0] == "render") or
+                            (folder_filter == "experiment-run" and any(part in ("logs", "report")
+                                                                       for part in relative.split("/")))):
+                        continue
                     if stat.S_ISDIR(mode):
                         pending.append((folder / child.name, relative + "/"))
                     elif stat.S_ISREG(mode):
@@ -222,6 +254,14 @@ def _owning_cycle(root, path):
     return None, None
 
 
+def _cycle_folder_filter(rel):
+    if rel == "artifacts/designs/03_components":
+        return "design-components"
+    if rel.startswith("artifacts/experiments/") and "/report" not in rel:
+        return "experiment-run"
+    return "cycle-output"
+
+
 def read_chosen(root, paths, *, cwd, parent_cycle_id=None):
     """Seal a choice and compare it to the exact completed cycle, if any."""
     root = Path(root)
@@ -247,6 +287,10 @@ def read_chosen(root, paths, *, cwd, parent_cycle_id=None):
             record, cycle = _owning_cycle(root, path)
         if record and cycle:
             rel = path.relative_to(cycle).as_posix()
+            folder_filter = _cycle_folder_filter(rel)
+            if stat.S_ISDIR(info.st_mode):
+                current = _current_digest(path, folder_filter=folder_filter)
+                row["sha256"] = current
             row.update(cycle_id=record["cycle_id"], rel=rel, match="unverified")
             document, note = completion_snapshot(root, record)
             if note is None:
@@ -256,7 +300,12 @@ def read_chosen(root, paths, *, cwd, parent_cycle_id=None):
                     finished = next((digest for name, digest in facts if name == rel), None)
                 else:
                     folder_rows = [(name[len(rel) + 1:], digest) for name, digest in facts
-                                   if isinstance(name, str) and name.startswith(rel + "/") and digest]
+                                   if isinstance(name, str) and name.startswith(rel + "/") and digest
+                                   and not _cycle_record_path(name)
+                                   and not (folder_filter == "design-components" and
+                                            name.startswith(rel + "/render/"))
+                                   and not (folder_filter == "experiment-run" and any(
+                                       part in ("logs", "report") for part in name[len(rel) + 1:].split("/")))]
                     finished = folder_digest(folder_rows) if folder_rows else None
                 row["completed_sha256"] = finished
                 if current is not None and finished is not None:
@@ -290,6 +339,31 @@ def research_purpose(route):
     if purpose == "reference":
         return "reference"
     return "candidate"
+
+
+def _target_belongs_to_result(route, target):
+    """A declaration belongs to the result node that produced its manifest path."""
+    rel = target.get("rel")
+    if not isinstance(rel, str):
+        return False
+    capability = route.get("capability")
+    nodes = route.get("nodes") or []
+    if "_internal" in rel.split("/") or (capability == "autopilot-design" and
+            any(part in ("01_refs", "02_tokens", "04_review") for part in rel.split("/"))):
+        return False
+    owners = [node for node in nodes if node.get("kind") == "capability-owner"]
+    owner_path = rel.removeprefix("artifacts/")
+    owner_allowed = any(fnmatch.fnmatchcase(owner_path, re.sub(r"<[^/]+>", "*", scope)) for node in owners
+                        for scope in node.get("write_scope") or [] if isinstance(scope, str) and "/" in scope)
+    if capability == "autopilot-design":
+        if rel.startswith("artifacts/designs/05_handoff/"):
+            return any(node.get("id") == "handoff" or node.get("kind") == "capability-owner" for node in nodes)
+        if rel.startswith("artifacts/designs/03_components/render/"):
+            return any(node.get("id") == "render" or node.get("kind") == "capability-owner" for node in nodes)
+        return owner_allowed
+    if capability == "autopilot-research":
+        return "/report/" in rel or rel.startswith("artifacts/report/") or owner_allowed
+    return True
 
 
 def derive_research_delivers(root, route, binding):
@@ -335,13 +409,7 @@ def completion_snapshot(root, record):
         path = artifact_lifecycle.manifest_snapshot_path(
             Path(root), record["cycle_id"], completion["revision_id"])
         artifact_journal.safe_path(Path(root), path, missing=False)
-        parent_fd = artifact_journal.directory_fd(path.parent)
-        try:
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
-            with os.fdopen(fd, "rb") as stream:
-                document = json.load(stream)
-        finally:
-            os.close(parent_fd)
+        document = json.loads(_read_regular(path, limit=None))
     except (OSError, ValueError, KeyError, TypeError, artifact_lifecycle.LifecycleError,
             artifact_journal.JournalError):
         return None, "completion-copy-missing"
@@ -403,6 +471,13 @@ def apply_check(route):
 def _read_regular(path, *, limit):
     """Read stable regular-file bytes, never following any path component."""
     path = Path(path)
+    observed = _READ_SIGNATURES.get()
+    if observed is not None:
+        signature = _stat_signature(str(path))
+        key = str(path)
+        if key in observed and observed[key] != signature:
+            raise ValueError("dependency-changed-during-read")
+        observed[key] = signature
     artifact_journal.safe_path(Path("/"), path, missing=False)
     parent = artifact_journal.directory_fd(path.parent)
     try:
@@ -555,11 +630,14 @@ def target_membership(root, record, document):
         route = json.loads(_read_regular(route_path, limit=1024 * 1024))
         if (route.get("route_id") != record.get("route_id")
                 or route.get("route_hash") != route_identity.route_hash(route)):
+            result["truncated"] = True
             return result
+        route = _completion_route(root, document, route)
         cwd = route["cwd"]
         directory = artifact_producer_store.cycle_dir(Path(root), record["campaign_id"], record["cycle_id"], record)
     except (OSError, ValueError, KeyError, TypeError, artifact_journal.JournalError,
             artifact_producer_store.ProducerError):
+        result["truncated"] = True
         return result
 
     # Commit-diff candidates without a declaration still need opaque IDs that
@@ -582,22 +660,32 @@ def target_membership(root, record, document):
             continue
         if Path(rel).name not in ("target.json", "bundle-publication.json"):
             continue
+        if Path(rel).name == "target.json" and not _target_belongs_to_result(route, {"rel": rel}):
+            continue
         try:
             path = declared_path(rel, directory)
             data = _read_regular(path, limit=LINE_BYTES)
             if len(data) != fact.get("byte_size") or "sha256:" + hashlib.sha256(data).hexdigest() != fact.get("content_digest"):
+                result["truncated"] = True
                 continue
             payload = json.loads(data)
         except (OSError, ValueError, TypeError, artifact_journal.JournalError):
+            result["truncated"] = True
             continue
         if Path(rel).name == "bundle-publication.json":
             if isinstance(payload, dict):
                 result["publication"] = {key: payload[key] for key in ("bundle_id", "version", "entrypoint") if key in payload}
+            else:
+                result["truncated"] = True
             continue
         if isinstance(payload, dict):
             payload = payload.get("targets", [payload])
         if isinstance(payload, list):
             declarations.extend(("target.json", rel, row) for row in payload if isinstance(row, dict))
+            if any(not isinstance(row, dict) for row in payload):
+                result["truncated"] = True
+        else:
+            result["truncated"] = True
 
     # Snapshot receipts are outside the manifest; bind the route and preimage
     # bytes before accepting them as completion evidence.
@@ -624,8 +712,10 @@ def target_membership(root, record, document):
             if time.monotonic() >= deadline:
                 result["truncated"] = True
                 break
+            receipt_loaded = False
             try:
                 receipt = json.loads(_read_regular(receipt_path, limit=LINE_BYTES))
+                receipt_loaded = True
                 if (receipt.get("route_id") != route.get("route_id")
                         or receipt.get("route_hash") != route.get("route_hash")):
                     continue
@@ -637,7 +727,12 @@ def target_membership(root, record, document):
                     if hashlib.sha256(data).hexdigest() != hex_sha256(target.get("preimage_sha256")):
                         continue
                     declarations.append(("snapshot-receipt", receipt_path.relative_to(directory).as_posix(), target))
+            except FileNotFoundError:
+                if receipt_loaded:
+                    result["truncated"] = True
+                continue
             except (OSError, ValueError, TypeError, AttributeError, artifact_journal.JournalError):
+                result["truncated"] = True
                 continue
     except OSError:
         result["truncated"] = True
@@ -650,6 +745,7 @@ def target_membership(root, record, document):
         evidence = _probe_target(raw, cwd, deadline=deadline)
         if evidence is None:
             if not isinstance(raw, str) or not raw or "\0" in raw:
+                result["truncated"] = True
                 continue
             try:
                 original = str(_lexical_path(raw, cwd))
@@ -927,6 +1023,10 @@ def _cycle_fact(record, directory, path, manifest_rows, *, kind, role, unit, pri
             "artifact_id": chosen[2], "observed": "cycle", "source_key": f"cycle:{record['cycle_id']}:{kind}:{path}",
             "finished_at": record["completion"].get("at"), "title": Path(path).name,
             "material_link": str(directory), "record_link": str(directory / "manifest.json")}
+    if unit == "folder":
+        fact["version"]["folder_filter"] = ("design-components" if path == "artifacts/designs/03_components" else
+                                            "experiment-run" if kind == "experiment" and "/report" not in path else
+                                            "cycle-output")
     if primary:
         fact["primary"] = primary
     if note:
@@ -1091,6 +1191,8 @@ def cycle_results(root, record, *, git=False, dependencies=None):
     document, note = completion_snapshot(root, record)
     if note:
         raise ValueError(note)
+    if record["completion"].get("truncated"):
+        raise ValueError("completion-targets-incomplete")
     directory = artifact_producer_store.cycle_dir(Path(root), record["campaign_id"], record["cycle_id"], record)
     manifest_rows = _manifest_facts(document)
     output_rows = [row for row in manifest_rows if not _cycle_record_path(row[0])]
@@ -1171,7 +1273,10 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                     for fact in facts:
                         if fact.get("kind") == "design":
                             fact["record_link"] = str(directory / handoff_record)
-            if any(node.get("id") == "render" for node in nodes) and not record["completion"].get("targets"):
+            render_declared = any(isinstance(target, dict) and
+                                  str(target.get("rel") or "").startswith("artifacts/designs/03_components/render/")
+                                  for target in record["completion"].get("targets") or [])
+            if any(node.get("id") == "render" for node in nodes) and not render_declared:
                 render_files = [row for row in output_rows if "/render/" in row[0] and
                                 not row[0].endswith(("/report_manifest.json", "/metadata.json"))]
                 if render_files:
@@ -1209,7 +1314,8 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                     fact = _cycle_fact(record, directory, path, run_rows, kind="experiment", role="deliverable", unit="folder")
                     if fact:
                         facts.append(fact)
-        targets = [] if record["completion"].get("truncated") else record["completion"].get("targets") or []
+        targets = [target for target in record["completion"].get("targets") or []
+                   if isinstance(target, dict) and _target_belongs_to_result(route, target)]
         if capability in ("autopilot-draft", "autopilot-refine", "autopilot-apply"):
             if not targets:
                 inferred = _stage_undeclared_candidates(root, record, route, outcome, git=git)
@@ -1269,6 +1375,12 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                         "observed": "cycle", "finished_at": record["completion"].get("at"),
                         "source_key": f"cycle:{record['cycle_id']}:target:{target.get('rel')}:{target['path']}",
                         "record_link": str(directory / "manifest.json"), "material_link": str(directory)}
+                prior = target.get("prior")
+                prior_digest = hex_sha256(prior.get("sha256")) if isinstance(prior, dict) else None
+                if prior_digest:
+                    item["prior"] = {"sha256": prior_digest}
+                if folder_rows and digest:
+                    item["version"]["folder_filter"] = "cycle-output"
                 if unapplied and purpose == "candidate":
                     item["note"] = ["not-applied-tracked", "purpose-ambiguous"]
                     item["declared_path"] = target["path"]
@@ -1303,6 +1415,14 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                     existing.update(item)
                 else:
                     facts.append(item)
+    revision = record["completion"].get("revision_id")
+    if artifact_identity.is_well_formed(revision, "manifest_revision"):
+        by_artifact = {row[2]: row[3] for row in manifest_rows}
+        for fact in facts:
+            fact["completion_revision_id"] = revision
+            fact["artifact_revision_id"] = by_artifact.get(fact.get("artifact_id"))
+            fact["completion_link"] = f"__hearting_completion__/{record['cycle_id']}/{revision}"
+            fact["completion_file"] = (f".runtime/artifact-producer/v1/manifests/{record['cycle_id']}/{revision}.json")
     return facts
 
 
@@ -1337,11 +1457,13 @@ def applied_results(root, route, outcome, *, git=False):
             parent_route = json.loads(_read_regular(parent_route_path, limit=4 * 1024 * 1024))
             if parent_route.get("route_hash") != route_identity.route_hash(parent_route):
                 continue
+            parent_route = _completion_route(root, document, parent_route)
             target_path = str(Path(parent_route["cwd"]) / item["path"])
         except FileNotFoundError:
             continue
         target = next((target for target in parent["completion"].get("targets") or []
                        if isinstance(target, dict) and target.get("path") == target_path
+                       and _target_belongs_to_result(parent_route, target)
                        and target.get("applied") is False), None)
         if not target:
             continue
@@ -1400,6 +1522,8 @@ def chosen_results(root, route):
                "finished_at": choice.get("at"), "source_key": f"chosen:{route.get('route_id')}:{choice.get('path')}"}
         if choice.get("cycle_id") and choice.get("rel"):
             row["target_source"] = f"cycle:{choice['cycle_id']}:design:{choice['rel']}"
+            if row["unit"] == "folder" and digest:
+                row["version"]["folder_filter"] = _cycle_folder_filter(choice["rel"])
             if row["unit"] is None:
                 row["version"] = {"kind": "unknown"}  # the target fact still supplies its sealed unit and version
         elif row["unit"] is None:
@@ -1440,7 +1564,8 @@ def observe(entry, *, budget=None):
     if not version:
         return "not-observed"
     try:
-        current = _current_digest(path, deadline=deadline, strict=True)
+        current = _current_digest(path, deadline=deadline, strict=True,
+                                  folder_filter=(entry.get("version") or {}).get("folder_filter"))
     except FileNotFoundError:
         return "missing"
     except (OSError, ValueError):
@@ -1472,7 +1597,8 @@ def apply_followup(route):
         replacements = set(route.get("replaces") or [])
         targets, unrequested = [], []
         for target in completion.get("targets") or []:
-            if not isinstance(target, dict) or target.get("applied") is not False:
+            if (not isinstance(target, dict) or target.get("applied") is not False
+                    or not _target_belongs_to_result(route, target)):
                 continue
             try:
                 path = Path(target["path"]).relative_to(Path(route["cwd"])).as_posix()
@@ -1558,7 +1684,7 @@ def candidate_rows(route, written, unnamed, *, versions=None, eligible=None, tru
             continue
         if common and (path == cwd or cwd in path.parents or _same_repository_worktree(path, common)):
             continue
-        if eligible.get(raw) in ("symlink", "other"):
+        if eligible.get(raw) in ("symlink", "other", "missing"):
             continue
         if raw not in candidates:
             candidates.append(raw)
@@ -2001,7 +2127,7 @@ def fold_group(facts, decisions):
 
     def apply_fact(item, fact):
         if fact.get("continuity") == "applied":
-            if fact.get("note") != "location-unverified":
+            if not _has_note(fact, "location-unverified"):
                 occupant = active.get(fact["path"])
                 if occupant is not None and occupant is not item:
                     item = merge_items(item, occupant)
@@ -2067,7 +2193,7 @@ def fold_group(facts, decisions):
                 item["aliases"].append(identifier)
             if fact.get("unit") == "repository":
                 item["version"] = fact.get("version") or {"kind": "unknown"}
-                if fact.get("note") != "location-unverified":
+                if not _has_note(fact, "location-unverified"):
                     item["path"] = path
                 continuity = "verified"
             elif fact.get("continuity") == "applied":
@@ -2129,8 +2255,9 @@ def _group_facts(facts, decisions):
             parent[right] = left
     locations, sources, identities = {}, {}, {}
     for index, row in enumerate(nodes):
+        anchored_choice = row.get("observed") == "chosen" and row.get("target_source")
         location = ("repository:" + row["repository"] if row.get("unit") == "repository" and row.get("repository")
-                    else "location:" + row["path"] if isinstance(row.get("path"), str) else None)
+                    else "location:" + row["path"] if isinstance(row.get("path"), str) and not anchored_choice else None)
         if location:
             if location in locations:
                 union(index, locations[location])
@@ -2304,7 +2431,7 @@ def _stat_signature(path):
         return None
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("source-not-regular")
-    return [info.st_mtime_ns, info.st_size]
+    return [info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_ino, info.st_dev]
 
 
 def _source_retry(failures, source, reason, *, now):
@@ -2328,7 +2455,7 @@ def _recheck_sources(cached, selected, failures, *, now):
                           str(exc) if isinstance(exc, ValueError) else type(exc).__name__, now=now)
             continue
         if changed:
-            mtime, size = signature or row["signature"]
+            mtime, size = (signature or row["signature"])[:2]
             selected[key] = {"key": key, "path": row["path"], "mtime_ns": mtime, "size": size}
 
 
@@ -2355,7 +2482,7 @@ def _discover_sources(root, state, *, cycle_id, listing, cached, now):
     selected = dict(state.pop("recheck", {}))
     for key, row in inventory.items():
         signature = [row["mtime_ns"], row["size"]]
-        if (row["mtime_ns"] > cursor - RESCAN_WINDOW_NS and state["seen"].get(key) != signature
+        if (row["mtime_ns"] > cursor - RESCAN_WINDOW_NS and (state["seen"].get(key) or [])[:2] != signature
                 and (key not in failures or signature != [failures[key]["mtime_ns"], failures[key]["size"]])):
             selected[key] = row
     if cycle_id and "cycle:" + cycle_id in inventory:
@@ -2394,7 +2521,7 @@ def _save_source(base, root_id, source, signature, facts, dependencies):
 
 def _fact_keys(fact):
     keys = []
-    if fact.get("path"):
+    if fact.get("path") and not (fact.get("observed") == "chosen" and fact.get("target_source")):
         keys.append("location:" + fact["path"])
     if fact.get("repository"):
         keys.append("repository:" + fact["repository"])
@@ -2511,7 +2638,7 @@ def _append_repository(base, group_id, group, rows):
     latest = rows[-1]
     item = {**item, "aliases": list(dict.fromkeys([*item["aliases"],
               *(row["artifact_id"] for row in rows if row["artifact_id"] != item["id"])])),
-            "path": item["path"] if latest.get("note") == "location-unverified" else latest["path"],
+            "path": item["path"] if _has_note(latest, "location-unverified") else latest["path"],
             "version": latest["version"], "note": latest.get("note"), "title": latest.get("title"),
             "source_ref": latest.get("source_ref"),
             "continuity": "verified", "history_total": item["history_total"] + len(rows),
@@ -2705,14 +2832,21 @@ def _collect_facts(root, source, *, git, git_budget):
     if before is None:
         return None, [], {}
     token = _GIT_BUDGET.set(git_budget)
+    reads = {}
+    read_token = _READ_SIGNATURES.set(reads)
     try:
         facts, dependencies = _source_facts(root, source, git=git)
     finally:
+        _READ_SIGNATURES.reset(read_token)
         _GIT_BUDGET.reset(token)
     if _stat_signature(source["path"]) != before:
         raise ValueError("source-changed-during-read")
-    return before, [{**fact, "source_ref": source["key"]} for fact in facts], {
-        path: _stat_signature(path) for path in dependencies}
+    for path in dependencies:
+        reads.setdefault(path, _stat_signature(path))
+    if any(_stat_signature(path) != signature for path, signature in reads.items()):
+        raise ValueError("dependency-changed-during-read")
+    reads.pop(source["path"], None)
+    return before, [{**fact, "source_ref": source["key"]} for fact in facts], reads
 
 
 def _update_locked(root, root_id, base, *, worker, cycle_id, listing, git, budget):
@@ -2850,6 +2984,19 @@ def update(root, cycle_id=None, *, mode="worker", listing=None, git=None, budget
     return result
 
 
+def mark_interrupted_update(root):
+    """Keep the existing interrupted-publication marker until a worker rebuilds."""
+    root = Path(root).absolute()
+    identity = artifact_lifecycle.read_root_identity(root)
+    if identity is None:
+        return
+    base = root / LIST_DIR
+    with _update_lock(base, worker=True):
+        marker = base / "publishing.json"
+        if not marker.exists():
+            _write_projection(marker, {"artifact_root_id": identity.artifact_root_id})
+
+
 def lookup(root, key):
     """Find a group; a missing or stale key requests, but does not perform, repair."""
     root, key = Path(root), _lookup_key(key)
@@ -2934,6 +3081,8 @@ def open_target(root, identifier):
     if item is None:
         return {"ok": False, "reason": "not-found"}
     item = _evidence_state(root, item)
+    if item.get("unit") == "repository" and _has_note(item, "location-unverified"):
+        return {"ok": False, "reason": "location-unverified"}
     publication = item.get("publication")
     if publication and not item.get("evidence_unavailable"):
         path = _published_copy(publication)
@@ -3045,12 +3194,18 @@ def entrance_snapshot(root, *, git=False):
                             links[key] = Path(candidate).relative_to(root).as_posix()
                         except ValueError:
                             pass
+                if work.get("completion_link"):
+                    links["completion_link"] = work["completion_link"]
+                if work.get("completion_file"):
+                    links["completion_file"] = work["completion_file"]
                 work_version = work.get("version") or {}
                 work_digest = _version_hash(work_version) or work_version.get("value")
                 works.append({"at": work.get("finished_at"), "title": work.get("title"),
                               "capability": work.get("capability"), "location_name": Path(work.get("path") or "/").name,
                               "version_short": str(work_digest)[:12] if work_digest else None,
-                              "continuity": work.get("continuity"), **links})
+                              "continuity": work.get("continuity"),
+                              "completion_revision_id": work.get("completion_revision_id"),
+                              "artifact_revision_id": work.get("artifact_revision_id"), **links})
             return {"id": item.get("id"), "aliases": item.get("aliases") or [], "title": item.get("title") or path.name,
                     "kind": item.get("kind"), "unit": item.get("unit"), "role": item.get("role"),
                     "name": path.name, "location_class": location, "note": item.get("note"),
@@ -3283,6 +3438,13 @@ def _show_command(root, args, translate):
             for field, label in (("record_link", "record"), ("material_link", "material")):
                 if row.get(field):
                     print(f"      {translate('deliverables.' + label)}  {row[field]}")
+            if row.get("completion_revision_id"):
+                parts = (row.get("completion_link") or "").split("/")
+                if len(parts) == 3:
+                    path = artifact_lifecycle.manifest_snapshot_path(Path(root), parts[1], parts[2])
+                    print(f"      completion revision {row['completion_revision_id']}  {path}")
+                    if row.get("artifact_revision_id"):
+                        print(f"      artifact revision {row['artifact_revision_id']}")
         for pending in item.get("pending", []):
             print(translate("deliverables.continuity_pending", id=item["id"]), pending.get("version"), pending.get("path"))
         note = item.get("note") or []

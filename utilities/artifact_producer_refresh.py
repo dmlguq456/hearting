@@ -2009,7 +2009,7 @@ def _capture_completion_targets(root, record, document, *, previous_cycle_state=
         import deliverables
         return deliverables.target_membership(root, record, document)
     except Exception:  # best effort: target evidence never blocks publication
-        return {"targets": [], "publication": None, "truncated": False}
+        return {"targets": [], "publication": None, "truncated": True}
 
 
 def _commit_sealed(
