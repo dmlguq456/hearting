@@ -535,8 +535,9 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                             expected=observations[-1]['expected'] if observations else None
                             measured.append(dict(layout=layout,case=name,actual=actual,expected=expected,ok=actual==expected))
                         # Let the initial asynchronous projection settle its bottom-panel height.
-                        waitfor('READY');waitfor('QUESTIONS')
-                        wait_until(lambda: Path(cfg['frames']).exists() and Path(cfg['frames']).read_text().strip(),'first painted frame')
+                        # The frames file is written only once a caret exists (typing), so it
+                        # cannot signal the first paint; keep the settle wait for the projection.
+                        waitfor('READY');waitfor('QUESTIONS');time.sleep(2)
                         for state in ('idle','working'):
                             (case/'state').write_text(state);time.sleep(.6)
                             begin=Path(cfg['output']).stat().st_size;clock=time.monotonic()
