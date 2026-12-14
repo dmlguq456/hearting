@@ -78,8 +78,9 @@ blocks; those belong to the implementation role.
   composition and layout guide — labeled blocks (label, role color, position), flow
   direction, hierarchy, emphasis slots — as a markdown sketch or wireframe-grade SVG
   (placeholder rects + labels, no visual craft). The user finishes the crafted figure
-  from the editable asset libraries; follow `mem profile 01_paper_figure_style` Part B
-  (§B0) — the source of truth for the figure-craft policy and the library locations.
+  from the editable asset libraries; follow the delivered figure-style preferences (`mem bootstrap-context`; §B0
+  of the figure-style set) — the source of truth for the figure-craft policy and
+  the library locations.
   Do not attempt the final craft as an LLM. All other visual work (UI, web slides,
   icons, diagrams) completes through the visual loop.
 - Never start without context: when brand, design system, or consequential visual
@@ -142,7 +143,7 @@ read it before creating a component.
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 ### Procedure — default order
@@ -162,14 +163,13 @@ the defaults below.
 Design many-to-many relationships as matrices, lanes, or reserved orthogonal gutters
 rather than accepting crossing arrows; reserve arrow corridors at node-placement time.
 
-### Cross-project profile defaults
+### Cross-project preferences
 
-Preload per `_shared/profile-preload.md`:
-
-- `01_paper_figure_style` — palette, fonts, sizes, visual signature (Part B carries the
-  macro figure sensibility for the figure-layout-guide branch).
-- `03_presentation_strategy` — slide structure, narrative flow, presentation visuals.
-- `05_domain_expertise` — domain abbreviations and terminology in captions and labels.
+Relevant preferences (figure style — palette, fonts, sizes, visual signature,
+including the macro sensibility for the figure-layout-guide branch;
+presentation strategy; and domain terminology for captions and labels) are
+delivered read-only by `mem bootstrap-context` with this task; project-local
+conventions take precedence over them.
 
 ### Memory
 

@@ -1157,57 +1157,6 @@ def _opencode_items(payload):
             yield from _opencode_items(payload[key])
 
 
-# ---------- shared aspect extraction for export_profile and inject ----------
-def _derive_aspect(meta, body):
-    """Extract an aspect name from source, body marker, or record ID."""
-    src = meta.get("source") or ""
-    if src.startswith("user-profile:"):
-        stem = src[len("user-profile:"):]
-        if stem:
-            return stem
-    # Body aspect marker.
-    for line in body.splitlines():
-        if line.startswith("aspect:"):
-            val = line.split(":", 1)[1].strip()
-            if val:
-                return val
-    return None  # Unresolvable.
-
-
-# ---------- profile (read-only) ----------
-def _profile_store_state(db):
-    """``(inode, size, mtime_ns)`` of the main file, or ``None`` once a ``-wal`` exists."""
-    if Path(f"{db}-wal").exists():
-        return None
-    info = db.stat()
-    return (info.st_ino, info.st_size, info.st_mtime_ns)
-
-
-MANUAL_MEMO_HEADING = "## 사용자 수동 메모"
-
-
-def _append_manual_memo(body, text):
-    """Append one item under the exact `## 사용자 수동 메모` block.
-
-    The heading is created at the end when absent. The rest of the body is
-    byte-identical, so this is the only safe partial write to a profile.
-    """
-    item = text.strip()
-    lines = body.splitlines()
-    try:
-        head = next(i for i, line in enumerate(lines) if line.strip() == MANUAL_MEMO_HEADING)
-    except StopIteration:
-        head = None
-    if head is None:
-        base = body.rstrip("\n")
-        return f"{base}\n\n{MANUAL_MEMO_HEADING}\n- {item}\n" if base else f"{MANUAL_MEMO_HEADING}\n- {item}\n"
-    insert = head + 1
-    while insert < len(lines) and not lines[insert].strip().startswith("## "):
-        insert += 1
-    lines.insert(insert, f"- {item}")
-    return "\n".join(lines) + "\n"
-
-
 def _graveyard_prepare(con, rid, action="prune", canonical=None):
     """Prepare one compatibility graveyard line inside the DB transaction."""
     row = con.execute(

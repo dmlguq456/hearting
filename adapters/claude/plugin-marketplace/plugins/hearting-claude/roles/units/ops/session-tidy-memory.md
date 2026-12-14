@@ -133,7 +133,7 @@ the memory and the watermarks unchanged.
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 `related_existing_ids` is optional (an output without it is valid). List ids from

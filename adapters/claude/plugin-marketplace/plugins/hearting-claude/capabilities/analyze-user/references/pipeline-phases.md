@@ -58,7 +58,7 @@ Dispatch unit research/research-survey with prompt:
 """
 Analyze the user's artifacts — aspect: figure (instance {A|B|C})
 Source index: <agent-home>/user_profile/_internal/source_index.md
-Existing profile record (mem profile 01_paper_figure_style): {existing content}
+Existing preferences for this aspect (mem recall by topic): {existing content}
 
 Materials to read:
 - Directly readable originals such as PDF, PNG, Markdown, and Python files — read them directly.
@@ -107,18 +107,18 @@ Outputs:
 
 ### Phase 3: Cross-Aspect Validation
 
-Read every aspect draft and compare palette, typography, domain terminology, metric sets, and the relationship between preferred layers and domain expertise. Prefer the pattern supported by more sources, then newer material. An explicit user-authored `mem profile-append` record is ground truth. Write `_internal/cross_aspect_consistency.md` with resolved contradictions and open questions.
+Read every aspect draft and compare palette, typography, domain terminology, metric sets, and the relationship between preferred layers and domain expertise. Prefer the pattern supported by more sources, then newer material. An explicit user-directed preference record is ground truth. Write `_internal/cross_aspect_consistency.md` with resolved contradictions and open questions.
 
 ### Phase 3.5: Prior-Version Reconciliation — update mode only
 
-Compare the new draft with the current body from `mem profile <stem>` and, when useful, the newest `_internal/versions/` snapshot. Classify each pattern as:
+Compare the new draft with the currently delivered preferences for the aspect's topics (`mem recall` / `mem topics`) and, when useful, the newest `_internal/versions/` snapshot. Classify each pattern as:
 
-- **confirm** — matches and strengthens the previous profile;
+- **confirm** — matches and strengthens the previous preferences;
 - **refine** — adds precision without contradiction;
 - **contradict** — conflicts and requires synthesis;
 - **new** — absent previously, retaining Phase 2 confidence.
 
-For contradictions, do not select the newest value mechanically. Decide whether the change reflects user evolution, correction of prior overgeneralization, or context dependence that requires a conditional rule. Record one evidence line. The exact legacy DB section literal `## 사용자 수동 메모` has priority as explicit user evidence.
+For contradictions, do not select the newest value mechanically. Decide whether the change reflects user evolution, correction of prior overgeneralization, or context dependence that requires a conditional rule. Record one evidence line. An explicit user-directed preference has priority as explicit user evidence.
 
 Write `_internal/prior_reconciliation.md`, apply the synthesis to the aspect draft, add one changelog line, and return category counts.
 
@@ -133,9 +133,9 @@ Run only the reviewer roles selected by the compiled stage graph; use the graph'
 
 If an optional selected external adversary is unavailable, follow the compiled graph fallback; no extra warning or reviewer is required by this procedure. Aggregate 🔴, 🟡, and 🟢 counts plus promotion, drop, and open-question outcomes. Any 🔴 finding retries Phases 2–3.5, at most twice; two failed retries end the pipeline.
 
-### Phase 5: Write Verified Profile Records
+### Phase 5: Write Verified Preference Records
 
-Write verified drafts to global DB records with `type=profile`; do not edit profile files. Target a self-contained body of roughly 7–10K tokens. Keep high-confidence and medium-confidence patterns, concrete anchors, and the exact `## 사용자 수동 메모` section. Move dropped quarantine items, open questions, long narrative, and source inventories to `_internal/` files.
+Write each verified pattern as its own global DB record with `type=preference` (`mem add durable preference`), tagged with the aspect's unit/field topics and its origin; do not edit legacy profile records or files. Keep high-confidence and medium-confidence patterns with their concrete anchors. Move dropped quarantine items, open questions, long narrative, and source inventories to `_internal/` files.
 
 ```markdown
 ## 1. Architecture Diagram
@@ -147,13 +147,12 @@ Write verified drafts to global DB records with `type=profile`; do not edit prof
 Procedure:
 
 1. If `--user-refine` is set, report draft and QA paths, then pause. Resume with `/analyze-user --from output`.
-2. For each stem:
-   - `init`: read any current body with `python3 <agent-home>/tools/memory/mem.py profile <stem>`, preserve `## 사용자 수동 메모`, snapshot the previous body under `_internal/versions/v{N}/`, then write the complete replacement body.
-   - `update`: read the newest tie-broken body only through `python3 <agent-home>/tools/memory/mem.py profile <stem>`. Splice verified changes while preserving `## 사용자 수동 메모`; append a dated `## Changelog` line.
-   - Write the complete body with `python3 <agent-home>/tools/memory/mem.py add durable profile <body> --scope global --source user-profile:<stem>`.
-   - `mem add` uses source-keyed upsert by `(tier, scope, source)`, preserving identity and preventing duplicate rows.
-   - analyze-user and `mem profile-append` are two writers of the same record. Always read through `mem profile <stem>` before splicing. A raw query can read a stale duplicate and orphan an appended memo.
-3. Read back each stem through `mem profile <stem>` and compare it with the just-written body. A mismatch may indicate source-blind deduplication across stems; fail loudly for manual inspection.
+2. For each aspect:
+   - `init`: snapshot the preferences the aspect previously wrote (found by topic recall) under `_internal/versions/v{N}/`, then supersede them with the new verified set.
+   - `update`: recall the current preferences for the aspect's topics, merge verified patterns, and label additions, replacements, and removals.
+   - Write each pattern with `python3 <agent-home>/tools/memory/mem.py add durable preference <body> --scope global` plus topic and origin tags. The preference write path keys each rule so re-running the same aspect updates rather than duplicates it.
+   - Never splice into a legacy `type=profile` record: profiles are retired (see `MEMORY.md §7.6`), and a partial body through a source upsert would destroy the rest.
+3. Read back each written preference with `mem recall` / `mem show` and compare topics and body. A mismatch fails loudly for manual inspection.
 
 ### Phase 5b: Extract PPTX Objects — figure aspect only
 

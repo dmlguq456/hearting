@@ -4,9 +4,9 @@ Read only this file for owner procedure. Run only the runtime commands your Rout
 
 Cross-project user-profile entrypoint. Extract reusable patterns from the user's prior figures, writing, presentations, analyses, domain work, and code, then persist them as DB `type=profile` records. The pipeline is `discover → analyze → verify → qa → output → summary`, with adversarial-tier verification (`intensity=adversarial`). This file defines routing and invocation; load the relevant reference only when its detailed procedure or template is needed.
 
-> **Output location**: DB `type=profile` records, read with `python3 <agent-home>/tools/memory/mem.py profile <stem>` or `mem profile <stem>`. The seven stems range from `01_paper_figure_style` through `07_coding_convention`. Use `_internal/` only as temporary scratch space for source indexes, QA reviews, and pipeline state; the DB remains the source of truth. The artifact-root 3-tier convention does not apply directly, but keep durable profile content separate from internal logs.
+> **Output location**: durable DB `preference` records (one rule each), written with `mem add durable preference` and found with `mem recall` / `mem show`. The six analysis aspects (figure, writing, presentation, analysis, domain, coding_convention) map to the unit/field topics in [`MEMORY.md §7.6`](../../../core/MEMORY.md). Use `_internal/` only as temporary scratch space for source indexes, QA reviews, and pipeline state; the DB remains the source of truth. The artifact-root 3-tier convention does not apply directly, but keep durable preference content separate from internal logs.
 
-> **Workspace assumption**: This is a _cross-project_ task and is not limited to the current cwd. Analyze only sources explicitly supplied with `--source <path>` or otherwise placed in scope by the user. If no source is available, do not guess or scan hardcoded personal paths; report that no input was found and show how to provide one. Persist output only as DB `type=profile` records, not as profile files.
+> **Workspace assumption**: This is a _cross-project_ task and is not limited to the current cwd. Analyze only sources explicitly supplied with `--source <path>` or otherwise placed in scope by the user. If no source is available, do not guess or scan hardcoded personal paths; report that no input was found and show how to provide one. Persist output only as DB `preference` records.
 
 ## Default Invocation Rule
 
@@ -29,8 +29,8 @@ The main agent may route here when a request clearly asks to derive or update a 
 
 ### Direct-Edit Boundary
 
-- For a single short note, call `mem profile-append <aspect> "<text>"`, which splices it into the manual user-notes section, whose exact legacy DB heading is `## 사용자 수동 메모`.
-- For a localized update to one aspect, update the DB record through `mem profile-append <aspect>` for single items or a full-body `mem add` for rewrites; never edit a profile file because the DB is the source of truth.
+- For a single short note the user directs, write one durable preference record (`mem add durable preference`) with the matching origin tag; never edit a legacy profile record or file.
+- For a localized update to one aspect, write the replacement preference record(s) for that topic; never edit a profile file because the DB is the source of truth.
 - An explicit `/analyze-user <args>` invocation supplies the routing choice directly; proceed without an additional routing confirmation.
 
 ## Language Rule
@@ -42,16 +42,16 @@ The main agent may route here when a request clearly asks to derive or update a 
 ## Core Invariants
 
 - **Fixed adversarial QA** — expose no separate rigor flag. Phase 4 always uses four independent review axes: source coverage, pattern accuracy, fact-checking, and external adversarial review. Profiles propagate into later agent behavior, so this verification budget is mandatory.
-- **Output is a DB `type=profile` record** — write with `mem add durable profile <body> --scope global --source user-profile:<stem>` (source-keyed UPSERT that preserves identity) and read with `mem profile <stem>` (rowid-descending, newest-wins tie-break).
-- **Two-writer contract for the manual user-notes section** — `analyze-user update` and `mem profile-append` both write the exact legacy `## 사용자 수동 메모` section in the same `user-profile:<stem>` record. Read through `mem profile <stem>` before splicing. Do not use a raw query, which can select a stale duplicate and orphan appended notes.
-- **Read back each stem after writing** — immediately run `mem profile <stem>` and verify the merged result; fail loudly on mismatch.
+- **Output is durable preference records** — write each verified pattern as its own record with `mem add durable preference <body> --scope global` plus the unit/field topic tags for its consumers (see `MEMORY.md §7.6`) and its origin tag; read back with `mem recall` / `mem show`.
+- **No splicing** — never rewrite a whole set for a one-line note; add or supersede the single affected record so unrelated rules keep their identity.
+- **Read back what you wrote** — immediately recall/show each new preference and verify its body and topics; fail loudly on mismatch.
 - **No hardcoded source paths** — analyze locations supplied by the user through `--source`. If none are supplied or otherwise in scope, produce no inferred data and give one line of guidance.
 
 ## Argument & Mode Overview
 
 `<aspect> [--source <path>] [--mode init|update] [--from discover|analyze|verify|qa|output|summary] [--user-refine]`
 
-- **`<aspect>`** (required) — `figure`, `writing`, `presentation`, `analysis`, `domain`, `coding_convention`, or `all`. See `arguments-and-decisions.md` for the aspect-to-stem mapping (`01_paper_figure_style` through `07_coding_convention`) and source-type table.
+- **`<aspect>`** (required) — `figure`, `writing`, `presentation`, `analysis`, `domain`, `coding_convention`, or `all`. See `arguments-and-decisions.md` for the aspect-to-topic mapping and source-type table.
 - **`--mode`** — default to `update` for incremental accumulation; `init` performs a complete reset after snapshotting the existing body.
 - **`--from`** — resume at `discover`, `analyze`, `verify`, `qa`, `output`, `repro`, or `summary`.
 - **`--user-refine`** — pause immediately before Phase 5 only when the user explicitly requests a review point.
@@ -68,7 +68,7 @@ For the complete aspect table, source mapping, argument semantics, decision defa
 | 3 Cross-reference | Check consistency across aspects such as color, font, terminology, metrics, and layers |
 | 3.5 Prior-version dialectic | `--mode update` only — thesis/antithesis → synthesis (confirm/refine/contradict/new) |
 | 4 Multi-agent QA | Run four adversarial review axes in parallel: coverage, accuracy, fact-checking, and external review |
-| 5 Output | Write the verified draft to the DB profile record (target: 7-10K tokens) |
+| 5 Output | Write each verified pattern as its own DB preference record |
 | 5b pptx object extraction | Figure aspect only — export an SVG vector-object library |
 | 6 Pipeline Summary | Append the run summary to `_internal/pipeline_summary.md` |
 

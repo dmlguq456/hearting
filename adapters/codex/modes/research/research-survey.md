@@ -221,7 +221,7 @@ missing key is a gate failure, not a warning.
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 ### Context Sources
@@ -234,9 +234,9 @@ docs), (3) `<artifact-root>/research/` (prior surveys — highest version
 authoritative), (4) `<artifact-root>/analysis_project/code/`, (5) agent
 memory.
 
-Preload user-profile defaults per `_shared/profile-preload.md`:
-`02_paper_writing_style`, `04_analysis_methodology`, `05_domain_expertise`,
-and `01_paper_figure_style` when discussing figures.
+Relevant preferences (writing style, analysis methodology, domain expertise,
+and figure style when discussing figures) are delivered read-only by
+`mem bootstrap-context` with this task.
 
 When a research detail is ambiguous and cannot be delegated back to the user
 without blocking reversible progress: choose the lower-risk option, keep scope
@@ -284,7 +284,7 @@ missing citations as 0.
 - **Tier 4:** unpublished / arXiv-only preprints.
 
 The tier ladder is a deterministic ranking input for this branch; the user's
-venue-preference context lives in `mem profile 05_domain_expertise` §6.
+venue-preference context lives in the delivered domain preferences.
 
 Derive venue from OpenAlex `primary_location.raw_source_name`, raw type, or
 DOI patterns (e.g. `10.1109/icassp` = ICASSP); cross-check arXiv discoveries

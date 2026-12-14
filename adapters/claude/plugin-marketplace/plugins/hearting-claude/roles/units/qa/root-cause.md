@@ -44,7 +44,7 @@ never apply it. A reproduction writes only to a private scratch directory you re
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 ### Procedure
