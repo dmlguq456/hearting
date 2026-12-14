@@ -376,6 +376,27 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 if restart_text and _seg_width(" " + restart_text + route_tail) <= c["title_w"]:
                     restart_inline = True
                     tail = " " + restart_text + route_tail
+                # Old-shell / number-mismatch marks sit after the route tail with
+                # one cell of gap, before AGE; the title (then the checkout)
+                # gives way to them, but a mark is never cut in half.
+                flags = ""
+                if session.get("old_shell"):
+                    flags += " 옛판"
+                if session.get("number_mismatch"):
+                    flags += " 번호"
+                if flags:
+                    combined = tail + flags
+                    branch_prefix = " (%s)" % _clip(str(branch), 12) if branch not in (None, "") else ""
+                    if (_seg_width(combined) > c["title_w"] and branch_prefix
+                            and combined.startswith(branch_prefix)):
+                        combined = combined[len(branch_prefix):]
+                    if _seg_width(combined) <= c["title_w"]:
+                        tail = combined
+                    elif not restart_inline and _seg_width(flags) <= c["title_w"]:
+                        # Too narrow for title + marks together: the marks stay
+                        # (the title gives way entirely), never cut in half.
+                        tail = flags
+                        route_tail = ""
                 room = max(0, c["title_w"] - _seg_width(tail))
                 branch_tail = " (%s)" % _clip(str(branch), 12) if branch not in (None, "") else ""
                 if branch_tail and tail.startswith(branch_tail) and room < min(TITLE_MIN, _seg_width(title)):
@@ -467,8 +488,15 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
     if not waits:
         questions = sum(1 for item in (vm.questions or ()) if not item.get("older"))
     from .chrome import count_word
-    summary = (f"{count_word(sessions_total, 'session')} · {working_sessions} working · "
-               f"{answer_wait_word()} {questions if questions is not None else '?'} · {count_word(sum(1 for repo in repos if repo_label(repo.get('name', '·'))), 'project')}")
+    old_shells = sum(1 for item in sessions if item.get("old_shell"))
+    mismatched = sum(1 for item in sessions if item.get("number_mismatch"))
+    summary = f"{count_word(sessions_total, 'session')} · {working_sessions} working"
+    if old_shells:
+        summary += f" · 옛 판 셸 {old_shells}"
+    if mismatched:
+        summary += f" · 번호 어긋남 {mismatched}"
+    summary += (f" · {answer_wait_word()} {questions if questions is not None else '?'} · "
+                f"{count_word(sum(1 for repo in repos if repo_label(repo.get('name', '·'))), 'project')}")
     grid.put(x + 1, y, summary, "dim")                # the summary runs to the screen edge and is cut there
     if sticky:
         pin(y + 1, tail_height, lambda target, top: _draw_overview_tail(

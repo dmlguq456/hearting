@@ -822,6 +822,12 @@ def draw_explorer(grid: CellGrid, vm, state):
         grid.put(count_x + 8, y, " ", "g_blocked", tint=234)
         grid.put(count_x + 9, y, f"◑{blocked}", "g_blocked", tint=234)
         grid.put(width - 1, y, " ", None, tint=234)
+        if grid.cols < 100:
+            # Narrow screens truncate the overview summary clause, so the
+            # old-shell count also rides this header line (designer A).
+            old_count = sum(1 for item in sessions if item.get("old_shell"))
+            if old_count:
+                grid.put(10, y, f"옛 {old_count}", "g_idle", tint=234)
         y += 1
         tree_top = y
     else:

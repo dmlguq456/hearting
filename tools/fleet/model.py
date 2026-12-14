@@ -602,6 +602,11 @@ class Session:
     # (`session_registry.session_aliases`). DISPLAY JOIN ONLY — never a ledger address,
     # a `report-agent-session` value, or a completion/wake recipient.
     session_aliases: Optional[list] = None
+    # Shell-host upgrade facts for the overview/reopen selection (display only):
+    # this window's host runs an older release than its launch path names, and/or
+    # it was launched able to hand over to a successor host on its own.
+    old_shell: bool = False
+    succession: bool = False
     # Reverse of `steward_targets`: the sessions whose steward marker names THIS session.
     # Derived from the same read-only markers, so a target can finally show who watches it.
     steward_parents: Optional[list] = None

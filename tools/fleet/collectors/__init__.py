@@ -449,6 +449,33 @@ def answer_wait_view(answer_waits, sessions):
     return fleet_answer_wait_view(answer_waits)
 
 
+def shell_upgrade_view(sessions):
+    """Mark each session whose shell host runs an older release (and whether it
+    can hand over to a successor on its own), read live from its one exact
+    shell binding. Display/selection facts only; no binding leaves both false.
+    """
+    import session_shell
+
+    by_key = {}
+    for row in session_shell.bindings():
+        by_key.setdefault((row.get("harness"), row.get("sid")), []).append(row)
+    for session in sessions:
+        sids = [sid for sid in (session.session_id,
+                                *(getattr(session, "session_aliases", None) or ())) if sid]
+        rows = [row for sid in sids for row in by_key.get((session.harness, sid), ())]
+        if len(rows) != 1:
+            continue
+        binding = rows[0]
+        try:
+            session.old_shell = session_shell.release_behind(binding) is True
+        except Exception:
+            pass
+        try:
+            session.succession = session_shell.succession_capable(binding)
+        except Exception:
+            pass
+
+
 # Where a row's window is, display only: what a viewer hands to the session it holds.
 _WINDOW_FIELDS = ("herdr_attached", "pane_location", "multiplexer", "pane_corner",
                   "tmux_pane", "tmux_server", "detached", "_herdr_name")
@@ -1049,6 +1076,11 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
             fleet_answer_waits = answer_wait_view(answer_waits, sessions)
         except Exception:
             pass
+
+    try:
+        shell_upgrade_view(sessions)
+    except Exception:
+        pass
 
     # A session display asks the existing collector/projector for only its
     # native identities. No display request is evidence of existence/liveness.
