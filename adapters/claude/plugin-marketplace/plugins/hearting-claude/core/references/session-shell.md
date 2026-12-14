@@ -369,7 +369,7 @@ tints on the dark face, their deep pairs 166, 25, 31 on the light one): the same
 session's reds, a window with no known harness (the vanilla ramp), mono and `NO_COLOR` are unchanged. A route's state stays in
 the route box: a failed current route turns that box's line to the failure
 color and a running one pulses its box's count (`N DIRECT`, `N DISPATCH`; `route N` under the native area); the question's count and `◑` keep their rose. An experiment's failure never colors the frame.
-`HEARTING` names the settings screen alone. What runs shares Fleet's one beat
+The gear opens a separate Settings popup. What runs shares Fleet's one beat
 (its 100 ms spinner frame and one-second blink): this session's spinner, a
 working route's mark, the running stage, the open route counts and a steward's
 `⚑` (Fleet's steward pink, lit and receding; bold and plain without color), which
@@ -1326,7 +1326,13 @@ availability does not establish selection or input authority. A Codex window
 started without the shell keeps the ID visible, since that footer row is then
 the only place Hearting reads it.
 
-The header's settings change only Hearting's existing session-shell policy:
+The gear opens one centered popup over the whole terminal. Its size is capped by the available
+window and the selected row scrolls into view. Panel placement does not select a different editor.
+The first list groups panel layout and appearance, one model row per harness, and Fleet's
+allocation and steward controls. Tab moves between groups, / finds nested fields, and Enter
+opens a group or selects a model and then its effort. The picker uses Fleet's choices, including
+OpenCode variants. Context length and eligible follow cells use Fleet's same targets and setters.
+The panel groups preview Hearting's existing session-shell policy:
 side/bottom layout, panel position (right, the default, or left), side width,
 narrow-window behavior, auxiliary detail, theme, shade, `route line`
 (`time`, the default, or `model`), `worker box` (11-18: `closed`, the default, `open` or `none`: how the ROUTE box draws a
@@ -1350,8 +1356,13 @@ default without disabling the shell, and so does an unknown `route line`, `worke
 `rule motion`. On a shade a kind word's bracket keeps its field's hue and its weight step (11-18), and a zone rule's line its
 zone's hue dimmed (11-27).
 The same side width changes by dragging its boundary or by value controls.
-Apply saves after backing up the existing file; Cancel discards the preview;
-Defaults previews the defaults. Never edit native model or permission config.
+On a list, s saves changes across groups. Merge only edited panel keys into the current file
+and keep its backup. When a profile takes a direct model, write its automatic update preference
+on the same line. Use the explicit choice when edited, otherwise carry the current tier's
+effective setting. Other consumers keep the shared tier. A partial save identifies saved and
+outstanding changes and retries only outstanding ones. Esc steps back, then
+discards unsaved changes at the first list. There, d previews panel defaults and the opening Fleet
+values, leaving model edits in place. The popup adds no storage or native permission settings.
 During an admitted peer paste, keys for a visible shell editor remain with that
 editor. Only native-directed human bytes join the retained delivery queue;
 leaving shell focus preserves their order behind the paste's delayed Enter.

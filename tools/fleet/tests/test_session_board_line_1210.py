@@ -968,7 +968,7 @@ class Host(Folder):
           await keys('\x1b');await settle();await settle();out.after=api.boardTyping();""")
         self.assertEqual((out["before"], out["typing"], out["after"]), (False, True, False))
         host = (ROOT / "utilities" / "session-shell" / "host.cjs").read_text(encoding="utf-8")
-        self.assertIn("[2004,m.bracketedPasteMode||owning&&(block.focused||boardTyping())]", host)
+        self.assertIn("[2004,m.bracketedPasteMode||owning&&(block.focused||boardTyping()||!!settings)]", host)
 
     def test_33_what_came_of_a_write_stands_on_the_top_row(self):
         """(6) A line written far down a long board: what came of it stands on the popup's top row, over the rows that scroll."""

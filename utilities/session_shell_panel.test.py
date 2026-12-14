@@ -28,7 +28,8 @@ const functions=section('function openSettings(){',"let settingsTail=''")+sectio
  +section('function openPopup(',"// The panel's route order")+section('function panelMouse(', 'function displayReporter(')+section('function inputBytes(', '// The table popups');
 function fixture(delivery){
  let held=[],saved=[],native=[],edited=[],tableKeys=[],focused=false;
- const context={Buffer,console,currentDelivery:delivery,settings:undefined,displayConfiguration:{layout:'side',side_width:40},
+ const context={Buffer,console,settingsPopup:require(path.join(root,'utilities/session-shell/settings-popup.cjs')),
+  settingsTail:'',settingsPaste:false,readAction:async()=>({ok:false}),currentDelivery:delivery,settings:undefined,displayConfiguration:{layout:'side',side_width:40},
   panelView:require(path.join(root,'utilities/session-shell/panel-view.cjs')),cols:133,harness:'claude',epoch:0,empty:true,
   fleetView:undefined,paste:false,relay:false,dragging:false,heldBytes:0,sessionDetails:false,keyTail:'',actionLines:[],
   table:null,popupWatch:[],activated:true,ended:false,succeeding:false,expanded:true,
@@ -82,14 +83,14 @@ check('display failure still holds native bytes even with stale shell focus',()=
  const f=fixture('fixture-peer-ref');f.context.mouse(0,130,1,false);f.context.block.enter();f.context.relay=true;
  f.context.bytes(Buffer.from('raw-draft'));assert.equal(Buffer.concat(f.held).toString(),'raw-draft');assert.equal(f.saved.filter(s=>s.op==='settings-input').length,0);
 });
-check('dragging the panel boundary with settings open keeps the Fleet values',()=>{
+check('the modal popup owns the panel boundary and keeps all draft values',()=>{
  const f=fixture('fixture-peer-ref');f.context.mouse(0,130,1,false);assert(f.context.settings);
  f.context.settings.value.allocation_gate=70;
  assert.equal(f.context.mouse(0,94,1,false),true);
  f.context.mouse(0,120,1,false);
  assert.equal(f.context.settings.value.allocation_gate,70);
- assert.equal(f.context.settings.value.side_width,32);
- assert.equal(f.context.displayConfiguration.side_width,32);
+ assert.equal(f.context.settings.value.side_width,40);assert.equal(f.context.dragging,false);
+ assert.equal(f.context.displayConfiguration.side_width,40);
  assert.equal(f.context.displayConfiguration.allocation_gate,undefined);
 });
 console.log(JSON.stringify({checks:8,assertionFailures:failures}));
@@ -458,7 +459,7 @@ for(const [width,want] of [[21,'┌ ● [e9] ⚑  claude ─'],[20,'┌ ● [e9]
  assert(row.startsWith(want),width+' '+row);
 }
 const settings=paint({settings:{index:0,value:view.defaults}});
-assert(!paint({state:'idle',model:{routes:[],route_count:0}}).animated,'an idle panel with nothing to blink keeps no beat');assert(text(settings)[0].startsWith('┌ HEARTING ─'),text(settings)[0]);
+assert(!paint({state:'idle',model:{routes:[],route_count:0}}).animated,'an idle panel with nothing to blink keeps no beat');assert(text(settings).some(row=>row.includes('╭─ Settings ')),text(settings));
 const hits=paint({state:'idle'}).hits,gear=hits.find(h=>h.action==='settings'),fold=hits.find(h=>h.action==='fold');
 assert(gear.row===28&&gear.left<=33&&gear.right>=33&&fold.row===28&&fold.left<=37&&fold.right>=37&&gear.right<fold.left-1,JSON.stringify([gear,fold]));
 // The number takes the same color as its glyph (Fleet's state key); the harness its Fleet hue.
@@ -1567,8 +1568,8 @@ assert(/^└─.*─┘$/.test(rows.at(-1))&&[...rows.at(-1)].length===80,rows.a
 const assert=require('node:assert/strict'),v=require(process.argv[1]);
 const i=v.fields.indexOf('route_line');assert(i>=0);assert.equal(v.defaults.route_line,'time');
 assert.equal(v.change(v.defaults,'route_line',1).route_line,'model');
-const r=v.render({width:40,height:24,side:true,model:{labels:{route_line:'route line'}},settings:{index:i,value:{...v.defaults}},questions:()=>[]});
-assert(r.rows.flat().map(p=>p.text).join('').includes('route line'));assert(r.hits.some(h=>h.action==='setting:'+i+':up'));
+const r=v.render({width:40,height:24,side:true,model:{labels:{route_line:'route line'}},settings:{page:'appearance',index:3,value:{...v.defaults}},questions:()=>[]});
+assert(r.rows.flat().map(p=>p.text).join('').includes('route line'));assert(r.hits.some(h=>h.action==='row:3:up'));
 '''
         self.node(script, "panel-view.cjs")
 
@@ -1646,7 +1647,7 @@ assert.equal(v.change({...v.fleetDefaults},'allocation_window',1).allocation_win
 assert.equal(v.change({...v.fleetDefaults},'allocation_strategy',1).allocation_strategy,'least-recent-attempts');
 const i=v.fields.indexOf('allocation_strategy');assert(i>=0);
 const value={...v.fleetDefaults,allocation_strategy:'least-recent-attempts'};
-const r=v.render({width:36,height:30,side:true,model:{labels:{'least-recent-attempts':'least-recent'}},settings:{index:i,value},questions:()=>[]});
+const r=v.render({width:36,height:30,side:true,model:{labels:{'least-recent-attempts':'least-recent',gear_allocation_strategy:'strategy'}},settings:{index:5,value,fleetBefore:value},questions:()=>[]});
 const rows=r.rows.map(row=>row.map(p=>p.text).join(''));
 assert(rows.some(row=>row.includes('strategy')&&row.includes('least-recent')),rows.join('\n'));
 assert(rows.every(row=>measure(row)<=36),rows.filter(row=>measure(row)>36).join('\n'));
@@ -3001,8 +3002,8 @@ assert.deepEqual(view.FACES.dark.scan,[243,246,249,252,255]);
 assert.equal(view.defaults.rule_motion,'rule');assert.deepEqual(view.options.rule_motion,['rule','border','scanners','off']);
 assert.deepEqual(['rule','border','scanners','off'].map(v=>view.change({...view.defaults,rule_motion:v},'rule_motion',1).rule_motion),['border','scanners','off','rule']);
 {const i=view.fields.indexOf('rule_motion');assert(i>view.fields.indexOf('route_line'));
- const settings=view.render({width:40,height:24,side:true,model:{labels:{rule_motion:'rule motion'}},settings:{index:i,value:{...view.defaults}},questions:()=>[]});
- assert(text(settings.rows.flat()).includes('rule motion  ‹ rule ›')&&settings.hits.some(h=>h.action==='setting:'+i+':up'));}
+ const settings=view.render({width:40,height:24,side:true,model:{labels:{rule_motion:'rule motion'}},settings:{page:'appearance',index:5,value:{...view.defaults}},questions:()=>[]});
+ assert(/rule motion +‹ rule ›/.test(text(settings.rows.flat()))&&settings.hits.some(h=>h.action==='row:5:up'));}
 // Every cell of a painted panel, the frame's line cells clockwise, the head rule's row.
 const grid=v=>v.rows.map(r=>{const out=[];for(const p of r)for(const ch of p.text){out.push({ch,p});if(cells(ch)>1)out.push(null);}return out;});
 const around=v=>{const g=grid(v),W=g[0].length,H=g.length,out=[];for(let x=0;x<W;x++)out.push(g[0][x]);for(let y=1;y<H-1;y++)out.push(g[y][W-1]);
@@ -3145,11 +3146,12 @@ const assert=require('node:assert/strict'),v=require(process.argv[1]);
 for(const harness of ['claude','codex','opencode']){
  const settings={index:1,value:{...v.defaults}};
  const r=v.render({width:40,height:24,side:true,harness,settings,questions:()=>[]});
- assert(r.rows.flat().map(s=>s.text).join('').includes('Hearting shell settings'));
+ assert(r.rows.flat().map(s=>s.text).join('').includes('Settings'));
  assert(r.hits.some(h=>h.action==='apply'));assert(r.hits.some(h=>h.action==='cancel'));assert(r.hits.some(h=>h.action==='defaults'));
- const width=v.fields.indexOf('side_width');
- assert(r.hits.some(h=>h.action==='setting:'+width+':up'));
- for(const key of ['position','theme','shade'])assert(r.hits.some(h=>h.action==='setting:'+v.fields.indexOf(key)+':up'),key);
+ for(const page of ['placement','appearance']){
+   const pageView=v.render({width:40,height:24,harness,settings:{...settings,page}});
+   for(const i of [1,2])assert(pageView.hits.some(h=>h.action==='row:'+i+':up'),page);
+ }
  // Spec rule 49 (d): the fold judgment is one constant; the editor has no threshold.
  assert(!v.fields.includes('side_min_columns')&&v.defaults.side_min_columns===100);
 }

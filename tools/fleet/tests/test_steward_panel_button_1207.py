@@ -192,7 +192,7 @@ run(async()=>{
  // The settings screen keeps its own head, without the button.
  const settings=view.render({width:36,height:12,side:true,sid:'s',harness:'claude',configuration:{},state:'idle',model:{tag:'[e9]'},
   settings:{index:0,value:view.defaults},questions:()=>[]});
- assert(!settings.hits.some(h=>h.action==='steward')&&text(settings.rows[0]).startsWith('┌ HEARTING ─'));
+ assert(!settings.hits.some(h=>h.action==='steward')&&settings.rows.some(row=>text(row).includes('╭─ Settings ')));
 });
 """)
 

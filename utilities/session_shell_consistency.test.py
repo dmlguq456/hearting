@@ -246,7 +246,7 @@ for(const [width,height,side] of [[37,21,true],[80,14,false]])for(const state of
 const assert=require('node:assert/strict'),v=require(process.argv[1]);
 assert.equal(v.nativePanelHit,undefined);assert.equal(v.nativeSidebarColumns,undefined);
 const text=harness=>v.render({width:40,height:21,side:true,harness,model:{labels:{layout:'Layout',width:'Width',threshold:'Threshold'}},
-  settings:{value:{...v.defaults},index:0},questions:()=>[]}).rows.flat().map(p=>p.text).join('');
+  settings:{page:'placement',value:{...v.defaults},index:0},questions:()=>[]}).rows.flat().map(p=>p.text).join('');
 const opencode=text('opencode');assert(opencode.includes('Width')&&!opencode.includes('Threshold'));
 assert(!/fixed 42/.test(opencode));assert.equal(opencode,text('claude'));assert.equal(opencode,text('codex'));
 """
