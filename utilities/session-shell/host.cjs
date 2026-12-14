@@ -260,6 +260,15 @@ let keyRevision = -1, keyAt = performance.now();
 // Up, Down, Right and End are not among them: they can bring a past prompt or a suggestion into the
 // composer, so the native must paint once after them (a slow one repaints its old, empty screen first).
 let typed = 0;
+// The draft frontier: as `typed`, but the caret-only keys (CURSOR_KEY, Ctrl-A/E/B/F) do not move
+// it. It alone says whether the person may have left a draft (`composerTouched`); `typed` keeps
+// deciding whether the native owes a repaint (R2 review: one frontier served both before).
+let edited = 0;
+// True while every key since the last printable one is a delete key (Backspace,
+// Delete, Ctrl-U): the person erased the draft, so a layout read of the painted
+// screen may be believed again (designer A, 2026-12-14). A boolean over key
+// kinds, not a count: navigation keys leave it unchanged.
+let eraseStreak = false;
 // The frontier of the last mouse report the native read (a click's press or release: QUIET_KEY,
 // so `typed` does not move for it). A click can move OpenCode's focus to a dialog or its terminal
 // pane while the composer still reads empty, so its quiet settle below excludes a mouse report
@@ -270,6 +279,12 @@ let moused = 0;
 let lastHold = 'unsettled';
 const HOLD_OF={'form-open':'form','native-trust-wait':'form','draft':'draft','draft-unknown':'draft','screen-large':'screen-large'};
 const QUIET_KEY=/^(?:\x1b|\x1b\[[\d;]*[DEGHPQRSZ]|\x1b\[(?:[1-3567]|1\d|2[0-689]|3[0-4])(?:;\d+)*~|\x1bO[DHP-S]|\x1b\[<[\d;]*[Mm]|\x1b\[[?>=][\d;:$ ]*[@-~]|\x1b\[[\d;]*[nt]|\x1b[\]P_][^\x07\x1b]*(?:\x07|\x1b\\))$/;
+// Cursor-only keys (2026-12-14 R2): Left/Right/Home/End in CSI, SS3 and
+// xterm ~ forms, plus Ctrl-A/E/B/F bytes below. They move the caret without
+// leaving a draft, so they do not move `edited`; they still move `typed`
+// (Right/End can take a suggestion, so the native paints once after them).
+// Up/Down are history recall (they can put text back) and move both.
+const CURSOR_KEY=/^(?:\x1b\[[\d;]*[CDFH]|\x1bO[CDFH]|\x1b\[[1478]~)$/;
 const MOUSE_KEY=/^\x1b\[<[\d;]*[Mm]$/;
 // How long the keys must have been quiet before a screen read after them may stand for them: right
 // after a person's Enter the composer is empty before that turn's prompt callback comes, and a slow
@@ -2352,7 +2367,13 @@ async function refreshReadiness() {
     empty=false;lastHold=currentDelivery?'busy':relay?'unobserved':'unsettled';return '';}
   // A lifecycle event that arrives meanwhile is newer than this observation.
   const before=epoch,selected=selection,revision=screenRevision,observed=sequence,frontier=nativeEpoch;
-  const result=await source('readiness',{screen:screenSnapshot(),state});
+  const result=await source('readiness',{screen:screenSnapshot(),state,
+    // Designer A: keys typed after the last submitted turn or the person's
+    // own Enter, not ending in a delete-only streak, mean the box may hold a
+    // draft the layout read cannot tell from empty (a draft row that mimics
+    // the closing rule). An Enter that ran a local command (`/model`) starts
+    // no turn, yet it emptied the box all the same.
+    composerTouched:edited>Math.max(submitted,lastEnter,0)&&!eraseStreak});
   if(before!==epoch||selected!==selection||revision!==screenRevision||observed!==sequence||currentDelivery){empty=false;return 'moved';}
   empty=result.ok===true&&result.ready===true;
   lastHold=empty?'':HOLD_OF[result.reason]||'unobserved';
@@ -2371,8 +2392,8 @@ function observeInput(data) {
     // Escape that starts no ST, or another control byte, ends it unfinished (as
     // typed) and is read as the key it is: a paste's start, an Enter.
     if(/^\x1b[\]P_]/.test(keyTail)){
-      if(keyTail.endsWith('\x1b')&&c!=='\\'){typed=nativeEpoch;keyTail='\x1b';}
-      else if(c<' '&&c!=='\x07'&&c!=='\x1b'){typed=nativeEpoch;keyTail='';}
+      if(keyTail.endsWith('\x1b')&&c!=='\\'){typed=edited=nativeEpoch;keyTail='\x1b';}
+      else if(c<' '&&c!=='\x07'&&c!=='\x1b'){typed=edited=nativeEpoch;keyTail='';}
     }
     if(keyTail){
       // An Escape after a lone Escape: that one was its own key.
@@ -2382,14 +2403,16 @@ function observeInput(data) {
       // FocusIn/FocusOut report terminal focus, not a composer edit. Keep the
       // observation epoch above, including split reports; pasted bytes count.
       if(!paste&&(keyTail==='\x1b[I'||keyTail==='\x1b[O')){nativeEpoch-=keyTail.length;keyTail='';}
-      else if(keyTail==='\x1b[200~'){paste=true;keyTail='';}else if(keyTail==='\x1b[201~'){paste=false;keyTail='';typed=nativeEpoch;}
+      else if(keyTail==='\x1b[200~'){paste=true;keyTail='';}else if(keyTail==='\x1b[201~'){paste=false;keyTail='';typed=edited=nativeEpoch;eraseStreak=false;}
+      else if(keyTail==='\x1b[3~'){eraseStreak=true;keyTail='';}
       // Escape then one letter that opens no CSI, SS3 or string (`[`, `O`, `]`, `P`, `_`) is a whole key (Alt+letter).
-      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;else if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;keyTail='';}
-      else if(keyTail.length>(string?512:64)){typed=nativeEpoch;keyTail='';}
+      else if(string?c==='\x07'||keyTail.endsWith('\x1b\\'):keyTail.length>2&&/[\x40-\x7e]/.test(c)||keyTail.length===2&&!/[\x1b\[O\]P_]/.test(c)){if(MOUSE_KEY.test(keyTail))moused=nativeEpoch;else if(keyTail==='\x1b\x7f'){typed=edited=nativeEpoch;eraseStreak=true;}else if(CURSOR_KEY.test(keyTail)){if(!QUIET_KEY.test(keyTail))typed=nativeEpoch;}else if(!QUIET_KEY.test(keyTail)){typed=edited=nativeEpoch;eraseStreak=false;}keyTail='';}
+      else if(keyTail.length>(string?512:64)){typed=edited=nativeEpoch;eraseStreak=false;keyTail='';}
     }
     else if(c==='\x1b')keyTail=c;
-    else {typed=nativeEpoch;if(!paste&&(c==='\r'||c==='\n'))lastEnter=nativeEpoch;}
-    if(paste)typed=nativeEpoch;
+    else if(c==='\x01'||c==='\x05'||c==='\x02'||c==='\x06')typed=nativeEpoch; // Ctrl-A/E/B/F: caret only, never a draft edit
+    else {typed=edited=nativeEpoch;if(c==='\x7f'||c==='\x08'||c==='\x15'||c==='\x17')eraseStreak=true;else eraseStreak=false;if(!paste&&(c==='\r'||c==='\n'))lastEnter=nativeEpoch;}
+    if(paste){typed=edited=nativeEpoch;eraseStreak=false;}
   }
   // A focus report alone is no key: it neither restarts the quiet time nor owes a repaint.
   if(nativeEpoch!==before||keyTail){keyRevision=screenRevision;keyAt=performance.now();}
@@ -2959,7 +2982,7 @@ async function request(req) {
   if(data.ok&&(selected!==selection||revision!==screenRevision||!safe()))return {...refused(req,injectRefusal(req)||'input-changed'),reason:'input-changed'};
   if(!data.ok||selected!==selection||revision!==screenRevision||!safe())return {ok:false,reason:data.reason||'input-changed',not_started:true};
   interruptLatency('overlap');
-  currentDelivery=req.ref;state='submitting';eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=nativeEpoch;queueDisplay();queueProjection();
+  currentDelivery=req.ref;state='submitting';eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;queueDisplay();queueProjection();
   if(deliveries.size>=128)deliveries.delete(deliveries.keys().next().value);
   deliveries.set(req.ref,'transport-accepted');
   // The retained owner is the sole writer for this admitted paste/50ms Enter
@@ -3185,7 +3208,7 @@ function buildSeed() {
   const limit=Math.min(8*1024*1024,Number(process.env.HEARTING_SHELL_SEED_LIMIT)||8*1024*1024);
   const captured=succession.capture(terminal,{scrollback:true});
   const seed={schema:succession.SCHEMA,harness,sid,native:{pid:native.pid,start:native.start},rootNative:{pid:rootNative.pid,start:rootNative.start},
-    sequence,selection,state,epoch,nativeEpoch,submitted,lastEnter,typed,moused,cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
+    sequence,selection,state,epoch,nativeEpoch,submitted,lastEnter,typed,edited,moused,cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
     deliveries:[...deliveries].filter(([,value])=>value==='submitted'||value==='transport-submitted').slice(-128),
     displayValues,nativeSelected,nativeContext:nativeContext??null,nativeMcp:nativeMcp??null,
     // The host's own turn observation (what the panel shows as the state), so the successor shows the same
@@ -3304,7 +3327,7 @@ async function commitSuccessor(file) {
     sid=seed.sid;sequence=seed.sequence;selection=seed.selection;state=seed.state;epoch=seed.epoch;nativeEpoch=seed.nativeEpoch;
     // An older host's seed has no `typed`/`moused`: every byte it took may have typed, and a mouse
     // report may stand past the submitted frontier.
-    submitted=seed.submitted;lastEnter=seed.lastEnter;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
+    submitted=seed.submitted;lastEnter=seed.lastEnter;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
     // An earlier release's open-by-hand choice also carried its width (`{folded:false,cols}`).
     const choice=seed.foldChoice;foldChoice=choice&&typeof choice==='object'&&typeof choice.folded==='boolean'?{folded:choice.folded}:null;
     displayConfiguration=seed.displayConfiguration;displaySequence=Number.isSafeInteger(seed.displaySequence)?seed.displaySequence:0;
