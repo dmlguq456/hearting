@@ -237,7 +237,9 @@ async function tui(api) {
     for (const request of ctx.blockers.values()) {
       if (root(ctx, request.sessionID) === ctx.selected) return "blocked";
     }
-    if (ctx.errors.has(ctx.selected)) return "blocked";
+    // A provider error ends the turn; it asks for nothing, so it is never
+    // blocked (the blockers above — permission/question waits — are the only
+    // blocked). The error record clears on the next busy/idle status below.
     for (const id of ctx.statuses.keys()) {
       if (root(ctx, id) === ctx.selected) return "working";
     }
@@ -681,7 +683,7 @@ function setup(api) {
         break;
       case "session.execution.failed":
         if (id !== selected) return;
-        state = "blocked";
+        state = "idle";   // a failed execution ended the turn; it asks for no input
         break;
       default:
         return;
