@@ -1603,14 +1603,18 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                                  and item.get("path") != target.get("path")]
                 other_evidence = [row for _, row in other_results]
                 identifier = evidence[2]
-                if any(row and row[2] == identifier for _, row in uncertain_evidence):
-                    # Once the unreadable target is judged, this shared ID may
-                    # belong to one target or require target-specific IDs. Do
-                    # not publish an ID that would change on the same seal.
+                confirmed_collision = any(row[2] == identifier for item, _, row, _ in document_results
+                                          if item.get("path") != target.get("path"))
+                if (not confirmed_collision
+                        and any(row and row[2] == identifier for _, row in uncertain_evidence)):
+                    # A sole confirmed claimant could acquire a different ID
+                    # after the unreadable claimant is resolved. Preserve an
+                    # existing ID, but replace its facts with this read's facts.
                     facts.append({"source_key": f"cycle:{record['cycle_id']}:unbound:{route.get('route_id')}:{target.get('path')}",
                                   "coverage": {"failed": True}, "completion_targets_incomplete": True,
                                   "document_deferred_source_key": f"cycle:{record['cycle_id']}:document:{target.get('rel')}:{target.get('path')}",
-                                  "document_evidence_verified": True})
+                                  "document_deferred_result": result,
+                                  "document_evidence_verified": "object-unavailable" not in (result.get("note") or ())})
                     continue
                 if any(row and row[2] == identifier for row in other_evidence):
                     source = target.get("from")
@@ -2360,6 +2364,7 @@ def fold_group(facts, decisions):
                 old_path = item["path"]
                 item["version"] = chosen.get("version") or {"kind": "unknown"}
                 item["source_ref"] = chosen.get("source_ref")
+                item["current_source_key"] = chosen.get("source_key")
                 item["path"] = chosen.get("path", item["path"])
                 if item.get("unit") != "repository" and item["path"] != old_path:
                     remove_active(item)
@@ -2380,6 +2385,7 @@ def fold_group(facts, decisions):
                 result = event.get("result") or {}
                 item["version"] = result.get("version", item["version"])
                 item["source_ref"] = None
+                item["current_source_key"] = None
                 item["continuity"] = result.get("continuity", item["continuity"])
                 item["works"].append({**result, "path": destination, "finished_at": event.get("at"),
                                       "title": item["works"][-1].get("title") if item["works"] else None,
@@ -2437,6 +2443,7 @@ def fold_group(facts, decisions):
                 item["path"] = fact["path"]
             item["version"] = fact.get("version") or {"kind": "unknown"}
             item["source_ref"] = fact.get("source_ref")
+            item["current_source_key"] = fact.get("source_key")
             item["continuity"] = "applied"
             item["note"] = fact.get("note")
             active[item["path"]] = item
@@ -2522,9 +2529,10 @@ def fold_group(facts, decisions):
                     item["state"] = "pending"
                     continuity = "unverified"
             item["continuity"] = continuity
-        if continuity in ("initial", "verified"):
+        if continuity in ("initial", "verified", "applied"):
             item["note"] = fact.get("note")
             item["source_ref"] = fact.get("source_ref")
+            item["current_source_key"] = fact.get("source_key")
         by_id[identifier] = item
         source = fact.get("source_key")
         if source:
@@ -2955,7 +2963,7 @@ def _append_repository(base, group_id, group, rows):
             "path": verified["path"] if verified else item["path"],
             "location_verified": bool(verified or was_verified),
             "version": latest["version"], "note": latest.get("note"), "title": latest.get("title"),
-            "source_ref": latest.get("source_ref"),
+            "source_ref": latest.get("source_ref"), "current_source_key": latest.get("source_key"),
             "continuity": "verified", "history_total": item["history_total"] + len(rows),
             "works": [*item["works"], *({**row, "continuity": "verified"} for row in rows)][-5:]}
     folder = base / "groups" / group_id
@@ -3224,7 +3232,7 @@ def _update_locked(root, root_id, base, *, worker, cycle_id, listing, git, budge
         count += 1
         try:
             signature, facts, dependencies = _collect_facts(root, source, git=git, git_budget=git_budget)
-            deferred = {row["document_deferred_source_key"]: row.get("document_evidence_verified", False)
+            deferred = {row["document_deferred_source_key"]: row
                         for row in facts if row.get("document_deferred_source_key")}
             if deferred and signature is not None:
                 old = _cached_source(base, root_id, key)
@@ -3232,12 +3240,23 @@ def _update_locked(root, root_id, base, *, worker, cycle_id, listing, git, budge
                 # dependencies. A changed seal or removed source replaces them.
                 if old and old.get("signature") == signature and old.get("dependencies") == dependencies:
                     prior_facts = _read_pieces(base / "sources" / _digest_key(key), old["pieces"], "facts")
-                    facts.extend({**row, "document_evidence_verified": deferred[row["source_key"]]}
-                                 for row in prior_facts if row.get("source_key") in deferred)
+                    for row in prior_facts:
+                        marker = deferred.get(row.get("source_key"))
+                        if marker is None:
+                            continue
+                        result = marker.get("document_deferred_result")
+                        if result is not None:
+                            row = {key: value for key, value in row.items()
+                                   if key not in ("path", "declared_path", "role", "version", "note", "prior")}
+                            row.update(result)
+                        facts.append({**row, "document_evidence_verified": marker.get("document_evidence_verified", False)})
             no_objects = any("object-unavailable" in (row.get("note") or ()) for row in facts)
             changes[key] = (source, signature, facts, dependencies)
             if no_objects:
                 _source_retry(failures, source, "object-unavailable", now=now)
+                failures[key]["document_verified_keys"] = [row["source_key"] for row in facts
+                    if row.get("kind") == "document" and row.get("document_evidence_verified") is True
+                    and "object-unavailable" not in (row.get("note") or ())]
                 continue
             if any(row.get("completion_targets_incomplete") for row in facts):
                 reason = next((row["document_retry_reason"] for row in facts if row.get("document_retry_reason")),
@@ -3392,12 +3411,15 @@ def _evidence_state(root, item, failures=None):
             failures = {}
     current = next((work for work in reversed(item.get("works") or [])
                     if work.get("path") == item.get("path") and work.get("version") == item.get("version")), {})
-    failure = failures.get(item.get("source_ref") or current.get("source_ref"))
+    has_current_key = "current_source_key" in item
+    current_key = item.get("current_source_key") if has_current_key else current.get("source_key")
+    current_ref = item.get("source_ref") if has_current_key else item.get("source_ref") or current.get("source_ref")
+    failure = failures.get(current_ref)
     if not isinstance(failure, dict):
         return item
     reason = failure.get("reason")
-    if (reason in ("git-diff-unavailable", "git-tree-unavailable", "git-budget", "git-read-unavailable")
-            and current.get("source_key") in (failure.get("document_verified_keys") or [])):
+    if (reason in ("git-diff-unavailable", "git-tree-unavailable", "git-budget", "git-read-unavailable", "object-unavailable")
+            and current_key in (failure.get("document_verified_keys") or [])):
         return item
     if reason == "completion-targets-incomplete":
         # These rows were independently proved by the completed manifest or

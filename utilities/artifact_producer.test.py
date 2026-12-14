@@ -4147,6 +4147,22 @@ class RecoveryTest(ProducerTestBase):
                     self.assertEqual(mobile["id"], expected)
                     self.assertEqual(mobile["version_short"], digest(b"mobile after")[:12])
                     self.assertEqual(d.open_target(self.root, expected)["path"], str(project / "mobile/guide.md"))
+                blob_id = git("rev-parse", "HEAD:mobile/guide.md")
+                blob = project / ".git" / "objects" / blob_id[:2] / blob_id[2:]
+                saved_blob = project.parent / (project.name + "-mobile-blob")
+                blob.rename(saved_blob)
+                try:
+                    with mock.patch.object(d, "_git_read", side_effect=unreadable_web):
+                        d.update(self.root, run["cycle_id"], git=True)
+                        view, mobile = row()
+                        self.assertEqual(view["coverage"], "partial")
+                        self.assertEqual(mobile["id"], expected)
+                        self.assertIsNone(mobile["version_short"])
+                        self.assertEqual(d.open_target(self.root, expected)["version"], {"kind": "unknown"})
+                finally:
+                    saved_blob.rename(blob)
+                d.update(self.root, run["cycle_id"], git=True)
+                self.assertEqual(d.open_target(self.root, expected)["version"]["sha256"], digest(b"mobile after"))
                 if not legacy and not web_changed:
                     # A whole-source failure did not reverify any saved row,
                     # even if it was verified in an earlier refresh.
@@ -4179,6 +4195,204 @@ class RecoveryTest(ProducerTestBase):
                     self.assertEqual(mobile["id"], expected)
                     self.assertEqual(mobile["version_short"], digest(b"mobile after")[:12])
                     self.assertEqual(d.open_target(self.root, expected)["path"], str(project / "mobile/guide.md"))
+
+    def test_partial_document_identity_and_overlapping_object_failures(self):
+        import artifact_entrance
+        import deliverables as d
+        self.activate()
+        sha = lambda body: hashlib.sha256(body).hexdigest()
+        for legacy, copies in ((False, False), (True, True), (True, False)):
+            with self.subTest(legacy=legacy, copies=copies), mock.patch.object(artifact_entrance, "request_refresh"):
+                project = Path(self._tmp.name) / f"three-docs-{legacy}-{copies}"
+                project.mkdir()
+                env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                       "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+                git("init", "-q")
+                git("commit", "--allow-empty", "-qm", "initial")
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=project.name, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                membership = d.target_membership
+                def seal(*args, **kwargs):
+                    result = membership(*args, **kwargs)
+                    if legacy:
+                        for target in result["targets"]:
+                            target.pop("artifact_id", None)
+                    return result
+                with mock.patch.object(d, "target_membership", side_effect=seal):
+                    run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                    declarations = []
+                    for area in ("web", "mobile", "tablet"):
+                        body = f"new {area}".encode()
+                        path = project / area / "guide.md"
+                        path.parent.mkdir()
+                        path.write_bytes(body)
+                        target = {"path": f"{area}/guide.md", "version": {"sha256": sha(body)}}
+                        if copies and area != "web":
+                            target["from"] = f"draft/{area}/guide.md"
+                            self.write_output(run, target["from"], body)
+                        declarations.append(target)
+                    git("add", ".")
+                    git("commit", "-qm", "published")
+                    self.write_output(run, "draft/target.json", json.dumps(declarations).encode())
+                    self.close(route, route_file, commit=git("rev-parse", "HEAD"))
+                    P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                snapshot, snapshot_note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(snapshot_note)
+                manifest_rows = d._manifest_facts(snapshot)
+                expected_ids = {}
+                for target in record["completion"]["targets"]:
+                    area = Path(target["path"]).parent.name
+                    if copies and area != "web":
+                        expected_ids[area] = next(row[2] for row in manifest_rows
+                                                  if row[0] == f"artifacts/draft/{area}/guide.md")
+                    elif not legacy:
+                        expected_ids[area] = target["artifact_id"]
+                original = d._git_read
+                def fail_web(repo, args, **kwargs):
+                    if args[0] == "ls-tree" and "web/guide.md" in args:
+                        return subprocess.CompletedProcess(args, 128, b"", b"unreadable tree")
+                    return original(repo, args, **kwargs)
+                def rows():
+                    view = d.entrance_snapshot(self.root)
+                    return view, {Path(row["target"]).parent.name: row for row in view["deliverables"] + view["candidates"]
+                                  if row.get("target") and Path(row["target"]).is_relative_to(project)}
+                if (self.root / d.LIST_DIR).exists():
+                    shutil.rmtree(self.root / d.LIST_DIR)
+                with mock.patch.object(d, "_git_read", side_effect=fail_web):
+                    d.update(self.root, run["cycle_id"], git=True)
+                    view, partial = rows()
+                    self.assertEqual(view["coverage"], "partial")
+                    if legacy and not copies:
+                        self.assertEqual(partial, {})
+                    else:
+                        self.assertEqual(set(partial), {"mobile", "tablet"})
+                        for area in partial:
+                            self.assertEqual(partial[area]["id"], expected_ids[area])
+                            self.assertEqual(d.open_target(self.root, partial[area]["id"])["version"]["sha256"], sha(f"new {area}".encode()))
+                d.update(self.root, run["cycle_id"], git=True)
+                view, complete = rows()
+                if legacy and not copies:
+                    self.assertEqual(view["coverage"], "partial")
+                    self.assertEqual(complete, {})
+                    continue
+                # A legacy web target without an ID remains ambiguous even
+                # though the two unique copies have stable lookup IDs.
+                self.assertEqual(view["coverage"], "partial" if legacy else "complete")
+                self.assertEqual({area: partial[area]["id"] for area in partial},
+                                 {area: complete[area]["id"] for area in partial})
+                mobile_id = complete["mobile"]["id"]
+                blob_id = git("rev-parse", "HEAD:mobile/guide.md")
+                blob = project / ".git" / "objects" / blob_id[:2] / blob_id[2:]
+                saved = project.parent / (project.name + "-mobile-blob")
+                blob.rename(saved)
+                try:
+                    with mock.patch.object(d, "_git_read", side_effect=fail_web):
+                        d.update(self.root, run["cycle_id"], git=True)
+                        view, failed = rows()
+                        self.assertEqual(view["coverage"], "partial")
+                        self.assertEqual(failed["mobile"]["id"], mobile_id)
+                        self.assertIsNone(failed["mobile"]["version_short"])
+                        opened = d.open_target(self.root, mobile_id)
+                        self.assertEqual(opened["path"], str(project / "mobile/guide.md"))
+                        self.assertEqual(opened["version"], {"kind": "unknown"})
+                        self.assertEqual(failed["tablet"]["version_short"], sha(b"new tablet")[:12])
+                        self.assertEqual(d.open_target(self.root, failed["tablet"]["id"])["version"]["sha256"], sha(b"new tablet"))
+                finally:
+                    saved.rename(blob)
+                for rebuild in (False, True):
+                    if rebuild:
+                        shutil.rmtree(self.root / d.LIST_DIR)
+                    d.update(self.root, run["cycle_id"], git=True)
+                    view, recovered = rows()
+                    self.assertEqual(view["coverage"], "partial" if legacy else "complete")
+                    self.assertEqual({area: row["id"] for area, row in recovered.items()},
+                                     {area: row["id"] for area, row in complete.items()})
+                    self.assertEqual(d.open_target(self.root, mobile_id)["version"]["sha256"], sha(b"new mobile"))
+
+    def test_old_current_document_source_survives_bounded_history(self):
+        import artifact_entrance
+        import deliverables as d
+        self.activate()
+        project = Path(self._tmp.name) / "history-project"
+        project.mkdir()
+        outside = project.parent / "outside-history.md"
+        sha = lambda body: hashlib.sha256(body).hexdigest()
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+               "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+        git("init", "-q")
+        git("commit", "--allow-empty", "-qm", "initial")
+        initial = git("rev-parse", "HEAD")
+        with mock.patch.object(artifact_entrance, "request_refresh"):
+            for i in range(6):
+                # Completion events have second-resolution timestamps. Keep
+                # the intended chronology distinct from their ID tie-breaker.
+                if i:
+                    time.sleep(1.05)
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=f"history-{i}", cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                body = f"outside version {i}".encode()
+                outside.write_bytes(body)
+                targets = [{"path": str(outside), "version": {"sha256": sha(body)}}]
+                if i == 0:
+                    (project / "git-guide.md").write_bytes(b"git guide")
+                    git("add", "git-guide.md")
+                    git("commit", "-qm", "guide")
+                    targets.append({"path": "git-guide.md", "version": {"sha256": sha(b"git guide")}})
+                self.write_output(run, "draft/final/outside-history.md", body)
+                self.write_output(run, "draft/target.json", json.dumps(targets).encode())
+                self.close(route, route_file, commit=git("rev-parse", "HEAD"))
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                if i == 0:
+                    first_cycle = run["cycle_id"]
+                    first = next(fact for fact in d.cycle_results(self.root, record, git=True) if fact.get("path") == str(outside))
+                    first_id = first["artifact_id"]
+                d.update(self.root, run["cycle_id"], git=True)
+            def check(expected_coverage):
+                view = d.entrance_snapshot(self.root)
+                row = next(row for row in view["candidates"] if row["target"] == str(outside))
+                self.assertEqual(view["coverage"], expected_coverage)
+                self.assertEqual(row["version_short"], sha(b"outside version 0")[:12])
+                self.assertEqual(row["history_total"], 6)
+                self.assertEqual(row["pending"], 5)
+                self.assertEqual(d.open_target(self.root, first_id)["version"]["sha256"], sha(b"outside version 0"))
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), mock.patch.object(d, "foreground"):
+                    self.assertEqual(d.main(["--artifact-root", str(self.root), "show", first_id, "--json"]), 0)
+                shown = json.loads(output.getvalue())
+                self.assertEqual(shown["version"]["sha256"], sha(b"outside version 0"))
+                self.assertEqual(len(shown["pending"]), 5)
+                summary = next(item for item in d.lookup(self.root, first_id)["items"] if item["id"] == first_id)
+                self.assertEqual(len(summary["works"]), 5)
+                self.assertEqual(summary["current_source_key"], first["source_key"])
+            check("complete")
+            obj = project / ".git" / "objects" / initial[:2] / initial[2:]
+            saved = project.parent / "history-initial-object"
+            obj.rename(saved)
+            try:
+                d.update(self.root, first_cycle, git=True)
+                check("partial")
+                state = json.loads((self.root / d.LIST_DIR / "state.json").read_text())
+                self.assertIn(first["source_key"], state["failures"]["cycle:" + first_cycle]["document_verified_keys"])
+            finally:
+                saved.rename(obj)
+            for rebuild in (False, True):
+                if rebuild:
+                    shutil.rmtree(self.root / d.LIST_DIR)
+                d.update(self.root, first_cycle, git=True)
+                check("complete")
 
     def test_completed_document_ignores_stale_from_copy(self):
         import deliverables as d
