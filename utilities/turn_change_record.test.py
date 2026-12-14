@@ -2220,6 +2220,36 @@ class NativeWriteTest(Fixture):
         self.assertEqual(self.turn("codex", native, act), "recorded")  # before: unchanged
         self.assert_unknown_with(target)
 
+    def test_a_codex_search_for_the_patch_marker_is_not_a_write(self):
+        native = self.jsonl()
+
+        def act():
+            self.row(native, type="response_item", payload={
+                "type": "function_call", "name": "functions.exec_command", "call_id": "search",
+                "arguments": json.dumps({"cmd": "rg -nF '*** Begin Patch' utilities"}),
+            })
+            self.row(native, type="response_item", payload={
+                "type": "function_call_output", "call_id": "search", "output": "Process exited with code 0",
+            })
+
+        self.assertEqual(self.turn("codex", native, act), "unchanged")
+        self.assertEqual(self.items, [])
+
+    def test_a_codex_exec_ignores_a_block_without_a_file_header_next_to_a_patch(self):
+        native = self.jsonl()
+        target = self.outside / "cut-03.txt"
+        example = f"*** Begin Patch\n*** Move to: {self.outside / 'example.txt'}\n*** End Patch"
+
+        def act():
+            target.write_text("frame\n")
+            self.row(native, type="response_item", payload={
+                "type": "custom_tool_call", "name": "exec", "call_id": "e1",
+                "input": self.exec_patch(target) + "text(" + json.dumps(example) + ");",
+            })
+
+        self.assertEqual(self.turn("codex", native, act), "recorded")
+        self.assert_unknown_with(target)
+
     def test_a_path_computed_in_code_is_kept_without_a_path(self):
         native = self.jsonl()
 

@@ -1307,18 +1307,20 @@ def turn_anchor(harness, sid, hint=None, *, at=None):
 
 
 def _codex_patch(value) -> str:
-    """The ``*** Begin Patch`` text inside a Codex exec call's input, with JSON-string line
-    escapes undone when its file headers are not on lines of their own; "" when none."""
+    """Patch blocks with file headers inside a Codex exec call, decoding line escapes as needed."""
     text = value if isinstance(value, str) else json.dumps(value) if isinstance(value, (dict, list)) else ""
+    file_header = re.compile(r'^\*\*\* (?:Add|Update|Delete) File: ', re.MULTILINE)
     blocks, start = [], text.find('*** Begin Patch')
     while start >= 0:  # every patch the call applies, not only the first
         end = text.find('*** End Patch', start)
         end = len(text) if end < 0 else end + len('*** End Patch')
         patch = text[start:end]
-        if not re.search(r'^\*\*\* (?:Add|Update|Delete) File: ', patch, re.MULTILINE):
-            patch = patch.replace('\\n', '\n')
-        blocks.append(patch)
         start = text.find('*** Begin Patch', end)
+        if not file_header.search(patch):
+            patch = patch.replace('\\n', '\n')
+            if not file_header.search(patch):
+                continue
+        blocks.append(patch)
     return '\n'.join(blocks)
 
 

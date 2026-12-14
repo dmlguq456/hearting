@@ -950,9 +950,11 @@ the existing automatic direct route in its associated campaign (the hook's campa
 of the session's latest own route in that root; otherwise the unassigned container) and appends
 later changing turns. Files the turn's own native file-write tool calls named in the artifact root
 or outside the Git work tree count as a change of unknown size; shell writes are not read, apart from
-a Codex patch's own file headers. A work
-tree whose `git status -uall` outlasts its limit is snapshotted with `-unormal`, whole untracked
-folders leaving the count unknown. Open explicit workflows also retain bounded exact-session observations for
+a Codex patch's own file headers. A work tree whose `git status -uall` outlasts
+its limit is snapshotted with `-unormal`. When the start and end use different
+listings, a turn goes unrecorded if its only changes are to folders shown
+whole or to files inside them. A recorded change has an unknown file count
+when either listing shows folders whole. Open explicit workflows also retain bounded exact-session observations for
 Fleet and continuation, without closing or taking over their routes. The route-side
 `.held.md` has a 256 KiB total cap as well as its 64 KiB append cap; oldest
 history is trimmed first with a visible truncation marker. Git snapshots run
