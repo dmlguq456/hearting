@@ -55,6 +55,28 @@ class OverviewMarksTest(unittest.TestCase):
         self.assertNotIn("옛판", text)
 
 
+class DuplicateNumberTest(unittest.TestCase):
+    def test_rows_sharing_a_number_are_all_mismatched(self):
+        from tools.fleet.explorer.live import _flag_duplicate_tags
+
+        rows = [{"tag": "dup"}, {"tag": "dup"}, {"tag": "solo"}, {"tag": None}]
+        _flag_duplicate_tags(rows)
+        self.assertEqual([bool(r.get("number_mismatch")) for r in rows],
+                         [True, True, False, False])
+
+    def test_claimed_tag_disagreeing_with_shared_rule_is_mismatched(self):
+        from unittest import mock
+
+        from tools.fleet.explorer import live
+
+        session = dict(harness="claude", pid=100, cwd="/repo", title="T",
+                       liveness="idle", session_tag="zz9", session_id="sid-one")
+        with mock.patch.object(live, "_shared_tag", return_value="ab12"):
+            rows, _ = live._session_records({"sessions": [session]}, 1200.0, lambda _cwd: "repo")
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["number_mismatch"])
+
+
 class ReopenSelectionTest(unittest.TestCase):
     def session(self, **kw):
         base = {"tag": "aa", "harness": "claude", "sid": "sid-1", "pane": "w1:p1",

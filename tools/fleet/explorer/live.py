@@ -499,7 +499,26 @@ def _session_records(snapshot, now, resolver):
     for row in rows:
         row["received_inputs"] = _received_inputs(
             _get(by_key[row["tag"]]["session"], "_prompt_display"), tags)
+    _flag_duplicate_tags(rows)
     return rows, by_key
+
+
+def _flag_duplicate_tags(rows):
+    """Mark rows whose shown number is shared by another live row.
+
+    The dedup above drops a second claim on a collector tag, but the shown
+    number can still collide through the shared-tag rule or a restored
+    snapshot: every live row displaying a duplicated number is a mismatch,
+    on top of the claimed-vs-shared check made per row.
+    """
+    counts = {}
+    for row in rows:
+        tag = row.get("tag")
+        if tag:
+            counts[tag] = counts.get(tag, 0) + 1
+    for row in rows:
+        if counts.get(row.get("tag"), 0) > 1:
+            row["number_mismatch"] = True
 
 
 def reopen_selection(sessions):
