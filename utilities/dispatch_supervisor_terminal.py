@@ -95,6 +95,28 @@ _PERMISSION_AUTO_REJECT_RE = re.compile(
     r"permission requested:.*auto-rejecting", re.I
 )
 _TRUNCATION_TAIL_LINES = 25
+BLOCKED_KINDS = frozenset({"sandbox", "permission", "model", "tool"})
+# The kind a worker's blocker text names, in check order: a permission refusal
+# reads permission even when it also says "refused"; a sandbox/network cause
+# outranks the rest. English and Korean wordings both occur in worker texts.
+_BLOCKED_KIND_RES = (
+    ("sandbox", re.compile(r"sandbox|network|write[- ]root|read[- ]only|샌드박스|네트워크|쓰기 뿌리|쓰기 루트|읽기 전용", re.I)),
+    ("permission", re.compile(r"permission|approval|approve|denied|권한|승인", re.I)),
+    ("model", re.compile(r"model|provider|cyber|refus|제공자|모델|정책|거절", re.I)),
+    ("tool", re.compile(r"tool|command|exec|executable|binary|도구|명령|실행 파일", re.I)),
+)
+
+
+def _blocked_kind(text: object) -> str:
+    """The short kind a worker's own blocker text names, or "" when it names none.
+
+    The text itself is never stored — only this code rides the evidence next
+    to ``reconcile_reason``, so a later count can split BLOCKED by cause."""
+    haystack = str(text or "")
+    for kind, pattern in _BLOCKED_KIND_RES:
+        if pattern.search(haystack):
+            return kind
+    return ""
 
 
 def _terminal_field(value: object, limit: int = 240) -> str:
@@ -118,6 +140,11 @@ class SupervisorTerminal:
     commit_detail: str = ""
     commit_slot: str = ""
     provider_failure_kind: str = ""
+    # 12-14: the short kind the worker's own blocker text names (sandbox /
+    # permission / model / tool), recorded beside reconcile_reason so a later
+    # count can split BLOCKED by cause. Set only from that text; "" writes
+    # nothing (see `_blocked_kind`).
+    blocked_kind: str = ""
 
     def evidence(self) -> dict[str, str]:
         values = {
@@ -138,6 +165,8 @@ class SupervisorTerminal:
             values["terminal_commit_slot"] = _terminal_field(self.commit_slot)
         if kind := provider_failure_kind(self.provider_failure_kind):
             values["provider_failure_kind"] = kind
+        if self.blocked_kind in BLOCKED_KINDS:
+            values["blocked_kind"] = self.blocked_kind
         return values
 
 
@@ -217,6 +246,7 @@ def _handoff_terminal(text: object, *, event: str, process_exit: int) -> Supervi
         event,
         "worker-reported-blocked",
         str(process_exit),
+        blocked_kind=_blocked_kind(blocker),
     )
 
 
@@ -666,7 +696,8 @@ def classify_supervisor_error(
 def classify_parent_deploy_wait_blocked(reason: str) -> SupervisorTerminal:
     """The typed parent's wait ended without an execution judgment."""
     return SupervisorTerminal("dead-worker-blocked", "blocked",
-        "dispatch.supervisor.terminal", reason[:240].replace(",", ";"), "3")
+        "dispatch.supervisor.terminal", reason[:240].replace(",", ";"), "3",
+        blocked_kind=_blocked_kind(reason))
 
 
 def classify_supervisor_attention_terminal(runtime: str, reason: str) -> SupervisorTerminal:
@@ -733,9 +764,12 @@ def reconcile_supervisor_terminal(
         # Earlier readers construct SupervisorTerminal from the inner object.
         payload = asdict(terminal)
         payload.pop("provider_failure_kind")
+        payload.pop("blocked_kind")
         event = {"type": "dispatch.supervisor.terminal", "terminal": payload}
         if kind := evidence.get("provider_failure_kind"):
             event["provider_failure_kind"] = kind
+        if blocked_kind := evidence.get("blocked_kind"):
+            event["blocked_kind"] = blocked_kind
         emit(event)
     return reconcile_attempt_terminal(
         Path(jobs),
@@ -843,7 +877,9 @@ def supervisor_terminal_from_event(row: dict[str, Any]) -> SupervisorTerminal | 
     if not all(isinstance(field, str) for field in asdict(terminal).values()):
         return None
     kind = provider_failure_kind(row.get("provider_failure_kind", terminal.provider_failure_kind))
-    return replace(terminal, provider_failure_kind=kind)
+    blocked = row.get("blocked_kind", terminal.blocked_kind)
+    return replace(terminal, provider_failure_kind=kind,
+                   blocked_kind=blocked if blocked in BLOCKED_KINDS else "")
 
 
 def classify_supervisor_log(path: str | Path | None, harness: str) -> SupervisorTerminal:
