@@ -6067,7 +6067,7 @@ const GN = new Map(DATA.rows.map(r => [r.id, r]));
 const GADJ = buildGraphAdj(DATA.rows, (DATA.graph && DATA.graph.edges) || []);
 let gShowWeak = false;
 let gMaxDepth = 2;
-const GCX = 930, GCY = 930, GR1A = 350, GR1B = 465, GR2 = 660, GRW = 800;
+const GCX = 930, GCY = 930, GR1 = 460, GR2 = 650, GRW = 840;
 function gWeakShared(a, b, nodeMap) {
   const A = nodeMap.get(a), B = nodeMap.get(b);
   if (!A || !B) return false;
@@ -6090,44 +6090,40 @@ function graphReachable(centerId, adj) {
 }
 function graphLayout(centerId, nodeMap, adj) {
   const deg = id => (adj.get(id) ? adj.get(id).size : 0);
-  const centerAdj = adj.get(centerId) || new Map();
-  const ring1 = [...centerAdj.keys()].sort((a, b) => deg(b) - deg(a)).slice(0, 16);
+  const fit = r => Math.floor(Math.PI / Math.asin(Math.min(1, 178 / (2 * r))));
   const pos = new Map([[centerId, {x: GCX, y: GCY, ring: 0}]]);
-  ring1.forEach((id, i) => {
-    const a = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(ring1.length, 1);
-    const r = (i % 2 === 0) ? GR1A : GR1B;
-    pos.set(id, {x: GCX + r * Math.cos(a), y: GCY + r * Math.sin(a), ring: 1});
-  });
+  const place = (ids, r, ring) => {
+    const taken = ids.slice(0, Math.min(ids.length, fit(r)));
+    taken.forEach((id, i) => {
+      const a = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(taken.length, 1);
+      pos.set(id, {x: GCX + r * Math.cos(a), y: GCY + r * Math.sin(a), ring});
+    });
+    return taken.length;
+  };
+  const ring1 = [...(adj.get(centerId) || new Map()).keys()].sort((a, b) => deg(b) - deg(a));
+  place(ring1, GR1, 1);
   let budget = 30 - pos.size;
-  if (gMaxDepth >= 2) {
-    const ring2 = [];
-    for (const parent of ring1) {
-      const sibs = [...(adj.get(parent) || new Map()).keys()].filter(id => !pos.has(id) && id !== centerId);
-      sibs.forEach((id, i) => ring2.push({id, parent, sibIndex: i, sibCount: sibs.length}));
+  if (gMaxDepth >= 2 && budget > 0) {
+    const cand = [];
+    for (const parent of [...pos.keys()]) {
+      if (parent === centerId) continue;
+      const sibs = [...(adj.get(parent) || new Map()).keys()]
+        .filter(id => !pos.has(id) && id !== centerId)
+        .sort((a, b) => deg(b) - deg(a));
+      for (const id of sibs) if (!cand.includes(id)) cand.push(id);
     }
-    for (const r of ring2) {
-      if (budget <= 0) break;
-      if (pos.has(r.id)) continue;
-      const pa = Math.atan2(pos.get(r.parent).y - GCY, pos.get(r.parent).x - GCX);
-      let a;
-      if (r.sibCount >= 6) {
-        a = pa + (2 * Math.PI * r.sibIndex) / r.sibCount;
-      } else {
-        const spread = r.sibCount > 1 ? (r.sibIndex - (r.sibCount - 1) / 2) * 0.52 : 0;
-        a = pa + spread;
-      }
-      pos.set(r.id, {x: GCX + GR2 * Math.cos(a), y: GCY + GR2 * Math.sin(a), ring: 2});
-      budget--;
-    }
+    budget -= place(cand, GR2, 2);
   }
   if (gShowWeak && budget > 0) {
     const weakIds = [...nodeMap.keys()].filter(id => id !== centerId && !pos.has(id) && gWeakShared(centerId, id, nodeMap));
-    weakIds.slice(0, Math.min(budget, 16)).forEach((id, i) => {
-      const a = -Math.PI / 2 + (2 * Math.PI * (i + 0.5)) / Math.max(Math.min(weakIds.length, budget, 16), 1);
-      pos.set(id, {x: GCX + GRW * Math.cos(a), y: GCY + GRW * Math.sin(a), ring: 3});
-    });
+    place(weakIds.slice(0, budget), GRW, 3);
   }
   return pos;
+}
+function edgePoint(from, to, hw, hh) {
+  const dx = to.x - from.x, dy = to.y - from.y;
+  const t = Math.min(dx ? hw / Math.abs(dx) : Infinity, dy ? hh / Math.abs(dy) : Infinity);
+  return {x: to.x - dx * t, y: to.y - dy * t};
 }
 /* graph-block-end */
 const GNS = "http://www.w3.org/2000/svg";
@@ -6154,7 +6150,9 @@ function renderGraph(centerId, svg, noteEl) {
     if (drawn.has(key)) continue;
     drawn.add(key);
     const A = pos.get(e.a), B = pos.get(e.b);
-    const ln = gel("line", {x1: A.x, y1: A.y, x2: B.x, y2: B.y, class: e.t === "canon" ? "gedge-canon" : "gedge-link"});
+    const wa = e.a === centerId ? 240 : 170, ha = 64, wb = e.b === centerId ? 240 : 170, hb = 64;
+    const S = edgePoint(B, A, wa / 2, ha / 2), E = edgePoint(A, B, wb / 2, hb / 2);
+    const ln = gel("line", {x1: S.x, y1: S.y, x2: E.x, y2: E.y, class: e.t === "canon" ? "gedge-canon" : "gedge-link"});
     if (e.t === "canon") ln.setAttribute("marker-end", "url(#g-arrow-canon)");
     lines.appendChild(ln);
   }
@@ -6167,7 +6165,9 @@ function renderGraph(centerId, svg, noteEl) {
         if (GADJ.get(a) && GADJ.get(a).has(b)) continue;
         if (!gWeakShared(a, b, GN)) continue;
         const A = pos.get(a), B = pos.get(b);
-        lines.appendChild(gel("line", {x1: A.x, y1: A.y, x2: B.x, y2: B.y, class: "gedge-weak"}));
+        const wa = a === centerId ? 240 : 170, wb = b === centerId ? 240 : 170;
+        const S = edgePoint(B, A, wa / 2, 32), E = edgePoint(A, B, wb / 2, 32);
+        lines.appendChild(gel("line", {x1: S.x, y1: S.y, x2: E.x, y2: E.y, class: "gedge-weak"}));
       }
     }
   }
@@ -6179,7 +6179,7 @@ function renderGraph(centerId, svg, noteEl) {
     const title = gel("title", {});
     title.textContent = (n.headline || "") + "\\n" + n.type + " · " + n.tier + " · " + (n.status || "") + "\\n" + id;
     g.appendChild(title);
-    const w = id === centerId ? 260 : 240, h = id === centerId ? 64 : 64;
+    const w = id === centerId ? 240 : 170, h = id === centerId ? 64 : 64;
     g.appendChild(gel("rect", {x: p.x - w / 2, y: p.y - h / 2, width: w, height: h, rx: 10}));
     const t1 = gel("text", {x: p.x, y: p.y - 9, class: "kind"});
     t1.textContent = n.type + " · " + n.tier + (n.status && n.status !== "active" ? " · " + n.status : "");
@@ -6311,6 +6311,12 @@ def _browse_graph(all_rows):
                 add(sup, own, "canon")
             else:
                 missing["superseded_by"] += 1
+        if row.get("_action") == "merge" and row.get("_canonical"):
+            target = row["_canonical"]
+            if target in ids:
+                add(target, own, "canon")
+            elif target != own:
+                missing["canonical"] += 1
         for entry in row.get("links") or []:
             if isinstance(entry, str):
                 add(own, entry, "link")
@@ -6364,7 +6370,9 @@ def browse(out=None):
                     continue
                 grave_rows.append({**{c: entry.get(c) for c in _BROWSE_META_COLUMNS
                                      if c != "body"},
-                                   "source": "graveyard", "deleted_at": entry.get("_deleted_at")})
+                                   "source": "graveyard", "deleted_at": entry.get("_deleted_at"),
+                                   "_action": entry.get("_action"),
+                                   "_canonical": entry.get("_canonical")})
         except OSError:
             grave_rows = []
     payload = json.dumps({"rows": [*rows, *grave_rows], "graph": _browse_graph([*rows, *grave_rows])},

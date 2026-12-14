@@ -155,8 +155,37 @@ class BrowseGraphTest(unittest.TestCase):
         rows += [row(f"g-many-{i:02d}", "working", "project", "task", "superseded",
                      f"Many child {i}", f"SECRET-M{i}",
                      canonical_id="g-root", superseded_by="g-root") for i in range(35)]
+        rows.append(row("g-survivor", "durable", "project", "decision", "active",
+                        "Merge survivor", "SECRET-SURVIVOR"))
+        rows.append(row("g2-root", "durable", "project", "decision", "active",
+                        "Ring2 root", "SECRET-G2ROOT"))
+        for i in range(12):
+            links = '["g2-c00","g2-c01"]' if i == 0 else ('["g2-c02","g2-c03"]' if i == 1 else "[]")
+            rows.append(row(f"g2-p{i:02d}", "working", "project", "task", "superseded",
+                            f"Parent {i}", f"SECRET-P{i}",
+                            canonical_id="g2-root", superseded_by="g2-root", links=links))
+        for i in range(4):
+            rows.append(row(f"g2-c{i:02d}", "durable", "project", "note", "active",
+                            f"Child {i}", f"SECRET-G2C{i}"))
         con.executemany(f"INSERT INTO records VALUES({','.join('?' * 25)})", rows)
         con.commit(); con.close()
+        def grave(rid, headline, canonical_id, survivor):
+            return {"id": rid, "tier": "working", "scope": "project", "type": "task",
+                    "status": "active", "delivery_state": "ordinary",
+                    "cwd_origin": "git:example/repo", "headline": headline,
+                    "body": "SECRET-MERGED-" + rid, "created": "2026-01-01",
+                    "updated": "2026-01-02", "strength": 1, "last_accessed": None,
+                    "expires": None, "source": "fixture", "canonical_id": canonical_id,
+                    "superseded_by": None, "injection_flag": 0, "capsule_version": 1,
+                    "tags": [], "links": [], "entities": [], "topics": [],
+                    "artifact_refs": [], "aliases": [],
+                    "_deleted_at": "2026-02-01", "_action": "merge", "_canonical": survivor}
+        (self.store / "deleted-records.jsonl").write_text(
+            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in [
+                grave("g-merged-old", "Merged old record", "g-merged-old", "g-survivor"),
+                grave("g-merged-dup", "Merged dup record", "g-survivor", "g-survivor"),
+                grave("g-merged-gone", "Merged gone record", "g-merged-gone", "g-no-such"),
+            ]), encoding="utf-8")
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("MEM_", "AGENT_", "CODEX_", "OPENCODE_", "FLEET_"))}
         self.env.pop("PYTHONPYCACHEPREFIX", None)
@@ -185,7 +214,10 @@ class BrowseGraphTest(unittest.TestCase):
         self.assertIn(("g-b", "g-a", "link"), edges)
         self.assertNotIn(("g-b", "g-b", "link"), edges)
         self.assertNotIn(("g-b", "g-missing", "link"), edges)
-        self.assertEqual(data["graph"]["missing"], {"canonical": 1, "superseded_by": 0})
+        self.assertEqual(data["graph"]["missing"], {"canonical": 2, "superseded_by": 0})
+        # real merge: graveyard _action=merge + _canonical becomes a canon edge
+        self.assertEqual(sum(1 for e in edges if e == ("g-survivor", "g-merged-old", "canon")), 1)
+        self.assertEqual(sum(1 for e in edges if e == ("g-survivor", "g-merged-dup", "canon")), 1)
         for secret in ("SECRET-ROOT", "SECRET-C1", "SECRET-A", "SECRET-B", "SECRET-M0"):
             self.assertNotIn(secret, page)
         # special characters in a headline cannot break out of the data script
@@ -214,7 +246,7 @@ const fs = require("fs");
 const page = fs.readFileSync(process.argv[2], "utf8");
 const DATA = JSON.parse(page.match(/id="data">(.*?)<\/script>/s)[1].replaceAll("<\\/", "</"));
 """ + block + """
-const vb = page.match(/viewBox: "0 0 (\d+) (\d+)"/);
+const vb = page.match(/gel\("svg", \{viewBox: "0 0 (\d+) (\d+)"/);
 const W = +vb[1], H = +vb[2];
 const bw = page.match(/const w = id === centerId \? (\d+) : (\d+), h = id === centerId \? (\d+) : (\d+)/).slice(1).map(Number);
 function check(center) {
@@ -239,6 +271,16 @@ gShowWeak = true; out.orphanWeak = check("g-orphan"); gShowWeak = false;
 gMaxDepth = 1; out.rootDepth1 = check("g-root"); gMaxDepth = 2;
 out.cycleA = check("g-a");
 out.reachableRoot = graphReachable("g-root", GADJ);
+out.g2root = check("g2-root");
+gShowWeak = true; out.rootWeak = check("g-root"); gShowWeak = false;
+let worstOv = 0, worstClip = 0, worstId = null;
+for (const id of GN.keys()) {
+  const r = check(id);
+  if (r.ov > worstOv || r.clip > worstClip) { worstOv = r.ov; worstClip = r.clip; worstId = id; }
+}
+out.worst = {id: worstId, ov: worstOv, clip: worstClip};
+const ep = edgePoint({x: 0, y: 0}, {x: 300, y: 80}, 120, 32);
+out.edgePoint = {x: ep.x, y: ep.y};
 console.log(JSON.stringify(out));
 """
         script = self.root / "harness.js"
@@ -258,6 +300,13 @@ console.log(JSON.stringify(out));
         self.assertTrue(all(r <= 1 for r in out["rootDepth1"]["rings"]))
         self.assertIn("g-b", out["cycleA"]["ids"])
         self.assertEqual((out["cycleA"]["ov"], out["cycleA"]["clip"]), (0, 0))
+        self.assertEqual((out["worst"]["ov"], out["worst"]["clip"]), (0, 0), out["worst"])
+        self.assertEqual((out["g2root"]["ov"], out["g2root"]["clip"]), (0, 0))
+        self.assertLessEqual(out["g2root"]["shown"], 30)
+        self.assertIn("g2-c00", out["g2root"]["ids"])
+        self.assertEqual((out["rootWeak"]["ov"], out["rootWeak"]["clip"]), (0, 0))
+        ep = out["edgePoint"]
+        self.assertTrue(abs(abs(ep["x"] - 300) - 120) < 0.01 or abs(abs(ep["y"] - 80) - 32) < 0.01, ep)
 
     @unittest.skipUnless(shutil.which("node"), "node syntax-checks the generated page script")
     def test_generated_page_script_is_valid_javascript(self):
