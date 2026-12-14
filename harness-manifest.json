@@ -42,7 +42,7 @@
     "init",
     "update"
    ],
-   "summary": "Create or update a cross-project user-preference profile from coding, writing, and analysis patterns.",
+   "summary": "Create or update cross-project durable user preferences from coding, writing, and analysis patterns.",
    "invocation": {
     "class": "entry-router",
     "use_when": "Use when durable cross-project user preferences must be inferred from coding, writing, or analysis evidence and stored as a profile. Owns profile; default preset.",
