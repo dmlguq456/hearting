@@ -394,6 +394,33 @@ class ProjectMemoryReadTest(_TmpStoreCase):
             work, _paths = session_work.observe("/home/demo/repo")
         self.assertEqual(sorted(row["id"] for row in work), sorted("work-%02d" % i for i in range(40)))
 
+    def test_kept_rules_with_a_backlog_tag_are_not_open_work(self):
+        """A lesson, preference, convention or contract is kept, not done: a ``backlog`` tag
+        names its topic. A ``backlog`` record and a ``[백로그]`` headline stay open."""
+        origin = "git:github.com/team/repo"
+        kept = ("lesson", "교훈", "preference", "convention", "컨벤션", "contract")
+        rows = [{"id": "kept-%d" % i, "cwd_origin": origin, "type": kind,
+                 "headline": "rule %d" % i, "updated": "2026-11-09", "tags": '["backlog"]'}
+                for i, kind in enumerate(kept)]
+        rows += [
+            {"id": "lesson-marked", "cwd_origin": origin, "type": "lesson",
+             "headline": "[백로그] a marked lesson", "updated": "2026-11-09"},
+            {"id": "typed", "cwd_origin": origin, "type": "backlog", "headline": "typed backlog",
+             "updated": "2026-11-09", "tags": '["backlog"]'},
+            {"id": "marked", "cwd_origin": origin, "type": "project",
+             "headline": "[백로그] marked project note", "updated": "2026-11-09"},
+        ]
+        self._make_db(rows)
+        for row in rows[:len(kept)]:
+            self.assertIsNone(memcol.open_stage({**row, "tags": ["backlog"]}), row["type"])
+        open_items = memcol._read_project_memory("2026-11-10")["by_repo"]["repo"]["open"]
+        self.assertEqual(sorted(item["id"] for item in open_items),
+                         ["lesson-marked", "marked", "typed"])
+        from fleet import session_work
+        with mock.patch.object(session_work, "project_of", return_value="repo"):
+            work, _paths = session_work.observe("/home/demo/repo")
+        self.assertEqual(sorted(row["id"] for row in work), ["lesson-marked", "marked", "typed"])
+
     def test_open_work_behind_many_finished_records_is_not_hidden(self):
         origin = "git:github.com/team/repo"
         rows = [{"id": "done-%03d" % i, "cwd_origin": origin, "type": "completion",
