@@ -308,11 +308,17 @@ class RealShapesTest(unittest.TestCase):
             self.assertEqual("".join(lines).count("?"), 1, (width, lines))
             self.assertRegex(lines[-1], r"^│ opencode \? +⚙   ▾ │$", width)
 
-    def test_a_backend_that_names_no_kinds_reads_as_v4_80_0_too(self):
+    def test_a_backend_that_names_no_kinds_sheds_from_the_end(self):
+        # 12-14 (the person's approved design): window kinds come only from the producer, never a label
+        # guess, so a backend that names no kinds sheds its windows from the end. Where nothing must go
+        # it reads as v4.80.0 drew it; at 36 OpenCode's last window (`mo`) goes, not v4.80.0's guessed 5h.
         widths = sorted(BEFORE)
         for width, drawn in zip(widths, paint([{"model": usage(REAL, kinds=False), "width": w} for w in widths])):
             lines = section(drawn)[1]
-            self.assertEqual(lines, BEFORE[width], width)
+            expected = list(BEFORE[width])
+            if width == 36:
+                expected[-1] = "│ opencode 5h 0% │ 7d 0%     ⚙   ▾ │"
+            self.assertEqual(lines, expected, width)
 
 if __name__ == "__main__":
     unittest.main()

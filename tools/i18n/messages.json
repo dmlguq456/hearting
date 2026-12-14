@@ -4670,6 +4670,18 @@
    "en": "You can now {command} or close it.",
    "ko": "이제 {command} 하거나 닫아도 됩니다."
   },
+  "tidy.stage_compacted": {
+   "en": "Compaction confirmed — waiting to send the continue",
+   "ko": "압축 확인됨 — 이어서해 전송 대기"
+  },
+  "tidy.stage_compacting": {
+   "en": "/compact typed — confirming compaction",
+   "ko": "/compact 입력됨 — 압축 확인 중"
+  },
+  "tidy.stage_reserved": {
+   "en": "Card saved — /compact booked, will type when the input box is empty",
+   "ko": "카드 저장됨 — /compact 예약, 입력창 비면 입력"
+  },
   "tidy.undo.already": {
    "en": "already undone",
    "ko": "이미 되돌렸습니다"

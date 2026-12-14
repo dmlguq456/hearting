@@ -363,6 +363,7 @@ assert(lines(fl)[0].includes('⚠ [정리] 압축 실패'),lines(fl)[0]);
 
         def project(notice, level, upgrade=''):
             with mock.patch.object(session_tidy, 'waiting_notice_display', return_value=(notice, [], level)), \
+                    mock.patch.object(session_tidy, 'stage_notice_display', return_value=('', [])), \
                     mock.patch.object(human_wait_state, 'cached_view', return_value=view), \
                     mock.patch.object(human_wait_state, 'cached_statusline', return_value=((0, 0), '')):
                 return shell.panel_projection('claude', sid, columns=50, rows=46, upgrade_note=upgrade)['panel']
@@ -374,6 +375,32 @@ assert(lines(fl)[0].includes('⚠ [정리] 압축 실패'),lines(fl)[0]);
         for note in ('pending', 'scrollback'):
             panel = project('', '', note)
             self.assertEqual((panel['tidy_quiet'], panel['tidy_notice']), (True, ui_text('session_shell.upgrade_' + note)))
+
+    def test_the_projection_carries_the_tidy_stage(self):
+        # 12-14: while no result waits, the same one line carries the tidy stage
+        # (quietly, unwrapped); a finished result still wins over the stage.
+        import session_shell as shell
+        import session_tidy
+        import human_wait_state
+        sid = '00000000-0000-4000-8000-000000001116'
+        view = {'route_panels': {}, 'items': [], 'by_session': {}}
+        done = '[정리] 묶음 b-1: 추가 2 · 갱신 0 — 되돌리기: mem tidy-undo b-1'
+        stages = ('카드 저장됨 — /compact 예약, 입력창 비면 입력',
+                  '/compact 입력됨 — 압축 확인 중',
+                  '압축 확인됨 — 이어서해 전송 대기')
+
+        def project(notice, level, stage):
+            with mock.patch.object(session_tidy, 'waiting_notice_display', return_value=(notice, [], level)), \
+                    mock.patch.object(session_tidy, 'stage_notice_display', return_value=(stage, [])), \
+                    mock.patch.object(human_wait_state, 'cached_view', return_value=view), \
+                    mock.patch.object(human_wait_state, 'cached_statusline', return_value=((0, 0), '')):
+                return shell.panel_projection('claude', sid, columns=50, rows=46)['panel']
+
+        for stage in stages:
+            panel = project('', '', stage)
+            self.assertEqual((panel['tidy_quiet'], panel['tidy_notice']), (True, stage))
+        panel = project(done, 'done', stages[1])
+        self.assertEqual(panel['tidy_notice'], shell.quiet_notice_line(done))
 
     # 6 ---------------------------------------------------------------------------------------------------------
     def test_a_thin_rule_parts_the_bottom_sections_from_the_last_row(self):

@@ -3963,6 +3963,18 @@ class SessionRouteDisplayCacheTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"session_tidy": None}):
             self.assertEqual(state.statusline_tidy_notice("opencode", "ses_a"), "")
 
+    def test_statusline_tidy_stage_stands_when_no_result_waits(self):
+        # 12-14: the status line carries the in-progress tidy stage in the same
+        # place; a finished result line still wins over the stage.
+        import session_tidy
+        stage = "압축 확인됨 — 이어서해 전송 대기"
+        with mock.patch.object(session_tidy, "waiting_notice_display", return_value=("", [])), \
+                mock.patch.object(session_tidy, "stage_notice_display", return_value=(stage, [])):
+            self.assertEqual(state.statusline_tidy_notice("opencode", "ses_a"), stage)
+        with mock.patch.object(session_tidy, "waiting_notice_display", return_value=("정리 결과 문구", [])), \
+                mock.patch.object(session_tidy, "stage_notice_display", return_value=(stage, [])):
+            self.assertEqual(state.statusline_tidy_notice("opencode", "ses_a"), "정리 결과 문구")
+
     def test_returned_route_display_reuses_the_idle_single_flight_without_repeated_wakes(self):
         # #1369's idle wake and the route consumer share one real flock/demand.
         root = state.state_root()
