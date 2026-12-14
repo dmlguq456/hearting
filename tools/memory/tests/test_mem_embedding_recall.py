@@ -230,9 +230,17 @@ class EmbeddingRecallTest(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Length", "100000000")
                 self.end_headers()
-                self.wfile.write(b"x" * 1024)
-                self.wfile.flush()
-                time.sleep(30)
+                # A slow drip that never pauses long: every single read
+                # returns, so only a whole-download deadline can stop it
+                # (256 KiB at this rate takes over 50 seconds).
+                stop = time.monotonic() + 120
+                try:
+                    while time.monotonic() < stop:
+                        self.wfile.write(b"x" * 1024)
+                        self.wfile.flush()
+                        time.sleep(0.2)
+                except OSError:
+                    pass
 
             def log_message(self, *_args):
                 pass

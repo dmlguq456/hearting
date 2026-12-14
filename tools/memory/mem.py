@@ -2413,14 +2413,24 @@ def _embedding_file_sha256(path):
     return digest.hexdigest()
 
 
+# One file per child process: the parent's deadline must also cover name
+# resolution and a server that keeps the connection alive with a slow drip,
+# and neither a socket timeout nor a buffered read can promise that.
+_EMBEDDING_FETCH_CHILD = (
+    "import shutil, sys, urllib.request\n"
+    "with urllib.request.urlopen(sys.argv[1], timeout=float(sys.argv[3])) as r, "
+    "open(sys.argv[2], 'wb') as f:\n"
+    "    shutil.copyfileobj(r, f, 1024 * 256)\n")
+
+
 def _embedding_download_model():
     """Fetch the pinned quantized model and tokenizer; raise on any failure.
 
-    The whole download (both files) shares one deadline: a slow-drip server
-    cannot stall recall past it, and the partial file is discarded. Each
-    completed file's sha256 must match the pinned value or the download is
-    abandoned (the caller then stays FTS-only)."""
-    import urllib.request
+    The whole download (both files) shares one deadline. Each file is fetched
+    by a child process that is killed when the deadline passes, so a slow-drip
+    server or a stalled lookup cannot hold recall past it, and the partial file
+    is discarded. Each completed file's sha256 must match the pinned value or
+    the download is abandoned (the caller then stays FTS-only)."""
     target = _embedding_model_dir()
     target.mkdir(parents=True, exist_ok=True)
     base = os.environ.get("MEM_EMBEDDING_MODEL_BASE") or _EMBEDDING_MODEL_BASE
@@ -2434,15 +2444,12 @@ def _embedding_download_model():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("embedding model download deadline")
-            with urllib.request.urlopen(base + remote_path, timeout=remaining) as response, \
-                    open(tmp, "wb") as stream:
-                while True:
-                    chunk = response.read(1024 * 256)
-                    if not chunk:
-                        break
-                    stream.write(chunk)
-                    if time.monotonic() > deadline:
-                        raise TimeoutError("embedding model download deadline")
+            # subprocess.run kills the child when the timeout expires.
+            subprocess.run(
+                [sys.executable, "-I", "-c", _EMBEDDING_FETCH_CHILD,
+                 base + remote_path, str(tmp), "%.3f" % remaining],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=remaining, check=True)
             if _embedding_file_sha256(tmp) != want_sha:
                 raise ValueError("embedding model sha256 mismatch")
             os.replace(tmp, dest)
