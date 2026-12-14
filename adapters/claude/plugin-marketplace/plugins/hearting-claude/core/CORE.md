@@ -400,7 +400,7 @@ fallbacks continue to apply.
 | `analysis/` | analysis reports that are not a whole-project analysis, such as diagnoses and measurements | `C-DUR` |
 | `apply-log/` | the report of applying a draft cheatsheet to the real source and verifying it (`autopilot-apply`) | `C-DUR` |
 | `release-config/` | release configuration and ship checklist (`autopilot-ship`); a root-level `release-config/` stays wrong-base residue | `C-DUR` |
-| `user_profile/` | the evidence and report behind a cross-project user-preference profile (`analyze-user`) | `C-DUR` |
+| `user_profile/` | the evidence and report behind cross-project durable user preferences (`analyze-user`) | `C-DUR` |
 | `reviews/` | audit and review reports (`audit`, stage reviews); a root-level `reviews/` stays support material | `C-DUR` |
 
 **Cycle display titles.** Checkpoints publish human-readable display titles for
