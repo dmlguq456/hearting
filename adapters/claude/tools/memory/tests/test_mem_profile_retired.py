@@ -1,0 +1,1 @@
+../../../../../tools/memory/tests/test_mem_profile_retired.py

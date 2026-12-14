@@ -271,8 +271,8 @@ echo "$inject_out_t7b" | grep -q "working record(s) near expiry" \
 
 rm -rf "$STORE_T7"
 
-# ── T8: regression — existing working/durable/profile blocks still emitted (QA ③) ──────────────
-echo "== T8: regression — working/durable/profile blocks present =="
+# ── T8: regression — working/durable blocks emitted, retired profile section absent (QA ③) ──
+echo "== T8: regression — working/durable blocks present, no profile section =="
 
 STORE_T8="$(mktemp -d)"; export MEM_STORE="$STORE_T8"
 # Seed one working, one durable (project), one profile record
@@ -292,9 +292,11 @@ echo "$inject_out_t8" | grep -q "Durable memory.*this project" \
   && ok "T8: durable block header present" \
   || bad "T8: durable block header missing"
 
-echo "$inject_out_t8" | grep -q "Durable memory.*user profile" \
-  && ok "T8: profile block header present" \
-  || bad "T8: profile block header missing (output: $(echo "$inject_out_t8" | head -20))"
+if echo "$inject_out_t8" | grep -q "Durable memory.*user profile"; then
+  bad "T8: retired profile section still emitted"
+else
+  ok "T8: profile section absent (retired)"
+fi
 
 rm -rf "$STORE_T8"
 

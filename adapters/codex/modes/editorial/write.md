@@ -76,15 +76,14 @@ Always carried with the worker text. Every line in this section is a must.
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 - Read the outline and the evidence before writing; keep the outline's order and headings.
-- Per `roles/units/_shared/profile-preload.md`, read `02_paper_writing_style` (tone, argument,
-  citation), `05_domain_expertise` (terms, abbreviations), `04_analysis_methodology` (how
-  results and analysis paragraphs are built), `01_paper_figure_style` for captions and
-  `03_presentation_strategy` for slides. The outline, Style Guide, form and apply-list
-  wording prevail.
+- Relevant preferences (writing style, domain terms, analysis structure,
+  figure and presentation conventions) are delivered read-only by
+  `mem bootstrap-context` with this task. The outline, Style Guide, form and
+  apply-list wording prevail.
 - Write in the audience's language (`roles/units/editorial/_voice.md`, "Audience language").
 - This unit drafts and applies. Sentence-level polish of a finished text is
   `editorial/polish`, judging it is `editorial/review`, and assembling verified results into

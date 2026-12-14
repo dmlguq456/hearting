@@ -31,7 +31,7 @@ Reject a paste-ready mutation when any of these signals appears:
 - It inserts experimental values verbatim into an opening or framing paragraph.
 - It adds a separate `\paragraph{...}` without a bridge to the surrounding text.
 
-Provenance (the 2026-05-19 camera-ready incident and the user's verbatim constraint) is held by the memory refs in the `mem profile 02_paper_writing_style` header (`[[feedback-paper-body-rewrite-pattern]]`); the rule above is the distilled operational form.
+Provenance (the 2026-05-19 camera-ready incident and the user's verbatim constraint) is held by the memory refs in the delivered writing-style preference (`[[feedback-paper-body-rewrite-pattern]]`); the rule above is the distilled operational form.
 
 ## Paste-ready cheatsheet contract
 

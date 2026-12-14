@@ -2,15 +2,15 @@
 
 ### `<aspect>` — required
 
-| Aspect | Profile record | Source supplied by `--source <path>`; never hardcode |
+| Aspect | Preference topics written | Source supplied by `--source <path>`; never hardcode |
 |---|---|---|
-| `figure` | `mem profile 01_paper_figure_style` | Paper PDFs, figure collections, or PPTX figure sources converted to PNG |
-| `writing` | `mem profile 02_paper_writing_style` | Paper PDFs, DOCX, LaTeX `main.tex`, and reports; convert DOCX, HWPX, and HWP automatically |
-| `presentation` | `mem profile 03_presentation_strategy` | PPTX sources converted to PDF and PNG for layout fidelity |
-| `analysis` | `mem profile 04_analysis_methodology` | Analysis scripts plus paper Method and Experiment sections |
-| `domain` | `mem profile 05_domain_expertise` | Papers and an optional user GitHub URL |
-| `coding_convention` | `mem profile 07_coding_convention` | Code repositories with `model/`, `train*.py`, `config*.yaml`, and `*.ipynb` patterns |
-| `all` | All six records: 01, 02, 03, 04, 05, and 07 | One or more comma-separated source roots; classify recursively by material type |
+| `figure` | `unit:material/figure-gen`, `field:docs` | Paper PDFs, figure collections, or PPTX figure sources converted to PNG |
+| `writing` | `unit:editorial/write`, `field:docs` | Paper PDFs, DOCX, LaTeX `main.tex`, and reports; convert DOCX, HWPX, and HWP automatically |
+| `presentation` | `unit:design/maker`, `field:docs` | PPTX sources converted to PDF and PNG for layout fidelity |
+| `analysis` | `unit:material/data-script`, `unit:analysis/analyze`, `field:lab` | Analysis scripts plus paper Method and Experiment sections |
+| `domain` | `field:docs`, `field:lab` | Papers and an optional user GitHub URL |
+| `coding_convention` | implementation and planning units (cross-project fallback) | Code repositories with `model/`, `train*.py`, `config*.yaml`, and `*.ipynb` patterns |
+| `all` | All six domains above | One or more comma-separated source roots; classify recursively by material type |
 
 The source root is always user-supplied. Without `--source`, discover zero materials and print one line requesting a reference-material directory, matching analyze-project document-mode behavior.
 
@@ -20,8 +20,8 @@ Add source directories beyond the primary source. Accept comma-separated paths.
 
 ### `--mode init|update` — optional, default `update`
 
-- `init`: snapshot the existing record body under `_internal/versions/`, then replace the DB record body. Do not replace a profile file.
-- `update`: read the current body through `mem profile <stem>`, merge new evidence, and explicitly label additions, replacements, and removals.
+- `init`: snapshot the preferences the aspect previously wrote (found by topic recall) under `_internal/versions/`, then supersede them with the new verified set. Do not write profile records.
+- `update`: read the current preferences for the aspect's topics (`mem recall` / `mem topics`), merge new evidence, and explicitly label additions, replacements, and removals.
 
 ### QA intensity
 

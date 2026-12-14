@@ -80,11 +80,11 @@ import sync_v2
 # attribute of `mem` (callers, older releases and tests use them).
 from mem_base import (  # noqa: F401
     _APID_CAPACITY_REASONS, _apid_set, _APID_SLOTS, _APID_TARGET_SLOTS, _append_inject_line,
-    _append_manual_memo, _assistant_text, _candidate_body_enabled, _candidate_body_text,
+    _assistant_text, _candidate_body_enabled, _candidate_body_text,
     _embedding_enabled,
     _candidate_dedup_enabled, _candidate_defer_requested, _canonical_record_state,
     _cjk_bigrams, _cjk_query_expr, _CJK_RUN_RE, _cjk_shadow_text, _content_text,
-    _decode_enc_cwd, _default_headline, _derive_aspect, _doctor_check,
+    _decode_enc_cwd, _default_headline, _doctor_check,
     _emit_reattribute_result, _ENTITY_PATTERNS, _env_int, _event_cwd, _exchange_clean_reason,
     _exchange_main_session, _exchange_mode, _exchange_num, _exchange_read_due,
     _exchange_read_interval, _exchange_repair_intents, _exchange_try_flock, _exchange_window,
@@ -95,7 +95,7 @@ from mem_base import (  # noqa: F401
     _migrate_v6_apply, _migrate_v8, _migrate_v9, _norm_remote, _normalize_capsule_list,
     _normalize_explicit_entity_candidate, _normalize_headline, _opencode_first_str,
     _opencode_items, _opencode_role, _opencode_text, _opencode_tool_name, _pending_backfill,
-    _PROBE_PROGRESS_STEPS, _profile_store_state, _recall_receipt_key, _recall_turn_digest,
+    _PROBE_PROGRESS_STEPS, _recall_receipt_key, _recall_turn_digest,
     _record_state, _render_candidate_block, _render_candidate_context,
     _repository_auto_rekey_suppressed, _repository_frontier_heads,
     _repository_operation_is_ancestor, _repository_prior_state,
@@ -125,7 +125,7 @@ from mem_base import (  # noqa: F401
     EXCHANGE_WINDOW_SECONDS, find_by_source, FM_ORDER, INJECT_DEFAULT_CLEANUP_LINES,
     INJECT_DEFAULT_MAX_BULLETS, INJECT_DEFAULT_MAX_CHARS, INJECT_DEFAULT_MAX_DURABLE,
     INJECT_DEFAULT_MAX_WORKING, INJECT_DEFAULT_SNIPPET_CHARS, INJECTION_PAT, iter_md_files,
-    MANUAL_MEMO_HEADING, norm_body, parse_record, quality_ok, RECALL_RECEIPT_MAX_AGE_SECONDS,
+    norm_body, parse_record, quality_ok, RECALL_RECEIPT_MAX_AGE_SECONDS,
     RECALL_RECEIPT_SCHEMA, RECORD_COLS, RECORD_STATUSES, sanitize, SCHEMA_VERSION, SCOPES,
     SECRET_PAT, serialize_record, slugify, SOURCE_HISTORY_LOCK_WAIT_SECONDS,
     SOURCE_HISTORY_MAX_BYTES, SYNC_SETTINGS_KEYS, TIERS, today, UnsupportedSchemaError,
@@ -182,7 +182,6 @@ DUMP = STORE / "dump.jsonl"
 PROJECTS = Path(os.environ.get("MEM_PROJECTS", HOME / ".claude" / "projects"))
 CODEX_SESSIONS = Path(os.environ.get("CODEX_SESSIONS", HOME / ".codex" / "sessions"))
 OPENCODE_EXPORT_FILE = os.environ.get("OPENCODE_EXPORT_FILE")
-USER_PROFILE = Path(os.environ.get("MEM_PROFILE", AGENT_HOME / "user_profile"))
 RECALL_EVENTS = Path(os.environ.get(
     "MEM_RECALL_EVENTS",
     Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state"))
@@ -2408,6 +2407,9 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     f"AND {settled_preference_sql(con, 'r.id')} "
                     "AND (r.injection_flag=0 OR r.injection_flag IS NULL) "
                     "AND (r.scope='global' OR r.cwd_origin=?) "
+                    # Retired profile records stay archived for an explicit show,
+                    # but are never offered as automatic candidates.
+                    "AND r.type<>'profile' "
                     f"AND {_unexpired_sql('r')} "
                     "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC "
                     "LIMIT ?",
@@ -4206,252 +4208,13 @@ def import_dump(path, recovery=False):
     return n
 
 
-def export_profile(apply=False):
-    """Export profile records to Markdown, dry-run by default.
-
-    Actual writes require both ``apply=True`` and an explicit MEM_PROFILE path.
-    """
-    con = get_con()
-    try:
-        records = list(db_iter_records(con, "type='profile'"))
-    finally:
-        con.close()
-
-    written, skipped = 0, 0
-    for meta, body in records:
-        aspect = _derive_aspect(meta, body)
-        if aspect is None:
-            print(f"[skip] aspect unknown: {meta['id']}")
-            skipped += 1
-            continue
-        dest = USER_PROFILE / f"{aspect}.md"
-        first_line = body.splitlines()[0][:80] if body.splitlines() else ""
-        if not apply:
-            print(f"[dry-run] → {dest}  ({first_line})")
-        else:
-            # Protect the live runtime profile unless MEM_PROFILE is explicit.
-            if "MEM_PROFILE" not in os.environ:
-                print("[abort] profile export --apply requires an explicit MEM_PROFILE path")
-                return
-            USER_PROFILE.mkdir(parents=True, exist_ok=True)
-            dest.write_text(body, encoding="utf-8")
-            print(f"[profile] → {dest}")
-            written += 1
-    if not apply:
-        print(f"[dry-run] would write {len(records)-skipped}; skipped {skipped}")
-    else:
-        print(f"[profile] wrote {written}; skipped {skipped}")
-
-
-def _profile_rows(sql):
-    """Rows of one read-only ``sql`` on a current store, else through ``get_con()``.
-
-    Units have workers read profiles at work start. A Codex worker sees the store
-    and ~/.local/state read-only, where ``get_con()`` fails on its identity chmod
-    and its read-write open; a current store needs neither to be read. With no
-    ``-wal`` file every commit is in the main file, so an unwritable directory
-    (no ``-shm`` can be made) is read as immutable, and the read counts only if
-    the file and its missing ``-wal`` are unchanged afterwards (a host writer may
-    start meanwhile); otherwise the whole choice is made once more.
-    """
-    for _attempt in range(2):
-        if not DB.is_file():
-            break
-        db = DB.resolve()
-        try:
-            before = _profile_store_state(db)
-        except OSError:
-            break
-        queries = ["?mode=ro"] + (["?mode=ro&immutable=1"] if before else [])
-        retry = outdated = False
-        for query in queries:
-            con = None
-            try:
-                con = sqlite3.connect(db.as_uri() + query, uri=True, timeout=1)
-                outdated = con.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION
-                if not outdated:
-                    con.execute("PRAGMA query_only=ON")
-                    rows = con.execute(sql).fetchall()
-            except sqlite3.Error:
-                if query.endswith("immutable=1"):
-                    retry = True  # the file changed under the immutable read
-                continue
-            finally:
-                if con is not None:
-                    con.close()
-            if outdated:
-                break  # an older store needs get_con()'s migration, run once below
-            if query.endswith("immutable=1"):
-                try:
-                    unchanged = _profile_store_state(db) == before
-                except OSError:
-                    unchanged = False
-                if not unchanged:
-                    retry = True
-                    break
-            return rows
-        if outdated or not retry:
-            break
-    return _profile_rows_migrated(sql)
-
-
-def _profile_rows_migrated(sql):
-    con = get_con()
-    try:
-        return con.execute(sql).fetchall()
-    finally:
-        con.close()
-
-
-def _lookup_profile_aspect(aspect):
-    """Resolve a profile aspect to (stem, meta, body), newest-wins.
-
-    Same resolution as `profile`: exact stem, two-digit numeric prefix, then
-    collision-checked alias. Ambiguous or missing matches exit 2.
-    """
-    # Query rowid explicitly because db_iter_records selects only RECORD_COLS.
-    cols = ", ".join(RECORD_COLS)
-    rows_raw = _profile_rows(f"SELECT rowid, {cols} FROM records WHERE type='profile'")
-
-    # Convert to (rowid, metadata, body) tuples.
-    rows = []
-    for r in rows_raw:
-        rowid = r[0]
-        meta, body = _row_to_meta(r[1:])   # r[1:] follows RECORD_COLS order.
-        rows.append((rowid, meta, body))
-
-    # Deterministic newest-wins tie-break: created descending, then rowid descending.
-    rows.sort(key=lambda r: (r[1].get("created", ""), r[0]), reverse=True)
-
-    # Register only the newest row for each stem.
-    lookup = {}
-    for rowid, meta, body in rows:
-        stem = _derive_aspect(meta, body)
-        if stem is None:
-            continue
-        lookup.setdefault(stem, (meta, body))
-
-    stems = sorted(lookup.keys())
-
-    # Build deterministic aliases from DB stems, without hardcoded categories.
-    # (e.g. "01_paper_figure_style" → ["paper","figure","style"])
-    # The first globally unique suffix token becomes the primary alias.
-
-    def _suffix_tokens(stem):
-        """'07_coding_convention' → ['coding','convention']"""
-        s = re.sub(r"^\d+_", "", stem)
-        return s.split("_") if s else []
-
-    # Count the number of stems containing each token.
-    token_to_stems = {}
-    for stem in stems:
-        for tok in _suffix_tokens(stem):
-            token_to_stems.setdefault(tok, [])
-            if stem not in token_to_stems[tok]:
-                token_to_stems[tok].append(stem)
-    # The full suffix is also a candidate.
-    for stem in stems:
-        suf = re.sub(r"^\d+_", "", stem)
-        if suf:
-            token_to_stems.setdefault(suf, [])
-            if stem not in token_to_stems[suf]:
-                token_to_stems[suf].append(stem)
-
-    # Choose the first unique suffix token per stem.
-    stem_to_alias = {}
-    for stem in stems:
-        for tok in _suffix_tokens(stem):
-            if len(token_to_stems.get(tok, [])) == 1:
-                stem_to_alias[stem] = tok
-                break
-
-    # --list mode.
-    if aspect == "__list__":
-        for stem in stems:
-            alias_label = stem_to_alias.get(stem, "-")
-            _, body = lookup[stem]
-            print(f"{stem}  [{alias_label}]  {len(body)} chars")
-        sys.exit(0)
-
-    # An aspect is required outside --list mode.
-    if aspect is None:
-        sys.stderr.write("available aspects:\n")
-        for stem in stems:
-            alias_label = stem_to_alias.get(stem, "-")
-            sys.stderr.write(f"  {stem}  [{alias_label}]\n")
-        sys.exit(2)
-
-    # Resolve by exact stem, numeric prefix, then alias.
-    resolved = None
-
-    # Exact stem.
-    if aspect in lookup:
-        resolved = aspect
-
-    # Two-digit numeric prefix.
-    if resolved is None and re.fullmatch(r"\d{2}", aspect):
-        for stem in stems:
-            if stem.startswith(aspect + "_") or stem == aspect:
-                resolved = stem
-                break
-
-    # Collision-checked alias.
-    if resolved is None:
-        candidates = token_to_stems.get(aspect, [])
-        if len(candidates) == 1:
-            resolved = candidates[0]
-        elif len(candidates) > 1:
-            sys.stderr.write(
-                f"[profile] ambiguous alias '{aspect}'; candidate stems:\n"
-            )
-            for c in sorted(candidates):
-                sys.stderr.write(f"  {c}\n")
-            sys.exit(2)
-
-    # No match.
-    if resolved is None:
-        sys.stderr.write(f"[profile] aspect '{aspect}' was not found. Available aspects:\n")
-        for stem in stems:
-            alias_label = stem_to_alias.get(stem, "-")
-            sys.stderr.write(f"  {stem}  [{alias_label}]\n")
-        sys.exit(2)
-
-    meta, body = lookup[resolved]
-    return resolved, meta, body
-
-
-def profile_append(aspect, text):
-    """Append one item to a profile aspect's manual-memo block, preserving the rest.
-
-    This is the only supported partial write to a user profile: the current
-    body is read newest-wins, the item lands under `## 사용자 수동 메모`,
-    and the whole body goes through the normal source upsert (same record id;
-    the replaced body stays in `mem history`). A raw
-    `mem add --source user-profile:<stem>` with a partial body would overwrite.
-    """
-    if not (text or "").strip():
-        sys.stderr.write("[profile-append] empty text; nothing appended\n")
-        sys.exit(2)
-    stem, _meta, body = _lookup_profile_aspect(aspect)
-    new_body = _append_manual_memo(body, text)
-    if new_body == body:
-        print(f"[profile-append] already present in user-profile:{stem}")
-        return
-    write_record("durable", "global", "profile", new_body,
-                 cwd_origin="global", source=f"user-profile:{stem}")
-
-
-def profile(aspect, list_mode=False):
-    """Print a profile aspect body without writing records.
-
-    Resolve by exact stem, two-digit numeric prefix, then collision-checked alias.
-    Ambiguous or missing matches exit 2.
-    """
-    if list_mode:
-        _lookup_profile_aspect("__list__")
-    _, _, body = _lookup_profile_aspect(aspect)
-    print(body)
-    sys.exit(0)
+def _profile_retired(command):
+    """One-version guidance for a retired profile command (exit 2)."""
+    sys.stderr.write(
+        f"[profile] `{command}` is retired: user profiles moved to durable "
+        "preferences -- find them with `mem recall`; workers receive relevant "
+        "preferences through bootstrap-context.\n")
+    sys.exit(2)
 
 
 # ---------- migrate ----------
@@ -4717,31 +4480,7 @@ def migrate(apply=False, cleanup_native=False, cleanup_archive=None, all_project
     except Exception as e:
         sys.stderr.write(f"[migrate] post-it source failed; continuing: {e}\n")
 
-    # 3) user_profile/*.md → durable/global/profile
-    try:
-        if all_projects and USER_PROFILE.exists():
-            for up in sorted(USER_PROFILE.glob("*.md")):
-                if up.name == "README.md":
-                    continue
-                src = f"user-profile:{up.stem}"
-                if src in existing_src:
-                    skipped += 1
-                    continue
-                try:
-                    if apply:
-                        write_record("durable", "global", "profile",
-                                     up.read_text(encoding="utf-8", errors="ignore"),
-                                     cwd_origin="global", source=src, quiet=True,
-                                     journal_action="add", journal_insert_only=True,
-                                     journal_actor="sync", journal_cwd=None)
-                    created += 1
-                except Exception as e:
-                    sys.stderr.write(f"[migrate] skip {up}: {e}\n")
-                    continue
-    except Exception as e:
-        sys.stderr.write(f"[migrate] user_profile source failed; continuing: {e}\n")
-
-    # 4) Legacy Markdown sources under STORE.
+    # 3) Legacy Markdown sources under STORE.
     try:
         sources = iter_md_files(STORE, exclude={"MEMORY.md", "README.md"}) if all_projects else []
         for meta, body in sources:
@@ -7256,12 +6995,6 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
     con = get_con()
     try:
         encc = project_key(Path.cwd())
-        # Select rowid explicitly and apply the same newest-wins profile dedup.
-        cols = ", ".join(RECORD_COLS)
-        prof_raw = con.execute(
-            f"SELECT rowid, {cols} FROM records WHERE type='profile' AND status='active'"
-        ).fetchall()
-        # Exclude injection-flagged records; trusted profile reads remain separate.
         work = list(db_iter_records(
             con, "status='active' AND tier='working' AND cwd_origin=? "
                  f"AND {_unexpired_sql('')}"
@@ -7288,24 +7021,7 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
     finally:
         con.close()
 
-    # Apply profile()'s newest-wins ordering so both read paths use the same body.
-    prof_rows = []
-    for r in prof_raw:
-        rowid = r[0]
-        meta, body = _row_to_meta(r[1:])
-        prof_rows.append((rowid, meta, body))
-    prof_rows.sort(key=lambda r: (r[1].get("created", ""), r[0]), reverse=True)
-    prof_lookup = {}  # stem → (meta, body) newest-only
-    for rowid, meta, body in prof_rows:
-        stem = _derive_aspect(meta, body)
-        if stem is None:
-            # Preserve unresolvable aspects by falling back to the record ID.
-            prof_lookup.setdefault(meta["id"], (meta, body))
-        else:
-            prof_lookup.setdefault(stem, (meta, body))
-    prof = list(prof_lookup.items())  # [(aspect_key, (meta, body))]
-
-    if not (work or dur or prof):
+    if not (work or dur):
         return
 
     max_chars = _env_int("MEM_INJECT_MAX_CHARS", INJECT_DEFAULT_MAX_CHARS, 400)
@@ -7351,15 +7067,6 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
             shown += 1
         if len(dur) > shown:
             omitted.append(f"durable {len(dur) - shown}")
-        _append_inject_line(entries, "")
-    if prof:
-        _append_inject_line(entries, "## Durable memory — user profile")
-        aspects = ", ".join(aspect_key for aspect_key, _ in prof)
-        if bullet_count < max_bullets:
-            _append_inject_line(entries, f"- profile aspects: {aspects[:snippet_chars]}")
-            bullet_count += 1
-        else:
-            omitted.append(f"profile {len(prof)}")
         _append_inject_line(entries, "")
     # Informational cleanup signals; housekeeping is a manual pass (D-80).
     if cleanup_lines:
@@ -10582,7 +10289,7 @@ def _cli_main():
     bw = sub.add_parser("browse", help="Write an offline HTML page to browse record metadata (read-only)")
     bw.add_argument("--out", help="Output file (default: user state folder, outside any repository)")
 
-    ex = sub.add_parser("export", help="Export the DB to dump.jsonl or profile Markdown")
+    ex = sub.add_parser("export", help="Export the DB to dump.jsonl")
     ex.add_argument("--target", choices=["dump", "profile"], default="dump")
     ex.add_argument("--apply", action="store_true", help="Write profile files (default: dry-run)")
 
@@ -10591,12 +10298,12 @@ def _cli_main():
     im.add_argument("--recovery", action="store_true",
                     help="Recovery import; refuses once any v2 protocol state exists")
 
-    pf = sub.add_parser("profile", help="Print a profile aspect body (read-only)")
+    pf = sub.add_parser("profile", help="Retired: profiles moved to preferences (prints guidance, exits 2)")
     pf.add_argument("aspect", nargs="?", help="Stem '07_coding_convention', number '07', or alias 'coding'")
     pf.add_argument("--list", action="store_true", help="List available aspects with labels and body lengths")
 
     pa = sub.add_parser("profile-append",
-                        help="Append one item under a profile aspect's manual-memo block, preserving the rest")
+                        help="Retired: profiles moved to preferences (prints guidance, exits 2)")
     pa.add_argument("aspect", help="Stem '07_coding_convention', number '07', or alias 'coding'")
     pa.add_argument("text", help="One item to append under '## 사용자 수동 메모'")
 
@@ -10820,13 +10527,13 @@ def _cli_main():
         if args.target == "dump":
             export_dump()
         else:
-            export_profile(apply=args.apply)
+            _profile_retired("export --target profile")
     elif args.cmd == "import":
         import_dump(args.path, recovery=args.recovery)
     elif args.cmd == "profile":
-        profile(args.aspect, list_mode=args.list)
+        _profile_retired("profile")
     elif args.cmd == "profile-append":
-        profile_append(args.aspect, args.text)
+        _profile_retired("profile-append")
     elif args.cmd == "orphans":
         orphans()
     elif args.cmd == "log":

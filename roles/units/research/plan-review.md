@@ -120,7 +120,7 @@ graph that did not explicitly open a multi-axis dispatch-depth-2 review.
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 Act as the user's proxy: catch everything a careful user reading the plan would
@@ -164,13 +164,11 @@ order of authority. Understand the theoretical basis before reading the plan.
      line, consistent with existing siblings.
 5. Then write the memos, the log and the return as the must layer says.
 
-### User Profile Defaults
+### User Preferences
 
-Preload per `_shared/profile-preload.md`:
-`02_paper_writing_style` (tone, argumentation, citation patterns),
-`04_analysis_methodology` (analysis and verification patterns),
-`05_domain_expertise` (domain background, terms, abbreviations), and
-`01_paper_figure_style` when the plan discusses figures.
+Relevant preferences (writing style, analysis methodology, domain expertise,
+and figure style when the plan discusses figures) are delivered read-only by
+`mem bootstrap-context` with this task.
 
 ### Branch: default (all axes)
 
