@@ -2144,8 +2144,8 @@ const REARM_SETTLED_MAX = 16384
 // The session a pending peer row is bound to, by the same binding the helper applies
 // (`peer-message.pending_delivery_recipient`): a valid `bound_to` replaces an unresolved or
 // pane-bound original only when the pane agrees; a valid original stands otherwise. Rows the
-// helper rebinds through a watch/request lineage are armed by `peerRowLineage` below and confirmed
-// by the helper on the armed pass, never guessed here. "" when the row names no OpenCode session.
+// helper rebinds through a watch/request lineage are confirmed by the helper on the armed pass,
+// never guessed here (see `peerRowLineage`). "" when the row names no OpenCode session.
 const PEER_OWED_STATES = new Set(["pending", "queued", "unverified"])
 const rearmPeerSeen = new Map()   // peer row path -> {mtime, recipient, state} as last read
 function peerRowRecipient(row) {
@@ -2173,8 +2173,8 @@ function peerRowRecipient(row) {
 
 // A row whose refs carry a watch/request lineage is delivered to whoever that lineage confirms now
 // (`pending_delivery_binding`: the successor B of the session A the row names), which this file never
-// guesses. Such an OpenCode-addressed row is owed to *some* root in the list, so every candidate root
-// is armed and the helper pass filters to the exact recipient (A, the original, is simply not it).
+// guesses. The rearm look arms only the row's named recipient; the successor is armed by its own
+// natural events and the helper pass filters to the exact recipient.
 function peerRowLineage(row) {
   if (!Array.isArray(row?.refs)
       || !row.refs.some(ref => typeof ref === "string" && (ref.startsWith("peer-watch:") || ref.startsWith("peer-request:")))) return false
@@ -2209,13 +2209,16 @@ function peerRowCandidates(roots) {
       continue
     }
     const sids = new Set()
+    // A row this pass could not stat or read (mid-replace, a transient I/O error) leaves the
+    // list incomplete; such a list is never cached, so the next pass reads the directory again.
+    let complete = true
     let names = []
     try { names = readdirSync(dir) } catch { continue }
     for (const name of names) {
       if (!/^[0-9a-f]{32}\.json$/.test(name)) continue
       const file = path.join(dir, name)
       let mtime
-      try { mtime = statSync(file).mtimeMs } catch { continue }
+      try { mtime = statSync(file).mtimeMs } catch { complete = false; continue }
       let seen = rearmPeerSeen.get(file)
       if (!seen || seen.mtime !== mtime) {
         seen = { mtime, recipient: "", lineage: false, state: "" }
@@ -2225,12 +2228,13 @@ function peerRowCandidates(roots) {
           seen.recipient = peerText ? peerRowRecipient(row) : ""
           seen.lineage = peerText && peerRowLineage(row)
           seen.state = typeof row?.state === "string" ? row.state : ""
-        } catch { continue }
+        } catch { complete = false; continue }
         rearmPeerSeen.set(file, seen)
       }
       if (seen.recipient && PEER_OWED_STATES.has(seen.state)) sids.add(seen.recipient)
     }
-    rearmPeerCandidateCache.set(dir, { mtimeMs: dirMtime, sids })
+    if (complete) rearmPeerCandidateCache.set(dir, { mtimeMs: dirMtime, sids })
+    else rearmPeerCandidateCache.delete(dir)
     for (const sid of sids) candidates.add(sid)
   }
   return candidates

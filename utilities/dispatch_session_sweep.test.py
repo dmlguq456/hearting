@@ -2970,6 +2970,13 @@ try {
         # tool run since setup) must still reach through the rearm look and the timer pass.
         self.v2_service_rearm_case("peer")
 
+    def test_v2_service_rearm_reads_a_row_again_after_a_transient_read_failure(self):
+        # Review r2 🔴: a row that could not be read on one pass must not be left out of a cached
+        # candidate list keyed by the unchanged directory mtime. The first instance's setup pass
+        # meets one transient read failure on the parent's row; a second instance (a plugin
+        # reload, same module) must read that row again and arm the parent.
+        self.v2_service_rearm_case("flaky-read")
+
     def test_v2_service_rearm_does_not_arm_a_lineage_successor(self):
         # R2 scope: a lineage row's successor B is not a rearm candidate (the row names
         # only A; B is confirmed by the helper on an armed pass, never guessed here).
@@ -3025,7 +3032,7 @@ try {
         if scenario == "mixed":
             owed.update({"ses-oc-child": "delivery-" + "c" * 32, "ses-oc-worker": "delivery-" + "d" * 32,
                          "ses-oc-foreign": "delivery-" + "e" * 32, "ses-oc-hidden-child": "delivery-" + "f" * 32})
-        if scenario in ("unavailable", "foreign-pid", "other-directory"):
+        if scenario in ("unavailable", "foreign-pid", "other-directory", "flaky-read"):
             # One owed peer row for the parent (plus the foreign session for
             # other-directory): the row is on disk either way, so only the ownership
             # gate / directory proof decides whether anything arms.
@@ -3106,6 +3113,30 @@ if (SCENARIO !== "unavailable") {
   carrierFs.writeFileSync(registrationDir + "/service.json",
     JSON.stringify({ pid: SCENARIO === "foreign-pid" ? process.pid + 424242 : process.pid }));
 }
+if (SCENARIO === "flaky-read") {
+  // One transient read failure on the parent's pending row during the first instance's
+  // setup pass; every later read succeeds.
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const fsModule = createRequire(import.meta.url)("node:fs");
+  const realRead = fsModule.readFileSync;
+  let failed = 0;
+  fsModule.readFileSync = function (file, ...rest) {
+    if (!failed && String(file).endsWith(FLAKY_REF + ".json")) {
+      failed += 1;
+      const error = new Error("EIO: transient read failure");
+      error.code = "EIO";
+      throw error;
+    }
+    return realRead.call(this, file, ...rest);
+  };
+  syncBuiltinESMExports();
+  const first = await plugin.setup(ctx);
+  for (let i = 0; i < 300 && !failed; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(failed, 1, "the setup pass never read the parent's row");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  assert.equal(prompts.length, 0, JSON.stringify(prompts));
+  await first();
+}
 const cleanup = await plugin.setup(ctx);
 const carrierLog = (stage, reason) => logs.some((r) =>
   r?.service === "hearting-completion-carrier" && r.extra?.stage === stage && r.extra?.reason === reason);
@@ -3114,7 +3145,7 @@ try {
   // Every other scenario expects the rearm look to leave things untouched (completion
   // and lineage are out of its candidate scope; ownership gates the rest), so only the
   // shared tail wait below gives a wrong arming time to show itself.
-  if (SCENARIO === "peer" || SCENARIO === "other-directory") {
+  if (SCENARIO === "peer" || SCENARIO === "other-directory" || SCENARIO === "flaky-read") {
     for (let i = 0; i < 300 && !prompts.length; i++) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
@@ -3125,7 +3156,8 @@ try {
   const armed = logs.filter((r) => r?.extra?.stage === "env").map((r) => r.extra.sessionID);
   console.log(JSON.stringify({ prompts, armed }));
 } finally { await cleanup(); }
-'''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario))
+'''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario)) \
+            .replace("FLAKY_REF", json.dumps(peer_rows.get(self.SID, "")))
         js = self.admitted_plugin_script(js, selection=False)
         run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
                              env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
@@ -3146,7 +3178,7 @@ try {
             row = PM._read_pending(lineage_ref)
             self.assertEqual(row["state"], "pending", row)
             return
-        if scenario in ("peer", "other-directory"):
+        if scenario in ("peer", "other-directory", "flaky-read"):
             # Candidates are enumerated from the pending rows (foreign included), so
             # rejection here is the per-session get proof doing it: directory realpath
             # mismatch, parent link, or worker identity. Only the parent arms/prompts.
