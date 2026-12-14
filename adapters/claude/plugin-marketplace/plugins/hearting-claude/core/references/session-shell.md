@@ -13,9 +13,9 @@ second native session. Herdr, cmux and tmux remain optional attachments.
 plain Left on an empty prompt and hides the corresponding agents hint. Use
 `/agents` to switch deliberately. Draft editing, modified arrows, pastes and
 menus keep their keys. The shell reads the native composer without changing
-Codex's keymap, shared server or update settings. Claude Code already has
-an [installer default](../../adapters/claude/README.md#left-arrow-stays-in-the-conversation)
-for the same shortcut. No OpenCode binding changes.
+Codex's keymap, shared server or update settings. The Claude Code installer
+already defaults `leftArrowOpensAgents` to false when unset. OpenCode
+keeps its own bindings.
 
 A wrapped pane is its native session's seat. The one attachment whose PTY owner
 (with its exact birth) leads the pane's foreground names the native process and
