@@ -192,7 +192,9 @@ allocation strategy, recent attempts, usage threshold, headroom exponent, stewar
 and supervisors per repository. Both groups use Fleet's settings files.
 
 `▶` marks the cursor, `✓` a saved choice and `*` an unsaved change. Press `s` on a list to save
-all changes. After a partial save, `s` retries only the remaining changes. Esc goes back one
+all changes. Settings you left alone keep the latest values saved by other windows. If you
+change both a profile's model and its update preference, the two stay together on that profile
+and leave the shared tier unchanged. After a partial save, `s` retries only the remaining changes. Esc goes back one
 step and cancels unsaved edits at the first list. There, `d` previews panel defaults and restores
 the opening Fleet values while keeping your model edits.
 

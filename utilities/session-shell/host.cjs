@@ -2446,7 +2446,8 @@ async function applySettings(){
   const ok=await saved;
   if(settings!==current)return;
   if(width!==current.before.side_width)foldByHand(false);
-  if(ok){displayConfiguration=current.before;settings=undefined;settingsPaste=false;}
+  displayConfiguration=ok?current.before:settingsPopup.panelValues(current);
+  if(ok){settings=undefined;settingsPaste=false;}
   queueLayout();
 }
 function cancelSettings(){if(settings&&!settings.saving){displayConfiguration=settings.before;settings=undefined;queueLayout();}}
@@ -2518,7 +2519,12 @@ function panelMouse(code,x,y,release){
     if(!release){displayConfiguration={...displayConfiguration,side_width:Math.max(32,Math.min(80,g.left?x:cols-x+1))};
       queueLayout();}
     // A width set by hand is the person's choice to keep the panel open.
-    else{dragging=false;foldByHand(false);schedule();source('display-settings',{settings:{...panelView.defaults,...displayConfiguration}}).then(r=>{if(!r.ok)openSettings();});}
+    else{
+      dragging=false;foldByHand(false);schedule();
+      source('display-settings',{settings:{side_width:displayConfiguration.side_width}}).then(r=>{
+        if(!r.ok&&!settings)openSettings();
+      });
+    }
     return true;
   }
   // The boundary beside the native area resizes: the left edge of a right

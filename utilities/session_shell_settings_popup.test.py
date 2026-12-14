@@ -4,6 +4,8 @@ import sys
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+from contextlib import contextmanager
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -18,6 +20,110 @@ from fleet.explorer import focus, model_catalog
 
 
 class SettingsPopupTest(unittest.TestCase):
+    def popup_payload(self, before, edit):
+        # Exercise the actual popup through its write boundary, without starting a host.
+        script = """
+const ui=require(process.argv[1]),s=ui.create(JSON.parse(process.argv[2]));
+const key=k=>ui.key(s,k);
+""" + edit + """
+ui.save(s,async(op,payload)=>{console.log(JSON.stringify(payload));return {ok:false};});
+"""
+        result = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell/settings-popup.cjs"),
+                                 json.dumps(before)], check=True, capture_output=True, text=True)
+        return json.loads(result.stdout)
+
+    def test_width_save_preserves_a_newer_theme_in_another_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"XDG_CONFIG_HOME": tmp}
+            path = shell.policy_path(env)
+            path.parent.mkdir()
+            path.write_text('{"enabled":true, "theme":"terminal", "side_width":40}')
+            path.chmod(0o600)
+            opening = shell.display_policy(env)
+            payload = self.popup_payload(opening, "s.page='placement';s.index=2;key('+');")
+            shell.save_display_policy({**opening, "theme": "light", "position": "left"}, env)
+            latest = path.read_bytes()
+            written = shell.save_display_policy(payload, env)
+            self.assertEqual((written["side_width"], written["theme"], written["position"]), (41, "light", "left"))
+            self.assertEqual(written, shell.display_policy(env))
+            self.assertEqual(payload, {"side_width": 41})
+            self.assertIn(latest, [backup.read_bytes() for backup in path.parent.glob("*.backup-*")])
+
+    @contextmanager
+    def shared_tier(self):
+        import model_config
+        cells = [{"harness": "codex", "cells": [
+            {"target": "tier/deep", "model": "original", "state": "follow", "followable": True}]}]
+        with tempfile.TemporaryDirectory() as tmp, fixture_env.patched_environment(Path(tmp), ROOT), \
+             mock.patch.object(model_catalog, "read_catalogs", return_value={}), \
+             mock.patch.object(focus, "_read_follow", return_value=cells):
+            path = model_config.user_path("codex")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((ROOT / "adapters/codex/config/models.conf").read_bytes())
+            yield path
+
+    def test_shared_tier_keep_moves_only_to_the_edited_profile(self):
+        import model_follow_mark
+        with self.shared_tier() as path:
+            original = path.read_bytes()
+            view = shell.panel_model_settings()["models"]["codex"]
+            self.assertEqual(view["follow"]["tier/deep"]["profile"], "deep")
+            chosen = next(name for name, _ in view["choices"] if name != view["profiles"]["deep"][0])
+            payload = self.popup_payload(shell.DISPLAY_DEFAULTS, """
+ui.loaded(s,'models',{ok:true,models:{codex:""" + json.dumps(view) + """}});
+s.page='codex';
+s.index=ui.items(s).findIndex(r=>r.target==='tier/deep');key('+');
+s.index=ui.items(s).findIndex(r=>r.profile&&r.name==='deep');key('\\r');
+s.index=ui.items(s).findIndex(r=>r.name===""" + json.dumps(chosen) + """);key('\\r');
+s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');
+""")
+            self.assertEqual(len(payload), 2)
+            answer = shell.panel_model_settings(payload)
+            self.assertTrue(answer["ok"], answer)
+            marks = model_follow_mark.read_marks(path.read_text())
+            self.assertNotIn("CFG_TIER_DEEP_MODEL", marks)
+            self.assertEqual(marks["CFG_MODEL_PROFILE_DEEP"]["kind"], "keep")
+            self.assertEqual(answer["models"]["codex"]["follow"]["tier/deep"]["profile"], "balanced-deep")
+            saved = focus.read_model_config(refresh=False)
+            self.assertEqual(saved["profile_map"]["codex"]["deep"], [chosen, "high"])
+            self.assertEqual(saved["profile_target"]["codex"]["balanced-deep"], "tier/deep")
+            self.assertEqual(saved["profile_map"]["codex"]["balanced-deep"], view["profiles"]["balanced-deep"])
+            self.assertEqual([p.read_bytes() for p in path.parent.glob("models.conf.bak*")], [original])
+
+    def test_shared_tier_follow_leaves_the_other_consumers_keep_in_place(self):
+        import model_follow_mark
+        import model_settings
+        with self.shared_tier() as path:
+            model_settings.set_model("codex", "tier/deep", "keep")
+            before = model_follow_mark.read_marks(path.read_text())
+            answer = shell.panel_model_settings([
+                ["codex", "follow", "tier/deep", "follow", "deep"],
+                ["codex", "profile", "deep", "gpt-6-luna", "high"]])
+            self.assertEqual(answer["saved"], [0, 1])
+            self.assertEqual(model_follow_mark.read_marks(path.read_text()), before)
+            self.assertEqual(model_settings.parse_text(path.read_text())["CFG_MODEL_PROFILE_DEEP"],
+                             "model/gpt-6-luna:high")
+
+    def test_pair_is_not_split_on_invalid_model_or_stale_tier(self):
+        import model_settings
+        with self.shared_tier() as path:
+            mark = ["codex", "follow", "tier/deep", "keep", "deep"]
+            pick = ["codex", "profile", "deep", "gpt-6-luna", "high"]
+            for changes in ([mark, [*pick[:-1], "invalid"]], [pick, [*mark[:3], "invalid", "deep"]]):
+                before = path.read_bytes()
+                self.assertEqual(shell.panel_model_settings(changes)["saved"], [])
+                self.assertEqual(path.read_bytes(), before)
+            # Another editor moved deep off the tier. Its other consumer
+            # balanced-deep now heads the tier's follow row.
+            stale = focus.read_model_config()
+            model_settings.set_model("codex", "profile/deep", "gpt-6-astra@high")
+            before = path.read_bytes()
+            self.assertEqual(shell.panel_model_settings([pick, mark])["saved"], [])
+            # A change after Fleet read the reference is caught by the setter too.
+            with mock.patch.object(focus, "read_model_config", return_value=stale):
+                self.assertEqual(shell.panel_model_settings([mark, pick])["saved"], [])
+            self.assertEqual(path.read_bytes(), before)
+
     def test_fleet_sees_all_three_saved_profiles_and_windows(self):
         with tempfile.TemporaryDirectory() as tmp, fixture_env.patched_environment(Path(tmp), ROOT), \
              mock.patch.object(model_catalog, "read_catalogs", return_value={}):
@@ -58,11 +164,17 @@ class SettingsPopupTest(unittest.TestCase):
                 ["opencode", "profile", "deep", "unknown", "fast"],
                 ["opencode", "context-window", 750000],
                 ["opencode", "follow", "profile/deep", "keep"],
-                ["opencode", "follow", "tier/large", "vendor/wrong"],
-                ["opencode", "profile", "deep", "vendor/model", "fast"],
-                ["opencode", "follow", "tier/large", "vendor/old@slow"]])
+                ["opencode", "follow", "tier/large", "vendor/wrong"]])
             self.assertFalse(answer["ok"])
-            self.assertEqual(answer["saved"], [5, 6])
+            self.assertEqual(answer["saved"], [])
+            settings.set_model.assert_not_called()
+            # Restore and explicit selection each choose a model. The editor
+            # keeps only the last choice; a contradictory batch writes neither.
+            undo = ["opencode", "follow", "tier/large", "vendor/old@slow", "deep"]
+            pick = ["opencode", "profile", "deep", "vendor/model", "fast"]
+            self.assertEqual(shell.panel_model_settings([undo, pick])["saved"], [])
+            self.assertTrue(shell.panel_model_settings([undo])["ok"])
+            self.assertTrue(shell.panel_model_settings([pick])["ok"])
             self.assertEqual([call.args for call in settings.set_model.call_args_list],
                              [("opencode", "tier/large", "vendor/old@slow"),
                               ("opencode", "profile/deep", "vendor/model@fast")])
@@ -132,18 +244,32 @@ const calls=[];
 async function write(op,settings){
  calls.push([op,settings]);
  if(op==='model-settings')return {ok:false,saved:[0,1],models:{...models,codex:{...models.codex,context:1000000}}};
- if(op==='display-settings')return {ok:true,settings};
+ if(op==='display-settings')return {ok:true,settings:{...v.defaults,...settings,theme:'light'}};
  return {ok:true};
 }
 (async()=>{
  assert.equal(await ui.save(s,write),false);
  assert.deepEqual(calls[0],['fleet-settings',{steward_interval:6600}]);
- assert.deepEqual(calls[1][1],[['codex','profile','deep',long,'slow'],['codex','follow','tier/top','old@high'],['codex','context-window',1000000]]);
+ assert.deepEqual(calls[1][1],[['codex','profile','deep',long,'slow'],['codex','follow','tier/top','old@high','top'],['codex','context-window',1000000]]);
+ assert.deepEqual(calls[2],['display-settings',{side_width:40}]);
+ assert.equal(s.value.theme,'light');assert.equal(s.before.theme,'light');
  assert.equal(s.before.side_width,40);assert.deepEqual(s.failed,['codex/context-window']);
  assert(plain(draw()).includes('저장 실패'));assert.deepEqual(ui.edits(s),['codex/context-window']);
  assert.equal(await ui.save(s,async(op,values)=>{calls.push([op,values]);return {ok:true,saved:[0]};}),true);
  assert.deepEqual(calls.slice(3),[['model-settings',[['codex','context-window',1000000]]]]);
  assert.deepEqual(ui.edits(s),[]);
+
+ // A partial save can return a catalog in which the old tier has another
+ // consumer. Retrying may never silently redirect the user's choice there.
+ const retry=ui.create(v.defaults,labels);
+ ui.loaded(retry,'models',{ok:true,models});
+ retry.value['codex/profile/top']=[long,'slow'];
+ retry.value['codex/follow/tier/top']='keep';
+ const sent=[];
+ const moved={...models,codex:{...models.codex,follow:{'tier/top':{profile:'deep',state:'follow'}}}};
+ assert.equal(await ui.save(retry,async(op,data)=>{sent.push(data);return {ok:false,saved:[],models:moved};}),false);
+ assert.equal(await ui.save(retry,async(op,data)=>{sent.push(data);return {ok:true,saved:[0,1]};}),true);
+ assert.deepEqual(sent[0],sent[1]);assert.equal(sent[1][1][4],'top');
 
  // Real host input, including split UTF-8, paste delimiters and a read from a dismissed opening.
  const src=fs.readFileSync(dir+'/host.cjs','utf8'),readers=[],writes=[];

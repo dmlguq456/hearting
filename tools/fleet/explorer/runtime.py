@@ -858,7 +858,7 @@ class ExplorerRuntime:
     def _apply_model_action(self, effect, vm):
         return self.apply_model_choice(effect, getattr(vm, "models", None))
 
-    def apply_model_choice(self, effect, models):
+    def apply_model_choice(self, effect, models, *, profile_mark=None):
         """Validate one displayed choice and pass its structured values to the model utility."""
         from collections.abc import Mapping
 
@@ -963,7 +963,8 @@ class ExplorerRuntime:
                     harness, target_name, requested,
                     runtime=model_config.runtime_home(harness),
                     source_root=Path(__file__).resolve().parents[3],
-                    dry_run=dry_run, variant_observation=variant_observation)
+                    dry_run=dry_run, variant_observation=variant_observation,
+                    **({"profile_mark": profile_mark} if profile_mark is not None else {}))
             finally:
                 sys.path[:] = original_path
             if not isinstance(result, Mapping):

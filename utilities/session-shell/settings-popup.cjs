@@ -112,8 +112,11 @@ function choose(s,r){
     }
     s.value[p.key]=p.model?[p.model,r.name]:null;
     // Restoring the preceding model and choosing a new one edit the same line.
-    const follow=followKey(p.page,'profile/'+p.name);
-    if(changed(s,follow)&&(!p.model||!['keep','follow'].includes(s.value[follow])))s.value[follow]=s.base[follow];
+    const linked=Object.entries(s.models[p.page].follow).find(([,cell])=>cell.profile===p.name);
+    if(linked){
+      const follow=followKey(p.page,linked[0]);
+      if(!p.model||!['keep','follow'].includes(s.value[follow]))s.value[follow]=s.base[follow];
+    }
     s.pick=null;s.index=p.index;
   }else if(r.folder){s.page=r.key;s.index=0;}
   else if(r.profile){
@@ -128,8 +131,8 @@ function adjust(s,r,step){
     const opts=r.options;if(!opts.length)return;
     const i=opts.indexOf(s.value[k]);
     s.value[k]=opts[i<0?(step>0?0:opts.length-1):(i+step+opts.length)%opts.length];
-    if(r.target?.startsWith('profile/')){
-      const profile=r.page+'/'+r.target;
+    if(r.target){
+      const profile=profileKey(r.page,r.name);
       if(!s.value[profile]||!['keep','follow'].includes(s.value[k]))s.value[profile]=s.base[profile];
     }
   }else{
@@ -189,7 +192,7 @@ function panelValues(s){return Object.fromEntries(Object.keys(panel.defaults).ma
 function modelChange(s,key){
   const [h,kind,...parts]=key.split('/'),name=parts.join('/'),value=s.value[key];
   if(kind==='profile')return value?[h,kind,name,...value]:[h,'profile-off',name,'off'];
-  return kind==='follow'?[h,kind,name,value]:[h,kind,value];
+  return kind==='follow'?[h,kind,name,value,s.models[h].follow[name].profile]:[h,kind,value];
 }
 async function save(s,write){
   const keys=edits(s),fleet=keys.filter(k=>fleetKeys.includes(k)),models=keys.filter(k=>k.includes('/'));
@@ -208,13 +211,29 @@ async function save(s,write){
         // A setter can write the file and still fail while projecting it.
         // Keep the original comparison and the draft until the action succeeds.
         const pending=models.filter(k=>!s.saved.includes(k)).map(k=>[k,s.base[k],s.value[k]]);
-        loaded(s,'models',{ok:true,models:result.models});
+        // A failed pair still belongs to the originally displayed profile,
+        // even when another window moved its reference in the meantime.
+        const fresh={...result.models};
+        for(const [k] of pending){
+          const [h,kind,...parts]=k.split('/');
+          fresh[h]??=s.models[h];
+          if(kind==='follow'){
+            const target=parts.join('/');
+            fresh[h]={...fresh[h],follow:{...fresh[h].follow,[target]:s.models[h].follow[target]}};
+          }
+        }
+        loaded(s,'models',{ok:true,models:fresh});
         for(const [k,before,value] of pending){s.base[k]=before;s.value[k]=value;}
       }
     }
     if(panelKeys.length){
-      const result=await write('display-settings',panelValues(s));
-      if(result.ok){s.before=result.settings;panelKeys.forEach(done);}
+      const result=await write('display-settings',Object.fromEntries(panelKeys.map(k=>[k,s.value[k]])));
+      if(result.ok){
+        s.before=result.settings;
+        Object.assign(s.base,result.settings);
+        Object.assign(s.value,result.settings);
+        panelKeys.forEach(done);
+      }
     }
   }finally{
     s.saving=false;s.failed=keys.filter(k=>!s.saved.includes(k));

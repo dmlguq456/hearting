@@ -110,26 +110,35 @@ def policy(environ: Mapping[str, str] | None = None) -> tuple[bool, str]:
     return value["enabled"], "enabled" if value["enabled"] else "disabled"
 
 
+def _display_values(value):
+    return {**{key: value.get(key, default) for key, default in DISPLAY_DEFAULTS.items()}, **_appearance(value)}
+
+
 def display_policy(environ=None):
     try:
         value = _configuration(environ)
     except (OSError, ValueError, TypeError):
         value = {}
-    return {**{key: value.get(key, default) for key, default in DISPLAY_DEFAULTS.items()}, **_appearance(value)}
+    return _display_values(value)
 
 
 def save_display_policy(settings, environ=None):
-    """Explicit shell-settings Apply. Preserve enablement and backup exact bytes."""
-    if not isinstance(settings, dict) or set(settings) != set(DISPLAY_DEFAULTS):
+    """Apply the changed fields to the latest policy and back up those exact bytes."""
+    if not isinstance(settings, dict) or not settings or not settings.keys() <= DISPLAY_DEFAULTS.keys():
         raise ValueError("invalid shell settings")
-    path = policy_path(environ)
-    before = _private_json(path, MAX_RECORD_BYTES)
-    if _appearance(settings) != {key: settings[key] for key in CHOICES}:
+    if any(settings[key] not in CHOICES[key] for key in settings.keys() & CHOICES.keys()):
         raise ValueError("invalid shell appearance")
-    value = _validate_configuration({**before, **settings})
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/install"))
     import safe_fs
-    import hashlib
+    path = policy_path(environ)
+    with safe_fs.TargetLock(path):
+        return _save_display_locked(path, settings)
+
+
+def _save_display_locked(path, settings):
+    import safe_fs
+    before = _private_json(path, MAX_RECORD_BYTES)
+    value = _validate_configuration({**before, **settings})
     state = safe_fs.capture_state(path, include_payload=True)
     if json.loads(state.payload) != before:
         raise ValueError("shell settings changed")
@@ -141,7 +150,7 @@ def save_display_policy(settings, environ=None):
         raise ValueError("shell settings backup changed")
     authority = safe_fs.authority(path, owner="session-shell:settings", allowed_paths=(path,), expected=state)
     safe_fs.atomic_write_bytes(authority, (json.dumps(value, ensure_ascii=False) + "\n").encode(), state.mode or 0o600)
-    return {key: value[key] for key in DISPLAY_DEFAULTS}
+    return _display_values(value)
 
 
 # Fleet's own settings that also fit the panel ⚙ rows (cycle/step): the allocation
@@ -254,35 +263,66 @@ def panel_model_settings(updates=None):
         raise ValueError("invalid model settings")
     runtime = ExplorerRuntime()
     saved = []
-    # A profile edit can replace a tier reference with a direct model. Apply
-    # marks to their displayed targets while the reference is still present.
-    actions = sorted(enumerate(updates), key=lambda pair: not (
-        isinstance(pair[1], list) and pair[1][1:2] == ["follow"]))
-    for index, change in actions:
+    # Each follow row names both the displayed profile and the line it read.
+    # Resolve the pair before any writes can change the profile-to-tier mapping.
+    profiles = set()
+    marks = {}
+    for index, change in enumerate(updates):
         if not isinstance(change, list) or len(change) not in (3, 4, 5):
+            raise ValueError("invalid model setting")
+        harness, kind, name, *values = change
+        if not isinstance(harness, str) or not isinstance(name, (str, int)):
+            raise ValueError("invalid model target")
+        if kind == "follow":
+            cell = controls.get(harness, {}).get("follow", {}).get(name, {})
+            profile = values[1] if len(values) == 2 else cell.get("profile")
+            if not values or not isinstance(profile, str):
+                continue
+            marks[harness, profile] = (index, name, values[0])
+        elif kind in ("profile", "profile-off"):
+            profiles.add((harness, name))
+
+    paired = {marks[key][0] for key in profiles & marks.keys()}
+    for index, change in enumerate(updates):
+        if index in paired:
             continue
         harness, kind, name, *values = change
-        view = controls.get(harness) if isinstance(harness, str) else None
-        if not view or not isinstance(name, (str, int)):
+        view = controls.get(harness)
+        if not view:
             continue
+        indices = [index]
+        profile_mark = None
         if kind == "context-window" and name not in view["windows"]:
             continue
-        if kind == "follow" and name not in view["follow"]:
-            continue
+        if kind == "follow":
+            cell = view["follow"].get(name)
+            if not cell or (harness, cell["profile"]) in profiles:
+                continue
+            if len(values) == 2 and values[1] != cell["profile"]:
+                continue
+            change = change[:4]
+        if kind in ("profile", "profile-off") and (harness, name) in marks:
+            mark_index, source, preference = marks[harness, name]
+            if (kind != "profile" or preference not in ("keep", "follow")
+                    or view["follow"].get(source, {}).get("profile") != name):
+                continue
+            profile_mark = (source, preference)
+            indices.append(mark_index)
         if kind == "profile" and (len(values) != 2 or not any(
                 model == values[0] and values[1] in efforts for model, efforts in view["choices"])):
             continue
-        result = runtime.apply_model_choice(("models.apply", *change, False), data)
+        result = runtime.apply_model_choice(("models.apply", *change, False), data, profile_mark=profile_mark)
         if result["status"] in ("changed", "unchanged"):
-            saved.append(index)
+            saved.extend(indices)
         if result.get("models"):
             data = result["models"]
             controls = _model_controls(data)
-    # A successful save closes the popup. Keep that receipt small even for a large catalog.
-    saved.sort()
-    if len(saved) == len(updates):
-        return {"ok": True, "saved": saved}
-    return {"ok": False, "saved": saved, "models": controls}
+    # A panel or allocation failure can keep the popup open even after
+    # model writes succeeded. Show the new follow targets in that case too.
+    result = {"ok": len(saved) == len(updates), "saved": sorted(saved)}
+    if profiles or not result["ok"]:
+        result["models"] = controls
+    return result
 
 
 def process(pid: int) -> dict | None:
