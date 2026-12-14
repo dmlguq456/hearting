@@ -970,6 +970,24 @@ def cmd_status(args):
         "exit": EXIT_OK,
         "lines": lines,
     }
+    if args.scope == "global" and not args.plugin:
+        try:
+            client = session_shell_install._client()
+            waiting = []
+            for binding in client.bindings():
+                if binding.get("harness") not in runtimes:
+                    continue
+                reason = client.upgrade_wait_reason(binding)
+                if reason:
+                    waiting.append({"harness": binding["harness"], "sid": binding["sid"], "reason": reason})
+            if waiting:
+                from fleet.config import ui_text
+                for item in waiting:
+                    label = ui_text("session_shell.upgrade_reason_" + item["reason"].replace("-", "_"))
+                    lines.append(f"session shell: {item['harness']} {item['sid'][:8]} · {label}")
+                result["session_shell_waiting"] = waiting
+        except (OSError, ValueError, TypeError, KeyError, ImportError, AttributeError, RuntimeError):
+            pass  # A display observation never changes installation health.
     if skew:
         result["version_skew"] = skew
     if managed:
