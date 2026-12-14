@@ -1290,6 +1290,10 @@ def staged_target_change(record, route, outcome, target, *, git=False, manifest_
             result["version"] = {"kind": "blob", "value": current["oid"], "commit": head,
                                  "sha256": digest, "source": "commit-tree"}
         return result
+    if reference_hash and previous and not prior:
+        # Without the prior bytes an unchanged Git path may or may not be a
+        # dirty result. It must not count as a confirmed identity collision.
+        raise ValueError("git-read-unavailable")
     if reference_hash and reference_hash != prior:
         result.update(version={"kind": "sha256", "value": reference_hash, "sha256": reference_hash,
                                "source": source}, note="dirty")
@@ -1570,7 +1574,7 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                     result = staged_target_change(record, route, outcome, target, git=git, manifest_rows=manifest_rows,
                                                   owned_rows=owned_rows(route))
                 except ValueError as exc:
-                    if str(exc) not in ("git-diff-unavailable", "git-tree-unavailable", "git-budget"):
+                    if str(exc) not in ("git-diff-unavailable", "git-tree-unavailable", "git-budget", "git-read-unavailable"):
                         raise
                     retry_reason = str(exc)
                 except (OSError, subprocess.SubprocessError):
@@ -3051,7 +3055,8 @@ def _publish_groups(base, root_id, sources, ledger, changes, *, rebuild, ledger_
         rows = [{"fact": row} for row in group["facts"]] + [{"decision": row} for row in group["decisions"]]
         digest = _digest_key(json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
         old = prior.get(group_id) or {}
-        if old.get("content_digest") == digest and old.get("artifact_root_id") == root_id:
+        if (old.get("content_digest") == digest and old.get("artifact_root_id") == root_id
+                and all("current_source_key" in item for item in old.get("items", []))):
             summaries[group_id] = old
             continue
         keys = _group_keys(group)
