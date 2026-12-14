@@ -2184,6 +2184,36 @@ class ReviewRegressionTest(unittest.TestCase):
 
 
 class PartialDeclarationReviewTest(unittest.TestCase):
+    def test_same_basename_targets_do_not_borrow_or_guess_copies(self):
+        digest = lambda value: hashlib.sha256(value).hexdigest()
+        route = {"route_id": "route", "nodes": [{"kind": "capability-owner", "write_scope": ["draft/**"]}]}
+        web = {"path": "/project/web/guide.md", "rel": "artifacts/draft/web/target.json",
+               "from": "draft/web/guide.md", "version": {"sha256": digest(b"web")}}
+        mobile = {"path": "/project/mobile/guide.md", "rel": "artifacts/draft/mobile/target.json",
+                  "version": {"sha256": digest(b"mobile")}}
+        declaration = (mobile["rel"], digest(b"target"), "mobile-target", None)
+        copy = ("artifacts/draft/web/guide.md", digest(b"web"), "web-copy", None)
+        record = {"completion": {"targets_complete": True, "targets": [web, mobile]}}
+        self.assertEqual(d._document_reference(record, route, mobile, [declaration, copy]),
+                         (digest(b"mobile"), "writer-record", declaration))
+        mobile["from"] = web["from"]
+        self.assertEqual(d._document_reference(record, route, mobile, [declaration, copy]),
+                         (digest(b"mobile"), "writer-record", declaration))
+        mobile["from"] = "draft/mobile-copy.md"
+        stale = ("artifacts/draft/mobile-copy.md", digest(b"stale"), "stale", None)
+        self.assertEqual(d._document_reference(record, route, mobile, [declaration, copy, stale]),
+                         (digest(b"mobile"), "writer-record", declaration))
+        mobile["completed_sha256"] = digest(b"stale")
+        self.assertEqual(d._document_reference(record, route, mobile, [declaration, copy, stale]),
+                         (digest(b"stale"), "manifest", stale))
+        route["source_repository"] = {"git_common_dir": {"path": "/project/.git"}}
+        final = ("artifacts/final/guide.md", digest(b"web final"), "web-final", None)
+        web["from"] = "final/guide.md"
+        self.assertEqual(d._document_reference(record, route, web, [declaration, final]),
+                         (digest(b"web final"), "manifest", final))
+        self.assertEqual(d._document_reference(record, route, mobile, [declaration, final]),
+                         (digest(b"mobile"), "writer-record", declaration))
+
     def test_same_name_copy_requires_result_node_scope_and_route_ownership(self):
         digest = lambda data: hashlib.sha256(data).hexdigest()
         route = {"nodes": [{"id": "draft-production", "write_scope": ["target-artifact", "draft/**"]},

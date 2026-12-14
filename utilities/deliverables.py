@@ -1145,32 +1145,51 @@ def _document_reference(record, route, target, manifest_rows, *, owned_rows=None
     """Choose the document version and its manifest evidence together."""
     path = target.get("path") or "/"
     final = [row for row in manifest_rows if "/final/" in row[0] and Path(row[0]).name == Path(path).name]
-    if len(final) == 1:
-        return final[0][1], "manifest", final[0]
+    common = ((route.get("source_repository") or {}).get("git_common_dir") or {}).get("path")
     completion = record.get("completion") or {}
     complete = completion.get("targets_complete", not completion.get("truncated"))
-    # A result node may write its same-named document outside final/.  Both
-    # the declaration and copy must be inside that node's sealed write scope;
-    # do not promote similarly named material from a different stage or route.
+    source = target.get("from")
+    rel = (source if isinstance(source, str) and source.startswith("artifacts/") else
+           "artifacts/" + source if isinstance(source, str) else None)
+    version = target.get("version") or {}
+    writer = hex_sha256(version.get("sha256")) if isinstance(version, dict) else None
+    completed = hex_sha256(target.get("completed_sha256"))
+    # A basename alone is usable only when it identifies one target. Explicit
+    # sources belong to their declaring target, not another same-named target.
+    others = [item for item in completion.get("targets") or []
+              if isinstance(item, dict) and item is not target and item != target
+              and _target_belongs_to_result(route, item) and item.get("path") != target.get("path")]
+    def source_path(item):
+        value = item.get("from")
+        return (value if isinstance(value, str) and value.startswith("artifacts/") else
+                "artifacts/" + value if isinstance(value, str) else None)
+    same_name_other = any(Path(str(item.get("path") or "/")).name == Path(path).name for item in others)
+    claimed = {source_path(item) for item in others if source_path(item)}
+    # Git documents compare the commit with final/ or writer evidence only.
+    # Do not attach a final copy to another target with the same basename.
+    if (common and len(final) == 1 and final[0][0] not in claimed and
+            (not same_name_other or rel == final[0][0])):
+        return final[0][1], "manifest", final[0]
     declaration = target.get("rel")
     nodes = [node for node in route.get("nodes") or []
              if node.get("kind") == "capability-owner" or "target-artifact" in (node.get("write_scope") or [])]
-    if complete and isinstance(declaration, str) and declaration.startswith("artifacts/"):
+    if not common and complete and isinstance(declaration, str) and declaration.startswith("artifacts/"):
         same_node = [row for row in (owned_rows if owned_rows is not None else manifest_rows)
-                     if Path(row[0]).name == Path(path).name and not _cycle_record_path(row[0])
+                     if not _cycle_record_path(row[0]) and row[0] not in claimed
+                     and ((rel is not None and row[0] == rel and
+                           (Path(row[0]).name == Path(path).name or row[1] in (writer, completed)))
+                          or (rel is None and not same_name_other and Path(row[0]).name == Path(path).name))
                      and any(artifact_context.scope_matches(declaration.removeprefix("artifacts/"), node.get("write_scope"))
                              and artifact_context.scope_matches(row[0].removeprefix("artifacts/"), node.get("write_scope"))
                              for node in nodes)]
         if len(same_node) == 1:
             return same_node[0][1], "manifest", same_node[0]
-    source = target.get("from")
-    rel = (source if isinstance(source, str) and source.startswith("artifacts/") else
-           "artifacts/" + source if isinstance(source, str) else None)
+    if not common and len(final) == 1 and final[0][0] not in claimed and (
+            (rel is None and not same_name_other) or rel == final[0][0]):
+        return final[0][1], "manifest", final[0]
     copy = next((row for row in manifest_rows if row[0] == rel), None)
-    if not complete and copy and copy[1] == hex_sha256(target.get("completed_sha256")):
+    if not complete and copy and copy[0] not in claimed and copy[1] == completed:
         return copy[1], "manifest", copy
-    version = target.get("version") or {}
-    writer = hex_sha256(version.get("sha256")) if isinstance(version, dict) else None
     evidence = next((row for row in manifest_rows if row[0] == target.get("rel")), None)
     return writer, "writer-record", evidence
 

@@ -3529,6 +3529,88 @@ class RecoveryTest(ProducerTestBase):
                 self.assertEqual(fact["version"]["source"], "manifest")
                 self.assertEqual(fact["artifact_id"], copy["artifact_id"])
 
+    def test_document_copy_attribution_with_git_and_multiple_targets(self):
+        import deliverables as d
+        self.activate()
+        digest = lambda body: hashlib.sha256(body).hexdigest()
+        for case in ("git-commit", "git-unchanged", "git-final-mismatch", "plain-two-targets", "plain-explicit"):
+            with self.subTest(case=case):
+                project = Path(self._tmp.name) / case
+                project.mkdir()
+                env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                       "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+                is_git = case.startswith("git-")
+                body = b"published guide"
+                if is_git:
+                    git("init", "-q")
+                    if case == "git-unchanged":
+                        (project / "guide.md").write_bytes(body)
+                        git("add", "guide.md")
+                    git("commit", "-qm", "initial", "--allow-empty")
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=case, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                if is_git:
+                    (project / "guide.md").write_bytes(body)
+                    if case != "git-unchanged":
+                        git("add", "guide.md")
+                        git("commit", "-qm", "publish")
+                    self.write_output(run, "draft/guide.md", b"obsolete draft")
+                    if case == "git-final-mismatch":
+                        self.write_output(run, "draft/final/guide.md", b"different final")
+                    self.write_output(run, "draft/target.json", json.dumps(
+                        {"path": "guide.md", "version": {"sha256": digest(body)}}).encode())
+                    self.close(route, route_file, commit=git("rev-parse", "HEAD"))
+                else:
+                    examples = (("web", b"web guide", "draft/web/guide.md"),
+                                ("mobile", b"mobile guide", "draft/mobile-handbook.md")) if case == "plain-two-targets" else (
+                                ("", body, "draft/final-copy.md"),)
+                    if case == "plain-explicit":
+                        self.write_output(run, "draft/guide.md", b"obsolete draft")
+                    for name, data, copy_path in examples:
+                        destination = project / name / "guide.md"
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        destination.write_bytes(data)
+                        self.write_output(run, copy_path, data)
+                        declaration = f"draft/{name}/target.json" if name else "draft/target.json"
+                        self.write_output(run, declaration, json.dumps({"path": str(destination.relative_to(project)),
+                            "from": copy_path, "version": {"sha256": digest(data)}}).encode())
+                    self.close(route, route_file)
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                ids = {row["locator"]["path"]: row["artifact_id"] for row in manifest["artifact_revisions"]}
+                facts = {str(Path(row["path"]).relative_to(project)): row for row in
+                         d.cycle_results(self.root, record, git=True) if row.get("kind") == "document"}
+                if case == "git-unchanged":
+                    self.assertEqual(facts, {})
+                elif case == "git-commit":
+                    self.assertEqual(facts["guide.md"]["version"]["source"], "commit-tree")
+                    self.assertEqual(facts["guide.md"]["version"]["sha256"], digest(body))
+                    self.assertEqual(facts["guide.md"]["artifact_id"], ids["artifacts/draft/target.json"])
+                elif case == "git-final-mismatch":
+                    self.assertEqual(facts["guide.md"]["version"], {"kind": "unknown"})
+                    self.assertEqual(facts["guide.md"]["note"], "target-mismatch")
+                    self.assertEqual(facts["guide.md"]["artifact_id"], ids["artifacts/draft/final/guide.md"])
+                else:
+                    for name, data, copy_path in examples:
+                        rel = f"{name}/guide.md" if name else "guide.md"
+                        self.assertEqual(facts[rel]["version"]["sha256"], digest(data))
+                        self.assertEqual(facts[rel]["artifact_id"], ids["artifacts/" + copy_path])
+                    d.update(self.root, run["cycle_id"], git=True)
+                    destinations = {str(project / name / "guide.md") for name, _, _ in examples}
+                    entries = [row for row in d.entrance_snapshot(self.root)["deliverables"]
+                               if row.get("target") in destinations]
+                    self.assertEqual(len(entries), len(examples))
+                    self.assertEqual(len({row["id"] for row in entries}), len(examples))
+                    self.assertTrue(all(row.get("state") != "changed-after-record" for row in entries))
+
     def test_completed_document_ignores_stale_from_copy(self):
         import deliverables as d
         self.activate()
