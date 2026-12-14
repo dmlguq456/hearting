@@ -275,7 +275,7 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
                 return con.execute("SELECT status, body, headline, op_id FROM records "
                                    "JOIN sync_frontier ON id=record_id WHERE id=?", (rid,)).fetchall()
 
-        for kind in ("add", "update", "same-text", "legacy"):
+        for kind in ("add", "update", "same-text", "legacy", "legacy-digest"):
             with self.subTest(kind=kind):
                 key = "date-" + kind
                 batch = "local-" + kind
@@ -285,10 +285,13 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
                 local = self.tidy("a", batch, LAST, SAID_LAST, T2, key=key)
                 rid, = local["preference_updated" if kind == "update" else "added"]
                 journal = self.root / "state-a/hearting/session-tidy/runs" / batch / "undo.json"
-                if kind == "legacy":
+                if kind.startswith("legacy"):
                     doc = json.loads(journal.read_text())
                     for field in ("write_op", "applied_sha"):
                         doc["ops"][0].pop(field, None)
+                    if kind == "legacy-digest":
+                        for field in ("planned", "written"):
+                            doc["ops"][0].pop(field)
                     journal.write_text(json.dumps(doc))
                 self.tidy("b", "peer-" + kind, OTHER, SAID_OTHER, T3, key=key)
                 self.sync("a", "b", "a")
@@ -308,6 +311,24 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
                 self.sync("a", "b")
                 for replica in ("a", "b"):
                     self.assertEqual(current(replica, rid), chosen)
+                if kind.startswith("legacy"):
+                    later = f"later-{kind}"
+                    if kind == "legacy":
+                        edit = self.tidy("a", later, FIRST, SAID_FIRST, T5, key=key)
+                        self.assertEqual(edit["preference_updated"], [rid])
+                    else:
+                        path = self.root / "work" / f"{later}.json"
+                        path.write_text(json.dumps({"schema_version": 1, "batch_id": later,
+                                                   "actions": [{"kind": "reinforce", "target_id": rid}]}))
+                        self.mem("a", "tidy-apply", str(path), "--cwd", str(self.project))
+                    self.mem("a", "tidy-undo", later)
+                    restored = current("a", rid)
+                    self.assertEqual(restored[0][:3], chosen[0][:3])
+                    self.assertNotEqual(restored[0][3], chosen[0][3])
+                    self.assertEqual(self.mem("a", "tidy-undo", batch, ok=False).returncode, 1)
+                    self.sync("a", "b")
+                    for replica in ("a", "b"):
+                        self.assertEqual(current(replica, rid), restored)
 
     def test_an_older_builds_id_is_the_rules_address_on_both_stores(self):
         rid = self.driver("a", (

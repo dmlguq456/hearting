@@ -745,6 +745,18 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(self.mem("tidy-undo", "b3", ok=False).returncode, 1)
         self.assertEqual(self.active()[rid]["body"], "Dates go in a caption under the table.")
 
+    def test_legacy_add_can_still_be_undone_after_a_reversed_update(self):
+        (rid,) = self.tidy([self.pref_action(source_key="legacy")], "base", convo(("user", SAID, T1)))["added"]
+        previous = json.loads(self.journal("base").read_text())
+        for field in ("planned", "written", "write_op", "applied_sha"):
+            del previous["ops"][0][field]
+        self.journal("base").write_text(json.dumps(previous))
+        self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="legacy")], "later",
+                  convo(("user", SAID_LAST, T2)))
+        self.mem("tidy-undo", "later")
+        self.mem("tidy-undo", "base")
+        self.assertEqual(self.record(rid)[0], "superseded")
+
     def test_legacy_update_journal_preserves_later_pending_words(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
         self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")], "b2",

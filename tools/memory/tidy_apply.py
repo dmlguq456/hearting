@@ -212,10 +212,10 @@ def _matches_journal_write(mem, con, op: dict, chain=()) -> bool:
         return (state is not None and op.get("applied_sha", {}).get(rid) == _undo_state_sha(state)
                 and _preference_head_matches(mem, con, rid, _expected_head(chain, op, rid)))
     if str(op.get("source") or "").startswith("pref:"):
-        # An older journal has no operation ID. An explicit resolution still
-        # proves that the current choice belongs to a later writer.
-        head = _head_operation(mem, con, rid)
-        if head and head[1].get("reason") in ("explicit-conflict-resolution", "explicit-split-key-resolution"):
+        # Legacy journals kept only the result. Check which write produced it
+        # before comparing that result, even after an intervening undo.
+        reason = "record-write" if op["op"] == "add" else "source-upsert"
+        if not _preference_head_matches(mem, con, rid, None, legacy_reason=reason):
             return False
     if "written" in op:
         written = op["written"]
@@ -1131,10 +1131,10 @@ def _expected_head(chain, op: dict, rid: str) -> Optional[str]:
     return head
 
 
-def _preference_head_matches(mem, con, rid, expected):
+def _preference_head_matches(mem, con, rid, expected, *, legacy_reason=None):
     """Walk back only fully reversed tidy operations in this record's unique lineage."""
     heads = _heads(con, rid)
-    if not expected or not heads or len(heads) != 1:
+    if not (expected or legacy_reason) or not heads or len(heads) != 1:
         return False
     current, pending, seen = heads[0], [], set()
     reversed_writes = {"tidy-undo-update": "source-upsert", "tidy-undo-reinforce": "reinforce"}
@@ -1151,10 +1151,13 @@ def _preference_head_matches(mem, con, rid, expected):
             parents = next((f["heads"] for f in payload["frontiers"] if f["record_id"] == rid), [])
         except (ValueError, TypeError, KeyError):
             return False
-        if (not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], str)
-                or payload.get("kind") != "put" or not isinstance(origin, dict) or origin.get("actor") != ACTOR):
+        if payload.get("kind") != "put" or not isinstance(origin, dict) or origin.get("actor") != ACTOR:
             return False
         reason = origin.get("reason")
+        if not pending and legacy_reason and reason == legacy_reason:
+            return True
+        if not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], str):
+            return False
         if reason in reversed_writes:
             pending.append(reversed_writes[reason])
         elif pending and reason == pending[-1]:
