@@ -793,7 +793,7 @@ SHOTS = {
              "Rate limiting route (code(standard) in blue, its time at the right end of the first line) at 2/4 execute: its owner with a context gauge row and what it is doing now, and the execute worker in a box under the stage text, with its own context row and what it is doing now, under the dispatch rule, and, under the request rule, the peer request Test run to [b2] "
              "at a partial answer; MESSAGES with a reply from [b2] and a note to [9c]; MEM with a project decision, a "
              "global lesson, and a correction; RESOURCES with the two hosts' CPU and memory and the busy GPU of each with the session that holds it; USAGE with Claude, Codex, and OpenCode; and on the window's last line "
-             "the working folder and hearting v4.46.0."),
+             "the working folder and the hearting version."),
     "overview": (1440, 810, "Fleet's OVERVIEW at the same moment: eight sessions in four projects across Claude Code, "
                  "Codex, and OpenCode. Session [4f] runs Rate limiting at 46%, the Codex session [b2] runs the Test run "
                  "for [4f] with 31 of 40 suites passing, and [9c] waits for an answer; below, the two open routes with "
@@ -819,7 +819,7 @@ SHOTS = {
               "the project status document in a popup in the middle of the window, with the one line, the decisions "
               "needed, what is next, and what closed recently; behind it the conversation and the panel in gray, and "
               "on the popup's bottom line STATUS, ROUTE, and MESSAGES. On the window's last line the working folder "
-              "and hearting v4.46.0."),
+              "and the hearting version."),
     "panel-question": (930, 542, "The bottom layout in a 100-column window: the panel under the native area, with the "
                        "session's head, the 2 QUESTIONS box with a rose border, the first question, its three choices "
                        "as text, the first recommended, and answer, Ctrl+] at the right; then messages and the usage "
