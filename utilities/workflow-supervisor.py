@@ -38,6 +38,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -826,17 +827,17 @@ def _registry_rows(jobs_path):
         raw = Path(jobs_path).read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise SupervisorError(f"jobs registry unreadable: {exc}") from exc
-    rows = []
-    for line in raw.splitlines():
-        fields = line.split("\t")
-        if len(fields) != 6:
-            continue
-        metadata = dict(
-            part.split("=", 1) for part in fields[5].split(",") if "=" in part
-        )
-        rows.append({"time": fields[0], "status": fields[1], "repo": fields[2],
-                     "worktree": fields[3], "slug": fields[4], "meta": metadata})
-    return rows
+    return [row for row in map(_registry_row, raw.splitlines()) if row is not None]
+
+
+def _registry_row(line):
+    """One registry line as a row, or None."""
+    fields = line.split("\t")
+    if len(fields) != 6:
+        return None
+    metadata = dict(part.split("=", 1) for part in fields[5].split(",") if "=" in part)
+    return {"time": fields[0], "status": fields[1], "repo": fields[2],
+            "worktree": fields[3], "slug": fields[4], "meta": metadata}
 
 
 def registered_evidence(armed):
@@ -4744,12 +4745,104 @@ def owner_completion_delivery(route, route_file, jobs_path, rows=None):
         return None
 
 
+def _launch_evidence(meta):
+    """What the registry says about the native start: ``True`` once the launch fence attested it
+    (``launch_started=1``, written right before the payload runs), ``False`` for a typed never-started
+    outcome, else ``None``. A log or prompt file on disk is not start evidence: both exist before launch."""
+    if meta.get("launch_started") == "1":
+        return True
+    if meta.get("launch_outcome") in {"never-launched", "reaped-before-publish"}:
+        return False
+    return None
+
+
+def _memory_reader_refusal():
+    """Why the caller may not read the memory delivery detail, or None. The detail is for the person
+    and the main session (the adopted direction); a registered worker keeps the ordinary status."""
+    import session_tidy
+    if session_tidy.is_worker() or os.environ.get("AGENT_SESSION_ROLE", "").lower() in {
+            "owner", "worker", "auxiliary", "reviewer"}:
+        return ("memory-detail-main-session-only: the memory delivery detail is read by the person and "
+                "the main session; a worker reads status without --memory/--attempt")
+    return None
+
+
+def _memory_delivery(route, rows, attempt=None, *, route_file=None, jobs_path=None):
+    """Which saved preferences each attempt's stored prompt carried, why, and their state now (read-only).
+
+    The evidence is the prompt file the launcher keeps next to the attempt's log. It is written before the
+    process starts, so each entry also says whether the attempt launched; a pruned or unreadable prompt or
+    log is that attempt's own result and never stops the others. An explicit attempt whose settled row was
+    moved to the registry archive is read from there, without restoring it. Whether a record still qualifies
+    is judged for that attempt's own labels (from the route status loaded) and worktree.
+    """
+    import worker_bootstrap as WB
+    from dispatch_log_retention import _prompt_name_for_log_name
+    identity = route["route_id"]
+    rows = list(rows or ())
+    if attempt and jobs_path and not any(row["meta"].get("attempt_id") == attempt for row in rows):
+        try:
+            from dispatch_registry_archive import archived_rows
+            rows += [row for row in map(_registry_row, archived_rows(jobs_path, "attempt_id=" + attempt)) if row]
+        except (OSError, ValueError):
+            pass
+    seen, report = set(), []
+    for row in reversed(rows):   # the newest row of an attempt carries its latest facts
+        meta = row["meta"]
+        aid = meta.get("attempt_id")
+        if (not aid or aid in seen or identity not in (meta.get("route_id"), meta.get("owner_route_id"))
+                or (attempt and aid != attempt)):
+            continue
+        seen.add(aid)
+        log = Path(str(meta.get("log_file") or ""))
+        name = _prompt_name_for_log_name(log.name, meta.get("harness")) if log.name else None
+        entry = {"attempt_id": aid, "node": meta.get("route_node"), "harness": meta.get("harness"),
+                 "unit": meta.get("unit"), "launched": _launch_evidence(meta), "evidence": "none",
+                 "records": [], "prompt": "prompt-not-kept"}
+        if name:
+            try:
+                with open(log.with_name(name), "rb") as handle:   # text and time from the one opened file
+                    mtime = os.fstat(handle.fileno()).st_mtime
+                    text = handle.read().decode("utf-8", "replace")
+                entry["prompt"] = "kept"
+            except FileNotFoundError:
+                text = None
+            except (OSError, ValueError):
+                text, entry["prompt"] = None, "prompt-unreadable"
+            if text is not None:
+                delivered = WB.parse_delivered_memory(text, aid)
+                try:
+                    labels = list(WB._work_style_labels(SimpleNamespace(
+                        worker_type=meta.get("worker_type"), unit=meta.get("unit"),
+                        route_file=str(route_file or meta.get("route_file") or ""), owner_route_binding=None)))
+                except Exception:
+                    labels = None
+                states = WB.memory_record_states(
+                    delivered["records"], datetime.fromtimestamp(mtime).isoformat(timespec="seconds"),
+                    labels=labels, worktree=row.get("worktree"), evidence=delivered["evidence"])
+                entry["evidence"] = delivered["evidence"]
+                entry["records"] = [{k: v for k, v in item.items() if k != "body"} | {"state": states[item["id"]]}
+                                    for item in delivered["records"]]
+        report.append(entry)
+    report.reverse()
+    return report
+
+
 def cmd_status(args):
     jobs = getattr(args, "jobs", None)
-    try:
-        route_file = route_module().resolve_route_argument(args.route, jobs)
+    given_attempt = getattr(args, "attempt", None)
+    if not args.route and not given_attempt:
+        raise SupervisorError("status needs --route, or --attempt alone to find its route")
+    if getattr(args, "memory", False) or given_attempt:
+        refusal = _memory_reader_refusal()
+        if refusal:
+            raise SupervisorError(refusal)
+    try:   # an attempt id resolves through the same registry/archive lookup `--route` already accepts
+        route_file = route_module().resolve_route_argument(args.route or given_attempt, jobs)
     except ValueError as exc:
         raise SupervisorError(str(exc)) from exc
+    if not args.route and not Path(route_file).is_file():
+        raise SupervisorError(f"unknown attempt {given_attempt}: no registry row names a route for it")
     route = load_route(route_file)
     ledger = ledger_for(route, jobs)
     state = ledger.read_only_state()
@@ -4860,6 +4953,11 @@ def cmd_status(args):
     except Exception:
         steps = {}
     payload["next_steps"] = {node: line for node, line in steps.items() if line}
+    if getattr(args, "memory", False) or getattr(args, "attempt", None):
+        payload["memory_delivery"] = _memory_delivery(route, registry_rows, given_attempt,
+                                                      route_file=route_file, jobs_path=registry_path)
+        if given_attempt and not payload["memory_delivery"]:
+            raise SupervisorError(f"attempt {given_attempt} is not an attempt of route {route['route_id']}")
     if args.json:
         print(json.dumps(payload, sort_keys=True, indent=2))
     else:
@@ -4889,6 +4987,14 @@ def cmd_status(args):
                 print(f"delivery   {item['attempt_id']} {item['state']} {item['reason']}")
         for item in tier_notes:
             print(f"tier       {item['node']} {item[TIER_NOTE_KEY]}")
+        for entry in payload.get("memory_delivery") or []:
+            launch = {True: "launch attested", False: "prepared only, never launched",
+                      None: "launch not recorded"}[entry["launched"]]
+            print(f"memory     {entry['attempt_id']} {entry['node'] or '-'} {entry['harness'] or '-'}: "
+                  f"{len(entry['records'])} record(s), prompt {entry['prompt']}, {launch}, "
+                  f"evidence {entry['evidence']}")
+            for item in entry["records"]:
+                print(f"           {item['id']} [{item['form']}] {item['why'] or 'matched: (not recorded)'} -> {item['state']}")
     return 0
 
 
@@ -5440,9 +5546,12 @@ def build_parser():
                                     "so `frame_interview.py render-intent` can consume them")
 
     status = sub.add_parser("status", help="portable workflow/stage/resource projection")
-    status.add_argument("--route", required=True, help="route ID or route file")
+    status.add_argument("--route", help="route ID or route file (optional with --attempt)")
     status.add_argument("--jobs")
     status.add_argument("--json", action="store_true")
+    status.add_argument("--memory", action="store_true",
+                        help="also list the saved preferences each attempt's prompt carried, why, and their state now")
+    status.add_argument("--attempt", help="one attempt id: lists its memory; alone it finds the attempt's route")
 
     complete = sub.add_parser("complete", help="verify terminal gates, then close the workflow")
     complete.add_argument("--route", required=True)

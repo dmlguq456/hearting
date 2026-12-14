@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -304,13 +305,6 @@ class SessionPlan(NamedTuple):
         return "resumed" if self.kind == "resumed" else f"fresh:{self.reason}"
 
 
-def _log_text(meta) -> str:
-    try:
-        return Path(meta.get("log_file") or meta.get("log") or "").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-
-
 # The session a supervised owner announces before its first turn (Claude and OpenCode supervisors).
 SUPERVISOR_SESSION = re.compile(r'"type"\s*:\s*"dispatch\.supervisor\.session"[^\n]*?"session_id"\s*:\s*"([^"]+)"')
 
@@ -319,15 +313,27 @@ def session_id_of(meta) -> str:
     """The harness session a finished turn ran in ('' when it cannot be read)."""
     if meta.get("session_id"):
         return meta["session_id"]
-    text = _log_text(meta)
-    announced = SUPERVISOR_SESSION.search(text) if meta.get("worker_type") == "owner" else None
-    if announced:
-        return announced.group(1)
-    harness = meta.get("harness")
     pattern = {"codex": r'"thread_id"\s*:\s*"([^"]+)"', "opencode": r'"sessionID"\s*:\s*"([^"]+)"',
-               "claude": r'"session_id"\s*:\s*"([^"]+)"'}.get(harness)
-    found = re.search(pattern, text) if pattern else None
-    return found.group(1) if found else ""
+               "claude": r'"session_id"\s*:\s*"([^"]+)"'}.get(meta.get("harness"))
+    owner = meta.get("worker_type") == "owner"
+    fallback = ""
+    # A retained chain may span large JSONL logs. Stop at the native ID unless an
+    # owner announcement can supersede it, and never read a pipe or linked file.
+    try:
+        fd = os.open(meta.get("log_file") or meta.get("log") or "", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as log:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return ""
+            for line in log:
+                if owner and (announced := SUPERVISOR_SESSION.search(line)):
+                    return announced.group(1)
+                if pattern and not fallback and (found := re.search(pattern, line)):
+                    fallback = found.group(1)
+                    if not owner:
+                        return fallback
+    except OSError:
+        return ""
+    return fallback
 
 
 def session_file(meta, session_id) -> Optional[Path]:
@@ -482,6 +488,18 @@ def _refused_turn(jobs, prev_attempt_id) -> bool:
         return False
 
 
+def _resume_memory_metadata(args, jobs, predecessor, metadata_block):
+    import worker_bootstrap as wb
+
+    block = wb.memory_changes_block(jobs, predecessor, attempt_id=getattr(args, "attempt_id", ""),
+                                    labels=list(wb._work_style_labels(args)),
+                                    worktree=getattr(args, "worktree", None),
+                                    owner_field_only=bool(owner_predecessor(args)))
+    if block:
+        return metadata_block.rstrip("\n") + f"\n\n{block}\n"
+    return metadata_block
+
+
 def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
     """What the continued turn is told. A woken session already holds the brief and the kernel's rules:
     it gets this turn's dispatch facts and text. A capacity retry finishes the existing report.
@@ -489,6 +507,9 @@ def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
     number = int(getattr(args, "turn", 0) or 2)
     text = getattr(args, "continuation_text", "") or ""
     after_capacity = bool(getattr(args, "automatic_retry_of", None))
+    resumed = plan is not None and plan.kind == "resumed"
+    if resumed:
+        metadata_block = _resume_memory_metadata(args, jobs, args.continues_attempt_id, metadata_block)
     previous = previous_result(jobs, args.continues_attempt_id, after_capacity=after_capacity)
     carried = f"Previous turn's result (turn {number - 1}):\n{previous}\n\n" if previous else ""
     if after_capacity:
@@ -498,13 +519,13 @@ def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
         report = ("Finish the interrupted turn's report under artifact_output_dir. "
                   "If that file already exists, continue from what is there. Keep earlier findings.")
         request = f"{carried}Request for the interrupted turn:\n{text.rstrip()}\n"
-        if plan is not None and plan.kind == "resumed":
+        if resumed:
             return (f"{opening} in this session within the same scope. {report} End as before.\n\n"
                     f"{metadata_block}\n{request}")
         reason = plan.reason if plan else "session-missing"
         return (f"{brief.rstrip()}\n\n{opening} in a fresh session ({reason}) within the same scope. "
                 f"{report}\n\n{request}")
-    if plan is not None and plan.kind == "resumed":
+    if resumed:
         return (f"This is turn {number} of the same assignment, in the same session. The dispatch facts below "
                 f"are this turn's: write this turn's report under its artifact_output_dir, and keep the "
                 f"earlier report as it is. End as before.\n\n{metadata_block}\n{carried}"
@@ -583,6 +604,8 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
     before, the same new text and why it starts fresh."""
     reason = plan.reason if plan is not None and plan.kind != "resumed" else "session-missing"
     resumed = plan is not None and plan.kind == "resumed"
+    if resumed:
+        metadata_block = _resume_memory_metadata(args, jobs, owner_predecessor(args), metadata_block)
     if getattr(args, "continues_attempt_id", None) and not getattr(args, "automatic_retry_of", None):
         from dispatch_owner_input import correction_refs
         route_id = getattr(args, "route_id", None) or getattr(getattr(args, "owner_route_binding", None), "route_id", "")
@@ -610,6 +633,9 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
             # The woken session holds the later request itself, but its children read this
             # launch's refs: carry that request's ref through the replacement lineage too.
             taken_over_turn(jobs, args.automatic_retry_of, args=args)
+        # A retry without a recovery brief still needs a request after the dispatch facts.
+        if not recovery:
+            recovery = "\n\nRequest for the interrupted turn:\nContinue the existing assignment.\n"
         return (f"This continues the earlier owner's work on the same route, in its own session, as a new attempt. "
                 f"{OWNER_SCOPE} The dispatch facts below are this attempt's. Read the context that follows, then "
                 f"continue; end with the final handoff as before.\n\n{metadata_block}{recovery}")
