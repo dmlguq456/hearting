@@ -91,6 +91,7 @@ const code=text.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(text.match(/^const CURS
 function make(){
   const written=[],opened=[];
   const s={Buffer,String,epoch:0,nativeEpoch:0,lastEnter:-1,typed:0,edited:0,moused:0,empty:true,keyTail:'',paste:false,relay:false,
+    harness:'codex',submitted:0,nativeDisplay:require(process.argv[1]+'/native-display.cjs'),
     currentDelivery:null,screenRevision:0,keyRevision:-1,keyAt:0,performance:{now:()=>0},settings:undefined,table:null,
     fleetView:undefined,heldBytes:0,activated:true,ended:false,succeeding:false,
     block:{focused:false,question:null,answeredEscape:()=>false},popupShown:()=>false,sections:()=>['FLEET'],
@@ -118,6 +119,32 @@ for(const reads of [['\x1ba\x1d'],['\x1ba','\x1d'],['\x1b','a','\x1d'],['x','\x1
 {const m=make();m.s.input(Buffer.from('\x1b\x1d'));a.deepEqual(m.opened,['FLEET']);}
 // A typed Alt+letter is typing for readiness (not a quiet key).
 {const m=alt('\x1ba');a.equal(m.s.typed,m.s.nativeEpoch);}
+// Feed the actual packet decoder and native input path. The local-command
+// PTY test exercises the same path with real VT cells and the painted hint.
+const left='\x1b[D',ss3='\x1bOD',hint='  ← for agents',id='  00000000-0000-4000-8000-000000000001';
+function route(reads,rows=['› Ask Codex','',id,hint],opts={}){
+  const m=make(),s=m.s;
+  const getLine=i=>rows[i]===undefined?null:{translateToString:()=>rows[i],
+    getCell:x=>({getChars:()=>rows[i][x]||'',isDim:()=>rows[i]==='› Ask Codex'})};
+  Object.assign(s,{terminal:{rows:rows.length,cols:60,buffer:{active:{baseY:0,viewportY:0,getLine}}}},opts);
+  const decoder=require(process.argv[1]+'/panel-mouse.cjs')({
+    bytes:s.input,suppressed:()=>false,pasting:()=>s.paste,frameLeft:()=>s.harness==='codex'});
+  for(const chunk of reads)decoder.feed(Buffer.from(chunk,'latin1'));
+  decoder.flush();
+  return m.written.join('');
+}
+for(const key of [left,ss3]){
+  for(let i=1;i<key.length;i++)a.equal(route([key.slice(0,i),key.slice(i)+'a']),'a');
+  a.equal(route([key+key]),'');
+}
+a.equal(route([left],['› Ask Codex','',id]),''); // narrow, no help row
+a.equal(route([left],['›','',hint]),'');
+for(const rows of [['› real draft','',id,hint],['›','line two','',id,hint],['› Select a chat','',hint],
+                   ['› Ask Codex','','  /agents','  Enter to select'],['›','',id,'  f12 for agents']])
+  a.equal(route([left],rows),left);
+for(const harness of ['claude','opencode'])a.equal(route([left],undefined,{harness}),left);
+for(const keys of ['a'+left,'\x1b[200~'+left+'\x1b[201~','\x1b[1;5D','\x1b[1;2D','\x1b[1;3D','/agents\r'])
+  a.equal(route([keys]),keys);
 """
         result = node(script)
         self.assertEqual(result.returncode, 0, result.stderr)

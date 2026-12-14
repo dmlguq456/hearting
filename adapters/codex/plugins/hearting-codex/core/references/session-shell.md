@@ -9,6 +9,14 @@ enable` to enable it again. Noninteractive commands
 and an unavailable shell runtime execute the original CLI without starting a
 second native session. Herdr, cmux and tmux remain optional attachments.
 
+**Left stays in the conversation.** In a wrapped Codex chat the shell ignores
+plain Left on an empty prompt and hides the corresponding agents hint. Use
+`/agents` to switch deliberately. Draft editing, modified arrows, pastes and
+menus keep their keys. The shell reads the native composer without changing
+Codex's keymap, shared server or update settings. Claude Code already has
+an [installer default](../../adapters/claude/README.md#left-arrow-stays-in-the-conversation)
+for the same shortcut. No OpenCode binding changes.
+
 A wrapped pane is its native session's seat. The one attachment whose PTY owner
 (with its exact birth) leads the pane's foreground names the native process and
 session; retire, session tidy and agent discovery use that join once instead of

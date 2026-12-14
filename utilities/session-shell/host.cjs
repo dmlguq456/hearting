@@ -1867,6 +1867,10 @@ function render() {
     const selectedChanged=!!observed?.model&&(observed.model!==displayValues.model||(observed.effort||'')!==(displayValues.effort||''));
     const footerMask=fleetView?{rows:new Set(),cells:new Map()}:nativeDisplay.footerConcealment(harness,nativeLines,sid,nativeFooter,paintedCommon,(panelModel.status||[]).map(row=>row.map(p=>p.text).join('')));
     const concealed=footerMask.rows;
+    if(!fleetView&&harness==='codex'){
+      const left=nativeDisplay.codexEmptyLeft(terminal);
+      if(left?.mask)footerMask.cells.set(left.y,left.mask);
+    }
     let notice=-1,ownLine=-1;
     // Codex's footer row and OpenCode's bottom bar (rule 60): the row itself becomes the shell's line.
     if(!fleetView&&activated&&!relay&&harness!=='claude'){const own=nativeDisplay.footerRows(harness,nativeLines);for(const y of own)concealed.add(y);ownLine=own.at(-1)??-1;}
@@ -2561,6 +2565,7 @@ function displayReporter(req){
 mouseInput=require('./panel-mouse.cjs')({
   suppressed:()=>relay||!!fleetView,
   pasting:()=>paste||block.pasting||settingsPaste,
+  frameLeft:()=>harness==='codex'&&!settings&&!table&&!block.focused&&!currentDelivery,
   bytes:inputBytes,
   mouse:(code,x,y,release,raw)=>{
     if(popupMouse(code,x,y,release))return;
@@ -2735,6 +2740,12 @@ function inputBytes(data) {
       view.child.write('\x1b\x1bq');
       const rest=data.subarray(exit+1);if(rest.length){observeInput(rest);child.write(rest);}return;
     }
+    // The mouse decoder has framed this key. A keystroke still waiting
+    // for its first paint may have put text in a previously empty prompt.
+    if(data[0]===27&&!paste&&!keyTail&&/^\x1b(?:\[(?:1(?:;1)?)?D|OD)$/.test(data.toString('latin1'))
+        &&harness==='codex'&&!block.focused
+        &&(typed<=Math.max(0,submitted)||keyRevision!==screenRevision||eraseStreak)
+        &&nativeDisplay.codexEmptyLeft(terminal))return;
     const offset=data.indexOf(0x1d);
     if(offset<0){observeInput(data);child.write(data,latencyWrite());return;}
     const prefix=data.subarray(0,offset);

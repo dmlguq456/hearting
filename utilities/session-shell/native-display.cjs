@@ -202,6 +202,35 @@ function footerRows(harness,lines){
   }
   return [];
 }
+
+// Codex paints the shortcut with the empty composer, even during an active
+// turn. Read the native rows, never the panel or the last idle observation.
+// A narrow footer can drop the hint. In that case require a dim placeholder
+// and a recognizable status line. A draft or a menu wins over stale help.
+function codexEmptyLeft(terminal) {
+  const buffer=terminal.buffer.active;
+  if(buffer.viewportY!==buffer.baseY)return null;
+  const row=y=>buffer.getLine(buffer.baseY+y);
+  const text=y=>row(y)?.translateToString(true)||'';
+  let y=terminal.rows-1;
+  const bottom=Math.max(0,y-5);
+  while(y>=bottom&&!text(y).trim())y--;
+  if(y<=bottom)return null;
+  const help=text(y),hint=/^ *← for agents(?: · |(?= +|$))/.exec(help);
+  const status=s=>/^ +[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?: |$)/i.test(s);
+  if(!hint&&!status(help)&&!/^ +\? for shortcuts(?: |$)/.test(help))return null;
+  // The prompt ends in one blank row, followed by an optional status
+  // row and the help line. Do not treat a second draft line as status.
+  const p=text(y-1).trim()?y-3:y-2;
+  if(p<bottom||text(p+1).trim()||!/^›(?: |$)/.test(text(p)))return null;
+  const prompt=row(p);
+  for(let col=1;col<terminal.cols;col++){
+    const cell=prompt.getCell(col);
+    if(cell?.getChars().trim()&&!cell.isDim())return null;
+  }
+  if(!hint&&!text(p).slice(1).trim())return null;
+  return {y,mask:hint?.[0].length||0};
+}
 // Spec rule 49 (d): the one narrow-width judgment. Beside the native area an open panel
 // folds by itself when the native area would be left under NATIVE_MIN columns, and opens
 // again when there is room. The judgment stands only while the person has not chosen: a
@@ -290,4 +319,4 @@ function titleSequence(title) {
   const text=[...String(title).replace(/[\x00-\x1f\x7f-\x9f]/g,'')].slice(0,1024).join('');
   return '\x1b]2;'+text+'\x07';
 }
-module.exports={layout,fold,foldRows,NATIVE_MIN,REOPEN_MARGIN,observe,firstLine,hiddenFooterRows,footerConcealment,footerRows,claudeStatusRows,blockHeight,titleSequence,publisher};
+module.exports={layout,fold,foldRows,NATIVE_MIN,REOPEN_MARGIN,observe,firstLine,hiddenFooterRows,footerConcealment,footerRows,codexEmptyLeft,claudeStatusRows,blockHeight,titleSequence,publisher};
