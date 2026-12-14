@@ -573,7 +573,10 @@ class HomeRoundTest(_Home):
                          session_shell.FIRST_INPUT_CLOSED)
         self.assertIsNone(pm._read_pending(ref).get("bound_to"))
         self.assertEqual(len(self.injects()), 1)
-        self.assertEqual(len(self.notices()), 1)
+        (notice,) = self.notices()
+        # The window's own first input made that session: the notice says so, not that a person typed.
+        self.assertIn("다른 첫 입력", notice["text"])
+        self.assertNotIn("사람이 먼저", notice["text"])
 
     def test_the_runner_closes_the_rows_duty(self):
         self.window["empty"] = False
@@ -587,6 +590,98 @@ class HomeRoundTest(_Home):
         peer._resume_message_obligation(duty, store)
         self.assertEqual((store.get(duty["id"])["state"], store.get(duty["id"])["observation"]["reason"]),
                          ("cancelled", session_shell.FIRST_INPUT_CLOSED))
+        self.assertEqual(len(self.notices()), 1)
+
+    def duty(self, ref):
+        SCHEDULE(pm._read_pending(ref), self.pane, pane=self.pane)  # the duty the send left
+        store = peer.peer_obligations.ObligationStore()
+        return store, store.get("message-" + ref)
+
+    def test_an_earlier_rounds_held_row_is_not_bound_at_a_later_rounds_receipt(self):
+        self.window["empty"] = False
+        _code, line = self.prompt("round 0, held")
+        held = REF.search(line)[1]
+        self.publish("opencode", sid=MADE)  # the person's own prompt; no pass sees it
+        self.new_round(2)
+        self.window["empty"] = True
+        _code, line = self.prompt("round 2, first")
+        self.assertEqual(len(self.injects()), 1)
+        self.publish("opencode", sid=AGAIN)
+        self.assertEqual(self.receive(self.payloads[-1]["text"], AGAIN), 0)
+        self.assertIsNone(pm._read_pending(held).get("bound_to"))
+        self.assertNotIn(held, [item["ref"] for item in pm.pending_messages({"harness": "opencode", "session_id": AGAIN})])
+        self.assertEqual(session_shell.deliver_pending(held, "opencode", None).get("reason"),
+                         session_shell.FIRST_INPUT_CLOSED)
+        self.assertEqual(len(self.injects()), 1)
+        (notice,) = self.notices()
+        self.assertIn("opencode:" + AGAIN, notice["text"])
+
+    def test_a_mate_waits_while_its_rounds_first_input_is_in_flight(self):
+        _code, line = self.prompt("first")
+        first = REF.search(line)[1]
+        self.window["empty"] = False
+        _code, line = self.prompt("second")
+        mate = REF.search(line)[1]
+        self.assertEqual(pm._read_pending(first)["state"], "queued")
+        self.made()  # the seat takes the session before the first input's receipt
+        self.window["empty"] = True
+        self.assertEqual(session_shell.deliver_pending(mate, "opencode", None).get("reason"),
+                         session_shell.FIRST_INPUT_WAIT)
+        self.assertFalse(pm._read_pending(mate).get("first_input_closed"))
+        self.assertEqual(self.receive(self.payloads[0]["text"]), 0)
+        self.assertEqual((pm._read_pending(mate).get("bound_to") or {}).get("session_id"), MADE)
+        self.assertEqual(self.notices(), [])
+
+    def test_a_told_closed_row_owes_no_delay_notice(self):
+        self.window["empty"] = False
+        _code, line = self.prompt("held")
+        ref = REF.search(line)[1]
+        self.publish("opencode", sid=MADE)
+        self.assertEqual(session_shell.deliver_pending(ref, "opencode", None).get("reason"),
+                         session_shell.FIRST_INPUT_CLOSED)
+        row = pm._read_pending(ref)
+        pm._save_pending(dict(row, created=row["created"] - 2 * 3600))  # long overdue
+        self.assertIsNone(peer._ensure_sender_delay_notice_if_due(pm._read_pending(ref)))
+        self.assertIsNone(peer.peer_obligations.ObligationStore().get("delay-" + ref))
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_a_row_another_pass_holds_is_not_closed_and_its_duty_stays(self):
+        self.window["empty"] = False
+        _code, line = self.prompt("held")
+        ref = REF.search(line)[1]
+        store, duty = self.duty(ref)
+        # Another pass reserved it just before this one looks (its claim is live).
+        self.assertIsNotNone(pm.reserve_pending_first_input(ref, {"harness": "opencode", "pane_id": self.pane},
+                                                            self.proof()))
+        self.publish("opencode", sid=MADE)
+        self.assertEqual(session_shell.deliver_pending(ref, "opencode", None).get("reason"),
+                         "peer-delivery-already-claimed")
+        self.assertFalse(pm._read_pending(ref).get("first_input_closed"))
+        peer._resume_message_obligation(duty, store)
+        self.assertNotEqual(store.get(duty["id"])["state"], "cancelled")
+        self.assertEqual(self.notices(), [])
+
+    def test_a_notice_that_did_not_go_is_recorded_and_tried_again(self):
+        import peer_request
+        self.window["empty"] = False
+        _code, line = self.prompt("held")
+        ref = REF.search(line)[1]
+        store, duty = self.duty(ref)
+        self.publish("opencode", sid=MADE)
+        with mock.patch.object(peer_request, "send_notice", side_effect=OSError("disk")):
+            self.assertEqual(session_shell.deliver_pending(ref, "opencode", None).get("reason"),
+                             session_shell.FIRST_INPUT_CLOSED)
+            row = pm._read_pending(ref)
+            self.assertEqual(row["first_input_closed"]["notice"], "send-failed")
+            self.assertFalse(row.get("sender_notice_at"))  # the delay notice is not shut by it
+            peer._resume_message_obligation(duty, store)
+            self.assertEqual((store.get(duty["id"])["state"], store.get(duty["id"])["observation"]["reason"]),
+                             ("pending", "first-input-close-untold"))
+        self.assertEqual(self.notices(), [])
+        peer._resume_message_obligation(store.get(duty["id"]), store)
+        self.assertEqual(store.get(duty["id"])["state"], "cancelled")
+        row = pm._read_pending(ref)
+        self.assertEqual((row["first_input_closed"]["notice"], bool(row.get("sender_notice_at"))), ("sent", True))
         self.assertEqual(len(self.notices()), 1)
 
 

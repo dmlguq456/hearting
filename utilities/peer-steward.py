@@ -6279,9 +6279,24 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         import session_shell
         result = session_shell.deliver_pending(ref, row["to"]["harness"], None) or {}
         if result.get("reason") == session_shell.FIRST_INPUT_CLOSED:
-            # Its home round ended without it: closed (never delivered), its sender told once.
-            checkpoint(state="cancelled", delivery="failed", cleanup="complete",
-                       observation={"ref": ref, "reason": session_shell.FIRST_INPUT_CLOSED})
+            # Its home round ended without it: closed, never delivered. Its duty ends once its sender
+            # was told; a notice that did not go is tried again here, and meanwhile the row's own
+            # delay notice stays open (as it does when a closing pass never recorded its notice).
+            try:
+                current = read_pending() or row
+            except (OSError, ValueError):
+                current = row
+            outcome = session_shell.first_input_close_outcome(current)
+            if outcome == "send-failed":
+                outcome = session_shell.tell_first_input_closed(current)
+            if outcome in peer_message.WINDOW_CLOSE_TOLD:
+                checkpoint(state="cancelled", delivery="failed", cleanup="complete",
+                           observation={"ref": ref, "reason": session_shell.FIRST_INPUT_CLOSED})
+                return
+            closed_at = (current.get("first_input_closed") or {}).get("at")
+            if outcome == "send-failed" or type(closed_at) in (int, float) and time.time() - closed_at > 300:
+                _ensure_sender_delay_notice_if_due(current, store)
+            checkpoint(state="pending", observation={"ref": ref, "reason": "first-input-close-untold"})
             return
         if result.get("reason") == "target-process-changed" and _first_input_native_dead(row):
             # The native that held the window ended before a first input made its session: no

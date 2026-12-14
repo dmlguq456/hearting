@@ -1940,19 +1940,38 @@ def close_window_row(ref, reason, session_id=None):
     """Close a window row whose home round ended without it: it is never delivered.
 
     The person opened a session in the window first (typed, or picked one), or the window moved on
-    to a later home round. Only the caller that closes it gets the row back (it tells the sender
-    once); the row's own delay notice is not sent after it."""
-    now = time.time()
+    to a later home round. Only the caller that closes it gets the row back: it tells the sender
+    once and records how that went (``note_window_close_notice``)."""
     with pending_lock(ref):
         row = _read_pending(ref)
         if (not row or row.get("state") != "pending" or row.get("rpc_claim") or row.get("first_input_closed")
                 or pending_first_input_process(row) is None or pending_delivery_recipient(row) is not None):
             return None
-        closed = dict(row, first_input_closed={"reason": reason, "session_id": session_id, "at": now})
-        if not closed.get("sender_notice_at"):
-            closed.update(sender_notice_at=now, sender_notice_receipt="first-input-closed")
+        closed = dict(row, first_input_closed={"reason": reason, "session_id": session_id, "at": time.time()})
         _save_pending(closed)
         return closed
+
+
+WINDOW_CLOSE_TOLD = ("sent", "request", "no-sender")
+
+
+def note_window_close_notice(ref, outcome, notice_ref=None):
+    """Record what became of a closed window row's notice to its sender.
+
+    ``outcome`` is ``sent`` (a notice is on its way: it stands for the row's delay notice too),
+    ``request`` (the request's own record carries its notice), ``no-sender`` (no address to tell)
+    or ``send-failed`` (nothing went: the delay notice stays open and the runner tries again)."""
+    with pending_lock(ref):
+        row = _read_pending(ref)
+        closed = (row or {}).get("first_input_closed")
+        if not isinstance(closed, dict):
+            return None
+        updated = dict(row, first_input_closed=dict(closed, notice=outcome,
+                                                    **({"notice_ref": notice_ref} if notice_ref else {})))
+        if notice_ref and outcome in ("sent", "request") and not updated.get("sender_notice_at"):
+            updated.update(sender_notice_at=time.time(), sender_notice_receipt="first-input-closed")
+        _save_pending(updated)
+        return updated
 
 
 def _rpc_claim_recipient(recipient):

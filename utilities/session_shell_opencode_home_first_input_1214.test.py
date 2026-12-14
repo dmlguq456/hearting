@@ -56,10 +56,13 @@ class HomeWindowTest(AnswerReachesIdleShellTest):
         path.chmod(0o600)
 
     def seal(self, seat, body):
-        """A row sealed for the home window and its native, as `peer-steward prompt <window>` seals it."""
+        """A row sealed for the home window and its native, as `peer-steward prompt <window>` seals it
+        (with the home round the seat names, when it names one)."""
         proof = {"schema": "peer-first-input-process-v1", "harness": "opencode", "pid": seat["native_pid"],
                  "start": seat["native_start"], "pane_id": PANE,
                  "pid_namespace": os.readlink("/proc/%d/ns/pid" % seat["native_pid"])}
+        if type(seat.get("round")) is int:
+            proof["home_round"] = seat["round"]
         _text, ref = _peer_module().prepare_peer_message(
             body, {"harness": "codex", "session_id": "synthetic-sender"},
             {"harness": "opencode", "session_id": None, "name": PANE, "pane_id": PANE},
@@ -68,6 +71,12 @@ class HomeWindowTest(AnswerReachesIdleShellTest):
 
     def row(self, ref):
         return _peer_module()._read_pending(ref) or {}
+
+    def home_seat(self):
+        return next((row for row in session_shell.bindings(harness="opencode") if row["sid"] == "-"), None)
+
+    def entered(self, rig, body):
+        return sum(body in row["prompt"] for row in rig.prompts())
 
     def home_status(self, courier=True):
         """The home seat's status as a courier reads it before a first input (or, ``courier=False``,
@@ -108,6 +117,37 @@ class HomeWindowTest(AnswerReachesIdleShellTest):
         status = self.home_status()
         self.assertEqual((status.get("empty"), status.get("hold")), (False, "unsettled"))
 
+
+    def test_the_host_names_each_home_round_and_an_earlier_rounds_row_never_enters(self):
+        rig = self.home()
+        first = self.home_seat()
+        self.assertEqual(first.get("round"), 0)
+        old = self.seal(first, "EARLIER-ROUND-ROW")  # sealed in round 0, then held by the person's own prompt
+        rig.type("first\r")
+        rig.wait(lambda: session_shell.exact_binding("opencode", HOME_SID)[0], "the seat never took its session")
+        self.assertNotIn("round", session_shell.exact_binding("opencode", HOME_SID)[0])
+        rig.wait(rig.idle_empty, "the window never became idle with an empty composer")
+        rig.type("/new\r")
+        second = rig.wait(lambda: (lambda seat: seat if seat and seat.get("round", -1) > first["round"] else None)(
+            self.home_seat()), "the host never named a later home round after /new")
+        rig.wait(lambda: self.home_status().get("empty") is True, "the home composer never read empty", timeout=12)
+        self.assertEqual(session_shell.deliver_pending(old, "opencode", None).get("reason"),
+                         session_shell.FIRST_INPUT_CLOSED)
+        time.sleep(0.5)
+        self.assertEqual(self.entered(rig, "EARLIER-ROUND-ROW"), 0)
+        # That round's own row is its first input, once.
+        self.tui_selection(second)
+        new = self.seal(second, "THIS-ROUND-ROW")
+        self.assertTrue(session_shell.deliver_pending(new, "opencode", None).get("ok"))
+        rig.wait(lambda: self.row(new).get("state") == "received", "the native's own receipt never bound it")
+        rig.wait(rig.idle_empty, "the window never became idle with an empty composer")
+        rig.type("/new\r")
+        rig.wait(lambda: (lambda seat: seat if seat and seat.get("round", -1) > second["round"] else None)(
+            self.home_seat()), "the host never named the next home round")
+        for ref in (old, new):
+            session_shell.deliver_pending(ref, "opencode", None)
+        time.sleep(0.5)
+        self.assertEqual((self.entered(rig, "EARLIER-ROUND-ROW"), self.entered(rig, "THIS-ROUND-ROW")), (0, 1))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

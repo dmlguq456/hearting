@@ -718,35 +718,73 @@ FIRST_INPUT_WAIT = "awaiting-first-input-receipt"
 FIRST_INPUT_CLOSED = "first-input-round-ended"
 
 
-def _first_input_closed_reason(harness, session_id):
+def _first_input_closed_reason(harness, session_id, *, by_window=False):
     """What a sender is told about a window row its home round ended without."""
+    if by_window:
+        return ("그 창의 다른 첫 입력이 이미 세션을 만든 뒤에 봉인되어 첫 입력이 되지 못함 · "
+                "그 창의 지금 세션 주소 %s:%s로 다시 보내면 됨" % (harness, session_id))
     if session_id:
         return ("사람이 먼저 입력해 세션을 만들었음(또는 골랐음) · 그 창의 지금 세션 주소 %s:%s로 다시 보내면 됨"
                 % (harness, session_id))
     return "사람이 먼저 입력해 세션을 만들었음 · 그 창은 지금 다음 홈 회차라 그 창 주소로 다시 보내면 됨"
 
 
-def _close_first_input(peer, ref, harness, session_id):
-    """Close a window row its home round ended without and tell its sender once.
+def _tell_first_input_closed(peer, row):
+    """Tell a closed window row's sender, once, and record how it went (its outcome word).
 
-    A request is cancelled with the reason (its requester told); a plain message's sender gets
-    one notice from the window's address. The row is never delivered after it."""
-    reason = _first_input_closed_reason(harness, session_id)
-    closed = peer.close_window_row(ref, reason, session_id)
-    if closed is not None:
-        import peer_request
-        requests = [item["id"] for item in peer_request.delivery_ref_refs(closed) if item["role"] == "request"]
+    A request is cancelled with the reason and its record keeps its own notice (``request``); a plain
+    message's sender gets one notice from the window's address (``sent``, or ``send-failed``, which the
+    runner tries again while the row's delay notice stays open)."""
+    import peer_request
+    closed = row.get("first_input_closed") or {}
+    reason = closed.get("reason") or ""
+    requests = [item["id"] for item in peer_request.delivery_ref_refs(row) if item["role"] == "request"]
+    if requests:
         for request_id in requests:
             peer_request.close_unreceived(request_id, reason)
-        sender = closed.get("from") or {}
-        if not requests and peer._valid_transfer_endpoint(sender):
-            window = closed["to"].get("name") or closed["to"]["pane_id"]
-            body = "[알림] 창 %s에 보낸 글(ref %s)은 들어가지 않고 닫혔습니다: %s." % (window, ref, reason)
-            try:
-                peer_request.send_notice(body, {"harness": harness, "session_id": None, "name": window}, sender,
-                                         refs=["first-input-closed:" + ref, ref])
-            except (OSError, ValueError):
-                pass
+        notice = next((ref for ref in (((peer_request.load(request_id) or {}).get("cancel") or {}).get("notice_ref")
+                                       for request_id in requests) if ref), None)
+        peer.note_window_close_notice(row["ref"], "request", notice)
+        return "request"
+    sender = row.get("from") or {}
+    if not peer._valid_transfer_endpoint(sender):
+        peer.note_window_close_notice(row["ref"], "no-sender")
+        return "no-sender"
+    window = row["to"].get("name") or row["to"]["pane_id"]
+    body = "[알림] 창 %s에 보낸 글(ref %s)은 들어가지 않고 닫혔습니다: %s." % (window, row["ref"], reason)
+    try:
+        notice = peer_request.send_notice(body, {"harness": row["to"]["harness"], "session_id": None, "name": window},
+                                          sender, refs=["first-input-closed:" + row["ref"], row["ref"]])
+    except (OSError, ValueError):
+        notice = ""
+    outcome = "sent" if notice else "send-failed"
+    peer.note_window_close_notice(row["ref"], outcome, notice or None)
+    return outcome
+
+
+def tell_first_input_closed(row):
+    """The runner's retry of a closed window row's notice that did not go (``send-failed``)."""
+    return _tell_first_input_closed(_peer_message(), row)
+
+
+def first_input_close_outcome(row):
+    """How a closed window row's notice went (``note_window_close_notice``), None while untold."""
+    closed = (row or {}).get("first_input_closed")
+    return closed.get("notice") if isinstance(closed, dict) else None
+
+
+def _close_first_input(peer, ref, harness, session_id, *, by_window=False):
+    """Close a window row its home round ended without and tell its sender once.
+
+    Only the pass that closes the row tells. When another pass holds the row (it reserved or bound
+    it first), nothing is closed and its own outcome stands."""
+    reason = _first_input_closed_reason(harness, session_id, by_window=by_window)
+    closed = peer.close_window_row(ref, reason, session_id)
+    if closed is None:
+        if (peer._read_pending(ref) or {}).get("first_input_closed"):
+            return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
+        return {"ok": False, "reason": "peer-delivery-already-claimed", "not_started": True}
+    _tell_first_input_closed(peer, closed)
     return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
 
 
@@ -796,7 +834,10 @@ def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
         if (current or {}).get("state") != "pending" or in_flight:
             # Submitted, or its round's first input is: that input's receipt binds the session it made.
             return {"ok": False, "reason": FIRST_INPUT_WAIT, "hold": FIRST_INPUT_WAIT, "not_started": True}
-        return _close_first_input(peer, ref, harness, seat["sid"])
+        target = {"harness": harness, "session_id": seat["sid"], "pane_id": proof["pane_id"]}
+        maker = peer._window_session_maker(rows, target)
+        return _close_first_input(peer, ref, harness, seat["sid"],
+                                  by_window=maker is not None and peer.same_home_round(maker, home_round))
     seat_round = seat.get("round") if type(seat.get("round")) is int else None
     if home_round is not None and seat_round is not None and seat_round != home_round:
         return _close_first_input(peer, ref, harness, None)
