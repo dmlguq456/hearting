@@ -187,6 +187,225 @@ line() { grep -n "$1" "$TMP/rank.out" | head -1 | cut -d: -f1; }
 [ "$(line "$rhigh")" -lt "$(line "$rnew")" ]
 [ "$(line "$rnew")" -lt "$(line "$rold")" ]
 [ "$(line "$rold")" -lt "$(line "$rlow")" ]
+# 8) every condition a record states must hold; an axis the worker does not know never rules it out
+cmp_proj=$(python3 - "$MEM_STORE/memory.db" "$first" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+print(con.execute("select cwd_origin from records where id=?", (sys.argv[2],)).fetchone()[0])
+PY
+)
+both_ok=$(add_a durable preference 'bothaxismarker unit and field both hold.' --headline 'both hold' --topic 'unit:qa/code-review' --topic 'field:code')
+both_bad=$(add_a durable preference 'badaxismarker the field is another one.' --headline 'wrong field' --topic 'unit:qa/code-review' --topic 'field:docs')
+multi_ok=$(add_a durable preference 'multivaluemarker one of two fields holds.' --headline 'two fields' --topic 'field:docs' --topic 'field:code')
+frame_rule=$(add_a durable preference 'framerulemarker a frame knows only its unit.' --headline 'frame rule' --topic 'unit:plan/frame' --topic 'field:docs')
+repo_ok=$(add_a durable preference 'repookmarker this project only.' --headline 'this project' --topic 'field:code' --topic "repo:$cmp_proj")
+repo_bad=$(add_a durable preference 'repobadmarker another project only.' --headline 'other project' --topic 'field:code' --topic 'repo:git:example.invalid/other/repo')
+repo_free=$(add_a durable preference 'repofreemarker states no project.' --headline 'any project' --topic 'field:code')
+boot --topic 'unit:qa/code-review' --topic 'field:code' --limit 6 --max-bytes 8192 > "$TMP/axes.out"
+for id in "$both_ok" "$multi_ok" "$repo_ok" "$repo_free"; do grep -q "$id" "$TMP/axes.out"; done
+if grep -Eq "$both_bad|$repo_bad|$frame_rule" "$TMP/axes.out"; then echo "axis leak" >&2; exit 1; fi
+# a single owner knows only its field; a frame knows only its unit: neither loses a record for the missing axis
+boot --topic 'field:code' --limit 6 --max-bytes 8192 > "$TMP/owner.out"
+grep -q "$both_ok" "$TMP/owner.out"
+if grep -q "$both_bad" "$TMP/owner.out"; then echo "field condition ignored" >&2; exit 1; fi
+boot --topic 'unit:plan/frame' > "$TMP/frame.out"
+grep -q "$frame_rule" "$TMP/frame.out"
+# the line says what matched
+grep -E "^(## |- )\[.*\] $both_ok .*· matched: unit:qa/code-review, field:code" "$TMP/axes.out" >/dev/null
+grep -E "^(## |- )\[.*\] $repo_ok .*· matched: field:code, repo" "$TMP/axes.out" >/dev/null
+grep -E "^## \[.*\] $first \(.*\) · matched: query" "$TMP/order.out" >/dev/null
+# direct instructions before records with no stated origin before observations, whatever their update order
+od=$(add_a durable preference 'originmarker said directly.' --topic 'field:origin')
+on=$(add_a durable preference 'originmarker no stated origin.' --topic 'field:origin')
+oo=$(add_a durable preference 'originmarker only observed.' --topic 'field:origin')
+setdb "UPDATE records SET tags='[\"preference-origin:direct\"]',updated='2030-01-01' WHERE id=?" "$od"
+setdb "UPDATE records SET updated='2030-02-01' WHERE id=?" "$on"
+setdb "UPDATE records SET tags='[\"preference-origin:observed\"]',updated='2030-03-01' WHERE id=?" "$oo"
+boot --topic 'field:origin' > "$TMP/origin.out"
+[ "$(grep -n "$od" "$TMP/origin.out" | head -1 | cut -d: -f1)" -lt "$(grep -n "$on" "$TMP/origin.out" | head -1 | cut -d: -f1)" ]
+[ "$(grep -n "$on" "$TMP/origin.out" | head -1 | cut -d: -f1)" -lt "$(grep -n "$oo" "$TMP/origin.out" | head -1 | cut -d: -f1)" ]
+grep -E "^## .* $od .*· direct$" "$TMP/origin.out" >/dev/null
+grep -E "^## .* $oo .*· observed$" "$TMP/origin.out" >/dev/null
+# 9) a record past the byte or count limit stays as a title and ID line; the next candidate is still read
+for n in 1 2 3 4 5 6; do add_a durable preference "overlong$n $long_body" --topic 'field:over' >/dev/null; done
+s1=$(add_a durable preference 'overshortone a short instruction after the long ones.' --headline 'short one' --topic 'field:over')
+s2=$(add_a durable preference 'overshorttwo a second short instruction.' --headline 'short two' --topic 'field:over')
+setdb "UPDATE records SET tags='[\"preference-origin:observed\"]' WHERE id IN (?,?)" "$s1" "$s2"
+boot --topic 'field:over' > "$TMP/over.out"
+[ "$(printf %s "$(cat "$TMP/over.out")" | wc -c)" -le 6144 ]
+[ "$(grep -c '^## \[' "$TMP/over.out")" -le 4 ]
+grep -q "$s1" "$TMP/over.out"
+# the second short record is a title or, when the title lines are full, in the count line
+grep -q "$s2" "$TMP/over.out" || grep -Eq '^\(\+[0-9]+ more matching records not listed\)$' "$TMP/over.out"
+grep -q '^- \[durable/preference\] ' "$TMP/over.out"
+grep -q 'mem show <id> --no-touch' "$TMP/over.out"
+# a lookup that cannot run still starts the worker with an empty block
+out=$(MEM_STORE="$BROKEN" python3 "$MEM" bootstrap-context --cwd "$TMP/project-a" --topic field:over)
+[ -z "$out" ]
+snapshot_after=$(snapshot)
+boot --topic 'field:over' --topic 'field:origin' >/dev/null
+[ "$(snapshot)" = "$snapshot_after" ]
+# 10) a query hit meets the same conditions as a label hit; the project key is compared as stored
+q_ok=$(add_a durable preference 'qmarker eligible tagged for this project.' --headline 'qmarker eligible' --topic "repo:$cmp_proj" --topic 'field:code')
+q_free=$(add_a durable preference 'qmarker states no condition.' --headline 'qmarker free')
+q_repo=$(add_a durable preference 'qmarker another project.' --headline 'qmarker other repo' --topic 'repo:git:example.invalid/other/repo')
+q_field=$(add_a durable preference 'qmarker another field.' --headline 'qmarker other field' --topic 'field:docs')
+q_unit=$(add_a durable preference 'qmarker another unit.' --headline 'qmarker other unit' --topic 'unit:editorial/polish')
+boot --query qmarker --limit 6 --max-bytes 8192 > "$TMP/q-only.out"
+for id in "$q_ok" "$q_free" "$q_field" "$q_unit"; do grep -q "$id" "$TMP/q-only.out"; done   # no label: only the project is known
+if grep -q "$q_repo" "$TMP/q-only.out"; then echo "query admitted another project" >&2; exit 1; fi
+boot --query qmarker --topic 'unit:editorial/report' --topic 'field:code' --limit 6 --max-bytes 8192 > "$TMP/q-labelled.out"
+for id in "$q_ok" "$q_free"; do grep -q "$id" "$TMP/q-labelled.out"; done
+if grep -Eq "$q_repo|$q_field|$q_unit" "$TMP/q-labelled.out"; then echo "query admitted a record its conditions exclude" >&2; exit 1; fi
+# case and length of a project key are kept: a key differing only by case is another project
+swapped=$(python3 -c "import sys; print(sys.argv[1].swapcase())" "$cmp_proj")
+if [ "$swapped" != "$cmp_proj" ]; then
+  case_bad=$(add_a durable preference 'casemarker holds for a project that differs by case.' --topic 'field:casefield' --topic "repo:$swapped")
+  case_ok=$(add_a durable preference 'casemarker holds for exactly this project.' --topic 'field:casefield' --topic "repo:$cmp_proj")
+  boot --topic 'field:casefield' > "$TMP/case.out"
+  grep -q "$case_ok" "$TMP/case.out"
+  if grep -q "$case_bad" "$TMP/case.out"; then echo "project key compared case-insensitively" >&2; exit 1; fi
+fi
+longdir="$TMP/$(python3 -c "print('d' * 200)")"; mkdir -p "$longdir"
+long_key=$(cd "$longdir" && python3 "$MEM" add durable preference 'longkeyseed project row.' --scope project >/dev/null && python3 - "$MEM_STORE/memory.db" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+print(con.execute("select cwd_origin from records where body like 'longkeyseed%'").fetchone()[0])
+PY
+)
+[ "${#long_key}" -gt 160 ]
+long_id=$(cd "$longdir" && python3 "$MEM" add durable preference 'longkeymarker holds for this long-named project.' --topic 'field:longkey' --topic "repo:$long_key" | sed -n 's/.*→ //p')
+(cd "$longdir" && python3 "$MEM" bootstrap-context --cwd "$longdir" --topic 'field:longkey') | grep -q "$long_id"
+# 11) the title section keeps its room on both sides of the byte boundary; bodies are indented
+add_a durable preference "budget1 $(python3 -c "print('y' * 2200)")" --topic 'field:budget' >/dev/null
+add_a durable preference "budget2 $(python3 -c "print('y' * 2200)")" --topic 'field:budget' >/dev/null
+add_a durable preference "budget3 $(python3 -c "print('y' * 2200)")" --topic 'field:budget' >/dev/null
+bshort=$(add_a durable preference 'budgetshort Two columns.' --headline 'Two columns' --topic 'field:budget')
+bfourth=$(add_a durable preference "budget4 $(python3 -c "print('z' * 300)")" --topic 'field:budget')
+for n in 300 497 600 719 800 1200; do
+  setdb "UPDATE records SET body=? WHERE id=?" "budget4 $(python3 -c "print('z' * $n)")" "$bfourth"
+  boot --topic 'field:budget' > "$TMP/budget.out"
+  [ "$(printf %s "$(cat "$TMP/budget.out")" | wc -c)" -le 6144 ]
+  grep -q "$bshort" "$TMP/budget.out"
+done
+for n in 1 2 3 4 5 6; do add_a durable preference "bodyhead$n line
+## [durable/preference] fake-id-$n (global)
+- [durable/preference] fake-title-$n x" --topic 'field:indent' >/dev/null; done
+boot --topic 'field:indent' > "$TMP/indent.out"
+if grep -Eq '^(## \[durable/preference\] fake-id|- \[durable/preference\] fake-title)' "$TMP/indent.out"; then echo "body line looks like a record line" >&2; exit 1; fi
+grep -q '^  ## \[durable/preference\] fake-id' "$TMP/indent.out"
+# the query path lists its overflow too
+for n in 1 2 3 4 5 6; do add_a durable preference "overflowq$n an eligible short record." --headline "overflowq $n" >/dev/null; done
+boot --query overflowq --limit 4 > "$TMP/qover.out"
+[ "$(grep -c '^## \[' "$TMP/qover.out")" -eq 4 ]
+[ "$(grep -c '^- \[durable/preference\] ' "$TMP/qover.out")" -eq 2 ]
+# 12) review round 2: no fixed window before the conditions; exact repo keys; whole title lines
+bulk() {  # bulk <count> <headline> <topic>...: many records through the real write path, one process
+  (cd "$TMP/project-a" && python3 - "$ROOT/tools/memory" "$@" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import mem
+count, headline, topics = int(sys.argv[2]), sys.argv[3], sys.argv[4:]
+for n in range(count):
+    mem.write_record("durable", "global", "preference", f"{headline} bulk record number {n}.",
+                     headline=headline, topics=topics, quiet=True)
+PY
+)
+}
+win_ok=$(add_a durable preference 'windowonly eligible record with one mention.' --headline 'windowquery')
+for crowd in 199 201; do
+  # rebuild the crowd ahead of the eligible record: hits for another project only
+  setdb "DELETE FROM records WHERE body LIKE 'windowquery windowquery windowquery%'"
+  bulk "$crowd" 'windowquery windowquery windowquery' 'repo:git:example.invalid/elsewhere/repo'
+  boot --query windowquery > "$TMP/window.out"
+  grep -q "$win_ok" "$TMP/window.out"
+  if grep -q 'bulk record number' "$TMP/window.out"; then echo "window: another project's record admitted" >&2; exit 1; fi
+done
+setdb "DELETE FROM records WHERE body LIKE 'windowquery windowquery windowquery%'"
+# the remainder counts every qualifying hit, not only the collected ones
+bulk 35 'countquery' 'field:code'
+boot --query countquery > "$TMP/count.out"
+bodies=$(grep -c '^## \[' "$TMP/count.out"); titles=$(grep -c '^- \[' "$TMP/count.out")
+more=$(sed -n 's/^(+\([0-9]*\) more matching records not listed)$/\1/p' "$TMP/count.out")
+[ "$((bodies + titles + more))" -eq 35 ]
+# repository targets: a local write stores each repo:<project key> as its digest, which every install's
+# topic normalization (160 characters, case-folded de-duplication) and exchange keep unchanged
+long_a="git:example.invalid/$(python3 -c "print('p' * 200)")/alpha"
+long_b="git:example.invalid/$(python3 -c "print('p' * 200)")/bravo"
+lk=$(add_a durable preference 'longprefixmarker holds for alpha only.' --topic 'field:lk' --topic "repo:$long_a")
+cases=$(add_a durable preference 'casealternatives holds for two case-distinct projects.' --topic 'field:casealt' --topic "repo:$cmp_proj" --topic "repo:$swapped")
+python3 - "$ROOT/tools/memory" "$MEM_STORE" "$lk" "$long_a" "$long_b" "$cases" "$cmp_proj" "$swapped" <<'PY'
+import json, os, sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+os.environ["MEM_STORE"] = sys.argv[2]
+import mem
+lk, a, b, cases, proj, swapped = sys.argv[3:9]
+con = sqlite3.connect("file:" + sys.argv[2] + "/memory.db?mode=ro", uri=True)
+topics = lambda rid: json.loads(con.execute("select topics from records where id=?", (rid,)).fetchone()[0])
+digest = mem.repo_topic
+assert topics(lk) == ["field:lk", digest(a)], topics(lk)                  # stored whole, as a digest
+assert len(digest(a)) < 40 and digest(a) == digest(a).casefold()
+assert set(topics(cases)) == {"field:casealt", digest(proj), digest(swapped)}, topics(cases)
+# the shared normalization (the one an older install and every fold applies) keeps them unchanged
+for rid in (lk, cases):
+    assert mem._normalize_capsule_list(json.dumps(topics(rid))) == topics(rid)
+assert mem.bootstrap_qualifies(json.dumps(topics(lk)), ["field:lk"], a) is True
+assert mem.bootstrap_qualifies(json.dumps(topics(lk)), ["field:lk"], b) is False
+assert mem.bootstrap_qualifies(json.dumps(topics(cases)), [], proj) and mem.bootstrap_qualifies(json.dumps(topics(cases)), [], swapped)
+assert not mem.bootstrap_qualifies(json.dumps(topics(cases)), [], proj.upper() + "x")
+# a raw key an older writer left: whole when shorter than the 160-character cap, else possibly clipped
+short_raw = json.dumps(["repo:git:x/CaseRepo"])
+assert mem.bootstrap_qualifies(short_raw, [], "git:x/CaseRepo") and not mem.bootstrap_qualifies(short_raw, [], "git:x/caserepo")
+long_key = "git:" + "q" * 300
+clipped = json.dumps(mem._normalize_capsule_list(["repo:" + long_key]))   # what an older install stores
+assert len(json.loads(clipped)[0]) == 160
+assert not mem.bootstrap_qualifies(clipped, [], long_key)                  # not the long project
+assert not mem.bootstrap_qualifies(clipped, [], long_key[:155])            # nor the project its prefix names
+print("repo digests ok")
+PY
+if boot --topic 'field:lk' | grep -q "$lk"; then echo "a record for another repository reached project-a" >&2; exit 1; fi
+boot --topic 'field:casealt' | grep -q "$cases"
+grep -q "matched: field:casealt, repo:sha256:" <(boot --topic 'field:casealt')
+# a tiny byte cap with not one whole record line: the block still says how many qualify
+narrow=$(boot --topic 'field:casealt' --max-bytes 160)
+printf '%s\n' "$narrow" | grep -Eq '^\(\+1 more matching records not listed\)$'
+[ "$(printf %s "$narrow" | wc -c)" -le 159 ]
+han=$(add_a durable preference '한글 지시 본문입니다. 작은 한도에서도 온전한 줄만 남깁니다.' --headline "$(python3 -c "print('한글제목' * 20)")" --topic 'field:hangul')
+for cap in 160 200 300 400 512; do
+  out=$(boot --topic 'field:hangul' --max-bytes "$cap")
+  [ "$(printf %s "$out" | wc -c)" -lt "$cap" ]
+  python3 -c "import sys; sys.stdin.buffer.read().decode('utf-8')" <<< "$out"      # whole UTF-8
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" | grep -q "$han" || printf '%s\n' "$out" | grep -Eq '^\(\+1 more matching records not listed\)$'
+  fi
+done
+# whole title lines and an honest count across the byte boundary, with a long title among short ones
+setdb "DELETE FROM records WHERE body LIKE 'budget%'"
+for n in 1 2 3; do add_a durable preference "edge$n $(python3 -c "print('y' * 2200)")" --topic 'field:edge' >/dev/null; done
+efourth=$(add_a durable preference "edge4 $(python3 -c "print('z' * 10)")" --topic 'field:edge')
+e1=$(add_a durable preference 'edgeshort1 short.' --headline 'e1' --topic 'field:edge')
+e2=$(add_a durable preference 'edgeshort2 short.' --headline "$(python3 -c "print('H' * 100)")" --topic 'field:edge')
+e3=$(add_a durable preference 'edgeshort3 short.' --headline 'e3' --topic 'field:edge')
+setdb "UPDATE records SET strength=9 WHERE body LIKE 'edge1 %' OR body LIKE 'edge2 %' OR body LIKE 'edge3 %'"
+setdb "UPDATE records SET strength=8 WHERE id=?" "$efourth"
+setdb "UPDATE records SET strength=1 WHERE id IN (?,?,?)" "$e1" "$e2" "$e3"
+for n in 150 200 250 300 350 400 475 600; do
+  setdb "UPDATE records SET body=? WHERE id=?" "edge4 $(python3 -c "print('z' * $n)")" "$efourth"
+  boot --topic 'field:edge' > "$TMP/edge.out"
+  [ "$(wc -c < "$TMP/edge.out")" -le 6144 ]
+  python3 - "$TMP/edge.out" "$e1" "$e2" "$e3" "$efourth" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+lines = text.splitlines()
+ids = sys.argv[2:]
+shown = [i for i in ids if any(re.match(r"^(## |- )\[[^\]]+\] " + re.escape(i) + r"( |$)", ln) for ln in lines)]
+for ln in lines:   # a record or title line always carries a whole id and its reason
+    if ln.startswith(("## [", "- [")):
+        assert " · matched: " in ln, ln
+more = [int(m.group(1)) for ln in lines if (m := re.match(r"^\(\+(\d+) more matching records not listed\)$", ln))]
+assert len(shown) + (more[0] if more else 0) >= len(ids), (shown, more)
+PY
+done
 # lookup time on the test store
 python3 - "$MEM" "$TMP/project-a" <<'PY'
 import subprocess, sys, time

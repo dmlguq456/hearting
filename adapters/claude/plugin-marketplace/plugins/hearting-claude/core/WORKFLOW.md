@@ -1042,20 +1042,24 @@ the person's to choose: a supervisor answer choosing it is not recorded and the
 same registered question goes to the person. This meaning is shared
 by Claude, Codex and OpenCode.
 
-When there is nothing to choose — both frame legs return valid, equal
-proposals (a one-leg frame needs only its one valid proposal), no start
-approval is in scope, no part needs the repository prepared, and every
-`read_notes` entry is one of the harmless kinds (`kept:`, `blocks:`,
-`section-8-heading-missing`, `card-copy-kept`; any other note keeps the person
-asked), the proposal stays
-inside the intent's `안 할 것`, and no brief's section 7 lists a
-question only the user can answer — the runtime records that interview itself as
+This paragraph is the one home of the "nothing to choose" condition; other
+documents point here. Only a `framed` route (§0.2.1,
+`capabilities/route-frame.md`) has it. When there is nothing to choose — both
+frame legs return valid, equal proposals (a one-leg frame needs only its one
+valid proposal), no start approval is in scope, no part needs the repository
+prepared, every `read_notes` entry is one of the harmless kinds (`kept:`,
+`blocks:`, `section-8-heading-missing`, `card-copy-kept`; any other note keeps
+the person asked), the proposal stays inside the intent's `안 할 것`, no brief's
+section 7 lists a question only the user can answer, the interview drafted
+from the brief validates, and the `start` is not a registered worker's — the
+runtime records that interview itself as
 the depth-0 session's on-behalf answer (`supervisor`, basis
 `automatic-agreement`), releases frame-review through the same commands, and
 the first leg's start receipt (each repeat too) carries a one-line direction
 notice (`[Direction notice]`, `[방향 통지]` when Korean is declared) the session
 shows in its reply; nothing waits. A hand-written answer cannot
-carry that basis. Every other case asks as below.
+carry that basis. A recipe's own preset frame pair (below) has no such path.
+Every other case asks as below, even at zero questions.
 
 The interview proceeds in this order:
 

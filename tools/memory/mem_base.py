@@ -415,6 +415,44 @@ def _normalize_capsule_list(value, *, limit=24, item_chars=160):
     return out
 
 
+# ``repo:<project key>`` names one repository for a work-style record. The key is written as a short
+# lowercase digest so it survives every install's topic normalization (160 characters, case-folded
+# de-duplication) and exchange unchanged; the record keeps its other labels as given.
+REPO_TOPIC_PREFIX = "repo:sha256:"
+_REPO_DIGEST_RE = re.compile(r"repo:sha256:[0-9a-f]{24}", re.ASCII | re.IGNORECASE)
+
+
+def repo_topic(project_key):
+    """The stored ``repo:`` topic for one project key (the key ``project_key`` returns)."""
+    return REPO_TOPIC_PREFIX + hashlib.sha256(str(project_key).encode("utf-8")).hexdigest()[:24]
+
+
+def canonical_repo_topics(topics):
+    """Topics as a local write stores them: each ``repo:<project key>`` becomes its digest form.
+
+    Applied where a caller hands topics to a local write, never in the shared normalization a
+    received record goes through, so every install folds the same value."""
+    if topics is None:
+        return None
+    if isinstance(topics, str):   # the same forms the shared normalization accepts
+        try:
+            decoded = json.loads(topics)
+            topics = decoded if isinstance(decoded, list) else [topics]
+        except (json.JSONDecodeError, TypeError):
+            topics = [topics]
+    if not isinstance(topics, (list, tuple)):
+        return topics
+    out = []
+    for item in topics:
+        if isinstance(item, str):
+            kind, sep, rest = item.strip().partition(":")
+            if sep and kind.strip().casefold() == "repo" and rest.strip():
+                value = "repo:" + rest.strip()
+                item = value.lower() if _REPO_DIGEST_RE.fullmatch(value) else repo_topic(rest.strip())
+        out.append(item)
+    return out
+
+
 _ENTITY_PATTERNS = (
     re.compile(r"`([^`\n]{2,80})`"),                                  # backtick identifiers
     re.compile(r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]{1,8})"),  # file paths
@@ -1008,6 +1046,12 @@ def _candidate_dedup_enabled():
 
 def _candidate_body_enabled():
     return os.environ.get("MEM_CANDIDATE_BODY", "").strip().lower() in (
+        "1", "on", "true", "yes")
+
+
+def _embedding_enabled():
+    """Local-embedding recall neighbors are opt-in (MEM_EMBEDDING_RECALL=1)."""
+    return os.environ.get("MEM_EMBEDDING_RECALL", "").strip().lower() in (
         "1", "on", "true", "yes")
 
 

@@ -45,6 +45,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from typing import Optional
 
@@ -181,6 +182,66 @@ def _digest(con, rid: str) -> Optional[dict]:
             "body_sha": _sha(row[13] or "")}
 
 
+def _state(con, rid: str) -> Optional[dict]:
+    """A keyed preference's own words and grounds: what an undo of its update puts back."""
+    row = con.execute("SELECT body, tags, links, headline, entities, status, superseded_by, strength, "
+                      "delivery_state FROM records WHERE id=?", (rid,)).fetchone() if rid else None
+    if row is None:
+        return None
+    return {"body": row[0], "tags": json.loads(row[1] or "[]"), "links": json.loads(row[2] or "[]"),
+            "headline": row[3], "entities": json.loads(row[4] or "[]"), "status": row[5], "superseded_by": row[6],
+            "strength": row[7] or 1, "delivery_state": row[8] or "ordinary"}
+
+
+def _rule(state: Optional[dict]) -> Optional[dict]:
+    """The words, grounds, strength and delivery a batch wrote, lists compared as sets (an exchange may
+    reorder them)."""
+    if state is None:
+        return None
+    return {"body": state["body"], "tags": sorted(set(state["tags"])), "links": sorted(set(state["links"])),
+            "status": state.get("status", "active"), "strength": state.get("strength", 1),
+            "delivery_state": state.get("delivery_state", "ordinary")}
+
+
+def _matches_journal_write(mem, con, op: dict, chain=()) -> bool:
+    """Compare the live row with the evidence saved by this journal's writer."""
+    rid = op["id"]
+    after = op.get("after") or {}
+    if str(op.get("source") or "").startswith("pref:") and not _preference_head_matches(mem, con, op, chain):
+        return False
+    if "write_op" in op:
+        state = mem._record_state(con, rid)
+        return state is not None and op.get("applied_sha", {}).get(rid) == _undo_state_sha(state)
+    if "written" in op:
+        written = op["written"]
+        if not written:
+            return False
+        # The first written snapshots kept strength in after and omitted delivery.
+        # Only an ordinary row is safe to restore without evidence of delivery.
+        expected = {"strength": after.get("strength"), "delivery_state": "ordinary", **written}
+        return _rule(_state(con, rid)) == expected
+    if _digest(con, rid) != after:
+        return False
+    if "record_state" not in op:
+        return True  # an ordinary add uses only after
+    state = _state(con, rid)
+    if state is None or state["delivery_state"] != "ordinary":
+        return False
+    # Reproduce the original hash input, including the order of tags and links.
+    fields = ("body", "tags", "links", "headline", "entities", "status", "superseded_by")
+    snapshot = {name: state[name] for name in fields}
+    return _sha(json.dumps(snapshot, sort_keys=True, ensure_ascii=False)) == op["record_state"]
+
+
+def _source_of(mem, rid: str) -> Optional[str]:
+    con = mem.get_con()
+    try:
+        row = con.execute("SELECT source FROM records WHERE id=?", (rid,)).fetchone()
+    finally:
+        con.close()
+    return row[0] if row else None
+
+
 # ---------------------------------------------------------------------------
 # Undo journal
 # ---------------------------------------------------------------------------
@@ -264,9 +325,12 @@ def _validate_static(index: int, action, seen_sources: set, groups: list) -> Opt
             return "source-invalid"
         if source.startswith(td.KEY_PREFIX):
             return "source-reserved"
-        if source in seen_sources:
+        if action.get("type") == "preference":
+            pass  # a rule named twice in a batch: each write is ordered against the one before it
+        elif source in seen_sources:
             return "duplicate-source"
-        seen_sources.add(source)
+        else:
+            seen_sources.add(source)
     body = action.get("body")
     if kind in ("add", "supersede") and body not in (None, ""):
         if not isinstance(body, str) or not body.strip():
@@ -304,27 +368,34 @@ def _validate_static(index: int, action, seen_sources: set, groups: list) -> Opt
     return None
 
 
-def _user_said(input_doc: dict, ref) -> str:
-    """``<harness>:<sid>#<hash>`` when ``ref`` (``{"session", "quote"}``) quotes the user's own words in
-    this batch's input: a ``[user]`` row of that session (never ``[peer]`` or an agent's row) or an
-    answer the user chose there. Else ""."""
+def _user_said(input_doc: dict, ref) -> tuple:
+    """``("<harness>:<sid>#<hash>", times)`` when ``ref`` (``{"session", "quote"}``) quotes the user's own
+    words in this batch's input: a ``[user]`` row of that session (never ``[peer]`` or an agent's row) or
+    an answer the user chose there; ``times`` contains every matching occurrence's timestamp from the
+    session's ``said`` offsets or the answer's ``answered_at`` (None if the input has none). Else ``("", [])``."""
     if not isinstance(ref, dict) or not isinstance(ref.get("session"), str) or not isinstance(ref.get("quote"), str):
-        return ""
+        return "", []
     quote = " ".join(ref["quote"].split()).casefold()
     if not QUOTE_MIN <= len(quote) <= QUOTE_MAX:
-        return ""
+        return "", []
     for entry in input_doc.get("sessions") or []:
         if not isinstance(entry, dict) or entry.get("sid") != ref["session"]:
             continue
         text = str(entry.get("text") or "")
         marks = list(ROW_RE.finditer(text))
-        said = [text[m.end():marks[i + 1].start() if i + 1 < len(marks) else len(text)]
-                for i, m in enumerate(marks) if m.group(1) == "user"]
-        said += [" ".join(map(str, c.get("answers") or [])) + " " + str(c.get("note") or "")
+        times = {item[0]: item[1] for item in entry.get("said") or []
+                 if isinstance(item, list) and len(item) == 2 and isinstance(item[0], int)}
+        # A quoted transcript can contain literal "[user]" lines. Only the
+        # reader's own marks count when the input carries its position list.
+        said = [(text[m.end():marks[i + 1].start() if i + 1 < len(marks) else len(text)], times.get(m.start()))
+                for i, m in enumerate(marks)
+                if m.group(1) == "user" and ("said" not in entry or m.start() in times)]
+        said += [(" ".join(map(str, c.get("answers") or [])) + " " + str(c.get("note") or ""), c.get("answered_at"))
                  for c in input_doc.get("user_choices") or [] if isinstance(c, dict) and c.get("session") == ref["session"]]
-        if any(quote in " ".join(row.split()).casefold() for row in said):
-            return f"{entry.get('harness')}:{ref['session']}#{_sha(quote)[:12]}"
-    return ""
+        found = [when for row, when in said if quote in " ".join(row.split()).casefold()]
+        if found:
+            return f"{entry.get('harness')}:{ref['session']}#{_sha(quote)[:12]}", found
+    return "", []
 
 
 class Batch:
@@ -337,7 +408,7 @@ class Batch:
         self.result = {
             "schema_version": SCHEMA, "batch_id": batch_id, "cwd": cwd, "project_key": pkey,
             "status": "applied", "started": _now_iso(), "finished": None,
-            "added": [], "superseded": [], "reinforced": [], "choice_added": [],
+            "added": [], "superseded": [], "reinforced": [], "choice_added": [], "preference_updated": [],
             "skipped": [], "rejected": [], "discarded_over_budget": 0,
             "choice_over_cap": 0, "before": {}, "after": {}, "failure": None,
         }
@@ -377,49 +448,136 @@ class Batch:
         origin = action.get("origin")
         if origin not in ("direct", "observed"):
             return None, "preference-origin-missing"
-        links = []
+        links, times = [], {}
         for name in ("evidence", "approval"):
             if action.get(name) is not None:
-                where = _user_said(self.input_doc, action[name])
+                where, times[name] = _user_said(self.input_doc, action[name])
                 if not where:
                     return None, f"preference-{name}-unconfirmed"
                 links.append(f"{name}:{where}")
         need = "evidence" if origin == "direct" else "approval"  # the same ground mem.write_preference keeps
         if not any(item.startswith(need + ":") for item in links):
             return None, f"preference-{need}-unconfirmed"
+        # A citation names the quote, so all matching occurrences must agree on its time.
+        said = {self.mem.said_time(at) if isinstance(at, str) and at else None for at in times[need]}
         topics = action.get("topics") or []
         if not isinstance(topics, list) or len(topics) > 8 or not all(
                 isinstance(t, str) and AUDIENCE_RE.match(t) for t in topics):
             return None, "topics-invalid"
         subject = action.get("source_key") or action["body"]
         return {"tags": ["preference-origin:" + origin], "links": links, "topics": topics, "subject": subject,
+                "said": said.pop() if len(said) == 1 else None,
                 "source": self.mem.preference_source("project", self.pkey, topics, subject)}, ""
 
-    def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str, pref=None):
+    def _kept_key(self, action: dict, pref: dict):
+        """For a body ``supersede`` of a kept rule: ``(old_id, "")`` when it names that rule, the parts it
+        leaves out (subject, audience) taken from ``old_id``; ``(None, "")`` when it names another rule
+        (``pref`` then holds that rule's key); ``(None, reason)`` when the key cannot be known. A rule's
+        subject is kept only in its hashed source, so an omitted subject is known only as the old one."""
+        mem, old_id = self.mem, action["old_id"]
+        con = mem.get_con()
+        try:
+            source, topics = con.execute("SELECT source, topics FROM records WHERE id=?", (old_id,)).fetchone()
+        finally:
+            con.close()
+        old_topics = json.loads(topics or "[]")
+        given = action.get("topics") or old_topics
+        audience = mem.preference_source("project", self.pkey, given, "") == \
+            mem.preference_source("project", self.pkey, old_topics, "")
+        if action.get("source_key"):
+            named = mem.preference_source("project", self.pkey, given, action["source_key"])
+            if named != source and not action.get("topics"):
+                # A manual write may have stored a field and/or unit from the session
+                # for delivery. Only the exact original key proves the subject matches.
+                for implicit in (("field:",), ("unit:",), ("field:", "unit:")):
+                    stated = [t for t in old_topics if not t.strip().casefold().startswith(implicit)]
+                    if mem.preference_source("project", self.pkey, stated, action["source_key"]) == source:
+                        return old_id, ""
+        elif audience:
+            named = source
+        else:
+            return None, "preference-key-unknown"  # another audience, and the subject only the old hash knows
+        if named == source:
+            return old_id, ""
+        pref.update(source=named, topics=given, subject=action["source_key"])
+        return None, ""
+
+    def _write_preference(self, action: dict, pref: dict, label: str, target: Optional[str] = None,
+                          room: int = 1):
+        """The one keyed preference write: a new rule (journal ``add``; only with ``room`` left among the
+        batch's new records) or the kept rule — found by its key, or ``target`` named by a ``supersede`` —
+        when these direct words were said after it (journal ``update`` with what it replaces). The
+        journal holds the exact state the write will store before it runs; the write checks inside its
+        transaction that the rule is still what was read here, and links ``tidy-batch:<id>`` →
+        ``((rid, op, "added"|"updated"), "")``, else ``(None, reason)``."""
+        mem = self.mem
+        con = mem.get_con()
+        try:
+            found = target or mem.find_by_source("durable", "project", "preference", pref["source"], self.pkey, con)
+            before = _state(con, found) if found else None
+            source = (con.execute("SELECT source FROM records WHERE id=?", (found,)).fetchone() or [None])[0] \
+                if found else pref["source"]
+        finally:
+            con.close()
+        if not found and room <= 0:
+            return None, "over-budget"
+        links = pref["links"] + ["tidy-batch:" + self.batch_id]
+        if found:
+            op = self.journal.intent(op="update", id=found, source=source, before=before,
+                                     body_sha=_sha(mem.sanitize(action["body"])[0]), planned=None)
+        else:
+            op = self.journal.intent(op="add", source=source, tier="durable", type="preference", via=label,
+                                     planned=None)  # filled just before the write; still None: never written
+        keep = {"strength": before["strength"], "delivery_state": before["delivery_state"]} if found else {}
+
+        def plan(planned):
+            op["planned"] = _rule({**planned, "status": "active", **keep})
+            self.journal.flush()
+
+        def journal_write(con, operation_id):
+            # Capture the actual address, including an older store's chosen ID,
+            # while no other writer can replace this operation.
+            rid = found or mem.find_by_source("durable", "project", "preference", source, self.pkey, con)
+            if not rid:
+                raise ApplyError("preference address missing during write")
+            op.update(id=rid, after=_digest(con, rid), write_op=operation_id,
+                      applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
+            self.journal.flush()
+
+        rid, outcome = mem.write_preference(
+            "project", action["body"], cwd_origin=self.pkey, tags=pref["tags"], links=links,
+            topics=None if found else pref["topics"], subject=pref["subject"], said=pref["said"], ordered=True,
+            prior=[before["body"], before["tags"], before["links"]] if found else False,
+            key=(source, found) if found else None, on_plan=plan, before_commit=journal_write, quiet=True,
+            journal_action="tidy-" + label, journal_insert_only=not found, journal_actor=ACTOR, journal_cwd=self.cwd,
+            headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
+        if not rid or outcome not in (("updated", "refreshed") if found else ("written",)):
+            self.journal.drop(op)
+            return None, {"written": "source-exists", "unchanged": "source-exists", "quality": "quality",
+                          "pending-protected": "pending-protected", "flagged": "flagged"}.get(
+                outcome, "preference-" + outcome)
+        self.journal.done(op, written=op["planned"])
+        return (rid, op, "updated" if found else "added"), ""
+
+    def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str):
         mem = self.mem
         con = mem.get_con()
         try:
             if mem.find_by_source(tier, "project", rtype, source, self.pkey, con):
                 return None, "source-exists"
             body = action["body"]
-            if pref is None and mem.find_dup(tier, "project", mem.sanitize(body)[0], self.pkey, con=con):
+            if mem.find_dup(tier, "project", mem.sanitize(body)[0], self.pkey, con=con):
                 return None, "duplicate"
         finally:
             con.close()
         op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label)
-        common = dict(quiet=True, journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
-                      journal_cwd=self.cwd,
-                      headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
-        if pref is not None:  # the one preference write; an existing rule is never changed here
-            rid, outcome = mem.write_preference("project", body, cwd_origin=self.pkey, tags=pref["tags"],
-                                                links=pref["links"], topics=pref["topics"],
-                                                subject=pref["subject"], create_only=True, **common)
-        else:
-            rid, outcome = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source,
-                                            **common), "written"
-        if not rid or outcome != "written":
+        rid = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
+                               journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
+                               journal_cwd=self.cwd,
+                               headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
+        if not rid:
             self.journal.drop(op)
-            return None, "source-exists" if rid else "quality"
+            return None, "quality"
         con = mem.get_con()
         try:
             self.journal.done(op, id=rid, after=_digest(con, rid))
@@ -442,22 +600,31 @@ class Batch:
                 continue
             con = mem.get_con()
             try:
+                old_row = _row(con, action["old_id"]) if kind == "supersede" else None
+                # A supersede of a kept preference with its own body is that rule's ordered update in place,
+                # so the same rule may be named again later in the batch.
+                keyed = bool(old_row) and old_row[3] == "preference" and str((con.execute(
+                    "SELECT source FROM records WHERE id=?", (action["old_id"],)).fetchone() or [""])[0]
+                    ).startswith("pref:")
                 problem = ""
                 if kind == "supersede":
-                    problem = ("old-used-in-batch" if action["old_id"] in old_used
-                               else _target_problem(mem, con, action["old_id"], self.pkey))
+                    problem = ("old-used-in-batch" if action["old_id"] in old_used and not (
+                        keyed and not action.get("new_ref")) else _target_problem(mem, con, action["old_id"], self.pkey))
                 elif kind == "reinforce":
                     problem = ("target-used-in-batch" if action["target_id"] in old_used
                                else _target_problem(mem, con, action["target_id"], self.pkey))
                 if problem:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": problem})
                     continue
-                old_row = _row(con, action["old_id"]) if kind == "supersede" else None
             finally:
                 con.close()
             if kind == "reinforce":
                 self._reinforce(index, action["target_id"])
                 old_used.add(action["target_id"])
+                continue
+            if keyed and action.get("new_ref"):
+                # A kept rule changes only through its own id, by words said later (a supersede with a body).
+                self.result["rejected"].append({"index": index, "kind": kind, "reason": "preference-keyed"})
                 continue
             if kind == "supersede" and action.get("new_ref"):
                 new_id = refs.get(action["new_ref"])
@@ -468,33 +635,43 @@ class Batch:
                 self._supersede(index, action["old_id"], new_id)
                 old_used.add(action["old_id"])
                 continue
-            # add, or supersede carrying its own body: both create one new record.
-            if remaining <= 0:
-                self.result["discarded_over_budget"] += 1
-                continue
             if kind == "add":
                 tier, rtype = action.get("tier", "working"), action.get("type", "lesson")
             else:
                 tier = action.get("tier") or old_row[1]
                 rtype = action.get("type") or old_row[3]
-                if rtype in FORBIDDEN_TYPES:
+                if rtype in FORBIDDEN_TYPES or (keyed and (tier, rtype) != ("durable", "preference")):
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": "type-invalid"})
                     continue
-            pref = None
+            pref, target = None, None
             if tier == "durable" and rtype == "preference":
                 pref, why = self._preference(action)
                 if pref is None:
                     self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
                     continue
-            source = ((pref or {}).get("source") or action.get("source_key")
-                      or "tidy-add:" + _sha(" ".join(action["body"].split()).lower())[:24])
-            made, why = self._new_record(action, tier, rtype, source, kind, pref)
+                if keyed:
+                    target, why = self._kept_key(action, pref)
+                    if why:
+                        self.result["rejected"].append({"index": index, "kind": kind, "reason": why})
+                        continue
+            if pref is None and remaining <= 0:
+                self.result["discarded_over_budget"] += 1
+                continue
+            source = action.get("source_key") or "tidy-add:" + _sha(" ".join(action["body"].split()).lower())[:24]
+            made, why = (self._write_preference(action, pref, kind, target, remaining) if pref
+                         else self._new_record(action, tier, rtype, source, kind))
+            if made is None and why == "over-budget":
+                self.result["discarded_over_budget"] += 1  # a kept rule's change needs no new record
+                continue
             if made is None:
                 self.result["skipped"].append({"kind": kind, "reason": why, "index": index})
                 continue
-            rid, _op = made
+            rid, _op = made[:2]
+            if made[2:] == ("updated",):  # the same rule said later: no new record
+                self.result["preference_updated"].append(rid)
+                continue
             remaining -= 1
-            if kind == "add":
+            if kind == "add" or (pref and keyed and target is None):
                 self.result["added"].append(rid)
                 if action.get("new_ref"):
                     refs[str(action["new_ref"])] = rid
@@ -504,26 +681,28 @@ class Batch:
 
     def _supersede(self, index: int, old_id: str, new_id: str, created: bool = False) -> None:
         mem = self.mem
-        con = mem.get_con()
-        try:
-            before = _digest(con, old_id)
-        finally:
-            con.close()
-        op = self.journal.intent(op="supersede", old_id=old_id, new_id=new_id, before=before)
-        ok, text = _quiet(mem.supersede, old_id, new_id)
+        op = None
+
+        def journal_write(con, operation_id):
+            nonlocal op
+            old = _digest(con, old_id)
+            retired = mem._record_state(con, old_id)
+            op = self.journal.intent(
+                op="supersede", old_id=old_id, new_id=new_id, write_op=operation_id,
+                before={**old, "status": "active", "superseded_by": None},
+                after={"old": old, "new": _digest(con, new_id)},
+                applied_sha={old_id: _undo_state_sha(retired), new_id: _undo_state_sha(mem._record_state(con, new_id))},
+                restored_sha=_undo_state_sha({**retired, "status": "active", "superseded_by": None, "canonical_id": old_id}))
+
+        ok, text = _quiet(mem.supersede, old_id, new_id, before_commit=journal_write)
         if not ok:
-            self.journal.drop(op)
             self.result["skipped"].append({"kind": "supersede", "reason": "supersede-refused: " + text[:120],
                                            "index": index})
             if created:
                 # The new record was only made for this supersede; do not leave it in use.
                 self._retire_created(new_id)
             return
-        con = mem.get_con()
-        try:
-            self.journal.done(op, after={"old": _digest(con, old_id), "new": _digest(con, new_id)})
-        finally:
-            con.close()
+        self.journal.done(op)
         if created and new_id in self.result["added"]:
             self.result["added"].remove(new_id)
         self.result["superseded"].append({"old": old_id, "new": new_id})
@@ -535,24 +714,19 @@ class Batch:
 
     def _reinforce(self, index: int, rid: str) -> None:
         mem = self.mem
-        con = mem.get_con()
-        try:
-            row = _row(con, rid)
-        finally:
-            con.close()
-        before = {"strength": row[9] or 1, "last_accessed": row[10]}
-        op = self.journal.intent(op="reinforce", id=rid, before=before)
-        ok, text = _quiet(mem.reinforce, rid)
+        op = None
+
+        def journal_write(con, before, operation_id):
+            nonlocal op
+            op = self.journal.intent(op="reinforce", id=rid, before=before, after=_digest(con, rid),
+                                     write_op=operation_id, applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
+
+        ok, text = _quiet(mem.reinforce, rid, before_commit=journal_write)
         if not ok:
-            self.journal.drop(op)
             self.result["skipped"].append({"kind": "reinforce", "reason": "reinforce-refused: " + text[:120],
                                            "index": index})
             return
-        con = mem.get_con()
-        try:
-            self.journal.done(op, after=_digest(con, rid))
-        finally:
-            con.close()
+        self.journal.done(op)
         self.result["reinforced"].append(rid)
 
 
@@ -566,15 +740,16 @@ def summary_line(result: dict) -> str:
     batch = result["batch_id"]
     undo = t("tidy.apply.undo_hint", batch=batch)
     added = len(result["added"]) + len(result["choice_added"])
+    updated = len(result["superseded"]) + len(result.get("preference_updated") or [])
     parts = []
     if result["status"] in ("partial", "integrity-violation"):
-        done = added + len(result["superseded"]) + len(result["reinforced"])
+        done = added + updated + len(result["reinforced"])
         parts.append(t("tidy.apply.partial", count=done) if result["status"] == "partial"
                      else t("tidy.apply.integrity"))
         if result.get("failure"):
             parts.append(str(result["failure"])[:100])
         return _tidy_line(t, batch, " · ".join(parts) + f" — {undo}")
-    parts = [t("tidy.apply.added", count=added), t("tidy.apply.updated", count=len(result["superseded"])),
+    parts = [t("tidy.apply.added", count=added), t("tidy.apply.updated", count=updated),
              t("tidy.apply.reinforced", count=len(result["reinforced"])),
              t("tidy.apply.skipped", count=len(result["skipped"]))]
     if result["rejected"]:
@@ -597,26 +772,31 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
     prior_journal = Journal.load(directory)
     was_undone = prior_journal is not None and bool(prior_journal.doc.get("undone"))
     prior = st.read_json(directory / "result.json")
+    reapplying = isinstance(prior, dict) and prior.get("batch_id") == batch_id and prior.get("status") == "applying"
     # A fully applied batch that was undone applies again under the same name:
     # its records are out of use, so the fresh run is a real apply and its
     # journal replaces the old one, so a second undo undoes this run. A batch
     # that stopped halfway is still never replayed (a reinforce must not run
     # twice); every other prior result keeps the already-applied return.
     reapply = was_undone and not (isinstance(prior, dict) and prior.get("batch_id") == batch_id
-                                  and prior.get("status") not in (None, "applied"))
-    if isinstance(prior, dict) and prior.get("batch_id") == batch_id and not reapply:
+                                  and prior.get("status") not in (None, "applied", "applying"))
+    if isinstance(prior, dict) and prior.get("batch_id") == batch_id and not reapply and not reapplying:
         prior["already_applied"] = True
         return prior
     interrupted = None if reapply else prior_journal
     if interrupted is not None and interrupted.doc.get("ops"):
         result = {"schema_version": SCHEMA, "batch_id": batch_id, "status": "partial",
                   "failure": st._ui_translator()("tidy.apply.interrupted"), "added": [], "choice_added": [],
-                  "superseded": [], "reinforced": [], "skipped": [], "rejected": [],
+                  "superseded": [], "reinforced": [], "skipped": [], "rejected": [], "preference_updated": [],
                   "discarded_over_budget": 0, "choice_over_cap": 0, "already_applied": True}
         ops = [op for op in interrupted.doc["ops"] if op.get("state") == "done"]
         result["added"] = [op["id"] for op in ops if op["op"] == "add"]
         result["superseded"] = [{"old": op["old_id"], "new": op["new_id"]} for op in ops if op["op"] == "supersede"]
         result["reinforced"] = [op["id"] for op in ops if op["op"] == "reinforce"]
+        result["preference_updated"] = [op["id"] for op in ops if op["op"] == "update"]
+        if reapplying:
+            result["summary"] = summary_line(result)
+            st.atomic_write_json(directory / "result.json", result)
         return result
 
     pkey = td.project_origin(mem, cwd)
@@ -632,6 +812,10 @@ def apply_batch(mem, doc: dict, input_doc: Optional[dict], cwd: str, input_diges
         actions = []
     if not isinstance(actions, list):
         raise ApplyError("actions must be a list")
+    if reapply:
+        # Retire the old success before any write can replace its undo journal.
+        # Until the first intent, the old undone journal still permits a clean retry.
+        st.atomic_write_json(directory / "result.json", {**batch.result, "status": "applying"})
     try:
         # 1. the user's own choices first: from the input, then the waiting folder.
         pending = [(path, payload) for path, payload in td.list_pending()
@@ -732,8 +916,42 @@ def _marker(mem, batch_id: str, pkey: str, cwd: str) -> Optional[str]:
                             journal_actor=ACTOR, journal_cwd=cwd, headline=f"정리 되돌림 {batch_id}")
 
 
-def _adopt(mem, con, op: dict, pkey: str) -> bool:
-    """An op that only reached ``intent``: decide from the store whether it landed."""
+def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
+    """An op that only reached ``intent``: decide from the store whether it landed. A keyed preference
+    landed when its record carries this batch's ``tidy-batch:<id>`` link (only this batch's write adds
+    it; a later write keeps it); what it wrote is the ``planned`` state its journal held before the
+    write, so a later edit is never taken for this batch's (None: the journal cannot say)."""
+    if "write_op" in op:
+        try:
+            committed = con.execute("SELECT 1 FROM sync_objects WHERE op_id=?", (op["write_op"],)).fetchone()
+            if committed and op["op"] in ("add", "update"):
+                op["written"] = op.get("planned")
+            return committed is not None
+        except sqlite3.Error:
+            op["unsettled"] = "unknown"
+            return False
+    keyed = str(op.get("source") or "").startswith("pref:")
+    if op["op"] in ("add", "update") and keyed:
+        rid, conflicted = mem._preference_address(con, "project", pkey, op.get("source"), op.get("id"))
+        rid = op.get("id") or rid
+        now = _state(con, rid)
+        if conflicted or _in_v2_conflict(con, rid):
+            op["unsettled"] = "conflict"  # the write may sit among sync variants: nothing here can tell
+            return False
+        link = "tidy-batch:" + batch_id
+        written = (now and link in now["links"] and rid) or _written_by(mem, con, op.get("source"), link)
+        if written:
+            # Committed: judged by the state it planned, so a later edit or restore is never taken for it.
+            op["id"], op["after"], op["written"] = written, _digest(con, written), op.get("planned")
+            return True
+        if written is None and op.get("planned") is not None:
+            op["unsettled"] = "unknown"  # planned, and neither the store's log nor its history can say
+            return False
+        if "planned" not in op and (now is not None if op["op"] == "add" else _rule(now) != _rule(op["before"])):
+            # An earlier build's entry carries no link: a record that is no longer what the batch read
+            # may hold its committed write. Keep the journal open rather than call it undone.
+            op["unsettled"] = "unknown"
+        return False
     if op["op"] == "add":
         found = mem.find_by_source(op.get("tier"), "project", op.get("type"), op.get("source"),
                                    pkey, con)
@@ -749,11 +967,55 @@ def _adopt(mem, con, op: dict, pkey: str) -> bool:
         return False
     if op["op"] == "reinforce":
         now = _digest(con, op["id"])
-        if now and now["strength"] == (op["before"]["strength"] + 1):
-            op["after"] = now
-            return True
+        before = op["before"]["strength"]
+        # All batches share an actor. A matching ledger entry can rule out a clean skip,
+        # but an intent without its operation ID cannot claim another batch's write.
+        if not now or now["strength"] != before or _possible_legacy_reinforcement(mem, con, op["id"], before + 1):
+            op["unsettled"] = "unknown"
         return False
     return False
+
+
+def _written_by(mem, con, source: Optional[str], link: str):
+    """The record a write carrying ``link`` (one batch's own) committed to, for a key ``source``: found
+    in the store's operation log, written in the same transaction as every record write and never
+    rewritten; a later write only keeps the link. ``False`` when the log has none, so nothing was
+    written. When the log cannot be read, the kept previous bodies (``mem history``, rotated files
+    included) can still show it; ``None`` when neither can say."""
+    try:
+        rows = con.execute("SELECT payload_bytes FROM sync_objects WHERE instr(CAST(payload_bytes AS TEXT), ?) > 0",
+                           (link,)).fetchall()
+    except Exception:  # noqa: BLE001 - no operation log in this store
+        rows = None
+    for (raw,) in rows or ():
+        try:
+            payload = json.loads(bytes(raw))
+        except ValueError:
+            continue
+        for mutation in payload.get("mutations") or ():
+            post = mutation.get("post_state") or {}
+            if link in (post.get("links") or ()) and post.get("source") == source:
+                return mutation.get("record_id")
+    if rows is not None:
+        return False
+    try:
+        for path in mem._source_history_files():
+            with path.open(encoding="utf-8") as handle:
+                for line in handle:
+                    entry = json.loads(line) if line.strip() else {}
+                    if entry.get("source") == source and link in (entry.get("prev_links") or ()):
+                        return entry.get("id")
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _in_v2_conflict(con, rid: Optional[str]) -> bool:
+    try:
+        return bool(rid) and con.execute("SELECT 1 FROM sync_conflicts WHERE record_id=? AND resolved_by IS NULL",
+                                         (rid,)).fetchone() is not None
+    except Exception:  # noqa: BLE001 - an old schema has no sync tables
+        return False
 
 
 def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> Optional[str]:
@@ -762,58 +1024,378 @@ def _preflight(mem, journal: Journal, marker_hint: Optional[str], pkey: str) -> 
     con = mem.get_con()
     try:
         for op in journal.doc["ops"]:
-            if op.get("state") == "intent" and _adopt(mem, con, op, pkey):
+            if op.get("state") == "intent" and _adopt(mem, con, op, pkey, journal.doc.get("batch_id")):
                 op["state"] = "done"
-        for op in journal.doc["ops"]:
-            if op.get("state") != "done":
+            unsettled = op.pop("unsettled", None)
+            if unsettled:  # the journal stays open for a later undo
+                return t("tidy.undo.conflict" if unsettled == "conflict" else "tidy.undo.unknown_state",
+                         record=op.get("id") or op.get("source"))
+        done = [op for op in journal.doc["ops"] if op.get("state") == "done"]
+        for op in done:
+            if op["op"] in ("add", "update") and _in_v2_conflict(con, op.get("id")):
+                return t("tidy.undo.conflict", record=op["id"])
+        # Only a record's last op in this batch must still hold; undoing that one brings the earlier back.
+        last = {rid: op["seq"] for op in done for rid in (op.get("id"), op.get("old_id"), op.get("new_id")) if rid}
+        # Referencing the new rule advances its operation ID without writing its
+        # contents. Validate the original choice before creating any undo marker.
+        last_write = {rid: op["seq"] for op in done for rid in (op.get("id"), op.get("old_id")) if rid}
+        for op in done:
+            if _undone_here(mem, con, op):
+                continue  # an earlier run of this undo finished it and stopped before its journal said so
+            writes = last_write if str(op.get("source") or "").startswith("pref:") else last
+            if op["op"] in ("add", "update", "reinforce") and writes.get(op.get("id")) != op["seq"]:
                 continue
+            if op["op"] in ("add", "update") and "written" in op and op["written"] is None or (
+                    op["op"] == "update" and "written" not in op):
+                return t("tidy.undo.unknown_state", record=op["id"])  # an interrupted or earlier-build entry
             if op["op"] == "add":
-                now, after = _digest(con, op["id"]), op.get("after")
+                now = _digest(con, op["id"])
                 if now is None:
                     return t("tidy.undo.gone", record=op["id"])
                 if now["status"] == "superseded" and marker_hint and now["superseded_by"] == marker_hint:
                     continue
-                if now != after:
+                if not _matches_journal_write(mem, con, op, journal.doc["ops"]):
+                    return t("tidy.undo.changed", record=op["id"])
+            elif op["op"] == "update":
+                # Only the state this batch wrote is put back; a later edit (manual or another batch) stays.
+                current = _state(con, op["id"])
+                if current is None:
+                    return t("tidy.undo.gone", record=op["id"])
+                if not _as_before(current, op["before"]) and not _matches_journal_write(mem, con, op, journal.doc["ops"]):
                     return t("tidy.undo.changed", record=op["id"])
             elif op["op"] == "supersede":
                 old, new = _digest(con, op["old_id"]), _digest(con, op["new_id"])
                 after = op.get("after") or {}
                 if old is None or new is None:
                     return t("tidy.undo.either_gone", old=op["old_id"], new=op["new_id"])
-                if old != after.get("old"):
+                if (last.get(op["old_id"]) == op["seq"]
+                        and not _matches_action(mem, con, op, op["old_id"], after.get("old"), journal.doc["ops"])):
                     return t("tidy.undo.changed", record=op["old_id"])
-                if new != after.get("new") and not (marker_hint and new["status"] == "superseded"
-                                                    and new["superseded_by"] == marker_hint):
+                if (last.get(op["new_id"]) == op["seq"]
+                        and not (marker_hint and new["status"] == "superseded" and new["superseded_by"] == marker_hint)
+                        and not _matches_action(mem, con, op, op["new_id"], after.get("new"), journal.doc["ops"])):
                     return t("tidy.undo.changed", record=op["new_id"])
             elif op["op"] == "reinforce":
-                now, after = _digest(con, op["id"]), op.get("after")
-                if now is None or now != after:
+                if not _matches_action(mem, con, op, op["id"], op.get("after"), journal.doc["ops"]):
                     return t("tidy.undo.changed", record=op["id"])
     finally:
         con.close()
     return None
 
 
-def _restore_strength(mem, rid: str, before: dict) -> bool:
+def _undo_state_sha(state: dict) -> str:
+    # A later action in the same batch can restore the words on a different day.
+    # last_accessed is a user-visible field that this undo writes, so keep it.
+    fields = {k: v for k, v in state.items() if k != "updated"}
+    return _sha(json.dumps(fields, sort_keys=True, ensure_ascii=False))
+
+
+def _heads(con, rid: str) -> Optional[list]:
+    try:
+        return sorted(row[0] for row in con.execute("SELECT op_id FROM sync_frontier WHERE record_id=?", (rid,)))
+    except sqlite3.Error:
+        return None
+
+
+def _head_operation(mem, con, rid: str):
+    """``(op_id, provenance, mutation)`` of the record's single current head, else None."""
+    try:
+        rows = con.execute("SELECT f.op_id, o.payload_bytes FROM sync_frontier f JOIN sync_objects o USING(op_id) "
+                           "WHERE f.record_id=?", (rid,)).fetchall()
+        if len(rows) != 1:
+            return None
+        payload = mem.protocol_v2.canonical_loads(bytes(rows[0][1]))
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    mutation = next((m for m in payload.get("mutations") or () if m.get("record_id") == rid), None)
+    return rows[0][0], payload.get("provenance") or {}, mutation
+
+
+def _expected_head(chain, op: dict, rid: str) -> Optional[str]:
+    """The operation that must be the record's head when ``op`` is undone: its own write, or — when a
+    later step of the batch touched the same record — the restore this undo wrote for that step
+    (None: that step's restore left no operation id, so only the state can be compared)."""
+    later = sorted((o for o in chain if o.get("seq", -1) > op.get("seq", -1)
+                    and o.get("state") in ("done", "undone")
+                    and rid in (o.get("id"), o.get("old_id"), o.get("new_id"))), key=lambda o: o["seq"])
+    head = op.get("write_op")
+    for step in later:
+        if step.get("new_id") != rid:
+            return step.get("restore_op")
+        # Several old records can point to a single addition. Their
+        # reactivation waits until after that addition is retired.
+        head = step.get("write_op")
+    return head
+
+
+def _preference_head_matches(mem, con, op, chain):
+    """Trace through this batch's references and fully reversed changes to the original write."""
+    rid, expected = op["id"], op.get("write_op")
+    heads = _heads(con, rid)
+    if not heads or len(heads) != 1:
+        return False
+    linked = {step["old_id"]: step.get("write_op") for step in chain if step.get("op") == "supersede"
+              and step.get("new_id") == rid and step.get("state") in ("done", "undone")
+              and step["seq"] > op["seq"]}
+    legacy_reason = "record-write" if op["op"] == "add" else "source-upsert"
+    current, pending, seen = heads[0], [], set()
+    reversed_writes = {"tidy-undo-update": "source-upsert", "tidy-undo-reinforce": "reinforce"}
+    while current != expected:
+        if current in seen:
+            return False
+        seen.add(current)
+        row = con.execute("SELECT payload_bytes FROM sync_objects WHERE op_id=?", (current,)).fetchone()
+        if not row:
+            return False
+        try:
+            payload = mem.protocol_v2.canonical_loads(bytes(row[0]))
+            origin = payload["provenance"]
+            parents = next((f["heads"] for f in payload["frontiers"] if f["record_id"] == rid), [])
+        except (ValueError, TypeError, KeyError):
+            return False
+        if not isinstance(origin, dict) or origin.get("actor") != ACTOR:
+            return False
+        kind = payload.get("kind")
+        reason = origin.get("reason")
+        if not expected and not pending and kind == "put" and reason == legacy_reason:
+            # Older journals identify the write by its kind and saved result.
+            return True
+        if not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], str):
+            return False
+        if kind == "supersede":
+            # A link also advances its target's head. Its parent can still be a
+            # person's decision made between the original write and the link.
+            old = next((m["record_id"] for m in payload["mutations"]
+                        if m.get("edge", {}).get("target") == rid), None)
+            if old not in linked or linked.pop(old) not in (None, current):
+                return False
+        elif kind != "put":
+            return False
+        elif reason in reversed_writes:
+            pending.append(reversed_writes[reason])
+        elif pending and reason == pending[-1]:
+            pending.pop()
+        else:
+            return False
+        current = parents[0]
+    return not pending
+
+
+def _matches_action(mem, con, op: dict, rid: str, expected: dict, chain=()) -> bool:
+    """The record still holds what the batch's step wrote: the state its applying transaction recorded
+    and, as its current head, that very operation — a later write that recreates the same state
+    (a same-day ``mem reinforce``) is someone else's."""
+    state = mem._record_state(con, rid)
+    if not state:
+        return False
+    current = _undo_state_sha(state)
+    if "applied_sha" in op:
+        if op["applied_sha"].get(rid) != current:
+            return False
+        head = _expected_head(chain, op, rid)
+        return head is None or _heads(con, rid) == [head]
+    # Older journals kept only a digest. The sole current operation can supply
+    # the missing evidence when its recorded state also agrees with the local access date.
+    if _digest(con, rid) != expected:
+        return False
+    try:
+        heads = con.execute("SELECT o.payload_bytes FROM sync_frontier f JOIN sync_objects o USING(op_id) "
+                            "WHERE f.record_id=?", (rid,)).fetchall()
+        if len(heads) != 1:
+            return False
+        payload = mem.protocol_v2.canonical_loads(bytes(heads[0][0]))
+    except (sqlite3.Error, ValueError, TypeError):
+        return False
+    provenance = (payload.get("provenance") or {}) if isinstance(payload, dict) else {}
+    if provenance.get("reason") != op["op"] or provenance.get("actor") != ACTOR:
+        return False  # the batch's writer, not a person's same-named command
+    return any(m["record_id"] == rid and _undo_state_sha(m["post_state"]) == current
+               for m in payload["mutations"] if "post_state" in m)
+
+
+def _restored_here(mem, con, op: dict, rid: str) -> bool:
+    """The record's head is the restore this undo wrote for ``op`` (an older journal without its id:
+    a head written by the tidy writer as such a restore, holding the current state)."""
+    if "restore_op" in op:
+        return _heads(con, rid) == [op["restore_op"]]
+    head = _head_operation(mem, con, rid)
+    if head is None:
+        return False
+    _op_id, provenance, mutation = head
+    state = mem._record_state(con, rid)
+    return (provenance.get("actor") == ACTOR and provenance.get("reason") in ("tidy-undo-reinforce", "activate")
+            and bool(mutation) and "post_state" in mutation and state is not None
+            and _undo_state_sha(mutation["post_state"]) == _undo_state_sha(state))
+
+
+def _journal_restore(journal, op: dict):
+    """A ``before_commit`` hook: keep the restore operation's id with its step before it commits."""
+    def hook(_con, operation_id):
+        op["restore_op"] = operation_id
+        journal.flush()
+    return hook
+
+
+def _possible_legacy_reinforcement(mem, con, rid: str, strength: int) -> bool:
+    """False only if the readable ledger excludes a matching tidy reinforcement."""
+    try:
+        rows = con.execute("SELECT payload_bytes FROM sync_objects WHERE instr(CAST(payload_bytes AS TEXT), ?) > 0",
+                           (rid,)).fetchall()
+    except sqlite3.Error:
+        return True
+    for (raw,) in rows:
+        try:
+            payload = mem.protocol_v2.canonical_loads(bytes(raw))
+        except (ValueError, TypeError):
+            return True
+        provenance = payload.get("provenance") or {}
+        if provenance.get("actor") != ACTOR or provenance.get("reason") != "reinforce":
+            continue
+        if any(m.get("record_id") == rid and (m.get("post_state") or {}).get("strength") == strength
+               for m in payload.get("mutations") or ()):
+            return True
+    return False
+
+
+def _restore_strength(mem, journal, op: dict) -> bool:
+    """Verify the applied record and save the expected result under the same write lock."""
+    rid, before = op["id"], op["before"]
     con = mem.get_con()
     try:
         con.execute("BEGIN IMMEDIATE")
-        row = con.execute("SELECT tier, scope, type FROM records WHERE id=?", (rid,)).fetchone()
-        if row is None:
+        if not _matches_action(mem, con, op, rid, op.get("after"), journal.doc["ops"]):
             con.rollback()
             return False
+        state = mem._record_state(con, rid)
+        op["restored_sha"] = _undo_state_sha({**state, **before})
+        journal.flush()
         con.execute("UPDATE records SET strength=?, last_accessed=? WHERE id=?",
                     (before["strength"], before["last_accessed"], rid))
-        mem._capture_v2_operation(con, "put", post_ids=[rid], reason="tidy-undo-reinforce")
+        operation = mem._capture_v2_operation(con, "put", post_ids=[rid], reason="tidy-undo-reinforce")
+        _journal_restore(journal, op)(con, operation["op_id"])
         con.commit()
-        mem._append_write_event("tidy-undo-reinforce", rid, tier=row[0], scope=row[1], rtype=row[2], actor=ACTOR)
+        mem._append_write_event("tidy-undo-reinforce", rid, tier=state["tier"], scope=state["scope"],
+                                rtype=state["type"], actor=ACTOR)
         return True
     finally:
         con.close()
 
 
-def _takedown(mem, rid: str, marker: str) -> tuple:
-    """Take a record out of use (superseded by the marker); idempotent."""
+def _restore_update(mem, op: dict, pkey: str, cwd: str, journal=None) -> bool:
+    """Put back the words, grounds and title a batch's update replaced (the batch's own words go to
+    ``mem history``), only if the rule still holds what the batch wrote when the restoring write runs;
+    idempotent."""
+    before = op["before"]
+    con = mem.get_con()
+    try:
+        if _as_before(_state(con, op["id"]), before):
+            return True
+    finally:
+        con.close()
+    rid = mem.write_record(
+        "durable", "project", "preference", before["body"], cwd_origin=pkey, source=op["source"],
+        tags=before["tags"], links=before["links"], headline=before["headline"], entities=before["entities"],
+        guard=lambda con: mem.find_by_source("durable", "project", "preference", op["source"], pkey, con) != op["id"]
+        or not _matches_journal_write(mem, con, op, journal.doc["ops"] if journal else ()),
+        upsert=lambda *_: (before["body"], before["tags"], before["links"]), dedup_body=False, quiet=True,
+        journal_action="tidy-undo", journal_actor=ACTOR, journal_cwd=cwd,
+        before_commit=_journal_restore(journal, op) if journal is not None else None)
+    return rid == op["id"]
+
+
+def _full(con, rid: str) -> Optional[dict]:
+    """Everything an undo step may write or a later write may change on one record, lists as sets."""
+    row = con.execute("SELECT body, headline, tags, links, status, superseded_by, strength, delivery_state, "
+                      "last_accessed FROM records WHERE id=?", (rid,)).fetchone() if rid else None
+    if row is None:
+        return None
+    return {"body": row[0], "headline": row[1], "tags": sorted(set(json.loads(row[2] or "[]"))),
+            "links": sorted(set(json.loads(row[3] or "[]"))), "status": row[4], "superseded_by": row[5],
+            "strength": row[6] or 1, "delivery_state": row[7] or "ordinary", "last_accessed": row[8]}
+
+
+def _undone_here(mem, con, op: dict) -> bool:
+    """This undo already finished the step: every record holds exactly the ``undo_to`` state the step
+    recorded just before it wrote (a supersede's successor also out of use). Anything else — the
+    batch's own state still there, or a later write, title, ground, pending state or read since — is
+    not done by it."""
+    if op["op"] == "reinforce" and "restored_sha" in op:
+        state = mem._record_state(con, op["id"])
+        return (state is not None and _undo_state_sha(state) == op["restored_sha"]
+                and _restored_here(mem, con, op, op["id"]))
+    target = op.get("undo_to") or {}
+    if not target:
+        return False
+    if op["op"] == "supersede":
+        new = _digest(con, op["new_id"])
+        if new is None or new["status"] == "active":
+            return False
+        if "restored_sha" in op:
+            state = mem._record_state(con, op["old_id"])
+            return (state is not None and _undo_state_sha(state) == op["restored_sha"]
+                    and _restored_here(mem, con, op, op["old_id"]))
+    if "restore_op" in op and any(_heads(con, rid) != [op["restore_op"]] for rid in target):
+        return False
+    return all(_full(con, rid) == state for rid, state in target.items())
+
+
+def _settled(mem, op: dict) -> bool:
+    con = mem.get_con()
+    try:
+        return _undone_here(mem, con, op)
+    finally:
+        con.close()
+
+
+def _record_undo_to(mem, journal, op: dict, changes: dict) -> None:
+    """Write into the journal, before the step writes, the full state each record will hold after it."""
+    if op.get("undo_to"):
+        return
+    con = mem.get_con()
+    try:
+        op["undo_to"] = {rid: {**(_full(con, rid) or {}), **fields} for rid, fields in changes.items()}
+    finally:
+        con.close()
+    journal.flush()
+
+
+def _reactivate(mem, journal, op: dict) -> tuple:
+    """Check the retired record (state and head) under the lock that will activate it, and keep the
+    activation's operation id with the step before it commits."""
+    rid = op["old_id"]
+    return _quiet(mem.activate, rid, guard=lambda con: not _matches_action(mem, con, op, rid, op["after"]["old"],
+                                                                           journal.doc["ops"]),
+                  before_commit=_journal_restore(journal, op))
+
+
+def _as_before(state: Optional[dict], before: dict) -> bool:
+    """An updated rule is back as it was before the batch: words, grounds, strength, delivery and title."""
+    return state is not None and _rule(state) == _rule(before) and state.get("headline") == before.get("headline")
+
+
+def _out_of_use(mem, rid: str) -> bool:
+    con = mem.get_con()
+    try:
+        now = _digest(con, rid)
+    finally:
+        con.close()
+    return bool(now) and now["status"] != "active"
+
+
+def _retired_into(mem, rid: str, added: set) -> bool:
+    """``rid`` is out of use because a record this same batch added replaced it."""
+    con = mem.get_con()
+    try:
+        now = _digest(con, rid)
+    finally:
+        con.close()
+    return bool(now) and now["status"] == "superseded" and now["superseded_by"] in added
+
+
+def _takedown(mem, rid: str, marker: str, op: dict, chain=()) -> tuple:
+    """Retire a row once, checking the recorded state inside the write."""
     con = mem.get_con()
     try:
         now = _digest(con, rid)
@@ -821,7 +1403,9 @@ def _takedown(mem, rid: str, marker: str) -> tuple:
         con.close()
     if now and now["status"] == "superseded" and now["superseded_by"] == marker:
         return True, ""
-    return _quiet(mem.supersede, rid, marker, allow_origin_downgrade=True)
+    guard = ((lambda c: not _matches_journal_write(mem, c, op, chain)) if op["op"] == "add"
+             else (lambda c: not _matches_action(mem, c, op, rid, op["after"]["new"], chain)))
+    return _quiet(mem.supersede, rid, marker, guard=guard, allow_origin_downgrade=True)
 
 
 def undo_batch(mem, batch_id: str) -> tuple:
@@ -853,18 +1437,50 @@ def undo_batch(mem, batch_id: str) -> tuple:
     marker = _marker(mem, batch_id, pkey, cwd) if needs_marker else None
     if needs_marker and not marker:
         return 1, _tidy_line(t, batch_id, t("tidy.undo.no_marker"))
-    restored = 0
+    restored, deferred, found_back = 0, [], []
+    # Every record this batch added, its add already undone on an earlier run included.
+    added_here = {op["id"] for op in journal.doc["ops"] if op["op"] == "add" and op.get("state") in ("done", "undone")}
     for op in reversed(ops):
+        if op["op"] in ("reinforce", "update", "supersede") and _settled(mem, op):
+            found_back.append(op.get("old_id") or op["id"])  # finished by an earlier run: nothing written now
+            op["state"] = "undone"
+            restored += 1
+            journal.flush()
+            continue
+        if op["op"] == "supersede" and op["new_id"] in added_here:
+            if op["old_id"] in added_here:  # both made here: each leaves with its own add's undo
+                op["state"] = "undone"
+                restored += 1
+                journal.flush()
+            else:
+                deferred.append(op)  # its successor leaves with its own add's undo; the old comes back after
+            continue
         if op["op"] == "reinforce":
-            ok = _restore_strength(mem, op["id"], op["before"])
-            fail = "" if ok else t("tidy.undo.reinforce_failed", record=op["id"])
+            ok = _restore_strength(mem, journal, op)
+            fail = "" if ok else t("tidy.undo.changed", record=op["id"])
+        elif op["op"] == "update":
+            con = mem.get_con()
+            try:
+                if _as_before(_state(con, op["id"]), op["before"]):
+                    found_back.append(op["id"])  # a later change (a history restore) already put it back
+            finally:
+                con.close()
+            before = op["before"]
+            _record_undo_to(mem, journal, op, {op["id"]: {
+                "body": before["body"], "tags": sorted(set(before["tags"])), "links": sorted(set(before["links"])),
+                "headline": before["headline"]}})
+            ok = _restore_update(mem, op, pkey, cwd, journal)
+            fail = "" if ok else t("tidy.undo.changed", record=op["id"])
         elif op["op"] == "supersede":
-            ok, text = _takedown(mem, op["new_id"], marker)
+            _record_undo_to(mem, journal, op, {op["old_id"]: {"status": "active", "superseded_by": None}})
+            ok, text = _takedown(mem, op["new_id"], marker, op, journal.doc["ops"])
             if ok:
-                ok, text = _quiet(mem.activate, op["old_id"])
+                ok, text = _reactivate(mem, journal, op)
             fail = "" if ok else t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100])
+        elif _retired_into(mem, op["id"], added_here):
+            ok, fail = True, ""  # this batch's own chain already took it out of use (one it added replaced it)
         else:
-            ok, text = _takedown(mem, op["id"], marker)
+            ok, text = _takedown(mem, op["id"], marker, op, journal.doc["ops"])
             fail = "" if ok else t("tidy.undo.takedown_failed", record=op["id"], error=text[:100])
         if not ok:
             journal.flush()
@@ -872,9 +1488,27 @@ def undo_batch(mem, batch_id: str) -> tuple:
         op["state"] = "undone"
         restored += 1
         journal.flush()
+    for op in deferred:
+        # Its successor came from this batch and its own undo took it out of use: the old one comes back
+        # only while that still holds (a record written again since is a later edit and stays).
+        ok, text = _out_of_use(mem, op["new_id"]), ""
+        if ok and _settled(mem, op):  # an interrupted run of this undo already brought it back
+            found_back.append(op["old_id"])
+        elif ok:
+            _record_undo_to(mem, journal, op, {op["old_id"]: {"status": "active", "superseded_by": None}})
+            ok, text = _reactivate(mem, journal, op)
+        if not ok:
+            journal.flush()
+            fail = (t("tidy.undo.restore_failed", record=op["old_id"], error=text[:100]) if text
+                    else t("tidy.undo.changed", record=op["new_id"]))
+            return 1, _tidy_line(t, batch_id, t("tidy.undo.stopped", count=restored, failure=fail, batch=batch_id))
+        op["state"] = "undone"
+        restored += 1
+        journal.flush()
     journal.doc["undone"] = _now_iso()
     journal.flush()
-    return 0, _tidy_line(t, batch_id, t("tidy.undo.done", count=restored))
+    note = (" · " + t("tidy.undo.already_back", records=", ".join(dict.fromkeys(found_back)))) if found_back else ""
+    return 0, _tidy_line(t, batch_id, t("tidy.undo.done", count=restored) + note)
 
 
 def undo_command(mem, args) -> int:

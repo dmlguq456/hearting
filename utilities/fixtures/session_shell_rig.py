@@ -5,7 +5,8 @@ private HOME; no model, user pane or account is used. The native acts as its har
 lifecycle events over the shell socket, its composer painted as the readiness reader expects,
 the real Claude UserPromptSubmit hooks (or OpenCode's plugin receive helper) on every prompt it
 takes, and local commands (``/model``) that open and close a menu with no prompt event (OpenCode's
-``/models`` paints the real dialog of ``fixtures/opencode-2.0.32-dialogs``). ``ARI_NATIVE_MODE`` makes
+``/models`` paints the real dialog of ``fixtures/opencode-2.0.32-dialogs``; its ``/new`` goes back to the home
+route with a deselect). ``ARI_NATIVE_MODE`` makes
 it slow to call back after an Enter (``slow``) or slow to paint a key (``lag``). It reads its keys as a
 terminal app does: cursor keys, focus and mouse reports and the terminal's own replies are taken without a
 paint, and Up on an empty composer brings back the last prompt. ``ARI_NATIVE_MOUSE`` makes it turn on mouse
@@ -182,6 +183,9 @@ while True:
             while not os.path.exists(os.environ['ARI_NATIVE_GATE']):time.sleep(0.05)
         if line.startswith('/') and harness!='opencode' or line.startswith('/models'):
             menu=True;record('waiting','dialog open');note(local=line);paint();continue
+        if harness=='opencode' and line=='/new' and not unselected:
+            # OpenCode's `/new`: back to its home route, no session selected (its TUI plugin's deselect).
+            event('deselect');unselected=True;last='HOME';note(local=line);paint();continue
         prompts+=1
         context=take(line)
         if unselected:unselected=False;event('start')

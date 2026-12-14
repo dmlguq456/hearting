@@ -550,6 +550,20 @@ def _exec_is_helper(pid, comm):
         return True
     if base == "git" and _opencode_snapshot_maintenance(pid):
         return True
+    if base in ("python", "python3"):
+        # Hearting's own TUI-exit watcher is spawned detached by the TUI plugin
+        # and stays a child of the harness process: it is plumbing that watches
+        # the session end, not the session's work. Older releases' watchers
+        # carry no marker, so match the script basename in cmdline, as
+        # `_exec_is_wrapper` does for the background lease.
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as handle:
+                args = handle.read(16384).decode(errors="replace").split("\0")
+            if any(os.path.basename(arg) in ("opencode_tui_exit.py", "codex_tui_exit.py")
+                   for arg in args[1:3]):
+                return True
+        except OSError:
+            pass
     low = base.lower()
     if any(needle in low for needle in _EXEC_HELPER_COMMS):
         return True

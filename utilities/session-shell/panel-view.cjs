@@ -1054,19 +1054,25 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       // (`messages_new`; short of cells it goes after the work count, the count to answer stays). The row under it, the empty row before, is
       // a rule as long as the tab row: `━` under the shown tab's press cells, the frame's `─` under the rest; still one of the empty rows
       // (`spacers`, the first to go), and a press on it is the tab row's.
+      // 12-14: the records tab carries the same green `•` while memories were saved since the person's
+      // last input (`memory_new`, the backend value the mixed form deferred); short of cells the records
+      // dot goes before the requests dot, after the work count, the count to answer always stays.
       if(view.tabs){
         const words=[t('tab_work','작업'),t('tab_requests','요청'),t('tab_records','기록')],plain=model.no_color===true||cfg.theme==='mono';
-        const tabRow=(work,dot)=>{const parts=[pad(IND)],spans=[];let at=IND;
+        const tabRow=(work,dots)=>{const parts=[pad(IND)],spans=[];let at=IND;
           TABS.forEach((name,i)=>{
             if(i){parts.push(text(' │ ','dim'));at+=3;}
             const look={...text(words[i]+(i===0&&work?' '+work:'')+(i===1&&view.owed?' ':''),'loc_repo'),...(name===view.tab?{bold:true}:{dim:false})};
             const word=[look,...(i===1&&view.owed?[{...text(String(view.owed),'g_blocked'),role:'accent',bold:true,dim:false}]:[]),
-              ...(i===1&&dot?[{...text('•','lvl_g'),dim:false,bold:plain}]:[])],w=word.reduce((n,p)=>n+measure(p.text),0);
+              ...((i===1&&dots.req)||(i===2&&dots.rec)?[{...text('•','lvl_g'),dim:false,bold:plain}]:[])],w=word.reduce((n,p)=>n+measure(p.text),0);
             spans.push({left:Math.max(0,at-1),right:at+w,action:'tab:'+name});parts.push(...word);at+=w;
           });
           return {parts,spans,at};};
-        const dot=model.messages_new>0;
-        let made=tabRow(view.work,dot);if(made.at>inner&&view.work)made=tabRow(0,dot);if(made.at>inner&&dot)made=tabRow(0,false);
+        const dots={req:model.messages_new>0,rec:model.memory_new>0};
+        let made=tabRow(view.work,dots);
+        if(made.at>inner&&view.work)made=tabRow(0,dots);
+        if(made.at>inner&&dots.rec)made=tabRow(0,{req:dots.req,rec:false});
+        if(made.at>inner&&(dots.req||dots.rec))made=tabRow(0,{req:false,rec:false});
         const spans=made.spans.map(s=>({...s,right:Math.min(s.right,inner-1)})).filter(s=>s.left<inner),shown=spans.find(s=>s.action==='tab:'+view.tab);
         const end=Math.min(inner,made.at+1),l=shown?shown.left:end,r=shown?shown.right+1:end;
         topActions.set(top.length,spans);top.push(cut(made.parts,inner));
