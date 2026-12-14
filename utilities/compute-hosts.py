@@ -234,6 +234,25 @@ def _load_claims(run_root):
     return [dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
 
+def _claim_key(row):
+    return (row.get("host"), row.get("root_pid"), row.get("root_start"))
+
+
+def _write_claims(root, claims):
+    """Replace the claim record atomically; the caller holds the claim lock."""
+    payload = {"schema_version": OWNER_CLAIMS_SCHEMA, "claims": claims[-1024:]}
+    temp = root / (OWNER_CLAIMS + ".tmp.%d" % os.getpid())
+    try:
+        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=1,
+                                   sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(temp, _claim_path(root))
+    finally:
+        try:
+            temp.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _record_claim(run_root, claim):
     """Atomically replace one exact host/root identity claim under the shared run root."""
     root = Path(run_root)
@@ -242,22 +261,51 @@ def _record_claim(run_root, claim):
     with lock_path.open("a+", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         claims = _load_claims(root)
-        key = (claim["host"], claim["root_pid"], claim["root_start"])
-        claims = [row for row in claims
-                  if (row.get("host"), row.get("root_pid"), row.get("root_start")) != key]
+        key = _claim_key(claim)
+        claims = [row for row in claims if _claim_key(row) != key]
         claims.append(dict(claim))
-        payload = {"schema_version": OWNER_CLAIMS_SCHEMA, "claims": claims[-1024:]}
-        temp = root / (OWNER_CLAIMS + ".tmp.%d" % os.getpid())
-        try:
-            temp.write_text(json.dumps(payload, ensure_ascii=False, indent=1,
-                                       sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(temp, _claim_path(root))
-        finally:
-            try:
-                temp.unlink()
-            except FileNotFoundError:
-                pass
+        _write_claims(root, claims)
         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _record_bridge_claims(run_root, claims):
+    """Add the exact root claims a probe attributed only through a live SSH bridge.
+
+    The same record and meaning as `claim`, written by an observation: it never
+    replaces a claim already held for a host/root identity, creates no run root,
+    leaves a record it cannot read untouched, and writes nothing when no claim
+    is new.  Returns the claims it added.
+    """
+    root = Path(run_root)
+    if not claims or not root.is_dir():
+        return []
+    with (root / OWNER_CLAIMS_LOCK).open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            try:
+                payload = json.loads(_claim_path(root).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                payload = {"schema_version": OWNER_CLAIMS_SCHEMA, "claims": []}
+            except (OSError, ValueError):
+                return []
+            if (not isinstance(payload, dict)
+                    or payload.get("schema_version") != OWNER_CLAIMS_SCHEMA
+                    or not isinstance(payload.get("claims"), list)):
+                return []
+            rows = list(payload["claims"])
+            known = {_claim_key(row) for row in rows if isinstance(row, dict)}
+            recorded_at = datetime.datetime.now().isoformat(timespec="seconds")
+            added = []
+            for claim in claims:
+                if _claim_key(claim) in known:
+                    continue
+                known.add(_claim_key(claim))
+                added.append({**claim, "recorded_at": recorded_at})
+            if added:
+                _write_claims(root, rows + added)
+            return added
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def _normalize_hostname(value):
@@ -1882,8 +1930,8 @@ def proc_stat(pid):
         raw = Path("/proc") / str(pid) / "stat"
         text = raw.read_text(encoding="utf-8", errors="replace")
         rest = text[text.rfind(")") + 2:].split()
-        return {"ppid": int(rest[1]), "pgid": int(rest[2]), "start": int(rest[19]),
-                "state": rest[0]}
+        return {"ppid": int(rest[1]), "pgid": int(rest[2]), "sid": int(rest[3]),
+                "start": int(rest[19]), "state": rest[0]}
     except (OSError, ValueError, IndexError):
         return None
 
@@ -2303,6 +2351,96 @@ def process_owner(pid, expected_start):
     return None, "no-exact-owner", session_owner
 
 
+BRIDGE_CLAIMS = {}
+BRIDGE_CLAIMS_MAX = 64
+
+
+def channel_login_shell(pid, expected_start):
+    # sshd starts each channel under the account's login shell as its session
+    # leader. That shell ends with the connection, so it never stands for the work.
+    try:
+        import pwd
+        shell = pwd.getpwuid(os.geteuid()).pw_shell
+    except (ImportError, KeyError):
+        return False
+    if not isinstance(shell, str) or not shell.startswith("/"):
+        return False
+    try:
+        target = os.readlink(Path("/proc") / str(pid) / "exe")
+    except OSError:
+        return False
+    if target.endswith(" (deleted)"):
+        target = target[:-len(" (deleted)")]
+    after = proc_stat(pid)
+    return (after is not None and after["start"] == expected_start
+            and os.path.realpath(shell) == target)
+
+
+def bridge_claim(pid, expected_start, owner, session_owner):
+    # The exact root a live ssh bridge alone attributes, kept as a persistent claim
+    # so the session survives the connection. Only a process that carries the
+    # bridged SSH_CONNECTION itself qualifies; the root is its topmost same-EUID
+    # ancestor in the same process session with that connection and no other
+    # identity, the channel's login shell excluded. Anything less exact is None.
+    if (not isinstance(owner, dict) or not isinstance(session_owner, dict)
+            or owner.get("kind") != "session"
+            or owner.get("source") != "ssh-connection+ancestry"
+            or owner.get("evidence_pid") != pid or owner.get("ancestry_depth") != 0
+            or (session_owner.get("harness"), session_owner.get("id"))
+            != (owner.get("harness"), owner.get("id"))):
+        return None
+    chain = []
+    connection = sid = None
+    current = pid
+    seen = set()
+    while current > 0 and current not in seen and len(seen) < 128:
+        seen.add(current)
+        stat = proc_stat(current)
+        if stat is None or not same_euid(current) or harness_process(current):
+            break
+        env = identity_env(current)
+        here = normalized_ssh_connection(env.get("SSH_CONNECTION"))
+        if not chain:
+            owners = ssh_connection_owners(env.get("SSH_CONNECTION"))
+            if (stat["start"] != expected_start or here is None
+                    or [(item["harness"], item["id"]) for item in owners]
+                    != [(owner["harness"], owner["id"])]):
+                return None
+            connection, sid = here, stat.get("sid")
+        elif here != connection or stat.get("sid") != sid:
+            break
+        if (env.get("AGENT_DISPATCH_ATTEMPT_ID") or env.get("HEARTING_COMPUTE_RUN_ID")
+                or env.get("HEARTING_RESOURCE_RUN_ID")
+                or any(env.get(key) for key, _harness in PROBE_SESSION_ENV_KEYS)):
+            return None
+        chain.append((current, stat["start"]))
+        current = stat["ppid"]
+    if not chain:
+        return None
+    if (len(chain) > 1 and sid is not None and chain[-1][0] == sid
+            and channel_login_shell(*chain[-1])):
+        chain.pop()
+    root_pid, root_start = chain[-1]
+    digest = process_command_hash(root_pid, root_start)
+    if digest is None:
+        return None
+    return {"root_pid": root_pid, "root_start": root_start, "root_cmdline_sha256": digest,
+            "owner": {"kind": "session", "harness": owner["harness"], "id": owner["id"]}}
+
+
+def record_bridge_claim(pid, expected_start, owner, session_owner):
+    if len(BRIDGE_CLAIMS) >= BRIDGE_CLAIMS_MAX:
+        return
+    claim = bridge_claim(pid, expected_start, owner, session_owner)
+    if claim is None:
+        return
+    key = (claim["root_pid"], claim["root_start"])
+    if key in BRIDGE_CLAIMS and BRIDGE_CLAIMS[key] != claim:
+        BRIDGE_CLAIMS[key] = None  # one root, two owners: claim neither
+    else:
+        BRIDGE_CLAIMS.setdefault(key, claim)
+
+
 def gpu_failure_status(error, running_count):
     # The error proves mismatch, not how it happened. Reboot is a host signal.
     mismatch = "driver/library version mismatch" in str(error).lower()
@@ -2451,6 +2589,7 @@ def gpu_proc_fallback():
                     or after.get("state") in {"Z", "X"} or not same_euid(pid)
                     or identity_env(pid) != env):
                 continue
+            record_bridge_claim(pid, before["start"], owner, session_owner)
             run_id = (env.get("HEARTING_COMPUTE_RUN_ID")
                       or env.get("HEARTING_RESOURCE_RUN_ID"))
             processes[pid] = (process, indexes, run_id, before["ppid"])
@@ -2565,6 +2704,8 @@ else:
         }
         if session_owner is not None:
             process["session_owner"] = session_owner
+        if stat is not None:
+            record_bridge_claim(pid, stat["start"], owner, session_owner)
         gpu = by_uuid.get(uuid)
         if gpu is None:
             payload["unmatched_processes"].append(process)
@@ -2575,9 +2716,49 @@ for gpu in payload["gpus"]:
     gpu["processes"].sort(
         key=lambda proc: (proc["used_memory_mib"] is None,
                           -(proc["used_memory_mib"] or 0), proc["pid"]))
+bridge_claims = sorted((claim for claim in BRIDGE_CLAIMS.values() if claim is not None),
+                       key=lambda claim: (claim["root_pid"], claim["root_start"]))
+if bridge_claims:
+    payload["ssh_bridge_claims"] = bridge_claims
 print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 PY
 """
+
+
+BRIDGE_CLAIMS_MAX = 64
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _bridge_claim_proposals(host_name, values, ssh_session_bridges):
+    """Claims for the roots the probe attributed only through a bridge it was sent."""
+    if not isinstance(values, list):
+        return []
+    owners = {(row["owner"].get("harness"), row["owner"].get("id"))
+              for row in ssh_session_bridges or ()
+              if isinstance(row, dict) and isinstance(row.get("owner"), dict)}
+    claims = []
+    for value in values[:BRIDGE_CLAIMS_MAX]:
+        if not isinstance(value, dict) or not isinstance(value.get("owner"), dict):
+            continue
+        root_pid, root_start = value.get("root_pid"), value.get("root_start")
+        digest = value.get("root_cmdline_sha256")
+        harness, session_id = value["owner"].get("harness"), value["owner"].get("id")
+        if (type(root_pid) is not int or root_pid <= 0
+                or type(root_start) is not int or root_start < 0
+                or not isinstance(digest, str) or not _SHA256_HEX.match(digest)
+                or value["owner"].get("kind") != "session"
+                or (harness, session_id) not in owners
+                or harness not in CANONICAL_SESSION_KEY
+                or _unique_session_owner({CANONICAL_SESSION_KEY[harness]: session_id}) is None):
+            continue
+        claims.append({
+            "host": host_name, "root_pid": root_pid, "root_start": root_start,
+            "root_cmdline_sha256": digest,
+            "owner": {"kind": "session", "id": session_id, "harness": harness,
+                      "label": "%s:%s" % (harness, session_id[:8])},
+            "recorded_by": "probe-ssh-bridge",
+        })
+    return claims
 
 
 def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
@@ -2658,6 +2839,11 @@ def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
         row["unplaced_gpu_reservations"] = payload.get("gpu_leases") or []
     if payload.get("process_error"):
         row["process_detail"] = str(payload["process_error"])[:120]
+    bridge_claims = _bridge_claim_proposals(name, payload.get("ssh_bridge_claims"),
+                                            ssh_session_bridges)
+    if bridge_claims:
+        # Private to `_probe_selected`, which records and removes it.
+        row["_ssh_bridge_claims"] = bridge_claims
     return row
 
 
@@ -2673,10 +2859,23 @@ def _probe_selected(selected, run_root=None):
     ssh_session_bridges = collect_ssh_session_bridges()
     workers = min(8, len(selected))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(
+        rows = list(pool.map(
             lambda item: probe_host(item[0], item[1], claims_by_host.get(item[0], ()),
                                     ssh_session_bridges),
             selected))
+    # A root a live bridge alone attributed keeps its session as a claim once the
+    # connection ends. A root that already holds a claim is never rewritten, and
+    # a failed write leaves this observation as it is.
+    known = {_claim_key(claim) for claim in claims}
+    fresh = [claim for row in rows if isinstance(row, dict)
+             for claim in row.pop("_ssh_bridge_claims", ())
+             if _claim_key(claim) not in known]
+    if run_root is not None and fresh:
+        try:
+            _record_bridge_claims(run_root, fresh)
+        except (OSError, ValueError, TypeError):
+            pass
+    return rows
 
 
 def _select(config, names):

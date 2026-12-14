@@ -2663,8 +2663,17 @@ unreadable procfs, an SSH process that owns a Unix listener (including a
 detected ControlMaster), proxy/NAT rewriting, or a disconnected transport
 fails closed. Connection addresses are correlation evidence only and never
 enter Fleet's public process
-model. This bridge exists only while the direct SSH connection is live; it does
-not replace the detached-process claim below. A `resource-runner` payload starts
+model. This bridge exists only while the direct SSH connection is live, so a
+probe that attributes a remote GPU process through it alone (the process itself
+carries the four-tuple; no session variable, job, run, or valid claim on its
+ancestry; one owner) records the detached-process claim below once for the
+work's root: the topmost same-EUID ancestor in that process session with the
+same four-tuple, excluding the channel's login shell, which ends with the
+connection. A claim already held for that root stays as it is, and a failed
+write leaves the observation unchanged; the session then survives the
+connection ending or the work detaching. A ControlMaster connection still forms no bridge:
+its channels share one four-tuple, so no remote process maps to one
+multiplexing client. A `resource-runner` payload starts
 with one session variable whether or not it holds a GPU lease: the lease owner,
 or for a registered attempt the route parent its jobs row names (none when that
 lineage is not proved). Sub-session root variables are cleared with the session
