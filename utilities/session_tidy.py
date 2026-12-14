@@ -3718,7 +3718,9 @@ def stage_notice_display(seat: Seat, harness: str, sid: str) -> tuple:
         if due is not None and now > due:
             return "", paths
         typed = req.get("compact_typed") if isinstance(req.get("compact_typed"), dict) else {}
-        if typed or (claim.get("command") == "compact" and claim.get("state") in ("sending", "sent")):
+        # `sending` is the claim taken before the key goes out (the send can
+        # still fail); only a recorded typed /compact or a `sent` claim proves it.
+        if typed or (claim.get("command") == "compact" and claim.get("state") == "sent"):
             return t("tidy.stage_compacting"), paths
         if req.get("snapshot_state") == "deferred":
             return "", paths                   # the card snapshot is not saved yet

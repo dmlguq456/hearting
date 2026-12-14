@@ -45,8 +45,18 @@ class TidyStageTests(unittest.TestCase):
     def test_compact_typed_evidence_only(self):
         req = {"status": "reserved", "harness": "claude", "sid": "sid-1",
                "snapshot_state": "not-applicable",
-               "clear_claim": {"command": "compact", "state": "sending"}}
+               "clear_claim": {"command": "compact", "state": "sent"}}
         self.assertEqual(stage(req), word("tidy.stage_compacting"))
+        # R2 review: `sending` is the claim taken before the key goes out (the
+        # send can still fail), so it is not typing evidence yet.
+        req = {"status": "reserved", "harness": "claude", "sid": "sid-1",
+               "snapshot_state": "not-applicable",
+               "clear_claim": {"command": "compact", "state": "sending"}}
+        self.assertEqual(stage(req), word("tidy.stage_reserved"))
+        req = {"status": "reserved", "harness": "claude", "sid": "sid-1",
+               "snapshot_state": "deferred",
+               "clear_claim": {"command": "compact", "state": "sending"}}
+        self.assertEqual(stage(req), "")
         req = {"status": "reserved", "harness": "claude", "sid": "sid-1",
                "snapshot_state": "not-applicable",
                "compact_typed": {"transcript": "/tmp/t.jsonl", "offset": 12}}
