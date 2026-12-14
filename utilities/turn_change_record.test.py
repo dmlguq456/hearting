@@ -1891,5 +1891,226 @@ class DeferredEndRotationTest(Fixture):
                         fixture.tearDown()
 
 
+class SlowUntrackedTest(Fixture):
+    """A large untracked folder that `git status -uall` cannot list within the git time limit
+    (a 74,764-file output folder took over 120 s): the turn is still recorded from
+    `--untracked-files=normal`, whose folded folders never yield an invented file list, and
+    the folder is remembered as slow so later turns do not wait for the limit again."""
+
+    def setUp(self):
+        super().setUp()
+        real = shutil.which("git")
+        shim = self.tmp / "bin"
+        shim.mkdir()
+        # `exec` keeps the stand-in a single process, so the time limit's kill ends it.
+        (shim / "git").write_text(
+            "#!/bin/sh\n"
+            'case " $* " in *" --untracked-files=all "*) [ -e "$SLOW_FLAG" ] && exec sleep 30;; esac\n'
+            f'exec "{real}" "$@"\n')
+        (shim / "git").chmod(0o755)
+        self.slow = self.tmp / "slow-uall"
+        self.slow.touch()
+        self.env = {**self.env, "PATH": f"{shim}{os.pathsep}{self.env['PATH']}", "SLOW_FLAG": str(self.slow)}
+        (self.repo / "outputs" / "run1").mkdir(parents=True)
+        for index in range(3):
+            (self.repo / "outputs" / "run1" / f"wav-{index}.txt").write_text("x\n")
+        self.uall, self.items = [], []
+        original = T._git
+
+        def counted(top, args, env, **kwargs):
+            if "--untracked-files=all" in args:
+                self.uall.append(args)
+            return original(top, args, env, **kwargs)
+        self._patches = [mock.patch.object(T, "GIT_TIMEOUT", 1), mock.patch.object(T, "_git", side_effect=counted)]
+        for patch in self._patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in reversed(self._patches):
+            patch.stop()
+        super().tearDown()
+
+    def recorder(self, harness, sid, top, root, items, env, remember=None):
+        self.items.extend(items)
+        return super().recorder(harness, sid, top, root, items, env, remember)
+
+    def appender(self, harness, sid, top, root, entry, items, env):
+        self.items.extend(items)
+        return super().appender(harness, sid, top, root, entry, items, env)
+
+    def test_a_long_turn_is_recorded_without_a_file_list_inside_folded_folders(self):
+        self.start()
+        (self.repo / "greet.py").write_text('print("Hello")\n')
+        (self.repo / "notes.txt").write_text("new\n")
+        (self.repo / "newpkg").mkdir()
+        (self.repo / "newpkg" / "mod.py").write_text("x = 1\n")
+        (self.repo / "outputs" / "run1" / "wav-0.txt").write_text("changed deep inside\n")
+        self.assertEqual(self.end()["state"], "recorded")  # before: no-start-snapshot
+        self.assertEqual(len(self.uall), 1)  # the start waited once; the end went straight to `normal`
+        # The new folder is shown whole; nothing is listed from inside `outputs/`.
+        self.assertEqual(self.calls[0]["sources"], [["greet.py", "newpkg/", "notes.txt"]])
+        item = self.items[0]
+        self.assertIsNone(item["source_count"])
+        self.assertTrue(item["tail_unknown"])
+        self.assertIn("unknown (at least 3 observed)", item["section"])
+        self.assertIn("untracked folders shown whole: 2", item["section"])
+        self.assertIn("(folder)  newpkg/", item["section"])
+        self.assertFalse(self.state()["records"][str(self.root)]["last_turn"]["changed_files_exact"])
+
+    def test_an_idle_turn_stays_unrecorded(self):
+        self.start()
+        self.assertEqual(self.end()["state"], "unchanged")  # before: no-start-snapshot
+        self.assertEqual(self.calls, [])
+
+    def test_a_full_and_a_folded_snapshot_compare_without_invented_paths(self):
+        self.slow.unlink()  # `-uall` answers at the start ...
+        self.assertEqual(self.start()["state"], "baseline")
+        self.assertIn("outputs/run1/wav-0.txt", self.state()["entries"])
+        self.slow.touch()  # ... and outlasts the limit at the end
+        (self.repo / "greet.py").write_text('print("Hello")\n')
+        self.assertEqual(self.end()["state"], "recorded")  # before: unreadable
+        self.assertEqual(self.calls[0]["sources"], [["greet.py"]])
+        self.assertIsNone(self.items[0]["source_count"])
+        # The other way round: a folded start, then `-uall` answers again at the end.
+        self.assertEqual(self.start()["state"], "baseline")
+        self.assertIn("outputs/", self.state()["entries"])
+        T._slow_marker(self.env, self.repo).unlink()
+        self.slow.unlink()
+        (self.repo / "README.md").write_text("notes, revised\n")
+        self.assertEqual(self.end()["state"], "appended")
+        self.assertEqual(self.appended, [[["README.md"]]])
+        self.assertIsNone(self.items[-1]["source_count"])
+
+    def test_the_slow_folder_is_remembered_for_every_session_then_measured_again(self):
+        self.start()
+        self.end()
+        self.assertEqual(len(self.uall), 1)
+        self.start()
+        self.end()
+        self.start(sid="sess-auto-2")
+        self.end(sid="sess-auto-2")
+        self.assertEqual(len(self.uall), 1)  # no later turn, in this session or another, waited again
+        marker = T._slow_marker(self.env, self.repo)
+        self.assertTrue(marker.is_file())
+        old = time.time() - T.SLOW_UNTRACKED_RECHECK - 60
+        os.utime(marker, (old, old))
+        self.slow.unlink()  # the folder is listed in time again (ignored or removed meanwhile)
+        self.assertEqual(self.start()["state"], "baseline")
+        self.assertEqual(len(self.uall), 2)
+        self.assertFalse(marker.exists())
+        entries = self.state()["entries"]
+        self.assertIn("outputs/run1/wav-0.txt", entries)
+        self.assertNotIn("outputs/", entries)
+        self.assertFalse(self.state().get("untracked_folded"))
+
+
+class SessionCampaignTest(Fixture):
+    """The automatic record joins the active campaign of this session's latest own route in
+    the same artifact root; anything else keeps the record unassigned, as before."""
+
+    def own_route(self, key, *, route_id="rt-own", root=None, automatic=False, ts=1.0):
+        directory = self.ledgers / "claude"
+        directory.mkdir(parents=True, exist_ok=True)
+        line = {"v": 1, "ts": ts, "event": "compose", "harness": "claude", "session_id": SID,
+                "route_id": route_id, "route_file": f"/r/{route_id}.json",
+                "artifact_root": str(root or self.root), "campaign_key": key,
+                "campaign_unassigned": key is None}
+        if automatic:
+            line["automatic"] = True
+        with open(directory / f"{SID}.jsonl", "a") as stream:
+            stream.write(json.dumps(line) + "\n")
+
+    def selection(self, rows=(), env=None):
+        commands = []
+
+        def run(args, child_env, timeout):
+            commands.append(args)
+            return subprocess.CompletedProcess(args, 1, "", "fixture: compose stops here")
+        item = {"id": "1.000000", "root": str(self.root), "top": str(self.repo), "began": 1.0, "ended": 2.0,
+                "source": ["greet.py"], "fresh": ["greet.py"], "section": "turn\n", "source_count": 1}
+        with mock.patch.object(T, "_run", side_effect=run), \
+                mock.patch("artifact_producer.list_campaign_summaries", return_value=list(rows)):
+            self.assertEqual(T.record("claude", SID, self.repo, str(self.root), [item], {**self.env, **(env or {})})["reason"],
+                             "compose-failed")
+        compose = commands[0]
+        self.assertEqual(compose[1], "compose")
+        if "--unassigned" in compose:
+            self.assertNotIn("--campaign-key", compose)
+            return None
+        return compose[compose.index("--campaign-key") + 1]
+
+    ACTIVE = ({"key": "demo-stream", "state": "active", "campaign_id": "camp_demo"},)
+
+    def test_the_latest_own_route_names_the_campaign(self):
+        self.own_route("older-stream", route_id="rt-old", ts=1.0)
+        self.own_route("demo-stream", ts=2.0)
+        self.own_route(None, route_id="rt-auto", automatic=True, ts=3.0)  # the record's own line
+        self.assertEqual(self.selection(self.ACTIVE), "demo-stream")  # before: None (unassigned)
+
+    def test_without_an_eligible_own_route_the_record_stays_unassigned(self):
+        self.assertIsNone(self.selection(self.ACTIVE))  # no ledger
+        self.own_route(None, route_id="rt-auto", automatic=True)
+        self.assertIsNone(self.selection(self.ACTIVE))  # only automatic lines
+        self.own_route("demo-stream", root=self.tmp / "elsewhere" / ".agent_reports", ts=2.0)
+        self.assertIsNone(self.selection(self.ACTIVE))  # another artifact root
+        self.own_route("demo-stream", ts=3.0)
+        self.assertIsNone(self.selection(({"key": "demo-stream", "state": "satisfied", "campaign_id": "camp_demo"},)))
+        self.assertIsNone(self.selection(()))  # no registered campaign of that key: none is created
+        self.own_route(None, route_id="rt-latest", ts=4.0)  # the latest own route named no campaign
+        self.assertIsNone(self.selection(self.ACTIVE))
+
+    def test_the_hook_campaign_still_comes_first(self):
+        self.own_route("demo-stream")
+        with mock.patch("artifact_producer.read_campaign", return_value={"key": "_unassigned"}):
+            self.assertIsNone(self.selection(self.ACTIVE, env={"AGENT_ARTIFACT_CAMPAIGN_ID": "camp_unassigned"}))
+
+
+class SessionCampaignEndToEndTest(Fixture):
+    """The real compose and finish: a person's session that ran an explicit route in a
+    campaign keeps its later automatic records in that campaign's day journal."""
+
+    def setUp(self):
+        super().setUp()
+        self.env = {**self.env, "AGENT_HOME": str(ROOT)}
+
+    turn = EndToEndTest.turn
+    wait_for_entrance = EndToEndTest.wait_for_entrance
+
+    def tearDown(self):
+        self.wait_for_entrance()
+        super().tearDown()
+
+    def test_the_record_lands_in_the_campaign_journal_of_the_sessions_own_route(self):
+        child = T._child_env(self.env, "claude", SID)
+        request = self.tmp / "request.md"
+        request.write_text("Intent: tidy the greeting.\nScope: greet.py\nDone: greeting reads Hello.\n")
+        composed = T._run(T._route_command("compose", "--shape", "direct", "--capability", "autopilot-code",
+                                           "--cwd", str(self.repo), "--campaign-key", "demo-stream",
+                                           "--slug", "tidy-greeting", "--prompt-file", str(request)),
+                          child, T.COMPOSE_TIMEOUT)
+        route_file = T._last_json(composed.stdout).get("route_file")
+        self.assertTrue(route_file and Path(route_file).is_file(), composed.stderr[-2000:])
+        evidence, summary = self.tmp / "evidence.md", self.tmp / "summary.txt"
+        evidence.write_text("Checked the greeting by reading greet.py.\n")
+        summary.write_text("Explicit route of the person's session\n")
+        finished = T._run(T._route_command("finish", "--route", route_file, "--evidence", str(evidence),
+                                           "--summary-file", str(summary)), child, T.FINISH_TIMEOUT)
+        self.assertEqual(finished.returncode, 0, finished.stderr[-2000:])
+        self.wait_for_entrance()
+        campaign_dirs = [p for p in (self.root / "campaigns").iterdir() if (p / "campaign.json").is_file()
+                         and json.loads((p / "campaign.json").read_text()).get("key") == "demo-stream"]
+        self.assertEqual(len(campaign_dirs), 1, sorted(p.name for p in (self.root / "campaigns").iterdir()))
+
+        result = self.turn(lambda: (self.repo / "greet.py").write_text('print("Hello")\n'))
+        self.assertEqual(result["state"], "recorded", result)
+        route = json.loads(Path(result["records"][str(self.root)]["route_file"]).read_text())
+        self.assertTrue(T.is_automatic_route(route))
+        self.assertEqual(route.get("campaign_key"), "demo-stream")  # before: None, in `_unassigned`
+        self.assertFalse(route.get("campaign_unassigned"))
+        self.assertFalse(list((self.root / "campaigns").glob("*unassigned*/journals/*.md")))
+        bodies = "".join(p.read_text() for p in campaign_dirs[0].glob("journals/*.md"))
+        self.assertIn("greet.py", bodies)
+
+
 if __name__ == "__main__":
     unittest.main()
