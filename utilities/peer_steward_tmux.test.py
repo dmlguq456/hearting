@@ -552,6 +552,17 @@ class TmuxPeerStewardTest(unittest.TestCase):
         self.assertIn("start_verify=observed-pane", again)
         self.assertEqual(self.typed(), typed)
 
+    def test_start_beside_socket_qualified_pane(self):
+        self.fake_claude_on_path()
+        before = self.tmux("capture-pane", "-p", "-t", self.pane).stdout
+        address = f"{self.pane}@{self.socket}"
+        rc, line = self.steward("start", "helper", "--kind", "claude", "--beside", address,
+                                "--cwd", os.path.realpath(self.root))
+        self.assertEqual(rc, 0, line)
+        self.assertIn("started=true", line)
+        self.assertEqual(self.tmux("capture-pane", "-p", "-t", self.pane).stdout, before)
+        self.assertEqual(len(self.panes()), 2)
+
     def test_start_types_nothing_into_a_window_whose_keys_are_mirrored(self):
         self.fake_claude_on_path()
         self.tmux("set-option", "-w", "-t", self.pane, "synchronize-panes", "on")
