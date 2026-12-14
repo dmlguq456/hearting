@@ -1831,7 +1831,11 @@ class DeliveryPruneCarrier(Fixture):
         first_below = None
         pruned_total = 0
         step = (R.DUE_SECONDS + 1) * 10**9
+        # The drain bound under test is the per-pass record cap, not wall-clock
+        # speed: pin the prune time budget wide so a slow machine cannot run
+        # out of passes before the cap does (CI flake: 2431 != 2933 pruned).
         with mock.patch.object(P, "prune_bounded", measured_prune), \
+                mock.patch.object(P, "PRUNE_TIME_BUDGET_SECONDS", 600.0), \
                 self.replaced("open", os_open), mock.patch("builtins.open", bi_open), \
                 mock.patch.object(Path, "read_text", read_text):
             for run in range(1, 13):
