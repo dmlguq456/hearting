@@ -17,6 +17,9 @@ let reportedRootSessionID;
 // Track child sessions so their events cannot replace the pane's root session.
 // User prompts carry the root id to preserve its identity and cross-talk guard.
 const childSessions = new Map();
+// Root sessions with a turn in flight, so a provider error mid-turn reads
+// working while one that ended the turn reads idle — never blocked.
+const busySessions = new Set();
 const CHILD_EVENT_STATES = new Map([
   ["permission.asked", "blocked"],
   ["question.asked", "blocked"],
@@ -269,6 +272,7 @@ export const HerdrAgentStatePlugin = async () => {
       if (sessionID && childSessions.has(sessionID)) {
         return;
       }
+      if (sessionID) busySessions.add(sessionID);
       await reportState("working", sessionID);
     },
     event: async ({ event }) => {
@@ -306,6 +310,8 @@ export const HerdrAgentStatePlugin = async () => {
           break;
         case "session.status": {
           const state = stateFromSessionStatus(properties.status);
+          if (state === "working") busySessions.add(sessionID);
+          else if (state === "idle") busySessions.delete(sessionID);
           if (state) {
             await reportState(state, sessionID);
           } else {
@@ -323,13 +329,20 @@ export const HerdrAgentStatePlugin = async () => {
           break;
         case "permission.asked":
         case "question.asked":
-        case "session.error":
           await reportState("blocked", sessionID);
           break;
+        case "session.error":
+          // A provider error asks for no input: blocked is for permission and
+          // question waits only (Claude and Codex report the same). Mid-turn
+          // the session is still working; ended, it is idle and takes input.
+          await reportState(busySessions.has(sessionID) ? "working" : "idle", sessionID);
+          break;
         case "session.idle":
+          busySessions.delete(sessionID);
           await reportState("idle", sessionID);
           break;
         case "session.deleted":
+          busySessions.delete(sessionID);
           break;
         default:
           break;
