@@ -7346,6 +7346,45 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
     return changed
 
 
+@contextlib.contextmanager
+def _runner_watch_registry_scope(snapshot):
+    """Pin the runner's append-only observation for one watch publish pass.
+
+    Other registry scopes retain their digest-verified contract. The runner's
+    own writer-protocol assertion allows this one observation to reuse an
+    unchanged view or its appended suffix. Keep a duplicate descriptor open
+    until the scope exits: another reader may evict the cached view meanwhile,
+    and an unpinned inode must never validate a replacement by reused stat.
+    """
+    import dispatch_registry_cache as cache
+    from peer_read_context import PeerReadContext
+
+    view = None
+    held_fd = None
+    if (isinstance(snapshot, dict) and snapshot.get("watch_root") is not None
+            and snapshot.get("watches")):
+        try:
+            jobs = _watch_selected_jobs_path()
+            observed = PeerReadContext(registry_append_only=True).registry_snapshot(jobs)
+            if observed is not None:
+                candidate = observed.view
+                with cache._LOCK:
+                    if (candidate._fd >= 0 and candidate._prefix_reuse_eligible
+                            and not candidate.has_invalid_utf8):
+                        held_fd = os.dup(candidate._fd)
+                        if cache._path_matches_fd(jobs, candidate.resolved_path,
+                                                  tuple(candidate.signature), held_fd):
+                            view = candidate
+        except (OSError, ValueError, RuntimeError, AttributeError):
+            pass  # The ordinary scope re-observes; unavailable is never a cache hit.
+    try:
+        with cache.registry_read_scope(pinned=view):
+            yield
+    finally:
+        if held_fd is not None:
+            os.close(held_fd)
+
+
 def _runner_duties(store, duties=None):
     if duties is None:
         duties = store.list()
@@ -8497,6 +8536,7 @@ def _runner_maintenance_pass(store):
         if (peer_obligations.runner_duty_due(state, RECONCILE_DUE_SECONDS)
                 and time.monotonic_ns() < deadline_ns):
             import dispatch_completion_join as join
+            from peer_read_context import PeerReadContext
             jobs = root / "jobs.log"
             remaining = max(0.0, (deadline_ns - time.monotonic_ns()) / 1_000_000_000)
             cursor = state.get("cursor")
@@ -8508,7 +8548,8 @@ def _runner_maintenance_pass(store):
                 time_budget_s=min(RECONCILE_TIME_BUDGET_S, remaining / 2),
                 start_after=cursor if isinstance(cursor, str) else None,
                 registry_start=(registry_cursor if isinstance(registry_cursor, int)
-                                and not isinstance(registry_cursor, bool) else None))
+                                and not isinstance(registry_cursor, bool) else None),
+                read_context=PeerReadContext(registry_append_only=True))
             result["reconcile"] = counts
             complete = (not counts.get("budget_exhausted") and counts.get("cursor") is None
                         and counts.get("registry_cursor") is None)
@@ -8888,12 +8929,11 @@ def cmd_obligation_runner(args):
                 # have changed jobs.log. Pin its own generation before selecting
                 # rows so every owner gate in the pass sees the same full view.
                 readiness_context = PeerReadContext(registry_append_only=True)
-                from dispatch_registry_cache import registry_read_scope
                 # One lineage observation serves every pane of this publish
                 # pass (each pane otherwise re-stats every seat ledger).
                 # ... and one /proc walk for the liveness of every pane's bound work
                 # (publishing is observe-only; a walk per pane read ~1,400 pids each).
-                with registry_read_scope(), readiness_context.pinned_lineage(), \
+                with _runner_watch_registry_scope(external_snapshot), readiness_context.pinned_lineage(), \
                         _observation_process_scope():
                     _publish_watch_readiness(
                         store, external_snapshot, read_context=readiness_context,
