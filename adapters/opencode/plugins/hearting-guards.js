@@ -1348,14 +1348,11 @@ async function setupOpenCodeV2(ctx) {
           if (result?.error) return { error: result.error }
           return { data: result?.data ?? result, response: { ok: true, status: 200 } }
         },
-        // The service's native session list, as the array the carrier reads (never a guess on failure).
-        ...(typeof ctx.session?.list === "function" ? { list: async (query = {}) => {
-          const result = await ctx.session.list(query)
-          const rows = Array.isArray(result) ? result : Array.isArray(result?.data) ? result.data
-            : Array.isArray(result?.data?.data) ? result.data.data : null
-          return result?.error || !rows ? { error: result?.error || true }
-            : { data: rows, response: { ok: true, status: 200 } }
-        } } : {}),
+        // No session list here: the v2.0.32 plugin ctx has no session.list (its session
+        // keys are hook/create/get/remove/switchAgent/switchModel/prompt/generate/
+        // command/compact/synthetic/interrupt/update/move/wait/context), and rearm
+        // enumerates owed peer recipients from the pending store itself (see
+        // peerRowCandidates), so nothing in the carrier reads a native list.
         wait: async ({ sessionID: sid }) => {
           // V2 has no session.status query. Its exact session.wait resolves
           // only after native execution is idle; the common carrier bounds it.
@@ -2052,10 +2049,10 @@ const CARRIER_INTERVAL_MS = 5000
 const CARRIER_ROOTS_RETRY_MS = 60000
 const CARRIER_RECIPIENT_CACHE_MS = 10000
 const CARRIER_NEGATIVE_CACHE_MS = 1200
-// OpenCode 2 service: how often an idle, unarmed root session of this directory is looked for
-// (one native list of at most CARRIER_REARM_LIMIT sessions per pass; see rearmIdleOwed).
+// OpenCode 2 service: how often the owed peer recipients are re-scanned from the
+// pending store (see rearmIdleOwed; the shared candidate cache keeps that scan to
+// directory-mtime changes only).
 const CARRIER_REARM_MS = 30000
-const CARRIER_REARM_LIMIT = 100
 // A record sent this many times in a row (prompt accepted, exact text never seen in the
 // native history) opens no further turn: it stays owed and rides the session's next
 // natural turn instead (a user prompt or a completed tool of a running turn).
@@ -2140,47 +2137,15 @@ function watchReceiptWaiting(roots, sid) {
   return false
 }
 
-// Does an undelivered record address this session itself? Two stores, the same file look an idle
-// tick makes before any helper runs. (1) Its own pending-delivery scope under the known state roots
-// (the scope name is the recipient digest): a completion record for the carrier. (2) A pending
-// peer-message row bound to this session: a supervisor's peer text reaches a resting session only
-// through the plugin callback now that the screen inject is off for OpenCode, so a row there must
-// arm the session too. Every name is looked at in both stores: scopes keep their settled records
-// for days, so a cap on names would leave a new record behind them unseen. A record read as not
-// owed is read again only once its file changes (mtime), so a pass over unchanged scopes costs a
-// directory read and a stat per name. Records stored for a seat handover live in other scopes: an
-// armed session finds those through the helper's recipients.
+// Bound on the per-file parse caches below (peer rows), shared by every location
+// instance of this process.
 const REARM_SETTLED_MAX = 16384
-const rearmSettled = new Map()   // completion record path -> mtimeMs when it was last read as not owed
-function ownedRecordWaiting(roots, sid) {
-  if (!sid) return false
-  if (rearmSettled.size > REARM_SETTLED_MAX) rearmSettled.clear()
-  const digest = createHash("sha256").update(sid).digest("hex")
-  for (const base of roots || []) {
-    const dir = path.join(base, "pending-delivery", digest)
-    let names = []
-    try { names = readdirSync(dir) } catch { continue }
-    for (const name of names) {
-      if (!name.startsWith("delivery-") || !name.endsWith(".json")) continue
-      const file = path.join(dir, name)
-      let mtime
-      try { mtime = statSync(file).mtimeMs } catch { continue }
-      if (rearmSettled.get(file) === mtime) continue
-      try {
-        const record = JSON.parse(readFileSync(file, "utf8"))
-        if (record?.recipient_kind === CARRIER_KIND && OWED_STATES.has(record.state)) return true
-        rearmSettled.set(file, mtime)
-      } catch {}
-    }
-  }
-  return pendingPeerRowWaiting(roots, sid)
-}
 
 // The session a pending peer row is bound to, by the same binding the helper applies
 // (`peer-message.pending_delivery_recipient`): a valid `bound_to` replaces an unresolved or
 // pane-bound original only when the pane agrees; a valid original stands otherwise. Rows the
-// helper rebinds through a watch/request lineage are armed by `peerRowLineage` below and confirmed
-// by the helper on the armed pass, never guessed here. "" when the row names no OpenCode session.
+// helper rebinds through a watch/request lineage are confirmed by the helper on the armed pass,
+// never guessed here (see `peerRowLineage`). "" when the row names no OpenCode session.
 const PEER_OWED_STATES = new Set(["pending", "queued", "unverified"])
 const rearmPeerSeen = new Map()   // peer row path -> {mtime, recipient, state} as last read
 function peerRowRecipient(row) {
@@ -2208,8 +2173,8 @@ function peerRowRecipient(row) {
 
 // A row whose refs carry a watch/request lineage is delivered to whoever that lineage confirms now
 // (`pending_delivery_binding`: the successor B of the session A the row names), which this file never
-// guesses. Such an OpenCode-addressed row is owed to *some* root in the list, so every candidate root
-// is armed and the helper pass filters to the exact recipient (A, the original, is simply not it).
+// guesses. The rearm look arms only the row's named recipient; the successor is armed by its own
+// natural events and the helper pass filters to the exact recipient.
 function peerRowLineage(row) {
   if (!Array.isArray(row?.refs)
       || !row.refs.some(ref => typeof ref === "string" && (ref.startsWith("peer-watch:") || ref.startsWith("peer-request:")))) return false
@@ -2217,43 +2182,77 @@ function peerRowLineage(row) {
   return !!endpoint && typeof endpoint === "object" && endpoint.harness === "opencode"
 }
 
-// Is a pending peer row addressed to this session? Peer rows live at
-// `<peer ledger root>/peer-messages/pending/<ref>.json` — the stable state root is already one of
-// `roots`; the ledger override the helper honors (`AGENT_PEER_LEDGER_ROOT`) is the one other base.
-// The parsed binding is cached per file by mtime, so a row is re-read only once it changes and the
-// parse serves every session this pass asks about.
-function pendingPeerRowWaiting(roots, sid) {
-  if (!sid) return false
+// Owed peer recipients, enumerated from the pending store itself: every row whose
+// parsed recipient is an OpenCode session and
+// whose state is still owed names a candidate, whatever its recency. One candidate
+// cache per pending directory lives at module level, shared by every location
+// instance of this process: a pass re-reads a directory only when its mtime changed
+// (a created/removed row bumps it; an in-place state rewrite does not, and a stale
+// candidate is harmless because the armed pass re-reads through the helper), and
+// re-parses only files whose own mtime changed (the rearmPeerSeen cache above).
+// Lineage rows contribute their named recipient only: the confirmed successor is
+// the helper's to name on the armed pass, never guessed here, so a successor is
+// armed by its own natural events, not by this look.
+const rearmPeerCandidateCache = new Map()   // pending dir -> {mtimeMs, sids:Set}
+function peerRowCandidates(roots) {
   if (rearmPeerSeen.size > REARM_SETTLED_MAX) rearmPeerSeen.clear()
   const bases = [...new Set([...(roots || []),
     ...(process.env.AGENT_PEER_LEDGER_ROOT ? [process.env.AGENT_PEER_LEDGER_ROOT] : [])])]
+  const candidates = new Set()
   for (const base of bases) {
     const dir = path.join(base, "peer-messages", "pending")
+    let dirMtime
+    try { dirMtime = statSync(dir).mtimeMs } catch { rearmPeerCandidateCache.delete(dir); continue }
+    const cached = rearmPeerCandidateCache.get(dir)
+    if (cached && cached.mtimeMs === dirMtime) {
+      for (const sid of cached.sids) candidates.add(sid)
+      continue
+    }
+    const sids = new Set()
+    // A row this pass could not stat or read (mid-replace, a transient I/O error) leaves the
+    // list incomplete; such a list is never cached, so the next pass reads the directory again.
+    let complete = true
     let names = []
     try { names = readdirSync(dir) } catch { continue }
     for (const name of names) {
       if (!/^[0-9a-f]{32}\.json$/.test(name)) continue
       const file = path.join(dir, name)
       let mtime
-      try { mtime = statSync(file).mtimeMs } catch { continue }
+      try { mtime = statSync(file).mtimeMs } catch { complete = false; continue }
       let seen = rearmPeerSeen.get(file)
       if (!seen || seen.mtime !== mtime) {
         seen = { mtime, recipient: "", lineage: false, state: "" }
         try {
           const row = JSON.parse(readFileSync(file, "utf8"))
-          // A runtime row (a question's answer, a notice) carries a `producer_binding`: its own
-          // courier delivers it (bundle, order, bytes, receipt), so it never arms this peer path.
           const peerText = row?.producer_binding === undefined || row?.producer_binding === null
           seen.recipient = peerText ? peerRowRecipient(row) : ""
           seen.lineage = peerText && peerRowLineage(row)
           seen.state = typeof row?.state === "string" ? row.state : ""
-        } catch { continue }
+        } catch { complete = false; continue }
         rearmPeerSeen.set(file, seen)
       }
-      if ((seen.recipient === sid || seen.lineage) && PEER_OWED_STATES.has(seen.state)) return true
+      if (seen.recipient && PEER_OWED_STATES.has(seen.state)) sids.add(seen.recipient)
     }
+    if (complete) rearmPeerCandidateCache.set(dir, { mtimeMs: dirMtime, sids })
+    else rearmPeerCandidateCache.delete(dir)
+    for (const sid of sids) candidates.add(sid)
   }
-  return false
+  return candidates
+}
+
+// Ownership gate for the rearm look: only the shared service process may arm resting
+// sessions. The service registers itself in <state>/opencode/service.json with its
+// pid; when that pid is not this process (a standalone or headless server), this
+// instance is not the owner and must not enumerate - the per-session get proof alone
+// cannot tell two servers sharing one store apart. Only the pid field is read.
+function sharedServiceProcess() {
+  try {
+    const home = process.env.HOME || ""
+    const base = process.env.XDG_STATE_HOME || (home ? path.join(home, ".local", "state") : "")
+    if (!base) return false
+    const registration = JSON.parse(readFileSync(path.join(base, "opencode", "service.json"), "utf8"))
+    return registration?.pid === process.pid
+  } catch { return false }
 }
 
 // A native session that is one of Hearting's own workers (its title or agent says so): never a
@@ -2773,17 +2772,22 @@ function createCompletionCarrier(ctx) {
       return `${CARRIER_KIND}:${sid}`
     },
     // OpenCode 2 runs this plugin in the shared service, where a resting session raises no event
-    // and no tool command until its next turn: nothing else would arm it for a completion that
+    // and no tool command until its next turn: nothing else would arm it for a peer 글 that
     // arrives meanwhile (or after this instance was set up again). So look, now and every
-    // CARRIER_REARM_MS, at this directory's most recent sessions. One is armed only when its own
-    // scope holds an undelivered record and the native read proves it a root, non-worker session
-    // of this directory: another window, a child or a worker is never armed. One pass at a time;
-    // the native list is one bounded call and the per-session look is a directory read.
+    // CARRIER_REARM_MS, at the owed peer recipients in the pending store (peerRowCandidates).
+    // One is armed only when the native read proves it a root, non-worker session of this
+    // directory: another window, a child or a worker is never armed, so location instances
+    // cannot arm (and double-send) the same session. Completion records and lineage
+    // successors are deliberately not candidates here - their files name no sid to
+    // enumerate (completion) or are confirmed only by the helper on an armed pass
+    // (lineage) - so those resting sessions are reached by natural arming alone
+    // (created/idle/tool). One pass at a time; the scan itself is the shared cache.
     async rearmIdleOwed() {
       if (rearming || !rearmTimer || !available()) return
       const origin = carrierOrigin(ctx)
       const client = prompter()
-      if (!origin || typeof client?.get !== "function" || typeof client?.list !== "function") return
+      if (!origin || typeof client?.get !== "function") return
+      if (!sharedServiceProcess()) return
       rearming = true
       let timeout
       const bounded = async call => {
@@ -2795,18 +2799,12 @@ function createCompletionCarrier(ctx) {
       }
       const live = () => rearmTimer && available() && prompter() === client && carrierOrigin(ctx) === origin
       try {
-        let rows = null
-        try { rows = pendingPeerSdkData(await bounded(client.list({ directory: origin.directory,
-          limit: CARRIER_REARM_LIMIT, order: "desc" }))) } catch {}
-        if (!Array.isArray(rows)) { log("skip", "", "rearm-list-unavailable"); return }
-        if (!rows.length || !live()) return
         await loadRoots("")
         if (!roots?.length || !live()) return
-        for (const row of rows) {
-          const sid = row?.id
+        for (const sid of peerRowCandidates(roots)) {
           if (typeof sid !== "string" || !sid || sessions.has(sid) || busy.has(sid)
-              || row.parentID || knownChildSession(sid) || v2ForeignSession(ctx, sid)
-              || v2WorkerSessions.has(sid) || workerSessionInfo(row) || !ownedRecordWaiting(roots, sid)) continue
+              || knownChildSession(sid) || v2ForeignSession(ctx, sid)
+              || v2WorkerSessions.has(sid)) continue
           let info = null
           try { info = pendingPeerSdkData(await bounded(client.get({
             path: { id: sid }, query: { directory: origin.directory } }))) } catch {}
