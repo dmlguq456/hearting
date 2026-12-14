@@ -90,6 +90,36 @@ s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');
             self.assertEqual(saved["profile_map"]["codex"]["balanced-deep"], view["profiles"]["balanced-deep"])
             self.assertEqual([p.read_bytes() for p in path.parent.glob("models.conf.bak*")], [original])
 
+    def test_model_only_keeps_the_shared_tiers_update_preference(self):
+        import model_config
+        import model_settings
+        catalogs = {h: model_catalog.ModelCatalog(h, state="unavailable", source="fixture", observed_at=1)
+                    for h in shell.HARNESSES}
+        with tempfile.TemporaryDirectory() as tmp, fixture_env.patched_environment(Path(tmp), ROOT), \
+             mock.patch.object(model_catalog, "read_catalogs", return_value=catalogs):
+            path = model_config.user_path("codex")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((ROOT / "adapters/codex/config/models.conf").read_bytes())
+            model_settings.set_model("codex", "tier/deep", "keep")
+            before = path.read_bytes()
+            view = shell.panel_model_settings()["models"]["codex"]
+            self.assertEqual(view["follow"]["tier/deep"]["state"], "keep")
+            chosen = next(name for name, _ in view["choices"] if name != view["profiles"]["deep"][0])
+            answer = shell.panel_model_settings([["codex", "profile", "deep", chosen, "high"]])
+            self.assertEqual(answer["saved"], [0])
+            saved = focus.read_model_config(refresh=False)
+            states = {c["target"]: c["state"] for c in saved["follow"]["cells"]["codex"]}
+            self.assertEqual(states.get("profile/deep", "follow"), "keep")
+            self.assertEqual(states["tier/deep"], "keep")
+            self.assertEqual(saved["profile_map"]["codex"]["deep"], [chosen, "high"])
+            self.assertEqual(saved["profile_target"]["codex"]["balanced-deep"], "tier/deep")
+
+            def other(contents):
+                return [line for line in contents.splitlines(keepends=True)
+                        if not line.startswith(b"CFG_MODEL_PROFILE_DEEP=")]
+
+            self.assertEqual(other(path.read_bytes()), other(before))
+
     def test_shared_tier_follow_leaves_the_other_consumers_keep_in_place(self):
         import model_follow_mark
         import model_settings

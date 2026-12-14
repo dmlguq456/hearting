@@ -1357,10 +1357,10 @@ default without disabling the shell, and so does an unknown `route line`, `worke
 zone's hue dimmed (11-27).
 The same side width changes by dragging its boundary or by value controls.
 On a list, s saves changes across groups. Merge only edited panel keys into the current file
-and keep its backup. When a profile takes a direct model and an automatic update preference
-in one save, write both on its profile line together. Other consumers keep the shared tier.
-A partial save
-identifies saved and outstanding changes and retries only outstanding ones. Esc steps back, then
+and keep its backup. When a profile takes a direct model, write its automatic update preference
+on the same line. Use the explicit choice when edited, otherwise carry the current tier's
+effective setting. Other consumers keep the shared tier. A partial save identifies saved and
+outstanding changes and retries only outstanding ones. Esc steps back, then
 discards unsaved changes at the first list. There, d previews panel defaults and the opening Fleet
 values, leaving model edits in place. The popup adds no storage or native permission settings.
 During an admitted peer paste, keys for a visible shell editor remain with that

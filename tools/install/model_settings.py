@@ -446,6 +446,14 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
             raise ModelSettingsError("profile reference changed")
         previous = model_follow_mark.read_marks(raw.decode("utf-8")).get(key)
         marks[key] = _mark_record(previous, action)
+    elif target["kind"] == "profile" and requested != model_profile.PROFILE_OFF:
+        key = f"CFG_MODEL_PROFILE_{_key_name(target['profile'])}"
+        ref, sep, _ = values.get(key, "").rpartition(":")
+        if sep and not ref.startswith("model/"):
+            tier = f"CFG_TIER_{_key_name(ref)}_MODEL"
+            records = model_follow_mark.read_marks(raw.decode("utf-8"))
+            if tier in records or key in records:
+                marks[key] = _inherited_mark(values[tier], records.get(tier), model)
     candidate = _edit_bytes(raw, changed, marks)
     parsed = _check_candidate(adapter, candidate, source_root)
     if target["kind"] == "scalar":
@@ -510,7 +518,7 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
             unchanged = all(values.get(key) == value for key, value in changed.items())
         else:
             _check_saved_variant(adapter, new_model, new_budget, explicit_budget, variant_observation)
-    if marks:
+    if profile_mark is not None:
         unchanged = candidate == raw
     refresh_agents = adapter == "opencode" and target["kind"] != "scalar" and not dry_run
     display_old = (old_grade or "(not set)") if agent_target else old_model or "(not set)"
@@ -699,6 +707,19 @@ def _mark_key(adapter: str, target: dict[str, str], values: dict[str, str]) -> s
     if key not in values:
         raise ModelSettingsUsageError(f"{target['name']} has no model line to mark")
     return key
+
+
+def _inherited_mark(old_model, record, new_model):
+    """Carry the tier's effective preference when a profile gets its own line."""
+    state = model_follow_mark.cell_state(old_model, record)
+    if state["state"] == "keep":
+        # Returning to a previous model also means Keep, even without a keep record.
+        return model_follow_mark.keep_record(state["date"])
+    if state["state"] == "held":
+        return model_follow_mark.held_record(state["date"], state["skip"], new_model)
+    # An effort-only change keeps the undo history for the same model. A
+    # different model follows by default, without the old model's history.
+    return record if old_model == new_model and state["why"] == "followed" else None
 
 
 def _mark_record(current, action):
