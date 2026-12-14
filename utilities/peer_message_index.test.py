@@ -462,6 +462,51 @@ class CallSitePinTest(IndexTestCase):
             self.assertEqual(loaded.return_value.receiver_idle.call_args.args[0], claude)
 
 
+class RequestLineagePassTest(IndexTestCase):
+    """One `pending` read follows every open request row through one lineage graph (12-14).
+
+    A fresh session has no index, so its list reads every row carrying a `peer-request:` ref in
+    full and follows each request's recipient. Each follow built the lineage graph again (on the
+    account's state: 50 open rows x every session ledger, 3.1 s past the plugin's 1.5 s bound)."""
+
+    def test_a_fresh_sessions_list_builds_the_lineage_graph_once(self):
+        import dispatch_seat_handover as handover
+        import peer_request
+        opened = [peer_message.prepare_peer_message(
+            f"open request {index}", self.sender,
+            {"harness": "claude", "session_id": f"request-recipient-{index}"},
+            defer=True, refs=[f"peer-request:rq-{index:06x}:1:request"])[1] for index in range(12)]
+        _text, mine = self.pending("mine")
+        fresh = {"harness": "opencode", "session_id": "ses_fresh_list"}
+        builds, follows, observed = [], [], []
+        real_build, real_follow = handover._build_lineage_graph, peer_request.follow
+        real_observe = handover._lineage_signature
+
+        def build(*args, **kwargs):
+            builds.append(kwargs.get("read_context", args[0] if args else None))
+            return real_build(*args, **kwargs)
+
+        def follow(*args, **kwargs):
+            follows.append(args[0])
+            return real_follow(*args, **kwargs)
+
+        def observe(*args, **kwargs):
+            observed.append(args[0])
+            return real_observe(*args, **kwargs)
+
+        with mock.patch.object(handover, "_build_lineage_graph", side_effect=build), \
+             mock.patch.object(handover, "_lineage_signature", side_effect=observe), \
+             mock.patch.object(peer_request, "follow", side_effect=follow):
+            self.assertEqual(peer_message.pending_messages(fresh), [])
+            self.assertEqual([row["ref"] for row in peer_message.pending_messages(self.recipient)], [mine])
+        self.assertEqual(len(opened), 12)
+        self.assertEqual(len(follows), 24, follows)  # every open request row is still followed
+        self.assertEqual(len(builds), 2, builds)     # once per read, not once per row
+        # The session ledgers are stated a fixed few times per read (the pass's observation and
+        # the build's own), not again for each row.
+        self.assertLessEqual(len(observed), 2 * 3, len(observed))
+
+
 class ContextHookIndexTest(IndexTestCase):
     """The per-tool-call context hook opens only the session's own rows."""
 

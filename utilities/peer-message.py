@@ -1623,8 +1623,12 @@ def _parked_recipient(original, created):
     return {**original, "session_id": found["session_id"], "name": None}
 
 
-def pending_delivery_binding(row, *, include_acked=False):
-    """The current delivery binding without changing the immutable transfer target."""
+def pending_delivery_binding(row, *, include_acked=False, read_context=None):
+    """The current delivery binding without changing the immutable transfer target.
+
+    ``read_context`` is the calling scan's (``_pending_rows``): every request row it reads follows
+    its recipient through one lineage observation instead of building the graph per row.
+    """
     if not isinstance(row, dict):
         return None
     watch_refs = [str(ref)[len("peer-watch:"):]
@@ -1645,7 +1649,7 @@ def pending_delivery_binding(row, *, include_acked=False):
         original = row.get("to")
         if (_valid_transfer_endpoint(original)
                 and any(peer_request.parse_ref(ref) for ref in row.get("refs") or ())):
-            followed = peer_request.follow(original)
+            followed = peer_request.follow(original, read_context=read_context)
             moved = (followed["harness"], followed["session_id"]) != (
                 original.get("harness"), original.get("session_id"))
             return {"recipient": ({**followed, "name": None} if moved else dict(original)),
@@ -1670,9 +1674,9 @@ def pending_delivery_binding(row, *, include_acked=False):
             "parked_from": {"harness": original["harness"], "session_id": original["session_id"]}}
 
 
-def pending_delivery_recipient(row):
+def pending_delivery_recipient(row, *, read_context=None):
     """The exact session bound by a pane proof or a confirmed steward-watch handover."""
-    binding = pending_delivery_binding(row)
+    binding = pending_delivery_binding(row, read_context=read_context)
     return binding.get("recipient") if isinstance(binding, dict) else None
 
 
@@ -2787,7 +2791,7 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
         if not row or row["state"] == "received":
             continue
         if ref in received_refs and not _same_transfer_session(
-                pending_delivery_recipient(row), recipient):
+                pending_delivery_recipient(row, read_context=read_context), recipient):
             return None
         if ref in sent_refs and not _same_transfer_session(row.get("from"), recipient):
             return None
@@ -2949,7 +2953,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
             continue
         if wanted_ref is not None and wanted_ref not in (row.get("refs") or ()):
             continue
-        current_recipient = pending_delivery_recipient(row)
+        current_recipient = pending_delivery_recipient(row, read_context=read_context)
         receiver_match = recipient is not None and _same_transfer_session(current_recipient, recipient)
         sender_match = sender is not None and _same_transfer_session(row.get("from"), sender)
         if observed is not None and expected is not None:
@@ -3054,11 +3058,18 @@ def pending_messages(recipient, *, deadline=None):
     """
     if not _valid_transfer_endpoint(recipient):
         return []
+    from peer_read_context import PeerReadContext
+    # One read-only pass: the scan and this filter follow every request row through one lineage
+    # observation and graph. Per row, a fresh session's list (no index yet) built the graph again
+    # and re-stated every session ledger: 3-4 s on the account's state, past the plugin's 1.5 s.
+    # Each transition (reserve, write, receipt) still reads its row's binding afresh.
+    read_context = PeerReadContext()
     rows = []
-    for row in _pending_rows(recipient=recipient, deadline=deadline):
-        current = pending_delivery_recipient(row)
-        if _same_transfer_session(current, recipient):
-            rows.append(row)
+    with read_context.pinned_lineage():
+        for row in _pending_rows(recipient=recipient, read_context=read_context, deadline=deadline):
+            current = pending_delivery_recipient(row, read_context=read_context)
+            if _same_transfer_session(current, recipient):
+                rows.append(row)
     return rows
 
 
@@ -5288,6 +5299,30 @@ def _settle_window_receipt(text, recipient):
         pass
 
 
+# What the OpenCode plugin's own pending transport (the `pending` command) writes on a row it sends
+# into its exact session: `--reserve`/`--begin-write` (in flight), the older `--claim`, and `--queued`
+# with the native message id that `--received` later checks.
+_OPENCODE_TRANSPORT_RECEIPTS = frozenset({"opencode-prompt-inflight", "context-api-inflight",
+                                          "context-api-accepted"})
+
+
+def _opencode_transport_owns_receipt(row, recipient):
+    """Is ``row`` the OpenCode plugin's own send into ``recipient``'s session?
+
+    The plugin's prompt callback starts this receive for every peer text, the plugin's own sends
+    too. The receipt of such a send is the plugin's idle observation of the persisted text
+    (`pending --received`), not this callback, so the receive leaves that one row (the ref its
+    trailer names) as it is. Any other text, a window's first input among them, is received here.
+    """
+    if (not isinstance(row, dict) or not isinstance(recipient, dict)
+            or recipient.get("harness") != "opencode"
+            or (row.get("receipt") not in _OPENCODE_TRANSPORT_RECEIPTS
+                and not row.get("actual_message_id"))):
+        return False
+    binding = pending_delivery_binding(row, include_acked=row.get("state") == "received")
+    return isinstance(binding, dict) and _same_transfer_session(binding.get("recipient"), recipient)
+
+
 def receive_peer_message(text, recipient, project="", *, summary_text=""):
     try:
         rc = _receive_peer_message(text, recipient, project, summary_text=summary_text)
@@ -5357,6 +5392,12 @@ def _receive_peer_message(text, recipient, project="", *, summary_text=""):
             return 1
     with pending_lock(ref or "legacy-receive"):
         pending = _read_pending(ref) if ref else None
+        if _opencode_transport_owns_receipt(pending, recipient):
+            if pending.get("state") == "received":
+                # A repeated callback repairs an ACK a transient failure left, as the plugin's
+                # own repeated `--received` does; the receipt it recorded stays as it is.
+                _ack_registered_delivery(pending)
+            return 0
         if not ref:
             if _exact_alias_body_is_unreadable(text, recipient):
                 return 1
