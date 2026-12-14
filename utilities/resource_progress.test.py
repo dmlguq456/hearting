@@ -1491,6 +1491,23 @@ class ExperimentObservationTest(unittest.TestCase):
             if "stop" in case:  # the comparison covers a stop being told
                 self.assertIn("stagnant", {(look.get("stagnation") or {}).get("state") for look in twenty.values()})
 
+    def test_a_damaged_last_judgment_is_judged_again_rather_than_stopping_every_look(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "artifact").mkdir()
+            registry = base / "index.json"
+            registry.write_text("{}\n")
+            state = base / "state.json"
+            progress._write_observation_state(state, {"observation": "damaged", "public_status": "working"})
+            run = {"run_id": "damaged-run", "started_at": 0, "artifact_root": str(base / "artifact"),
+                   "status": "running"}
+            with mock.patch.object(progress, "_observation_state_path", return_value=state):
+                look = progress.observe_experiment(run, registry, 100, row_key="run", started_at=0,
+                    status="working", alive=True, notify_events=False, poll_interval_seconds=20,
+                    progress={"completed": 1, "total": 10, "unit": "epoch", "updated_at": 90, "age_s": 10})
+            self.assertEqual(look["observation"]["reached"], 1)
+            self.assertEqual(progress._read_observation_state(state)["observation"]["at"], 100)
+
     def test_a_twenty_second_reader_still_retries_an_unconfirmed_notice_once_a_minute(self):
         # The observer looks every 20 s; re-offering a notice no session confirmed waits 60 s.
         import session_notice
