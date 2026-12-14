@@ -261,6 +261,8 @@ let keyRevision = -1, keyAt = performance.now();
 // Up, Down, Right and End are not among them: they can bring a past prompt or a suggestion into the
 // composer, so the native must paint once after them (a slow one repaints its old, empty screen first).
 let typed = 0;
+// A background repaint does not settle keys still in the native input queue.
+const codexPrompt={draft:false,cleared:0};
 // The draft frontier: as `typed`, but the caret-only keys (CURSOR_KEY, Ctrl-A/E/B/F) do not move
 // it. It alone says whether the person may have left a draft (`composerTouched`); `typed` keeps
 // deciding whether the native owes a repaint (R2 review: one frontier served both before).
@@ -1868,7 +1870,7 @@ function render() {
     const footerMask=fleetView?{rows:new Set(),cells:new Map()}:nativeDisplay.footerConcealment(harness,nativeLines,sid,nativeFooter,paintedCommon,(panelModel.status||[]).map(row=>row.map(p=>p.text).join('')));
     const concealed=footerMask.rows;
     if(!fleetView&&harness==='codex'){
-      const left=nativeDisplay.codexEmptyLeft(terminal);
+      const left=nativeDisplay.codexEmptyLeft(terminal,codexPrompt,typed);
       if(left?.mask)footerMask.cells.set(left.y,left.mask);
     }
     let notice=-1,ownLine=-1;
@@ -2745,7 +2747,7 @@ function inputBytes(data) {
     // for its first paint may have put text in a previously empty prompt.
     if(data[0]===27&&!paste&&!keyTail&&/^\x1b(?:\[(?:1(?:;1)?)?D|OD)$/.test(data.toString('latin1'))
         &&harness==='codex'&&!block.focused
-        &&(typed<=Math.max(0,submitted)||keyRevision!==screenRevision)
+        &&typed<=Math.max(codexPrompt.cleared,submitted)
         &&nativeDisplay.codexEmptyLeft(terminal))return;
     const offset=data.indexOf(0x1d);
     if(offset<0){observeInput(data);child.write(data,latencyWrite());return;}

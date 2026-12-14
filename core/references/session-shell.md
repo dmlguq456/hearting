@@ -12,7 +12,9 @@ second native session. Herdr, cmux and tmux remain optional attachments.
 **Left stays in the conversation.** In a wrapped Codex chat the shell ignores
 plain Left on an empty prompt and hides the corresponding agents hint. Use
 `/agents` to switch deliberately. Draft editing, modified arrows, pastes and
-menus keep their keys. Deleting characters alone never proves a draft empty.
+menus keep their keys. While typing, a notification or spinner repaint cannot
+clear a pending edit. Only a visible draft turning empty or the existing
+submission and readiness observations can do so.
 The shell allows up to 100 ms between fragments of a possible Left key in
 an empty Codex prompt. A lone Escape then passes through once. The shell
 reads the native composer without changing

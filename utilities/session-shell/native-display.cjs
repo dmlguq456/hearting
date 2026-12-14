@@ -214,7 +214,7 @@ function footerRows(harness,lines,sid){
 // turn. Read the native rows, never the panel or the last idle observation.
 // A narrow footer can drop the hint. In that case require a dim placeholder
 // and a recognizable status line. A draft or a menu wins over stale help.
-function codexEmptyLeft(terminal) {
+function codexEmptyLeft(terminal,paint,typed) {
   const buffer=terminal.buffer.active;
   if(buffer.viewportY!==buffer.baseY)return null;
   const row=y=>buffer.getLine(buffer.baseY+y);
@@ -233,9 +233,15 @@ function codexEmptyLeft(terminal) {
   const prompt=row(p);
   for(let col=1;col<terminal.cols;col++){
     const cell=prompt.getCell(col);
-    if(cell?.getChars().trim()&&!cell.isDim())return null;
+    if(cell?.getChars().trim()&&!cell.isDim()){
+      if(paint)paint.draft=true;
+      return null;
+    }
   }
   if(!hint&&!text(p).slice(1).trim())return null;
+  // Only the renderer supplies a frontier. A repeated empty row cannot
+  // acknowledge unseen typing, even if other rows changed in the meantime.
+  if(paint?.draft){paint.draft=false;paint.cleared=typed;}
   return {y,mask:hint?.[0].length||0};
 }
 // Spec rule 49 (d): the one narrow-width judgment. Beside the native area an open panel

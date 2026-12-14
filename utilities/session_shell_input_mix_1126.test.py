@@ -129,7 +129,9 @@ function windowFor(rows=['› Ask Codex','',id,hint],opts={}){
   Object.assign(s,{terminal:{rows:rows.length,cols:60,buffer:{active:{baseY:0,viewportY:0,getLine}}}},opts);
   const decoder=require(process.argv[1]+'/panel-mouse.cjs')({
     bytes:s.input,suppressed:()=>false,pasting:()=>s.paste,frameLeft:()=>s.harness==='codex'});
-  return {s,decoder,send:chunk=>decoder.feed(Buffer.from(chunk,'latin1')),output:()=>m.written.join('')};
+  const paint=()=>{s.screenRevision++;s.nativeDisplay.codexEmptyLeft(s.terminal,s.codexPrompt,s.typed);};
+  s.codexPrompt={draft:false,cleared:0};paint();
+  return {s,decoder,paint,send:chunk=>decoder.feed(Buffer.from(chunk,'latin1')),output:()=>m.written.join('')};
 }
 function route(reads,rows,opts){
   const w=windowFor(rows,opts);
@@ -154,13 +156,18 @@ for(const keys of ['a'+left,'\x1b[200~'+left+'\x1b[201~','\x1b[1;5D','\x1b[1;2D'
 for(const del of ['\x7f','\x08','\x1b[3~']){
   const w=windowFor(),keys='ab'+del;
   w.send(keys+left);a.equal(w.output(),keys+left,'partial erase before paint');
+  const rows=['working','› Ask Codex','',id,hint],bg=windowFor(rows);
+  bg.send(keys);rows[0]='still working';bg.paint();bg.send(left);
+  a.equal(bg.output(),keys+left,'background output does not acknowledge a draft');
 }
 {
-  const rows=['› ab','',id,'  ? for shortcuts'],w=windowFor(rows);
-  w.send('ab\x7f');rows[0]='› a';w.s.screenRevision++;w.send(left);
+  const rows=['› Ask Codex','',id,hint],w=windowFor(rows);
+  w.send('ab\x7f');rows[0]='› a';rows[3]='  ? for shortcuts';w.paint();w.send(left);
   a.equal(w.output(),'ab\x7f'+left);
-  w.send('\x7f');rows[0]='› Ask Codex';rows[3]=hint;w.s.screenRevision++;w.send(left);
+  w.send('\x7f');rows[0]='› Ask Codex';rows[3]=hint;w.paint();w.send(left);
   a.equal(w.output(),'ab\x7f'+left+'\x7f','empty after repaint');
+  w.send('cd\x7f');w.paint();w.send(left);
+  a.equal(w.output(),'ab\x7f'+left+'\x7fcd\x7f'+left,'only one transition to empty');
 }
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function fragmented(){
