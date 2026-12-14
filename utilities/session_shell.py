@@ -1307,6 +1307,16 @@ def messages_since_input(messages, display):
                and type(row.get("at")) in (int, float) and row["at"] > human_at)
 
 
+def memory_since_input(items, display):
+    """12-14: the records tab's new-memory dot count — shown memory records saved since
+    the person's last input in this session (every shown one before any input), the
+    same basis as ``messages_since_input``. Display only; unreadable times never count."""
+    human_at = ((display or {}).get("human") or {}).get("at")
+    human_at = human_at if type(human_at) in (int, float) else 0
+    return sum(1 for row in items or () if isinstance(row, dict)
+               and type(row.get("at")) in (int, float) and row["at"] > human_at)
+
+
 _SENT_CACHE: dict = {}
 _REQUEST_BODIES: dict = {}  # a sealed body never changes, so its text is kept by transfer ref
 _REQUEST_BODY_BYTES = 16 * 1024
@@ -1826,6 +1836,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     panel["messages"] = peer_message_rows(received_plain, sent_plain, assigned_tag, limit=8, own=(harness, sid),
                                           pending_of=pending_of)
     panel["messages_new"] = messages_since_input(panel["messages"], display)
+    panel["memory_new"] = memory_since_input(panel["memory_items"], display)
     # Requests sent and received: the open work, read from the request records (not from the
     # recent-message tail, so a request does not leave when newer messages push it out).
     watched.extend(request_paths)

@@ -728,13 +728,15 @@ def _memory_values(row, now=None):
     if not headline and snippet.startswith("superseded_by="):
         snippet = ""
     text = (headline or snippet)[:160]
+    at = None
     try:
         saved = datetime.datetime.fromisoformat(str(row.get("ts") or ""))
         clock = now or (datetime.datetime.now(saved.tzinfo) if saved.tzinfo else datetime.datetime.now())
         age = elapsed_text(max(0.0, (clock - saved).total_seconds() / 60))
-    except (TypeError, ValueError):
+        at = saved.timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
         age = ""
-    return text, age, sanitize_title(str(row.get("type") or "")).strip()[:32]
+    return text, age, sanitize_title(str(row.get("type") or "")).strip()[:32], at
 
 
 MEMORY_BODY = 600      # characters of a record's snippet the MEM popup shows under its headline
@@ -756,7 +758,7 @@ def session_memory(values, now=None):
     row = values.get("memory_latest")
     if not isinstance(row, dict):
         return []
-    text, age, kind = _memory_values(row, now)
+    text, age, kind, _at = _memory_values(row, now)
     if not text:
         return []
     parts = []
@@ -849,7 +851,7 @@ def session_memory_items(values, now=None):
     for row in values.get("memory_recent") or ():
         if not isinstance(row, dict):
             continue
-        text, age, _kind = _memory_values(row, now)
+        text, age, _kind, at = _memory_values(row, now)
         if text:
             # 11-27: the shown record's stored type (whole) and topics where the read has them, else the journal row's type.
             record = row.get("record") if isinstance(row.get("record"), dict) else {}
@@ -857,7 +859,10 @@ def session_memory_items(values, now=None):
             items.append({"kind": memory_kind(sanitize_title(str(kind or "")).strip()[:32]), "age": age, "text": text,
                           "tier": row.get("tier") if row.get("tier") in MEMORY_TIERS else "",
                           "scope": row.get("scope") if row.get("scope") in MEMORY_SCOPES else "",
-                          "body": _memory_body(row, text), "group": memory_group(kind, record.get("topics"))})
+                          "body": _memory_body(row, text), "group": memory_group(kind, record.get("topics")),
+                          # 12-14: when the record was saved (epoch), for the records tab's
+                          # new-memory dot; the displayed age above stays as it was.
+                          "at": at})
         if len(items) >= MEMORY_ITEMS:
             break
     return items
