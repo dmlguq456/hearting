@@ -1336,6 +1336,20 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
         display_snapshot=display_snapshot,
         answer_waits=fleet_answer_waits,
     )
+    # Scheduled work no session could be tied to (12-14): Fleet's screen residual list.
+    # The collector's own cache bounds the systemctl reads; any failure leaves none.
+    try:
+        from . import scheduled as _scheduled_collector
+        from ..session_tags import assigned_tags as _assigned_tags
+        _tag_of = _assigned_tags()
+        _known_tags = {_tag_of(sess.harness, sid)
+                       for sess in sessions
+                       for sid in (getattr(sess, "session_id", None),
+                                   *(getattr(sess, "session_aliases", None) or ()))} - {None}
+        snapshot.scheduled_unattributed = _scheduled_collector.unattributed(
+            _scheduled_collector.collect(), _known_tags)
+    except Exception:
+        snapshot.scheduled_unattributed = []
     if not sessions and not jobs and node_evidence:
         from ..projection import terminal_route_entities
         snapshot.route_entities = terminal_route_entities(

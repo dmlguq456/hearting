@@ -566,6 +566,96 @@ def _store_task(state, key, item):
         state["overflow"] = True
 
 
+# -- transcript-observed reservations (12-14): `systemd-run` timer creations seen
+# by the incremental readers below, tied to the session whose transcript carried
+# them — but only once that call's success names the unit. No new reads and no
+# new index on disk: byproducts of rows already scanned for the SHELL box.
+_UNIT_OWNERS = OrderedDict()
+_MAX_UNIT_OWNERS = 512
+_CONTROL_SYMBOLS = ("&&", "||", ";", "|", "\n", "\r", "$(", "`")
+
+
+def _reset_transcript_reservations():
+    _UNIT_OWNERS.clear()
+
+
+def _systemd_run_timer_unit(command):
+    """The timer unit one plain ``systemd-run`` command creates, or None.
+
+    Strict on purpose (12-14 R4): exactly one ``systemd-run``, no shell control
+    symbols or conditionals anywhere in the command, and an explicit
+    ``--unit``/``-u`` name. Anything richer stays unattributed; an unnamed
+    transient (``run-…``) is unpredictable and likewise never tied back. The
+    exact result line at finalize time is the other half of the proof."""
+    if not isinstance(command, str):
+        return None
+    try:
+        argv = shlex.split(command[:4096])
+    except ValueError:
+        return None
+    text = command[:4096]
+    if (len(argv) >= 3 and os.path.basename(argv[0]) in {"sh", "bash", "zsh"}
+            and argv[1] in {"-c", "-lc"}):
+        text = argv[2][:4096]
+        try:
+            argv = shlex.split(text)
+        except ValueError:
+            return None
+    if text.count("systemd-run") != 1:
+        return None
+    if any(s in text for s in _CONTROL_SYMBOLS) or re.search(r"\b(if|then)\b", text):
+        return None
+    while argv and "=" in argv[0] and "/" not in argv[0]:
+        argv.pop(0)                               # leading VAR=value assignments
+    if not argv or os.path.basename(argv[0]) != "systemd-run":
+        return None
+    unit = None
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok.startswith("--unit="):
+            unit = tok[len("--unit="):]
+        elif tok in ("--unit", "-u") and i + 1 < len(argv):
+            unit = argv[i + 1]
+            i += 1
+        i += 1
+    if not unit:
+        return None
+    unit = unit.strip().strip("'\"")
+    if not re.fullmatch(r"[A-Za-z0-9_.@:-]+", unit):
+        return None
+    if unit.endswith(".timer"):
+        return unit
+    if unit.endswith(".service"):
+        return unit[:-len(".service")] + ".timer"
+    return unit + ".timer"
+
+
+def _result_names_unit(text, unit):
+    """True when one output line is exactly ``Running timer as unit: <unit>`` —
+    a substring, or a longer unit's line containing this unit's name, is not it."""
+    target = f"Running timer as unit: {unit}"
+    return any(line.strip() == target for line in (text or "").splitlines())
+
+
+def _add_unit_owner(unit, harness, session_id):
+    """Tie a timer unit to a session — only ever called once the creating
+    command's success is confirmed (see the readers' finalize steps)."""
+    if not unit or not isinstance(session_id, str) or not session_id:
+        return
+    _UNIT_OWNERS.setdefault(unit, set()).add((harness, session_id))
+    _UNIT_OWNERS.move_to_end(unit)
+    while len(_UNIT_OWNERS) > _MAX_UNIT_OWNERS:
+        _UNIT_OWNERS.popitem(last=False)
+
+
+def transcript_unit_owners():
+    """``unit -> {(harness, sid)}`` for timer creations confirmed successful in
+    transcripts read so far. In-memory only: after a restart it refills as the
+    incremental readers rescan, and until then those timers read unattributed."""
+    return {u: set(o) for u, o in _UNIT_OWNERS.items()}
+
+
 def _claude_result_text(content):
     if isinstance(content, str):
         return content
@@ -994,10 +1084,23 @@ def read_claude_jobs(path, *, session_id, attempt_id=None, now=None):
                             "started_at": stamp,
                             "run_in_background": inputs.get("run_in_background") is True,
                         })
+                    # A named systemd-run timer is only a claim until its result
+                    # confirms success (finalized in the tool_result branch).
+                    pending_unit = _systemd_run_timer_unit(inputs.get("command"))
+                    if pending_unit and isinstance(call_id, str) and call_id:
+                        pending_units = state.setdefault("systemd_calls", {})
+                        pending_units[call_id] = pending_unit
+                        while len(pending_units) > 64:
+                            pending_units.pop(next(iter(pending_units)))
                 elif row_type == "user" and part.get("type") == "tool_result":
                     if metadata_conflict:
                         continue
                     call_id = part.get("tool_use_id")
+                    pending_unit = (state.get("systemd_calls", {}).pop(call_id, None)
+                                    if isinstance(call_id, str) else None)
+                    if pending_unit and part.get("is_error") is not True and _result_names_unit(
+                            _claude_result_text(part.get("content")), pending_unit):
+                        _add_unit_owner(pending_unit, "claude", session_id)
                     call = state["calls"].pop(call_id, None)
                     if not isinstance(call, dict):
                         continue
@@ -1320,6 +1423,11 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
             job.setdefault("current_execution_reason",
                            "app-server-command-record-does-not-confirm-background-execution")
             _store_task(state, job_key, job)
+            if completed and exit_code == 0:
+                unit = _systemd_run_timer_unit(item.get("command"))
+                output = item.get("aggregated_output")
+                if unit and isinstance(output, str) and _result_names_unit(output, unit):
+                    _add_unit_owner(unit, "codex", session_id)
             continue
         if (event_type == "item_completed" and isinstance(item, dict)
                 and item.get("type") == "CommandExecution"):

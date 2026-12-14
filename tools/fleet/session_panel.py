@@ -1151,6 +1151,43 @@ def shell_rows(raw, now=None):
     return rows
 
 
+def scheduled_rows(raw, now=None):
+    """12-14 (the person's 12-11 ask): the work tab's SCHEDULED box rows from the producer's
+    ``session_scheduled``: its mark (``◷`` scheduled, ``✓`` ran, ``✕`` failed, ``◌``
+    cancelled-suspected or unknown), the ``[tag]·`` prefix when the reservation named its
+    session, its elapse time and the state word; the popup's source and evidence lines."""
+    import time
+    from .session_line import when_text
+    now = time.time() if now is None else now
+    clean = lambda value: sanitize_title(str(value))[:320] if isinstance(value, str) else ""
+    words = {"scheduled": "sched_scheduled", "ran": "sched_ran", "failed": "sched_failed",
+             "cancelled": "sched_cancelled", "unknown": "sched_unknown"}
+    rows = []
+    for row in raw if isinstance(raw, list) else ():
+        if not isinstance(row, dict) or row.get("state") not in words:
+            continue
+        mark, key = {"scheduled": ("◷", "dim"), "ran": ("✓", "lvl_g"),
+                     "failed": ("✕", "g_dead")}.get(row["state"], ("◌", "dim"))
+        tag, name = clean(row.get("tag")), clean(row.get("name"))
+        at = row.get("at")
+        rows.append({"state": row["state"], "mark": mark, "mark_key": key,
+                     "name": f"[{tag}]·{name}" if tag and name else name,
+                     "when": when_text(at, now) if type(at) in (int, float) else "",
+                     "word": ui_text("fleet.session_panel." + words[row["state"]]),
+                     "source": clean(row.get("source")), "evidence": clean(row.get("evidence")),
+                     "at": at if type(at) in (int, float) else None})
+    return rows
+
+
+def _retry_label(value, now=None):
+    """A resume-later route's wake time as the panel row reads it (``04:00``), or ""."""
+    if type(value) not in (int, float) or value <= 0:
+        return ""
+    import time
+    from .session_line import when_text
+    return when_text(value, time.time() if now is None else now)
+
+
 def presentation(values, view, harness, sid, columns, *, native_owned=(), display=None, now=None):
     """``display`` and ``now`` (the session's prompt display and the clock) let a finished
     route's result leave the ROUTE box after the person's next input or ten minutes."""
@@ -1197,7 +1234,10 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
                        # 11-17 (route zones): `direct` is what this session does itself, `dispatch` the route it started.
                        "zone": "direct" if row.get("shape") == "direct" else "dispatch",
                        **route_kind(row), **route_workers(row),
-                       "result_at": row.get("result_at") if type(row.get("result_at")) in (int, float) else None})
+                       "result_at": row.get("result_at") if type(row.get("result_at")) in (int, float) else None,
+                        # A resume-later route's wake time rides the ROUTE row (12-14); a
+                        # record that carries none leaves the row unchanged.
+                        "retry_at": _retry_label(row.get("retry_at"), now)})
     if now is not None:
         human = (display or {}).get("human") or {}
         since = human.get("at") if type(human.get("at")) in (int, float) else 0
@@ -1216,6 +1256,13 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     effort = _effort_text(values.get("effort"))
     model_line += [(" · " + (effort or "?"), _eff_key(values.get("effort"), False) if effort else "dim")]
     labels = {name: ui_text("fleet.session_panel." + name) for name in (
+        *("gear_" + key for key in (
+            "allocation_exponent allocation_gate allocation_strategy allocation_window appearance attempts "
+            "back choose cols context_window effort empty find follow hours interval_hint keys loading "
+            "minutes model models panel people pick_hint placement profiles restore rows save save_failed "
+            "saved saving search_hint seconds steward_interval steward_max title tokens unread unsaved "
+            "window_group "
+        ).split()),
         "settings", "settings_title", "checking", "work", "no_work", "routes",
         "results", "details", "back", "apply", "cancel", "defaults", "layout", "width",
         "narrow", "auxiliary", "height", "side", "bottom", "compact", "summary",
@@ -1314,6 +1361,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
             "warning": ui_text("fleet.context.compaction_imminent") if compaction_imminent(values.get("compaction_pressure")) else "",
             "routes": routes, "routes_known": raw is not None,
             "shells": shell_rows((view.get("session_shells") or {}).get(key), now),
+            "scheduled": scheduled_rows((view.get("session_scheduled") or {}).get(key), now),
             "route_label": route_text(values.get("route_label") or ""),
             "title": routes[0]["title"] if routes else "", "labels": labels,
             "summary": compact_status(values, columns, native_owned),

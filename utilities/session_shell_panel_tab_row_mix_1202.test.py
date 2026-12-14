@@ -147,6 +147,7 @@ class Scratch(unittest.TestCase):
         cls.scratch = tempfile.TemporaryDirectory()
         old = subprocess.check_output(["git", "show", BEFORE + ":utilities/session-shell/panel-view.cjs"], cwd=ROOT, text=True, timeout=10)
         before = before_source(RENDERER.read_text(encoding="utf-8"), old)
+        before = before.replace("./settings-popup.cjs", str(RENDERER.with_name("settings-popup.cjs")))
         cls.before = Path(cls.scratch.name) / "panel-view-before.cjs"
         cls.before.write_text(before, encoding="utf-8")
         # the same with a `·` in the empty row under the tab row: where it stands that row was kept (an empty middle row looks alike)
