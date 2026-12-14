@@ -3686,6 +3686,140 @@ class RecoveryTest(ProducerTestBase):
                 self.assertEqual(entry["works"][0]["version_short"], digest(actual)[:12])
                 self.assertTrue(entry["works"][0]["record_link"].endswith("manifest.json"))
 
+    def test_final_document_record_neighbor_and_conflicting_evidence(self):
+        import deliverables as d
+        self.activate()
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        released, previous, unrelated = b"released", b"previous", b"unrelated"
+        cases = (
+            ("record-neighbor", "summary.md", released, released, previous,
+             "draft/released.md", {"draft/released.md": released, "draft/final/summary.md": unrelated},
+             "deliverable", digest(released), "draft/released.md"),
+            ("explicit-final-neighbor", "guide.md", previous, released, previous,
+             "draft/final/en/guide.md", {"draft/final/en/guide.md": released, "draft/final/ko/guide.md": unrelated},
+             "deliverable", digest(released), "draft/final/en/guide.md"),
+            ("final-copy-conflict", "guide.md", released, released, previous,
+             "draft/final/guide.md", {"draft/final/guide.md": unrelated},
+             "deliverable", digest(released), "draft/target.json"),
+            ("final-three-versions", "guide.md", previous, released, None,
+             "draft/final/guide.md", {"draft/final/guide.md": unrelated},
+             "candidate", None, "draft/target.json"),
+        )
+        for slug, name, actual, writer, prior, source, copies, role, expected, identity in cases:
+            with self.subTest(case=slug):
+                project = Path(self._tmp.name) / slug
+                project.mkdir()
+                destination = project / name
+                destination.write_bytes(actual)
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=slug, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                for rel, body in copies.items():
+                    self.write_output(run, rel, body)
+                target = {"path": name, "from": source, "version": {"sha256": digest(writer)}}
+                if prior is not None:
+                    target["prior"] = {"sha256": digest(prior)}
+                self.write_output(run, "draft/target.json", json.dumps(target).encode())
+                self.close(route, route_file)
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                expected_id = next(row["artifact_id"] for row in manifest["artifact_revisions"]
+                                   if row["locator"]["path"] == "artifacts/" + identity)
+                fact = next(row for row in d.cycle_results(self.root, record, git=True)
+                            if row.get("path") == str(destination))
+                self.assertEqual((fact["role"], fact["version"].get("sha256"), fact["artifact_id"]),
+                                 (role, expected, expected_id))
+                if role == "candidate":
+                    self.assertEqual(fact["note"], "target-mismatch")
+                if slug == "final-copy-conflict":
+                    incomplete_evidence = json.loads(json.dumps(record))
+                    bound = incomplete_evidence["completion"]["targets"][0]
+                    bound.pop("completed_sha256")
+                    rows = d._manifest_facts(manifest)
+                    self.assertEqual(d._document_reference(incomplete_evidence, route, bound, rows)[1], "target-mismatch")
+                    bound.pop("version")
+                    version, source_kind, _ = d._document_reference(incomplete_evidence, route, bound, rows)
+                    self.assertEqual((version, source_kind), (digest(unrelated), "manifest"))
+                d.update(self.root, run["cycle_id"], git=True)
+                entrance = d.entrance_snapshot(self.root)
+                entry = next(row for row in entrance["deliverables"] + entrance["candidates"]
+                             if row.get("target") == str(destination))
+                self.assertEqual(entry["id"], expected_id)
+                self.assertEqual(entry["version_short"], expected[:12] if expected else None)
+                if actual == writer:
+                    self.assertEqual(entry["state"], "current")
+
+    def test_multi_document_identities_survive_recovery_and_rebuild(self):
+        import deliverables as d
+        import shutil
+        self.activate()
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        for case in ("distinct-copies", "uncertain-copies", "shared-copy", "shared-uncertain", "final-pair"):
+            with self.subTest(case=case):
+                project = Path(self._tmp.name) / case
+                project.mkdir()
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=case, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                declarations, expected = [], {}
+                for area in ("web", "mobile"):
+                    path = project / area / "guide.md"
+                    path.parent.mkdir()
+                    body = (area + " released").encode()
+                    path.write_bytes(body)
+                    source = ("draft/shared.md" if case.startswith("shared-") else
+                              f"draft/final/{area}/guide.md" if case == "final-pair" else f"draft/{area}/guide.md")
+                    self.write_output(run, source, body if case == "final-pair" else b"discarded copy")
+                    writer = b"other writer" if case in ("uncertain-copies", "shared-uncertain") else body
+                    declarations.append({"path": f"{area}/guide.md", "from": source,
+                                         "version": {"sha256": digest(writer)}})
+                    expected[str(path)] = digest(body)
+                self.write_output(run, "draft/target.json", json.dumps(declarations).encode())
+                self.close(route, route_file)
+                with self.assertRaises(adm.AdmissionRecoveryRequired):
+                    P.finalize(self.root, cycle_id=run["cycle_id"], crash_after_manifest=True)
+                P.recover(self.root)
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                self.assertEqual(len({row["artifact_id"] for row in record["completion"]["targets"]}), 2)
+                facts = [row for row in d.cycle_results(self.root, record, git=True) if row.get("path") in expected]
+                self.assertEqual(len(facts), 2)
+                self.assertEqual(len({row["artifact_id"] for row in facts}), 2)
+                for fact in facts:
+                    if case in ("uncertain-copies", "shared-uncertain"):
+                        self.assertEqual((fact["role"], fact["note"]), ("candidate", "target-mismatch"))
+                    else:
+                        self.assertEqual((fact["role"], fact["version"]["sha256"]),
+                                         ("deliverable", expected[fact["path"]]))
+                identities = {fact["path"]: fact["artifact_id"] for fact in facts}
+                # Older completion records have no per-target fallback IDs.
+                # They can still reuse distinct copy identities, but must not
+                # invent two identities for an inseparable shared copy.
+                legacy = json.loads(json.dumps(record))
+                for target in legacy["completion"]["targets"]:
+                    target.pop("artifact_id", None)
+                legacy_facts = d.cycle_results(self.root, legacy, git=True)
+                legacy_rows = [row for row in legacy_facts if row.get("path") in expected]
+                if case.startswith("shared-"):
+                    self.assertFalse(legacy_rows)
+                    self.assertTrue(any(row.get("completion_targets_incomplete") for row in legacy_facts))
+                else:
+                    self.assertEqual({row["path"]: row["artifact_id"] for row in legacy_rows}, identities)
+                for rebuild in (False, True):
+                    if rebuild:
+                        shutil.rmtree(self.root / d.LIST_DIR)
+                    d.update(self.root, run["cycle_id"], git=True)
+                    for path, identifier in identities.items():
+                        matches = d._match_results(self.root, [identifier])
+                        self.assertEqual(len(matches), 1)
+                        self.assertEqual(matches[0][1]["path"], path)
+                        self.assertEqual(d.open_target(self.root, identifier)["path"], path)
+
     def test_completed_document_ignores_stale_from_copy(self):
         import deliverables as d
         self.activate()

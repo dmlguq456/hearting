@@ -828,6 +828,11 @@ def target_membership(root, record, document):
         for key in ("from", "applied", "version", "prior", "preimage_sha256"):
             if key in declaration:
                 row[key] = declaration[key]
+        # A declaration can contain several independent destinations.  Its
+        # manifest ID alone cannot identify each one.  Bind opaque fallback
+        # identities before publication so recovery reuses the journaled IDs.
+        if owner.get("capability") in ("autopilot-draft", "autopilot-refine", "autopilot-apply"):
+            row["artifact_id"] = artifact_identity.IdAllocator().allocate("artifact")
         result["targets"].append(row)
         if len(json.dumps(result, ensure_ascii=False).encode()) > LINE_BYTES:
             result["targets"].pop()
@@ -1144,7 +1149,8 @@ def _blob_at(common, commit, path):
 def _document_reference(record, route, target, manifest_rows, *, owned_rows=None):
     """Choose the document version and its manifest evidence together."""
     path = target.get("path") or "/"
-    final = [row for row in manifest_rows if "/final/" in row[0] and Path(row[0]).name == Path(path).name]
+    final = [row for row in manifest_rows if "/final/" in row[0] and not _cycle_record_path(row[0])
+             and Path(row[0]).name == Path(path).name]
     common = ((route.get("source_repository") or {}).get("git_common_dir") or {}).get("path")
     completion = record.get("completion") or {}
     complete = completion.get("targets_complete", not completion.get("truncated"))
@@ -1178,13 +1184,25 @@ def _document_reference(record, route, target, manifest_rows, *, owned_rows=None
         # A unique final copy belongs to the target even when an older `from`
         # points elsewhere. It must still be owned by this route and node.
         final_owned = [row for row in (owned_rows if owned_rows is not None else manifest_rows)
-                       if "/final/" in row[0] and Path(row[0]).name == Path(path).name
+                       if "/final/" in row[0] and not _cycle_record_path(row[0])
+                       and Path(row[0]).name == Path(path).name
                        and row[0] not in claimed and (not same_name_other or rel == row[0])
                        and any(artifact_context.scope_matches(declaration.removeprefix("artifacts/"), node.get("write_scope"))
                                and artifact_context.scope_matches(row[0].removeprefix("artifacts/"), node.get("write_scope"))
                                for node in nodes)]
-        if len(final_owned) == 1:
-            return final_owned[0][1], "manifest", final_owned[0]
+        explicit_final = next((row for row in final_owned if row[0] == rel), None)
+        selected_final = explicit_final or (final_owned[0] if len(final_owned) == 1 else None)
+        if selected_final:
+            digest = selected_final[1]
+            prior = hex_sha256(target.get("preimage_sha256")) or hex_sha256((target.get("prior") or {}).get("sha256"))
+            if completed and digest != completed:
+                if writer == completed:
+                    return writer, "writer-record", evidence
+                if not (writer == digest and prior == completed):
+                    return None, "target-mismatch", evidence
+            elif not completed and writer and writer != digest:
+                return None, "target-mismatch", evidence
+            return digest, "manifest", selected_final
         same_node = [row for row in (owned_rows if owned_rows is not None else manifest_rows)
                      if not _cycle_record_path(row[0]) and row[0] not in claimed
                      and ((rel is not None and row[0] == rel)
@@ -1203,7 +1221,13 @@ def _document_reference(record, route, target, manifest_rows, *, owned_rows=None
                     (writer and writer != copy[1] and not completed)):
                 return None, "target-mismatch", evidence
             return copy[1], "manifest", copy
-    if not common and len(final) == 1 and final[0][0] not in claimed and (
+        # A source claimed by another destination is not evidence for either
+        # one.  Do not silently resolve conflicting project witnesses with it.
+        if rel in claimed and writer and completed and writer != completed:
+            prior = hex_sha256(target.get("preimage_sha256")) or hex_sha256((target.get("prior") or {}).get("sha256"))
+            if prior != completed:
+                return None, "target-mismatch", evidence
+    if not common and not complete and len(final) == 1 and final[0][0] not in claimed and (
             (rel is None and not same_name_other) or rel == final[0][0]):
         return final[0][1], "manifest", final[0]
     copy = next((row for row in manifest_rows if row[0] == rel), None)
@@ -1542,11 +1566,34 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                 evidence = evidence or (manifest_rows[0] if manifest_rows else None)
                 if not evidence:
                     continue
+                other_targets = [item for item in targets if isinstance(item, dict)
+                                 and item.get("path") != target.get("path")]
+                other_evidence = [(_document_reference(record, route, item, manifest_rows,
+                                   owned_rows=owned_rows(route))[2] or (manifest_rows[0] if manifest_rows else None))
+                                  for item in other_targets]
+                identifier = evidence[2]
+                if any(row and row[2] == identifier for row in other_evidence):
+                    source = target.get("from")
+                    rel = (source if isinstance(source, str) and source.startswith("artifacts/") else
+                           "artifacts/" + source if isinstance(source, str) else None)
+                    claims = [item.get("from") for item in other_targets]
+                    copy = next((row for row in owned_rows(route) if row[0] == rel
+                                 and not _cycle_record_path(row[0])), None)
+                    if (copy and source not in claims and rel not in claims
+                            and rel.removeprefix("artifacts/") not in claims
+                            and not any(row and row[2] == copy[2] for row in other_evidence)):
+                        identifier = copy[2]
+                    else:
+                        identifier = target.get("artifact_id")
+                    if not artifact_identity.is_well_formed(identifier, "artifact"):
+                        facts.append({"source_key": f"cycle:{record['cycle_id']}:unbound:{route.get('route_id')}:{target.get('path')}",
+                                      "coverage": {"failed": True}, "completion_targets_incomplete": True})
+                        continue
                 result = staged_target_change(record, route, outcome, target, git=git, manifest_rows=manifest_rows,
                                               owned_rows=owned_rows(route))
                 if result is None:
                     continue
-                facts.append({**result, "artifact_id": evidence[2], "unit": "file", "kind": "document",
+                facts.append({**result, "artifact_id": identifier, "unit": "file", "kind": "document",
                               "observed": "cycle", "source_key": f"cycle:{record['cycle_id']}:document:{target.get('rel')}:{target.get('path')}",
                               "finished_at": record["completion"].get("at"),
                               "record_link": str(directory / "manifest.json"), "material_link": str(directory)})
