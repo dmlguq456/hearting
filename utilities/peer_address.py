@@ -341,7 +341,10 @@ def unselected_seat(seat):
 def _resolve_pane(target, endpoint, *, unselected=False):
     seat, reason = window_seat(target, endpoint)
     if seat is not None and not seat[1] and unselected and (birth := unselected_seat(seat)):
-        return _identity(seat[0], None, pane=target, seat=birth), None
+        # The home round the seat is in (its host's `round`), when the host publishes one.
+        home_round = (seat[2][0].get("binding") or {}).get("round")
+        return _identity(seat[0], None, pane=target, seat=birth,
+                         **({"round": home_round} if type(home_round) is int else {})), None
     if seat is None or not seat[1]:
         return None, reason or "target-session-unresolved"
     return _identity(seat[0], seat[1], pane=target), None

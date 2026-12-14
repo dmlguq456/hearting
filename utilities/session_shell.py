@@ -715,26 +715,64 @@ def peer_text_row(row) -> bool:
 
 
 FIRST_INPUT_WAIT = "awaiting-first-input-receipt"
+FIRST_INPUT_CLOSED = "first-input-round-ended"
+
+
+def _first_input_closed_reason(harness, session_id):
+    """What a sender is told about a window row its home round ended without."""
+    if session_id:
+        return ("사람이 먼저 입력해 세션을 만들었음(또는 골랐음) · 그 창의 지금 세션 주소 %s:%s로 다시 보내면 됨"
+                % (harness, session_id))
+    return "사람이 먼저 입력해 세션을 만들었음 · 그 창은 지금 다음 홈 회차라 그 창 주소로 다시 보내면 됨"
+
+
+def _close_first_input(peer, ref, harness, session_id):
+    """Close a window row its home round ended without and tell its sender once.
+
+    A request is cancelled with the reason (its requester told); a plain message's sender gets
+    one notice from the window's address. The row is never delivered after it."""
+    reason = _first_input_closed_reason(harness, session_id)
+    closed = peer.close_window_row(ref, reason, session_id)
+    if closed is not None:
+        import peer_request
+        requests = [item["id"] for item in peer_request.delivery_ref_refs(closed) if item["role"] == "request"]
+        for request_id in requests:
+            peer_request.close_unreceived(request_id, reason)
+        sender = closed.get("from") or {}
+        if not requests and peer._valid_transfer_endpoint(sender):
+            window = closed["to"].get("name") or closed["to"]["pane_id"]
+            body = "[알림] 창 %s에 보낸 글(ref %s)은 들어가지 않고 닫혔습니다: %s." % (window, ref, reason)
+            try:
+                peer_request.send_notice(body, {"harness": harness, "session_id": None, "name": window}, sender,
+                                         refs=["first-input-closed:" + ref, ref])
+            except (OSError, ValueError):
+                pass
+    return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
 
 
 def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
     """A row bound to a window with no session yet (OpenCode's home route): its first input.
 
     Only the native process that held the window when the row was sealed takes it (the row's
-    ``first_input_process``: same pid and birth). While that native's seat is still ``-`` its host
-    submits one row through the ordinary ``inject`` (idle, empty composer, no other first input
-    of the window in flight): the earliest sealed of the window's waiting rows, so a request sent
-    first is the first input. The submission makes the session, and the native's own receipt binds
-    the row to it (``peer-message`` receive). Once the same native holds that session, the rows
-    sealed before its first input was received are bound to it (``bind_window_rows``) and leave as
-    any row of that session does (OpenCode: its plugin callback). A draft, a form or a turn holds
-    it; so does a person's click or typed key since the last submitted turn (``unsettled``: OpenCode's
-    focus may have left its empty composer), which a window request outlives only until its expiry
-    (``peer_request._age_pass``). Another process in the window never takes it. A row with no trailer
-    can never be bound, so it is never submitted here."""
+    ``first_input_process``: same pid and birth), and only in the home round it was sealed in (the
+    seat's ``round``). While that native's seat is in that round its host submits one row through
+    the ordinary ``inject`` (idle, empty composer, no other first input of the round in flight): the
+    earliest sealed of the round's waiting rows, so a request sent first is the first input. The
+    submission makes the session, and the native's own receipt binds the row to it (``peer-message``
+    receive). Once the same native holds that session, the rows of its round sealed before its first
+    input was received are bound to it (``bind_window_rows``) and leave as any row of that session
+    does (OpenCode: its plugin callback). A draft, a form or a turn holds it; so does a person's click
+    or typed key since the last submitted turn (``unsettled``: OpenCode's focus may have left its
+    empty composer). A row whose round ended without it (the person opened a session there first,
+    typed or picked, or the window is in a later home round) is closed and its sender told once
+    (``_close_first_input``): it never enters a session the person opened for their own work.
+    Another process in the window never takes a row. A row with no trailer can never be bound, so it
+    is never submitted here."""
     proof = peer.pending_first_input_process(row) if row else None
     if harness != "opencode" or proof is None or proof["harness"] != harness:
         return {"ok": False, "reason": "target-session-unresolved", "not_started": True}
+    if row.get("first_input_closed"):
+        return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
     if row.get("no_trailer"):
         return {"ok": False, "reason": "awaiting-native-receiver", "not_started": True}
     seats = [binding for binding in bindings(harness=harness)
@@ -743,20 +781,30 @@ def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
         return {"ok": False, "reason": "target-process-changed", "not_started": True}
     seat = seats[0]
     rows = peer.window_first_input_rows(proof)
+    home_round = peer.window_home_round(row)
+    mates = [other for other in rows
+             if not other.get("first_input_closed") and peer.same_home_round(other, home_round)]
+    in_flight = any(other["ref"] != ref and peer.pending_delivery_recipient(other) is None
+                    and (other.get("rpc_claim") or other.get("state") in ("unverified", "queued"))
+                    for other in mates)
     if seat["sid"] != "-":
         peer.bind_window_rows(proof, {"harness": harness, "session_id": seat["sid"]}, rows)
         current = peer._read_pending(ref)
         bound = peer.pending_delivery_recipient(current)
         if bound is not None and (current or {}).get("state") == "pending":
             return deliver_pending(ref, harness, bound["session_id"])
-        return {"ok": False, "reason": FIRST_INPUT_WAIT, "hold": FIRST_INPUT_WAIT, "not_started": True}
-    waiting = [other for other in rows if other.get("state") == "pending" and not other.get("no_trailer")
+        if (current or {}).get("state") != "pending" or in_flight:
+            # Submitted, or its round's first input is: that input's receipt binds the session it made.
+            return {"ok": False, "reason": FIRST_INPUT_WAIT, "hold": FIRST_INPUT_WAIT, "not_started": True}
+        return _close_first_input(peer, ref, harness, seat["sid"])
+    seat_round = seat.get("round") if type(seat.get("round")) is int else None
+    if home_round is not None and seat_round is not None and seat_round != home_round:
+        return _close_first_input(peer, ref, harness, None)
+    waiting = [other for other in mates if other.get("state") == "pending" and not other.get("no_trailer")
                and not peer._request_withdrawn(other)]
     first = min(waiting, key=lambda other: (other.get("created", 0), other["ref"]), default=None)
-    if row.get("state") != "pending" or (first is not None and first["ref"] != ref) or any(
-            other["ref"] != ref and (other.get("rpc_claim") or other.get("state") in ("unverified", "queued"))
-            for other in rows):
-        # One first input per window, the earliest sealed: the rest wait for the session it makes.
+    if row.get("state") != "pending" or (first is not None and first["ref"] != ref) or in_flight:
+        # One first input per round, the earliest sealed: the rest wait for the session it makes.
         return {"ok": False, "reason": FIRST_INPUT_WAIT, "hold": FIRST_INPUT_WAIT, "not_started": True}
     before = control(seat, "status", courier=True)
     if not before.get("ok") or before.get("state") != "idle" or not before.get("empty"):

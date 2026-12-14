@@ -6278,6 +6278,11 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         # first input made exists. A Codex or Claude window row keeps the rule below.
         import session_shell
         result = session_shell.deliver_pending(ref, row["to"]["harness"], None) or {}
+        if result.get("reason") == session_shell.FIRST_INPUT_CLOSED:
+            # Its home round ended without it: closed (never delivered), its sender told once.
+            checkpoint(state="cancelled", delivery="failed", cleanup="complete",
+                       observation={"ref": ref, "reason": session_shell.FIRST_INPUT_CLOSED})
+            return
         if result.get("reason") == "target-process-changed" and _first_input_native_dead(row):
             # The native that held the window ended before a first input made its session: no
             # process can take this row. Its duty closes on the existing proof, a request with it
@@ -9351,9 +9356,9 @@ def _window_first_input(identity):
     """The admission proof (``peer-first-input-process-v1``) of a window-bound identity, else None.
 
     ``peer_address`` gives a window whose one seat is OpenCode's home route as
-    ``{harness, session_id: None, pane, seat: [native_pid, native_start]}``. The row sealed for
-    it carries that native's birth: only the same process may take its first input
-    (``session_shell.deliver_pending``) and bind the session it makes (receive)."""
+    ``{harness, session_id: None, pane, seat: [native_pid, native_start][, round]}``. The row sealed
+    for it carries that native's birth and home round: only the same process, in the same round, may
+    take its first input (``session_shell.deliver_pending``) and bind the session it makes (receive)."""
     seat, pane = identity.get("seat"), identity.get("pane")
     if identity.get("session_id") is not None or not isinstance(seat, list) or len(seat) != 2:
         return None
@@ -9363,6 +9368,8 @@ def _window_first_input(identity):
         return None
     proof = {"schema": "peer-first-input-process-v1", "harness": identity.get("harness"),
              "pid": seat[0], "start": str(seat[1] or ""), "pid_namespace": namespace, "pane_id": pane}
+    if type(identity.get("round")) is int:
+        proof["home_round"] = identity["round"]  # the home round it was sealed in: its only first input
     return proof if peer_message._valid_first_input_process(proof) else None
 
 

@@ -235,9 +235,9 @@ def unbound(record):
 def close_unreceived(request_id, reason=WINDOW_ENDED):
     """End a window request no session received once its window can no longer take it.
 
-    Its native ended before a first input made a session: the request is cancelled with
-    ``reason`` and its requester told, as an expiry is. A request already received, or closed,
-    is left as it is."""
+    Its native ended, or its home round ended without it (a person opened a session there
+    first): the request is cancelled with ``reason`` and its requester told once. A request
+    already received, or closed, is left as it is."""
     try:
         with request_lock(request_id):
             fresh = _settled_for_update(request_id)
@@ -247,7 +247,7 @@ def close_unreceived(request_id, reason=WINDOW_ENDED):
             _store(fresh)
     except (OSError, ValueError):
         return None
-    _age_notice(fresh, reason)
+    _age_notice(fresh, reason, word="닫힘")
     return fresh
 
 
@@ -604,6 +604,10 @@ def _settle_locked(record, *, known=None, transfer_ref=None, now=None):
         changed = True
     if unbound(record) and (receiver := _first_receiver(record)):
         record["recipient"] = _identity(receiver)
+        # A reminder claimed while no session had it reminded no one: the clock starts again at
+        # this receipt (the stored record's `updated`), so its session gets the ordinary three days
+        # and one reminder before it expires.
+        record.pop("reask", None)
         _event(record, "received-by", session_id=receiver["session_id"])
         changed = True
         # The index is never taken before a request lock, so it may be taken under one.
@@ -1303,14 +1307,19 @@ def _notice_sender(record):
     return recipient
 
 
-def _age_notice(record, reason):
+def send_notice(body, sender, recipient, refs=()):
+    """One plain notice through the existing courier (its own message duty); its ref or ""."""
+    return _age_send(body, sender, recipient, refs)
+
+
+def _age_notice(record, reason, *, word="만료"):
     request_id = record["id"]
     sender = current_requester(record)
     from peer_request_cmd import _recipient_ended
     if _recipient_ended(sender):
         set_cancel_notice(request_id, "", skipped="no-receiver")
         return
-    body = "요청 %s 만료: %s (%s)" % (request_id, clean(record.get("title"), _TITLE_LIMIT), reason)
+    body = "요청 %s %s: %s (%s)" % (request_id, word, clean(record.get("title"), _TITLE_LIMIT), reason)
     try:
         ref = _age_send(body, _notice_sender(record), sender)
     except (OSError, ValueError):

@@ -1835,7 +1835,7 @@ def reserve_pending_first_input(ref, recipient, process_proof, *, claimant=None)
                 dead = False
             if not dead:
                 return None
-        if (not row or row.get("state") != "pending"
+        if (not row or row.get("state") != "pending" or row.get("first_input_closed")
                 or not _valid_pane_bound_endpoint(original)
                 or original.get("harness") != recipient["harness"]
                 or original.get("pane_id") != recipient["pane_id"]
@@ -1891,38 +1891,68 @@ def window_first_input_rows(proof):
     return rows
 
 
-def _window_session_made_at(rows, target):
-    """When the first input that made ``target`` was received there, else None.
+def window_home_round(row):
+    """The home round a window row was sealed in (its host's ``round``), else None."""
+    proof = (row or {}).get("first_input_process") or {}
+    return proof.get("home_round") if type(proof.get("home_round")) is int else None
+
+
+def same_home_round(row, home_round):
+    """Whether ``row`` belongs to ``home_round``; an unknown round on either side is not a different one."""
+    mine = window_home_round(row)
+    return mine is None or home_round is None or mine == home_round
+
+
+def _window_session_maker(rows, target):
+    """The row whose first input made ``target`` (received there first), else None.
 
     Nothing is received in a session before the input that made it, so the earliest receipt
     there among the window's rows is that first input's."""
-    times = [row["received_at"] for row in rows
-             if row.get("state") == "received" and type(row.get("received_at")) in (int, float)
-             and _same_transfer_session(pending_delivery_recipient(row), target)]
-    return min(times) if times else None
+    made = [row for row in rows
+            if row.get("state") == "received" and type(row.get("received_at")) in (int, float)
+            and _same_transfer_session(pending_delivery_recipient(row), target)]
+    return min(made, key=lambda row: row["received_at"]) if made else None
 
 
 def bind_window_rows(proof, recipient, rows=None):
     """Bind a window's waiting first-input rows to the session its first input made.
 
     ``recipient`` is ``{harness, session_id}``: the session the same native process (``proof``'s)
-    holds now. It is the session the first input made only for the rows sealed before that first
-    input was received there (the native's own receipt bound it): those not yet sent are bound to
-    it and leave as that session's rows do. A row sealed after it waited for a later home route of
-    the same native (after ``/new``) and belongs to the first input of that round, so a session the
-    person picks again (``/sessions``) never takes it. A row the host already submitted is bound
+    holds now. It is the session the first input made only for the rows of that input's home round
+    sealed before it was received there (the native's own receipt bound it): those not yet sent are
+    bound to it and leave as that session's rows do. Any other row of the window is left to close
+    (``close_window_row``): its round ended without it. A row the host already submitted is bound
     only by that receipt, never here: it is never sent again. Returns the refs bound now."""
     rows = window_first_input_rows(proof) if rows is None else rows
     target = {"harness": recipient["harness"], "session_id": recipient["session_id"],
               "pane_id": proof["pane_id"]}
-    made_at = _window_session_made_at(rows, target)
-    if made_at is None:
+    maker = _window_session_maker(rows, target)
+    if maker is None:
         return []
     return [row["ref"] for row in rows
-            if row.get("state") == "pending" and not row.get("rpc_claim")
-            and pending_delivery_recipient(row) is None
-            and type(row.get("created")) in (int, float) and row["created"] <= made_at
+            if row.get("state") == "pending" and not row.get("rpc_claim") and not row.get("first_input_closed")
+            and pending_delivery_recipient(row) is None and same_home_round(row, window_home_round(maker))
+            and type(row.get("created")) in (int, float) and row["created"] <= maker["received_at"]
             and bind_pending_recipient(row["ref"], target, process_proof=proof)]
+
+
+def close_window_row(ref, reason, session_id=None):
+    """Close a window row whose home round ended without it: it is never delivered.
+
+    The person opened a session in the window first (typed, or picked one), or the window moved on
+    to a later home round. Only the caller that closes it gets the row back (it tells the sender
+    once); the row's own delay notice is not sent after it."""
+    now = time.time()
+    with pending_lock(ref):
+        row = _read_pending(ref)
+        if (not row or row.get("state") != "pending" or row.get("rpc_claim") or row.get("first_input_closed")
+                or pending_first_input_process(row) is None or pending_delivery_recipient(row) is not None):
+            return None
+        closed = dict(row, first_input_closed={"reason": reason, "session_id": session_id, "at": now})
+        if not closed.get("sender_notice_at"):
+            closed.update(sender_notice_at=now, sender_notice_receipt="first-input-closed")
+        _save_pending(closed)
+        return closed
 
 
 def _rpc_claim_recipient(recipient):

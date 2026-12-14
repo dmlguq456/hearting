@@ -63,6 +63,12 @@ class _Home(unittest.TestCase):
         self.ops, self.payloads = [], []
         self.window = {"state": "idle", "empty": True}
         mock.patch.object(session_shell, "control", side_effect=self.control).start()
+        # Notices are sealed and their duties written; no detached runner starts, and the
+        # requester is a live session.
+        import peer_obligations
+        import peer_request_cmd
+        mock.patch.object(peer_obligations, "ensure_normal_runner", return_value=False).start()
+        mock.patch.object(peer_request_cmd, "_recipient_ended", return_value=False).start()
         self.publish("opencode", sid="-")
 
     def control(self, binding, op, **fields):
@@ -115,6 +121,10 @@ class _Home(unittest.TestCase):
         with mock.patch.object(pm, "_first_input_process_is_current",
                                side_effect=lambda proof, sid: proof["pid"] == self.native["pid"] and sid == session):
             return pm.receive_peer_message(text, {"harness": "opencode", "session_id": session})
+
+    def notices(self):
+        """Rows sealed to the requester (``_current_session_identity`` of the fixture: codex/sender)."""
+        return [row for row in self.rows() if (row.get("to") or {}).get("session_id") == "sender"]
 
     def start_entry(self, **changes):
         return {"source": "start", "harness": "opencode", "name": "fresh", "pane": self.pane,
@@ -243,7 +253,7 @@ class FirstInputDeliveryTest(_Home):
         self.assertFalse([op for op in self.ops if op[0] in ("status", "inject")])
         self.assertEqual(pm._read_pending(ref)["state"], "pending")
 
-    def test_a_session_the_first_input_did_not_make_is_not_taken(self):
+    def test_a_session_the_first_input_did_not_make_closes_the_row(self):
         self.window["empty"] = False
         _code, line = self.prompt("first look")
         ref = REF.search(line)[1]
@@ -251,10 +261,13 @@ class FirstInputDeliveryTest(_Home):
         self.made()
         self.window["empty"] = True
         result = session_shell.deliver_pending(ref, "opencode", None)
-        self.assertEqual(result["reason"], session_shell.FIRST_INPUT_WAIT)
+        self.assertEqual(result["reason"], session_shell.FIRST_INPUT_CLOSED)
         self.assertFalse(self.injects())
         row = pm._read_pending(ref)
         self.assertEqual((row["state"], row.get("bound_to")), ("pending", None))
+        self.assertEqual(row["first_input_closed"]["session_id"], MADE)
+        (notice,) = self.notices()
+        self.assertIn("opencode:" + MADE, notice["text"])
 
     def test_one_first_input_per_window(self):
         self.prompt("first look")
@@ -366,6 +379,7 @@ class SecondHomeRoundTest(_Home):
         self.publish("opencode", sid="-")  # the person's `/new`: home again, the same native
 
     def test_a_session_picked_again_never_takes_the_later_rounds_row(self):
+        import peer_request as pr
         self.first_round()
         self.window["empty"] = False  # held (a draft, or the keys that typed `/new`)
         code, line = self.request("round two")
@@ -374,8 +388,9 @@ class SecondHomeRoundTest(_Home):
         self.made()  # the person picks the first round's session again (`/sessions`)
         self.window["empty"] = True
         result = session_shell.deliver_pending(row["ref"], "opencode", None)
-        self.assertEqual(result["reason"], session_shell.FIRST_INPUT_WAIT)
+        self.assertEqual(result["reason"], session_shell.FIRST_INPUT_CLOSED)
         self.assertIsNone(pm._read_pending(row["ref"]).get("bound_to"))
+        self.assertEqual(pr.load(REQUEST.match(line)[1])["state"], "cancelled")
         self.assertNotIn(row["ref"], [item["ref"] for item in
                                       pm.pending_messages({"harness": "opencode", "session_id": MADE})])
         self.assertEqual(len(self.injects()), 1)
@@ -392,13 +407,6 @@ class SecondHomeRoundTest(_Home):
 
 class UnreceivedWindowRequestTest(_Home):
     """A window request no session received does not stay open: its clock or its window's end closes it."""
-
-    def setUp(self):
-        super().setUp()
-        import peer_obligations
-        import peer_request_cmd
-        mock.patch.object(peer_obligations, "ensure_normal_runner", return_value=False).start()
-        mock.patch.object(peer_request_cmd, "_recipient_ended", return_value=False).start()
 
     def held_request(self):
         import peer_request as pr
@@ -503,6 +511,124 @@ class FirstInputGuardsTest(_Home):
         with mock.patch.object(pm, "_steward_marker", return_value={"targets": {"fresh": entry}}):
             self.assertIsNone(peer_request_cmd._started_pane(
                 peer, {"harness": "codex", "session_id": "sender"}, "fresh"))
+
+
+class HomeRoundTest(_Home):
+    """A window row is the first input only of the home round it was sealed in; else it is closed."""
+
+    def setUp(self):
+        super().setUp()
+        self.publish("opencode", sid="-", round=0)  # the host names the home round it is in
+
+    def new_round(self, number):
+        self.publish("opencode", sid="-", round=number)  # `/new`: home again, the next round
+
+    def test_a_row_held_while_the_person_opened_a_session_is_closed_and_never_enters_a_later_round(self):
+        import peer_request as pr
+        self.window["empty"] = False  # held
+        _code, prompted = self.prompt("supervisor prompt")
+        _code, requested = self.request("supervisor request")
+        prompt_ref, request_id = REF.search(prompted)[1], REQUEST.match(requested)[1]
+        self.publish("opencode", sid=MADE)  # the person's own first prompt made a session
+        self.window["empty"] = True
+        for ref in [prompt_ref] + [row["ref"] for row in self.rows() if row.get("request")]:
+            self.assertEqual(session_shell.deliver_pending(ref, "opencode", None).get("reason"),
+                             session_shell.FIRST_INPUT_CLOSED)
+        record = pr.load(request_id)
+        self.assertEqual(record["state"], "cancelled")
+        self.assertIn("opencode:" + MADE, record["cancel"]["reason"])
+        notices = self.notices()
+        self.assertEqual(len(notices), 2)  # the prompt's notice and the request's, once each
+        self.new_round(2)
+        pr.maintain(now=pr.time.time() + 30 * 86400)
+        for ref in [prompt_ref] + [row["ref"] for row in self.rows() if row.get("request")]:
+            self.assertEqual(session_shell.deliver_pending(ref, "opencode", None).get("reason"),
+                             session_shell.FIRST_INPUT_CLOSED)
+        self.assertFalse(self.injects())
+        self.assertEqual(len(self.notices()), 2)
+
+    def test_a_round_that_ended_unseen_still_closes_the_row(self):
+        # The person typed a prompt and went `/new` again before any pass saw the session: the seat
+        # is home, in a later round.
+        self.window["empty"] = False
+        _code, line = self.prompt("supervisor prompt")
+        ref = REF.search(line)[1]
+        self.new_round(2)
+        self.window["empty"] = True
+        self.assertEqual(session_shell.deliver_pending(ref, "opencode", None).get("reason"),
+                         session_shell.FIRST_INPUT_CLOSED)
+        self.assertFalse(self.injects())
+        (notice,) = self.notices()
+        self.assertIn("다음 홈 회차", notice["text"])
+
+    def test_a_row_sealed_between_the_receipt_and_the_seats_session_is_closed(self):
+        self.prompt("first look")
+        self.assertEqual(self.receive(self.payloads[0]["text"]), 0)  # received; the seat is still '-'
+        self.window["empty"] = False  # the window is busy with that first input
+        _code, line = self.prompt("second")
+        ref = REF.search(line)[1]
+        self.made()
+        self.window["empty"] = True
+        self.assertEqual(session_shell.deliver_pending(ref, "opencode", None).get("reason"),
+                         session_shell.FIRST_INPUT_CLOSED)
+        self.assertIsNone(pm._read_pending(ref).get("bound_to"))
+        self.assertEqual(len(self.injects()), 1)
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_the_runner_closes_the_rows_duty(self):
+        self.window["empty"] = False
+        _code, line = self.prompt("supervisor prompt")
+        ref = REF.search(line)[1]
+        row = pm._read_pending(ref)
+        SCHEDULE(row, self.pane, pane=self.pane)
+        store = peer.peer_obligations.ObligationStore()
+        duty = store.get("message-" + ref)
+        self.publish("opencode", sid=MADE)
+        peer._resume_message_obligation(duty, store)
+        self.assertEqual((store.get(duty["id"])["state"], store.get(duty["id"])["observation"]["reason"]),
+                         ("cancelled", session_shell.FIRST_INPUT_CLOSED))
+        self.assertEqual(len(self.notices()), 1)
+
+
+class ReceivedAfterReminderClaimTest(_Home):
+    """A window request received after its unbound reminder was claimed gets the ordinary clock."""
+
+    def at(self, moment):
+        import peer_request as pr
+        return mock.patch.object(pr.time, "time", return_value=moment)
+
+    def test_its_session_gets_three_days_one_reminder_and_two_more(self):
+        import peer_request as pr
+        day = 86400
+        self.window["empty"] = False
+        _code, line = self.request("please look")
+        request_id = REQUEST.match(line)[1]
+        since = pr.load(request_id)["updated"]
+        with self.at(since + 3 * day + 1):
+            pr.maintain(now=since + 3 * day + 1)  # unbound: the reminder is only claimed
+        self.assertTrue(pr.load(request_id).get("reask"))
+        (row,) = [item for item in self.rows() if item.get("request")]
+        self.window["empty"] = True
+        received = since + 3.5 * day
+        with self.at(received):
+            self.assertTrue(session_shell.deliver_pending(row["ref"], "opencode", None)["ok"])
+            self.made()
+            self.assertEqual(self.receive(self.payloads[0]["text"]), 0)
+        record = pr.load(request_id)
+        self.assertEqual((record["recipient"]["session_id"], record.get("reask")), (MADE, None))
+        with self.at(since + 5 * day + 2):
+            pr.maintain(now=since + 5 * day + 2)
+        self.assertEqual(pr.load(request_id)["state"], "open")
+        reminders = lambda: [item for item in self.rows() if (item.get("to") or {}).get("session_id") == MADE  # noqa: E731
+                             and pr.ref_for(request_id, 1, "followup") in item.get("refs", [])]
+        self.assertEqual(reminders(), [])
+        with self.at(received + 3 * day + 1):
+            pr.maintain(now=received + 3 * day + 1)
+        self.assertEqual((pr.load(request_id)["state"], len(reminders())), ("open", 1))
+        with self.at(received + 5 * day + 2):
+            pr.maintain(now=received + 5 * day + 2)
+        record = pr.load(request_id)
+        self.assertEqual((record["state"], record["cancel"]["reason"]), ("cancelled", "만료: 되묻기 뒤에도 답 없음"))
 
 
 if __name__ == "__main__":

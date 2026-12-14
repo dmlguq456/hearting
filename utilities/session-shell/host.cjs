@@ -323,12 +323,15 @@ const myRelease=(()=>{try{return fs.realpathSync(__filename);}catch{return null;
 function binding() {
   // An unselected seat (OpenCode home after /new) keeps its pane as '-': no
   // session lookup can match it, so nothing is ever delivered to an old session.
+  // Its `round` (this host's selection count) tells one home round of the native from the next:
+  // a first input sealed in one round never enters another. It is no part of the seat's identity.
   return {schema:'hearting-session-shell-v1',harness,sid:sid||'-',incarnation,host_pid:host.pid,host_start:host.start,
     native_pid:native?.pid,native_start:native?.start,socket:socketPath,
-    broker_pid:Number(process.env.HEARTING_SHELL_BROKER_PID),broker_start:process.env.HEARTING_SHELL_BROKER_START};
+    broker_pid:Number(process.env.HEARTING_SHELL_BROKER_PID),broker_start:process.env.HEARTING_SHELL_BROKER_START,
+    ...(sid?{}:{round:selection})};
 }
 function identity() {
-  const b = binding(); delete b.schema; delete b.socket; return b;
+  const b = binding(); delete b.schema; delete b.socket; delete b.round; return b;
 }
 const publishDisplay=nativeDisplay.publisher(dir,identity);
 function publishNativeDisplay() {
