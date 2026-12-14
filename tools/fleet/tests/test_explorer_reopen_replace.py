@@ -31,22 +31,31 @@ class ReopenSelectionTest(unittest.TestCase):
         return base
 
     def test_only_idle_old_windows_without_a_steward_are_targets(self):
+        identity = {"incarnation": "a" * 32, "host_pid": 111, "host_start": "h1",
+                    "native_pid": 222, "native_start": "n1"}
         sessions = [
-            self.session(),
-            self.session(tag="bb", state="working"),
-            self.session(tag="cc", ask={"id": "q1"}),
-            self.session(tag="dd", steward=True),
-            self.session(tag="ee", pane=None),
+            self.session(shell_identity=dict(identity), succession=True),
+            self.session(tag="bb", state="working", shell_identity=dict(identity), succession=True),
+            self.session(tag="cc", ask={"id": "q1"}, shell_identity=dict(identity), succession=True),
+            self.session(tag="dd", steward=True, shell_identity=dict(identity), succession=True),
+            self.session(tag="ee", pane=None, shell_identity=dict(identity), succession=True),
             self.session(tag="ff", old_shell=False),
-            self.session(tag="gg", succession=True),
+            self.session(tag="gg", shell_identity=dict(identity), succession=False),
+            self.session(tag="hh", shell_identity=dict(identity), succession=None),
+            self.session(tag="ii", shell_identity={"incarnation": "x"}),
         ]
         targets, excluded = reopen_selection(sessions)
-        self.assertEqual([t["tag"] for t in targets], ["aa", "gg"])
-        self.assertEqual(targets[0]["path"], "exit-resume")
-        self.assertEqual(targets[1]["path"], "succession")
-        reasons = {e["tag"]: e["reason"] for e in excluded}
-        self.assertEqual(reasons, {"bb": "작업 중", "cc": "답 대기 중",
-                                    "dd": "감독 중", "ee": "창 없음"})
+        self.assertEqual([t["tag"] for t in targets], ["aa"])
+        reasons = {e["tag"]: e["reason_key"] for e in excluded}
+        self.assertEqual(reasons, {
+            "bb": "fleet.reopen.reason_working",
+            "cc": "fleet.reopen.reason_answer",
+            "dd": "fleet.reopen.reason_steward",
+            "ee": "fleet.reopen.reason_no_window",
+            "gg": "fleet.reopen.reason_succession",
+            "hh": "fleet.reopen.reason_succession",
+            "ii": "fleet.reopen.reason_identity",
+        })
 
 
 class ReopenWindowsTest(unittest.TestCase):
@@ -65,8 +74,7 @@ class ReopenWindowsTest(unittest.TestCase):
                 return Done(0, "replaced=true state=replaced reason=succession path=succession")
             if "w1:p2" in argv:
                 return Done(0, "replaced=false state=excluded reason=target-changed path=-")
-            return Done(1, "replaced=false state=failed reason=start-failed path=exit-resume "
-                           "resume_command='claude --resume sid-3'")
+            return Done(1, "replaced=false state=failed reason=replace-timeout path=succession")
 
         identity = {"incarnation": "a" * 32, "host_pid": 111, "host_start": "h1",
                     "native_pid": 222, "native_start": "n1"}
@@ -82,10 +90,12 @@ class ReopenWindowsTest(unittest.TestCase):
         self.assertEqual([t["tag"] for t in result["replaced"]], ["aa"])
         self.assertEqual([t["tag"] for t in result["excluded"]], ["bb"])
         self.assertEqual([t["tag"] for t in result["failed"]], ["cc"])
-        self.assertIn("claude --resume sid-3", result["failed"][0]["resume_command"])
         self.assertEqual(calls[0][2], "replace")
         self.assertIn("--incarnation", calls[0])
         self.assertIn("a" * 32, calls[0])
+        self.assertEqual([e["state"] for e in result["results"]],
+                         ["replaced", "excluded", "failed"])
+        self.assertIn("1 replaced", result["message"])
 
 
 class ReopenConfirmTest(unittest.TestCase):
@@ -104,7 +114,8 @@ class ReopenConfirmTest(unittest.TestCase):
 
     def test_r_opens_enter_applies_targets_only_escape_cancels(self):
         state = self.open_state()
-        state, effects = reduce(state, {"type": "key", "key": "enter", "screen_rows": 45})
+        state, effects = reduce(state, {"type": "key", "key": "enter",
+                                        "screen_rows": 45, "screen_cols": 100})
         self.assertIsNone(state.reopen_overlay)
         self.assertEqual(effects[0][0], "reopen.apply")
         self.assertEqual([t["tag"] for t in effects[0][1]], ["aa"])
@@ -113,26 +124,34 @@ class ReopenConfirmTest(unittest.TestCase):
         self.assertIsNone(state.reopen_overlay)
         self.assertEqual(effects, ())
 
-    def test_enter_is_refused_when_the_popup_cannot_be_drawn(self):
+    def test_enter_is_refused_until_every_line_fits(self):
         state = self.open_state()
-        same, effects = reduce(state, {"type": "key", "key": "enter", "screen_rows": 5})
+        same, effects = reduce(state, {"type": "key", "key": "enter",
+                                       "screen_rows": 5, "screen_cols": 100})
         self.assertIsNotNone(same.reopen_overlay)
         self.assertEqual(effects, ())
+        self.assertIn("Enlarge", same.status)
 
-    def test_popup_lists_targets_excluded_and_the_exit_resume_risk(self):
+    def test_results_overlay_closes_on_enter(self):
+        state, _ = reduce(NavState(view="OVERVIEW", title="OVERVIEW", reopen_overlay={
+            "results": ({"tag": "aa", "title": "Work", "state": "replaced", "reason": ""},)}),
+            {"type": "key", "key": "enter", "screen_rows": 45, "screen_cols": 100})
+        self.assertIsNone(state.reopen_overlay)
+
+    def test_popup_lists_targets_and_excluded(self):
         overlay = {"targets": ({"tag": "aa", "harness": "claude", "repo": "web-api/",
-                                 "title": "Rate limit", "path": "exit-resume"},),
+                                 "title": "Rate limit", "sid": "sid-1", "pane": "w1:p1",
+                                 "cwd": "/repo", "shell_identity": {}},),
                    "excluded": ({"tag": "bb", "harness": "codex", "repo": "web-api/",
-                                  "title": "Pagination", "reason": "답 대기 중"},),
+                                  "title": "Pagination", "reason_key": "fleet.reopen.reason_answer"},),
                    "offset": 0}
         text = "\n".join(draw(_vm(), NavState(view="OVERVIEW", title="OVERVIEW",
                                              reopen_overlay=overlay), 100, 45, beat=1).text_rows())
-        self.assertIn("옛 판 창 다시 열기", text)
+        self.assertIn("Reopen old-release windows", text)
         self.assertIn("Rate limit", text)
-        self.assertIn("카드 저장됨", text)
-        self.assertIn("답 대기 중", text)
-        self.assertIn("셸 프롬프트에 남고 복구 명령", text)
-        self.assertIn("Enter 다시 열기 · Esc 취소", text)
+        self.assertIn("answer waiting", text)
+        self.assertIn("Enter replace", text)
+        self.assertNotIn("카드 저장됨", text)
 
 
 class ReopenKeyPathTest(unittest.TestCase):

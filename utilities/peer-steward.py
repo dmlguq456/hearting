@@ -3594,38 +3594,24 @@ def cmd_retire(args):
     return finish("agent-still-running", pending=True)
 
 
-def _replace_resume_args(harness, sid):
-    if harness == "claude":
-        return ["--resume", sid]
-    if harness == "codex":
-        return ["resume", sid]
-    return ["--session", sid]
-
-
-def _replace_resume_command(harness, sid):
-    import shlex
-    return shlex.join([harness] + _replace_resume_args(harness, sid))
-
-
 def replace_window(pane, *, expected_sid=None, expected_harness=None,
                    expected_incarnation=None, expected_host_pid=None, expected_host_start=None,
-                   expected_native_pid=None, expected_native_start=None, cwd=None):
-    """Replace one idle old-release window in place, synchronously, with no duty.
+                   expected_native_pid=None, expected_native_start=None,
+                   expected_broker_pid=None, expected_broker_start=None, cwd=None):
+    """Replace one idle old-release window in place by waking its host succession.
 
-    Succession-capable hosts are asked to hand over (the existing owner-mediated
-    swap: the native and pane never move, and a failed attempt resumes the old
-    host). Other hosts exit normally to the pane shell and resume in the same
-    pane without closing it. Every step re-verifies the exact binding/readiness
-    first; a mismatch or refusal before any key is sent leaves the window
-    untouched, and no retire duty is ever created, so nothing closes later on
-    its own. Returns {"state": replaced|excluded|failed, "reason", "path",
-    "resume_command"}.
+    Synchronous and duty-free: the existing owner-mediated display swap leaves
+    the native, its PTY and the pane untouched, and a failed attempt resumes
+    the old host. Only a succession-capable host whose exact binding and
+    readiness still match the caller's identity is asked; anything unknown or
+    changed is excluded without sending anything. Success requires a new
+    incarnation with the same native pid/start proven on the current release.
+    Returns {"state": replaced|excluded|failed, "reason", "path"}.
     """
     import session_shell
 
-    def done(state, reason, path="", resume_command=None):
-        return {"state": state, "reason": reason, "path": path,
-                "resume_command": resume_command}
+    def done(state, reason, path="succession"):
+        return {"state": state, "reason": reason, "path": path}
 
     state, ident, _rc, reason = _retire_target(pane)
     harness = ident.get("harness") if isinstance(ident, dict) else None
@@ -3639,9 +3625,13 @@ def replace_window(pane, *, expected_sid=None, expected_harness=None,
     if expected_sid and sid != expected_sid:
         return done("excluded", "target-changed")
     try:
-        marker = _read_json(peer_message.steward_marker_path(harness, sid)) or {}
-        if peer_message.is_steward_marker(marker):
-            return done("excluded", "steward-session")
+        marker_path = Path(peer_message.steward_marker_path(harness, sid))
+        if marker_path.exists():
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            if not isinstance(marker, dict):
+                return done("excluded", "steward-unverified")
+            if peer_message.is_steward_marker(marker):
+                return done("excluded", "steward-session")
     except Exception:
         return done("excluded", "steward-unverified")
     binding, attach_reason = session_shell.exact_binding(harness, sid)
@@ -3650,8 +3640,12 @@ def replace_window(pane, *, expected_sid=None, expected_harness=None,
     for field, expected in (("incarnation", expected_incarnation),
                             ("host_pid", expected_host_pid), ("host_start", expected_host_start),
                             ("native_pid", expected_native_pid),
-                            ("native_start", expected_native_start)):
+                            ("native_start", expected_native_start),
+                            ("broker_pid", expected_broker_pid),
+                            ("broker_start", expected_broker_start)):
         if expected is not None and binding.get(field) != expected:
+            return done("excluded", "target-changed")
+        if expected is None and binding.get(field) is not None and field.startswith("broker"):
             return done("excluded", "target-changed")
     booked = _retire_foreground(pane, harness)
     if booked is None:
@@ -3672,101 +3666,40 @@ def replace_window(pane, *, expected_sid=None, expected_harness=None,
         return done("excluded", "already-current")
     if behind is None:
         return done("excluded", "release-unverified")
-    old_incarnation = binding.get("incarnation")
-    if session_shell.succession_capable(binding):
-        answer = session_shell.control(binding, "replace")
-        if isinstance(answer, dict) and answer.get("ok") is True:
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                current, _why = session_shell.exact_binding(harness, sid)
-                if (current is not None and current.get("incarnation") != old_incarnation
-                        and session_shell.release_behind(current) is not True):
-                    return done("replaced", "succession", path="succession")
-                time.sleep(0.25)
-            current, _why = session_shell.exact_binding(harness, sid)
-            if current is not None and current.get("incarnation") != old_incarnation:
-                return done("replaced", "succession", path="succession")
-            return done("failed", "replace-timeout", path="succession")
-        if not (isinstance(answer, dict)
-                and (answer.get("reason") == "unsupported-operation"
-                     or (answer.get("reason") == "control-unavailable"
-                         and answer.get("not_started") is True))):
-            word = (answer.get("refused") if isinstance(answer, dict) else None) \
-                or (answer.get("reason") if isinstance(answer, dict) else None) or "replace-refused"
-            return done("excluded", word, path="succession")
-        # The host predates the replace op: fall through to the exit-and-resume path.
-    # Exit-and-resume: the native leaves normally, the pane stays open, and the
-    # same session resumes in it. No duty is created at any point.
-    identity = booked
-    seat = _retire_seat(identity)
-    seen = {}
-    lines = _read_screen(pane, seat=seat, seen=seen)
-    screen_reason = ((_native_trust_reason(harness, lines) or _screen_ready(harness, lines))
-                     if lines else (_shell_screen_reason(pane, seat=seat) or "screen-unavailable"))
-    if screen_reason:
-        return done("excluded", screen_reason, path="exit-resume")
-    refusal = _tmux_input_refusal(pane)
-    if refusal:
-        return done("excluded", refusal + "-wait", path="exit-resume")
-    checked = readiness()
-    if checked.state != "ready":
-        return done("excluded", checked.reason or "not-ready", path="exit-resume")
-    if _retire_foreground(pane, harness) != identity:
-        return done("excluded", "foreground-changed", path="exit-resume")
-    import uuid as _uuid
-    sent = 0
-    for index, (operation, value) in enumerate(_RETIRE_ACTIONS[harness]):
-        if index == 0 and seat is not None:
-            arrived = _retire_input_arrived(pane, harness, ident, identity, identity,
-                                            seen.get("epoch"))
-            if arrived:
-                return done("excluded", arrived, path="exit-resume")
-            via, stop = _retire_first_key_via_host(
-                seat, f"replace-{_uuid.uuid4().hex}", operation, value, seen.get("epoch"))
-            if via == "sent":
-                sent = 1
-                continue
-            if via == "stop":
-                return done("excluded", stop, path="exit-resume")
-        if not _pane_send(pane, operation, value):
-            if index == 0:
-                return done("excluded", "exit-send-refused", path="exit-resume")
-            return done("failed", "exit-send-unknown", path="exit-resume",
-                        resume_command=_replace_resume_command(harness, sid))
-        sent = index + 1
-    wait_seconds = _OPENCODE_RETIRE_SECONDS if harness == "opencode" else _RETIRE_SECONDS
-    if identity.get("attachment"):
-        wait_seconds += _SHELL_RETIRE_GRACE_SECONDS
-    deadline = time.monotonic() + wait_seconds
-    returned = None
-    while time.monotonic() < deadline:
-        info = _retire_pane_info(pane, timeout=max(0.1, min(2.0, deadline - time.monotonic())))
-        if info is not None and _retire_shell_returned(info, identity):
-            returned = info
-            break
-        time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
-    if returned is None:
-        return done("failed", "shell-return-unverified", path="exit-resume")
-    import io as _io
-    start_args = SimpleNamespace(
-        name=ident.get("name") or sid, kind=harness, pane=pane, beside=None,
-        cwd=cwd, permission_mode=None, agent_args=_replace_resume_args(harness, sid))
-    buffer = _io.StringIO()
-    with contextlib.redirect_stdout(buffer):
-        rc = cmd_start(start_args, retain_failure=False)
-    out = buffer.getvalue()
-    if rc != 0 or "started=false" in out:
-        return done("failed", "start-failed", path="exit-resume",
-                    resume_command=_replace_resume_command(harness, sid))
-    deadline = time.monotonic() + 10
+    if session_shell.succession_capable(binding) is not True:
+        return done("excluded", "succession-unavailable")
+    answer = session_shell.control(binding, "replace")
+    if not isinstance(answer, dict) or answer.get("ok") is not True:
+        if isinstance(answer, dict) and answer.get("reason") == "unsupported-operation":
+            return done("excluded", "succession-unavailable")
+        word = (answer.get("refused") if isinstance(answer, dict) else None) \
+            or (answer.get("reason") if isinstance(answer, dict) else None) or "replace-refused"
+        return done("excluded", word)
+
+    def settled(current):
+        return (current is not None and current.get("incarnation") != binding.get("incarnation")
+                and current.get("native_pid") == binding.get("native_pid")
+                and current.get("native_start") == binding.get("native_start")
+                and session_shell.release_behind(current) is False)
+
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         current, _why = session_shell.exact_binding(harness, sid)
-        if (current is not None and current.get("incarnation") != old_incarnation
-                and session_shell.release_behind(current) is not True):
-            return done("replaced", "exit-resume", path="exit-resume")
+        if current is not None and current.get("incarnation") != binding.get("incarnation"):
+            if (current.get("native_pid") != binding.get("native_pid")
+                    or current.get("native_start") != binding.get("native_start")):
+                return done("failed", "native-changed")
+            if settled(current):
+                return done("replaced", "succession")
         time.sleep(0.25)
-    return done("failed", "start-unverified", path="exit-resume",
-                resume_command=_replace_resume_command(harness, sid))
+    current, _why = session_shell.exact_binding(harness, sid)
+    if settled(current):
+        return done("replaced", "succession")
+    if (current is not None and current.get("incarnation") != binding.get("incarnation")
+            and (current.get("native_pid") != binding.get("native_pid")
+                 or current.get("native_start") != binding.get("native_start"))):
+        return done("failed", "native-changed")
+    return done("failed", "replace-timeout")
 
 
 def cmd_replace(args):
@@ -3777,13 +3710,11 @@ def cmd_replace(args):
         expected_host_pid=getattr(args, "host_pid", None), expected_host_start=getattr(args, "host_start", None),
         expected_native_pid=getattr(args, "native_pid", None),
         expected_native_start=getattr(args, "native_start", None),
+        expected_broker_pid=getattr(args, "broker_pid", None),
+        expected_broker_start=getattr(args, "broker_start", None),
         cwd=getattr(args, "cwd", None))
-    line = (f"replaced={'true' if result['state'] == 'replaced' else 'false'} "
-            f"state={result['state']} reason={result['reason']} path={result['path'] or '-'}")
-    if result.get("resume_command"):
-        import shlex
-        line += f" resume_command={shlex.quote(result['resume_command'])}"
-    print(line)
+    print(f"replaced={'true' if result['state'] == 'replaced' else 'false'} "
+          f"state={result['state']} reason={result['reason']} path={result['path'] or '-'}")
     return 0 if result["state"] in ("replaced", "excluded") else 1
 
 
@@ -10834,6 +10765,8 @@ def build_parser():
     p_replace.add_argument("--host-start", default=None)
     p_replace.add_argument("--native-pid", type=int, default=None)
     p_replace.add_argument("--native-start", default=None)
+    p_replace.add_argument("--broker-pid", type=int, default=None)
+    p_replace.add_argument("--broker-start", default=None)
     p_replace.add_argument("--cwd", default=None)
     p_replace.set_defaults(func=cmd_replace)
 

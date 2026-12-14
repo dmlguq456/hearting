@@ -1161,21 +1161,30 @@ def _reduce(state, event, frame=None):
     if state.reopen_overlay is not None:
         if kind != "key":
             return state, ()
+        overlay = state.reopen_overlay
+        if overlay.get("results") is not None:
+            if key in ("escape", "esc", "enter", "\n"):
+                return replace(state, reopen_overlay=None), ()
+            return state, ()
         if key in ("escape", "esc"):
             return replace(state, reopen_overlay=None), ()
         if key in ("enter", "\n"):
-            # The popup is only drawn on screens that can hold it; confirming
-            # from a frame that never showed the list would act unseen.
-            if int(event.get("screen_rows") or 0) < 6:
-                return state, ()
-            targets = tuple(state.reopen_overlay.get("targets") or ())
+            # Confirm only when every popup line fits the current screen
+            # (height and width); otherwise guide instead of acting unseen.
+            from ..config import ui_text
+            from .grid import cell_width
+            from .live import reopen_popup_lines
+            rows = int(event.get("screen_rows") or 0)
+            cols = int(event.get("screen_cols") or 0)
+            lines = reopen_popup_lines(overlay)
+            width = min(72, cols - 4) if cols >= 24 else 0
+            fits = (width >= 20 and rows >= len(lines) + 6
+                    and all(sum(cell_width(c) for c in text) <= width - 5 for text, _k in lines))
+            if not fits:
+                return replace(state, status=ui_text("fleet.reopen.too_small")), ()
+            targets = tuple(overlay.get("targets") or ())
             cleared = replace(state, reopen_overlay=None)
             return cleared, ((("reopen.apply", targets),) if targets else ())
-        if key in ("up", "pageup", "down", "pagedown"):
-            overlay = dict(state.reopen_overlay)
-            step = -5 if key == "pageup" else 5 if key == "pagedown" else -1 if key == "up" else 1
-            overlay["offset"] = max(0, int(overlay.get("offset") or 0) + step)
-            return replace(state, reopen_overlay=overlay), ()
         return state, ()
     if kind in ("click", "action"):
         action = tuple(event.get("action", ()))

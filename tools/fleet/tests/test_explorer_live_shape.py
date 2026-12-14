@@ -230,9 +230,13 @@ def conform(live, samples, path, problems):
                 if live[key] is not None and not isinstance(live[key], str):
                     problems.append(f"{path}.field: expected optional string")
                 continue
-            if path == "sessions[]" and key in ("old_shell", "succession", "number_mismatch"):
+            if path == "sessions[]" and key in ("old_shell", "number_mismatch"):
                 if not isinstance(live[key], bool):
                     problems.append(f"{path}.{key}: expected boolean mark")
+                continue
+            if path == "sessions[]" and key == "succession":
+                if live[key] is not None and not isinstance(live[key], bool):
+                    problems.append(f"{path}.{key}: expected optional boolean mark")
                 continue
             if path == "sessions[]" and key in ("sid", "cwd"):
                 if live[key] is not None and not isinstance(live[key], str):

@@ -472,7 +472,7 @@ def _session_records(snapshot, now, resolver):
             # number mismatch is claimed-vs-shared or a number claimed by
             # another live session too (judged before dedup, above).
             "old_shell": bool(_get(session, "old_shell")),
-            "succession": bool(_get(session, "succession")),
+            "succession": _get(session, "succession"),
             "shell_identity": _get(session, "shell_identity"),
             "number_mismatch": bool(
                 (claimed_tag is not None and shared_tag is not None
@@ -542,10 +542,11 @@ def _flag_duplicate_tags(rows):
 def reopen_selection(sessions):
     """Split old-shell rows into replace targets and named exclusions.
 
-    A target is an idle old-shell window with no answer waiting, no form open
-    and no steward role: `replace_window` re-verifies the exact binding and
-    readiness again at execution time, so this list is only what the confirm
-    screen may offer. Every other old-shell row is named with why it stays.
+    A target is an idle old-shell window with no answer waiting, no form open,
+    no steward role, a complete shell identity, and a succession-capable host:
+    `replace_window` re-verifies the exact binding and readiness again at
+    execution time, so this list is only what the confirm screen may offer.
+    Every other old-shell row is named with why it stays (reason_key).
     """
     targets, excluded = [], []
     for session in sessions or ():
@@ -556,22 +557,79 @@ def reopen_selection(sessions):
                  "cwd": session.get("cwd"), "title": session.get("title") or "",
                  "repo": session.get("repo"),
                  "shell_identity": session.get("shell_identity")}
+        identity = entry["shell_identity"] or {}
+        complete = all(identity.get(key) is not None for key in
+                       ("incarnation", "host_pid", "host_start", "native_pid", "native_start")) \
+            and (("broker_pid" in identity) == ("broker_start" in identity))
         if session.get("steward"):
-            excluded.append({**entry, "reason": "감독 중"})
+            excluded.append({**entry, "reason_key": "fleet.reopen.reason_steward"})
         elif session.get("ask"):
-            excluded.append({**entry, "reason": "답 대기 중"})
+            excluded.append({**entry, "reason_key": "fleet.reopen.reason_answer"})
         elif session.get("state") == "working":
-            excluded.append({**entry, "reason": "작업 중"})
+            excluded.append({**entry, "reason_key": "fleet.reopen.reason_working"})
         elif session.get("state") == "blocked":
-            excluded.append({**entry, "reason": "폼 열림"})
+            excluded.append({**entry, "reason_key": "fleet.reopen.reason_form"})
         elif session.get("state") != "idle":
-            excluded.append({**entry, "reason": str(session.get("state") or "상태 불명")})
+            excluded.append({**entry, "reason_key": "fleet.reopen.reason_state",
+                             "reason": str(session.get("state") or "")})
         elif not entry["pane"] or not entry["sid"]:
-            excluded.append({**entry, "reason": "창 없음"})
+            excluded.append({**entry, "reason_key": "fleet.reopen.reason_no_window"})
+        elif not entry["cwd"]:
+            excluded.append({**entry, "reason_key": "fleet.reopen.reason_no_cwd"})
+        elif not complete:
+            excluded.append({**entry, "reason_key": "fleet.reopen.reason_identity"})
+        elif session.get("succession") is not True:
+            excluded.append({**entry, "reason_key": "fleet.reopen.reason_succession"})
         else:
-            targets.append({**entry,
-                            "path": "succession" if session.get("succession") else "exit-resume"})
+            targets.append(entry)
     return targets, excluded
+
+
+def reopen_popup_lines(overlay):
+    """The confirm/results popup body lines as (text, style key) pairs.
+
+    Shared by the frame drawing and the reducer's fit gate, so what Enter
+    judges is exactly what the popup draws.
+    """
+    def entry_line(item, tail):
+        tag = str(item.get("tag") or "?")
+        middle = " ".join(part for part in
+                          (str(item.get("harness") or ""), str(item.get("repo") or ""),
+                           str(item.get("title") or "")) if part)
+        return f"[{tag}] {middle} {tail}".strip()
+
+    def reason_text(item):
+        key = item.get("reason_key")
+        if key == "fleet.reopen.reason_state":
+            return ui_text(key, state=str(item.get("reason") or ""))
+        if key:
+            return ui_text(key)
+        return str(item.get("reason") or "")
+
+    if overlay.get("results") is not None:
+        lines = []
+        for item in overlay.get("results") or ():
+            word_key = {"replaced": "fleet.reopen.result_replaced",
+                        "excluded": "fleet.reopen.result_excluded",
+                        "failed": "fleet.reopen.result_failed"}.get(item.get("state") or "")
+            word = ui_text(word_key) if word_key else str(item.get("state") or "")
+            reason = str(item.get("reason") or "")
+            style = "soft" if item.get("state") == "replaced" else "dim"
+            lines.append((entry_line(item, f"\u00b7 {word}" + (f" ({reason})" if reason else "")), style))
+        if not lines:
+            lines.append((ui_text("fleet.reopen.none"), "dim"))
+        return lines
+    targets = [e for e in (overlay.get("targets") or ()) if isinstance(e, Mapping)]
+    excluded = [e for e in (overlay.get("excluded") or ()) if isinstance(e, Mapping)]
+    lines = [(ui_text("fleet.reopen.targets_header"), "soft")]
+    lines += [(entry_line(e, "idle"), "soft") for e in targets]
+    if not targets:
+        lines.append((ui_text("fleet.reopen.none"), "dim"))
+    lines.append((ui_text("fleet.reopen.excluded_header"), "soft"))
+    lines += [(entry_line(e, reason_text(e)), "dim") for e in excluded]
+    if not excluded:
+        lines.append((ui_text("fleet.reopen.none"), "dim"))
+    return lines
 
 
 def reopen_windows(targets, runner=None):
@@ -579,9 +637,10 @@ def reopen_windows(targets, runner=None):
 
     ``runner(argv)`` runs one command and returns its CompletedProcess-like
     result (injectable for tests); by default the peer-steward CLI runs as a
-    subprocess. The selection-time binding identity rides along so the
-    executor re-verifies the exact window before acting; a mismatch is
-    reported per window, never acted on.
+    subprocess. The selection-time binding identity (broker fields included)
+    rides along so the executor re-verifies the exact window before acting;
+    a mismatch is reported per window, never acted on. Returns per-window
+    results (for the results screen) plus a one-line summary message.
     """
     import subprocess
     import sys
@@ -603,7 +662,8 @@ def reopen_windows(targets, runner=None):
             argv += ["--harness", str(target["harness"])]
         for flag, key in (("--incarnation", "incarnation"), ("--host-pid", "host_pid"),
                           ("--host-start", "host_start"), ("--native-pid", "native_pid"),
-                          ("--native-start", "native_start")):
+                          ("--native-start", "native_start"),
+                          ("--broker-pid", "broker_pid"), ("--broker-start", "broker_start")):
             if identity.get(key) is not None:
                 argv += [flag, str(identity[key])]
         if target.get("cwd"):
@@ -612,32 +672,25 @@ def reopen_windows(targets, runner=None):
             done = run(argv)
             out = (getattr(done, "stdout", "") or "") + (getattr(done, "stderr", "") or "")
         except Exception:
-            failed.append({**target, "reason": "replace-run-failed"})
+            failed.append({**target, "state": "failed", "reason": "replace-run-failed"})
             continue
         line = next((ln for ln in reversed(out.splitlines()) if ln.startswith("replaced=")), "")
-        head, sep, tail = line.partition(" resume_command=")
-        fields = dict(part.split("=", 1) for part in head.split() if "=" in part)
-        state = fields.get("state") or ""
-        entry = {**target, "reason": fields.get("reason") or ""}
-        if sep:
-            import shlex
-            try:
-                entry["resume_command"] = shlex.join(shlex.split(tail))
-            except Exception:
-                entry["resume_command"] = tail
+        fields = dict(part.split("=", 1) for part in line.split() if "=" in part)
+        state = fields.get("state") or "failed"
+        entry = {**target, "state": state, "reason": fields.get("reason") or ""}
         if state == "replaced":
             replaced.append(entry)
         elif state == "excluded":
             excluded.append(entry)
         else:
             failed.append(entry)
-    parts = [f"다시 열기 {len(replaced)}창 완료"]
-    if excluded:
-        parts.append(f"제외 {len(excluded)}창")
-    if failed:
-        parts.append(f"실패 {len(failed)}창")
+    results = ([{**e, "state": "replaced"} for e in replaced]
+               + [{**e, "state": "excluded"} for e in excluded]
+               + [{**e, "state": "failed"} for e in failed])
+    message = ui_text("fleet.reopen.summary", replaced=len(replaced),
+                      excluded=len(excluded), failed=len(failed))
     return {"replaced": replaced, "excluded": excluded, "failed": failed,
-            "message": " · ".join(parts)}
+            "results": results, "message": message}
 
 
 # -- routes -------------------------------------------------------------------------------

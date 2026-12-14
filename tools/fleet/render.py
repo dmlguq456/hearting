@@ -3329,10 +3329,12 @@ def _explorer_apply_effects(effects, vm, *, snapshot=None):
             continue
         from .explorer.live import reopen_windows
         targets = effect[1] if len(effect) > 1 else ()
-        message = reopen_windows(targets).get("message") or ""
-        if message:
-            state = _explorer_state_for(_EXPLORER_STATE, 0)
-            _EXPLORER_STATE = _replace_state(state, status=message)
+        outcome = reopen_windows(targets)
+        message = outcome.get("message") or ""
+        state = _explorer_state_for(_EXPLORER_STATE, 0)
+        _EXPLORER_STATE = _replace_state(
+            state, status=message,
+            reopen_overlay={"results": outcome.get("results") or ()})
     model_actions = tuple(effect for effect in effects
                           if effect and effect[0] in ("models.apply", "alloc.apply"))
     if _EXPLORER_REPLAY_ACTIVE:
@@ -6931,6 +6933,7 @@ def _explorer_handle(ch, mouse_event=None, size=None, snapshot=None):
         event = {"type": "key", "key": key, "order": order,
                  "question_refs": _explorer_question_refs()}
         event["screen_rows"] = int(size[0]) if size else 0
+        event["screen_cols"] = int(size[1]) if size else 0
         if key == "R" and _EXPLORER_MODEL is not None:
             from .explorer.live import reopen_selection
             _targets, _excluded = reopen_selection(getattr(_EXPLORER_MODEL, "sessions", None) or ())

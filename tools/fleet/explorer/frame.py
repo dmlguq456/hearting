@@ -317,53 +317,33 @@ def _draw_pinned(grid, page, pane_x, content_top, body_end, shift, effective, pa
 
 
 def _draw_reopen_popup(grid, overlay):
-    """The R confirmation: targets to replace, excluded rows named with why.
-
-    The list scrolls (offset in the overlay); on a screen too small to draw
-    the box at all nothing is painted, and the reducer refuses Enter there.
-    """
+    """The R confirmation (or its results): every line drawn, or Enter refused."""
+    from .live import reopen_popup_lines
     from .pages import _outline
+    from ..config import ui_text
 
     if grid.rows < 6 or grid.cols < 24:
         return
-
-    def entry_line(item, tail):
-        tag = str(item.get("tag") or "?")
-        harness = str(item.get("harness") or "")
-        repo = str(item.get("repo") or "")
-        title = str(item.get("title") or "")
-        middle = " ".join(part for part in (harness, repo, title) if part)
-        return f"[{tag}] {middle} {tail}".strip()
-
-    targets = [e for e in (overlay.get("targets") or ()) if isinstance(e, Mapping)]
-    excluded = [e for e in (overlay.get("excluded") or ()) if isinstance(e, Mapping)]
-    lines = [("다시 열 창 (정상 종료 → 같은 자리에 새 판으로):", "soft")]
-    lines += [(entry_line(e, "idle · 카드 저장됨"), "soft") for e in targets]
-    if not targets:
-        lines.append(("(없음)", "dim"))
-    if any(e.get("path") == "exit-resume" for e in targets):
-        lines.append(("끄고 다시 띄우는 창은 실패하면 셸 프롬프트에 남고 복구 명령을 알려줍니다.", "dim"))
-    lines.append(("빼고 둠 (일하는 중·답 대기·열린 폼 — 다시 열지 않음):", "soft"))
-    lines += [(entry_line(e, str(e.get("reason") or "")), "dim") for e in excluded]
-    if not excluded:
-        lines.append(("(없음)", "dim"))
+    lines = reopen_popup_lines(overlay)
+    results_mode = overlay.get("results") is not None
     width = min(72, grid.cols - 4)
     height = min(grid.rows - 2, len(lines) + 4)
     if width < 20 or height < 6:
         return
     body_room = height - 4
-    offset = max(0, min(int(overlay.get("offset") or 0), max(0, len(lines) - body_room)))
-    shown = lines[offset:offset + body_room]
+    shown = lines[:body_room]
     x, y = (grid.cols - width) // 2, max(0, (grid.rows - height) // 2)
     right = x + width - 2
     for line_no in range(y, y + height):
         grid.fill(x, x + width, line_no, " ", tint=236)
     _outline(grid, x, y, width, height, "line")
-    grid.put(x + 2, y, _clip_cells(" 옛 판 창 다시 열기 ", width - 4), "hdr_key", tint=236, limit=right)
+    title = ui_text("fleet.reopen.results_title" if results_mode else "fleet.reopen.title")
+    footer = ui_text("fleet.reopen.close_footer" if results_mode else "fleet.reopen.footer")
+    grid.put(x + 2, y, _clip_cells(title, width - 4), "hdr_key", tint=236, limit=right)
     for index, (text, key) in enumerate(shown):
         grid.put(x + 2, y + 2 + index, _clip_cells(text, width - 5), key, tint=236, limit=right)
     grid.put(x + 2, y + height - 2,
-             _clip_cells("Enter 다시 열기 · Esc 취소", width - 5), "dim", tint=236, limit=right)
+             _clip_cells(footer, width - 5), "dim", tint=236, limit=right)
 
 
 def _clip_cells(text, width):

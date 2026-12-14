@@ -1590,6 +1590,90 @@
    "en": "steward",
    "ko": "감독"
   },
+  "fleet.reopen.close_footer": {
+   "en": "Enter/Esc close",
+   "ko": "Enter/Esc 닫기"
+  },
+  "fleet.reopen.excluded_header": {
+   "en": "Left unchanged (working, waiting, form open):",
+   "ko": "빼고 둠 (일하는 중·답 대기·열린 폼 — 다시 열지 않음):"
+  },
+  "fleet.reopen.footer": {
+   "en": "Enter replace · Esc cancel",
+   "ko": "Enter 교체하기 · Esc 취소"
+  },
+  "fleet.reopen.none": {
+   "en": "(none)",
+   "ko": "(없음)"
+  },
+  "fleet.reopen.reason_answer": {
+   "en": "answer waiting",
+   "ko": "답 대기 중"
+  },
+  "fleet.reopen.reason_form": {
+   "en": "form open",
+   "ko": "폼 열림"
+  },
+  "fleet.reopen.reason_identity": {
+   "en": "incomplete identity",
+   "ko": "신원 불완전"
+  },
+  "fleet.reopen.reason_no_cwd": {
+   "en": "no path",
+   "ko": "경로 없음"
+  },
+  "fleet.reopen.reason_no_window": {
+   "en": "no window",
+   "ko": "창 없음"
+  },
+  "fleet.reopen.reason_state": {
+   "en": "state {state}",
+   "ko": "상태 {state}"
+  },
+  "fleet.reopen.reason_steward": {
+   "en": "supervising",
+   "ko": "감독 중"
+  },
+  "fleet.reopen.reason_succession": {
+   "en": "no succession — reopen manually",
+   "ko": "승계 불가 — 직접 다시 열기"
+  },
+  "fleet.reopen.reason_working": {
+   "en": "working",
+   "ko": "작업 중"
+  },
+  "fleet.reopen.result_excluded": {
+   "en": "excluded",
+   "ko": "제외"
+  },
+  "fleet.reopen.result_failed": {
+   "en": "failed",
+   "ko": "실패"
+  },
+  "fleet.reopen.result_replaced": {
+   "en": "replaced",
+   "ko": "교체됨"
+  },
+  "fleet.reopen.results_title": {
+   "en": " Replacement results ",
+   "ko": " 교체 결과 "
+  },
+  "fleet.reopen.summary": {
+   "en": "{replaced} replaced · {excluded} excluded · {failed} failed",
+   "ko": "교체 {replaced} · 제외 {excluded} · 실패 {failed}"
+  },
+  "fleet.reopen.targets_header": {
+   "en": "Windows to replace in place with the current release:",
+   "ko": "같은 자리에서 새 판으로 교체할 창:"
+  },
+  "fleet.reopen.title": {
+   "en": " Reopen old-release windows ",
+   "ko": " 옛 판 창 다시 열기 "
+  },
+  "fleet.reopen.too_small": {
+   "en": "Enlarge the window to confirm",
+   "ko": "창을 키우세요"
+  },
   "fleet.repo.journals": {
    "en": "RECENT WORK",
    "ko": "최근 작은 일"

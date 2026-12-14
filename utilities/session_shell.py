@@ -362,18 +362,19 @@ def release_behind(binding: dict) -> bool | None:
     return None
 
 
-def succession_capable(binding: dict) -> bool:
+def succession_capable(binding: dict) -> bool | None:
     """Whether this host was launched able to hand over to a successor host.
 
     The host's own gate (host.cjs ``SUCCESSION``): its launch environment carries
     ``HEARTING_SHELL_SUCCESSION=1`` and a succession descriptor number. A host
-    launched before that channel existed can never succeed on its own.
+    launched before that channel existed can never succeed on its own. None when
+    the launch environment cannot be read: unknown is not incapable.
     """
     if not valid_binding(binding):
-        return False
+        return None
     environment = process_row.environ(binding["host_pid"])
     if environment is None:
-        return False
+        return None
     values = {entry.split(b"=", 1)[0]: entry.split(b"=", 1)[1]
               for entry in environment if b"=" in entry}
     fd = values.get(b"HEARTING_SHELL_SUCCESSION_FD", b"")

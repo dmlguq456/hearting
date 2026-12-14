@@ -57,7 +57,6 @@ class ReplaceWindowTest(unittest.TestCase):
         self._mock(main, "_retire_pane_info", return_value={"shell_pid": 4242})
         self._mock(main, "_retire_shell_returned", return_value=True)
         self._mock(main, "_close_pane", side_effect=AssertionError("pane must not close"))
-        self._mock(main, "_read_json", return_value={})
         self._mock(session_shell, "release_behind", return_value=True)
         self._mock(session_shell, "succession_capable", return_value=False)
         self._mock(session_shell, "exact_binding", return_value=(dict(OLD), ""))
@@ -85,38 +84,61 @@ class ReplaceWindowTest(unittest.TestCase):
         self.assertEqual(result["path"], "succession")
         self.assertEqual(self.sent, [])
 
-    def test_unsupported_replace_falls_back_to_exit_and_resume(self):
+    def test_unsupported_replace_op_excludes_as_succession_unavailable(self):
         self._mock(session_shell, "succession_capable", return_value=True)
         self._mock(session_shell, "control", return_value={
             "ok": False, "reason": "unsupported-operation", "not_started": True})
-        via_host = self._mock(main, "_retire_first_key_via_host", return_value=("fallback", None))
-        started = {}
-        def fake_start(args, retain_failure=True):
-            started["args"] = args
-            started["retain_failure"] = retain_failure
-            print("started=true session_id=sid-1")
-            return 0
-        self._mock(main, "cmd_start", side_effect=fake_start)
-        self._mock(session_shell, "exact_binding",
-                          side_effect=[(dict(OLD), ""), (dict(NEW), "")])
-        self._mock(session_shell, "release_behind", side_effect=[True, False])
         result = main.replace_window("w1:p1")
-        self.assertEqual(result["state"], "replaced")
-        self.assertEqual(result["path"], "exit-resume")
-        self.assertTrue(via_host.called)
-        self.assertEqual(started["args"].agent_args, ["--resume", "sid-1"])
-        self.assertEqual(started["args"].pane, "w1:p1")
-        self.assertFalse(started["retain_failure"])
+        self.assertEqual(result["state"], "excluded")
+        self.assertEqual(result["reason"], "succession-unavailable")
+        self.assertEqual(self.sent, [])
 
-    def test_exit_resume_start_failure_keeps_pane_and_names_the_command(self):
-        def fake_start(args, retain_failure=True):
-            print("started=false reason=agent-start-failed")
-            return 1
-        self._mock(main, "cmd_start", side_effect=fake_start)
+    def test_incapable_or_unknown_succession_excludes_without_sending(self):
+        for capable in (False, None):
+            with self.subTest(capable=capable):
+                self._mock(session_shell, "succession_capable", return_value=capable)
+                control = self._mock(session_shell, "control",
+                                     side_effect=AssertionError("no control call"))
+                result = main.replace_window("w1:p1")
+                self.assertEqual(result["state"], "excluded")
+                self.assertEqual(result["reason"], "succession-unavailable")
+                control.assert_not_called()
+                self.assertEqual(self.sent, [])
+
+    def test_native_change_during_succession_is_not_success(self):
+        self._mock(session_shell, "succession_capable", return_value=True)
+        self._mock(session_shell, "control", return_value={"ok": True, "requested": True})
+        changed = {**NEW, "native_pid": 999}
+        self._mock(session_shell, "exact_binding",
+                   side_effect=[(dict(OLD), ""), (changed, "")])
         result = main.replace_window("w1:p1")
         self.assertEqual(result["state"], "failed")
-        self.assertEqual(result["path"], "exit-resume")
-        self.assertIn("--resume sid-1", result["resume_command"])
+        self.assertEqual(result["reason"], "native-changed")
+
+    def test_unverified_release_after_succession_is_not_success(self):
+        import itertools
+        self._mock(session_shell, "succession_capable", return_value=True)
+        self._mock(session_shell, "control", return_value={"ok": True, "requested": True})
+        self._mock(session_shell, "exact_binding",
+                   side_effect=[(dict(OLD), ""), (dict(NEW), ""), (dict(NEW), "")])
+        self._mock(session_shell, "release_behind", side_effect=[True, None, None])
+        clock = itertools.chain([0, 0], itertools.repeat(100.0))
+        self._mock(main.time, "monotonic", side_effect=lambda: next(clock))
+        result = main.replace_window("w1:p1")
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["reason"], "replace-timeout")
+
+    def test_unreadable_steward_marker_excludes(self):
+        import tempfile
+        from pathlib import Path as _P
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = _P(tmp) / "marker.json"
+            marker.write_text("{broken")
+            self._mock(main.peer_message, "steward_marker_path", return_value=str(marker))
+            result = main.replace_window("w1:p1")
+            self.assertEqual(result["state"], "excluded")
+            self.assertEqual(result["reason"], "steward-unverified")
+            self.assertEqual(self.sent, [])
 
     def test_not_ready_excludes_without_sending_anything(self):
         self._mock(main, "_pane_readiness",

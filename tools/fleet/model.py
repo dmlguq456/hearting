@@ -608,7 +608,7 @@ class Session:
     # later replace must re-verify against. claimed_tag is the number the
     # collector claimed before assignment overwrote it.
     old_shell: bool = False
-    succession: bool = False
+    succession: Optional[bool] = None
     shell_identity: Optional[dict] = None
     claimed_tag: Optional[str] = None
     # Reverse of `steward_targets`: the sessions whose steward marker names THIS session.
