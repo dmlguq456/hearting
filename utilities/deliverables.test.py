@@ -2202,7 +2202,7 @@ class PartialDeclarationReviewTest(unittest.TestCase):
         mobile["from"] = "draft/mobile-copy.md"
         stale = ("artifacts/draft/mobile-copy.md", digest(b"stale"), "stale", None)
         self.assertEqual(d._document_reference(record, route, mobile, [declaration, copy, stale]),
-                         (digest(b"mobile"), "writer-record", declaration))
+                         (None, "target-mismatch", declaration))
         mobile["completed_sha256"] = digest(b"stale")
         self.assertEqual(d._document_reference(record, route, mobile, [declaration, copy, stale]),
                          (digest(b"stale"), "manifest", stale))
@@ -2229,7 +2229,7 @@ class PartialDeclarationReviewTest(unittest.TestCase):
             value, source, evidence = d._document_reference(record, route, target, rows, owned_rows=owned)
             self.assertEqual((value, source, evidence), (digest(b"writer"), "writer-record", declaration))
         value, source, evidence = d._document_reference(record, route, target, [declaration, copy], owned_rows=[copy])
-        self.assertEqual((value, source, evidence), (digest(b"copy"), "manifest", copy))
+        self.assertEqual((value, source, evidence), (None, "target-mismatch", declaration))
         partial = {"completion": {"targets_complete": False}}
         target["from"] = "draft/guide.md"
         target["completed_sha256"] = digest(b"writer")

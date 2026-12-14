@@ -1173,6 +1173,7 @@ def _document_reference(record, route, target, manifest_rows, *, owned_rows=None
     declaration = target.get("rel")
     nodes = [node for node in route.get("nodes") or []
              if node.get("kind") == "capability-owner" or "target-artifact" in (node.get("write_scope") or [])]
+    evidence = next((row for row in manifest_rows if row[0] == declaration), None)
     if not common and complete and isinstance(declaration, str) and declaration.startswith("artifacts/"):
         # A unique final copy belongs to the target even when an older `from`
         # points elsewhere. It must still be owned by this route and node.
@@ -1186,21 +1187,28 @@ def _document_reference(record, route, target, manifest_rows, *, owned_rows=None
             return final_owned[0][1], "manifest", final_owned[0]
         same_node = [row for row in (owned_rows if owned_rows is not None else manifest_rows)
                      if not _cycle_record_path(row[0]) and row[0] not in claimed
-                     and ((rel is not None and row[0] == rel and
-                           (Path(row[0]).name == Path(path).name or row[1] in (writer, completed)))
+                     and ((rel is not None and row[0] == rel)
                           or (rel is None and not same_name_other and Path(row[0]).name == Path(path).name))
                      and any(artifact_context.scope_matches(declaration.removeprefix("artifacts/"), node.get("write_scope"))
                              and artifact_context.scope_matches(row[0].removeprefix("artifacts/"), node.get("write_scope"))
                              for node in nodes)]
         if len(same_node) == 1:
-            return same_node[0][1], "manifest", same_node[0]
+            copy = same_node[0]
+            # An ordinary output is not necessarily the completed copy. Prefer
+            # two agreeing project witnesses over a conflicting draft; otherwise
+            # keep an unresolved conflict visible instead of guessing a version.
+            if writer and completed and writer == completed and copy[1] != writer:
+                return writer, "writer-record", evidence
+            if ((completed and completed != copy[1]) or
+                    (writer and writer != copy[1] and not completed)):
+                return None, "target-mismatch", evidence
+            return copy[1], "manifest", copy
     if not common and len(final) == 1 and final[0][0] not in claimed and (
             (rel is None and not same_name_other) or rel == final[0][0]):
         return final[0][1], "manifest", final[0]
     copy = next((row for row in manifest_rows if row[0] == rel), None)
     if not complete and copy and copy[0] not in claimed and copy[1] == completed:
         return copy[1], "manifest", copy
-    evidence = next((row for row in manifest_rows if row[0] == target.get("rel")), None)
     return writer, "writer-record", evidence
 
 
@@ -1218,6 +1226,8 @@ def staged_target_change(record, route, outcome, target, *, git=False, manifest_
     if not common:
         if "repository" not in target or target.get("repository") is not None:
             return {"path": path, "role": "candidate", "version": {"kind": "unknown"}, "note": "location-unverified"}
+        if source == "target-mismatch":
+            return {"path": path, "role": "candidate", "version": {"kind": "unknown"}, "note": "target-mismatch"}
         digest = reference_hash or hex_sha256(target.get("completed_sha256"))
         prior = hex_sha256(target.get("preimage_sha256")) or hex_sha256((target.get("prior") or {}).get("sha256"))
         if not digest or digest == prior:

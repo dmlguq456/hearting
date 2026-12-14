@@ -3495,39 +3495,71 @@ class RecoveryTest(ProducerTestBase):
     def test_completed_document_uses_same_node_copy_outside_final(self):
         import deliverables as d
         self.activate()
-        for case in ("missing", "completion-read", "writer-record", "no-from"):
+        for case in ("missing", "completion-read", "writer-record", "no-from", "matching", "conflict", "read-conflict"):
             with self.subTest(case=case):
                 project = Path(self._tmp.name) / case
                 project.mkdir()
                 destination = project / "guide.md"
                 other = b"changed during handoff"
-                if case != "missing":
-                    destination.write_bytes(other)
+                body = b"requested deliverable"
+                if case not in ("missing", "completion-read"):
+                    destination.write_bytes(body if case in ("matching", "no-from") else other)
                 route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
                     graph=None, slug=case, cwd=str(project), artifact_root=str(self.root), intensity="quick",
                     registered_headless_evidence=registered_headless(), unassigned=True)
                 route_file = Path(L.admit_runtime_route(self.root, route).route_file)
                 run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
-                body = b"requested deliverable"
                 self.write_output(run, "draft/guide.md", body)
                 target = {"path": "guide.md"}
                 if case != "no-from":
                     target["from"] = "draft/guide.md"
                 if case == "writer-record":
                     target["version"] = {"sha256": hashlib.sha256(other).hexdigest()}
+                if case == "matching":
+                    target["version"] = {"sha256": hashlib.sha256(body).hexdigest()}
+                if case == "conflict":
+                    target["version"] = {"sha256": hashlib.sha256(b"third version").hexdigest()}
                 self.write_output(run, "draft/target.json", json.dumps(target).encode())
                 self.close(route, route_file)
                 P.finalize(self.root, cycle_id=run["cycle_id"])
                 record = P.read_cycle_record(self.root, run["cycle_id"])
                 self.assertTrue(record["completion"]["targets_complete"])
+                if case == "completion-read":
+                    self.assertFalse(record["completion"]["targets"][0].get("completed_sha256"))
                 manifest, note = d.completion_snapshot(self.root, record)
                 self.assertIsNone(note)
                 copy = next(row for row in manifest["artifact_revisions"]
                             if row["locator"]["path"] == "artifacts/draft/guide.md")
+                declaration = next(row for row in manifest["artifact_revisions"]
+                                   if row["locator"]["path"] == "artifacts/draft/target.json")
                 fact = next(row for row in d.cycle_results(self.root, record) if row.get("path") == str(destination))
-                self.assertEqual(fact["version"]["sha256"], hashlib.sha256(body).hexdigest())
-                self.assertEqual(fact["version"]["source"], "manifest")
-                self.assertEqual(fact["artifact_id"], copy["artifact_id"])
+                if case in ("conflict", "read-conflict"):
+                    self.assertEqual(fact["version"], {"kind": "unknown"})
+                    self.assertEqual(fact["role"], "candidate")
+                    self.assertEqual(fact["note"], "target-mismatch")
+                    self.assertEqual(fact["artifact_id"], declaration["artifact_id"])
+                elif case == "writer-record":
+                    self.assertEqual(fact["version"]["sha256"], hashlib.sha256(other).hexdigest())
+                    self.assertEqual(fact["version"]["source"], "writer-record")
+                    self.assertEqual(fact["artifact_id"], declaration["artifact_id"])
+                else:
+                    self.assertEqual(fact["version"]["sha256"], hashlib.sha256(body).hexdigest())
+                    self.assertEqual(fact["version"]["source"], "manifest")
+                    self.assertEqual(fact["artifact_id"], copy["artifact_id"])
+                self.assertTrue(fact["record_link"].endswith("manifest.json"))
+                d.update(self.root, run["cycle_id"], git=True)
+                snapshot = d.entrance_snapshot(self.root)
+                entries = snapshot["deliverables"] + snapshot.get("candidates", [])
+                entry = next(row for row in entries if row.get("target") == str(destination))
+                self.assertEqual(entry["id"], fact["artifact_id"])
+                self.assertTrue(entry["works"][0]["record_link"].endswith("manifest.json"))
+                if case == "writer-record":
+                    self.assertEqual(entry["state"], "current")
+                    self.assertEqual(entry["version_short"], hashlib.sha256(other).hexdigest()[:12])
+                    self.assertEqual(entry["works"][0]["version_short"], entry["version_short"])
+                if case in ("conflict", "read-conflict"):
+                    self.assertEqual(entry["role"], "candidate")
+                    self.assertEqual(entry["version_kind"], "unknown")
 
     def test_document_copy_attribution_with_git_and_multiple_targets(self):
         import deliverables as d
@@ -3650,6 +3682,9 @@ class RecoveryTest(ProducerTestBase):
                              if row.get("target") == str(destination))
                 self.assertEqual(entry["id"], copy["artifact_id"])
                 self.assertEqual(entry["state"], "current")
+                self.assertEqual(entry["version_short"], digest(actual)[:12])
+                self.assertEqual(entry["works"][0]["version_short"], digest(actual)[:12])
+                self.assertTrue(entry["works"][0]["record_link"].endswith("manifest.json"))
 
     def test_completed_document_ignores_stale_from_copy(self):
         import deliverables as d
