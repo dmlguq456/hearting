@@ -13,7 +13,7 @@
 <p align="center">
 <strong>내 방식대로.</strong> 맡긴 일을 시작하기 전에 뜻을 확인하고, 고쳐 준 것과 정한 것을 기억해 다음 세션과 다른 에이전트(Claude Code, Codex, OpenCode)에도 이어 줍니다.<br>
 <strong>어디서든 같게.</strong> 하팅은 이 셋 위에 얹는 층이라, 어디서든 같은 요청, 단계, 검증으로 일합니다.<br>
-<strong>넘나들며, 보이게.</strong> Claude Code, Codex, OpenCode 세션이 서로 일을 맡기고, 한 세션이 셋 중 어느 쪽으로든 작업자를 띄웁니다. 그 과정이 패널과 Fleet(터미널의 전체 현황판)에 보여 언제든 바로잡을 수 있습니다.<br>
+<strong>넘나들며, 보이게.</strong> Claude Code, Codex, OpenCode 세션이 서로 일을 맡기고, 한 세션이 셋 중 어느 쪽으로든 작업자 세션을 띄웁니다. 그 과정이 패널과 Fleet(터미널의 전체 현황판)에 보여 언제든 바로잡을 수 있습니다.<br>
 <strong>기본은 단단히, 방식은 자유롭게.</strong> 분야마다 꼭 지킬 기본은 지키고, 일을 풀어 가는 방식은 묶어 두지 않습니다.
 </p>
 
@@ -36,7 +36,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/fleet/seat.png" alt="web-api 프로젝트의 Claude Code 세션 [4f]. 왼쪽은 예시 대화로, 요청 제한을 맡기는 말, 의도 카드, Proceed, route 줄, 세션 [b2]의 일부 보고가 보인다. 오른쪽은 하팅 패널로, 현황 단추가 달린 프로젝트와 Git 상태, 모델 Opus 5.5 xhigh와 문맥 46%, 제목 Rate limiting과 지금 하는 일, 2/4 execute의 Rate limiting route(파란 code(standard), 걸린 시간은 첫 줄 오른쪽 끝)와 그 owner(문맥 게이지 줄과 지금 하는 일이 함께)와 단계 글 아래 상자에 든 execute 작업자(자기 문맥 줄과 지금 하는 일이 함께, dispatch 선 아래), request 선 아래에 [b2]에 맡긴 요청 Test run(일부 답)이 든 route 상자, [b2]의 답과 [9c]에 보낸 메모가 든 MESSAGES, 프로젝트 결정과 전역 교훈과 정정이 든 MEM, 호스트마다 한 줄로 쓰이는 GPU 수와 그것을 잡은 세션, 가장 높은 GPU 사용률, CPU·메모리가 든 RESOURCES, Claude·Codex·OpenCode의 USAGE. 창의 맨 아래 줄에는 작업 폴더와 hearting v4.46.0." width="100%">
+  <img src="docs/fleet/seat.png" alt="web-api 프로젝트의 Claude Code 세션 [4f]. 왼쪽은 예시 대화로, 요청 제한을 맡기는 말, 의도 카드, Proceed, route 줄, 세션 [b2]의 일부 보고가 보인다. 오른쪽은 하팅 패널로, 현황 단추가 달린 프로젝트와 Git 상태, 모델 Opus 5.5 xhigh와 문맥 46%, 제목 Rate limiting과 지금 하는 일, 2/4 execute의 Rate limiting route(파란 code(standard), 걸린 시간은 첫 줄 오른쪽 끝)와 그 owner(문맥 게이지 줄과 지금 하는 일이 함께)와 단계 글 아래 상자에 든 execute 작업자(자기 문맥 줄과 지금 하는 일이 함께, dispatch 선 아래), request 선 아래에 [b2]에 맡긴 요청 Test run(일부 답)이 든 route 상자, [b2]의 답과 [9c]에 보낸 메모가 든 MESSAGES, 프로젝트 결정과 전역 교훈과 정정이 든 MEM, 호스트마다 한 줄로 쓰이는 GPU 수와 그것을 잡은 세션, 가장 높은 GPU 사용률, CPU·메모리가 든 RESOURCES, Claude·Codex·OpenCode의 USAGE. 창의 맨 아래 줄에는 작업 폴더와 hearting 판 번호가 보입니다." width="100%">
 </p>
 <p align="center"><sub>패널을 곁에 두고 일하는 세션 <code>[4f]</code>. route는 이 세션이 띄운 단계별 일입니다. 데모 데이터이며 대화는 예시입니다.</sub></p>
 
@@ -66,7 +66,7 @@ Fleet를 열고, **p**는 패널을 에이전트 화면 아래 띠로 접으며,
 있습니다.
 
 <p align="center">
-  <img src="docs/fleet/panel.png" alt="web-api 프로젝트 세션 [4f]의 창에서 REPO 줄의 현황 단추를 누른 모습: 창 가운데 팝업에 프로젝트 현황 문서가 뜬다. 한 줄 요약, 정해야 할 것, 다음 할 일, 최근 닫은 일. 뒤의 대화와 패널은 회색이고, 팝업 맨 아래 줄에 STATUS, NOW, ROUTE, MESSAGES. 창의 맨 아래 줄에는 작업 폴더와 hearting v4.46.0." width="100%">
+  <img src="docs/fleet/panel.png" alt="web-api 프로젝트 세션 [4f]의 창에서 REPO 줄의 현황 단추를 누른 모습: 창 가운데 팝업에 프로젝트 현황 문서가 뜬다. 한 줄 요약, 정해야 할 것, 다음 할 일, 최근 닫은 일. 뒤의 대화와 패널은 회색이고, 팝업 맨 아래 줄에 STATUS, NOW, ROUTE, MESSAGES. 창의 맨 아래 줄에는 작업 폴더와 hearting 판 번호가 보입니다." width="100%">
 </p>
 <p align="center"><sub><b>현황 누르기</b> — 프로젝트 현황 문서가 팝업으로 전문이 뜨고 나머지는 회색이 됩니다. 데모 데이터.</sub></p>
 
