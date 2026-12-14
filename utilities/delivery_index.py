@@ -32,14 +32,19 @@ ROOT_NAMES = ('.agent_reports', '.claude_reports')
 SCRATCH_ROOTS = ('/tmp/', '/var/tmp/', '/dev/shm/')
 PAST_SECONDS = 7 * 86400
 OTHER = '__other'
+ORPHAN = '__orphan'
 MARKER_RE = re.compile(r'[0-9a-f]{8}')
+# Laptop outcomes recorded by `page_delivery.copy_to_laptop` that the list explains in words.
+REASONS = frozenset({'unreachable', 'name-taken', 'timeout', 'copy-failed', 'too-large'})
 # Folder names that say how a page was made rather than what it is about.
 GENERIC = frozenset({'show', 'show2', 'page', 'page-impl', 'pages', 'preview', 'research', 'artifacts',
                      'designs', 'plans', 'draft', 'evidence', 'html', 'out', 'output'})
 
-# Shell text run on the laptop with `$base` set: one `@@ent` row per visible
-# folder (mtime, marker id or `-`, file count, KB, name), then `@@end`. A
-# folder carrying a hand-over marker is not walked: its size is in the record.
+# Shell text run on the laptop with `$base` set. First the names: one `@@ent`
+# row per visible folder (mtime, marker id or `-`, name), then `@@end`. Then
+# the counts, which may be cut short: one `@@size` row (file count, KB, name)
+# per folder without a hand-over marker, then `@@sized`. A marked folder is
+# never walked; its size is in the record.
 LISTING = r'''
 ( set +e
   case $(uname -s 2>/dev/null) in Darwin|*BSD) mt='stat -f %m';; *) mt='stat -c %Y';; esac
@@ -50,11 +55,19 @@ LISTING = r'''
 '*) continue;; esac
     m=$(head -n 1 "$d/.hearting-show" 2>/dev/null) || m=
     t=$($mt "$d" 2>/dev/null) || t=0
-    if [ -n "$m" ]; then c=0; k=0
-    else c=$(find "$d" -type f 2>/dev/null | wc -l | tr -d ' '); k=$(du -sk "$d" 2>/dev/null | cut -f1); fi
-    printf '@@ent\t%s\t%s\t%s\t%s\t%s\n' "${t:-0}" "${m:--}" "${c:-0}" "${k:-0}" "$n"
+    printf '@@ent\t%s\t%s\t%s\n' "${t:-0}" "${m:--}" "$n"
+  done
+  printf '@@end\n'
+  for d in "$base"/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    n=${d##*/}
+    case $n in *'
+'*) continue;; esac
+    [ -n "$(head -n 1 "$d/.hearting-show" 2>/dev/null)" ] && continue
+    c=$(find "$d" -type f 2>/dev/null | wc -l | tr -d ' '); k=$(du -sk "$d" 2>/dev/null | cut -f1)
+    printf '@@size\t%s\t%s\t%s\n' "${c:-0}" "${k:-0}" "$n"
   done ) || true
-printf '@@end\n'
+printf '@@sized\n'
 '''
 
 STYLE = '''
@@ -204,10 +217,15 @@ def _text(value) -> str | None:
     return (value.strip()[:200] or None) if isinstance(value, str) else None
 
 
+def _obj(value) -> dict:
+    """A JSON object, or {} for anything else (a `meta.json` field of the wrong type reads as absent)."""
+    return value if isinstance(value, dict) else {}
+
+
 def _campaign_titles(campaigns: Path, folder: str) -> tuple[dict, dict]:
     """(this folder's meta, the titled meta of a folder with the same campaign key)."""
     own = _read_json(campaigns / folder / 'meta.json')
-    if _text((own.get('campaign') or {}).get('title')):
+    if _text(_obj(own.get('campaign')).get('title')):
         return own, own
     key = campaign_key(folder)
     try:
@@ -217,7 +235,7 @@ def _campaign_titles(campaigns: Path, folder: str) -> tuple[dict, dict]:
     for name in names:
         if name != folder and campaign_key(name) == key:
             other = _read_json(campaigns / name / 'meta.json')
-            if _text((other.get('campaign') or {}).get('title')):
+            if _text(_obj(other.get('campaign')).get('title')):
                 return own, other
     return own, {}
 
@@ -252,14 +270,14 @@ def about(source: str, entry: str) -> dict:
     folder = parts[idx + 2]
     campaigns = Path('/'.join(parts[:idx + 2]))
     own, titled = _campaign_titles(campaigns, folder)
-    camp = titled.get('campaign') or {}
+    camp = _obj(titled.get('campaign'))
     info.update(campaign_key=campaign_key(folder), campaign_dir=folder,
                 campaign_short=_text(camp.get('short_id')), campaign_title=_text(camp.get('title')))
     rest = parts[idx + 3:]
     if rest:
         cycle_id = _read_json(campaigns / folder / rest[0] / '.cycle.json').get('cycle_id')
-        if cycle_id:
-            cycle = ((own.get('cycles') or {}).get(cycle_id)) or {}
+        if isinstance(cycle_id, str) and cycle_id:
+            cycle = _obj(_obj(own.get('cycles')).get(cycle_id))
             info.update(cycle_short=_text(cycle.get('short_id')), cycle_title=_text(cycle.get('title')))
             fallback = info['cycle_short'] or rest[0]
             rest = rest[1:]
@@ -274,21 +292,31 @@ def about(source: str, entry: str) -> dict:
 # ---------------------------------------------------------------- the laptop folder
 
 def parse_listing(text: str) -> tuple[list[dict], bool]:
-    """(folders read by `LISTING`, whether the listing ran to its end)."""
-    folders, complete = [], False
+    """(folders read by `LISTING`, whether every name was read).
+
+    `files` and `bytes` stay None for a folder that was not counted: one with
+    a hand-over marker, or one the counting did not reach in time.
+    """
+    folders: dict[str, dict] = {}
+    sizes: dict[str, tuple[int, int]] = {}
+    complete = False
     for line in text.splitlines():
         if line == '@@end':
             complete = True
-            continue
-        if not line.startswith('@@ent\t'):
-            continue
-        fields = line.split('\t', 5)
-        if len(fields) != 6 or not all(f.isdigit() for f in (fields[1], fields[3], fields[4])) or not fields[5]:
-            continue
-        marker = fields[2] if MARKER_RE.fullmatch(fields[2]) else None
-        folders.append({'dir': fields[5], 'mtime': int(fields[1]), 'marker': marker,
-                        'files': int(fields[3]), 'bytes': int(fields[4]) * 1024})
-    return folders, complete
+        elif line.startswith('@@ent\t'):
+            fields = line.split('\t', 3)
+            if len(fields) == 4 and fields[1].isdigit() and fields[3]:
+                folders[fields[3]] = {'dir': fields[3], 'mtime': int(fields[1]), 'marked': fields[2] != '-',
+                                      'marker': fields[2] if MARKER_RE.fullmatch(fields[2]) else None,
+                                      'files': None, 'bytes': None}
+        elif line.startswith('@@size\t'):
+            fields = line.split('\t', 3)
+            if len(fields) == 4 and fields[1].strip().isdigit() and fields[2].strip().isdigit():
+                sizes[fields[3]] = (int(fields[1]), int(fields[2]) * 1024)
+    for name, (files, count) in sizes.items():
+        if name in folders and not folders[name]['marked']:
+            folders[name].update(files=files, bytes=count)
+    return list(folders.values()), complete
 
 
 # ---------------------------------------------------------------- the page
@@ -324,6 +352,21 @@ def _short_key(key: str | None) -> str:
     return re.sub(r'^\d{4}-\d{2}-\d{2}-', '', key or '')
 
 
+def _number(value) -> float:
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def _about_of(record: dict) -> dict:
+    """The recorded `about`, or one inferred now; a failure empties this delivery's fields only."""
+    if isinstance(record.get('about'), dict):
+        return record['about']
+    entry = record.get('entry') if isinstance(record.get('entry'), str) else 'index.html'
+    try:
+        return about(record['source'], entry)
+    except Exception:       # an unreadable page or meta.json never stops the list
+        return {}
+
+
 def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATCH_ROOTS) -> dict:
     """The list's content: shown rows grouped by project, older rows, other folders, hidden tests."""
     on_laptop = {f['marker']: f for f in folders if f['marker']}
@@ -331,14 +374,17 @@ def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATC
     for record in bundles.values():
         if not isinstance(record, dict) or not isinstance(record.get('source'), str):
             continue
-        info = dict(record.get('about') or about(record['source'], record.get('entry') or 'index.html'))
+        info = {k: v for k, v in _about_of(record).items() if isinstance(v, str) or v is None}
         folder = on_laptop.get(record.get('id'))
-        rows.append({**info, 'id': record.get('id'), 'name': record.get('name') or '', 'source': record['source'],
-                     'entry': record.get('entry') or 'index.html', 'updated': float(record.get('updated') or 0),
-                     'files': record.get('files') or 0, 'bytes': record.get('bytes') or 0,
+        laptop = _obj(record.get('laptop'))
+        rows.append({**info, 'id': str(record.get('id') or ''), 'name': str(record.get('name') or ''),
+                     'source': record['source'],
+                     'entry': record.get('entry') if isinstance(record.get('entry'), str) else 'index.html',
+                     'updated': float(_number(record.get('updated'))),
+                     'files': int(_number(record.get('files'))), 'bytes': _number(record.get('bytes')),
                      'laptop_dir': folder['dir'] if folder else None,
-                     'laptop_state': (record.get('laptop') or {}).get('state'),
-                     'laptop_reason': (record.get('laptop') or {}).get('reason'),
+                     'laptop_state': laptop.get('state'),
+                     'laptop_reason': laptop.get('reason') if isinstance(laptop.get('reason'), str) else None,
                      'scratch': is_scratch(record['source'], scratch),
                      'gone': not os.path.isdir(record['source'])})
     # One campaign key may live in two folders (made by hand and registered): a title found for one names both.
@@ -357,10 +403,14 @@ def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATC
     for row in recent:
         groups.setdefault(row.get('project') or '', []).append(row)
     known = {r['id'] for r in rows}
-    others = sorted((f for f in folders if not f['marker'] or f['marker'] not in known),
-                    key=lambda f: f['mtime'], reverse=True)
+    newest = dict(key=lambda f: f['mtime'], reverse=True)
+    # A folder with a hand-over marker the record does not hold was made by Hearting (a reset
+    # state folder, another computer): listed apart, never as a folder from outside.
+    others = sorted((f for f in folders if not f.get('marked', bool(f['marker']))), **newest)
+    orphans = sorted((f for f in folders if f.get('marked', bool(f['marker'])) and f['marker'] not in known),
+                     **newest)
     return {'groups': list(groups.items()), 'past': past, 'hidden': hidden, 'others': others,
-            'shown': len(recent) + len(past), 'folders': len(folders)}
+            'orphans': orphans, 'shown': len(recent) + len(past), 'folders': len(folders)}
 
 
 def _work(row: dict) -> tuple[str, str]:
@@ -386,7 +436,7 @@ def _row(row: dict, t, now: float, days: list[str]) -> str:
     else:
         badge = '<span class="badge warn">' + _esc(t('show.index.not_on_laptop')) + '</span>'
     meta = [_esc(row['name']), _esc(t('show.index.files', files=row['files'], size=size_text(row['bytes'])))]
-    if not folder and row.get('laptop_reason') and row['laptop_reason'] != 'pending':
+    if not folder and row.get('laptop_reason') in REASONS:
         meta.append(_esc(t('show.reason.' + row['laptop_reason'])))
     if row['gone']:
         meta.append(_esc(t('show.index.source_gone')))
@@ -402,13 +452,17 @@ def _row(row: dict, t, now: float, days: list[str]) -> str:
             f'<div class="st">{badge}</div>{link}</div>')
 
 
-def _other_row(folder: dict, t, now: float, days: list[str]) -> str:
+def _other_row(folder: dict, t, now: float, days: list[str], group: str = OTHER) -> str:
     day, clock = _when(folder['mtime'], now, days)
     name = unicodedata.normalize('NFC', folder['dir'])
-    return (f'<div class="row other" data-proj="{OTHER}" data-work="" data-text="{_esc(name.lower())}">'
+    if folder.get('files') is not None and folder.get('bytes') is not None:
+        meta = t('show.index.files', files=folder['files'], size=size_text(folder['bytes']))
+    else:       # a marked folder is not counted; one from outside was not reached in time
+        meta = '—' if group == ORPHAN else t('show.index.not_counted')
+    return (f'<div class="row other" data-proj="{group}" data-work="" data-text="{_esc(name.lower())}">'
             f'<div class="when">{_esc(day)}<br><b>{_esc(clock)}</b></div>'
             f'<div class="main"><div class="t">{FOLDER}{_esc(name)}</div>'
-            f'<div class="meta">{_esc(t("show.index.files", files=folder["files"], size=size_text(folder["bytes"])))}</div></div>'
+            f'<div class="meta">{_esc(meta)}</div></div>'
             f'<div class="st"></div><a class="open" href="{_esc(_href(folder["dir"]) + "/")}">'
             f'{_esc(t("show.index.open_folder"))}</a></div>')
 
@@ -419,23 +473,26 @@ def build(bundles: dict, folders: list[dict], *, base: str, now: float, t, lang:
     days = t('show.index.weekdays').split(',')
     data = deliveries(bundles, folders, now=now, scratch=scratch)
     groups, past, others, hidden = data['groups'], data['past'], data['others'], data['hidden']
+    orphans = data['orphans']
     folder_name = posixpath.basename(base.rstrip('/')) or base
     day, clock = _when(now, now, days)
     counts: dict = {}
     for row in [r for _, rs in groups for r in rs] + past:
         counts[row.get('project') or ''] = counts.get(row.get('project') or '', 0) + 1
     chip = '<button class="chip" aria-pressed="{p}" data-f="{f}">{label}<span class="c">{n}</span></button>'
-    chips = [chip.format(p='true', f='', label=_esc(t('show.index.all')), n=data['shown'] + len(others))]
+    chips = [chip.format(p='true', f='', label=_esc(t('show.index.all')), n=data['shown'] + len(others) + len(orphans))]
     chips += [chip.format(p='false', f=_esc(name), label=_esc(name or t('show.index.no_project')), n=n)
               for name, n in counts.items()]
     if others:
         chips.append(chip.format(p='false', f=OTHER, label=_esc(t('show.index.other_chip')), n=len(others)))
+    if orphans:
+        chips.append(chip.format(p='false', f=ORPHAN, label=_esc(t('show.index.orphan_chip')), n=len(orphans)))
     out = [f'<!doctype html>\n<html lang="{_esc(lang)}">\n<head>\n<meta charset="utf-8">\n'
            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
            f'<meta name="generator" content="{MARK}">\n<title>{_esc(t("show.index.title", folder=folder_name))}</title>\n'
            f'<style>{STYLE}</style>\n</head>\n<body>\n<div class="wrap" id="list">\n'
            f'<div class="idx-head"><span class="h">{_esc(folder_name)}</span><span class="m">'
-           f'{_esc(t("show.index.summary", shown=data["shown"], others=len(others), when=f"{day} {clock}"))}</span>'
+           f'{_esc(t("show.index.summary", shown=data["shown"], others=len(others) + len(orphans), when=f"{day} {clock}"))}</span>'
            f'<input type="search" placeholder="{_esc(t("show.index.search"))}" aria-label="{_esc(t("show.index.search"))}"></div>\n'
            f'<div class="chips">{"".join(chips)}</div>\n'
            f'<div class="workbar note hide">{_esc(t("show.index.work"))} <b></b> · '
@@ -450,6 +507,10 @@ def build(bundles: dict, folders: list[dict], *, base: str, now: float, t, lang:
         out.append(f'<section class="sec" data-group data-proj="{OTHER}"><h3>{_esc(t("show.index.others"))}'
                    f'<span class="c">{len(others)}</span><span class="r">{_esc(t("show.index.others_note"))}</span></h3>'
                    + ''.join(_other_row(f, t, now, days) for f in others) + '</section>\n')
+    if orphans:
+        out.append(f'<section class="sec" data-group data-proj="{ORPHAN}"><h3>{_esc(t("show.index.orphans"))}'
+                   f'<span class="c">{len(orphans)}</span><span class="r">{_esc(t("show.index.orphans_note"))}</span></h3>'
+                   + ''.join(_other_row(f, t, now, days, ORPHAN) for f in orphans) + '</section>\n')
     if past:
         out.append(f'<details class="past" data-group><summary>{_esc(t("show.index.past", count=len(past)))}</summary>'
                    + ''.join(_row(r, t, now, days) for r in past) + '</details>\n')
