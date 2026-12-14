@@ -1495,7 +1495,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             if upsert is None or replaced:  # a kept body keeps its capsule as well
                 refresh_capsule(existing, body_replaced=True)
             operation = _capture_v2_operation(
-                con, "put", post_ids=[existing], reason="source-upsert"
+                con, "put", post_ids=[existing],
+                reason="tidy-undo-update" if journal_action == "tidy-undo" else "source-upsert"
             )
             if before_commit is not None:
                 before_commit(con, operation["op_id"])
@@ -2612,9 +2613,13 @@ _REFERENCE_CHANGE_MAX_LINES = 4
 _REFERENCE_CHANGE_MAX_BYTES = 512
 
 
+def _normalized_reference_body(body):
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]+", " ", body or "").strip()
+
+
 def reference_digest(body) -> str:
-    """Fingerprint the same normalized text the bootstrap renderer carries."""
-    return hashlib.sha256(bootstrap_clean_body(body).encode("utf-8")).hexdigest()
+    """A correction past the displayed excerpt still changes the record."""
+    return hashlib.sha256(_normalized_reference_body(body).encode("utf-8")).hexdigest()
 
 
 def _reference_recipient_matches(topics, known, main_session, owner_field_only=False):
@@ -2680,9 +2685,7 @@ def reference_snapshot(ids, *, project, labels, main_session=False, strict=False
         for rid, headline, body, topics in rows:
             if not _reference_recipient_matches(topics or [], known, main_session, owner_field_only):
                 continue
-            result[rid] = {"headline": _reference_headline(headline)}
-            if not bootstrap_clean_body(body).endswith(BOOTSTRAP_TRUNCATION_SUFFIX):
-                result[rid]["body_sha256"] = reference_digest(body)
+            result[rid] = {"headline": _reference_headline(headline), "body_sha256": reference_digest(body)}
         return result
     except (sqlite3.Error, OSError, ValueError, TypeError):
         if strict:
@@ -2846,7 +2849,7 @@ def reference_change_lines(changes, *, titles_only=False):
 
 def bootstrap_clean_body(body, per_record_bytes=1600):
     """The body text exactly as a worker prompt carries it (control characters out, bounded)."""
-    clean = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]+", " ", body or "").strip()
+    clean = _normalized_reference_body(body)
     if len(clean.encode("utf-8")) > per_record_bytes:
         clean = _utf8_prefix(clean, per_record_bytes).rstrip() + BOOTSTRAP_TRUNCATION_SUFFIX
     return clean

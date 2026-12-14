@@ -94,6 +94,10 @@ that missing content explicitly rather than showing a blank change.
 - Populate a concise headline plus bounded aliases, entities, and topics. These form the retrieval capsule and topic index; the full body remains evidence read on demand.
 - A manual `mem add` should pass `--headline`/`--alias`/`--entity`/`--topic` explicitly: an empty capsule is not retrievable through capsule-first recall or prompt candidates. `write_record` mechanically extracts file paths, commit hashes, backtick identifiers, and ID-shaped tokens (e.g. `D-40`, `rt-*`) from the body into `entities` as a merge-only, non-semantic safety net (D-40 boundary — extraction, not judgment); it does not replace populating `--headline`/`--alias`/`--topic` by hand. When a write arrives with no capsule fields at all and nothing was mechanically extracted, `mem add`/`mem note` print one advisory stderr line — this never blocks the write.
 - Preserve changed decisions with `supersede` so default reads see one active canonical path while historical rows remain auditable.
+- Resolving a conflict is a new decision even when the person keeps the same wording.
+  Undoing an earlier preference batch must preserve that decision on every replica.
+- When the complete text is available, fingerprint the full normalized preference before
+  shortening it for display. An archived excerpt alone cannot establish its missing text.
 - When a transcript row contains another session's message, each part written by the person keeps
   the row's time. Keep separate text blocks distinct when one carries a complete sender tail.
   Use the reader's recorded positions to identify the person's words. A role label inside a

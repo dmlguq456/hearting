@@ -3332,7 +3332,7 @@ class MemoryLayerTest(TidyCase):
             con.commit()
             refs, more = runner.memory_refs(run, None)
             self.assertEqual(refs[0]["body_sha256"], hashlib.sha256("첫 지시".encode()).hexdigest())
-            self.assertNotIn("body_sha256", refs[2])
+            self.assertEqual(refs[2]["body_sha256"], hashlib.sha256(("긴 본문" * 400).encode()).hexdigest())
             issued = self.update(refs=refs, more=more, batch="b1", status="applied")
             files = {path: path.read_bytes() for path in (self.state / "cards").iterdir()
                      if path.suffix in (".json", ".md")}
@@ -3342,11 +3342,15 @@ class MemoryLayerTest(TidyCase):
             refreshed, more = runner.memory_refs(run, None)
             self.assertEqual(self.update(refs=refreshed, more=more, batch="b1", status="applied"), issued)
             con.execute("UPDATE records SET headline='현재 제목' WHERE id='a'")
+            con.execute("UPDATE records SET body=?, headline='변경한 긴 지시' WHERE id='long'",
+                        ("긴 본문" * 400 + " 뒤쪽 교정",))
             con.commit()
 
         self.confirmed_handover("claude", "sid-A", "sid-successor")
         got = self.hook("claude", "start", "sid-successor", "--source", "clear")
         self.assertIn("- a [이후 갱신] 현재 제목", got.splitlines())
+        self.assertIn("- long [이후 갱신] 변경한 긴 지시", got.splitlines())
+        self.assertNotIn("뒤쪽 교정", got)
         self.assertIn("- unchanged [새] 그대로인 제목", got.splitlines())
         self.assertNotIn("바뀐 본문", got)
         self.assertLessEqual(len(got.encode()), st.INJECTION_MAX_BYTES)

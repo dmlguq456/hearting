@@ -269,6 +269,46 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
     test_undo_still_finds_its_own_state_after_an_exchange_reorders_it = None
     test_one_rule_stays_one_id_across_stores = None
 
+    def test_undo_preserves_a_later_resolution_that_selected_the_same_body(self):
+        def current(replica, rid):
+            with sqlite3.connect(self.root / f"store-{replica}" / "memory.db") as con:
+                return con.execute("SELECT status, body, headline, op_id FROM records "
+                                   "JOIN sync_frontier ON id=record_id WHERE id=?", (rid,)).fetchall()
+
+        for kind in ("add", "update", "same-text", "legacy"):
+            with self.subTest(kind=kind):
+                key = "date-" + kind
+                batch = "local-" + kind
+                if kind == "update":
+                    self.tidy("a", "seed", FIRST, SAID_FIRST, T1, key=key)
+                    self.sync("a", "b")
+                local = self.tidy("a", batch, LAST, SAID_LAST, T2, key=key)
+                rid, = local["preference_updated" if kind == "update" else "added"]
+                journal = self.root / "state-a/hearting/session-tidy/runs" / batch / "undo.json"
+                if kind == "legacy":
+                    doc = json.loads(journal.read_text())
+                    for field in ("write_op", "applied_sha"):
+                        doc["ops"][0].pop(field, None)
+                    journal.write_text(json.dumps(doc))
+                self.tidy("b", "peer-" + kind, OTHER, SAID_OTHER, T3, key=key)
+                self.sync("a", "b", "a")
+                variants = json.loads(self.mem("a", "show-conflict", rid, "--json").stdout)["variants"]
+                title = [] if kind == "same-text" else ["--headline", "Selected in a later resolution"]
+                self.mem("a", "resolve", rid, LAST, *title, "--parents", *(v["op_id"] for v in variants))
+                self.sync("a", "b")
+                chosen = current("a", rid)
+                self.assertEqual(len(chosen), 1)
+                self.assertEqual(chosen[0][:2], ("active", LAST))
+                if title:
+                    self.assertEqual(chosen[0][2], title[1])
+                self.assertEqual(current("b", rid), chosen)
+                undo = self.mem("a", "tidy-undo", batch, ok=False)
+                self.assertEqual(undo.returncode, 1, undo.stdout)
+                self.assertFalse(json.loads(journal.read_text())["undone"])
+                self.sync("a", "b")
+                for replica in ("a", "b"):
+                    self.assertEqual(current(replica, rid), chosen)
+
     def test_an_older_builds_id_is_the_rules_address_on_both_stores(self):
         rid = self.driver("a", (
             "from pathlib import Path\n"

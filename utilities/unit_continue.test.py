@@ -712,6 +712,21 @@ class MemoryChangesPromptTest(unittest.TestCase):
         for rid in ("A", "conflict", "title-only", "excerpt", "hidden"):
             self.assertNotIn(rid + "=", got)
 
+    def test_two_long_corrections_with_the_same_excerpt_are_each_reported_once(self):
+        self.record()
+        self.archive(FIRST, self.saved_prompt([("A", "표 v1")]))
+        common = "날짜 열 위치 " * 130
+        self.update(body=common + "마지막 열", headline="표 위치")
+        first = self.prompt()
+        self.assertIn("- A [이후 갱신] 표 위치 (mem show A --no-touch)", first)
+        self.archive(self.SECOND, first, session="resumed", continues_attempt_id=FIRST)
+        self.update(body=common + "둘째 열")
+        second = self.prompt(self.SECOND, self.THIRD)
+        self.assertIn("- A [이후 갱신] 표 위치 (mem show A --no-touch)", second)
+        self.assertNotIn(common, second)
+        self.archive(self.THIRD, second, session="resumed", continues_attempt_id=self.SECOND)
+        self.assertNotIn(self.wb._CHANGES_HEAD, self.prompt(self.THIRD, self.FOURTH))
+
     def test_caps_keep_complete_utf8_lines_and_defer_unshown_updates(self):
         ids = [f"mem-{i}" for i in range(6)]
         # Each long fallback line fits alone, while two together exceed 512 bytes.

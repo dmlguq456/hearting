@@ -536,6 +536,18 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(self.mem("tidy-undo", "b1", ok=False).returncode, 1)
         self.assertEqual(self.active()[rid]["body"], "Dates go nowhere.")
 
+    def test_undo_can_return_through_two_fully_reversed_later_updates(self):
+        (rid,) = self.tidy([self.pref_action(source_key="sequence")], "initial", convo(("user", SAID, T1)))["added"]
+        for batch, body, quote, when in (("last", LAST, SAID_LAST, T2), ("title", OTHER_RULE, "use title", T3)):
+            result = self.tidy([self.pref_action(body=body, quote=quote, source_key="sequence")],
+                               batch, convo(("user", quote, when)))
+            self.assertEqual(result["preference_updated"], [rid])
+        for batch, expected in (("title", LAST), ("last", RULE)):
+            self.mem("tidy-undo", batch)
+            self.assertEqual(self.active()[rid]["body"], expected)
+        self.mem("tidy-undo", "initial")
+        self.assertEqual(self.record(rid)[0], "superseded")
+
     def test_a_quote_in_rows_said_at_different_times_has_no_order(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T2)))["added"]
         text = convo(("user", "Always use blue.", T1), ("user", "Never use blue.", T3))
