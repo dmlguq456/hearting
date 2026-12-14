@@ -1423,7 +1423,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
           const at=C.set.indexOf(r),kind=at>=0?plan.kinds[at]:kindCell(r),cell=kind?kind[plan.level]:[],name=fit(titleOf(r),plan.title-shift);
           const parts=[...row,...name,pad(plan.title-shift-size(name)),text(' │ '),...doer,pad(ow-size(doer)),text(' │ '),
             ...(p.gauge5||[]),pad(gw-size(p.gauge5||[])),text(' │ '),...cell];
-          const end=stamp.length?[text(' '),...stamp]:[],left=cut(parts,inner-size(end));clipped=size(parts)>inner-size(end);
+          const end=[...(stamp.length?[text(' '),...stamp]:[]),...(r.retry_at?[text(' 재개 '+clean(r.retry_at),'dim')]:[])],left=cut(parts,inner-size(end));clipped=size(parts)>inner-size(end);
           return [...left,pad(inner-size(left)-size(end)),...end];
         }
         // The title gives way first, but keeps half of what the stage column would take.
@@ -1431,14 +1431,14 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         const base=[...row,...name,pad(titleWidth-shift-size(name)),text(' │ '),...doer,pad(ow-size(doer)),text(' │ '),
           ...(p.gauge5||[]),pad(gw-size(p.gauge5||[]))];
         // The elapsed time keeps the right edge; the stage gives way first, whole (spec rule 30 (d)).
-        const end=stamp.length?[text(' '),...stamp]:[],whole=[...base,text(' │ '),...third(r)];
+        const end=[...(stamp.length?[text(' '),...stamp]:[]),...(r.retry_at?[text(' 재개 '+clean(r.retry_at),'dim')]:[])],whole=[...base,text(' │ '),...third(r)];
         const left=cut(third(r).length&&size(whole)<=inner-size(end)?whole:base,inner-size(end));clipped=size(base)>inner-size(end);
         return [...left,pad(inner-size(left)-size(end)),...end];
       }
       // As in leadRow(): the title gives way first, and each fixed value
       // (harness, model, context, time) shows whole or not at all.
       const H=p.harness?[p.harness]:[],M=p.model_text?[p.model_text]:[],C=p.ctx?[p.ctx]:[];
-      const E=routeCols.elapsed?[text(' '.repeat(routeCols.elapsed-measure(r.elapsed||''))+(r.elapsed||''))]:[];
+      const E=[...(routeCols.elapsed?[text(' '.repeat(routeCols.elapsed-measure(r.elapsed||''))+(r.elapsed||''))]:[]),...(r.retry_at?[text(' 재개 '+clean(r.retry_at),'dim')]:[])];
       const drops=routeLine==='model'?[[H,M,C],[H,M],[H],[]]:[[H,C,E],[H,E],[E],[]];
       const join=values=>values.filter(x=>x.length).flatMap((x,i)=>i?[text(' '),...x]:x);
       const right=drops.map(join).find(values=>!values.length||inner-2-size(values)-1>=4)||[];
@@ -1770,13 +1770,13 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(!chains[0].length)return null;
       const wait=directionWait(r)?[text(' · ','dim'),text(t('direction_wait','waiting for direction'),'dim')]:[];
       const width=inner,room=width-2;     // the box's inner width, read now (the row is drawn after the box's width is given back)
-      const time=clean(r.elapsed||'').trim(),end=time?measure(time)+1:0;
+      const time=clean(r.elapsed||'').trim(),retry=r.retry_at?[text(' 재개 '+clean(r.retry_at),'dim')]:[],end=time?measure(time)+1+size(retry):size(retry);
       // `blink`: the first line's dot pulses; `stage.blinks`: the stage's name blinks where it stands on this line, and the dot then stands still.
       return (blink,stage=null)=>{
         const finish=(body,named=false)=>{
           const dot=blink&&!(named&&stage&&stage.blinks);
           const mark=wait.length?{...text('◑','g_blocked'),role:'state:blocked'}:live(r)?zonePaint(r,dot?pulse('●'):{...text('●','g_work'),role:'state:working'}):routeGlyph(r);
-          const row=[mark,text(' '),...body],out=time?[...row,pad(Math.max(1,width-size(row)-measure(time))),text(time,'dim')]:row;
+          const row=[mark,text(' '),...body],out=time?[...row,pad(Math.max(1,width-size(row)-measure(time)-size(retry))),text(time,'dim'),...retry]:(retry.length?[...row,...retry]:row);
           out.named=named;       // (whether the stage's name stands on this line: the caller draws the stage line apart when it does not)
           return out;
         };
@@ -2191,6 +2191,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // goes first. The kind is this session's own (all its commands are), so it takes no harness color (PEERS and requests color another
     // session's). Short of rows the second rows go after the output's line and before the rows, the last command's first (`take.SHELL_TWO`).
     const shells=view.tab==='work'&&Array.isArray(model.shells)?model.shells.filter(j=>j&&typeof j==='object'&&clean(j.name).trim()):[];
+    // 12-14 (the person: "예약같은 정보들은 패널에 어떻게 뜨게 못하나?"): the work tab's SCHEDULED box, under SHELL:
+    // reservations this session left behind (systemd user timers), one row each: its
+    // mark (`◷` scheduled, `✓` ran, `✕` failed, `◌` cancelled-suspected/unknown), its elapse, its name and the
+    // state word at the right. Short of rows it gives way before SHELL (the ladder below); a press opens the popup.
+    const scheduled=view.tab==='work'&&Array.isArray(model.scheduled)?model.scheduled.filter(j=>j&&typeof j==='object'&&clean(j.name).trim()):[];
     const shellTail=()=>take.SHELL_TAIL>0&&take.SHELL>0&&shells[0]?.state==='running'&&Array.isArray(shells[0].lines)&&clean(shells[0].lines.at(-1)||'').trim()?1:0;
     const shellSecond=j=>{
       const kind=clean(j.kind).trim(),detail=clean(j.detail).trim(),room=inner-box-2,program=detail.split(/\s+/)[0]||'';
@@ -2217,6 +2222,22 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       block.push(boxBottom('dim',hidden?hiddenNote('↓',hidden):[],act,hidden?hiddenShort('↓',hidden):[]));
       return block;
     };
+    const schedSize=()=>!kept.SCHEDULED?0:take.SCHEDULED>0?2+Math.min(take.SCHEDULED,scheduled.length):1;
+    const schedLine=j=>{
+      const room=inner-box,mark=text(clean(j.mark)||'◌',j.mark_key||'dim');
+      const when=clean(j.when)?[text(clean(j.when),'dim'),text(' ')]:[];
+      const word=clean(j.word)?[text(' '),text(clean(j.word),'dim')]:[];
+      const name=cut([text(clean(j.name),'loc_repo')],Math.max(0,room-size([mark])-1-size(when)-size(word)));
+      return [mark,text(' '),...when,...name,pad(room-size([mark])-1-size(when)-size(name)-size(word)),...word];
+    };
+    const scheduledBlock=()=>{
+      const count=String(scheduled.length),act='popup:SCHEDULED',head=[text(count,'g_idle'),text(' '),{...text('SCHEDULED','dim'),role:'title'}];
+      if(!(take.SCHEDULED>0))return [{parts:sectionHead([head[0]],'SCHEDULED'),action:act}];
+      const n=Math.min(take.SCHEDULED,scheduled.length),hidden=scheduled.length-n,block=[boxTop(head,'dim',{action:act,arrow:true})];
+      scheduled.slice(0,n).forEach(j=>{block.push(boxRow({parts:schedLine(j),action:act},'dim'));});
+      block.push(boxBottom('dim',hidden?hiddenNote('↓',hidden):[],act,hidden?hiddenShort('↓',hidden):[]));
+      return block;
+    };
     // The sections in order, each with the most rows it takes and its rows at a given count.
     const SECTIONS=[
       {name:'QUESTIONS',on:asked,max:3,head:()=>sectionHead(questionCount?[{...text(questionCount,'g_blocked'),role:'accent'}]:[],summary?.label||'QUESTIONS',
@@ -2225,6 +2246,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         rows:()=>questionRows(),action:'question',groups:model.wait?['wait']:[]},
       {name:'ROUTE',on:!!routeTitle,box:true},
       {name:'SHELL',on:shells.length>0,max:Math.min(shells.length,SHELL_MAX),shell:true},
+      {name:'SCHEDULED',on:scheduled.length>0,max:Math.min(scheduled.length,3)},
       {name:'STATUS',on:!!recordStatus,max:0,head:()=>listHeadOf({name:'STATUS',doc:recordStatus,total:Math.max(sentItems(recordStatus).length,listTotalOf(recordStatus))},false),
         rows:()=>[],action:'popup:STATUS'},
       // 12-08 (the person: "아냐 패널에 전부 동등한 위치로 뜨게해"): the memo board, a head as STATUS's; a press opens its popup.
@@ -2257,7 +2279,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const boxedQuestions=()=>keepQuestionBox&&kept.QUESTIONS&&((keepSent&&sentSource.length>0)||!!summary||(keepGuide&&!!guide));
     const questionRowsIn=()=>boxedQuestions()?within(questionRows):questionRows();
     const sectionRows=s=>s.name==='QUESTIONS'?questionRowsIn():s.rows(take[s.name]);
-    const sectionSize=s=>s.shell?shellSize():!kept[s.name]?0:s.box?routeBox():(s.name==='QUESTIONS'&&boxedQuestions()?2:1)+sectionRows(s).length;
+    const sectionSize=s=>s.name==='SCHEDULED'?schedSize():s.shell?shellSize():!kept[s.name]?0:s.box?routeBox():(s.name==='QUESTIONS'&&boxedQuestions()?2:1)+sectionRows(s).length;
     const core=top.length-spacers.size-metaGaps.size-optional.size-gitRows.size-extra.size-listRows.size,heldGitRows=[...heldRows].filter(i=>gitRows.has(i)).length;
     let keepHeld=true,keepGit=true,keepSpacers=true,keepMetaGap=true,keepOptional=true,keepMulti=true,keepExtra=true,keepQuota=quota.length>0,keepFootRule=true,keepQuestionBox=true;
     // 11-16 (the person: "그 라우트는 다른 하네스도 쓰니까 usage에 3가지를 전부 띄우는게 좋겠어" / "구분줄을 USAGE로 해서 넣자"): the
@@ -2642,6 +2664,12 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     if(!usageOn)give(()=>!!footBase(),()=>{keepFootRule=false;},()=>{keepFootRule=true;});
     // (12-01: a route title's second rows, the middle's, give way on their own, just before the head's further rows, `keepExtra`, the frame's;
     // they come back only after the route's NOW rows, as the route steps below do.)
+    // (12-14: SCHEDULED gives way before SHELL's tail: its rows go one by one, then its head.)
+    give(()=>kept.SCHEDULED&&take.SCHEDULED>1,()=>{take.SCHEDULED--;},()=>{take.SCHEDULED++;},'route');
+    give(()=>kept.SCHEDULED&&take.SCHEDULED>0,()=>{take.SCHEDULED=0;},()=>{take.SCHEDULED=1;},'route');
+    // (12-14 R3: short of rows the whole SCHEDULED section yields, head included,
+    // before SHELL gives up anything — a reservation never crowds out a live command.)
+    give(()=>kept.SCHEDULED,()=>{kept.SCHEDULED=false;},()=>{kept.SCHEDULED=true;},'route');
     give(()=>kept.SHELL&&shellTail()>0,()=>{take.SHELL_TAIL=0;},()=>{take.SHELL_TAIL=1;},'route');
     // (12-09: one second row a step, the last command's first.)
     give(()=>kept.SHELL&&shellTwos()>0,()=>{take.SHELL_TWO=shellTwos()-1;},()=>{take.SHELL_TWO++;},'route');
@@ -2823,7 +2851,7 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(!kept[s.name])continue;
       // QUESTIONS never gives its place to the structural rows above it: those go first (`lastRow`).
       if(s.name!=='QUESTIONS'&&content.length+topSpare+lower.length+sectionSize(s)+(['MESSAGES','MEM','STATUS','BACKLOG'].includes(s.name)?footRule():0)>budget-1)break;
-      if(s.shell){for(const item of shellBlock())add(item.parts,item.action,item.groups);continue;}
+      if(s.shell||s.name==='SCHEDULED'){for(const item of (s.name==='SCHEDULED'?scheduledBlock():shellBlock()))add(item.parts,item.action,item.groups);continue;}
       if(s.box){
         // The rows the route box takes, for the host's wheel (panel rows, as hits count them).
         const {block,area}=routeBlockOf();
@@ -3342,6 +3370,23 @@ function shellBody({model={},columns=72,cellWidth}={}){
   }
   return out.length?out:[[text('·')]];
 }
+// 12-14: the SCHEDULED popup's rows, from the rows the panel already holds: each reservation's mark, name and
+// elapse, then its state word, its source and the evidence it was tied to its session by.
+function scheduledBody({model={},columns=72,cellWidth}={}){
+  const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
+  const styles=model.styles||{},text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
+  const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
+  const wrapText=makeWrapText(measure,text,clean),out=[];
+  for(const j of (Array.isArray(model.scheduled)?model.scheduled:[]).filter(j=>j&&typeof j==='object'&&clean(j.name).trim())){
+    if(out.length)out.push([]);
+    const mark=clean(j.mark)||'·',head=wrapText(clean(j.name)+(clean(j.when)?'  '+clean(j.when):''),'loc_repo',columns,' '.repeat(measure(mark)+1));
+    if(head.length)head[0][0]=text(mark+' ',j.mark_key||'dim');
+    out.push(...head);
+    for(const [word,value] of [['state',j.word],['source',j.source],['evidence',j.evidence]])
+      if(clean(value).trim())out.push(...wrapText(word+'  '+clean(value),'dim',columns));
+  }
+  return out.length?out:[[text('·')]];
+}
 // 11-15 (popup design E): the MESSAGES popup's rows: the requests this session sent or received
 // (their numbers, reports and body) and the recent messages, the newest first, each its head (the
 // direction, the other session, then dim harness, time, kind and a sent one's delivery state) and
@@ -3639,7 +3684,7 @@ function stageWordOf(shape){return /^staged/.test(shape)?'staged':/^(|unknown|fr
 function stageLeadOf(r){const word=stageWordOf(String((r&&r.shape)||''));return word==='staged'?'':word;}
 function stageLinedOf(r){const shape=String((r&&r.shape)||''),n=Array.isArray(r&&r.stages)?r.stages.length:0;
   return shape!=='framed'&&(/^staged/.test(shape)?n>0:n>1);}
-module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,veil,
+module.exports={render,tabs:TABS,keyRows,defaults,fields,fleetDefaults,change,appearance,groundTone,options:OPTIONS,SPIN,FACES,breathStep,popup,popupWidth,popupRoom,messagesBody,memoryBody,shellBody,scheduledBody,veil,
   RULE:{PEAK:RULE_PEAK,FADE:RULE_FADE,SCAN:RULE_SCAN,REST:RULE_REST,EASE:RULE_EASE},scanAt,WAVE:{COUNT:WAVE_COUNT,LAP:WAVE_LAP,STEPS:WAVE_STEPS,PEAK:WAVE_PEAK,FLOOR:WAVE_FLOOR,MIN:WAVE_MIN},
   BORDER:{LIT:BORDER_LIT,ARC:BORDER_ARC,LAP:BORDER_LAP,SHADES:BORDER_SHADES,BREATHE:BORDER_BREATHE,BREATHE_STEPS:BORDER_BREATHE_STEPS,BREATHE_STEPS_256:BORDER_BREATHE_STEPS_256}};
 module.exports.routesBody=routesBody;

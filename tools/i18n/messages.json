@@ -2682,6 +2682,26 @@
    "en": "Saved",
    "ko": "저장됨"
   },
+  "fleet.session_panel.sched_cancelled": {
+   "en": "suspected cancelled",
+   "ko": "취소로 보임"
+  },
+  "fleet.session_panel.sched_failed": {
+   "en": "failed",
+   "ko": "실패"
+  },
+  "fleet.session_panel.sched_ran": {
+   "en": "ran",
+   "ko": "실행됨"
+  },
+  "fleet.session_panel.sched_scheduled": {
+   "en": "scheduled",
+   "ko": "예약"
+  },
+  "fleet.session_panel.sched_unknown": {
+   "en": "outcome unknown",
+   "ko": "결과 알 수 없음"
+  },
   "fleet.session_panel.settings": {
    "en": "Settings",
    "ko": "설정"
