@@ -5934,6 +5934,22 @@ tr.selected{background:#dde}
 .detail dt{font-weight:bold}
 .detail dd{margin:0 0 .25em 0}
 code{background:#eee;padding:.1em .3em}
+.graph-sec{margin-top:1em;border-top:1px solid #ccc;padding-top:.5em}
+.graph-sec svg{display:block;width:100%;height:auto;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px}
+.gnode{cursor:pointer}
+.gnode text{text-anchor:middle;pointer-events:none;fill:#1e293b}
+.gnode .kind{font-size:25px;fill:#64748b}
+.gnode .head{font-size:25px}
+.gnode rect{fill:#fff;stroke:#94a3b8}
+.gnode.center rect{fill:#e0f2fe;stroke:#0369a1}
+.gnode:hover rect{stroke:#1e293b}
+.gedge-link{stroke:#0369a1;stroke-width:2}
+.gedge-canon{stroke:#b45309;stroke-width:2.2}
+.gedge-weak{stroke:#64748b;stroke-width:1.6;stroke-dasharray:5 5}
+#gtip{position:fixed;pointer-events:none;background:#fff;border:1px solid #94a3b8;border-radius:8px;padding:8px 10px;font-size:12px;max-width:340px;display:none;z-index:10;line-height:1.5;color:#1e293b;box-shadow:0 2px 8px rgba(0,0,0,.15)}
+.gcontrols{display:flex;gap:1em;align-items:center;flex-wrap:wrap;margin:.4em 0}
+.gcontrols button.on{background:#0369a1;color:#fff;border-color:#0369a1}
+.gnote{font-size:12px;color:#475569;margin-top:.3em}
 </style>
 </head>
 <body>
@@ -5965,6 +5981,7 @@ code{background:#eee;padding:.1em .3em}
 <th>delivery</th><th>cwd_origin</th><th>created</th><th>updated</th><th>strength</th><th>last_accessed</th>
 </tr></thead><tbody id="rows"></tbody></table>
 <div id="detail" class="detail" hidden></div>
+<div id="gtip"></div>
 <script type="application/json" id="data">__ROWS_JSON__</script>
 <script>
 "use strict";
@@ -5995,6 +6012,14 @@ function show(row){
   btn.addEventListener("click", () => { navigator.clipboard?.writeText(cmd); });
   p.append("Read the body with: ", code, " ", btn);
   d.appendChild(p);
+  const back=document.createElement("button"); back.textContent="\u2190 \uBAA9\uB85D\uC73C\uB85C";
+  back.addEventListener("click", () => {
+    d.hidden=true;
+    document.querySelectorAll("tr.selected").forEach(x => x.classList.remove("selected"));
+    $("rows").scrollIntoView();
+  });
+  d.appendChild(back);
+  showGraph(row, d);
   document.querySelectorAll("tr.selected").forEach(t => t.classList.remove("selected"));
 }
 function render(){
@@ -6026,6 +6051,212 @@ function render(){
 }
 for (const id of ["q","f-tier","f-scope","f-type","f-status","f-delivery","f-cwd","sort","show-superseded","show-graveyard"])
   $(id).addEventListener("input", render);
+/* graph-block-start */
+function buildGraphAdj(rows, edges) {
+  const adj = new Map(rows.map(r => [r.id, new Map()]));
+  for (const e of edges || []) {
+    if (!adj.has(e.a) || !adj.has(e.b) || e.a === e.b) continue;
+    for (const [x, y] of [[e.a, e.b], [e.b, e.a]]) {
+      if (!adj.get(x).has(y)) adj.get(x).set(y, new Set());
+      adj.get(x).get(y).add(e.t);
+    }
+  }
+  return adj;
+}
+const GN = new Map(DATA.rows.map(r => [r.id, r]));
+const GADJ = buildGraphAdj(DATA.rows, (DATA.graph && DATA.graph.edges) || []);
+let gShowWeak = false;
+let gMaxDepth = 2;
+const GCX = 930, GCY = 930, GR1 = 460, GR2 = 650, GRW = 840;
+function gWeakShared(a, b, nodeMap) {
+  const A = nodeMap.get(a), B = nodeMap.get(b);
+  if (!A || !B) return false;
+  if ((A.topics || []).some(x => (B.topics || []).includes(x))) return true;
+  return (A.entities || []).some(x => (B.entities || []).includes(x));
+}
+function graphReachable(centerId, adj) {
+  const seen = new Set([centerId]);
+  let frontier = [centerId];
+  for (let d = 0; d < gMaxDepth; d++) {
+    const next = [];
+    for (const id of frontier) {
+      for (const nb of (adj.get(id) || new Map()).keys()) {
+        if (!seen.has(nb)) { seen.add(nb); next.push(nb); }
+      }
+    }
+    frontier = next;
+  }
+  return seen.size - 1;
+}
+function graphLayout(centerId, nodeMap, adj) {
+  const maxNodes = 30;
+  const deg = id => (adj.get(id) ? adj.get(id).size : 0);
+  const fit = r => Math.floor(Math.PI / Math.asin(Math.min(1, 178 / (2 * r))));
+  const pos = new Map([[centerId, {x: GCX, y: GCY, ring: 0}]]);
+  const place = (ids, r, ring) => {
+    const taken = ids.slice(0, Math.min(maxNodes - pos.size, fit(r)));
+    taken.forEach((id, i) => {
+      const a = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(taken.length, 1);
+      pos.set(id, {x: GCX + r * Math.cos(a), y: GCY + r * Math.sin(a), ring});
+    });
+  };
+  const ring1 = [...(adj.get(centerId) || new Map()).keys()].sort((a, b) => deg(b) - deg(a));
+  place(ring1, GR1, 1);
+  if (gMaxDepth >= 2 && pos.size < maxNodes) {
+    const cand = [];
+    for (const parent of [...pos.keys()]) {
+      if (parent === centerId) continue;
+      const sibs = [...(adj.get(parent) || new Map()).keys()]
+        .filter(id => !pos.has(id) && id !== centerId)
+        .sort((a, b) => deg(b) - deg(a));
+      for (const id of sibs) if (!cand.includes(id)) cand.push(id);
+    }
+    place(cand, GR2, 2);
+  }
+  if (gShowWeak && pos.size < maxNodes) {
+    const weakIds = [...nodeMap.keys()].filter(id => id !== centerId && !pos.has(id) && gWeakShared(centerId, id, nodeMap));
+    place(weakIds, GRW, 3);
+  }
+  return pos;
+}
+function edgePoint(from, to, hw, hh) {
+  const dx = to.x - from.x, dy = to.y - from.y;
+  const t = Math.min(dx ? hw / Math.abs(dx) : Infinity, dy ? hh / Math.abs(dy) : Infinity);
+  return {x: to.x - dx * t, y: to.y - dy * t};
+}
+/* graph-block-end */
+const GNS = "http://www.w3.org/2000/svg";
+function gel(tag, attrs) {
+  const e = document.createElementNS(GNS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  return e;
+}
+function renderGraph(centerId, svg, noteEl) {
+  const row = GN.get(centerId);
+  while (svg.childNodes.length) svg.removeChild(svg.firstChild);
+  const defs = gel("defs", {});
+  const marker = gel("marker", {id: "g-arrow-canon", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse"});
+  marker.appendChild(gel("path", {d: "M0,0 L10,5 L0,10 z", fill: "#b45309"}));
+  defs.appendChild(marker);
+  svg.appendChild(defs);
+  const pos = graphLayout(centerId, GN, GADJ);
+  const shown = new Set(pos.keys());
+  const lines = gel("g", {});
+  const drawn = new Set();
+  for (const e of (DATA.graph && DATA.graph.edges) || []) {
+    if (!shown.has(e.a) || !shown.has(e.b)) continue;
+    const key = e.t === "canon" ? e.a + ">" + e.b + e.t : [e.a, e.b].sort().join("|") + e.t;
+    if (drawn.has(key)) continue;
+    drawn.add(key);
+    const A = pos.get(e.a), B = pos.get(e.b);
+    const wa = e.a === centerId ? 240 : 170, ha = 64, wb = e.b === centerId ? 240 : 170, hb = 64;
+    const S = edgePoint(B, A, wa / 2, ha / 2), E = edgePoint(A, B, wb / 2, hb / 2);
+    const ln = gel("line", {x1: S.x, y1: S.y, x2: E.x, y2: E.y, class: e.t === "canon" ? "gedge-canon" : "gedge-link"});
+    if (e.t === "canon") ln.setAttribute("marker-end", "url(#g-arrow-canon)");
+    lines.appendChild(ln);
+  }
+  if (gShowWeak) {
+    const ids = [...shown];
+    for (let i = 0; i < ids.length; i++) {
+      for (let j = i + 1; j < ids.length; j++) {
+        const a = ids[i], b = ids[j];
+        if (!(pos.get(a).ring <= 1 || pos.get(b).ring <= 1)) continue;
+        if (GADJ.get(a) && GADJ.get(a).has(b)) continue;
+        if (!gWeakShared(a, b, GN)) continue;
+        const A = pos.get(a), B = pos.get(b);
+        const wa = a === centerId ? 240 : 170, wb = b === centerId ? 240 : 170;
+        const S = edgePoint(B, A, wa / 2, 32), E = edgePoint(A, B, wb / 2, 32);
+        lines.appendChild(gel("line", {x1: S.x, y1: S.y, x2: E.x, y2: E.y, class: "gedge-weak"}));
+      }
+    }
+  }
+  svg.appendChild(lines);
+  const tip = $("gtip");
+  for (const [id, p] of pos) {
+    const n = GN.get(id);
+    const g = gel("g", {class: "gnode" + (id === centerId ? " center" : ""), "data-id": id});
+    const title = gel("title", {});
+    title.textContent = (n.headline || "") + "\\n" + n.type + " · " + n.tier + " · " + (n.status || "") + "\\n" + id;
+    g.appendChild(title);
+    const w = id === centerId ? 240 : 170, h = id === centerId ? 64 : 64;
+    g.appendChild(gel("rect", {x: p.x - w / 2, y: p.y - h / 2, width: w, height: h, rx: 10}));
+    const t1 = gel("text", {x: p.x, y: p.y - 9, class: "kind"});
+    t1.textContent = n.type + " · " + n.tier + (n.status && n.status !== "active" ? " · " + n.status : "");
+    g.appendChild(t1);
+    const t2 = gel("text", {x: p.x, y: p.y + 21, class: "head"});
+    const head40 = (n.headline || "").slice(0, 40);
+    t2.textContent = head40 + ((n.headline || "").length > 40 ? "\u2026" : "");
+    g.appendChild(t2);
+    g.addEventListener("click", () => { if (id !== centerId) show(n); });
+    g.addEventListener("mousemove", ev => {
+      tip.style.display = "block";
+      tip.style.left = (ev.clientX + 14) + "px";
+      tip.style.top = (ev.clientY + 14) + "px";
+      tip.textContent = (n.headline || "") + "  [" + n.type + " · " + n.tier + " · " + (n.status || "") + "]";
+    });
+    g.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+    svg.appendChild(g);
+    if (t1.getComputedTextLength() > w - 18) { t1.setAttribute("textLength", w - 18); t1.setAttribute("lengthAdjust", "spacingAndGlyphs"); }
+    if (t2.getComputedTextLength() > w - 18) {
+      let label = head40;
+      while (label.length > 1) { label = label.slice(0, -1); t2.textContent = label + "\u2026"; if (t2.getComputedTextLength() <= w - 18) break; }
+      if (t2.getComputedTextLength() > w - 18) t2.textContent = "\u2026";
+    }
+  }
+  const reachable = graphReachable(centerId, GADJ);
+  const shownStrong = [...pos.values()].filter(p => p.ring <= 2).length - 1;
+  const notes = [];
+  if (reachable === 0 && pos.size === 1) notes.push("연결 없음 — 이 기록과 이어진 간선이 없습니다.");
+  if (reachable > shownStrong) notes.push("강한 연결이 많아 " + reachable + "개 중 " + shownStrong + "개만 표시합니다.");
+  let dangling = 0;
+  for (const ref of [row.canonical_id, row.superseded_by]) {
+    if (ref && ref !== centerId && !GN.has(ref)) dangling++;
+  }
+  if (dangling) notes.push("닿지 않는 참조 " + dangling + "건 — 정본·대체 대상이 목록에 없습니다.");
+  noteEl.textContent = notes.join(" ");
+}
+function showGraph(row, detail) {
+  const sec = document.createElement("div");
+  sec.className = "graph-sec";
+  const head = document.createElement("div");
+  head.textContent = "연결 따라가기";
+  head.style.fontWeight = "bold";
+  sec.appendChild(head);
+  const controls = document.createElement("div");
+  controls.className = "gcontrols";
+  const weakLabel = document.createElement("label");
+  const weakBox = document.createElement("input");
+  weakBox.type = "checkbox";
+  weakBox.checked = gShowWeak;
+  weakLabel.append(weakBox, " 약한 간선 보이기");
+  controls.appendChild(weakLabel);
+  const depthLabel = document.createElement("span");
+  depthLabel.textContent = "따라갈 단계: ";
+  const mkBtn = (label, depth) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.classList.toggle("on", gMaxDepth === depth);
+    b.addEventListener("click", () => { gMaxDepth = depth; controls.querySelectorAll("button").forEach(x => x.classList.remove("on")); b.classList.add("on"); renderGraph(row.id, svg, note); });
+    return b;
+  };
+  depthLabel.append(mkBtn("1단계", 1), " ", mkBtn("2단계", 2));
+  controls.appendChild(depthLabel);
+  sec.appendChild(controls);
+  const svg = gel("svg", {viewBox: "0 0 1860 1860", role: "img"});
+  sec.appendChild(svg);
+  const note = document.createElement("div");
+  note.className = "gnote";
+  sec.appendChild(note);
+  const legend = document.createElement("div");
+  legend.className = "gnote";
+  legend.textContent = "링크(실선) · 대체·합침 — 정본으로 가는 간선, 화살표는 대체된 옛 기록을 가리킵니다(실선) · 같은 topic·entity(약한 간선, 점선)";
+  sec.appendChild(legend);
+  detail.appendChild(sec);
+  weakBox.addEventListener("change", ev => { gShowWeak = ev.target.checked; renderGraph(row.id, svg, note); });
+  renderGraph(row.id, svg, note);
+}
+
 render();
 </script>
 </body>
@@ -6043,12 +6274,61 @@ def _browse_meta(text):
     return value
 
 
+def _browse_graph(all_rows):
+    """Strong record-to-record edges for the browse page's connection view.
+
+    Canonical/superseded references become one ``canon`` edge from the
+    successor (canonical_id / superseded_by target) to the record that points
+    at it; ``links`` entries naming another embedded record become ``link``
+    edges. References to records that are not embedded are counted as
+    missing (canonical/superseded only — loose link strings such as
+    ``commit:...`` are not record references). Bodies never enter the payload.
+    """
+    ids = {row.get("id") for row in all_rows if row.get("id")}
+    edges, seen = [], set()
+    missing = {"canonical": 0, "superseded_by": 0}
+
+    def add(a, b, kind):
+        key = (a, b, kind)
+        if a in ids and b in ids and a != b and key not in seen:
+            seen.add(key)
+            edges.append({"a": a, "b": b, "t": kind})
+
+    for row in all_rows:
+        own = row.get("id")
+        if not own:
+            continue
+        canon = row.get("canonical_id")
+        if canon and canon != own:
+            if canon in ids:
+                add(canon, own, "canon")
+            else:
+                missing["canonical"] += 1
+        sup = row.get("superseded_by")
+        if sup and sup != own and sup != canon:
+            if sup in ids:
+                add(sup, own, "canon")
+            else:
+                missing["superseded_by"] += 1
+        if row.get("_action") == "merge" and row.get("_canonical"):
+            target = row["_canonical"]
+            if target in ids:
+                add(target, own, "canon")
+            elif target != own:
+                missing["canonical"] += 1
+        for entry in row.get("links") or []:
+            if isinstance(entry, str):
+                add(own, entry, "link")
+    return {"edges": edges, "missing": missing}
+
+
 def browse(out=None):
     """Write an offline HTML page to browse every record's metadata (read-only).
 
     The database is opened `mode=ro` and no access date is touched; bodies are
     never embedded — a row's detail carries its metadata plus the copyable
-    `mem show <id> --no-touch` command. Superseded and graveyard rows ride
+    `mem show <id> --no-touch` command and a connection graph over the
+    strong canonical/link edges. Superseded and graveyard rows ride
     along hidden behind their toggles. The output defaults to the user state
     folder (outside any repository) and is written 0600."""
     if not DB.exists():
@@ -6089,10 +6369,12 @@ def browse(out=None):
                     continue
                 grave_rows.append({**{c: entry.get(c) for c in _BROWSE_META_COLUMNS
                                      if c != "body"},
-                                   "source": "graveyard", "deleted_at": entry.get("_deleted_at")})
+                                   "source": "graveyard", "deleted_at": entry.get("_deleted_at"),
+                                   "_action": entry.get("_action"),
+                                   "_canonical": entry.get("_canonical")})
         except OSError:
             grave_rows = []
-    payload = json.dumps({"rows": [*rows, *grave_rows]},
+    payload = json.dumps({"rows": [*rows, *grave_rows], "graph": _browse_graph([*rows, *grave_rows])},
                          ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     page = _BROWSE_PAGE.replace("__ROWS_JSON__", payload)
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -12,8 +12,10 @@ You are a bounded worker, not the user-facing main session.
 - Preserve permission, safety, git-state, artifact-root, liveness, and
   verification guards. Write only inside the assigned scope.
 - Read the governing PRD before spec-backed output.
-- Write durable artifacts only under the canonical artifact root, in the cycle
-  output directory and declared scope you are given; the task worktree's tracked
+- Write durable artifacts only under the canonical artifact root
+  (`artifact_root`), in the cycle output directory and declared scope you are
+  given. Read earlier records there as well (`backlog.md`, `campaigns/`,
+  `research/`), not in the task worktree, whose tracked
   `.agent_reports`/`.claude_reports` snapshot is read-only shadow state.
 - Reuse an established project location for environments, caches, or downloaded
   models when one exists.
