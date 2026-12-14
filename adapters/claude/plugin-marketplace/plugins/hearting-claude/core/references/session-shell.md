@@ -1031,7 +1031,9 @@ box's top line the routes popup, the table; a request row the MESSAGES popup).
   MODEL, in its value column, after the MCP count (`MCP 2/3 │ $1.23`; 11-27: the context gauge and percent end the MODEL row). A window started without the shell is untouched. The row is found only in the
   harness's own layout, and what is not found is not covered (review of #1662): Codex's footer is the status row and the help
   row (or the one thread-id status row) after the composer's last `›` row, the status row opening with a word, a number or a
-  path, not a sign (`↳ queued`, `⏎ to send`, `■ stream error`) and not a draft line that begins with an id; OpenCode's bar is the
+  path, not a sign (`↳ queued`, `⏎ to send`, `■ stream error`) and not a draft line that begins with an id. A row with only the
+  selected thread id and optional spinner also carries the folder and version when it follows the composer's blank separator.
+  This works with the full help row, a compact agents hint or no help row. OpenCode's bar is the
   row with `ctrl+p commands` and the folder row right above it, never a `/`- or `~`-led row without that bar.
 
 The panel paints no clock and no last-input row. A value that was not

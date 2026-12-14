@@ -1873,7 +1873,7 @@ function render() {
     }
     let notice=-1,ownLine=-1;
     // Codex's footer row and OpenCode's bottom bar (rule 60): the row itself becomes the shell's line.
-    if(!fleetView&&activated&&!relay&&harness!=='claude'){const own=nativeDisplay.footerRows(harness,nativeLines);for(const y of own)concealed.add(y);ownLine=own.at(-1)??-1;}
+    if(!fleetView&&activated&&!relay&&harness!=='claude'){const own=nativeDisplay.footerRows(harness,nativeLines,sid);for(const y of own)concealed.add(y);ownLine=own.at(-1)??-1;}
     if(harness==='claude'){
       // The first concealed row (the top of the status area) carries the notice;
       // any further concealed row stays blank.

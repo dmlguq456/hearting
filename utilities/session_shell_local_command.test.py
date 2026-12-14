@@ -143,8 +143,16 @@ class LocalCommandDeliveryTest(AnswerReachesIdleShellTest):
         def keys():
             return bytes.fromhex("".join(n.get("keys", "") for n in rig.notes()))
 
-        rig.wait(lambda: "? for shortcuts" in rig.screen(), "missing composer footer")
-        self.assertNotIn("← for agents", rig.screen())
+        # In this source checkout the right end reads "hearting" without
+        # a release number. The left end is the rig's working directory.
+        def footer():
+            screen = rig.screen()
+            return screen if "? for shortcuts" in screen and any(
+                "/project" in row and "hearting" in row for row in screen.splitlines()) else None
+
+        screen = rig.wait(footer, "missing folder or Hearting footer")
+        self.assertNotIn("← for agents", screen)
+        self.assertNotIn(SID, screen)
         left = "\x1b[D"
         rig.type(left + "\x1bOD" + "\x1b[1;1D" + "sampledraft")
         rig.wait(lambda: "sampledraft" in rig.screen(), "draft never reached Codex")

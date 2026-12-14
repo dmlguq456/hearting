@@ -175,7 +175,7 @@ function hiddenFooterRows(...args){return footerConcealment(...args).rows;}
 // OpenCode: its bottom bar is the row with `ctrl+p commands` among the last three, and the row right above it that
 // opens with the working folder; without that row nothing is covered.
 // Claude's rows are the ones its recorded status text fills (`claudeStatusRows`).
-function footerRows(harness,lines){
+function footerRows(harness,lines,sid){
   const n=lines.length,from=Math.max(0,n-4);
   const help=s=>/(?:^|\s)\? for shortcuts(?:\s|$)/.test(s||'')||/(?:\^c|ctrl\+c) copy · enter copy & follow · esc clear/i.test(s||'');
   if(harness==='codex'){
@@ -187,6 +187,13 @@ function footerRows(harness,lines){
     // The footer block: the rows after the composer's closing blank row, when there is one.
     let first=tail.length;while(first>0&&(first===tail.length||tail[first]-tail[first-1]===1))first--;
     const block=tail.slice(first);
+    // A thread-id-only status line has no separator after the UUID.
+    // Require the selected ID and a gap after the draft before replacing it.
+    const y=block[0];
+    if(y>=from&&y>top+1&&!filled(rows[y-1])&&idFirst.test(rows[y])&&
+       rows[y].trim().replace(/ [\u2800-\u28ff]$/u,'')===sid&&
+       (block.length===1||block.length===2&&(help(rows[y+1])||/^ +← for agents(?:\s|$)/.test(rows[y+1]))))
+      return [y];
     if(block.length===2&&block[0]>=from&&help(rows[block[1]])&&!help(rows[block[0]])
        &&/^ {2}[\p{L}\p{N}~.\/]/u.test(rows[block[0]])&&(!idFirst.test(rows[block[0]])||idStatus.test(rows[block[0]])))return [block[0]];
     if(block.length===1&&block[0]>=from&&idStatus.test(rows[block[0]]))return [block[0]];
