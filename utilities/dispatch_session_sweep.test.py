@@ -15,7 +15,6 @@ import importlib.util
 import contextlib
 import hashlib
 import io
-import http.server
 import json
 import os
 import shutil
@@ -28,7 +27,6 @@ import sys
 import tempfile
 import time
 import unittest
-import urllib.parse
 import uuid
 from unittest import mock
 from types import SimpleNamespace
@@ -2942,22 +2940,29 @@ try {
         if scenario == "success":
             self.assertNotIn("prompt", result["prompts"][0])
 
-    def test_v2_service_arms_a_resting_root_session_with_an_owed_record_without_a_tool_run(self):
-        # The service (`opencode serve --service`) has no TUI selection and no argv session id, and a
-        # resting session raises no event: the carrier must find the session itself. Measured
-        # 2026-12-11: a completion sat 56 minutes until a tool ran in the window.
+    def test_v2_service_rearm_leaves_completion_records_to_natural_arming(self):
+        # R2 scope: completion records carry only a recipient digest (no sid to enumerate),
+        # so they are deliberately not rearm candidates; a resting session with only a
+        # completion owed is reached by natural arming (created/idle/tool) alone.
         self.v2_service_rearm_case("root")
 
-    def test_v2_service_rearm_arms_only_this_directory_root_sessions_that_are_owed(self):
+    def test_v2_service_rearm_leaves_mixed_completion_records_to_natural_arming(self):
         self.v2_service_rearm_case("mixed")
 
-    def test_v2_service_rearm_finds_an_owed_record_behind_many_settled_ones(self):
-        # A scope keeps its settled records for days (66 in one scope on 2026-12-11), and the owed
-        # one may come after any number of them in directory order: none of them may hide it.
+    def test_v2_service_rearm_leaves_crowded_completion_records_to_natural_arming(self):
+        # Kept from the R1 shape (120 settled records ahead of the owed one): the owed
+        # completion stays pending here because completion is out of rearm scope, not
+        # because a settled record hid it.
         self.v2_service_rearm_case("crowded")
 
-    def test_v2_service_rearm_leaves_everything_as_it_was_when_the_list_fails(self):
+    def test_v2_service_rearm_leaves_everything_as_it_was_when_enumeration_is_unavailable(self):
+        # No service registration: this process is not the shared service, so the
+        # ownership gate keeps enumeration (and arming) off entirely.
         self.v2_service_rearm_case("unavailable")
+
+    def test_v2_service_rearm_does_not_run_in_a_foreign_pid_process(self):
+        # Registration names a different pid (standalone/headless server): no arming.
+        self.v2_service_rearm_case("foreign-pid")
 
     def test_v2_service_rearm_delivers_a_pending_peer_row_to_a_resting_root_by_timer_alone(self):
         # The peer 글 version of the resting-session gap: the shell inject is off for OpenCode, so
@@ -2965,20 +2970,19 @@ try {
         # tool run since setup) must still reach through the rearm look and the timer pass.
         self.v2_service_rearm_case("peer")
 
-    def test_v2_service_rearm_delivers_a_lineage_row_to_the_resting_successor_by_timer_alone(self):
-        # A row sealed to A and followed by lineage to the successor B: B rests (no event, no tool),
-        # A is still listed. The row names A, so only the lineage rule can arm B; the helper pass later
-        # names B the exact recipient, and A is never prompted.
+    def test_v2_service_rearm_does_not_arm_a_lineage_successor(self):
+        # R2 scope: a lineage row's successor B is not a rearm candidate (the row names
+        # only A; B is confirmed by the helper on an armed pass, never guessed here).
+        # B is reached by its own natural arming only. The row stays pending.
         self.v2_service_rearm_case("lineage")
 
-    def test_v2_service_rearm_delivers_a_lineage_row_to_the_successor_when_the_origin_is_archived(self):
+    def test_v2_service_rearm_does_not_arm_a_lineage_successor_when_the_origin_is_archived(self):
         self.v2_service_rearm_case("lineage-archived")
 
     def test_v2_service_rearm_never_arms_a_session_from_another_directory(self):
-        # The owed foreign record exists, but enumeration is scoped to this location's
-        # directory and the per-session native proof agrees: the foreign session is
-        # never a candidate in this instance, so 15 location instances cannot arm
-        # (and double-send) the same resting session.
+        # The foreign session IS enumerated (its peer row names it), but the per-session
+        # native get proof (directory realpath vs this location) rejects it, so 15
+        # location instances cannot arm (and double-send) the same resting session.
         self.v2_service_rearm_case("other-directory")
 
     def v2_service_rearm_case(self, scenario):
@@ -2986,12 +2990,14 @@ try {
         peer_rows = {}
         if scenario == "peer":
             # No completion record is owed to anyone: only pending peer rows are. The parent's row
-            # must arm it; child/worker/foreign rows (and rows for sessions not listed at all, which
-            # the look still has to pass over) must not.
+            # must arm it; child/worker/foreign rows (and rows for sessions the native read
+            # cannot prove, which the look still has to pass over) must not. 120 further rows
+            # put the parent beyond any most-recent-100 list window (review 🔴1): candidates
+            # come from the pending store itself, so recency cannot hide it.
             sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
                       "name": "sender"}
             targets = [self.SID, "ses-oc-child", "ses-oc-worker", "ses-oc-foreign", "ses-oc-hidden-child",
-                       *("ses-oc-other-%d" % number for number in range(8))]
+                       *("ses-oc-other-%d" % number for number in range(120))]
             self.root.mkdir(parents=True, exist_ok=True)
             for sid in targets:
                 _text, ref = PM.prepare_peer_message("peer body for " + sid, sender,
@@ -3019,8 +3025,20 @@ try {
         if scenario == "mixed":
             owed.update({"ses-oc-child": "delivery-" + "c" * 32, "ses-oc-worker": "delivery-" + "d" * 32,
                          "ses-oc-foreign": "delivery-" + "e" * 32, "ses-oc-hidden-child": "delivery-" + "f" * 32})
-        if scenario == "other-directory":
-            owed.update({"ses-oc-foreign": "delivery-" + "0" * 32})
+        if scenario in ("unavailable", "foreign-pid", "other-directory"):
+            # One owed peer row for the parent (plus the foreign session for
+            # other-directory): the row is on disk either way, so only the ownership
+            # gate / directory proof decides whether anything arms.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            targets = [self.SID, "ses-oc-foreign"] if scenario == "other-directory" else [self.SID]
+            self.root.mkdir(parents=True, exist_ok=True)
+            for sid in targets:
+                _text, ref = PM.prepare_peer_message("peer body for " + sid, sender,
+                                                     {"harness": "opencode", "session_id": sid, "name": None},
+                                                     defer=True)
+                peer_rows[sid] = ref
+            owed = {}
         if scenario == "crowded":
             for number in range(1, 121):
                 settled = f"delivery-{number:032x}"
@@ -3029,63 +3047,11 @@ try {
                 PD.ack(self.root, self.SID, settled, acked_by="fixture")
         for sid, delivery_id in owed.items():
             self._seed(sid, recipient_kind="opencode-turn", delivery_id=delivery_id)
-        # The real v2.0.32 plugin ctx has no session.list (probe 2026-12-14: ctx.session
-        # keys are hook/create/get/remove/switchAgent/switchModel/prompt/generate/command/
-        # compact/synthetic/interrupt/update/move/wait/context). Enumeration therefore
-        # reaches the shared service's own HTTP session API through the service
-        # registration (`<state>/opencode/service.json`: url + password) the shim reads.
-        # A stub on an ephemeral port stands in for that API here; HOME/XDG_STATE_HOME
-        # point at this fixture, so the real service is never consulted.
-        stub_here = str(self.root)
-        stub_rows = {
-            "ses-oc-parent": {"title": "Main work"},
-            "ses-oc-sleeper": {"title": "No record here"},
-            "ses-oc-child": {"title": "child", "parentID": "ses-oc-parent"},
-            "ses-oc-worker": {"title": "hearting-worker-att-0000000000000000000000000000bbbb"},
-            "ses-oc-foreign": {"title": "elsewhere", "directory": os.environ["HOME"]},
-            "ses-oc-hidden-child": {"title": "child the list does not mark", "parentID": "ses-oc-parent"},
-        }
-        if scenario.startswith("lineage"):
-            stub_rows["ses-oc-before"] = {"title": "Before the clear"}
+        # R2 shape: no session list and no HTTP at all. Candidates are the owed peer
+        # rows in the pending store; ownership is the registration pid the JS harness
+        # writes just before setup (this process stands in for the shared service,
+        # exactly as the service writes its own registration at startup).
 
-        def _stub_row(sid, meta):
-            row = {"id": sid, "projectID": "fixture", "agent": "build", "title": meta["title"],
-                   "time": {"created": 1, "updated": 1},
-                   "location": {"directory": meta.get("directory", stub_here)}}
-            if meta.get("parentID") and not (scenario == "mixed" and sid == "ses-oc-hidden-child"):
-                row["parentID"] = meta["parentID"]
-            if scenario == "lineage-archived" and sid == "ses-oc-before":
-                row["time"]["archived"] = 2
-            return row
-
-        class _StubHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                if scenario == "unavailable":
-                    self.send_response(500)
-                    self.end_headers()
-                    return
-                query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                directory = (query.get("directory") or [None])[0]
-                limit = int((query.get("limit") or ["100"])[0])
-                rows = [_stub_row(sid, meta) for sid, meta in stub_rows.items()
-                        if directory is None or meta.get("directory", stub_here) == directory]
-                body = json.dumps({"data": rows[:limit], "cursor": {}}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        stub = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
-        threading.Thread(target=stub.serve_forever, daemon=True).start()
-        registration = Path(os.environ["XDG_STATE_HOME"]) / "opencode" / "service.json"
-        registration.parent.mkdir(parents=True, exist_ok=True)
-        registration.write_text(json.dumps({
-            "url": f"http://127.0.0.1:{stub.server_address[1]}",
-            "password": "fixture-password"}), encoding="utf-8")
         plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
         js = r'''
 import assert from "node:assert/strict";
@@ -3113,8 +3079,8 @@ const ctx = {
   location: { directory: here, project: { id: "fixture" } },
   app: { log: async (entry) => { logs.push(entry.body); } },
   session: {
-    // No list: shaped as the real v2.0.32 plugin ctx (see the stub comment above).
-    // Enumeration arrives through the service registration the plugin shim reads.
+    // No list: shaped as the real v2.0.32 plugin ctx. Candidates come from the
+    // pending peer rows on disk; ownership is the registration pid written below.
     get: async ({ sessionID: sid }) => row(sid),
     wait: async () => {},
     prompt: async (request) => {
@@ -3132,30 +3098,27 @@ const ctx = {
   } },
   permission: { hook: async (name, fn) => hooks.set("permission." + name, fn) },
 };
+// The shared service registers itself with its pid; this process stands in for it.
+// Only the pid exists - there is no url/password because nothing dials out.
+if (SCENARIO !== "unavailable") {
+  const registrationDir = (process.env.XDG_STATE_HOME || ((process.env.HOME || "") + "/.local/state")) + "/opencode";
+  carrierFs.mkdirSync(registrationDir, { recursive: true });
+  carrierFs.writeFileSync(registrationDir + "/service.json",
+    JSON.stringify({ pid: SCENARIO === "foreign-pid" ? process.pid + 424242 : process.pid }));
+}
 const cleanup = await plugin.setup(ctx);
 const carrierLog = (stage, reason) => logs.some((r) =>
   r?.service === "hearting-completion-carrier" && r.extra?.stage === stage && r.extra?.reason === reason);
 try {
-  // No tool run and no session event: only the carrier's own look can arm the resting session.
-  if (SCENARIO.startsWith("lineage")) {
-    // Only the carrier's own look can arm the resting successor: wait until it has.
-    const armedLog = (sid) => logs.some((r) => r?.extra?.stage === "env" && r.extra.sessionID === sid);
-    for (let i = 0; i < 300 && !armedLog("ses-oc-parent"); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    assert.ok(armedLog("ses-oc-parent"), JSON.stringify(logs));
-  } else if (SCENARIO === "peer") {
-    // The timer itself must bring the pending peer row in and, on a later tick, receive it.
+  // No tool run and no session event: peer scenarios must arm by the timer alone.
+  // Every other scenario expects the rearm look to leave things untouched (completion
+  // and lineage are out of its candidate scope; ownership gates the rest), so only the
+  // shared tail wait below gives a wrong arming time to show itself.
+  if (SCENARIO === "peer" || SCENARIO === "other-directory") {
     for (let i = 0; i < 300 && !prompts.length; i++) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     assert.ok(prompts.length, JSON.stringify(logs));
-  } else {
-    const awaited = SCENARIO === "unavailable" ? ["skip", "rearm-list-unavailable"] : ["settle", "native-receipt"];
-    for (let i = 0; i < 300 && !carrierLog(...awaited); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    assert.ok(carrierLog(...awaited), JSON.stringify(logs));
   }
   // Give any wrongly armed session a further tick to show itself.
   await new Promise((resolve) => setTimeout(resolve, 6500));
@@ -3164,31 +3127,29 @@ try {
 } finally { await cleanup(); }
 '''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario))
         js = self.admitted_plugin_script(js, selection=False)
-        try:
-            run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
-                                 env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
-        finally:
-            stub.shutdown()
-            stub.server_close()
+        run = subprocess.run([self.native_node(), "--input-type=module", "-e", js, "serve", "--service"],
+                             env=self.env(), cwd=str(self.root), capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
         result = json.loads(run.stdout.strip().splitlines()[-1])
-        if scenario == "unavailable":
-            # A failed list arms nothing and costs nothing else: the record waits as before.
+        if scenario in ("unavailable", "foreign-pid"):
+            # Ownership gate: no registration, or a registration naming another pid -
+            # enumeration never runs, so the peer row waits untouched either way.
             self.assertEqual((result["prompts"], result["armed"]), ([], []))
-            self.assertEqual(PD.read(self.root, self.SID, owed[self.SID])["state"], "pending")
+            self.assertEqual(PM._read_pending(peer_rows[self.SID])["state"], "pending")
             return
         if scenario.startswith("lineage"):
-            # The look arms the resting successor B (the exact recipient the helper binding names), and
-            # A, the sealed original, is never prompted, archived or not. B's scan reads the
-            # peer-request row through the request lineage, so the helper pass hands it to B within
-            # the timer: B alone is prompted and the row is claimed for B, never for A.
-            self.assertIn(self.SID, result["armed"])
-            self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+            # R2 scope: lineage successors are not rearm candidates. The sealed original
+            # A may be armed as the row's named recipient, but B is never armed or
+            # prompted by the rearm look; the row stays pending for natural arming.
+            self.assertNotIn(self.SID, result["armed"])
+            self.assertEqual(result["prompts"], [])
             row = PM._read_pending(lineage_ref)
-            self.assertIn(row["state"], {"queued", "received"}, row)
-            self.assertEqual(row["rpc_claim"]["recipient"]["session_id"], self.SID, row)
+            self.assertEqual(row["state"], "pending", row)
             return
-        if scenario == "peer":
+        if scenario in ("peer", "other-directory"):
+            # Candidates are enumerated from the pending rows (foreign included), so
+            # rejection here is the per-session get proof doing it: directory realpath
+            # mismatch, parent link, or worker identity. Only the parent arms/prompts.
             self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
             self.assertEqual(result["armed"], [self.SID])
             parent_row = PM._read_pending(peer_rows[self.SID])
@@ -3198,12 +3159,13 @@ try {
                 if sid != self.SID:
                     self.assertEqual(PM._read_pending(ref)["state"], "pending", sid)
             return
-        self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
-        self.assertEqual(result["armed"], [self.SID])
-        self.assertEqual(PD.read(self.root, self.SID, owed[self.SID])["state"], "acked")
+        # Completion scenarios (root/mixed/crowded): completion records are deliberately
+        # not rearm candidates in the R2 scope - their files carry only a recipient
+        # digest, no sid to enumerate - so they are reached by natural arming only and
+        # a resting session owed only a completion stays untouched here.
+        self.assertEqual((result["prompts"], result["armed"]), ([], []))
         for sid, delivery_id in owed.items():
-            if sid != self.SID:
-                self.assertEqual(PD.read(self.root, sid, delivery_id)["state"], "pending", sid)
+            self.assertEqual(PD.read(self.root, sid, delivery_id)["state"], "pending", sid)
 
     def test_the_sweep_steps_claim_render_and_settle_one_record(self):
         self.seed_turn()
