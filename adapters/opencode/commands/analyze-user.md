@@ -1,5 +1,5 @@
 ---
-description: "Run the portable analyze-user capability through the OpenCode adapter. Meaning: Create or update a cross-project user-preference profile from coding, writing, and analysis patterns."
+description: "Run the portable analyze-user capability through the OpenCode adapter. Meaning: Create or update cross-project durable user preferences from coding, writing, and analysis patterns."
 ---
 
 Use the OpenCode adapter realization of portable capability `analyze-user`.
