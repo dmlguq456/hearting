@@ -974,7 +974,8 @@ def _notice_owner_row_unreceivable(attempt_id: str, observation: NoticeOwnerObse
 def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
                                time_budget_s: float | None = None,
                                start_after: str | None = None,
-                               registry_start: int | None = None) -> dict[str, int]:
+                               registry_start: int | None = None,
+                               read_context=None) -> dict[str, int]:
     """SD-111 P2 trigger 2 + the single declared expiry actor (§2-b-2/§2-c).
 
     Meant to run on the same bounded cadence as ``dispatch-registry.py
@@ -1061,7 +1062,13 @@ def reconcile_pending_delivery(jobs: Path, *, max_rows: int | None = None,
     registry_complete = True
     registry_cursor = None
     try:
-        snapshot = registry_snapshot(jobs)
+        # The runner can supply its append-only observation for this scan.
+        # This is not a surrounding registry scope: later claim/effect checks
+        # still open and validate their own fresh authority.
+        snapshot = (read_context.registry_snapshot(jobs) if read_context is not None
+                    else registry_snapshot(jobs))
+        if snapshot is None:
+            raise FileNotFoundError(str(jobs))
         lines = snapshot.view.lines
         # The shared reader already says when a generation is not whole (a torn
         # last line, invalid UTF-8, a malformed row): such a read observed nothing.

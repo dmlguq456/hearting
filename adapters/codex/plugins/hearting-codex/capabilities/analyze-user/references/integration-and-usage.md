@@ -1,31 +1,31 @@
-## Role-to-Profile Lookup
+## Role-to-Preference Delivery
 
-Each role runs the relevant `mem profile <stem>` commands at work start. The DB record is the source of truth; this agent-centered view mirrors the aspect-centered canonical matrix in [`MEMORY.md §7.6`](../../../core/MEMORY.md). If they drift, MEMORY wins.
+Relevant preferences are delivered read-only to each worker by `mem bootstrap-context` (declared `bootstrap:` topics, else unit/field tags). The durable preference records are the source of truth; this agent-centered view mirrors the domain matrix in [`MEMORY.md §7.6`](../../../core/MEMORY.md). If they drift, MEMORY wins.
 
-| Unit family | Profiles | Purpose |
+| Unit family | Preference domains | Purpose |
 |---|---|---|
-| `material/*` units | `01_paper_figure_style`, `03_presentation_strategy`, `04_analysis_methodology`, `05_domain_expertise` | Figures, slides, data analysis, captions, and domain abbreviations |
-| `design/*` units | `01_paper_figure_style`, `03_presentation_strategy`, `05_domain_expertise` | UI mockups, slide visuals, diagrams, and domain terms |
-| `research/*` units | `01_paper_figure_style`, `02_paper_writing_style`, `04_analysis_methodology`, `05_domain_expertise` | Figure citation, prose, validation method, and terminology |
-| `editorial/*` units | `01_paper_figure_style`, `02_paper_writing_style`, `03_presentation_strategy`, `04_analysis_methodology`, `05_domain_expertise` | User-facing captions, papers, presentations, analytical prose, and terminology |
-| `plan/*` units | `02_paper_writing_style`, `04_analysis_methodology`, `05_domain_expertise`, `07_coding_convention` | Plan tone, verification patterns, domain terms, and code conventions |
-| `dev/*` units | `04_analysis_methodology`, `05_domain_expertise`, `07_coding_convention` | Metrics, verification, identifier terminology, structure, config, prefixes, and layers; project-local `experiment_conventions.md` wins |
-| main agent | `04_analysis_methodology`, `05_domain_expertise`, `07_coding_convention` | Analytical replies, user terminology, and code defaults for lab, spec, and code pipelines |
+| `material/*` units | figure style, presentation strategy, analysis methodology, domain expertise | Figures, slides, data analysis, captions, and domain abbreviations |
+| `design/*` units | figure style, presentation strategy, domain expertise | UI mockups, slide visuals, diagrams, and domain terms |
+| `research/*` units | figure style, writing style, analysis methodology, domain expertise | Figure citation, prose, validation method, and terminology |
+| `editorial/*` units | figure style, writing style, presentation strategy, analysis methodology, domain expertise | User-facing captions, papers, presentations, analytical prose, and terminology |
+| `plan/*` units | writing style, analysis methodology, domain expertise, coding convention | Plan tone, verification patterns, domain terms, and code conventions |
+| `dev/*` units | analysis methodology, domain expertise, coding convention | Metrics, verification, identifier terminology, structure, config, prefixes, and layers; project-local `experiment_conventions.md` wins |
+| main agent | analysis methodology, domain expertise, coding convention | Analytical replies, user terminology, and code defaults for lab, spec, and code pipelines |
 
-Aspect 06, conversational meta rules, is main-agent-only because subagents do not speak directly to the user. Its profile record remains the default `mem profile-append` collaboration target. Aspect 07 applies only to implementation, planning, and main-agent code work. Each role normally reads three to five relevant profiles. These lookups are encoded in the unit definitions.
+Conversational meta rules (the former aspect 06) are main-agent-only because subagents do not speak directly to the user; the runtime adapter response discipline is their single source, so no preference delivery targets them. Coding-convention preferences apply only to implementation, planning, and main-agent code work. Each role normally receives three to five relevant preference domains. Delivery is encoded by unit/field tags and declared `bootstrap:` topics, not by unit-side read commands.
 
 ## Relationship to Project Memory
 
-| | Project memory | User profile |
+| | Project memory | User preferences |
 |---|---|---|
-| Store | Unified DB working or durable project scope | DB records with `type=profile`, global scope |
+| Store | Unified DB working or durable project scope | DB records with `type=preference`, global scope, one rule per record |
 | Scope | Per project | Cross-project user defaults |
-| Accumulation | Agent- or user-directed as context warrants | Explicit `/analyze-user` or `mem profile-append` |
-| Shape | Short feedback, preferences, facts, and handoffs | Structured pattern catalog |
-| Update cadence | As needed | Profile cycles |
+| Accumulation | Agent- or user-directed as context warrants | Explicit `/analyze-user` or a directed durable preference write |
+| Shape | Short feedback, preferences, facts, and handoffs | Verified one-rule preferences |
+| Update cadence | As needed | Preference cycles |
 | QA | Raw or workflow-specific | Multi-reviewer refined |
 
-Project memory holds contextual project knowledge. Profile records hold verified cross-project patterns for figure, writing, presentation, analysis, domain, and coding behavior. Semantic storage and retrieval remain agent judgments rather than fixed phrase rules.
+Project memory holds contextual project knowledge. Preference records hold verified cross-project patterns for figure, writing, presentation, analysis, domain, and coding behavior. Semantic storage and retrieval remain agent judgments rather than fixed phrase rules.
 
 ## Examples
 

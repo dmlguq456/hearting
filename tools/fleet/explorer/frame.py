@@ -1,4 +1,5 @@
 """Pure whole-screen draw orchestration for immutable explorer inputs."""
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 from .grid import CellGrid, Hit, normalize_style

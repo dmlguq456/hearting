@@ -76,7 +76,8 @@ glm/deepseek provider model) — see the individual `<name>.yaml` files.
 The **dispatch profile** described here (`profiles/<name>.yaml`, the
 `--profile <name>` dispatch-wrapper flag, and the `profile=<name>` jobs.log
 `pipe` field — together a masked per-dispatch config home) is a **different
-concept** from the family's existing **mem-profile** (`mem profile <stem>`,
-DB `type=profile` records, user personalization; see `core/MEMORY.md` §7.6).
+concept** from the family's existing **mem-profile** (the retired `mem profile <stem>` command and DB
+`type=profile` records, kept as archived records nothing reads; see
+`core/MEMORY.md` §7.6).
 Both are called "profile" in their own context — do not conflate them in
 docs, grep, or recall.

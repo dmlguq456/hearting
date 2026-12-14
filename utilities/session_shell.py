@@ -474,6 +474,28 @@ def release_behind(binding: dict) -> bool | None:
     return None
 
 
+UPGRADE_REASONS = frozenset({
+    "checking", "channel-unavailable", "composer-unconfirmed", "delivery-in-flight",
+    "handover", "host-busy", "host-transition", "input-unsettled", "native-busy",
+    "paste-mode", "popup-open", "previous-refusal", "state-unconfirmed",
+})
+
+
+def upgrade_wait_reason(binding: dict) -> str | None:
+    """Read the host's birth-bound display observation, without a control call."""
+    if not valid_binding(binding):
+        return None
+    try:
+        registry_root()
+        from fleet.native_refresh import _feed
+        identity = (binding["harness"], binding["sid"], str(binding["native_pid"]),
+                    binding["native_start"])
+        reason = (_feed(binding, identity) or {}).get("upgrade_reason")
+        return reason if reason in UPGRADE_REASONS else None
+    except (OSError, ValueError, TypeError, KeyError, ImportError):
+        return None
+
+
 # Why an answer the person sent still waits on them (rule 5): a resting session takes it only at
 # a prompt typed in that window. An older shell's host may not take a newer answer (11-16: a
 # v4.29.3 host refused every v4.40.0 answer), and a Claude session outside the shell has no
@@ -826,8 +848,162 @@ def peer_text_row(row) -> bool:
     return not (isinstance(row, dict) and row.get("producer_binding") is not None)
 
 
-def deliver_pending(ref: str, harness: str, sid: str) -> dict:
-    """Use the existing peer claim once; socket acceptance is not a receipt."""
+FIRST_INPUT_WAIT = "awaiting-first-input-receipt"
+FIRST_INPUT_CLOSED = "first-input-round-ended"
+
+
+def _first_input_closed_reason(harness, session_id, *, by_window=False):
+    """What a sender is told about a window row its home round ended without."""
+    if by_window:
+        return ("그 창의 다른 첫 입력이 이미 세션을 만든 뒤에 봉인되어 첫 입력이 되지 못함 · "
+                "그 창의 지금 세션 주소 %s:%s로 다시 보내면 됨" % (harness, session_id))
+    if session_id:
+        return ("사람이 먼저 입력해 세션을 만들었음(또는 골랐음) · 그 창의 지금 세션 주소 %s:%s로 다시 보내면 됨"
+                % (harness, session_id))
+    return "사람이 먼저 입력해 세션을 만들었음 · 그 창은 지금 다음 홈 회차라 그 창 주소로 다시 보내면 됨"
+
+
+def _tell_first_input_closed(peer, row):
+    """Tell a closed window row's sender, once, and record how it went (its outcome word).
+
+    A request is cancelled with the reason and its record keeps its own notice (``request``); a plain
+    message's sender gets one notice from the window's address (``sent``, or ``send-failed``, which the
+    runner tries again while the row's delay notice stays open)."""
+    import peer_request
+    closed = row.get("first_input_closed") or {}
+    reason = closed.get("reason") or ""
+    requests = [item["id"] for item in peer_request.delivery_ref_refs(row) if item["role"] == "request"]
+    if requests:
+        for request_id in requests:
+            peer_request.close_unreceived(request_id, reason)
+        notice = next((ref for ref in (((peer_request.load(request_id) or {}).get("cancel") or {}).get("notice_ref")
+                                       for request_id in requests) if ref), None)
+        peer.note_window_close_notice(row["ref"], "request", notice)
+        return "request"
+    sender = row.get("from") or {}
+    if not peer._valid_transfer_endpoint(sender):
+        peer.note_window_close_notice(row["ref"], "no-sender")
+        return "no-sender"
+    window = row["to"].get("name") or row["to"]["pane_id"]
+    body = "[알림] 창 %s에 보낸 글(ref %s)은 들어가지 않고 닫혔습니다: %s." % (window, row["ref"], reason)
+    try:
+        notice = peer_request.send_notice(body, {"harness": row["to"]["harness"], "session_id": None, "name": window},
+                                          sender, refs=["first-input-closed:" + row["ref"], row["ref"]])
+    except (OSError, ValueError):
+        notice = ""
+    outcome = "sent" if notice else "send-failed"
+    peer.note_window_close_notice(row["ref"], outcome, notice or None)
+    return outcome
+
+
+def tell_first_input_closed(row):
+    """The runner's retry of a closed window row's notice that did not go (``send-failed``)."""
+    return _tell_first_input_closed(_peer_message(), row)
+
+
+def first_input_close_outcome(row):
+    """How a closed window row's notice went (``note_window_close_notice``), None while untold."""
+    closed = (row or {}).get("first_input_closed")
+    return closed.get("notice") if isinstance(closed, dict) else None
+
+
+def _close_first_input(peer, ref, harness, session_id, *, by_window=False):
+    """Close a window row its home round ended without and tell its sender once.
+
+    Only the pass that closes the row tells. When another pass holds the row (it reserved or bound
+    it first), nothing is closed and its own outcome stands."""
+    reason = _first_input_closed_reason(harness, session_id, by_window=by_window)
+    closed = peer.close_window_row(ref, reason, session_id)
+    if closed is None:
+        if (peer._read_pending(ref) or {}).get("first_input_closed"):
+            return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
+        return {"ok": False, "reason": "peer-delivery-already-claimed", "not_started": True}
+    _tell_first_input_closed(peer, closed)
+    return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
+
+
+def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
+    """A row bound to a window with no session yet (OpenCode's home route): its first input.
+
+    Only the native process that held the window when the row was sealed takes it (the row's
+    ``first_input_process``: same pid and birth), and only in the home round it was sealed in (the
+    seat's ``round``). While that native's seat is in that round its host submits one row through
+    the ordinary ``inject`` (idle, empty composer, no other first input of the round in flight): the
+    earliest sealed of the round's waiting rows, so a request sent first is the first input. The
+    submission makes the session, and the native's own receipt binds the row to it (``peer-message``
+    receive). Once the same native holds that session, the rows of its round sealed before its first
+    input was received are bound to it (``bind_window_rows``) and leave as any row of that session
+    does (OpenCode: its plugin callback). A draft, a form or a turn holds it; so does a person's click
+    or typed key since the last submitted turn (``unsettled``: OpenCode's focus may have left its
+    empty composer). A row whose round ended without it (the person opened a session there first,
+    typed or picked, or the window is in a later home round) is closed and its sender told once
+    (``_close_first_input``): it never enters a session the person opened for their own work.
+    Another process in the window never takes a row. A row with no trailer can never be bound, so it
+    is never submitted here."""
+    proof = peer.pending_first_input_process(row) if row else None
+    if harness != "opencode" or proof is None or proof["harness"] != harness:
+        return {"ok": False, "reason": "target-session-unresolved", "not_started": True}
+    if row.get("first_input_closed"):
+        return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
+    if row.get("no_trailer"):
+        return {"ok": False, "reason": "awaiting-native-receiver", "not_started": True}
+    seats = [binding for binding in bindings(harness=harness)
+             if (binding["native_pid"], binding["native_start"]) == (proof["pid"], proof["start"])]
+    if len(seats) != 1:
+        return {"ok": False, "reason": "target-process-changed", "not_started": True}
+    seat = seats[0]
+    rows = peer.window_first_input_rows(proof)
+    home_round = peer.window_home_round(row)
+    mates = [other for other in rows
+             if not other.get("first_input_closed") and peer.same_home_round(other, home_round)]
+    in_flight = any(other["ref"] != ref and peer.pending_delivery_recipient(other) is None
+                    and (other.get("rpc_claim") or other.get("state") in ("unverified", "queued"))
+                    for other in mates)
+    if seat["sid"] != "-":
+        peer.bind_window_rows(proof, {"harness": harness, "session_id": seat["sid"]}, rows)
+        current = peer._read_pending(ref)
+        bound = peer.pending_delivery_recipient(current)
+        if bound is not None and (current or {}).get("state") == "pending":
+            return deliver_pending(ref, harness, bound["session_id"])
+        if (current or {}).get("state") != "pending" or in_flight:
+            # Submitted, or its round's first input is: that input's receipt binds the session it made.
+            return {"ok": False, "reason": FIRST_INPUT_WAIT, "hold": FIRST_INPUT_WAIT, "not_started": True}
+        target = {"harness": harness, "session_id": seat["sid"], "pane_id": proof["pane_id"]}
+        maker = peer._window_session_maker(rows, target)
+        return _close_first_input(peer, ref, harness, seat["sid"],
+                                  by_window=maker is not None and peer.same_home_round(maker, home_round))
+    seat_round = seat.get("round") if type(seat.get("round")) is int else None
+    if home_round is not None and seat_round is not None and seat_round != home_round:
+        return _close_first_input(peer, ref, harness, None)
+    waiting = [other for other in mates if other.get("state") == "pending" and not other.get("no_trailer")
+               and not peer._request_withdrawn(other)]
+    first = min(waiting, key=lambda other: (other.get("created", 0), other["ref"]), default=None)
+    if row.get("state") != "pending" or (first is not None and first["ref"] != ref) or in_flight:
+        # One first input per round, the earliest sealed: the rest wait for the session it makes.
+        return {"ok": False, "reason": FIRST_INPUT_WAIT, "hold": FIRST_INPUT_WAIT, "not_started": True}
+    before = control(seat, "status", courier=True)
+    if not before.get("ok") or before.get("state") != "idle" or not before.get("empty"):
+        return {"ok": False, "reason": "not-idle-empty", "hold": _hold(seat, before), "not_started": True,
+                "held": _held_detail("status", before)}
+    reserved = peer.reserve_pending_first_input(ref, {"harness": harness, "pane_id": proof["pane_id"]}, proof)
+    if reserved is None:
+        return {"ok": False, "reason": "peer-delivery-already-claimed", "not_started": True}
+    result = control(seat, "inject", ref=ref, claim=reserved["rpc_claim"], epoch=before.get("epoch"))
+    if result.get("not_started") is True and result.get("reason") in ("not-idle-empty", "input-changed"):
+        result = {**result, "hold": str(result.get("hold") or "unobserved"),
+                  "held": _held_detail("inject", result)}
+    if result.get("not_started") is True:
+        if not peer.release_unstarted_pending_write(reserved, receipt="session-shell-not-started"):
+            peer.release_pending_herdr_claim(reserved, receipt="session-shell-not-started")
+    elif result.get("ok"):
+        peer.mark_pending_prompt_queued(ref, reserved["rpc_claim"], receipt="native-first-input-submitted")
+    return result
+
+
+def deliver_pending(ref: str, harness: str, sid: str | None) -> dict:
+    """Use the existing peer claim once; socket acceptance is not a receipt.
+
+    ``sid`` None is a row bound to a window with no session yet (``_deliver_first_input``)."""
     if harness not in ("claude", "opencode"):
         return {"ok": False, "reason": "native-queue-required", "not_started": True}
     # A request revision superseded or cancelled before delivery is not sent (peer_request).
@@ -838,6 +1014,14 @@ def deliver_pending(ref: str, harness: str, sid: str) -> dict:
         row = None
     if row and peer._request_withdrawn(row):
         return {"ok": False, "reason": "request-withdrawn", "not_started": True}
+    if sid is None:
+        bound = peer.pending_delivery_recipient(row) if row else None
+        if bound is None:
+            try:
+                return _deliver_first_input(peer, ref, harness, row)
+            except (OSError, ValueError):
+                return {"ok": False, "reason": "peer-pending-unavailable", "not_started": True}
+        sid = bound["session_id"]
     if harness == "opencode" and peer_text_row(row):
         # OpenCode peer rows reach the session through its plugin callback
         # (`pendingPeerDelivery`: promptAsync plus exact-history ACK), not by
@@ -1307,6 +1491,16 @@ def messages_since_input(messages, display):
                and type(row.get("at")) in (int, float) and row["at"] > human_at)
 
 
+def memory_since_input(items, display):
+    """12-14: the records tab's new-memory dot count — shown memory records saved since
+    the person's last input in this session (every shown one before any input), the
+    same basis as ``messages_since_input``. Display only; unreadable times never count."""
+    human_at = ((display or {}).get("human") or {}).get("at")
+    human_at = human_at if type(human_at) in (int, float) else 0
+    return sum(1 for row in items or () if isinstance(row, dict)
+               and type(row.get("at")) in (int, float) and row["at"] > human_at)
+
+
 _SENT_CACHE: dict = {}
 _REQUEST_BODIES: dict = {}  # a sealed body never changes, so its text is kept by transfer ref
 _REQUEST_BODY_BYTES = 16 * 1024
@@ -1588,7 +1782,7 @@ def block_labels(editor: int) -> dict:
 def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=None,
                      columns=100, rows=30, state="unknown", expanded=True, native_context=None,
                      native_badges=None, retained_questions=(), pane_binding=None, answer_busy=False,
-                     upgrade_note="", native_model=None, popup_columns=None, table_columns=None, side=False) -> dict:
+                     upgrade_note="", upgrade_reason="", native_model=None, popup_columns=None, table_columns=None, side=False) -> dict:
     """No collection pass: read the same exact native display and question APIs. ``side``: the panel stands beside the native area
     and open, so it draws RESOURCES (the shared producer takes the host sample only for such a panel)."""
     import time
@@ -1743,18 +1937,33 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # 11-16 (the person: "알림이 알림이 아니라 경고 같아서"): a line the writer marked as work that ended well
     # (`done`) shows quietly (`tidy_quiet`: dim, no `⚠`), its inner words left out of the panel's line; the line
     # the session receives stays whole. What leaves the person something to do keeps the caution look.
+    # 12-14: while no result waits, the same line carries the tidy stage in progress
+    # (카드 저장됨 — /compact 예약 … → 압축 확인됨 — 이어서해 전송 대기), read from the
+    # existing reservation record; the finished result line above still wins.
+    stage = ""
+    if not notice and seat is not None:
+        try:
+            stage, stage_paths = session_tidy.stage_notice_display(seat, harness, sid)
+        except Exception:
+            stage, stage_paths = "", []
+        # The reservation file is watched even before any stage shows, so the
+        # booking's first appearance wakes the panel on its own.
+        notice_paths = [*notice_paths, *stage_paths]
     quiet = bool(notice) and notice_level == "done"
-    panel["tidy_notice"] = _plain(quiet_notice_line(notice) if quiet else notice, 400)
-    panel["tidy_quiet"] = quiet and bool(panel["tidy_notice"])
+    panel["tidy_notice"] = _plain(stage if stage else (quiet_notice_line(notice) if quiet else notice), 400)
+    panel["tidy_quiet"] = bool(panel["tidy_notice"]) and (quiet or bool(stage))
     # A newer installed release this window has not switched to yet, or a switch that could
     # not carry the scrollback: the lowest-priority line, never over another notice (quiet too).
     panel["tidy_upgrade"] = False
     # 11-16 (spec E9 rule 60): the same words also stand at the right end of the window's last line, in the
     # place of `hearting v<version>` (the line the shell writes over the native one, in every harness).
-    panel["footer_notice"] = ui_text("session_shell.upgrade_" + upgrade_note) if upgrade_note in ("pending", "scrollback") else ""
+    upgrade_line = ui_text("session_shell.upgrade_" + upgrade_note) if upgrade_note in ("pending", "scrollback") else ""
+    if upgrade_note == "pending" and isinstance(upgrade_reason, str) and upgrade_reason in UPGRADE_REASONS:
+        upgrade_line += ": " + ui_text("session_shell.upgrade_reason_" + upgrade_reason.replace("-", "_"))
+    panel["footer_notice"] = upgrade_line
     panel["footer_path"] = _footer_path(values.get("cwd"))
     if upgrade_note in ("pending", "scrollback") and not panel["tidy_notice"]:
-        panel["tidy_notice"] = ui_text("session_shell.upgrade_" + upgrade_note)
+        panel["tidy_notice"] = upgrade_line
         panel["tidy_upgrade"] = upgrade_note == "pending"
         panel["tidy_quiet"] = True
     watched.extend(notice_paths)
@@ -1814,6 +2023,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     panel["messages"] = peer_message_rows(received_plain, sent_plain, assigned_tag, limit=8, own=(harness, sid),
                                           pending_of=pending_of)
     panel["messages_new"] = messages_since_input(panel["messages"], display)
+    panel["memory_new"] = memory_since_input(panel["memory_items"], display)
     # Requests sent and received: the open work, read from the request records (not from the
     # recent-message tail, so a request does not leave when newer messages push it out).
     watched.extend(request_paths)
@@ -3035,6 +3245,8 @@ def _backend_operation(request: dict) -> dict:
             retained_questions=request.get("retained_questions", ()), pane_binding=binding,
             answer_busy=request.get("answer_busy") is True,
             upgrade_note=request.get("upgrade_note") if request.get("upgrade_note") in ("pending", "scrollback") else "",
+            upgrade_reason=request.get("upgrade_reason") if isinstance(request.get("upgrade_reason"), str)
+                           and request.get("upgrade_reason") in UPGRADE_REASONS else "",
             native_model=request.get("native_model"), side=request.get("side") is True)}
     if op == "answer":
         return _block_answer(binding, request)
@@ -3059,9 +3271,18 @@ def _backend_operation(request: dict) -> dict:
         peer = _peer_message()
         row = peer._read_pending(request.get("ref"))
         claim = request.get("claim")
+        # A window's first input (`_deliver_first_input`): this seat is still the home route, and
+        # its native is the process the row was sealed for (same pid and birth).
+        proof = peer.pending_first_input_process(row) if row else None
+        first_input = bool(
+            isinstance(claim, dict) and claim.get("first_input") is True and sid == "-"
+            and proof is not None and proof["harness"] == harness
+            and (proof["pid"], proof["start"]) == (binding["native_pid"], binding["native_start"])
+            and claim.get("recipient") == {"harness": harness, "session_id": None,
+                                           "pane_id": proof["pane_id"]})
         if (not row or row.get("state") != "pending" or row.get("no_trailer")
                 or not isinstance(claim, dict) or row.get("rpc_claim") != claim
-                or not peer._pending_target_matches(row, {"harness": harness, "session_id": sid})):
+                or not (first_input or peer._pending_target_matches(row, {"harness": harness, "session_id": sid}))):
             return {"ok": False, "reason": "peer-claim-changed"}
         owner = process(claim.get("pid"))
         if not owner or owner["start"] != claim.get("start"):
@@ -3085,7 +3306,8 @@ def _backend_operation(request: dict) -> dict:
         # The source's existing first-write predicate belongs here, after the
         # final native observation, while the reservation is still pending.
         # The live sender owns this claim; the private parent owns this PTY.
-        begun = peer.begin_pending_write(row, recipient={"harness": harness, "session_id": sid},
+        begun = peer.begin_pending_write(
+            row, recipient=claim["recipient"] if first_input else {"harness": harness, "session_id": sid},
             receipt="session-shell-inflight", claimant={"pid": owner["pid"], "start": owner["start"]})
         if begun is None:
             return {"ok": False, "reason": "peer-claim-changed"}

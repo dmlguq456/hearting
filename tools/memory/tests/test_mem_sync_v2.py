@@ -933,6 +933,18 @@ assert calls[0] >= 2, calls
             {merge_ids[1], merge_ids[2]} & {row[0] for row in self._record_states("b")}
         )
 
+        for name in ("a", "b"):
+            previous = self._record_states(name)
+            rejected = self._mem(name, "restore", merge_ids[1])
+            self.assertEqual(rejected.returncode, 1, rejected.stderr + rejected.stdout)
+            self.assertIn("--include-superseded", rejected.stdout)
+            self.assertEqual(self._record_states(name), previous)
+        next_record = self._mem("b", "add", "durable", "lesson", "An independent decision after a merge.")
+        self.assertEqual(next_record.returncode, 0, next_record.stderr)
+        self._sync("b")
+        self._sync("a")
+        self.assertIn(self._written_id(next_record), {row[0] for row in self._record_states("a")})
+
         deleted = self._mem("a", "delete", merge_ids[0])
         self.assertEqual(deleted.returncode, 0, deleted.stderr + deleted.stdout)
         self._sync("a")

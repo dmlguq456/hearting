@@ -108,7 +108,7 @@ deciding that reanalysis is needed.
 | code work under `plans/` | `autopilot-code` | `plans/<date>_<slug>/` |
 | documents | `autopilot-draft` or `autopilot-refine` | `_internal/versions/v{N}/` for major refinement; minor history in `pipeline_summary.md` |
 | experiments | `autopilot-lab` | `_RUNLOG.md` |
-| DB records with `type=profile` | `analyze-user` or `mem profile-append` | changelog inside the record body |
+| DB records with `type=preference` | `analyze-user` or a directed durable preference write | one rule per record |
 
 This document plus the runtime adapter bootstrap is the routing source of truth. Violation signals include ad-hoc artifact edits, code before its gates, or updating an artifact through a capability that does not own it.
 
@@ -1047,20 +1047,24 @@ the person's to choose: a supervisor answer choosing it is not recorded and the
 same registered question goes to the person. This meaning is shared
 by Claude, Codex and OpenCode.
 
-When there is nothing to choose — both frame legs return valid, equal
-proposals (a one-leg frame needs only its one valid proposal), no start
-approval is in scope, no part needs the repository prepared, and every
-`read_notes` entry is one of the harmless kinds (`kept:`, `blocks:`,
-`section-8-heading-missing`, `card-copy-kept`; any other note keeps the person
-asked), the proposal stays
-inside the intent's `안 할 것`, and no brief's section 7 lists a
-question only the user can answer — the runtime records that interview itself as
+This paragraph is the one home of the "nothing to choose" condition; other
+documents point here. Only a `framed` route (§0.2.1,
+`capabilities/route-frame.md`) has it. When there is nothing to choose — both
+frame legs return valid, equal proposals (a one-leg frame needs only its one
+valid proposal), no start approval is in scope, no part needs the repository
+prepared, every `read_notes` entry is one of the harmless kinds (`kept:`,
+`blocks:`, `section-8-heading-missing`, `card-copy-kept`; any other note keeps
+the person asked), the proposal stays inside the intent's `안 할 것`, no brief's
+section 7 lists a question only the user can answer, the interview drafted
+from the brief validates, and the `start` is not a registered worker's — the
+runtime records that interview itself as
 the depth-0 session's on-behalf answer (`supervisor`, basis
 `automatic-agreement`), releases frame-review through the same commands, and
 the first leg's start receipt (each repeat too) carries a one-line direction
 notice (`[Direction notice]`, `[방향 통지]` when Korean is declared) the session
 shows in its reply; nothing waits. A hand-written answer cannot
-carry that basis. Every other case asks as below.
+carry that basis. A recipe's own preset frame pair (below) has no such path.
+Every other case asks as below, even at zero questions.
 
 The interview proceeds in this order:
 
@@ -1658,7 +1662,7 @@ projection mechanics; `CONVENTIONS §3` carries the cross-document invariants.
 [apps]                    autopilot-spec ↻ → autopilot-design → autopilot-code ↻ → autopilot-ship ↻
 ```
 
-`↻` marks an iteration point. Common post-work capabilities are read-only `audit` and Markdown correction through `autopilot-refine`. Cross-project profile updates go through `analyze-user` and `mem profile-append`.
+`↻` marks an iteration point. Common post-work capabilities are read-only `audit` and Markdown correction through `autopilot-refine`. Cross-project preference updates go through `analyze-user` (one durable preference per rule).
 
 ## 1.1. Form, Intensity and Model Role
 
@@ -1716,7 +1720,7 @@ the §0.2 semantic precedence.
 | `research` | Experiment roadmap (step ladder plus decision protocols) and reproducibility | train/eval/config and model skeleton plus Phase 1.5 checkpoint preflight |
 | composite or `auto` | Multiple aspects or inferred mode | Common contract plus independent sections per selected mode, with confirmation after inference |
 
-Reference priority is internal `similar_models` or `--ref`, then `research/<topic>/code_resources`, then generic scaffolds. Prepend conventions from `analysis_project/code/experiment_conventions.md`; fall back to `mem profile 07_coding_convention`, with project-local conventions winning conflicts.
+Reference priority is internal `similar_models` or `--ref`, then `research/<topic>/code_resources`, then generic scaffolds. Prepend conventions from `analysis_project/code/experiment_conventions.md`; fall back to the delivered coding-convention preferences, with project-local conventions winning conflicts.
 
 ## 4. Atomic PRD Updates
 

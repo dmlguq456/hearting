@@ -539,8 +539,10 @@ if [ -n "$S_SID" ] && command -v python3 >/dev/null 2>&1; then
 import sys
 sys.path.insert(0, sys.argv[1])
 import session_tidy
-text, _paths = session_tidy.waiting_notice_display(
-    session_tidy.resolve_seat("claude", env={}, sid=sys.argv[2]), "claude", sys.argv[2])
+_seat = session_tidy.resolve_seat("claude", env={}, sid=sys.argv[2])
+text, _paths = session_tidy.waiting_notice_display(_seat, "claude", sys.argv[2])
+if not text:
+    text, _paths = session_tidy.stage_notice_display(_seat, "claude", sys.argv[2])
 print(" ".join(text.split())[:300])
 PY
     )

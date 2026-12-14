@@ -449,6 +449,42 @@ def answer_wait_view(answer_waits, sessions):
     return fleet_answer_wait_view(answer_waits)
 
 
+def shell_upgrade_view(sessions):
+    """Mark each session whose shell host runs an older release (and whether it
+    can hand over to a successor on its own), read live from its one exact
+    shell binding. Display/selection facts only; no binding leaves both false.
+    """
+    import session_shell
+
+    by_key = {}
+    for row in session_shell.bindings():
+        by_key.setdefault((row.get("harness"), row.get("sid")), []).append(row)
+    for session in sessions:
+        session.shell_upgrade_reason = None
+        sids = [sid for sid in (session.session_id,
+                                *(getattr(session, "session_aliases", None) or ())) if sid]
+        rows = [row for sid in sids for row in by_key.get((session.harness, sid), ())]
+        if len(rows) != 1:
+            continue
+        binding = rows[0]
+        try:
+            session.old_shell = session_shell.release_behind(binding) is True
+            # A merged background row describes the viewer's window. For all
+            # other rows the row's own native birth must match the binding.
+            viewer = getattr(session, "_parked_viewer_process", None)
+            if viewer is not None or getattr(session, "_parked_viewer", None):
+                if not isinstance(viewer, (tuple, list)) or len(viewer) != 2:
+                    continue
+                pid, start = viewer
+            else:
+                pid, start = getattr(session, "pid", None), getattr(session, "proc_start", None)
+            if (session.old_shell and type(pid) is int and pid > 1 and isinstance(start, str) and start
+                    and binding.get("native_pid") == pid and binding.get("native_start") == start):
+                session.shell_upgrade_reason = session_shell.upgrade_wait_reason(binding)
+        except Exception:
+            pass
+
+
 # Where a row's window is, display only: what a viewer hands to the session it holds.
 _WINDOW_FIELDS = ("herdr_attached", "pane_location", "multiplexer", "pane_corner",
                   "tmux_pane", "tmux_server", "detached", "_herdr_name")
@@ -819,6 +855,11 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
 
     # One shared live assignment pass; peer trailers and Herdr read the same snapshot. It ends by
     # redrawing a Herdr pane header that still shows another number.
+    # Preserve each collector's claimed number before either assignment pass
+    # overwrites it: the overview judges claimed-vs-shared mismatch from it.
+    for s in sessions:
+        if getattr(s, "session_tag", None):
+            s.claimed_tag = s.session_tag
     try:
         from ..session_tags import assign
         assign(sessions)
@@ -828,9 +869,18 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
         from ..session_handle import resolve_tag
         for s in sessions:
             if s.harness in {"claude", "codex", "opencode"} and s.session_id:
+                if getattr(s, "session_tag", None) and not getattr(s, "claimed_tag", None):
+                    s.claimed_tag = s.session_tag
                 s.session_tag = resolve_tag(s.harness, s.session_id)
     except Exception:
         pass
+    # Keep a claim only where assignment overwrote it. An equal claim says
+    # nothing the shared tag does not, and whether a collector read it before
+    # the passes depends on that collector's warm cache, so a warm process and
+    # a new one would publish different snapshots for the same sessions.
+    for s in sessions:
+        if getattr(s, "claimed_tag", None) == getattr(s, "session_tag", None):
+            s.claimed_tag = None
 
     # F-100c: the badge is optional for first-screen readiness. The detail
     # worker attaches it after the required screen has completed.
@@ -1049,6 +1099,11 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
             fleet_answer_waits = answer_wait_view(answer_waits, sessions)
         except Exception:
             pass
+
+    try:
+        shell_upgrade_view(sessions)
+    except Exception:
+        pass
 
     # A session display asks the existing collector/projector for only its
     # native identities. No display request is evidence of existence/liveness.

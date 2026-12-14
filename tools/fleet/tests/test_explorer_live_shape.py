@@ -230,6 +230,14 @@ def conform(live, samples, path, problems):
                 if live[key] is not None and not isinstance(live[key], str):
                     problems.append(f"{path}.field: expected optional string")
                 continue
+            if path == "sessions[]" and key in ("old_shell", "number_mismatch"):
+                if not isinstance(live[key], bool):
+                    problems.append(f"{path}.{key}: expected boolean mark")
+                continue
+            if path == "sessions[]" and key in ("sid", "cwd", "shell_upgrade_reason"):
+                if live[key] is not None and not isinstance(live[key], str):
+                    problems.append(f"{path}.{key}: expected optional string")
+                continue
             if path == "system.gpu_processes[]" and key == "session_tag":
                 if live[key] is not None and not isinstance(live[key], str):
                     problems.append(f"{path}.session_tag: expected optional string")
@@ -367,7 +375,11 @@ class SectionShapes(unittest.TestCase):
         self.assertEqual(set(by_harness), set(HARNESSES))
         fields = {next(iter(sets)) for sets in by_harness.values()}
         self.assertEqual(len(fields), 1)
-        self.assertEqual(set(next(iter(fields))), set(self.fixture["sessions"][0]))
+        # The overview marks (old-shell/succession/number mismatch, plus the
+        # sid/cwd the reopen path acts on) are newer than the frozen fixture.
+        self.assertEqual(set(next(iter(fields))),
+                         set(self.fixture["sessions"][0])
+                         | {"sid", "cwd", "old_shell", "shell_upgrade_reason", "number_mismatch"})
 
     def test_compute_rows_are_positional_like_the_fixture(self):
         for host in self.live["compute"]:

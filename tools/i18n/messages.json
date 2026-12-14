@@ -1518,6 +1518,30 @@
    "en": "could not read · {reason}",
    "ko": "읽지 못함 · {reason}"
   },
+  "fleet.overview.number_chip": {
+   "en": "mismatch {count}",
+   "ko": "번 {count}"
+  },
+  "fleet.overview.number_mark": {
+   "en": "number",
+   "ko": "번호"
+  },
+  "fleet.overview.number_mismatched": {
+   "en": "number mismatch {count}",
+   "ko": "번호 어긋남 {count}"
+  },
+  "fleet.overview.old_chip": {
+   "en": "old {count}",
+   "ko": "옛 {count}"
+  },
+  "fleet.overview.old_shell_mark": {
+   "en": "old",
+   "ko": "옛판"
+  },
+  "fleet.overview.old_shells": {
+   "en": "old shell {count}",
+   "ko": "옛 판 셸 {count}"
+  },
   "fleet.owner_note.action": {
    "en": "Note",
    "ko": "한마디"
@@ -3986,6 +4010,58 @@
    "en": "New release waiting",
    "ko": "새 판 대기"
   },
+  "session_shell.upgrade_reason_channel_unavailable": {
+   "en": "link?",
+   "ko": "채널 확인 불가"
+  },
+  "session_shell.upgrade_reason_checking": {
+   "en": "check",
+   "ko": "확인 중"
+  },
+  "session_shell.upgrade_reason_composer_unconfirmed": {
+   "en": "input?",
+   "ko": "입력 미확인"
+  },
+  "session_shell.upgrade_reason_delivery_in_flight": {
+   "en": "send",
+   "ko": "전달 중"
+  },
+  "session_shell.upgrade_reason_handover": {
+   "en": "moving",
+   "ko": "전환 중"
+  },
+  "session_shell.upgrade_reason_host_busy": {
+   "en": "busy",
+   "ko": "화면 처리 중"
+  },
+  "session_shell.upgrade_reason_host_transition": {
+   "en": "moving",
+   "ko": "화면 전환 중"
+  },
+  "session_shell.upgrade_reason_input_unsettled": {
+   "en": "input",
+   "ko": "입력 처리 중"
+  },
+  "session_shell.upgrade_reason_native_busy": {
+   "en": "busy",
+   "ko": "세션 작업 중"
+  },
+  "session_shell.upgrade_reason_paste_mode": {
+   "en": "paste?",
+   "ko": "붙여넣기 모드?"
+  },
+  "session_shell.upgrade_reason_popup_open": {
+   "en": "popup",
+   "ko": "팝업 열림"
+  },
+  "session_shell.upgrade_reason_previous_refusal": {
+   "en": "denied",
+   "ko": "이전 전환 거부"
+  },
+  "session_shell.upgrade_reason_state_unconfirmed": {
+   "en": "state?",
+   "ko": "상태 미확인"
+  },
   "session_shell.upgrade_scrollback": {
    "en": "Switched without scrollback",
    "ko": "스크롤백 없이 전환됨"
@@ -4646,13 +4722,33 @@
    "en": "You can now {command} or close it.",
    "ko": "이제 {command} 하거나 닫아도 됩니다."
   },
+  "tidy.stage_compacted": {
+   "en": "Compaction confirmed — waiting to send the continue",
+   "ko": "압축 확인됨 — 이어서해 전송 대기"
+  },
+  "tidy.stage_compacting": {
+   "en": "/compact typed — confirming compaction",
+   "ko": "/compact 입력됨 — 압축 확인 중"
+  },
+  "tidy.stage_reserved": {
+   "en": "Card saved — /compact booked, will type when the input box is empty",
+   "ko": "카드 저장됨 — /compact 예약, 입력창 비면 입력"
+  },
   "tidy.undo.already": {
    "en": "already undone",
    "ko": "이미 되돌렸습니다"
   },
+  "tidy.undo.already_back": {
+   "en": "already as before the batch, nothing written: {records}",
+   "ko": "이미 묶음 전 상태라 쓰지 않음: {records}"
+  },
   "tidy.undo.changed": {
    "en": "record {record} changed after the batch was applied",
    "ko": "{record} 기록이 묶음 적용 뒤에 바뀌었습니다"
+  },
+  "tidy.undo.conflict": {
+   "en": "record {record} has unresolved sync variants; settle them with mem resolve, then run undo again",
+   "ko": "{record} 기록에 풀리지 않은 동기화 변형이 있습니다. mem resolve로 정한 뒤 다시 되돌리세요"
   },
   "tidy.undo.done": {
    "en": "{count} undone, nothing deleted",
@@ -4689,6 +4785,10 @@
   "tidy.undo.takedown_failed": {
    "en": "could not take {record} out of use: {error}",
    "ko": "{record} 내리기 실패: {error}"
+  },
+  "tidy.undo.unknown_state": {
+   "en": "record {record}: this batch's journal does not say what it wrote, so undo left everything as it is",
+   "ko": "{record} 기록: 이 묶음의 기록에 무엇을 썼는지가 없어 되돌리지 않았습니다"
   },
   "viewer.busy": {
    "en": "Port {port} is already in use by another service or root. Try hearting view --port 0 for a free port.",

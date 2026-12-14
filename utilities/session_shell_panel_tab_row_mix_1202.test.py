@@ -5,7 +5,7 @@ then, of five pictures, "섞은 꼴 · 받침 줄 + 볼 것 띄우기").
    tab row (before: an empty row);
 2. no tab's word is dim, the shown tab's alone is bold (before: the others dim);
 3. the count to answer alone is in the question's rose, bold, whichever tab shows; with none to answer there is no number and no rose;
-4. `messages_new` above 0 puts a green `•` after the requests tab's name (and count), 0 none; a `memory_new` puts nothing on the records tab;
+4. `messages_new` above 0 puts a green `•` after the requests tab's name (and count), 0 none; a `memory_new` above 0 puts the same dot after the records tab's name (12-14), 0 or absent none;
 5. in 256 colors, 8 and none, on the terminal, light and mono themes: `━` in the shown word's color, `─` in the frame's, the count in the
    question count's look and bold, the dot green (bold where no hue shows); the rule tells the shown tab apart without color too;
 6. at widths 32 to 40 and 60, in Korean and English words, every row is the panel's width (a Hangul syllable two cells); short of cells the work
@@ -40,8 +40,8 @@ sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
 
 BEFORE = "1188aa553"   # the tab row as v4.90.2 with the records and requests tabs' room drew it
 
-# A: routes 5, requests 2 to answer and 2 sent, messages 4 (2 since the person's last input), a question, and a `memory_new` the backend does not
-# send; B: one route, nothing to answer, nothing new, no question.
+# A: routes 5, requests 2 to answer and 2 sent, messages 4 (2 since the person's last input), a question, no new memory (a case adds
+# `memory_new`); B: one route, nothing to answer, nothing new, no question.
 SCRIPT = r"""
 const pv=require(process.argv[1]),crypto=require('crypto');
 const P=text=>({text});
@@ -51,7 +51,7 @@ const route=i=>({id:'rt-'+i,title:'Route '+i,shape:'one-shot-owner',kind:'workin
 const request=(side,i)=>({id:'rq-'+side+i,side,state:'open',who:'[b2]',title:(side==='in'?'ans ':'snd ')+(i+1),status:'open',age:'2m',
   kind:'request-'+side,paint:paint('codex','GPT')});
 const doc=word=>({word,has_doc:true,total:3,counts:{topics:3},items:['one','two','three'].map((text,i)=>({key:'i:'+i,mark:'·',text,kind:'task',state:'discuss',date:'2026-11-30'}))});
-const DATA={A:{routes:5,owed:2,sent:2,fresh:2,memory_new:3,questions:1},B:{routes:1,owed:0,sent:0,fresh:0,questions:0}};
+const DATA={A:{routes:5,owed:2,sent:2,fresh:2,questions:1},B:{routes:1,owed:0,sent:0,fresh:0,questions:0}};
 const ENGLISH={tab_work:'Work',tab_requests:'Requests',tab_records:'Records'};
 const model=(c,d,styles)=>({styles,colors:c.colors||256,no_color:c.colors===0,labels:c.english?ENGLISH:{},tag:'[e9]',repo_side:[P('hearting')],
   repo:[P('hearting')],selected:[P('Opus high')],context_side:[P('52%')],session_title:'Tab row',now:'Comparing the tab row',
@@ -224,20 +224,27 @@ class Marks(Scratch):
             self.assertFalse([p for p in view["parts"][tab_row(view)] if p.get("role") == "accent"], tab)
 
     def test_4_new_messages_put_a_dot_after_the_requests_tab(self):
-        cases = [{"tab": tab, "over": over} for tab in TABS for over in ({}, {"fresh": 0}, {"fresh": 0, "owed": 0}, {"fresh": 5, "owed": 0})]
+        cases = [{"tab": tab, "over": over} for tab in TABS
+                 for over in ({}, {"fresh": 0}, {"fresh": 0, "owed": 0}, {"fresh": 5, "owed": 0},
+                              {"memory_new": 3}, {"fresh": 0, "memory_new": 3})]
         for case, view in zip(cases, render(*cases)):
             row, parts = view["rows"][tab_row(view)], tab_parts(view)
             fresh = case["over"].get("fresh", 2) > 0
-            self.assertEqual(row.count("•"), int(fresh), case)
+            memory = case["over"].get("memory_new", 0) > 0
+            self.assertEqual(row.count("•"), int(fresh) + int(memory), case)
             if fresh:
                 dot = parts["requests"][-1]
                 self.assertEqual(dot["text"], "•", case)
                 self.assertEqual(dot.get("foreground"), view["dot"].get("foreground"), case)
                 self.assertFalse(dot.get("dim"), case)
-                self.assertRegex(row, r"│ 요청( 2)?• │ 기록 ", case)
-            # a `memory_new` (data A sends 3) marks nothing on the records tab
-            self.assertNotIn("•", "".join(p["text"] for p in parts["records"]), case)
-            self.assertRegex(row, r"기록 +│$", case)
+                self.assertRegex(row, r"│ 요청( 2)?• │ 기록•? ", case)
+            # 12-14: a `memory_new` puts the same green dot after the records tab's name
+            records = "".join(p["text"] for p in parts["records"])
+            self.assertEqual(records.endswith("•"), memory, case)
+            if memory:
+                dot = parts["records"][-1]
+                self.assertEqual(dot.get("foreground"), view["dot"].get("foreground"), case)
+            self.assertRegex(row, r"기록•? +│$" if memory else r"기록 +│$", case)
 
 
 class Looks(Scratch):
