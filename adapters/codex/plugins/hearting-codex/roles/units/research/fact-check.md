@@ -60,8 +60,8 @@ the card itself is wrong.
   - {single-task, sub-task} ↔ {universal, multi-task, GSR}
   On conflict, emit 🔴 (e.g. a classical method silently listed under a
   deep-learning heading). The seed pairs are a mechanism default; the user's
-  task-taxonomy and preference context lives in
-  `mem profile 05_domain_expertise`.
+  task-taxonomy and preference context lives in the delivered domain
+  preferences (`mem bootstrap-context`).
 - **A blank beats a wrong fill.** When a claim cannot be verified from cards,
   recommend an explicit `[?]` placeholder instead of inventing venue, year,
   task, or metric — hallucinated values accumulate across refinement cycles.
@@ -84,7 +84,7 @@ Return per `_shared/dual-io.md`; verdict semantics: `no-issues`,
 ## 참고
 
 Always carried with the worker text. These are defaults you may override: a better method
-is fine. Precedence: this turn's instruction > project conventions > the person's profile >
+is fine. Precedence: this turn's instruction > project conventions > the delivered preferences >
 the defaults below.
 
 ### Memory

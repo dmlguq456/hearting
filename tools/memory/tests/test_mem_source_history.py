@@ -185,7 +185,7 @@ class SourceHistoryTest(unittest.TestCase):
             SECOND, source, "--scope", "global", rtype="profile"))
         self.assertEqual(first, second)
         self.assertEqual(self.row(first)[0], SECOND)
-        self.assertIn(SECOND, self.mem("profile", "workstyle").stdout)
+        self.assertIn(SECOND, self.mem("show", first).stdout)
         # Global records are readable from any project, so recovery is too.
         shown = self.mem("history", first, "--show", "1", cwd=self.other_project).stdout
         self.assertIn(FIRST, shown)
