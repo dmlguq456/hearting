@@ -2107,6 +2107,9 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     "WHERE records_capsule_fts MATCH ? AND r.status='active' "
                     "AND (r.injection_flag=0 OR r.injection_flag IS NULL) "
                     "AND (r.scope='global' OR r.cwd_origin=?) "
+                    # Retired profile records stay archived for an explicit show,
+                    # but are never offered as automatic candidates.
+                    "AND r.type<>'profile' "
                     f"AND {_unexpired_sql('r')} "
                     "ORDER BY bm25(records_capsule_fts),r.strength DESC,r.updated DESC "
                     "LIMIT ?",
