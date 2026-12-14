@@ -2300,6 +2300,20 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const quotaRoom=inner-BUTTONS-1;
     const usageName=u=>clean(u.harness);
     const usageWide=Math.max(0,...usageData.map(u=>measure(usageName(u))));
+    // 12-14 R2: one shed rule for both fits (the per-row fit and the shared columns below):
+    // short period windows first (a label reading under a week), then model windows from
+    // the last, then the weekly period windows (a week or more, or no readable length).
+    // Period-vs-model itself always comes from the producer's kinds. Items carry
+    // {kind, weekly}; the drops are the remaining lists in order.
+    const windowWeekly=label=>{const m=/^(\d+(?:\.\d+)?)(s|m|h|d|w|mo|y)$/.exec(label||'');if(!m)return true;return parseFloat(m[1])*{s:1,m:60,h:3600,d:86400,w:604800,mo:2592000,y:31536000}[m[2]]>=604800;};
+    const usageDropSequence=items=>{
+      const out=[];let left=items.slice();
+      const dropAt=at=>{left.splice(at,1);out.push(left.slice());};
+      while(true){const at=left.findIndex(x=>x.kind==='period'&&!x.weekly);if(at<0)break;dropAt(at);}
+      while(true){const at=left.map(x=>x.kind).lastIndexOf('model');if(at<0)break;dropAt(at);}
+      while(true){const at=left.findIndex(x=>x.weekly);if(at<0)break;dropAt(at);}
+      return out;
+    };
     // One harness's row within `room` cells: the windows from the first, each whole, going in the order they
     // give themselves up (12-14, the person's approved design: period-vs-model from the producer's kinds,
     // never guessed from a label; the reset times, the short period windows, the model windows from the
@@ -2324,17 +2338,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         let left=items.slice();
         const dropAt=at=>{left.splice(at,1);tries.push(joinNoTimes(left));};
         if(kinds){
-          // 12-14 R2 (the person, approving the design as drawn): the reset times go, then the
-          // short period windows (a window whose label reads under a week: 5h, 45s), then the
-          // model windows from the last, and the weekly period windows (7d, 4w: a week or more,
-          // or a label with no readable length) stand longest. The pictures stay as they were;
-          // only 4w/45s classification (now period, by duration) and the end of OpenCode's
-          // special order change anything.
-          const durOf=g=>{const m=/^(\d+(?:\.\d+)?)(s|m|h|d|w|mo|y)$/.exec(g.map(p=>String(p.text)).join('').trim().split(/\s+/)[0]||'');return m?parseFloat(m[1])*{s:1,m:60,h:3600,d:86400,w:604800,mo:2592000,y:31536000}[m[2]]:null;};
-          const isWeekly=x=>x.kind==='period'&&(durOf(x.g)===null||durOf(x.g)>=604800);
-          while(true){const at=left.findIndex(x=>x.kind==='period'&&!isWeekly(x));if(at<0)break;dropAt(at);}
-          while(true){const at=left.map(x=>x.kind).lastIndexOf('model');if(at<0)break;dropAt(at);}
-          while(true){const at=left.findIndex(isWeekly);if(at<0)break;dropAt(at);}
+          const decorated=items.map(x=>({...x,weekly:x.kind==='period'&&windowWeekly(x.g.map(p=>String(p.text)).join('').trim().split(/\s+/)[0])}));
+          for(const rest of usageDropSequence(decorated))tries.push(joinNoTimes(rest));
         }else{
           // No producer kinds (an older backend): shed from the end, no name guessing.
           while(left.length)dropAt(left.length-1);
@@ -2354,8 +2359,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // #1911: which is which is the producer's `columns`, never guessed from a label), each the same width in every row: its name left, its value
     // right-aligned in four cells (`?` there, dim, where the row reports none: no 0 is made up), and, where some row has its reset time, a time
     // column (`(↻ ?)` where the row has a value and no time), two cells between columns, the names one column. Short of cells the time columns
-    // go in every row together, then the model windows from the last; a window of time never goes: where those cannot all stand (or the backend
-    // sent no kinds) each row is fitted on its own. The last row is not laid out again beside the buttons: it shares their row where it fits
+    // go in every row together, then the windows shed in the one approved order (short period, model from
+    // the last, weekly — `usageDropSequence`, the same rule the per-row fit uses); where those cannot all
+    // stand (or the backend sent no kinds) each row is fitted on its own. The last row is not laid out again beside the buttons: it shares their row where it fits
     // there as it is, else the buttons stand on a row of their own.
     const usageKindsOf=(u,count)=>{const k=Array.isArray(u.columns)?u.columns:null;return k&&k.length===count&&k.every(x=>x==='period'||x==='model')?k:null;};
     const usageGroupsOf=u=>{
@@ -2396,9 +2402,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         return {label,model:kind==='model',cells,nameW:measure(label),pctW:Math.max(4,...shown.map(g=>size(g.pct))),
           timeW:Math.max(0,...shown.filter(g=>g.reset).map(g=>size([g.reset])))};
       });
+      const decorated=cols.map(c=>({...c,kind:c.model?'model':'period',weekly:!c.model&&windowWeekly(c.label)}));
       const tries=[cols.map(c=>({...c,time:c.timeW>0}))];
-      let kept=cols.map(c=>({...c,time:false}));tries.push(kept);
-      while(kept.some(c=>c.model)){const at=kept.map(c=>c.model).lastIndexOf(true);kept=kept.filter((_,i)=>i!==at);tries.push(kept);}
+      tries.push(decorated.map(c=>({...c,time:false})));
+      for(const rest of usageDropSequence(decorated))tries.push(rest.map(c=>({...c,time:false})));
       const wide=cs=>usageWide+1+cs.reduce((n,c,i)=>n+(i?2:0)+c.nameW+1+c.pctW+(c.time?c.timeW:0),0);
       const chosen=tries.find(cs=>cs.length&&wide(cs)<=inner);
       if(!chosen)return null;

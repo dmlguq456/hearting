@@ -94,6 +94,47 @@ class UsageOrderTests(unittest.TestCase):
         self.assertEqual(at["codex"], "7d 54% │ 4w 23%")
         self.assertEqual(at["opencode"], "7d 30% │ muse 61%")
 
+    def test_common_columns_shed_in_the_same_order(self):
+        # R2 🔴1: when every row reports the same windows the shared-columns
+        # layout sheds in the same approved order (short period before model).
+        script = r"""
+const view = require(process.argv[1]);
+const plain = row => row.map(p => p.text || '').join('');
+const t = (text) => ({text, dim:true});
+const grp = (label, pct, reset) => [t(label+' '), t(pct), ...(reset?[t('(↻ '+reset+')')]:[])];
+const usage = [
+  {harness:'claude', columns:['period','period','model'], parts:[...grp('5h','42%','1h12m'), t(' │ '), ...grp('7d','63%','3d2h'), t(' │ '), ...grp('opus','88%')]},
+  {harness:'codex', columns:['period','period','model'], parts:[...grp('5h','71%'), t(' │ '), ...grp('7d','54%'), t(' │ '), ...grp('opus','39%')]},
+  {harness:'opencode', columns:['period','period','model'], parts:[...grp('5h','12%','4h05m'), t(' │ '), ...grp('7d','30%','5d'), t(' │ '), ...grp('opus','61%')]},
+];
+for (const w of [48, 36]) {
+  const r = view.render({width:w, height:40, side:true, fill:true, model:{usage, routes_known:true},
+    state:'idle', sid:'x', harness:'claude', frame:0, since:0, brief:()=>null, sent:()=>[]});
+  console.log('=== width=' + w);
+  for (const line of (r.rows||[]).map(plain)) {
+    const m = line.match(/(claude|codex|opencode)\s+(.*)$/);
+    if (m) console.log(m[1] + '|' + m[2].replace(/⚙.*$/,'').replace(/\s*│\s*$/,'').replace(/\s+$/,''));
+  }
+}
+"""
+        proc = subprocess.run(["node", "-e", script, PANEL], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr[:2000])
+        sections, current = {}, None
+        for line in proc.stdout.splitlines():
+            if line.startswith("==="):
+                current = line.strip()
+                sections[current] = {}
+            elif current and "|" in line:
+                harness, rest = line.split("|", 1)
+                sections[current][harness.strip()] = rest.strip()
+        at48 = sections["=== width=48"]
+        self.assertEqual(at48["claude"], "5h  42%  7d  63%  opus  88%")
+        at36 = sections["=== width=36"]
+        # The short period window (5h) goes before the model window (opus).
+        self.assertEqual(at36["claude"], "7d  63%  opus  88%")
+        self.assertEqual(at36["codex"], "7d  54%  opus  39%")
+        self.assertEqual(at36["opencode"], "7d  30%  opus  61%")
+
     def test_no_columns_fallback_sheds_from_the_end(self):
         at = self.sections["=== kinds=false width=36"]
         self.assertEqual(at["claude"], "5h 42% │ 7d 63%")

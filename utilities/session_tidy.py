@@ -3671,43 +3671,59 @@ def waiting_notice_display(seat: Seat, harness: str, sid: str, *,
 def stage_notice_display(seat: Seat, harness: str, sid: str) -> tuple:
     """Read-only: the in-progress tidy stage line for this session, or "".
 
-    The stages ride the existing reservation record (no new record is made):
-    a booked card whose /compact is not sent yet, the compact being sent and
-    confirmed, then the compaction confirmed with the continue still to send.
-    A finished result notice (``waiting_notice_display``) always takes
-    precedence at the callers, so this only paints while no result waits."""
+    The stages ride the existing reservation record (no new record is made)
+    and are shown only on their own evidence: a booked card whose snapshot is
+    not deferred, a /compact actually typed (its typing anchor recorded), and
+    a compaction confirmed while a continue still remains. An idle booking
+    that compacted with continue_off is finished, and any stage past its
+    existing deadline is silent. Ambiguous records paint nothing. The
+    reservation path is returned either way so the panel watches for the
+    booking's first appearance. A finished result notice
+    (``waiting_notice_display``) always takes precedence at the callers."""
     try:
         import session_tidy_clear
-        req = session_tidy_clear.read_reservation(seat.key)
-    except Exception:
-        return "", []
-    if not isinstance(req, dict):
-        return "", []
-    if req.get("harness") not in (None, harness):
-        return "", []
-    if sid not in (req.get("sid"), req.get("new_session")):
-        return "", []
-    status = req.get("status")
-    claim = req.get("clear_claim") if isinstance(req.get("clear_claim"), dict) else {}
-    idle_request = req.get("idle_request") if isinstance(req.get("idle_request"), dict) else {}
-    continued = req.get("continued") if isinstance(req.get("continued"), dict) else {}
-    t = _ui_translator()
-    if status == "compacted" or (status == "cleared"
-                                 and continued.get("state") in ("pending", "sending")):
-        text = t("tidy.stage_compacted")
-    elif status in ("reserved", "unverified") and (
-            (claim.get("command") == "compact" and claim.get("state") in ("sending", "preparing"))
-            or idle_request.get("state") in ("sending", "preparing")):
-        text = t("tidy.stage_compacting")
-    elif status in ("reserved", "unverified"):
-        text = t("tidy.stage_reserved")
-    else:
-        return "", []
-    try:
         paths = [str(session_tidy_clear.reservation_path(seat.key))]
     except Exception:
-        paths = []
-    return text, paths
+        return "", []
+    try:
+        req = session_tidy_clear.read_reservation(seat.key)
+    except Exception:
+        return "", paths
+    if not isinstance(req, dict):
+        return "", paths
+    if req.get("harness") not in (None, harness):
+        return "", paths
+    if sid not in (req.get("sid"), req.get("new_session")):
+        return "", paths
+
+    def _deadline(table):
+        due = table.get("deadline") if isinstance(table, dict) else None
+        return due if type(due) in (int, float) else None
+
+    now = now_epoch()
+    status = req.get("status")
+    claim = req.get("clear_claim") if isinstance(req.get("clear_claim"), dict) else {}
+    continued = req.get("continued") if isinstance(req.get("continued"), dict) else {}
+    t = _ui_translator()
+    if status == "compacted" and req.get("origin") == "idle" and req.get("continue_off"):
+        return "", paths                       # finished idle compaction: nothing remains
+    if status == "compacted" or (status == "cleared"
+                                 and continued.get("state") in ("pending", "sending")):
+        due = _deadline(continued)
+        if due is not None and now > due:
+            return "", paths
+        return t("tidy.stage_compacted"), paths
+    if status in ("reserved", "unverified"):
+        due = _deadline(req)
+        if due is not None and now > due:
+            return "", paths
+        typed = req.get("compact_typed") if isinstance(req.get("compact_typed"), dict) else {}
+        if typed or (claim.get("command") == "compact" and claim.get("state") in ("sending", "sent")):
+            return t("tidy.stage_compacting"), paths
+        if req.get("snapshot_state") == "deferred":
+            return "", paths                   # the card snapshot is not saved yet
+        return t("tidy.stage_reserved"), paths
+    return "", paths
 
 
 def _appeared_after(sessions: dict, harness: str, sid: str, author_key: tuple[str, str]) -> bool:

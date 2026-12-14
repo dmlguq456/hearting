@@ -1640,8 +1640,9 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
             stage, stage_paths = session_tidy.stage_notice_display(seat, harness, sid)
         except Exception:
             stage, stage_paths = "", []
-        if stage:
-            notice_paths = [*notice_paths, *stage_paths]
+        # The reservation file is watched even before any stage shows, so the
+        # booking's first appearance wakes the panel on its own.
+        notice_paths = [*notice_paths, *stage_paths]
     quiet = bool(notice) and notice_level == "done"
     panel["tidy_notice"] = _plain(stage if stage else (quiet_notice_line(notice) if quiet else notice), 400)
     panel["tidy_quiet"] = bool(panel["tidy_notice"]) and (quiet or bool(stage))
