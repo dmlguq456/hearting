@@ -82,9 +82,9 @@ class UsageOrderTests(unittest.TestCase):
         # `4w`/`45s` are period windows by duration now, not models by label:
         # the short 5h goes, both stay.
         self.assertEqual(at["codex"], "7d 54% │ 4w 23% │ 45s 80% │ gpt-5 39%")
-        # OpenCode's special order is gone (now the common order): at 48 its
-        # reset times go before its 5h, where the old special order kept them.
-        self.assertEqual(at["opencode"], "5h 12% │ 7d 30% │ muse 61%")
+        # OpenCode keeps the person's 12-09 order: its 5h goes before its
+        # reset time ("잔여시간 말고 5시간을 없애").
+        self.assertEqual(at["opencode"], "7d 30%(↻ 5d) │ muse 61%")
 
     def test_width_36_sheds_short_periods_then_models(self):
         at = self.sections["=== kinds=true width=36"]
@@ -95,8 +95,8 @@ class UsageOrderTests(unittest.TestCase):
         self.assertEqual(at["opencode"], "7d 30% │ muse 61%")
 
     def test_common_columns_shed_in_the_same_order(self):
-        # R2 🔴1: when every row reports the same windows the shared-columns
-        # layout sheds in the same approved order (short period before model).
+        # Shared columns keep the 11-27 design: the reset times go together,
+        # then the model windows from the last; 5h and 7d stand longest.
         script = r"""
 const view = require(process.argv[1]);
 const plain = row => row.map(p => p.text || '').join('');
@@ -130,10 +130,10 @@ for (const w of [48, 36]) {
         at48 = sections["=== width=48"]
         self.assertEqual(at48["claude"], "5h  42%  7d  63%  opus  88%")
         at36 = sections["=== width=36"]
-        # The short period window (5h) goes before the model window (opus).
-        self.assertEqual(at36["claude"], "7d  63%  opus  88%")
-        self.assertEqual(at36["codex"], "7d  54%  opus  39%")
-        self.assertEqual(at36["opencode"], "7d  30%  opus  61%")
+        # The model window (opus) goes before the short period window (5h).
+        self.assertEqual(at36["claude"], "5h  42%  7d  63%")
+        self.assertEqual(at36["codex"], "5h  71%  7d  54%")
+        self.assertEqual(at36["opencode"], "5h  12%  7d  30%")
 
     def test_no_columns_fallback_sheds_from_the_end(self):
         at = self.sections["=== kinds=false width=36"]
