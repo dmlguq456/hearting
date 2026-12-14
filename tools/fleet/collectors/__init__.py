@@ -452,7 +452,8 @@ def answer_wait_view(answer_waits, sessions):
 def shell_upgrade_view(sessions):
     """Mark each session whose shell host runs an older release (and whether it
     can hand over to a successor on its own), read live from its one exact
-    shell binding. Display/selection facts only; no binding leaves both false.
+    shell binding, with the binding identity a later replace re-verifies.
+    Display/selection facts only; no binding leaves them unset.
     """
     import session_shell
 
@@ -470,6 +471,14 @@ def shell_upgrade_view(sessions):
             session.old_shell = session_shell.release_behind(binding) is True
         except Exception:
             pass
+        try:
+            session.succession = session_shell.succession_capable(binding)
+        except Exception:
+            pass
+        session.shell_identity = {
+            key: binding.get(key) for key in
+            ("incarnation", "host_pid", "host_start", "native_pid", "native_start",
+             "broker_pid", "broker_start") if binding.get(key) is not None}
 
 
 # Where a row's window is, display only: what a viewer hands to the session it holds.

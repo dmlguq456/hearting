@@ -2946,6 +2946,17 @@ async function request(req) {
   // reading settles first (as `status` does), then the check and the writes
   // run with no await between them, so input typed meanwhile cannot slip in
   // as it can between a separate status read and a pane key-send.
+  if(req.op==='replace'){
+    // One-shot in-place release replacement (Fleet R): run the same checks the
+    // automatic hand-over runs, now. Identity is the control envelope's, already
+    // verified by exact() against this host's binding fields.
+    if(!SUCCESSION)return {ok:false,reason:'unsupported-operation',not_started:true};
+    if(succeeding)return {ok:true,requested:true,succeeding:true};
+    if(!running||!exact(req))return refused(req,'not-running');
+    detectRelease();
+    checkRelease();
+    return {ok:true,requested:!!(upgrade&&upgrade.requested),blocked:(upgrade&&upgrade.blocked)||''};
+  }
   if(req.op==='retire-keys'){
     if(!running||succeeding)return refused(req,succeeding?'succeeding':'not-running');
     if(typeof req.ref!=='string'||req.ref.length>128)return {ok:false,reason:'peer-ref-unavailable',not_started:true};

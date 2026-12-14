@@ -602,9 +602,14 @@ class Session:
     # (`session_registry.session_aliases`). DISPLAY JOIN ONLY — never a ledger address,
     # a `report-agent-session` value, or a completion/wake recipient.
     session_aliases: Optional[list] = None
-    # Shell-host upgrade fact for the overview (display only): this window's
-    # host runs an older release than its launch path names.
+    # Shell-host upgrade facts for the overview (display only): this window's
+    # host runs an older release than its launch path names, whether it can
+    # hand over to a successor on its own, and the exact binding identity a
+    # later replace must re-verify against. claimed_tag is the number the
+    # collector claimed before assignment overwrote it.
     old_shell: bool = False
+    succession: bool = False
+    shell_identity: Optional[dict] = None
     claimed_tag: Optional[str] = None
     # Reverse of `steward_targets`: the sessions whose steward marker names THIS session.
     # Derived from the same read-only markers, so a target can finally show who watches it.

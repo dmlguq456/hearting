@@ -113,7 +113,7 @@ def _explorer_key_name(ch, searching=False):
     if searching:
         return "text:" + chr(ch) if isinstance(ch, int) and 32 <= ch < 127 else None
     plain = {ord("/"): "/", ord("e"): "e", ord("E"): "e", ord("F"): "F", ord("f"): "F",
-             ord("u"): "u",
+             ord("u"): "u", ord("R"): "R",
              ord("k"): "up", ord("j"): "down"}
     if isinstance(ch, int) and ord("1") <= ch <= ord("9"):
         return chr(ch)          # QUESTIONS: pick that numbered choice

@@ -3320,6 +3320,19 @@ def _explorer_apply_effects(effects, vm, *, snapshot=None):
                             and effect[0].startswith("questions.")))
     for effect in question_effects:
         _explorer_queue_question_effect(effect)
+    reopen_effects = tuple(effect for effect in effects
+                           if effect and effect[0] == "reopen.apply")
+    effects = tuple(effect for effect in effects
+                    if not (effect and effect[0] == "reopen.apply"))
+    for effect in reopen_effects:
+        if _EXPLORER_REPLAY_ACTIVE or os.environ.get("FLEET_DEMO"):
+            continue
+        from .explorer.live import reopen_windows
+        targets = effect[1] if len(effect) > 1 else ()
+        message = reopen_windows(targets).get("message") or ""
+        if message:
+            state = _explorer_state_for(_EXPLORER_STATE, 0)
+            _EXPLORER_STATE = _replace_state(state, status=message)
     model_actions = tuple(effect for effect in effects
                           if effect and effect[0] in ("models.apply", "alloc.apply"))
     if _EXPLORER_REPLAY_ACTIVE:
@@ -6917,6 +6930,13 @@ def _explorer_handle(ch, mouse_event=None, size=None, snapshot=None):
         order = tag_cycle(getattr(_EXPLORER_MODEL, "ordering", None))
         event = {"type": "key", "key": key, "order": order,
                  "question_refs": _explorer_question_refs()}
+        event["screen_rows"] = int(size[0]) if size else 0
+        if key == "R" and _EXPLORER_MODEL is not None:
+            from .explorer.live import reopen_selection
+            _targets, _excluded = reopen_selection(getattr(_EXPLORER_MODEL, "sessions", None) or ())
+            event["reopen_candidates"] = (
+                [{**item, "target": True} for item in _targets]
+                + [{**item, "target": False} for item in _excluded])
         if key == "e" and state.view == "QUESTIONS":
             _EXPLORER_TEXT = bytearray()
         if key == "end" and not note_editing and _EXPLORER_MODEL is not None and size is not None:
@@ -7381,7 +7401,8 @@ def _loop(stdscr, collect_all, hfilter, section, interval):
 
             question_editing = _explorer_text_input()
             if (ch in (ord("q"), ord("Q")) and not _explorer_searching()
-                    and not question_editing):
+                    and not question_editing
+                    and getattr(_EXPLORER_STATE, "reopen_overlay", None) is None):
                 return 0
             # Idle input boundary only: never discard a key or an in-flight action.
             if (install_target is not None and ch == curses.ERR

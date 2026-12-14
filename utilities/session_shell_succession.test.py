@@ -559,6 +559,19 @@ class SessionShellSuccessionTest(unittest.TestCase):
                 self.assert_keeps_native(window, native)
                 self.assertEqual(len(window.spawns()), 1)
 
+    def test_replace_op_hands_over_on_request_with_the_same_native(self):
+        import session_shell as m
+        window = self.window("claude")
+        first = window.wait_binding()
+        self.settle(window)
+        native = process_row(window.native_pid())
+        window.point('rel-b')
+        answer = m.control(first, "replace")
+        self.assertTrue(answer.get("ok"), answer)
+        second = self.switched(window, first['host_pid'])
+        self.assertEqual(second['native_pid'], first['native_pid'])
+        self.assert_keeps_native(window, native)
+
     def test_a_wide_window_full_of_text_moves_to_the_new_release(self):
         # 11-27: a wide window's whole screen did not fit one readiness request, so its composer never
         # read empty and it stayed on its old release; now it reads empty and hands over like any other.

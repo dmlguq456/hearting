@@ -183,7 +183,7 @@ class ExplorerRuntime:
                        if item.name not in {"source_records", "ordering", "readiness"})
         # NavState deliberately omits the private question editor from equality.
         # Snapshot it too, so a draft edit or response is painted immediately.
-        inputs = (values, state, freeze(state.question_overlay), cols, rows, beat)
+        inputs = (values, state, freeze(state.question_overlay), freeze(state.reopen_overlay), cols, rows, beat)
         if inputs != self._frame_inputs:
             rendered = frame.draw(model, state, cols, rows, beat=beat)
             self._frame_inputs, self._frame = inputs, rendered

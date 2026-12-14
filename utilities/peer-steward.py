@@ -3594,6 +3594,199 @@ def cmd_retire(args):
     return finish("agent-still-running", pending=True)
 
 
+def _replace_resume_args(harness, sid):
+    if harness == "claude":
+        return ["--resume", sid]
+    if harness == "codex":
+        return ["resume", sid]
+    return ["--session", sid]
+
+
+def _replace_resume_command(harness, sid):
+    import shlex
+    return shlex.join([harness] + _replace_resume_args(harness, sid))
+
+
+def replace_window(pane, *, expected_sid=None, expected_harness=None,
+                   expected_incarnation=None, expected_host_pid=None, expected_host_start=None,
+                   expected_native_pid=None, expected_native_start=None, cwd=None):
+    """Replace one idle old-release window in place, synchronously, with no duty.
+
+    Succession-capable hosts are asked to hand over (the existing owner-mediated
+    swap: the native and pane never move, and a failed attempt resumes the old
+    host). Other hosts exit normally to the pane shell and resume in the same
+    pane without closing it. Every step re-verifies the exact binding/readiness
+    first; a mismatch or refusal before any key is sent leaves the window
+    untouched, and no retire duty is ever created, so nothing closes later on
+    its own. Returns {"state": replaced|excluded|failed, "reason", "path",
+    "resume_command"}.
+    """
+    import session_shell
+
+    def done(state, reason, path="", resume_command=None):
+        return {"state": state, "reason": reason, "path": path,
+                "resume_command": resume_command}
+
+    state, ident, _rc, reason = _retire_target(pane)
+    harness = ident.get("harness") if isinstance(ident, dict) else None
+    sid = ident.get("session_id") if isinstance(ident, dict) else None
+    if (not isinstance(ident, dict) or not ident.get("pane") or ident.get("pane") in ("-", "")
+            or harness not in _RETIRE_ACTIONS or not sid or sid == "-"):
+        return done("excluded", reason or "pane-unverified")
+    pane = ident["pane"]
+    if expected_harness and harness != expected_harness:
+        return done("excluded", "target-changed")
+    if expected_sid and sid != expected_sid:
+        return done("excluded", "target-changed")
+    try:
+        marker = _read_json(peer_message.steward_marker_path(harness, sid)) or {}
+        if peer_message.is_steward_marker(marker):
+            return done("excluded", "steward-session")
+    except Exception:
+        return done("excluded", "steward-unverified")
+    binding, attach_reason = session_shell.exact_binding(harness, sid)
+    if binding is None:
+        return done("excluded", attach_reason or "attachment-unavailable")
+    for field, expected in (("incarnation", expected_incarnation),
+                            ("host_pid", expected_host_pid), ("host_start", expected_host_start),
+                            ("native_pid", expected_native_pid),
+                            ("native_start", expected_native_start)):
+        if expected is not None and binding.get(field) != expected:
+            return done("excluded", "target-changed")
+    booked = _retire_foreground(pane, harness)
+    if booked is None:
+        return done("excluded", "foreground-unverified")
+    retire_state, _source = _retire_turn(state, ident, booked)
+    if retire_state not in {"idle", "done"}:
+        return done("excluded", f"agent-{retire_state}")
+
+    def readiness():
+        return _pane_readiness(pane, state, expected_harness=harness, expected_pane=pane,
+                               expected_sid=sid, purpose="retire", unselected_seat=booked)
+
+    checked = readiness()
+    if checked.state != "ready":
+        return done("excluded", checked.reason or "not-ready")
+    behind = session_shell.release_behind(binding)
+    if behind is False:
+        return done("excluded", "already-current")
+    if behind is None:
+        return done("excluded", "release-unverified")
+    old_incarnation = binding.get("incarnation")
+    if session_shell.succession_capable(binding):
+        answer = session_shell.control(binding, "replace")
+        if isinstance(answer, dict) and answer.get("ok") is True:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                current, _why = session_shell.exact_binding(harness, sid)
+                if (current is not None and current.get("incarnation") != old_incarnation
+                        and session_shell.release_behind(current) is not True):
+                    return done("replaced", "succession", path="succession")
+                time.sleep(0.25)
+            current, _why = session_shell.exact_binding(harness, sid)
+            if current is not None and current.get("incarnation") != old_incarnation:
+                return done("replaced", "succession", path="succession")
+            return done("failed", "replace-timeout", path="succession")
+        if not (isinstance(answer, dict)
+                and (answer.get("reason") == "unsupported-operation"
+                     or (answer.get("reason") == "control-unavailable"
+                         and answer.get("not_started") is True))):
+            word = (answer.get("refused") if isinstance(answer, dict) else None) \
+                or (answer.get("reason") if isinstance(answer, dict) else None) or "replace-refused"
+            return done("excluded", word, path="succession")
+        # The host predates the replace op: fall through to the exit-and-resume path.
+    # Exit-and-resume: the native leaves normally, the pane stays open, and the
+    # same session resumes in it. No duty is created at any point.
+    identity = booked
+    seat = _retire_seat(identity)
+    seen = {}
+    lines = _read_screen(pane, seat=seat, seen=seen)
+    screen_reason = ((_native_trust_reason(harness, lines) or _screen_ready(harness, lines))
+                     if lines else (_shell_screen_reason(pane, seat=seat) or "screen-unavailable"))
+    if screen_reason:
+        return done("excluded", screen_reason, path="exit-resume")
+    refusal = _tmux_input_refusal(pane)
+    if refusal:
+        return done("excluded", refusal + "-wait", path="exit-resume")
+    checked = readiness()
+    if checked.state != "ready":
+        return done("excluded", checked.reason or "not-ready", path="exit-resume")
+    if _retire_foreground(pane, harness) != identity:
+        return done("excluded", "foreground-changed", path="exit-resume")
+    import uuid as _uuid
+    sent = 0
+    for index, (operation, value) in enumerate(_RETIRE_ACTIONS[harness]):
+        if index == 0 and seat is not None:
+            arrived = _retire_input_arrived(pane, harness, ident, identity, identity,
+                                            seen.get("epoch"))
+            if arrived:
+                return done("excluded", arrived, path="exit-resume")
+            via, stop = _retire_first_key_via_host(
+                seat, f"replace-{_uuid.uuid4().hex}", operation, value, seen.get("epoch"))
+            if via == "sent":
+                sent = 1
+                continue
+            if via == "stop":
+                return done("excluded", stop, path="exit-resume")
+        if not _pane_send(pane, operation, value):
+            if index == 0:
+                return done("excluded", "exit-send-refused", path="exit-resume")
+            return done("failed", "exit-send-unknown", path="exit-resume",
+                        resume_command=_replace_resume_command(harness, sid))
+        sent = index + 1
+    wait_seconds = _OPENCODE_RETIRE_SECONDS if harness == "opencode" else _RETIRE_SECONDS
+    if identity.get("attachment"):
+        wait_seconds += _SHELL_RETIRE_GRACE_SECONDS
+    deadline = time.monotonic() + wait_seconds
+    returned = None
+    while time.monotonic() < deadline:
+        info = _retire_pane_info(pane, timeout=max(0.1, min(2.0, deadline - time.monotonic())))
+        if info is not None and _retire_shell_returned(info, identity):
+            returned = info
+            break
+        time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+    if returned is None:
+        return done("failed", "shell-return-unverified", path="exit-resume")
+    import io as _io
+    start_args = SimpleNamespace(
+        name=ident.get("name") or sid, kind=harness, pane=pane, beside=None,
+        cwd=cwd, permission_mode=None, agent_args=_replace_resume_args(harness, sid))
+    buffer = _io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        rc = cmd_start(start_args, retain_failure=False)
+    out = buffer.getvalue()
+    if rc != 0 or "started=false" in out:
+        return done("failed", "start-failed", path="exit-resume",
+                    resume_command=_replace_resume_command(harness, sid))
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        current, _why = session_shell.exact_binding(harness, sid)
+        if (current is not None and current.get("incarnation") != old_incarnation
+                and session_shell.release_behind(current) is not True):
+            return done("replaced", "exit-resume", path="exit-resume")
+        time.sleep(0.25)
+    return done("failed", "start-unverified", path="exit-resume",
+                resume_command=_replace_resume_command(harness, sid))
+
+
+def cmd_replace(args):
+    result = replace_window(
+        args.target,
+        expected_sid=getattr(args, "sid", None), expected_harness=getattr(args, "harness", None),
+        expected_incarnation=getattr(args, "incarnation", None),
+        expected_host_pid=getattr(args, "host_pid", None), expected_host_start=getattr(args, "host_start", None),
+        expected_native_pid=getattr(args, "native_pid", None),
+        expected_native_start=getattr(args, "native_start", None),
+        cwd=getattr(args, "cwd", None))
+    line = (f"replaced={'true' if result['state'] == 'replaced' else 'false'} "
+            f"state={result['state']} reason={result['reason']} path={result['path'] or '-'}")
+    if result.get("resume_command"):
+        import shlex
+        line += f" resume_command={shlex.quote(result['resume_command'])}"
+    print(line)
+    return 0 if result["state"] in ("replaced", "excluded") else 1
+
+
 def _retire_claude_background_confirm(target, pane, harness, ident, identity, finish,
                                       own_sid, own_harness, *, duty=None):
     """Finish one normal retire path through Claude's background-work confirm.
@@ -10631,6 +10824,18 @@ def build_parser():
     p_retire = sub.add_parser("retire")
     p_retire.add_argument("target")
     p_retire.set_defaults(func=cmd_retire)
+
+    p_replace = sub.add_parser("replace")
+    p_replace.add_argument("target")
+    p_replace.add_argument("--sid", default=None)
+    p_replace.add_argument("--harness", default=None)
+    p_replace.add_argument("--incarnation", default=None)
+    p_replace.add_argument("--host-pid", type=int, default=None)
+    p_replace.add_argument("--host-start", default=None)
+    p_replace.add_argument("--native-pid", type=int, default=None)
+    p_replace.add_argument("--native-start", default=None)
+    p_replace.add_argument("--cwd", default=None)
+    p_replace.set_defaults(func=cmd_replace)
 
     # --- SD-122 (10) detached steward watch ---
     p_watch = sub.add_parser("watch")

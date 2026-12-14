@@ -22,6 +22,9 @@ class NavState:
     drag: tuple = ()
     # Private, process-local selected question detail. serialize() deliberately omits it.
     question_overlay: object = field(default=None, repr=False, compare=False)
+    # Process-local reopen confirmation (targets/excluded chosen when R was
+    # pressed, plus a scroll offset); serialize() deliberately omits it.
+    reopen_overlay: object = field(default=None, repr=False, compare=False)
     owner_note: object = field(default=None, repr=False)
     owner_receipts: tuple = field(default=(), repr=False)
     owner_note_restore_target: object = field(default=None, repr=False, compare=False)
@@ -41,6 +44,7 @@ class NavState:
         names = set(cls.__dataclass_fields__)
         values = {key: value[key] for key in names if key in value}
         values.pop("question_overlay", None)
+        values.pop("reopen_overlay", None)
         values.pop("owner_note", None)
         values.pop("owner_receipts", None)
         values.pop("owner_note_restore_target", None)
@@ -1154,6 +1158,25 @@ def _reduce(state, event, frame=None):
     if state.owner_note is not None:
         from .owner_note import edit
         return edit(state, key) if kind == "key" else (state, ())
+    if state.reopen_overlay is not None:
+        if kind != "key":
+            return state, ()
+        if key in ("escape", "esc"):
+            return replace(state, reopen_overlay=None), ()
+        if key in ("enter", "\n"):
+            # The popup is only drawn on screens that can hold it; confirming
+            # from a frame that never showed the list would act unseen.
+            if int(event.get("screen_rows") or 0) < 6:
+                return state, ()
+            targets = tuple(state.reopen_overlay.get("targets") or ())
+            cleared = replace(state, reopen_overlay=None)
+            return cleared, ((("reopen.apply", targets),) if targets else ())
+        if key in ("up", "pageup", "down", "pagedown"):
+            overlay = dict(state.reopen_overlay)
+            step = -5 if key == "pageup" else 5 if key == "pagedown" else -1 if key == "up" else 1
+            overlay["offset"] = max(0, int(overlay.get("offset") or 0) + step)
+            return replace(state, reopen_overlay=overlay), ()
+        return state, ()
     if kind in ("click", "action"):
         action = tuple(event.get("action", ()))
         if not action:
@@ -1715,6 +1738,15 @@ def _reduce(state, event, frame=None):
                     offsets["tree"] = offset
         return replace(state, scope=scope, opened="", title=scope.partition(":")[2] or scope,
                        scroll=tuple(sorted(offsets.items()))), ()
+    if key == "R" and state.view == "OVERVIEW" and state.scope == "-":
+        candidates = [dict(c) for c in (event.get("reopen_candidates") or ())
+                      if isinstance(c, Mapping)]
+        if not candidates:
+            return state, ()
+        targets = tuple(c for c in candidates if c.get("target"))
+        excluded = tuple(c for c in candidates if not c.get("target"))
+        return replace(state, reopen_overlay={"targets": targets, "excluded": excluded,
+                                              "offset": 0}), ()
     if key in ("u", "usage"):
         return replace(state, usage_open=not state.usage_open), ()
     if key in ("/", "F"):

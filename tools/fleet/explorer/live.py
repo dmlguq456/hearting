@@ -472,6 +472,8 @@ def _session_records(snapshot, now, resolver):
             # number mismatch is claimed-vs-shared or a number claimed by
             # another live session too (judged before dedup, above).
             "old_shell": bool(_get(session, "old_shell")),
+            "succession": bool(_get(session, "succession")),
+            "shell_identity": _get(session, "shell_identity"),
             "number_mismatch": bool(
                 (claimed_tag is not None and shared_tag is not None
                  and claimed_tag != shared_tag)
@@ -535,6 +537,107 @@ def _flag_duplicate_tags(rows):
     for row in rows:
         if counts.get(row.get("tag"), 0) > 1:
             row["number_mismatch"] = True
+
+
+def reopen_selection(sessions):
+    """Split old-shell rows into replace targets and named exclusions.
+
+    A target is an idle old-shell window with no answer waiting, no form open
+    and no steward role: `replace_window` re-verifies the exact binding and
+    readiness again at execution time, so this list is only what the confirm
+    screen may offer. Every other old-shell row is named with why it stays.
+    """
+    targets, excluded = [], []
+    for session in sessions or ():
+        if not session.get("old_shell"):
+            continue
+        entry = {"tag": session.get("tag"), "harness": session.get("harness"),
+                 "sid": session.get("sid"), "pane": session.get("pane"),
+                 "cwd": session.get("cwd"), "title": session.get("title") or "",
+                 "repo": session.get("repo"),
+                 "shell_identity": session.get("shell_identity")}
+        if session.get("steward"):
+            excluded.append({**entry, "reason": "감독 중"})
+        elif session.get("ask"):
+            excluded.append({**entry, "reason": "답 대기 중"})
+        elif session.get("state") == "working":
+            excluded.append({**entry, "reason": "작업 중"})
+        elif session.get("state") == "blocked":
+            excluded.append({**entry, "reason": "폼 열림"})
+        elif session.get("state") != "idle":
+            excluded.append({**entry, "reason": str(session.get("state") or "상태 불명")})
+        elif not entry["pane"] or not entry["sid"]:
+            excluded.append({**entry, "reason": "창 없음"})
+        else:
+            targets.append({**entry,
+                            "path": "succession" if session.get("succession") else "exit-resume"})
+    return targets, excluded
+
+
+def reopen_windows(targets, runner=None):
+    """Replace each selected window through the steward's synchronous replace.
+
+    ``runner(argv)`` runs one command and returns its CompletedProcess-like
+    result (injectable for tests); by default the peer-steward CLI runs as a
+    subprocess. The selection-time binding identity rides along so the
+    executor re-verifies the exact window before acting; a mismatch is
+    reported per window, never acted on.
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    def run(argv):
+        if runner is not None:
+            return runner(argv)
+        return subprocess.run(argv, capture_output=True, text=True, timeout=300)
+
+    steward = str(Path(__file__).resolve().parents[3] / "utilities" / "peer-steward.py")
+    replaced, excluded, failed = [], [], []
+    for target in targets or ():
+        identity = target.get("shell_identity") or {}
+        argv = [sys.executable, steward, "replace", str(target.get("pane") or "")]
+        if target.get("sid"):
+            argv += ["--sid", str(target["sid"])]
+        if target.get("harness"):
+            argv += ["--harness", str(target["harness"])]
+        for flag, key in (("--incarnation", "incarnation"), ("--host-pid", "host_pid"),
+                          ("--host-start", "host_start"), ("--native-pid", "native_pid"),
+                          ("--native-start", "native_start")):
+            if identity.get(key) is not None:
+                argv += [flag, str(identity[key])]
+        if target.get("cwd"):
+            argv += ["--cwd", str(target["cwd"])]
+        try:
+            done = run(argv)
+            out = (getattr(done, "stdout", "") or "") + (getattr(done, "stderr", "") or "")
+        except Exception:
+            failed.append({**target, "reason": "replace-run-failed"})
+            continue
+        line = next((ln for ln in reversed(out.splitlines()) if ln.startswith("replaced=")), "")
+        head, sep, tail = line.partition(" resume_command=")
+        fields = dict(part.split("=", 1) for part in head.split() if "=" in part)
+        state = fields.get("state") or ""
+        entry = {**target, "reason": fields.get("reason") or ""}
+        if sep:
+            import shlex
+            try:
+                entry["resume_command"] = shlex.join(shlex.split(tail))
+            except Exception:
+                entry["resume_command"] = tail
+        if state == "replaced":
+            replaced.append(entry)
+        elif state == "excluded":
+            excluded.append(entry)
+        else:
+            failed.append(entry)
+    parts = [f"다시 열기 {len(replaced)}창 완료"]
+    if excluded:
+        parts.append(f"제외 {len(excluded)}창")
+    if failed:
+        parts.append(f"실패 {len(failed)}창")
+    return {"replaced": replaced, "excluded": excluded, "failed": failed,
+            "message": " · ".join(parts)}
 
 
 # -- routes -------------------------------------------------------------------------------
