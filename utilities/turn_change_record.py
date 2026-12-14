@@ -63,15 +63,20 @@ MAX_ROUNDS = 10
 ORPHAN_AFTER = 120.0
 GIT_TIMEOUT = 30
 # A work tree whose `git status --untracked-files=all` outlasted GIT_TIMEOUT (a large untracked
-# folder) is snapshotted with `--untracked-files=normal` for this long, then measured again.
+# folder) is snapshotted with `--untracked-files=normal` for an hour after the first time out, so
+# one passing load does not hold it there, and for a day once the next measure confirms it.
+SLOW_UNTRACKED_FIRST = 3600
 SLOW_UNTRACKED_RECHECK = 86400
+# The `normal` listing right after a timed-out `-uall` gets this much, so one snapshot never
+# waits twice the git limit; a snapshot that goes to `normal` directly keeps GIT_TIMEOUT.
+UNTRACKED_FALLBACK_TIMEOUT = 5
 COMPOSE_TIMEOUT = 600
 FINISH_TIMEOUT = 300
 CHECKPOINT_TIMEOUT = 120
 CLOCK_SLACK = 2.0
 APPENDED = "auto-record-turns.md"
 # The open turn's start snapshot kept at the next start for its late end step.
-PRIOR_KEYS = ("turn_started_at", "turn_started_iso", "top", "root", "head", "entries", "native_anchor", "entries_total", "source_total", "entries_truncated", "tail_digest", "untracked_folded")
+PRIOR_KEYS = ("turn_started_at", "turn_started_iso", "top", "root", "head", "entries", "native_anchor", "entries_total", "source_total", "entries_truncated", "tail_digest", "untracked_folded", "untracked")
 GATE_VALUE = (f"{MARK}: changes observed at turn end and recorded after the fact; "
               "this gate was not assessed")
 # Byte code Python writes beside sources; untracked, it is never a reason for a record.
@@ -260,17 +265,20 @@ def _bound_pending(state):
 
 
 def _change_meta(before, after, source):
-    tail_unknown = bool(before.get('entries_truncated') or after.get('entries_truncated')) and \
-        before.get('tail_digest') != after.get('tail_digest')
+    truncated = bool(before.get('entries_truncated') or after.get('entries_truncated'))
+    same = _listing(before) == _listing(after)
+    # Tails of two different listings never compare; only the same listing's tails do.
+    tail_unknown = same and truncated and before.get('tail_digest') != after.get('tail_digest')
     folded = _folded(before, after)
-    if folded and (source or _compared(before, after)[1]):
-        # Files inside a folder `git status` showed whole were never listed: the count stays unknown.
+    if (folded or truncated and not same) and (source or _compared(before, after)[1]):
+        # Files inside a folder `git status` showed whole, or in a tail the other listing
+        # cannot match, were never listed: the count stays unknown.
         tail_unknown = True
     count = len(source)
     if tail_unknown:
         count = None
         # A whole folder is one status line, so status line totals count files only unfolded.
-        same_head = before.get('head') == after.get('head') and not folded
+        same_head = before.get('head') == after.get('head') and not folded and same
         if same_head and before.get('source_total') == 0:
             count = after.get('source_total')
         elif same_head and after.get('source_total') == 0:
@@ -350,15 +358,15 @@ def _locked(lock: Path, wait: float):
 # ------------------------------------------------------------------------- git
 
 
-def _git(top: Path, args, env, *, text=True):
+def _git(top: Path, args, env, *, text=True, timeout=None):
     return subprocess.run(["git", "-C", str(top), *args], capture_output=True, text=text,
-                          timeout=GIT_TIMEOUT, check=False,
+                          timeout=GIT_TIMEOUT if timeout is None else timeout, check=False,
                           env={**env, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"})
 
 
-def _status(top: Path, env, untracked: str):
+def _status(top: Path, env, untracked: str, timeout=None):
     return _git(top, ["status", "--porcelain=v1", "-z", f"--untracked-files={untracked}", "--no-renames",
-                      "--ignore-submodules=dirty"], env, text=False)
+                      "--ignore-submodules=dirty"], env, text=False, timeout=timeout)
 
 
 def _slow_marker(env, top: Path) -> Path:
@@ -371,32 +379,37 @@ def _slow_dir(env) -> Path:
     return state_dir(env) / "slow-untracked"
 
 
-def snapshot(top: Path, env):
+def snapshot(top: Path, env, untracked=None):
     """``{"head", "entries"}`` of work tree ``top``; dirty path counts never classify scope.
     None when git cannot answer.
 
     Untracked files are listed one by one (``-uall``). When that outlasts GIT_TIMEOUT or
     fails, ``--untracked-files=normal`` answers instead, showing each wholly untracked folder
-    as one ``dir/`` entry; ``untracked_folded`` counts those, so no comparison reads a file
-    list into them. A timed-out work tree is remembered as slow and measured again after
-    SLOW_UNTRACKED_RECHECK, so its later turns do not wait for the limit again."""
+    as one ``dir/`` entry; ``untracked`` names the listing and ``untracked_folded`` counts
+    those folders, so no comparison reads a file list into them. ``untracked="normal"``
+    keeps a turn's end in its start's listing. A timed-out work tree is remembered as slow
+    (SLOW_UNTRACKED_FIRST, then SLOW_UNTRACKED_RECHECK once confirmed), so its later turns
+    do not wait for the limit again."""
     marker = _slow_marker(env, top)
     try:
-        slow = time.time() - marker.stat().st_mtime < SLOW_UNTRACKED_RECHECK
+        seen = marker.stat()
+        slow = time.time() - seen.st_mtime < (SLOW_UNTRACKED_RECHECK if seen.st_size else SLOW_UNTRACKED_FIRST)
     except OSError:
-        slow = False
+        seen, slow = None, False
     try:
         head = _git(top, ["rev-parse", "--verify", "-q", "HEAD"], env)
     except (OSError, subprocess.SubprocessError):
         return None
-    status = None
-    if not slow:
+    status, limit = None, None
+    if untracked != "normal" and not slow:
         try:
             status = _status(top, env, "all")
         except subprocess.TimeoutExpired:
+            limit = min(UNTRACKED_FALLBACK_TIMEOUT, GIT_TIMEOUT)
             with contextlib.suppress(OSError):
                 marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                marker.touch()
+                # A second time out (the marker outlived its first hour) confirms it for a day.
+                marker.write_bytes(b"confirmed\n" if seen is not None else b"")
         except (OSError, subprocess.SubprocessError):
             return None
         else:
@@ -408,7 +421,7 @@ def snapshot(top: Path, env):
     untracked = "all" if status is not None else "normal"
     if status is None:
         try:
-            status = _status(top, env, untracked)
+            status = _status(top, env, untracked, limit)
         except (OSError, subprocess.SubprocessError):
             return None
         if status.returncode != 0:
@@ -442,25 +455,42 @@ def snapshot(top: Path, env):
             tail.update(raw)
     return {"head": head.stdout.strip() if head.returncode == 0 else "", "entries": entries,
             "entries_total": total, "source_total": total, "entries_truncated": total-len(entries),
-            "tail_digest": tail.hexdigest(), "untracked_folded": folded}
+            "tail_digest": tail.hexdigest(), "untracked_folded": folded, "untracked": untracked}
 
 
 def _folded(before, after) -> bool:
     return bool(before.get("untracked_folded") or after.get("untracked_folded"))
 
 
+def _listing(snap) -> str:
+    """``all`` or ``normal``; a state written before the key existed says it by its folds."""
+    mode = snap.get("untracked")
+    return mode if mode in ("all", "normal") else "normal" if snap.get("untracked_folded") else "all"
+
+
+def _is_untracked(entry) -> bool:
+    return isinstance(entry, list) and bool(entry) and entry[0] == "??"
+
+
 def _compared(before, after):
-    """``(paths, dropped)``: the entries that differ between two snapshots. When either one
-    showed wholly untracked folders whole, an untracked path that lies inside such a folder,
-    or such a folder that the other snapshot lists file by file, cannot be compared: it is
-    left out and ``dropped`` says so, rather than reading a deletion or a new file into it."""
+    """``(paths, dropped)``: the entries that differ between two snapshots.
+
+    Both listed the same way: they compare entry by entry. When both showed wholly untracked
+    folders whole, an untracked path inside such a folder, or such a folder that the other
+    lists file by file, cannot be compared: it is left out and ``dropped`` says so.
+    One listed file by file and the other folder by folder (``-uall`` timed out at one end):
+    the listed files fold into the other's folders, which then compare by presence only, and
+    a path that a truncated side may keep in its unlisted tail is unknown, not added or
+    removed; neither is a change of its own."""
     prev, cur = before.get("entries") or {}, after.get("entries") or {}
+    if _listing(before) != _listing(after):
+        return _compared_folding(before, after), False
     paths = {path for path in set(prev) | set(cur) if prev.get(path) != cur.get(path)}
     if not _folded(before, after):
         return paths, False
 
     def untracked(path):  # on every side that lists it; tracked paths always compare
-        return all((side[path] or [""])[0] == "??" for side in (prev, cur) if path in side)
+        return all(_is_untracked(side[path]) for side in (prev, cur) if path in side)
 
     folders = {path for path in set(prev) | set(cur) if path.endswith("/") and untracked(path)}
     listed = {path for path in set(prev) | set(cur) if not path.endswith("/") and untracked(path)}
@@ -474,6 +504,41 @@ def _compared(before, after):
                 continue
         kept.add(path)
     return kept, kept != paths
+
+
+def _compared_folding(before, after):
+    full, whole = (before, after) if _listing(before) == "all" else (after, before)
+    folders = {path for path, entry in (whole.get("entries") or {}).items()
+               if path.endswith("/") and _is_untracked(entry)}
+
+    def view(snap):
+        seen = {}
+        for path, entry in (snap.get("entries") or {}).items():
+            if _is_untracked(entry):
+                parts = path.rstrip("/").split("/")
+                holder = next((folder for folder in ("/".join(parts[:depth]) + "/" for depth in range(1, len(parts) + 1))
+                               if folder in folders), None)
+                if holder:  # present, nothing more: one side never listed inside it
+                    seen[holder] = "present"
+                    continue
+            seen[path] = entry
+        return seen
+
+    full_view, whole_view = view(full), view(whole)
+    paths = set()
+    for path in set(full_view) | set(whole_view):
+        one, other = full_view.get(path), whole_view.get(path)
+        if one == other:
+            continue
+        if path in folders:
+            continue  # a folder only one listing shows whole: unknown
+        # Git lists tracked changes before untracked files, so a truncated listing keeps those
+        # and drops untracked ones: an untracked path missing there may sit in its tail.
+        if (_is_untracked(one) or _is_untracked(other)) and (
+                one is None and full.get("entries_truncated") or other is None and whole.get("entries_truncated")):
+            continue
+        paths.add(path)
+    return paths
 
 
 def _turn_commits(top: Path, before: str, after: str, began: float, env):
@@ -688,8 +753,11 @@ def outside_writes(facts, top: Path, root: str, base: str, env):
     Git snapshot cannot see, in the artifact root or outside work tree ``top`` (relative
     paths from ``base``), and how many such calls named no path. A call known to have failed
     does not count; the temporary folder and harness homes stay out as everywhere else in the
-    record; files written by shell commands are not seen."""
+    record, and so do ``/dev/shm`` and a harness home moved by ``CLAUDE_CONFIG_DIR`` or
+    ``CODEX_HOME``; files written by shell commands are not seen."""
     paths, unnamed = [], 0
+    homes = [Path(os.path.realpath(value)) for value in ("/dev/shm", env.get("CLAUDE_CONFIG_DIR"), env.get("CODEX_HOME"))
+             if value]
     for item in (facts or {}).get("writes") or []:
         if item.get("state") == "failed":
             continue
@@ -700,7 +768,8 @@ def outside_writes(facts, top: Path, root: str, base: str, env):
             inside = path == top or top in path.parents
             if inside and not gate._artifact_path(path, top, root):
                 continue  # a work tree file: the Git snapshot compares it
-            if gate._excluded(path, env, git_project=inside):
+            if gate._excluded(path, env, git_project=inside) or any(path == home or home in path.parents
+                                                                    for home in homes):
                 continue
             if str(path) not in paths:
                 paths.append(str(path))
@@ -1411,7 +1480,7 @@ def turn_end(harness: str, sid: str, cwd: str, env, *, now=None, recorder=None, 
             and began <= now and top and observed.get("entries") is not None and Path(top).is_dir()):
         mode, captured_root = _mode(harness, sid, Path(top), observed, env)
         if mode in ("record", "route-held") and captured_root == observed.get("root"):
-            after = snapshot(Path(top), env)
+            after = snapshot(Path(top), env, observed.get("untracked"))  # the start's listing
             if after is not None and after.get("entries") is None:
                 after = None
             if after is not None and mode == "record":
@@ -1490,7 +1559,7 @@ def turn_end(harness: str, sid: str, cwd: str, env, *, now=None, recorder=None, 
                 mode, root = _mode(harness, sid, Path(top), state, env)
                 result["root"] = root
                 if mode in ("record", "route-held") and root == prior["root"]:
-                    queue(state, prior, {key: state.get(key) for key in ("head", "entries", "entries_total", "source_total", "entries_truncated", "tail_digest", "untracked_folded")},
+                    queue(state, prior, {key: state.get(key) for key in ("head", "entries", "entries_total", "source_total", "entries_truncated", "tail_digest", "untracked_folded", "untracked")},
                           top, root, prior["turn_started_at"],
                           (state.get("native_anchor") or {}).get("cursor"), mode)
             return
@@ -1661,7 +1730,7 @@ def link_promotion(route, env=None, *, source_cwd=None):
                 and state.get("top") == str(_top(source_cwd or route.get("cwd", ""), env))):
             return None
         top = Path(state["top"])
-        after = snapshot(top, env)
+        after = snapshot(top, env, state.get("untracked"))
         if not after or after.get("entries") is None:
             return None
         now = time.time()

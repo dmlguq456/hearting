@@ -1251,6 +1251,22 @@ def turn_anchor(harness, sid, hint=None, *, at=None):
     return anchor
 
 
+def _codex_patch(value) -> str:
+    """The ``*** Begin Patch`` text inside a Codex exec call's input, with JSON-string line
+    escapes undone when its file headers are not on lines of their own; "" when none."""
+    text = value if isinstance(value, str) else json.dumps(value) if isinstance(value, (dict, list)) else ""
+    blocks, start = [], text.find('*** Begin Patch')
+    while start >= 0:  # every patch the call applies, not only the first
+        end = text.find('*** End Patch', start)
+        end = len(text) if end < 0 else end + len('*** End Patch')
+        patch = text[start:end]
+        if not re.search(r'^\*\*\* (?:Add|Update|Delete) File: ', patch, re.MULTILINE):
+            patch = patch.replace('\\n', '\n')
+        blocks.append(patch)
+        start = text.find('*** Begin Patch', end)
+    return '\n'.join(blocks)
+
+
 def turn_observations(harness, sid, anchor, payload=None, *, until=None):
     """Bounded native facts, not a test verdict. Full stdout stays at its source."""
     from work_intent import redact_secrets
@@ -1283,7 +1299,8 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
         targets = route_presence_gate.write_targets(name, args)
         if targets is None:
             return None
-        item = {'tool': name, 'id': str(key), 'targets': [target[:4096] for target in targets],
+        # A path computed in code (`${...}`) is no readable path: the call stays, its path unknown.
+        item = {'tool': name, 'id': str(key), 'targets': [target[:4096] for target in targets if '${' not in target],
                 'state': 'unknown', 'reference': ref}
         result['writes'].append(item)
         return item
@@ -1373,6 +1390,10 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
                 if row.get('type') == 'text' and message.get('role') == 'assistant' and not row.get('synthetic'):
                     result.update(reply=text(row.get('text')), reply_reference=ref)
             elif harness == 'claude':
+                # Conversation rows only: an `api-request-blob` row replays earlier turns' tool
+                # calls (attempt_view._HIDDEN_TYPES keeps such rows out the same way).
+                if row.get('type') not in ('assistant', 'user'):
+                    continue
                 msg = row.get('message') or {}
                 if not isinstance(msg, dict):
                     continue
@@ -1400,6 +1421,11 @@ def turn_observations(harness, sid, anchor, payload=None, *, until=None):
                 kind = p.get('type')
                 if kind in ('function_call', 'custom_tool_call') and re.search(r'(?:^|\.)(?:exec|exec_command|write_stdin|wait)$', p.get('name', '')):
                     calls[p.get('call_id')] = command(p['name'], p.get('call_id'), p.get('arguments') or p.get('input'), ref)
+                    # Codex writes files with apply_patch inside these calls: a patch's own file
+                    # headers name them. Whether it applied is not known from this output.
+                    patch = _codex_patch(p.get('arguments') or p.get('input'))
+                    if patch:
+                        write(p['name'] + ' (apply_patch)', p.get('call_id'), patch, ref)
                 elif kind in ('function_call', 'custom_tool_call'):
                     item = write(p.get('name'), p.get('call_id'), p.get('arguments') or p.get('input'), ref)
                     if item is not None:

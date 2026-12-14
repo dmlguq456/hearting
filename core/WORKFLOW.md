@@ -949,7 +949,8 @@ command termination facts, and the final reply with source references. It uses
 the existing automatic direct route in its associated campaign (the hook's campaign, else the active campaign
 of the session's latest own route in that root; otherwise the unassigned container) and appends
 later changing turns. Files the turn's own native file-write tool calls named in the artifact root
-or outside the Git work tree count as a change of unknown size; shell writes are not read. A work
+or outside the Git work tree count as a change of unknown size; shell writes are not read, apart from
+a Codex patch's own file headers. A work
 tree whose `git status -uall` outlasts its limit is snapshotted with `-unormal`, whole untracked
 folders leaving the count unknown. Open explicit workflows also retain bounded exact-session observations for
 Fleet and continuation, without closing or taking over their routes. The route-side
