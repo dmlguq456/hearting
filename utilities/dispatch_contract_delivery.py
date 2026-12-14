@@ -46,6 +46,7 @@ from dispatch_contract_gates import (
     completion_marker_is_current, review_self_disposition_lineage,
     review_self_disposition_origin,
 )
+from dispatch_registry_cache import registry_scope_active, registry_snapshot
 
 
 _MARKER_BOUND_PROCESS_KEYS = (
@@ -334,8 +335,18 @@ def marker_bound_delivery_transaction(
 
     if not attempt_id or not parent_attempt_id:
         raise DispatchContractError("delivery-identity-incomplete")
+
+    # A caller's existing scope may pin a pre-lock generation. Keep the direct
+    # reads in that case; otherwise each snapshot opens its own fresh scope.
+    use_snapshot = not advance and not registry_scope_active()
+
+    def read_lines():
+        if use_snapshot:
+            return list(registry_snapshot(jobs).lines)
+        return jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+
     try:
-        prelock_lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        prelock_lines = read_lines()
     except OSError:
         prelock_lines = []
     prelock_rows = _marker_bound_latest_rows(prelock_lines)
@@ -348,7 +359,7 @@ def marker_bound_delivery_transaction(
     ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = read_lines()
         latest = _marker_bound_latest_rows(lines)
         current = latest.get(attempt_id)
         if current is None:
@@ -411,9 +422,7 @@ def marker_bound_delivery_transaction(
         # Re-read exactly once before returning.  A concurrent writer cannot
         # enter until this lock is released, and our own replace is the sole
         # allowed mutation in this scope.
-        refreshed_lines = jobs.read_text(
-            encoding="utf-8", errors="replace"
-        ).splitlines()
+        refreshed_lines = read_lines()
         refreshed = _marker_bound_latest_rows(refreshed_lines)
         current = refreshed.get(attempt_id)
         if current is None:
