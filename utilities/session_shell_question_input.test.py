@@ -501,6 +501,12 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                                 if any(word in line for line in s):return s
                                 time.sleep(.1)
                             self.fail('missing '+word+'\n'+'\n'.join(screen()))
+                        def wait_until(predicate,what,timeout=15):
+                            until=time.monotonic()+timeout
+                            while time.monotonic()<until:
+                                if predicate():return
+                                time.sleep(.05)
+                            self.fail('timeout waiting for '+what)
                         def send(data,delay=.12):
                             if isinstance(data,str):data=data.encode()
                             tm('send-keys','-t','qi:0.0','-H',*[f'{v:02x}' for v in data]);time.sleep(delay)
@@ -514,12 +520,23 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                             self.fail('missing empty answer row')
 
                         def position(name):
+                            # The host paints asynchronously: give its next frame a
+                            # bounded chance to land before reading cursor+expected,
+                            # instead of trusting the send delay under load.
+                            frames=Path(cfg['frames'])
+                            before=len(frames.read_text().splitlines()) if frames.exists() else 0
+                            until=time.monotonic()+1.5
+                            while time.monotonic()<until:
+                                now=len(frames.read_text().splitlines()) if frames.exists() else 0
+                                if now>before:break
+                                time.sleep(.05)
                             s=screen();actual=list(map(int,tm('display-message','-p','-t','qi:0.0','#{cursor_x},#{cursor_y}').strip().split(',')))
                             observations=[json.loads(line) for line in Path(cfg['frames']).read_text().splitlines()] if Path(cfg['frames']).exists() else []
                             expected=observations[-1]['expected'] if observations else None
                             measured.append(dict(layout=layout,case=name,actual=actual,expected=expected,ok=actual==expected))
                         # Let the initial asynchronous projection settle its bottom-panel height.
-                        waitfor('READY');waitfor('QUESTIONS');time.sleep(2)
+                        waitfor('READY');waitfor('QUESTIONS')
+                        wait_until(lambda: Path(cfg['frames']).exists() and Path(cfg['frames']).read_text().strip(),'first painted frame')
                         for state in ('idle','working'):
                             (case/'state').write_text(state);time.sleep(.6)
                             begin=Path(cfg['output']).stat().st_size;clock=time.monotonic()
@@ -548,11 +565,12 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                                 tty.write(b'\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?25l')
                             time.sleep(.15)
                             self.assertEqual(tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip(),'000')
-                            tm('resize-window','-t','qi:0','-x',str(cols-1),'-y','30');time.sleep(.3)
-                            self.assertEqual(tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip(),'111')
+                            tm('resize-window','-t','qi:0','-x',str(cols-1),'-y','30')
+                            wait_until(lambda: tm('display-message','-p','-t','qi:0.0','#{mouse_button_flag}#{mouse_sgr_flag}#{cursor_flag}').strip()=='111','mode flags after resize')
                             start=Path(cfg['received']).stat().st_size
-                            tm('set-buffer','-b','qf','PASTE');tm('paste-buffer','-p','-b','qf','-t','qi:0.0');time.sleep(.2)
-                            os.write(client.fd,b'\x1b[O');time.sleep(.2);os.write(client.fd,b'\x1b[I');time.sleep(.2)
+                            tm('set-buffer','-b','qf','PASTE');tm('paste-buffer','-p','-b','qf','-t','qi:0.0')
+                            os.write(client.fd,b'\x1b[O');os.write(client.fd,b'\x1b[I')
+                            wait_until(lambda: b'\x1b[200~PASTE\x1b[201~' in Path(cfg['received']).read_bytes()[start:] and b'\x1b[O' in Path(cfg['received']).read_bytes()[start:] and b'\x1b[I' in Path(cfg['received']).read_bytes()[start:],'paste and focus delivery')
                             delivered=Path(cfg['received']).read_bytes()[start:]
                             self.assertIn(b'\x1b[200~PASTE\x1b[201~',delivered)
                             self.assertIn(b'\x1b[O',delivered);self.assertIn(b'\x1b[I',delivered)
@@ -594,7 +612,8 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                                 send('\x1d');send('\x1b',.1)
                                 tm('resize-window','-t','qi:0','-x',str(cols-1),'-y','30')
                                 tm('resize-window','-t','qi:0','-x',str(cols),'-y','30')
-                        time.sleep(.4);received=Path(cfg['received']).read_bytes()[start:]
+                        wait_until(lambda: Path(cfg['received']).read_bytes()[start:].count(b'\x1b[201~')>=len(payload),'every paste segment delivered')
+                        received=Path(cfg['received']).read_bytes()[start:]
                         # A mouse report coalesced with the paste-end read can be forwarded as raw
                         # paste tail. Count it separately: it is not repeated answer text.
                         mouse=b'\x1b[<64;2;2M';forwarded=received.count(mouse);content=received.replace(mouse,b'')
