@@ -8,9 +8,12 @@ hash, or date -- see docstring on `RootIdentity` and the prefix table below.
 must never be used as a seed here.
 """
 
+import hashlib
 import json
 import os
 import re
+import subprocess
+from datetime import datetime
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
@@ -173,11 +176,63 @@ class RootIdentity:
         }
 
 
+def checkout_identity(root: Path) -> RootIdentity | None:
+    """Read an unchanged, committed approval when Git never supplied the ID file."""
+    root = Path(root)
+    if root.name not in {".agent_reports", ".claude_reports"}:
+        return None
+    approval = root / ".runtime/artifact-producer/v1/cutover.json"
+    identity = root / ADMISSION_REL / "root-identity.json"
+    if not approval.is_file() or not (root.parent / ".git").exists():
+        return None
+    if any(path.is_symlink() for path in (root, approval, identity, *approval.parents[:3], *identity.parents[:3])):
+        return None
+    try:
+        raw = approval.read_bytes()
+        record = json.loads(raw)
+        if (not isinstance(record, dict) or record.get("contract") != "artifact-producer/v1"
+                or type(record.get("schema_version")) is not int or record["schema_version"] != 1
+                or record.get("state") != "active"
+                or record.get("activation_kind") != "approval"
+                or not isinstance(record.get("approval_receipt_sha256"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", record["approval_receipt_sha256"])):
+            return None
+        pair = record.get("identity")
+        if not isinstance(pair, dict) or set(pair) != {"artifact_root_id", "repository_id"}:
+            return None
+        # Keep the original audit timestamp. No ID is derived from a Git object or path.
+        issued = record.get("activated_at")
+        if not isinstance(issued, str):
+            return None
+        datetime.strptime(issued, "%Y-%m-%dT%H:%M:%SZ")
+        # The v1 approval used the v2 manifest. This reader also ships without the producer.
+        result = RootIdentity.parse(dict(pair, schema_version=1, issued_at=issued,
+                                         producer_contract_version="artifact-cycle-manifest/v2"))
+        relative = approval.relative_to(root.parent).as_posix()
+        # A second entry means the identity was tracked but has been removed locally.
+        tree = subprocess.run(
+            ["git", "ls-tree", "-z", "HEAD", "--", relative, identity.relative_to(root.parent).as_posix()],
+            cwd=root.parent, capture_output=True, timeout=5, check=True,
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        ).stdout
+        entry, tail = tree.split(b"\0", 1)
+        meta, name = entry.split(b"\t", 1)
+        mode, kind, oid = meta.split()
+        if tail or name != relative.encode() or mode not in (b"100644", b"100755") or kind != b"blob":
+            return None
+        digest = hashlib.sha256 if len(oid) == 64 else hashlib.sha1
+        if digest(b"blob %d\0" % len(raw) + raw).hexdigest().encode() != oid:
+            return None
+        return result
+    except (OSError, ValueError, IdentityError, subprocess.SubprocessError):
+        return None
+
+
 def read_root_identity(root: Path) -> RootIdentity | None:
     """Read the frozen identity without creating a record or a directory."""
     path = Path(root) / ADMISSION_REL / "root-identity.json"
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None
+        return checkout_identity(root)
     return RootIdentity.parse(payload)

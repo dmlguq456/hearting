@@ -791,15 +791,21 @@ def ensure_root_identity(
     if existing is not None:
         return RootIdentity.parse(existing)
 
-    alloc = allocator if allocator is not None else IdAllocator()
-    issued_at = _rfc3339(now)
-    payload = RootIdentity(
-        schema_version=1,
-        artifact_root_id=alloc.allocate("artifact_root"),
-        repository_id=alloc.allocate("repository"),
-        issued_at=issued_at,
-        producer_contract_version=artifact_manifest.CONTRACT_VERSION,
-    ).to_payload()
+    identity = artifact_identity.checkout_identity(root)
+    if identity is None:
+        # Do not issue an unrelated pair while an active cutover claims this root.
+        cutover = _read_json(root / ".runtime/artifact-producer/v1/cutover.json")
+        if isinstance(cutover, dict) and cutover.get("state") == "active":
+            raise artifact_identity.IdentityError("active cutover has no matching root identity")
+        alloc = allocator if allocator is not None else IdAllocator()
+        identity = RootIdentity(
+            schema_version=1,
+            artifact_root_id=alloc.allocate("artifact_root"),
+            repository_id=alloc.allocate("repository"),
+            issued_at=_rfc3339(now),
+            producer_contract_version=artifact_manifest.CONTRACT_VERSION,
+        )
+    payload = identity.to_payload()
 
     created = _create_exclusive_json(path, payload)
     readme_path = _admission_dir(root) / "README.md"

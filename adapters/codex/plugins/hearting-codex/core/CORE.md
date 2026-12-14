@@ -187,8 +187,9 @@ per-worktree directory. Resolve it with `utilities/artifact-root.sh <cwd>`:
 
 Where both names exist, use `.claude_reports/` if it is the only active root.
 Otherwise prefer `.agent_reports/`. A single existing root is used regardless
-of activation. The cutover record and matching root identity determine
-whether a root is active.
+of activation. Activation requires the cutover and matching root identity.
+In a fresh clone that tracks only the unchanged approved cutover, the first
+write reuses its recorded IDs when the local identity file is absent.
 
 Linked task worktrees are source-only execution surfaces. A tracked artifact
 directory may appear there as a Git snapshot, but it is read-only shadow state

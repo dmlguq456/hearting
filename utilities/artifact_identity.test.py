@@ -3,7 +3,10 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import json
 import os
+from pathlib import Path
+import subprocess
 import shutil
 import sys
 import tempfile
@@ -104,6 +107,85 @@ class TestAllocator(unittest.TestCase):
         self.assertEqual(len(set(values)), 5)
         for v in values:
             self.assertTrue(m.is_well_formed(v, "artifact"))
+
+
+class TestApprovedCheckout(unittest.TestCase):
+    def setUp(self):
+        import artifact_admission
+        import artifact_root_selection
+        self.admit = artifact_admission.ensure_root_identity
+        self.inspect = artifact_root_selection.inspect_root_activation
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.project = Path(temp.name)
+        self.git("init", "-q")
+        self.root = self.project / ".claude_reports"
+        self.identity = self.root / m.ADMISSION_REL / "root-identity.json"
+        self.cutover = artifact_root_selection.cutover_path(self.root)
+        self.cutover.parent.mkdir(parents=True)
+        self.record = dict(schema_version=1, contract="artifact-producer/v1", state="active",
+                           activated_at="2026-09-01T18:39:45Z", activation_kind="approval",
+                           approval_receipt_sha256="1" * 64,
+                           identity=dict(repository_id="repo_" + "2" * 32, artifact_root_id="root_" + "3" * 32))
+        self.cutover.write_text(json.dumps(self.record))
+        self.commit()
+
+    def git(self, *args):
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "-c", "commit.gpgsign=false", *args], cwd=self.project, check=True,
+                       env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+
+    def commit(self):
+        self.git("add", "-f", self.root.name)
+        self.git("commit", "-qm", "test fixture")
+
+    def test_reader_then_first_write_reuses_both_ids(self):
+        record, prior, reason = self.inspect(self.root)
+        self.assertIsNone(reason)
+        self.assertEqual(record["identity"]["repository_id"], prior.repository_id)
+        self.assertEqual(record["identity"]["artifact_root_id"], prior.artifact_root_id)
+        self.assertFalse(self.identity.exists())
+        self.assertEqual(self.admit(self.root), prior)
+        self.assertEqual(json.loads(self.identity.read_text()), prior.to_payload())
+        self.assertEqual(self.admit(self.root), prior)
+
+    def test_uncommitted_change_never_mints_a_different_id(self):
+        self.cutover.write_text(json.dumps(self.record) + " ")
+        self.assertEqual(self.inspect(self.root)[2], "identity-conflict")
+        with self.assertRaises(m.IdentityError):
+            self.admit(self.root)
+        self.assertFalse(self.identity.exists())
+
+    def test_does_not_reconstruct_locally_deleted_tracked_file(self):
+        self.admit(self.root)
+        self.commit()
+        self.identity.unlink()
+        self.assertIsNone(m.read_root_identity(self.root))
+
+    def test_existing_identity_wins_and_conflict_stays_visible(self):
+        self.admit(self.root)
+        payload = json.loads(self.identity.read_text())
+        payload["artifact_root_id"] = "root_" + "4" * 32
+        self.identity.write_text(json.dumps(payload))
+        self.assertEqual(self.inspect(self.root)[2], "identity-conflict")
+        self.assertEqual(self.admit(self.root).artifact_root_id, payload["artifact_root_id"])
+
+    def test_incomplete_evidence_is_not_an_approval(self):
+        for change in ({"schema_version": True}, {"approval_receipt_sha256": 10**63},
+                       {"approval_receipt_sha256": ""}, {"activation_kind": "bootstrap-empty-root"},
+                       {"identity": {"artifact_root_id": "root_" + "1" * 32}},
+                       {"activated_at": "not-a-time"}, {"state": "inactive"}):
+            with self.subTest(change=change):
+                self.cutover.write_text(json.dumps({**self.record, **change}))
+                self.commit()
+                self.assertIsNone(m.read_root_identity(self.root))
+
+    def test_does_not_follow_dangling_identity_link(self):
+        self.identity.parent.mkdir(parents=True)
+        self.identity.symlink_to(self.project / "absent")
+        self.assertIsNone(m.read_root_identity(self.root))
+        with self.assertRaises(m.IdentityError):
+            self.admit(self.root)
 
 
 if __name__ == "__main__":
