@@ -3492,6 +3492,43 @@ class RecoveryTest(ProducerTestBase):
                     self.assertEqual(row["version"]["commit"], commit)
                     self.assertEqual(row["version"]["sha256"], hashlib.sha256(b"committed-guide").hexdigest())
 
+    def test_completed_document_uses_same_node_copy_outside_final(self):
+        import deliverables as d
+        self.activate()
+        for case in ("missing", "completion-read", "writer-record", "no-from"):
+            with self.subTest(case=case):
+                project = Path(self._tmp.name) / case
+                project.mkdir()
+                destination = project / "guide.md"
+                other = b"changed during handoff"
+                if case != "missing":
+                    destination.write_bytes(other)
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=case, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                body = b"requested deliverable"
+                self.write_output(run, "draft/guide.md", body)
+                target = {"path": "guide.md"}
+                if case != "no-from":
+                    target["from"] = "draft/guide.md"
+                if case == "writer-record":
+                    target["version"] = {"sha256": hashlib.sha256(other).hexdigest()}
+                self.write_output(run, "draft/target.json", json.dumps(target).encode())
+                self.close(route, route_file)
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                self.assertTrue(record["completion"]["targets_complete"])
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                copy = next(row for row in manifest["artifact_revisions"]
+                            if row["locator"]["path"] == "artifacts/draft/guide.md")
+                fact = next(row for row in d.cycle_results(self.root, record) if row.get("path") == str(destination))
+                self.assertEqual(fact["version"]["sha256"], hashlib.sha256(body).hexdigest())
+                self.assertEqual(fact["version"]["source"], "manifest")
+                self.assertEqual(fact["artifact_id"], copy["artifact_id"])
+
     def test_completed_document_ignores_stale_from_copy(self):
         import deliverables as d
         self.activate()

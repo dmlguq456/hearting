@@ -24,6 +24,7 @@ import tempfile
 import time
 
 import artifact_journal
+import artifact_context
 import artifact_identity
 import artifact_lifecycle
 import artifact_locator
@@ -1140,18 +1141,32 @@ def _blob_at(common, commit, path):
     return {"oid": blob[0], "sha256": hashes.get(blob[0])}
 
 
-def _document_reference(record, target, manifest_rows):
+def _document_reference(record, route, target, manifest_rows, *, owned_rows=None):
     """Choose the document version and its manifest evidence together."""
     path = target.get("path") or "/"
     final = [row for row in manifest_rows if "/final/" in row[0] and Path(row[0]).name == Path(path).name]
     if len(final) == 1:
         return final[0][1], "manifest", final[0]
+    completion = record.get("completion") or {}
+    complete = completion.get("targets_complete", not completion.get("truncated"))
+    # A result node may write its same-named document outside final/.  Both
+    # the declaration and copy must be inside that node's sealed write scope;
+    # do not promote similarly named material from a different stage or route.
+    declaration = target.get("rel")
+    nodes = [node for node in route.get("nodes") or []
+             if node.get("kind") == "capability-owner" or "target-artifact" in (node.get("write_scope") or [])]
+    if complete and isinstance(declaration, str) and declaration.startswith("artifacts/"):
+        same_node = [row for row in (owned_rows if owned_rows is not None else manifest_rows)
+                     if Path(row[0]).name == Path(path).name and not _cycle_record_path(row[0])
+                     and any(artifact_context.scope_matches(declaration.removeprefix("artifacts/"), node.get("write_scope"))
+                             and artifact_context.scope_matches(row[0].removeprefix("artifacts/"), node.get("write_scope"))
+                             for node in nodes)]
+        if len(same_node) == 1:
+            return same_node[0][1], "manifest", same_node[0]
     source = target.get("from")
     rel = (source if isinstance(source, str) and source.startswith("artifacts/") else
            "artifacts/" + source if isinstance(source, str) else None)
     copy = next((row for row in manifest_rows if row[0] == rel), None)
-    completion = record.get("completion") or {}
-    complete = completion.get("targets_complete", not completion.get("truncated"))
     if not complete and copy and copy[1] == hex_sha256(target.get("completed_sha256")):
         return copy[1], "manifest", copy
     version = target.get("version") or {}
@@ -1160,13 +1175,13 @@ def _document_reference(record, target, manifest_rows):
     return writer, "writer-record", evidence
 
 
-def staged_target_change(record, route, outcome, target, *, git=False, manifest_rows=()):
+def staged_target_change(record, route, outcome, target, *, git=False, manifest_rows=(), owned_rows=None):
     """Judge a stage document from bound membership and Git objects only."""
     path = target.get("path")
     if not isinstance(path, str):
         return None
     common = ((route.get("source_repository") or {}).get("git_common_dir") or {}).get("path")
-    reference_hash, source, _ = _document_reference(record, target, manifest_rows)
+    reference_hash, source, _ = _document_reference(record, route, target, manifest_rows, owned_rows=owned_rows)
     if target.get("membership") == "error" or (common and target_repo_path(route, record, path) is None):
         return {"path": path, "role": "candidate", "version": (
             {"kind": "sha256", "value": reference_hash, "sha256": reference_hash, "source": source}
@@ -1295,6 +1310,12 @@ def cycle_results(root, record, *, git=False, dependencies=None):
     manifest_rows = _manifest_facts(document)
     output_rows = [row for row in manifest_rows if not _cycle_record_path(row[0])]
     routes = _cycle_routes(root, record, document, dependencies=dependencies)
+    provenance = {row.get("locator", {}).get("path"): (row.get("provenance") or {}).get("producer_route_id")
+                  for row in document.get("artifact_revisions") or []
+                  if isinstance(row, dict) and isinstance(row.get("locator"), dict)}
+    def owned_rows(route):
+        return [row for row in manifest_rows if provenance.get(row[0]) == route.get("route_id")
+                or (provenance.get(row[0]) is None and len(routes) == 1)]
     facts = []
     completion = record["completion"]
     targets_complete = completion.get("targets_complete", not completion.get("truncated"))
@@ -1328,7 +1349,7 @@ def cycle_results(root, record, *, git=False, dependencies=None):
                     # staged_target_change retains this as an unverified candidate.
                     safe.append(target)
                     continue
-                digest, _, _ = _document_reference(record, target, manifest_rows)
+                digest, _, _ = _document_reference(record, route, target, manifest_rows, owned_rows=owned_rows(route))
             if ((copied or folder_rows) and target.get("applied") is False
                     and route.get("capability") in ("autopilot-design", "autopilot-research")):
                 safe.append(target)
@@ -1478,11 +1499,12 @@ def cycle_results(root, record, *, git=False, dependencies=None):
             for target in targets:
                 if not isinstance(target, dict):
                     continue
-                _, _, evidence = _document_reference(record, target, manifest_rows)
+                _, _, evidence = _document_reference(record, route, target, manifest_rows, owned_rows=owned_rows(route))
                 evidence = evidence or (manifest_rows[0] if manifest_rows else None)
                 if not evidence:
                     continue
-                result = staged_target_change(record, route, outcome, target, git=git, manifest_rows=manifest_rows)
+                result = staged_target_change(record, route, outcome, target, git=git, manifest_rows=manifest_rows,
+                                              owned_rows=owned_rows(route))
                 if result is None:
                     continue
                 facts.append({**result, "artifact_id": evidence[2], "unit": "file", "kind": "document",

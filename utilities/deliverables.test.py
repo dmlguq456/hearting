@@ -2184,6 +2184,52 @@ class ReviewRegressionTest(unittest.TestCase):
 
 
 class PartialDeclarationReviewTest(unittest.TestCase):
+    def test_same_name_copy_requires_result_node_scope_and_route_ownership(self):
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        route = {"nodes": [{"id": "draft-production", "write_scope": ["target-artifact", "draft/**"]},
+                           {"id": "review", "write_scope": ["reviews/**"]}]}
+        target = {"path": "/project/guide.md", "rel": "artifacts/draft/target.json",
+                  "version": {"sha256": digest(b"writer")}}
+        declaration = (target["rel"], digest(b"declaration"), "declaration-id", None)
+        review = ("artifacts/reviews/guide.md", digest(b"review"), "review-id", None)
+        copy = ("artifacts/draft/guide.md", digest(b"copy"), "copy-id", None)
+        record = {"completion": {"targets_complete": True}}
+        for rows, owned in (([declaration, review], [declaration, review]),
+                            ([declaration, copy], [declaration])):
+            value, source, evidence = d._document_reference(record, route, target, rows, owned_rows=owned)
+            self.assertEqual((value, source, evidence), (digest(b"writer"), "writer-record", declaration))
+        value, source, evidence = d._document_reference(record, route, target, [declaration, copy], owned_rows=[copy])
+        self.assertEqual((value, source, evidence), (digest(b"copy"), "manifest", copy))
+        partial = {"completion": {"targets_complete": False}}
+        target["from"] = "draft/guide.md"
+        target["completed_sha256"] = digest(b"writer")
+        value, source, evidence = d._document_reference(partial, route, target, [declaration, copy])
+        self.assertEqual((value, source, evidence), (digest(b"writer"), "writer-record", declaration))
+        target["completed_sha256"] = digest(b"copy")
+        value, source, evidence = d._document_reference(partial, route, target, [declaration, copy])
+        self.assertEqual((value, source, evidence), (digest(b"copy"), "manifest", copy))
+
+    def test_cycle_does_not_attribute_other_routes_same_name_copy(self):
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        route = {"route_id": "document-route", "capability": "autopilot-draft",
+                 "nodes": [{"kind": "capability-owner", "write_scope": ["draft/**", "target-artifact"]}]}
+        other = {"route_id": "other-route", "capability": "other", "nodes": []}
+        target = {"path": "/project/guide.md", "rel": "artifacts/draft/target.json", "route_id": "document-route",
+                  "repository": None, "version": {"sha256": digest(b"writer")}}
+        rows = []
+        for rel, data, ident, owner in ((target["rel"], b"declaration", "1", "document-route"),
+                                         ("artifacts/draft/guide.md", b"other copy", "2", "other-route")):
+            rows.append({"locator": {"path": rel}, "content_digest": digest(data),
+                         "artifact_id": "art_" + ident * 32, "provenance": {"producer_route_id": owner}})
+        record = {"state": "sealed", "cycle_state": "completed", "campaign_id": "camp", "cycle_id": "cyc",
+                  "completion": {"targets_complete": True, "targets": [target]}}
+        with (mock.patch.object(d.artifact_producer_store, "cycle_dir", return_value=Path("/cycle")),
+              mock.patch.object(d, "_cycle_routes", return_value=[(route, {}), (other, {})]),
+              mock.patch.object(d, "completion_snapshot", return_value=({"artifact_revisions": rows}, None))):
+            fact = next(row for row in d.cycle_results(Path("/root"), record) if row.get("path") == target["path"])
+        self.assertEqual(fact["version"]["sha256"], digest(b"writer"))
+        self.assertEqual(fact["artifact_id"], rows[0]["artifact_id"])
+
     def test_document_copy_is_the_seal_checked_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); cycle = root / "cycle"; project = root / "project"; project.mkdir()
