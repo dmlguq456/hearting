@@ -316,61 +316,6 @@ def _draw_pinned(grid, page, pane_x, content_top, body_end, shift, effective, pa
     return top if held else body_end
 
 
-def _draw_reopen_popup(grid, overlay):
-    """The R confirmation: idle old-shell windows to reopen, the rest named."""
-    from .pages import _outline
-
-    def entry_line(item, tail):
-        tag = str(item.get("tag") or "?")
-        harness = str(item.get("harness") or "")
-        repo = str(item.get("repo") or "")
-        title = str(item.get("title") or "")
-        middle = " ".join(part for part in (harness, repo, title) if part)
-        return f"[{tag}] {middle} {tail}".strip()
-
-    targets = [e for e in (overlay.get("targets") or ()) if isinstance(e, Mapping)]
-    excluded = [e for e in (overlay.get("excluded") or ()) if isinstance(e, Mapping)]
-    lines = [("다시 열 창 (정상 종료 → 같은 자리에 새 판으로):", "soft")]
-    lines += [(entry_line(e, "idle · 카드 저장됨"), "soft") for e in targets]
-    if not targets:
-        lines.append(("(없음)", "dim"))
-    lines.append(("빼고 둠 (일하는 중·답 대기·열린 폼 — 다시 열지 않음):", "soft"))
-    lines += [(entry_line(e, str(e.get("reason") or "")), "dim") for e in excluded]
-    if not excluded:
-        lines.append(("(없음)", "dim"))
-    width = min(72, grid.cols - 4)
-    height = min(grid.rows - 2, len(lines) + 4)
-    if width < 20 or height < 6:
-        return
-    body_room = height - 4
-    if len(lines) > body_room:
-        lines = lines[:body_room - 1] + [("…", "dim")]
-    x, y = (grid.cols - width) // 2, max(0, (grid.rows - height) // 2)
-    right = x + width - 2
-    for line_no in range(y, y + height):
-        grid.fill(x, x + width, line_no, " ", tint=236)
-    _outline(grid, x, y, width, height, "line")
-    grid.put(x + 2, y, _clip_cells(" 옛 판 창 다시 열기 ", width - 4), "hdr_key", tint=236, limit=right)
-    for index, (text, key) in enumerate(lines):
-        grid.put(x + 2, y + 2 + index, _clip_cells(text, width - 5), key, tint=236, limit=right)
-    grid.put(x + 2, y + height - 2,
-             _clip_cells("Enter 다시 열기 · Esc 취소", width - 5), "dim", tint=236, limit=right)
-
-
-def _clip_cells(text, width):
-    from .grid import cell_width
-
-    if width <= 0:
-        return ""
-    used = 0
-    for index, char in enumerate(text):
-        step = cell_width(char)
-        if used + step > width:
-            return text[:index]
-        used += step
-    return text
-
-
 def draw(view_model, nav_state=None, cols=140, rows=45, beat=1):
     """Draw a viewport while retaining the full page row stream for keyboard and wheel scrolling."""
     vm = ExplorerViewModel.from_mapping(view_model)
@@ -462,9 +407,6 @@ def draw(view_model, nav_state=None, cols=140, rows=45, beat=1):
     pane_layout = (pane_x, content_top, int(cols), scroll_end, effective, pane_max,
                    max(1, scroll_end - content_top) if scroll_end < body_end else viewport_rows,
                    bool(overflow))
-    if state.reopen_overlay is not None:
-        _draw_reopen_popup(grid, state.reopen_overlay)
-        grid.hits.clear()
     if state.owner_note is not None:
         from .owner_note import draw_popup
         draw_popup(grid, state.owner_note)

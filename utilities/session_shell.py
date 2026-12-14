@@ -362,24 +362,6 @@ def release_behind(binding: dict) -> bool | None:
     return None
 
 
-def succession_capable(binding: dict) -> bool:
-    """Whether this host was launched able to hand over to a successor host.
-
-    The host's own gate (host.cjs ``SUCCESSION``): its launch environment carries
-    ``HEARTING_SHELL_SUCCESSION=1`` and a succession descriptor number. A host
-    launched before that channel existed can never succeed on its own.
-    """
-    if not valid_binding(binding):
-        return False
-    environment = process_row.environ(binding["host_pid"])
-    if environment is None:
-        return False
-    values = {entry.split(b"=", 1)[0]: entry.split(b"=", 1)[1]
-              for entry in environment if b"=" in entry}
-    fd = values.get(b"HEARTING_SHELL_SUCCESSION_FD", b"")
-    return values.get(b"HEARTING_SHELL_SUCCESSION") == b"1" and fd.isdigit() and int(fd) >= 3
-
-
 # Why an answer the person sent still waits on them (rule 5): a resting session takes it only at
 # a prompt typed in that window. An older shell's host may not take a newer answer (11-16: a
 # v4.29.3 host refused every v4.40.0 answer), and a Claude session outside the shell has no

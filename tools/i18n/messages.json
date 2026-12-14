@@ -1874,6 +1874,30 @@
    "en": "reopen that window or type once there to deliver it",
    "ko": "그 창을 다시 열거나 한 번 입력하면 받음"
   },
+  "fleet.overview.old_shells": {
+   "en": "old shell {count}",
+   "ko": "옛 판 셸 {count}"
+  },
+  "fleet.overview.number_mismatched": {
+   "en": "number mismatch {count}",
+   "ko": "번호 어긋남 {count}"
+  },
+  "fleet.overview.old_shell_mark": {
+   "en": "old",
+   "ko": "옛판"
+  },
+  "fleet.overview.number_mark": {
+   "en": "number",
+   "ko": "번호"
+  },
+  "fleet.overview.old_chip": {
+   "en": "old {count}",
+   "ko": "옛 {count}"
+  },
+  "fleet.overview.number_chip": {
+   "en": "mismatch {count}",
+   "ko": "번 {count}"
+  },
   "fleet.session_block.waits_unread": {
    "en": "not sent · reading the waits · Enter again or answer below",
    "ko": "아직 안 보냄 · 대기 목록 읽는 중 · 다시 Enter 또는 아래 입력창에 답"

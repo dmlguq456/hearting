@@ -3320,19 +3320,6 @@ def _explorer_apply_effects(effects, vm, *, snapshot=None):
                             and effect[0].startswith("questions.")))
     for effect in question_effects:
         _explorer_queue_question_effect(effect)
-    reopen_effects = tuple(effect for effect in effects
-                           if effect and effect[0] == "reopen.apply")
-    effects = tuple(effect for effect in effects
-                    if not (effect and effect[0] == "reopen.apply"))
-    for effect in reopen_effects:
-        if _EXPLORER_REPLAY_ACTIVE or os.environ.get("FLEET_DEMO"):
-            continue
-        from .explorer.live import reopen_windows
-        targets = effect[1] if len(effect) > 1 else ()
-        message = reopen_windows(targets).get("message") or ""
-        if message:
-            state = _explorer_state_for(_EXPLORER_STATE, 0)
-            _EXPLORER_STATE = _replace_state(state, status=message)
     model_actions = tuple(effect for effect in effects
                           if effect and effect[0] in ("models.apply", "alloc.apply"))
     if _EXPLORER_REPLAY_ACTIVE:
@@ -6930,12 +6917,6 @@ def _explorer_handle(ch, mouse_event=None, size=None, snapshot=None):
         order = tag_cycle(getattr(_EXPLORER_MODEL, "ordering", None))
         event = {"type": "key", "key": key, "order": order,
                  "question_refs": _explorer_question_refs()}
-        if key == "R" and _EXPLORER_MODEL is not None:
-            from .explorer.live import reopen_selection
-            targets, excluded = reopen_selection(getattr(_EXPLORER_MODEL, "sessions", None) or ())
-            event["reopen_candidates"] = (
-                [{**item, "target": True} for item in targets]
-                + [{**item, "target": False} for item in excluded])
         if key == "e" and state.view == "QUESTIONS":
             _EXPLORER_TEXT = bytearray()
         if key == "end" and not note_editing and _EXPLORER_MODEL is not None and size is not None:

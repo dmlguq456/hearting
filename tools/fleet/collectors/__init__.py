@@ -470,10 +470,6 @@ def shell_upgrade_view(sessions):
             session.old_shell = session_shell.release_behind(binding) is True
         except Exception:
             pass
-        try:
-            session.succession = session_shell.succession_capable(binding)
-        except Exception:
-            pass
 
 
 # Where a row's window is, display only: what a viewer hands to the session it holds.
@@ -846,6 +842,11 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
 
     # One shared live assignment pass; peer trailers and Herdr read the same snapshot. It ends by
     # redrawing a Herdr pane header that still shows another number.
+    # Preserve each collector's claimed number before either assignment pass
+    # overwrites it: the overview judges claimed-vs-shared mismatch from it.
+    for s in sessions:
+        if getattr(s, "session_tag", None):
+            s.claimed_tag = s.session_tag
     try:
         from ..session_tags import assign
         assign(sessions)
@@ -855,6 +856,8 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
         from ..session_handle import resolve_tag
         for s in sessions:
             if s.harness in {"claude", "codex", "opencode"} and s.session_id:
+                if getattr(s, "session_tag", None) and not getattr(s, "claimed_tag", None):
+                    s.claimed_tag = s.session_tag
                 s.session_tag = resolve_tag(s.harness, s.session_id)
     except Exception:
         pass

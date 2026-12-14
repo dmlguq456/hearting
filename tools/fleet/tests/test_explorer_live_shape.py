@@ -230,7 +230,7 @@ def conform(live, samples, path, problems):
                 if live[key] is not None and not isinstance(live[key], str):
                     problems.append(f"{path}.field: expected optional string")
                 continue
-            if path == "sessions[]" and key in ("old_shell", "succession", "number_mismatch"):
+            if path == "sessions[]" and key in ("old_shell", "number_mismatch"):
                 if not isinstance(live[key], bool):
                     problems.append(f"{path}.{key}: expected boolean mark")
                 continue
@@ -379,7 +379,7 @@ class SectionShapes(unittest.TestCase):
         # sid/cwd the reopen path acts on) are newer than the frozen fixture.
         self.assertEqual(set(next(iter(fields))),
                          set(self.fixture["sessions"][0])
-                         | {"sid", "cwd", "old_shell", "succession", "number_mismatch"})
+                         | {"sid", "cwd", "old_shell", "number_mismatch"})
 
     def test_compute_rows_are_positional_like_the_fixture(self):
         for host in self.live["compute"]:

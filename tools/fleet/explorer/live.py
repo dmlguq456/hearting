@@ -176,6 +176,11 @@ def _shared_tag(harness, sid):
         return None
 
 
+def _claimed_tag(session):
+    """The number this session's collector claimed before assignment overwrote it."""
+    return _text(_get(session, "claimed_tag")) or _text(_get(session, "session_tag", "tag"))
+
+
 def _tag_for(session, used):
     """The collector's tag, else the shared rule for the native session id, else ``None``.
 
@@ -425,6 +430,15 @@ def _session_records(snapshot, now, resolver):
     # A collector tag is authoritative wherever its row sits: a tag minted for an earlier row must
     # never take it, or the row that owns it is dropped as a duplicate below.
     reserved = {tag for tag in (_text(_get(session, "session_tag", "tag")) for session in sessions) if tag}
+    # Number mismatch is judged on the claimed numbers before dedup drops a
+    # second claim: every live session claiming a number another live session
+    # also claims is mismatched, even when only one row survives below.
+    claimed_sids = {}
+    for session in sessions:
+        claimed = _claimed_tag(session)
+        sid_value = _text(_get(session, "session_id", "sid", "id"))
+        if claimed and sid_value:
+            claimed_sids.setdefault(claimed, set()).add(sid_value)
     pending = 0
     for session in sessions:
         tag = _tag_for(session, used | reserved)
@@ -449,18 +463,20 @@ def _session_records(snapshot, now, resolver):
         model, effort = _session_model_effort(session, state)
         context, window = _context_gauge(session)
         sid = _text(_get(session, "session_id", "sid", "id"))
-        claimed_tag = _text(_get(session, "session_tag", "tag"))
+        claimed_tag = _claimed_tag(session)
         shared_tag = _shared_tag(harness, sid) if sid else None
         record = {
             "tag": tag, "harness": harness, "model": model, "effort": effort,
             "sid": sid, "cwd": _text(cwd),
-            # Old-shell and succession facts come from the collector's shell
-            # binding read; the number mismatch is this row's shown tag against
-            # the shared badge rule for its own session id.
+            # Old-shell fact comes from the collector's shell binding read; the
+            # number mismatch is claimed-vs-shared or a number claimed by
+            # another live session too (judged before dedup, above).
             "old_shell": bool(_get(session, "old_shell")),
-            "succession": bool(_get(session, "succession")),
-            "number_mismatch": bool(claimed_tag is not None and shared_tag is not None
-                                    and claimed_tag != shared_tag),
+            "number_mismatch": bool(
+                (claimed_tag is not None and shared_tag is not None
+                 and claimed_tag != shared_tag)
+                or (claimed_tag is not None
+                    and len(claimed_sids.get(claimed_tag, ())) > 1)),
             "state": state, "steward": bool(_get(session, "steward", default=False)),
             "title": _text(_get(session, "title", "name")),
             "context": context, "window": window,
@@ -519,91 +535,6 @@ def _flag_duplicate_tags(rows):
     for row in rows:
         if counts.get(row.get("tag"), 0) > 1:
             row["number_mismatch"] = True
-
-
-def reopen_selection(sessions):
-    """Split old-shell rows into reopen targets and named exclusions.
-
-    A target is an idle old-shell window with no answer waiting and no host
-    succession of its own: retiring it and starting the same harness in the
-    same pane/cwd is the only way it reaches the current release. Every other
-    old-shell row is named with why it stays (working, answer waiting, a form
-    or other state, succession already able to hand over, or no window).
-    """
-    targets, excluded = [], []
-    for session in sessions or ():
-        if not session.get("old_shell"):
-            continue
-        entry = {"tag": session.get("tag"), "harness": session.get("harness"),
-                 "sid": session.get("sid"), "pane": session.get("pane"),
-                 "cwd": session.get("cwd"), "title": session.get("title") or "",
-                 "repo": session.get("repo")}
-        if session.get("succession"):
-            excluded.append({**entry, "reason": "승계 예정"})
-        elif session.get("ask"):
-            excluded.append({**entry, "reason": "답 대기 중"})
-        elif session.get("state") == "working":
-            excluded.append({**entry, "reason": "작업 중"})
-        elif session.get("state") == "blocked":
-            excluded.append({**entry, "reason": "폼 열림"})
-        elif session.get("state") != "idle":
-            excluded.append({**entry, "reason": str(session.get("state") or "상태 불명")})
-        elif not entry["pane"] or not entry["sid"]:
-            excluded.append({**entry, "reason": "창 없음"})
-        else:
-            targets.append(entry)
-    return targets, excluded
-
-
-def reopen_windows(targets, runner=None):
-    """Retire then restart each selected window through the existing steward paths.
-
-    ``runner(argv)`` runs one command and returns its CompletedProcess-like
-    result (injectable for tests); by default the steward CLI runs as a
-    subprocess. A target whose retire does not report retired=true is not
-    started, and one failure never stops the rest.
-    """
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    def run(argv):
-        if runner is not None:
-            return runner(argv)
-        return subprocess.run(argv, capture_output=True, text=True, timeout=180)
-
-    steward = str(Path(__file__).resolve().parents[3] / "utilities" / "peer-steward.py")
-    reopened, failed = [], []
-    for target in targets or ():
-        name = target.get("title") or target.get("sid") or target.get("tag") or ""
-        retire_target = target.get("pane") or target.get("sid") or name
-        try:
-            retired = run([sys.executable, steward, "retire", str(retire_target)])
-            out = (getattr(retired, "stdout", "") or "") + (getattr(retired, "stderr", "") or "")
-            if getattr(retired, "returncode", 1) != 0 or "retired=true" not in out:
-                failed.append(target)
-                continue
-            argv = [sys.executable, steward, "start", str(name), "--kind", str(target.get("harness") or "")]
-            if target.get("pane"):
-                argv += ["--pane", str(target["pane"])]
-            if target.get("cwd"):
-                argv += ["--cwd", str(target["cwd"])]
-            started = run(argv)
-            out = (getattr(started, "stdout", "") or "") + (getattr(started, "stderr", "") or "")
-            if getattr(started, "returncode", 1) != 0 or "started=false" in out:
-                failed.append(target)
-                continue
-        except Exception:
-            failed.append(target)
-            continue
-        reopened.append(target)
-    if failed:
-        message = f"다시 열기 {len(reopened)}창 완료 · {len(failed)}창 남음"
-    elif reopened:
-        message = f"다시 열기 {len(reopened)}창 완료"
-    else:
-        message = "다시 열 창 없음"
-    return {"reopened": reopened, "failed": failed, "message": message}
 
 
 # -- routes -------------------------------------------------------------------------------

@@ -824,10 +824,16 @@ def draw_explorer(grid: CellGrid, vm, state):
         grid.put(width - 1, y, " ", None, tint=234)
         if grid.cols < 100:
             # Narrow screens truncate the overview summary clause, so the
-            # old-shell count also rides this header line (designer A).
+            # old-shell / number-mismatch counts also ride this header line.
+            chips = []
             old_count = sum(1 for item in sessions if item.get("old_shell"))
             if old_count:
-                grid.put(10, y, f"옛 {old_count}", "g_idle", tint=234)
+                chips.append(ui_text("fleet.overview.old_chip", count=old_count))
+            mismatched = sum(1 for item in sessions if item.get("number_mismatch"))
+            if mismatched:
+                chips.append(ui_text("fleet.overview.number_chip", count=mismatched))
+            if chips:
+                grid.put(10, y, " ".join(chips), "g_idle", tint=234, limit=count_x - 1)
         y += 1
         tree_top = y
     else:
