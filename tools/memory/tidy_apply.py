@@ -215,7 +215,10 @@ def _matches_journal_write(mem, con, op: dict, chain=()) -> bool:
         # Legacy journals kept only the result. Check which write produced it
         # before comparing that result, even after an intervening undo.
         reason = "record-write" if op["op"] == "add" else "source-upsert"
-        if not _preference_head_matches(mem, con, rid, None, legacy_reason=reason):
+        linked = {step["old_id"] for step in chain if step.get("op") == "supersede"
+                  and step.get("new_id") == rid and step.get("state") in ("done", "undone")
+                  and step["seq"] > op["seq"]}
+        if not _preference_head_matches(mem, con, rid, None, legacy_reason=reason, linked=linked):
             return False
     if "written" in op:
         written = op["written"]
@@ -1131,7 +1134,7 @@ def _expected_head(chain, op: dict, rid: str) -> Optional[str]:
     return head
 
 
-def _preference_head_matches(mem, con, rid, expected, *, legacy_reason=None):
+def _preference_head_matches(mem, con, rid, expected, *, legacy_reason=None, linked=()):
     """Walk back only fully reversed tidy operations in this record's unique lineage."""
     heads = _heads(con, rid)
     if not (expected or legacy_reason) or not heads or len(heads) != 1:
@@ -1151,7 +1154,14 @@ def _preference_head_matches(mem, con, rid, expected, *, legacy_reason=None):
             parents = next((f["heads"] for f in payload["frontiers"] if f["record_id"] == rid), [])
         except (ValueError, TypeError, KeyError):
             return False
-        if payload.get("kind") != "put" or not isinstance(origin, dict) or origin.get("actor") != ACTOR:
+        if not isinstance(origin, dict) or origin.get("actor") != ACTOR:
+            return False
+        if not pending and linked and payload.get("kind") == "supersede":
+            # The original journal recorded the two addresses but no operation ID.
+            # Superseding writes both rows, including the referenced new rule.
+            return any(m.get("record_id") in linked and m.get("edge", {}).get("target") == rid
+                       for m in payload["mutations"])
+        if payload.get("kind") != "put":
             return False
         reason = origin.get("reason")
         if not pending and legacy_reason and reason == legacy_reason:

@@ -757,6 +757,22 @@ class PreferenceWriteTest(unittest.TestCase):
         self.mem("tidy-undo", "base")
         self.assertEqual(self.record(rid)[0], "superseded")
 
+    def test_legacy_add_with_its_own_supersede_undo_restores_the_old_record(self):
+        text = "Use the original report heading."
+        self.mem("add", "durable", "lesson", text, "--scope", "project")
+        old = self.id_of(text)
+        actions = [self.pref_action(source_key="legacy", new_ref="new"),
+                   {"kind": "supersede", "old_id": old, "new_ref": "new"}]
+        rid, = self.tidy(actions, "linked", convo(("user", SAID, T1)))["added"]
+        previous = json.loads(self.journal("linked").read_text())
+        for step in previous["ops"]:
+            for key in ("planned", "written", "write_op", "applied_sha", "restored_sha"):
+                step.pop(key, None)
+        self.journal("linked").write_text(json.dumps(previous))
+        self.assertEqual((self.record(old)[0], self.record(rid)[0]), ("superseded", "active"))
+        self.mem("tidy-undo", "linked")
+        self.assertEqual((self.record(old)[0], self.record(rid)[0]), ("active", "superseded"))
+
     def test_legacy_update_journal_preserves_later_pending_words(self):
         (rid,) = self.tidy([self.pref_action(source_key="s1")], "b1", convo(("user", SAID, T1)))["added"]
         self.tidy([self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1")], "b2",
