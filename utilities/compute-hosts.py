@@ -58,6 +58,9 @@ LOCAL = "local"
 OWNER_CLAIMS = ".process-owners.json"
 OWNER_CLAIMS_LOCK = ".process-owners.lock"
 OWNER_CLAIMS_SCHEMA = 1
+OWNER_CLAIMS_MAX = 1024
+# `recorded_by` of a claim a probe wrote for a root a live SSH bridge alone attributed.
+BRIDGE_CLAIM_RECORDER = "probe-ssh-bridge"
 # `stop` kills the tmux session before the run shell can write its own exit
 # code, so the stop itself records the outcome: 128 + SIGTERM(15), the same
 # value an operator previously wrote by hand (PAYLOAD_EXIT=143).
@@ -238,9 +241,23 @@ def _claim_key(row):
     return (row.get("host"), row.get("root_pid"), row.get("root_start"))
 
 
+def _bounded_claims(claims):
+    """The newest `OWNER_CLAIMS_MAX` rows; probe-recorded claims are dropped first."""
+    excess = len(claims) - OWNER_CLAIMS_MAX
+    if excess <= 0:
+        return list(claims)
+    dropped = set()
+    for index, row in enumerate(claims):
+        if len(dropped) == excess:
+            break
+        if isinstance(row, dict) and row.get("recorded_by") == BRIDGE_CLAIM_RECORDER:
+            dropped.add(index)
+    return [row for index, row in enumerate(claims) if index not in dropped][-OWNER_CLAIMS_MAX:]
+
+
 def _write_claims(root, claims):
     """Replace the claim record atomically; the caller holds the claim lock."""
-    payload = {"schema_version": OWNER_CLAIMS_SCHEMA, "claims": claims[-1024:]}
+    payload = {"schema_version": OWNER_CLAIMS_SCHEMA, "claims": _bounded_claims(claims)}
     temp = root / (OWNER_CLAIMS + ".tmp.%d" % os.getpid())
     try:
         temp.write_text(json.dumps(payload, ensure_ascii=False, indent=1,
@@ -272,15 +289,19 @@ def _record_bridge_claims(run_root, claims):
     """Add the exact root claims a probe attributed only through a live SSH bridge.
 
     The same record and meaning as `claim`, written by an observation: it never
-    replaces a claim already held for a host/root identity, creates no run root,
-    leaves a record it cannot read untouched, and writes nothing when no claim
-    is new.  Returns the claims it added.
+    replaces a claim already held for a host/root identity, never displaces a
+    claim a person recorded, creates no run root, leaves a record it cannot read
+    untouched, never waits for the lock, and writes nothing when no claim is
+    new.  Returns the claims it added.
     """
     root = Path(run_root)
     if not claims or not root.is_dir():
         return []
     with (root / OWNER_CLAIMS_LOCK).open("a+", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return []  # Busy: the next probe proposes the same claim again.
         try:
             try:
                 payload = json.loads(_claim_path(root).read_text(encoding="utf-8"))
@@ -301,6 +322,8 @@ def _record_bridge_claims(run_root, claims):
                     continue
                 known.add(_claim_key(claim))
                 added.append({**claim, "recorded_at": recorded_at})
+            kept = {id(row) for row in _bounded_claims(rows + added)}
+            added = [claim for claim in added if id(claim) in kept]
             if added:
                 _write_claims(root, rows + added)
             return added
@@ -1813,6 +1836,8 @@ except (TypeError, ValueError):
     OWNER_CLAIMS = []
 if not isinstance(OWNER_CLAIMS, list):
     OWNER_CLAIMS = []
+# A probe-recorded claim (see BRIDGE_CLAIM_RECORDER) yields to one a person recorded.
+PROBE_CLAIM_RECORDER = "probe-ssh-bridge"
 try:
     SSH_SESSION_BRIDGE_ROWS = json.loads(
         os.environ.get("HEARTING_SSH_SESSION_BRIDGES_JSON", "[]"))
@@ -2204,6 +2229,7 @@ def safe_label(value, fallback):
 def process_owner(pid, expected_start):
     candidates = {"job": [], "run": [], "session": [], "harness": []}
     claimed_sessions = []
+    probe_claimed_sessions = []
     bridge_sessions = []
     seen = set()
     current = pid
@@ -2280,7 +2306,8 @@ def process_owner(pid, expected_start):
             sid = owner.get("id")
             if harness not in {"claude", "codex", "opencode"} or not isinstance(sid, str) or not sid:
                 continue
-            claimed_sessions.append({
+            (probe_claimed_sessions if claim.get("recorded_by") == PROBE_CLAIM_RECORDER
+             else claimed_sessions).append({
                 "kind": "session", "id": sid,
                 "label": "%s:%s" % (harness, safe_label(sid[:8], "session")),
                 "harness": harness, "evidence_pid": current,
@@ -2318,7 +2345,9 @@ def process_owner(pid, expected_start):
     # A claim binds an exact live root process to its current session.  Its
     # inherited launch environment may still name the previous session after
     # a handoff; only matching claims supersede that ambient evidence.  Keep
-    # all matching claims so conflicting owners remain ambiguous.
+    # all matching claims so conflicting owners remain ambiguous.  A claim a
+    # person recorded (a handover) comes before one a probe recorded from a bridge.
+    claimed_sessions = claimed_sessions or probe_claimed_sessions
     if claimed_sessions:
         if len({(claim["harness"], claim["id"]) for claim in claimed_sessions}) > 1:
             return None, "ambiguous-session", None
@@ -2376,12 +2405,43 @@ def channel_login_shell(pid, expected_start):
             and os.path.realpath(shell) == target)
 
 
+def sshd_process(pid):
+    try:
+        comm = (Path("/proc") / str(pid) / "comm").read_text(
+            encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    return comm in {"sshd", "sshd-session"}
+
+
+def under_live_connection(root_pid, root_start, root_ppid, connection):
+    # SSH_CONNECTION is inherited at launch and outlives its connection, so a
+    # four-tuple a new connection reuses (or a tmux window another connection's
+    # session created) would name the wrong session. Only a live sshd holds its
+    # four-tuple: require one above the root that started before it, whose
+    # channel process (its child on this lineage) carries the same four-tuple.
+    child, current, seen = root_pid, root_ppid, {root_pid}
+    while current > 1 and current not in seen and len(seen) < 128:
+        seen.add(current)
+        stat = proc_stat(current)
+        if stat is None:
+            return False
+        if sshd_process(current):
+            channel = normalized_ssh_connection(identity_env(child).get("SSH_CONNECTION"))
+            after = proc_stat(current)
+            return (channel == connection and stat["start"] < root_start
+                    and after is not None and after["start"] == stat["start"])
+        child, current = current, stat["ppid"]
+    return False
+
+
 def bridge_claim(pid, expected_start, owner, session_owner):
     # The exact root a live ssh bridge alone attributes, kept as a persistent claim
     # so the session survives the connection. Only a process that carries the
     # bridged SSH_CONNECTION itself qualifies; the root is its topmost same-EUID
     # ancestor in the same process session with that connection and no other
-    # identity, the channel's login shell excluded. Anything less exact is None.
+    # identity, the channel's login shell excluded, and it must still run under
+    # that connection's live sshd. Anything less exact is None.
     if (not isinstance(owner, dict) or not isinstance(session_owner, dict)
             or owner.get("kind") != "session"
             or owner.get("source") != "ssh-connection+ancestry"
@@ -2413,14 +2473,16 @@ def bridge_claim(pid, expected_start, owner, session_owner):
                 or env.get("HEARTING_RESOURCE_RUN_ID")
                 or any(env.get(key) for key, _harness in PROBE_SESSION_ENV_KEYS)):
             return None
-        chain.append((current, stat["start"]))
+        chain.append((current, stat["start"], stat["ppid"]))
         current = stat["ppid"]
     if not chain:
         return None
     if (len(chain) > 1 and sid is not None and chain[-1][0] == sid
-            and channel_login_shell(*chain[-1])):
+            and channel_login_shell(*chain[-1][:2])):
         chain.pop()
-    root_pid, root_start = chain[-1]
+    root_pid, root_start, root_ppid = chain[-1]
+    if not under_live_connection(root_pid, root_start, root_ppid, connection):
+        return None
     digest = process_command_hash(root_pid, root_start)
     if digest is None:
         return None
@@ -2756,7 +2818,7 @@ def _bridge_claim_proposals(host_name, values, ssh_session_bridges):
             "root_cmdline_sha256": digest,
             "owner": {"kind": "session", "id": session_id, "harness": harness,
                       "label": "%s:%s" % (harness, session_id[:8])},
-            "recorded_by": "probe-ssh-bridge",
+            "recorded_by": BRIDGE_CLAIM_RECORDER,
         })
     return claims
 
