@@ -994,6 +994,11 @@ def route_details(snapshot, panels, routes=None, now=None):
                 row["marker"] = route_marker(route)
                 if route_closed(route):
                     row["closed"] = True
+                # A resume-later route's wake time, when its record carries one (the panel
+                # ROUTE row appends it; records without it are unchanged).
+                retry_at = route.get("retry_at")
+                if type(retry_at) in (int, float) and retry_at > 0:
+                    row["retry_at"] = retry_at
             slot = collected.get(row.get("id"))
             jobs = list(slot.get("jobs") or ()) if slot else []
             # The route's current owner, chosen as Fleet's route row chooses it (the

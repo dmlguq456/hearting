@@ -1986,6 +1986,31 @@ def _valid_shells(value):
     return kept
 
 
+def _valid_scheduled(value):
+    """The bounded ``session_scheduled`` map (each displayed session's SCHEDULED box rows), or {}."""
+    if not isinstance(value, dict) or len(value) > _SESSION_DOERS:
+        return {}
+    text = lambda x: isinstance(x, str) and len(x) <= 320 and x.isprintable()
+    number = lambda x: x is None or isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    states = ("scheduled", "ran", "failed", "cancelled", "unknown")
+
+    def row_ok(r):
+        return (isinstance(r, dict) and r.get("state") in states and isinstance(r.get("failed"), bool)
+                and all(text(r.get(k)) for k in ("id", "name", "source", "evidence"))
+                and (r.get("tag") is None or text(r.get("tag")) and len(r["tag"]) <= 16)
+                and number(r.get("at")))
+
+    kept, room = {}, _CACHE_MAX_BYTES // 8
+    for key, rows in value.items():
+        if (isinstance(key, str) and "\0" in key and len(key) <= 300 and isinstance(rows, list)
+                and 0 < len(rows) <= 12 and all(map(row_ok, rows)) and len(json.dumps(rows)) <= room):
+            kept[key] = [{"id": r["id"], "name": r["name"], "state": r["state"], "at": r["at"],
+                          "tag": r["tag"], "source": r["source"], "evidence": r["evidence"],
+                          "failed": r["failed"]} for r in rows]
+            room -= len(json.dumps(rows))
+    return kept
+
+
 _RESOURCE_HOSTS, _RESOURCE_GPUS = 8, 16
 # 12-11 (the design's "GPU 값을 읽지 못한 호스트는 `?` 칸 대신 그 까닭 한 마디"): why a host's GPU values were not read: it could not be reached
 # (`host`), its driver and library do not match (`driver`, the probe's `nvml-driver-mismatch`), or its GPUs were not observed otherwise (`gpu`).
@@ -2245,6 +2270,7 @@ def publish_cache(result: dict) -> bool:
              "session_doers": _valid_doers(result.get("session_doers")),
              "session_peers": _valid_peers(result.get("session_peers")),
              "session_shells": _valid_shells(result.get("session_shells")),
+             "session_scheduled": _valid_scheduled(result.get("session_scheduled")),
              "resources": _valid_resources(result.get("resources")),
              "route_sessions": result.get("route_sessions", []),
              "reconnect_aware": True,   # absent from an older release's cache (see `_replace_older_producer`)
@@ -2442,6 +2468,7 @@ def cached_view(*, now=None, request=True, max_age=_DISPLAY_TTL, display_reads=N
             "session_doers": _valid_doers(value.get("session_doers")),
             "session_peers": _valid_peers(value.get("session_peers")),
             "session_shells": _valid_shells(value.get("session_shells")),
+            "session_scheduled": _valid_scheduled(value.get("session_scheduled")),
             "resources": _valid_resources(value.get("resources")),
             "observed_at": value["observed_at"]}
 
@@ -2487,6 +2514,7 @@ def late_route_view(*, display_reads=None):
             "session_doers": _valid_doers(value.get("session_doers")),
             "session_peers": _valid_peers(value.get("session_peers")),
             "session_shells": _valid_shells(value.get("session_shells")),
+            "session_scheduled": _valid_scheduled(value.get("session_scheduled")),
             "resources": _valid_resources(value.get("resources")),
             "observed_at": value["observed_at"]}
 
@@ -6341,6 +6369,42 @@ def session_shells(snapshot, keys):
     return shells
 
 
+def session_scheduled(snapshot, keys):
+    """``{"<harness>\\0<session id>": [row, ...]}``: the SCHEDULED box rows of each displayed
+    session (12-14). A systemd row is tied to its session by the ``[tag]`` marker in
+    its description, resolved against the displayed sessions' assigned tags, or by a
+    transcript-confirmed ``systemd-run`` creation carrying the owner's identity.
+    Anything else stays off every panel (it belongs to Fleet's unattributed list)."""
+    from tools.fleet.collectors import scheduled as scheduled_collector
+    from tools.fleet.session_tags import assigned_tags
+    try:
+        rows = scheduled_collector.collect()
+    except Exception:
+        return {}
+    tag_of = assigned_tags()
+    by_owner, by_tag = {}, {}
+    for session in getattr(snapshot, "sessions", None) or ():
+        harness = str(getattr(session, "harness", "") or "")
+        sids = [sid for sid in (getattr(session, "session_id", None),
+                                *(getattr(session, "session_aliases", None) or ())) if sid]
+        displayed = [harness + "\0" + str(sid) for sid in sids
+                     if harness + "\0" + str(sid) in keys]
+        if not displayed:
+            continue
+        for sid in sids:
+            by_owner[(harness, str(sid))] = displayed
+            tag = tag_of(harness, str(sid))
+            if tag:
+                by_tag.setdefault(tag, []).extend(displayed)
+    out = {}
+    for row in rows:
+        targets = by_owner.get(row.get("owner")) if row.get("owner") else by_tag.get(row.get("tag") or "")
+        for key in dict.fromkeys(targets or ()):
+            if len(out.get(key, ())) < 12 and (key in out or len(out) < _SESSION_DOERS):
+                out.setdefault(key, []).append(row)
+    return out
+
+
 def _bounded(value):
     """At most as many keys as the cache keeps (`_valid_doers`, `_valid_peers`): a longer map would leave every panel with none."""
     return dict(list(value.items())[:_SESSION_DOERS]) if isinstance(value, dict) else {}
@@ -6408,6 +6472,8 @@ def _refresh_cache() -> bool:
                     result["session_peers"] = _bounded(session_peers(snapshot, records=records[0] if records else None))
                     # The displayed sessions' own shell and background commands (the SHELL box), from this same pass.
                     result["session_shells"] = session_shells(snapshot, demands)
+                    # The displayed sessions' own scheduled work (the SCHEDULED box), from this same pass.
+                    result["session_scheduled"] = session_scheduled(snapshot, demands)
                     # The compute hosts' last sample (the resident producer's loop only, and only while a side panel that draws RESOURCES
                     # asks for it; a one-shot refresh has none): CPU, memory and each GPU's use.
                     if _resources["on"] and records and _resources_wanted(time.time()):

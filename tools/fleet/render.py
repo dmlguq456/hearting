@@ -1738,6 +1738,21 @@ def _pulse_segs(sessions, jobs, loading=False, observations=None):
     return pulse
 
 
+def _scheduled_unattributed_rows(rows):
+    """Fleet's residual scheduled list (12-14): reservations no session could be tied to.
+    A session's own reservations stand in its panel instead, never here."""
+    rows = [r for r in (rows or ()) if isinstance(r, dict) and r.get("name")]
+    if not rows:
+        return []
+    out = [[("· ", "dim"), ("예약 (세션 불명) %d" % len(rows), "dim")]]
+    for row in rows[:6]:
+        at = row.get("at")
+        when = time.strftime("%H:%M", time.localtime(at)) if isinstance(at, (int, float)) else "주기"
+        out.append([("· %s %s (%s)" % (when, str(row.get("name"))[:60],
+                                       row.get("source") or ""), "dim")])
+    return out
+
+
 def _diagnostic_rows(diagnostics, malformed=0, term_width=None):
     """One reader-evidence summary for group/process views; never infer execution failure."""
     rows = []
@@ -4725,7 +4740,7 @@ def _build_lines(sessions, jobs, section, narrow, malformed, layout="wide", memo
                  term_width=None, live_order=None, resources=None, usage_snapshots=None,
                  governor=_IO_UNSET, loading=False, node_evidence=None,
                  route_entities=None, observations=None, resource_diagnostics=None,
-                 pending_delivery=None, display_snapshot=None):
+                 pending_delivery=None, display_snapshot=None, scheduled_unattributed=None):
     """One cell budget for plain output and curses, preserving row/map indexes."""
     if term_width and layout == "wide" and term_width < _TWO_LINE_CUTOFF:
         layout = "stack" if term_width < _NARROW_CUTOFF else "narrow"
@@ -4736,7 +4751,8 @@ def _build_lines(sessions, jobs, section, narrow, malformed, layout="wide", memo
                                     node_evidence=node_evidence, route_entities=route_entities,
                                     observations=observations, resource_diagnostics=resource_diagnostics,
                                     pending_delivery=pending_delivery,
-                                    display_snapshot=display_snapshot)
+                                    display_snapshot=display_snapshot,
+                                    scheduled_unattributed=scheduled_unattributed)
     if term_width is None:
         return lines
     width = max(1, term_width - 1)  # curses reserves its rightmost cell
@@ -4770,7 +4786,7 @@ def _build_unbounded_lines(sessions, jobs, section, narrow, malformed, layout="w
                  term_width=None, live_order=None, resources=None, usage_snapshots=None,
                  governor=_IO_UNSET, loading=False, node_evidence=None,
                  route_entities=None, observations=None, resource_diagnostics=None,
-                 pending_delivery=None, display_snapshot=None):
+                 pending_delivery=None, display_snapshot=None, scheduled_unattributed=None):
     """Return a flat list of segment-lines for the whole screen (None = blank line).
 
     Side effect: refreshes the module-level `_SELECTABLE` stash (F-27) — see its definition.
@@ -5648,6 +5664,7 @@ def _build_unbounded_lines(sessions, jobs, section, narrow, malformed, layout="w
 
     diagnostic_rows = _diagnostic_rows(resource_diagnostics, malformed, term_width)
     diagnostic_rows.extend(_delivery_pending_rows(pending_delivery))
+    diagnostic_rows.extend(_scheduled_unattributed_rows(scheduled_unattributed))
     if diagnostic_rows:
         lines.append(None)
         lines.extend(diagnostic_rows)
@@ -5790,7 +5807,8 @@ def render_once(collect_all, hfilter, section, *, compute_hosts_refresh=None):
                              route_entities=snapshot.route_entities, observations=snapshot.observations,
                              resource_diagnostics=resource_diagnostics,
                              pending_delivery=snapshot.pending_delivery,
-                             display_snapshot=getattr(snapshot, "display_snapshot", None))
+                             display_snapshot=getattr(snapshot, "display_snapshot", None),
+                             scheduled_unattributed=getattr(snapshot, "scheduled_unattributed", None))
     finally:
         _GIT_TELEMETRY = previous_git_telemetry
     colored = bool(getattr(sys.stdout, "isatty", lambda: False)()) and not os.environ.get("NO_COLOR")
@@ -6608,7 +6626,8 @@ def _draw(stdscr, sessions, jobs, section, malformed, memory=None, live_order=No
                              resource_diagnostics=(snapshot.resource_diagnostics if snapshot
                                                    else resource_diagnostics),
                              pending_delivery=snapshot.pending_delivery if snapshot else None,
-                             display_snapshot=getattr(snapshot, "display_snapshot", None))
+                             display_snapshot=getattr(snapshot, "display_snapshot", None),
+                             scheduled_unattributed=getattr(snapshot, "scheduled_unattributed", None))
         _RELOAD_FRAME = lines
         _RELOAD_FRAME_AT = min(now, _COMPUTE_HOSTS_SET_AT) if _COMPUTE_HOSTS_SET_AT is not None else now
         _RELOAD_FRAME_COMPUTE_AT = _COMPUTE_HOSTS_SET_AT
