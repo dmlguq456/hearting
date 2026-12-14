@@ -918,7 +918,14 @@ instruction that already approves the same route and scope satisfies the gate;
 do not repeat the card. After approval, capability-owned stages, validation,
 records, commits, dispatch, and handoffs proceed without further confirmation.
 Reconfirm only a material change to the primary capability, scope, completion
-criterion, destructive risk, or touched external system.
+criterion, destructive risk, or touched external system. A request added
+mid-run, spoken or relayed with `correct`, is held against the approved scope
+first: work inside it continues, and only a new choice it opens that changes
+the result, cost, or compatibility is asked, once and alone, as a
+`roles/response-policy.md` Decision request while that work goes on (an owner
+returns it on its `BLOCKED` blocker line after finishing what does not depend
+on it). An answer to an open decision, or a restatement of what is already
+agreed, opens no new choice.
 
 **Sealed intent.** The prompt file's optional leading lines `의도:` /
 `Intent:`, `왜:` / `Why:`, `범위:` / `Scope:`, `안 할 것:` / `Not doing:` (`;`-separated)

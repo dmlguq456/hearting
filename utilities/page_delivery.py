@@ -66,6 +66,9 @@ MAX_FILES = 20000
 MAX_LAPTOP_BYTES = 1 << 30
 MAX_PARSE_BYTES = 20 << 20
 MAX_CHECKED = 1000
+# Counting the laptop's folders from outside Hearting (find, du) gets this long
+# after their names arrive; a large folder or `"dir": "~"` never holds the copy.
+WALK_SECONDS = 5
 LOG_LIMIT = 4 << 20
 NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 TOKEN_RE = re.compile(r'[0-9a-f]{16}')
@@ -888,6 +891,42 @@ def _remote(laptop: dict, script: str, *, stdin=None, timeout: float = 30) -> su
                           capture_output=True, timeout=timeout)
 
 
+def _remote_listing(laptop: dict, script: str, *, timeout: float = 30,
+                    walk: float = WALK_SECONDS) -> tuple[bytes, int | None]:
+    """(output, exit code or None when stopped) of the choosing call that also lists the laptop folder.
+
+    The folder names end with `@@end`; the counts that follow get `walk` more
+    seconds, then the call is stopped and the counts read so far are kept.
+    """
+    process = subprocess.Popen(_ssh(laptop) + ['/bin/sh -c ' + shlex.quote(script)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    lines: list[bytes] = []
+    named = threading.Event()
+
+    def read():
+        for line in process.stdout:
+            lines.append(line)
+            if line.rstrip(b'\r\n') == b'@@end':
+                named.set()
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    started, named_at, stopped = time.monotonic(), None, False
+    while process.poll() is None:
+        now = time.monotonic()
+        if named_at is None and named.is_set():
+            named_at = now
+        if now - started >= timeout or (named_at is not None and now - named_at >= walk):
+            process.kill()
+            stopped = True
+            break
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=0.05)
+    process.wait()
+    reader.join(timeout=2)
+    return b''.join(list(lines)), None if stopped else process.returncode
+
+
 def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int], index=None) -> dict:
     """Copy the folder to `<laptop dir>/<name>/` and compare count and sizes there.
 
@@ -914,9 +953,12 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
               f'cd "$target"; printf "@@dir\\t%s\\n" "$(pwd -P)"; '
               + (index_page.LISTING if index else '') + 'exit 0; fi; done; exit 3')
     try:
-        chosen = _remote(laptop, choose)
-        stdout, code = chosen.stdout, chosen.returncode
-    except subprocess.TimeoutExpired as exc:     # the folder may be chosen with the listing cut short
+        if index:   # stopped (None) once the time is up: the folder may be chosen with the listing cut short
+            stdout, code = _remote_listing(laptop, choose)
+        else:
+            chosen = _remote(laptop, choose)
+            stdout, code = chosen.stdout, chosen.returncode
+    except subprocess.TimeoutExpired as exc:
         stdout, code = exc.stdout or b'', None
     except OSError:
         return {'state': 'missing', 'reason': 'unreachable'}

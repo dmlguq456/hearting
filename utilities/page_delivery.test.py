@@ -27,7 +27,8 @@ HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Geck
 # Runs the remote command locally with the laptop's HOME. FAKE_SSH_MODE: down (no
 # tunnel), hang (the copy never finishes), partial (one file lost on the way),
 # index-fail (the list cannot be renamed into place), listing-cut (the laptop
-# folder listing never reaches its end).
+# folder listing never reaches its end), slow-walk (counting a folder from
+# outside Hearting takes 25 seconds).
 FAKE_SSH = r'''#!/usr/bin/env python3
 import os, sys, time
 mode = os.environ.get('FAKE_SSH_MODE')
@@ -47,6 +48,8 @@ if mode == 'index-fail':
     command = command.replace('elif mv -f', 'elif false')
 if mode == 'listing-cut':
     command = command.replace('@@end', '@@cut')
+if mode == 'slow-walk':
+    command = command.replace('du -sk', 'sleep 25; du -sk')
 os.environ['HOME'] = os.environ['FAKE_LAPTOP_HOME']
 os.execvp('sh', ['sh', '-c', command])
 '''
@@ -512,6 +515,23 @@ class ShowTests(unittest.TestCase):
                 (base / 'index.html').unlink()
             self.assertEqual([p.name for p in base.rglob('.hearting-index-*')], [])
         self.assertFalse((base / 'index.html').exists())
+
+    def test_a_slow_folder_walk_never_holds_the_copy(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
+        foreign = self.laptop_home / 'agent_delivery' / 'Library'
+        foreign.mkdir(parents=True)
+        (foreign / 'big.bin').write_bytes(b'x' * 100)
+        self.show_json(str(self.page), '--name', 'first')                 # the server is up before timing
+        started = time.monotonic()
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'slow-walk'})
+        elapsed = time.monotonic() - started
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('Laptop: arrival confirmed', done.stdout)
+        self.assertIn('List (laptop): file://', done.stdout)              # names were read; only the count waited
+        self.assertLess(elapsed, 20, done.stdout)
+        page = self.laptop_list()
+        row = page[page.index('Library'):]
+        self.assertIn('size not counted in time', row[:row.index('</div></div>')])
 
     def test_two_hand_overs_at_once_leave_a_whole_list(self):
         self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})

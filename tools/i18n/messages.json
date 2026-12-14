@@ -4114,6 +4114,10 @@
    "en": "No project",
    "ko": "프로젝트 모름"
   },
+  "show.index.not_counted": {
+   "en": "size not counted in time",
+   "ko": "크기는 제때 세지 못함"
+  },
   "show.index.not_on_laptop": {
    "en": "Not on laptop",
    "ko": "노트북에 없음"
@@ -4129,6 +4133,18 @@
   "show.index.open_folder": {
    "en": "Open folder",
    "ko": "폴더 열기"
+  },
+  "show.index.orphan_chip": {
+   "en": "No record",
+   "ko": "기록 없는 폴더"
+  },
+  "show.index.orphans": {
+   "en": "Hearting folders with no record here",
+   "ko": "기록 없는 하팅 폴더"
+  },
+  "show.index.orphans_note": {
+   "en": "Made by Hearting, missing from this computer's hand-over record · listed only, never changed",
+   "ko": "하팅이 만들었지만 이 컴퓨터의 전달 기록에 없음 · 목록만 표시, 건드리지 않음"
   },
   "show.index.other_chip": {
    "en": "Other folders",
