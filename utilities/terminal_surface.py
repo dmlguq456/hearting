@@ -821,7 +821,7 @@ class TmuxSurface:
     def _target(self, pane):
         """The bare id of a pane on this server; an address naming another server is None."""
         bare, socket = tmux_address(pane)
-        if not bare or (socket and self.socket and _real(socket) != _real(self.socket)):
+        if not bare or (socket and (not self.socket or _real(socket) != _real(self.socket))):
             return None
         return bare
 
@@ -877,6 +877,9 @@ class TmuxSurface:
         return found[0] if found else None
 
     def layout(self, pane):
+        target = self._target(pane)
+        if target is None:
+            return None
         found = self._describe(pane, "#{session_id}", "#{window_id}", "#{window_zoomed_flag}")
         if not found:
             return None
@@ -889,7 +892,7 @@ class TmuxSurface:
         except ValueError:
             return None
         ids = [p["pane_id"] for p in panes]
-        if pane not in ids or len(ids) != len(set(ids)):
+        if target not in ids or len(ids) != len(set(ids)):
             return None
         # Pane rects sit inside borders and status lines, so their union is the grid area.
         # A zoomed window reports overlapping rects; it is irregular, never a grid.
@@ -1196,6 +1199,9 @@ class TmuxSurface:
                     break
 
     def tidy_snapshot(self, pane):
+        target = self._target(pane)
+        if target is None:
+            raise _TidyError("pane-snapshot-unconfirmed")
         found = self._describe(pane, "#{session_id}", "#{window_id}", "#{window_zoomed_flag}",
                                "#{window_width}", "#{window_height}", "#{window_layout}",
                                "#{window_name}", "#{session_name}", "#{pane-border-status}")
@@ -1228,7 +1234,7 @@ class TmuxSurface:
                   "identity": identity, "names": (session_name, name),
                   "active": active.strip() if active is not None else None,
                   "tabs": {t["tab_id"] for t in tabs or []}, "original_layout": original}
-        if (pane not in identity or len(focus) != 1 or active is None or tabs is None
+        if (target not in identity or len(focus) != 1 or active is None or tabs is None
                 or any(not re.fullmatch(r"%[0-9]+", p["pane_id"]) for p in panes)):
             raise _TidyError("pane-snapshot-unconfirmed")
         if not layout["zoomed"]:
@@ -1311,6 +1317,9 @@ def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside
         if not panes:
             return None
         return _empty_shell(surface, reversed(panes)) or ("tab", workspace, None)
+    target_pane = surface._target(pane) if isinstance(surface, TmuxSurface) else pane
+    if target_pane is None:
+        return None
     layout = surface.layout(pane)
     if layout is None:
         return None
@@ -1318,11 +1327,11 @@ def place(surface, pane=None, workspace=None, *, same_tab=False, explicit_beside
     if found:
         return found
     if explicit_beside or (same_tab and len(layout["panes"]) < 4):
-        rect = next((p.get("rect") for p in layout["panes"] if p.get("pane_id") == pane), None)
+        rect = next((p.get("rect") for p in layout["panes"] if p.get("pane_id") == target_pane), None)
         keys = ("x", "y", "width", "height")
         if not isinstance(rect, dict) or any(type(rect.get(k)) is not int for k in keys):
             return None
-        return "split", pane, "right" if rect["width"] >= 2 * rect["height"] else "down"
+        return "split", target_pane, "right" if rect["width"] >= 2 * rect["height"] else "down"
     workspace = layout["workspace_id"]
     tabs = surface.tabs(workspace)
     if tabs is None:
@@ -1786,7 +1795,10 @@ def tidy_panes(*, near=None, tab=None):
                 if base.get("zoomed"):
                     raise _TidyError("pane-tab-zoomed")
                 result.panes = [p["pane_id"] for p in _reading(base)]
-                desired = _tidy_order(base, near.pane)
+                caller = surface._target(near.pane) if isinstance(surface, TmuxSurface) else near.pane
+                if caller is None:
+                    raise _TidyError("pane-caller-unconfirmed")
+                desired = _tidy_order(base, caller)
                 cells = _grid_cells(base["area"], len(desired), int(surface.name == "tmux"))
                 if _grid_matches(base, cells) and desired == result.panes:
                     return result
