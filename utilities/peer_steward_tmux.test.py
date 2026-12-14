@@ -560,6 +560,7 @@ class TmuxPeerStewardTest(unittest.TestCase):
                                 "--cwd", os.path.realpath(self.root))
         self.assertEqual(rc, 0, line)
         self.assertIn("started=true", line)
+        self.assertRegex(line, r"layout=(tidied|unchanged)")
         self.assertEqual(self.tmux("capture-pane", "-p", "-t", self.pane).stdout, before)
         self.assertEqual(len(self.panes()), 2)
 
