@@ -103,6 +103,35 @@ class ClassifyRoundRowTest(unittest.TestCase):
 
 
 class RoundBudgetTest(unittest.TestCase):
+    def test_a_corrected_failure_has_one_independent_check_without_renewing_the_budget(self):
+        def verdict(key, passed=False):
+            return row("done", "completed-marker" if passed else "completed-review-blocking",
+                       failure_class="pass" if passed else "fail",
+                       extra={"attempt_id": "att-" + key, "review_subject_digest": key})
+
+        def decide(rows, subject="C", targets=("att-B",)):
+            return CAP.round_budget(route(cap=2), review_node(), rows, source_subject_digest=subject,
+                                    revisions=[{"answers": ["att-B"], "review_fix_targets": frozenset(targets)}])
+
+        a, b, c = verdict("A"), verdict("B"), verdict("C")
+        for last, kind in [(b, "closure-check"), (verdict("B", True), "delta-review")]:
+            with self.subTest(kind=kind):
+                prior = [a, last]
+                budget = decide(prior)
+                self.assertEqual((budget.state, budget.verdict_rounds, budget.cap, budget.round_kind),
+                                 ("admit", 2, 2, kind))
+                self.assertEqual(decide(prior, targets=()).state, "exhausted")
+                self.assertEqual(decide(prior, targets=("att-A",)).state, "exhausted")
+                self.assertEqual(CAP.round_budget(route(cap=2), review_node(), prior, source_subject_digest="C",
+                    revisions=[{"answers": ["att-B"], "review_fix_targets": ["att-B"]}]).state, "exhausted")
+                for unchanged in ["A", "B"]:
+                    self.assertEqual(decide(prior, unchanged).state, "exhausted")
+                self.assertEqual(decide(prior + [c], "D", ("att-C",)).state, "exhausted")
+                self.assertEqual(decide(prior + [row("running", "")]).state, "blocked-live")
+                crash = row("done", "dead-worker-runtime")
+                self.assertEqual(decide(prior + [crash]).state, "admit")
+                self.assertEqual(decide(prior + [crash, crash]).state, "verdictless-bound")
+
     def test_open_blocking_subject_requires_change_without_spending_round(self):
         node = {"id": "impl-review", "kind": "review-worker", "unit": "qa/code-review",
                 "completion_gate": "code-impl-review"}

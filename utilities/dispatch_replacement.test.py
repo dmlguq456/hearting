@@ -3846,6 +3846,43 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual((budget.state, budget.round_kind), ('admit', 'closure-check'))
         self.assertEqual(RA.fix_answers(self.route, self.jobs.read_text().splitlines(), self.jobs), (['att-test-2'], []))
 
+    def test_corrected_owner_recovers_only_its_failed_review_and_affected_pass_peer(self):
+        import route_authority as RA
+        self._failed_owner(test_fails=0)
+        self.route['nodes'] = [{'id': node, 'kind': 'review-worker', 'worker_type': 'review'}
+                               for node in ('impl-review', 'impl-review-alternative')]
+        common = {'attempt_schema_version': '2', 'route_id': 'rt-test', 'route_hash': 'sha256:test',
+                  'worker_type': 'review', 'dispatch_depth': '2', 'parent_attempt_id': 'att-source',
+                  'note': 'completed-marker', 'failure_class': 'pass', 'parallel_group': 'impl-review',
+                  'review_subject_digest': 'b' * 64}
+
+        def add(name, node, **values):
+            self.write({**common, 'attempt_id': 'att-' + name, 'route_node': node, **values}, append=True)
+
+        add('earlier', 'impl-review', note='completed-review-blocking', failure_class='fail',
+            review_subject_digest='a' * 64)
+        add('failed', 'impl-review', note='completed-review-blocking', failure_class='fail')
+        add('peer', 'impl-review-alternative')
+        add('other', 'independent', parallel_group='different')
+        add('different-batch', 'same-name', batch_manifest_sha256='sha256:' + 'a' * 64)
+        add('older', 'older-peer', review_subject_digest='a' * 64)
+        add('unrelated', 'elsewhere', parent_attempt_id='att-another')
+        add('sub', 'partial', stage_authority='0')
+        self.assertTrue(self._answer(text='verify the corrected findings', request_id='fix-1')['retained'])
+        # Old runtime had already lost the links after a parent-side edit.
+        with mock.patch.object(RA, 'fix_answers', return_value=([], [])):
+            record = self.claim()
+        add('later', 'impl-review', parent_attempt_id=record['replacement_attempt_id'],
+            note='completed-review-blocking', failure_class='fail')
+        before = self.jobs.read_bytes()
+        fixes = R.answered_fix_revisions(self.jobs, 'rt-test')
+        self.assertEqual([sorted(item['review_fix_targets']) for item in fixes], [['att-failed', 'att-peer']])
+        self.assertEqual(self.jobs.read_bytes(), before)
+        self.assertEqual(record['proof']['answers'], [])
+        rows = R._rows(self.jobs.read_text().splitlines())
+        self.assertEqual(R._review_fix_targets({**record, 'proof_digest': 'wrong'}, self.jobs, rows), [])
+        self.assertEqual(R._review_fix_targets({**record, 'route_hash': 'wrong'}, self.jobs, rows), [])
+
     def test_approved_fix_retains_owner_closed_review_and_repairs_old_claim_read_only(self):
         import route_authority as RA
         import review_round_cap as CAP

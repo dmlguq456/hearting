@@ -945,12 +945,18 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
             last = next(m for st, m in reversed(current_history) if _ROUND.classify_round_row(st, m,
                         worker_type=m.get("worker_type") or worker) == "verdict")
             failed = last.get("attempt_id", "")
-            choice = decide_continuation(route, action="round", node=candidate, rows=history,
+            choice = decide_continuation(route, action="round", node=candidate,
+                rows=current_history if candidate.get("kind") == "review-worker" else history,
                 jobs=jobs if source_digest is not None else None,
                 revisions=[{"answers": [failed]}],
                 facts=({"source_subject_digest": source_digest}
                        if source_digest is not None else None))
-            if failed and (choice.allowed or choice.state == "review-correction-required") and choice.budget.round_kind == "closure-check":
+            # Select the exact FAIL before or after the approved edit. Only a
+            # retained correction of its owner can use it at the ordinary cap.
+            at_cap = (choice.state == "exhausted" and choice.budget.verdict_rounds == choice.budget.cap
+                      and candidate.get("kind") == "review-worker" and last.get("parent_attempt_id")
+                      and last.get("review_subject_digest") and not owner_closure_shape(last))
+            if failed and (choice.allowed or choice.state == "review-correction-required" or at_cap) and choice.budget.round_kind == "closure-check":
                 answers.append(failed)
             elif owner_closure_shape(last) != "registered-review":
                 fallback.append(candidate["id"] + ":" + choice.state)
@@ -1041,9 +1047,8 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         state = ("blocked-live" if "live" in kinds else "blocked-unsettled" if "unsettled" in kinds else
                  "verdictless-bound" if counted >= _ROUND.VERDICTLESS_BOUND else
                  "exhausted" if len(verdicts) >= cap else "admit")
-        # A source-bound implementation review keeps its correction/closure
-        # check inside that subject's verdict cap. Legacy review and test
-        # nodes retain their existing cap + 1 closure allowance.
+        # Ordinary content changes cannot extend a bound review's budget.
+        # Legacy review and test nodes retain their revision allowance.
         last_row = budget_rows[verdicts[-1]] if verdicts else None
         last_id = last_row[1].get("attempt_id") if last_row else None
         closure_limit = cap if source_aware else cap + 1
@@ -1078,6 +1083,19 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                                 and not owner_closure_shape(last_row[1])
                                 and last_row[1].get("_review_subject_digest", last_row[1].get("review_subject_digest"))
                                 and last_row[1].get("_review_subject_digest", last_row[1].get("review_subject_digest")) != source_digest)
+        # An accepted fix after a reported FAIL gets its one independent
+        # verification, including the passing peers whose input also changed.
+        # This is a view of the existing owner correction, never an automatic
+        # input revision. A verdict spends it for the whole node lineage.
+        if (state == "exhausted" and len(verdicts) == cap and last_id and source_digest
+                and (lineage_closure or prior_pass_delta)
+                and last_row[1].get("_review_subject_digest", last_row[1].get("review_subject_digest"))
+                and any(isinstance(r.get("review_fix_targets"), frozenset)
+                        and last_id in r["review_fix_targets"] for r in revisions)
+                and not any(_ROUND.classify_round_row(s, m, worker_type=worker_type) == "verdict"
+                            for s, m in same_content_rows)):
+            state = "admit"
+            closure = lineage_closure
         # A correction answers an open 🔴 list; a PASS (or a disposed list) leaves none to close.
         round_kind = ("closure-check" if closure or lineage_closure else "delta-review" if prior_pass_delta else "correction"
                       if verdicts and _ROUND.open_blocking_verdict(budget_rows, worker_type) is not None else "first")

@@ -1318,6 +1318,15 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         answers, fallback = AUTH.fix_answers(self.route, self.jobs.read_text().splitlines(), self.jobs)
         self.assertEqual(answers, [])
         self.assertIn("impl-review:exhausted", fallback)
+        # A correction can pin the exact owned finding before or after the
+        # edit. Selection alone grants neither an extra start nor a PASS.
+        self.jobs.write_text(self.jobs.read_text().replace(
+            "attempt_id=att-fix-B,", "attempt_id=att-fix-B,parent_attempt_id=att-source,"))
+        for value in ("B", "C"):
+            (self.repo / "engine.py").write_text(f"value = '{value}'\n", encoding="utf-8")
+            self.assertEqual(AUTH.fix_answers(self.route, self.jobs.read_text().splitlines(), self.jobs),
+                             (["att-fix-B"], []))
+            self.assertEqual(self.admission().budget.state, "exhausted")
 
     def test_approved_fix_preserves_verdictless_bound(self):
         import route_authority as AUTH
@@ -2088,6 +2097,38 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
     def both_legs(self, suffix):
         self.review_leg("impl-review", f"att-review-{suffix}")
         self.review_leg("impl-review-alternative", f"att-alternative-{suffix}")
+
+    def test_corrected_spent_review_group_reaches_test_only_on_both_new_verdicts(self):
+        import dispatch_replacement as replacement
+        self.solo_strong()
+        primary, peer = "impl-review", "impl-review-alternative"
+        self.blocked_leg(primary, "att-primary-A")
+        self.blocked_leg(peer, "att-peer-A")
+        self.commit("B")
+        self.blocked_leg(primary, "att-primary-B")
+        self.review_leg(peer, "att-peer-B")
+
+        def admission(name):
+            return DISPATCH_NODE.admit_round(self.route, self.get_node(name), self.jobs,
+                                             record_auto_revisions=False).budget
+
+        self.commit("C")
+        self.assertEqual([admission(name).state for name in (primary, peer)], ["exhausted"] * 2)
+        fix = {"basis": "user-direction", "answers": [],
+               "review_fix_targets": frozenset(("att-primary-B", "att-peer-B"))}
+        with mock.patch.object(replacement, "answered_fix_revisions", return_value=[fix]):
+            self.assertEqual(self.start_test(), [primary, peer])
+            for name, kind in [(primary, "closure-check"), (peer, "delta-review")]:
+                budget = admission(name)
+                self.assertEqual((budget.state, budget.round_kind, budget.verdict_rounds), ("admit", kind, 2))
+            self.review_leg(primary, "att-primary-C")
+            self.assertEqual(self.start_test(), [peer])
+            self.assertEqual(admission(peer).state, "admit")
+            self.review_leg(peer, "att-peer-C")
+            self.assertIsNone(self.start_test())
+            self.commit("D")
+            self.assertEqual(self.start_test(), [primary, peer])
+            self.assertEqual([admission(name).state for name in (primary, peer)], ["exhausted"] * 2)
 
     def test_one_failing_test_tells_its_handoff_its_owners_end_and_its_refused_start_one_thing(self):
         legs = "impl-review"

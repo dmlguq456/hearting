@@ -1980,6 +1980,49 @@ def _approved_fix_answers(record, jobs, rows=None):
     return answers
 
 
+def _review_fix_targets(record, jobs, rows):
+    """Recover a corrected owner's last blocking reviews and their passing peers.
+
+    Older claims dropped an exhausted FAIL when the source had already
+    changed. Only the original owner's settled children can supply that
+    missing link. A later owner, a prior round or an unrelated PASS cannot.
+    """
+    import review_round_cap as rounds
+    original = record.get('original_attempt_id')
+    proof = record.get('proof') or {}
+    if (original not in rows or not proof.get('corrections')
+            or record.get('proof_digest') != _digest(proof)):
+        return []
+    fields, owner = rows[original]
+    identity = (record.get('route_id'), record.get('route_hash'))
+    if (not all(identity) or (owner.get('route_id'), owner.get('route_hash')) != identity
+            or owner.get('worker_type') != 'owner'
+            or route_authority.answerable_owner_end(fields[1], owner) != 'FAIL'):
+        return []
+    try:
+        if source_binding(jobs, owner) != (record['family_id'], record['replacement_attempt_id'], _digest(record)):
+            return []
+    except (OSError, ValueError, DC.DispatchContractError):
+        return []
+    latest = {}
+    for fields, meta in rows.values():
+        if (meta.get('parent_attempt_id') == original and meta.get('worker_type') == 'review'
+                and (meta.get('route_id'), meta.get('route_hash')) == identity
+                and meta.get('route_node') and not route_authority.no_stage_authority(meta)
+                and not DC.terminal_attempt_never_started(fields[1], meta)
+                and rounds.classify_round_row(fields[1], meta, worker_type='review') == 'verdict'):
+            latest[meta['route_node']] = meta
+    bound = [m for m in latest.values() if m.get('review_subject_digest') and not DC.owner_closure_shape(m)]
+    blocked = [m for m in bound if m.get('note') == rounds.REVIEW_BLOCKING_NOTE]
+    def group(m):
+        return m.get('parallel_group'), m.get('batch_manifest_sha256'), m['review_subject_digest']
+
+    groups = {group(m) for m in blocked if m.get('parallel_group')}
+    return [m['attempt_id'] for m in bound if m in blocked or (
+        m.get('note') in rounds.SUCCESS_NOTES and m.get('failure_class') != 'fail'
+        and group(m) in groups)]
+
+
 def answered_fix_revisions(jobs, route_id):
     """The approved fixes that answer a route's failed checks: one revision-like entry per
     claim that continued a FAIL-ended owner of this route with a person's answer, naming the
@@ -2007,9 +2050,13 @@ def answered_fix_revisions(jobs, route_id):
                 except (OSError, DC.DispatchContractError):
                     rows = {}  # Keep the claim's original answers when enrichment is unavailable.
             answers = _approved_fix_answers(record, jobs, rows)
-            if not answers:
+            targets = _review_fix_targets(record, jobs, rows)
+            if not answers and not targets:
                 continue
             found.append({'basis': 'user-direction', 'answers': answers,
+                          # Ephemeral, like logical_round_attempt_ids. A serialized
+                          # input revision cannot declare its own extra allowance.
+                          **({'review_fix_targets': frozenset(targets)} if targets else {}),
                           'corrections': [item.get('id') for item in proof.get('corrections') or []],
                           'family_id': record.get('family_id')})
     return found
