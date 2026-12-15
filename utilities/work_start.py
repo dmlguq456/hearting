@@ -2602,7 +2602,7 @@ def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=N
                 "required_action":"resume-inline-finish", "finish_state":pending.get("state")}
     unit = unit_leg(route)
     node = unit["id"] if unit is not None else UC.OWNER if follow_up_owner_route(route) else None
-    turn = set_aside = None
+    turn = set_aside = interrupted = None
     if node is not None:
         rows = _rows(jobs)
         turn = UC.ready_to_continue(jobs, route, path, node, rows)
@@ -2612,11 +2612,21 @@ def _advance(route, path, jobs, result, *, wait=False, interview=None, answers=N
             turns = UC.chain(rows, route["route_id"], node)
             require_route_parent(turns[-1][2], jobs, turns[-1][0])
             set_aside = UC.reopen(path)
+        elif (unit is not None and UC.entries(jobs, route["route_id"])
+              and (closed := closed_outcome(path, route) or {}).get("terminal_gate_proven") is False):
+            aid = _slot(route, node, rows, jobs)
+            if aid in rows and UC.interrupted_end(*rows[aid]):
+                from dispatch_replacement import reopen_unit_recovery
+                set_aside = reopen_unit_recovery(jobs, route, path, aid, closed)
+                interrupted = aid if set_aside is not None else None
 
     def keep_closure():
         # The next turn was not admitted (a refused claim, an access or shape refusal): the closure goes back, so
         # the route stays closed on its earlier result and the kept request waits for the next start.
-        if set_aside is not None and turn.attempt_id not in _rows(jobs):
+        if interrupted is not None:
+            from dispatch_replacement import restore_unit_recovery
+            restore_unit_recovery(jobs, path, interrupted, set_aside)
+        elif set_aside is not None and turn.attempt_id not in _rows(jobs):
             UC.restore_closure(path, set_aside)
     try:
         receipt = _advance_open(route, path, jobs, result, request, resume, wait=wait, interview=interview,
@@ -3257,17 +3267,25 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
     worker = bool(caller and os.environ.get("AGENT_HOME")) and rows.get(caller, ("", {}))[1].get("harness") == "claude"
     result.update(unit_attempt_id=aid, owner_started=False, **_wait_fields(attempts, rows, resume),
                   **_turn_fields(rows[aid][1], jobs))
-    from dispatch_replacement import (PROVIDER_REFUSAL_NO_ALTERNATIVE, SAME_PROVIDER_REFUSAL, advance, death_kind,
+    from dispatch_replacement import (PROVIDER_REFUSAL_NO_ALTERNATIVE, SAME_PROVIDER_REFUSAL, UNIT_CORRECTED,
+                                      advance, death_kind, unit_correction_claim,
                                       _capacity_wait as replacement_capacity_wait)
-    # A unit's `runtime` end is its provider's content refusal: the same explicit start replaces it.
-    replaced = {"capacity", "runtime"}
-    ends = {death_kind(["", rows[aid][0]], rows[aid][1], jobs=jobs)}
+
+    def end_kind(status, source):
+        if (status in {"open", "running"} and source.get("launch_claimed") != "1"
+                and unit_correction_claim(jobs, source)):
+            return UNIT_CORRECTED  # the exact successor registered before its launcher was interrupted
+        return death_kind(["", status], source, jobs=jobs)
+
+    replaced = {"capacity", "runtime", UNIT_CORRECTED}
+    ends = {end_kind(*rows[aid])}
     joined = _timed_join(result, clock, jobs=jobs, expected_attempts=attempts,
                          timeout=_wait_budget(result, worker) if wait and not ends & replaced else 0,
                          recover=True, observe_only=not wait or bool(ends & replaced))
     result["observation"] = joined
     status, source = _rows(jobs).get(aid, rows[aid])
-    ends.add(death_kind(["", status], source, jobs=jobs))
+    ends.discard(UNIT_CORRECTED)  # join can settle the original result before recovery starts
+    ends.add(end_kind(status, source))
     if joined["state"] == "ready" or ends & replaced:
         outcome = _outcome(jobs, aid)
         if outcome.get("cancellation_requested") or outcome.get("stopped"):
@@ -3296,8 +3314,10 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
                 return _advance_unit(route, path, jobs, result, leg, wait=wait, run=run, sleep=sleep,
                                      clock=clock, resumed=True, compose_argv=compose_argv)
             if step.get("reason") == "replacement-capacity-wait":
+                stopped = ("ended before completing the turn" if UNIT_CORRECTED in ends
+                           else _unit_stop(source) if "runtime" in ends else "")
                 return _capacity_pause({**result, "result": outcome}, step, resume, unit=True,
-                                       refused="runtime" in ends and _unit_stop(source))
+                                       refused=stopped)
             if step.get("state") == "needs-attention":
                 # Only the turn's stop and the step's reason go before the step's own instruction: whether
                 # the continuation launched is not settled here, so nothing is promised about it.
@@ -3307,11 +3327,12 @@ def _advance_unit(route, path, jobs, result, leg, *, wait, run, sleep, clock, re
                 elsewhere = step["reason"] == PROVIDER_REFUSAL_NO_ALTERNATIVE and (
                     f"{SAME_PROVIDER_REFUSAL} To run it on another harness, run resume_command with "
                     f"`--pin {pin_target}=<harness>`.")
+                stopped = ("ended before completing the turn" if UNIT_CORRECTED in ends else _unit_stop(source, True))
                 return {**result, "state": "needs-attention", "reason": step["reason"],
                         "result": outcome, "replacement_attention": [step],
                         **{key: step[key] for key in ("required_action", "launch_reason", "detail") if step.get(key)},
                         "parent_next": "inspect-receipt", "parent_next_command": "",
-                        "next_step": f"The unit worker {_unit_stop(source, True)}; its recovery reported "
+                        "next_step": f"The unit worker {stopped}; its recovery reported "
                             f"{step['reason']}. " + (elsewhere or step.get("retry_when") or step.get("next_step")
                             or "Inspect the unit recovery receipt before continuing this route.")}
         # Ordinary failed or missing results keep the existing inspection and compose path.
@@ -3366,11 +3387,11 @@ def _unit_memory_labels(path, leg):
 
 
 def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs):
-    """`correct --route <unit route>`: keep `text` for the route's next turn and start it when nothing is in the way.
+    """Keep a correction for a unit route and run it when the predecessor settles.
 
-    Returns `(exit_code, receipt)`. Without `text` it only shows the turns so far. A running turn (or one whose
-    route has not closed yet) leaves the text kept (`retained`); the next `start` (or the end notice's
-    resume_command) starts the turn once the route is closed. Asking again with the same text keeps one request."""
+    Returns `(exit_code, receipt)`. A settled verdict allows a new turn. A stopped unfinished turn can be
+    replaced in its open cycle. Until either applies, `start` can pick up the retained request later.
+    Asking again with the same text keeps one request. Without text it only shows the turns so far."""
     leg = unit_leg(route)
     if leg is None:
         return 2, {"state": "not-admitted", "reason": "correct-unit-route-required"}
@@ -3384,10 +3405,9 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
     if not turns:
         return 69, {"state": "not-admitted", "reason": "unit-continue-no-turn-yet",
                     "next_step": "This route has not started its worker; run start for it first."}
-    if route.get("route_plan") is not None:
-        # A leg of an approved route plan has its cycle folder fixed by the request grouping: no second cycle.
+    if UC.request_bound(route):
         return 69, {"state": "not-admitted", "reason": "unit-continue-request-bound-route",
-                    "next_step": "This unit route is a leg of an approved plan, so it cannot take another turn; "
+                    "next_step": "This unit route has a fixed cycle binding, so it cannot take another turn; "
                                  "compose the unit again with the new request."}
     import unit_ephemeral
     if unit_ephemeral.is_scratch_root(Path(route.get("artifact_root", ""))):
@@ -3397,9 +3417,17 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
     try:
         require_route_parent(turns[-1][2], jobs, turns[-1][0])
         last_status, last_meta = turns[-1][1], turns[-1][2]
+        interrupted = False
+        if UC.interrupted_end(last_status, last_meta):
+            from dispatch_replacement import death_kind
+            from dispatch_notice_state import closed_outcome
+            from route_parent_close import row_requested
+            closed = closed_outcome(Path(path), route)
+            interrupted = (not row_requested(last_meta, jobs) and not (closed or {}).get("autoclose")
+                           and death_kind(["", last_status], last_meta, jobs=jobs) not in {"capacity", "runtime"})
         if (last_status in {"done", "killed", "cancelled"} and not verdict_pass(last_meta)
                 and deferred_completion(last_meta) != "pending"
-                and not terminal_conflict_pending(last_meta)):
+                and not terminal_conflict_pending(last_meta) and not interrupted):
             # The last turn did not end as finished work, so the route never closes and a kept text would never start.
             refusal = {"state": "not-admitted", "reason": "unit-continue-last-turn-no-verdict",
                        "required_action": "compose-again", "parent_next": "compose",
@@ -3432,7 +3460,11 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
     except UC.ContinueError as exc:
         return 69, {"state": "not-admitted", "reason": str(exc)}
     entry = kept["entry"]
-    new_id = UC.attempt_id_for(route["route_id"], leg["id"], entry["id"])
+
+    def asked_attempt(rows):
+        return UC.request_attempts(jobs, route["route_id"], leg["id"], rows, [entry]).get(entry["id"])
+
+    new_id = asked_attempt(rows)
     if kept["duplicate"] and rows.get(new_id, ("",))[0] == "done":
         # This text already ran as that turn; its result is (or will be) delivered by that turn's end notice.
         # Starting nothing, say so instead of letting the closed route read back the old result as if it were new.
@@ -3444,13 +3476,17 @@ def correct_unit_route(route, path, jobs, text, request_id=None, **start_kwargs)
                                 "send a different text or pass a new --request-id."}
     receipt = start_work(route, path, jobs, **start_kwargs)
     rows = _rows(jobs)
-    started = new_id in rows
+    new_id = asked_attempt(rows)
+    started = new_id is not None
     receipt.update(request_id=entry["id"], duplicate=kept["duplicate"], retained=not started,
                    continues_attempt_id=turns[-1][0])
     if labels:
         receipt["memory_labels"] = labels
     if started:
         receipt.update(unit_attempt_id=new_id, **_turn_fields(rows[new_id][1], jobs))
+    elif interrupted:
+        receipt["next_step"] = ("The correction is kept for the interrupted turn. "
+                                + str(receipt.get("next_step") or ""))
     else:
         receipt["next_step"] = ("The text is kept for this route's next turn. It starts when the running turn "
                                 "has ended and the route has closed: run resume_command then (the end notice "

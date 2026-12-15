@@ -10,10 +10,12 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import subprocess
 import tempfile
+from threading import Event
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,6 +42,7 @@ import dispatch_replacement as REPLACEMENT  # noqa: E402
 import dispatch_terminal_commit as DTC  # noqa: E402
 import codex_dispatch_terminal as TERMINAL  # noqa: E402
 import owner_route_binding as BINDING  # noqa: E402
+import unit_continue as UC  # noqa: E402
 import work_intent  # noqa: E402
 import work_start as W  # noqa: E402
 from capability_route_nodes import staged_unit_profile  # noqa: E402
@@ -321,6 +324,225 @@ class UnitFailedLegTest(UnitLegBase):
         self.assertIn("--unit qa/code-review", receipt["parent_next_command"])
         self.assertEqual(jobs.read_text(), original)
         self.assertIsNone(REPLACEMENT.source_reservation(jobs, aid))
+
+
+class UnitInterruptedCorrectionTest(UnitLegBase):
+    correction = "The missing information is in the second input."
+    target_harness = "codex"
+
+    def setUp(self):
+        super().setUp()
+        import artifact_producer as producer
+        self.producer = producer
+        self.route, self.path = self.unit_route("general/explore")
+        self.aid = W.attempt_id(self.route, "unit")
+        self.artifacts = producer.prepare_route_artifact_env(self.path, start=True, jobs=self.jobs)
+        self.report = Path(self.artifacts["AGENT_ARTIFACT_OUTPUT_DIR"]) / "units/unit/report.md"
+        self.report.parent.mkdir(parents=True, exist_ok=True)
+        self.report.write_text("Partial findings from the original worker\n")
+        self.log = Path(self.root) / "unit.jsonl"
+        self.commands = []
+        self.source = dict(attempt_id=self.aid, jobs_path=self.jobs, worktree=self.route["cwd"],
+                           route_id=self.route["route_id"], route_node="unit", launch_lifecycle="detached",
+                           replacement_input_argv=["--start", "--prompt-text", BRIEF])
+        self.enterContext(mock.patch.object(W, "default_parent_session_id", return_value="parent"))
+        self.enterContext(mock.patch.object(W, "join_selected_attempts", side_effect=self.join))
+        self.enterContext(mock.patch.object(W, "_outcome", return_value={"classification": "failure"}))
+        self.enterContext(mock.patch("route_parent_close.owner_continuation_processes",
+                                     return_value=(DC.ProcessQuiescence("quiescent", "fixture-drained"), [])))
+        self.enterContext(mock.patch.object(REPLACEMENT, "_capacity_hold", return_value=None))
+        self.enterContext(mock.patch.object(REPLACEMENT, "_settle_terminal_cleanup"))
+
+    def join(self, *, expected_attempts, **kwargs):
+        status = next(W._rows(self.jobs)[attempt][0] for attempt in expected_attempts)
+        return {"state": "ready" if status == "done" else "pending", "children": []}
+
+    @staticmethod
+    def leg_row(route, path, status="open", **extra):
+        raw = UnitLegBase.leg_row(route, path, status, **{"fallback_hop": "same-harness-headless", **extra})
+        fields = raw.split("\t")
+        fields[2:4] = [route["cwd"], route["cwd"]]
+        return "\t".join(fields)
+
+    def interrupted(self, *, blocked=False, **extra):
+        messages = []
+        disposition = {"note": "dead-missing-result", "failure_class": "contract"}
+        if blocked:
+            disposition = {"note": "dead-worker-blocked", "failure_class": "blocked",
+                           "classifier_source": "completion-join-terminal-verdict-v1",
+                           "reconcile_reason": "typed-blocked", "terminal_event": "turn.completed"}
+            messages = [{"type": "item.completed", "item": {"type": "agent_message", "text":
+                         f"artifact: {self.report}\nverdict: BLOCKED\nblocker: Fixture answer needed"}},
+                        {"type": "turn.completed"}]
+        self.log.write_text("".join(json.dumps(message) + "\n" for message in messages))
+        sealed = REPLACEMENT.seal_launch_input(SimpleNamespace(**self.source), "codex", BRIEF)
+        metadata = {**DC.parse_registry_metadata(sealed), **disposition, "harness": "codex",
+                    "launch_started": "1", "launch_outcome": "spawned", "parent_harness": "codex",
+                    "log_file": str(self.log), "artifact_root": self.route["artifact_root"], **extra}
+        self.jobs.write_text(self.leg_row(self.route, self.path, status="done", **metadata))
+        if blocked:
+            fields, row = REPLACEMENT.registry_rows(self.jobs)[self.aid]
+            terminal = REPLACEMENT.terminal_observation(fields, row)
+            self.assertEqual((terminal["state"], terminal["verdict"]), ("valid", "BLOCKED"), terminal["reason"])
+        return metadata
+
+    def launch(self, command, *, start=True, **kwargs):
+        self.commands.append(command)
+        def option(flag):
+            return REPLACEMENT._argv_value(command, flag)
+        self.assertEqual(Path(option("--route-evidence")), self.path)
+        self.assertEqual(option("--route-node"), "unit")
+        self.assertEqual(option("--automatic-retry-of"), self.aid)
+        self.assertEqual(option("--continues-attempt-id"), self.aid)
+        self.assertEqual(option("--turn"), "1")
+        self.assertEqual(Path(option("--prompt-file")).read_text(), BRIEF)
+        env = self.producer.prepare_route_artifact_env(self.path, start=True, jobs=self.jobs)
+        self.assertEqual(env["AGENT_ARTIFACT_CYCLE_ID"], self.artifacts["AGENT_ARTIFACT_CYCLE_ID"])
+        aid = option("--attempt-id")
+        options = [f"{flag}={option(flag)}" for flag in ("--continues-attempt-id", "--turn", "--continuation-text")]
+        candidate = {**self.source, "attempt_id": aid, "replacement_input_argv": options}
+        sealed = REPLACEMENT.seal_launch_input(SimpleNamespace(**candidate), self.target_harness, BRIEF)
+        session = UC.session_plan(self.jobs, self.aid, self.target_harness)
+        row = self.leg_row(self.route, self.path, status="open", attempt_id=aid, harness=self.target_harness,
+                           automatic_retry_of=self.aid, continues_attempt_id=self.aid, turn="1",
+                           parent_harness="codex", artifact_root=self.route["artifact_root"],
+                           session=session.row_value, **DC.parse_registry_metadata(sealed))
+        if DC.claim_attempt_row(self.jobs, aid, row, launch=start) and start:
+            # No subprocess is started. Only the fixture launcher records that it crossed the fence.
+            with REPLACEMENT._locked(self.jobs) as lines:
+                DC._atomic_registry_replace(self.jobs, [line + ",launch_started=1"
+                    if DC.row_has_attempt(line.split("\t")[5], aid) else line for line in lines])
+        return subprocess.CompletedProcess(command, 0, "check=ok\nchild_spawned=1\n", "")
+
+    def assert_continued(self, source):
+        code, result = self.correct()
+        self.assertEqual((code, result["state"], result.get("retained")), (0, "running", False),
+                         {key: result.get(key) for key in ("reason", "detail", "replacement_attention")})
+        command, = self.commands
+        self.assertEqual(REPLACEMENT._argv_value(command, "--continuation-text"), self.correction)
+        self.assertEqual((result["turn"], result["continues_attempt_id"]), (1, self.aid))
+        self.assertEqual(len(W._rows(self.jobs)), 2)
+        self.assertEqual(W._rows(self.jobs)[self.aid][1]["failure_class"], source["failure_class"])
+        self.assertEqual(self.report.read_text(), "Partial findings from the original worker\n")
+        return result
+
+    def correct(self, *, run=None):
+        return W.correct_unit_route(self.route, self.path, self.jobs, self.correction, run=run or self.launch)
+
+    def test_a_typed_blocked_turn_continues_in_its_open_cycle(self):
+        self.interrupted(blocked=True)
+        before = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual((before["state"], before["required_action"], self.commands),
+                         ("needs-attention", "compose-again", []))
+        first = self.assert_continued(W._rows(self.jobs)[self.aid][1])
+        _, again = self.correct()
+        self.assertEqual((again["duplicate"], again["retained"], again["unit_attempt_id"]),
+                         (True, False, first["unit_attempt_id"]))
+        self.assertEqual(len(self.commands), 1)
+
+    def test_a_resultless_turn_continues_in_its_open_cycle(self):
+        self.assert_continued(self.interrupted())
+
+    def test_a_fresh_harness_receives_the_brief_correction_and_existing_report_context(self):
+        self.target_harness = "claude"
+        self.correction = "---\nUse the second input."
+        result = self.assert_continued(self.interrupted(blocked=True))
+        self.assertEqual(result["session"], "fresh:harness-changed")
+        plan = UC.session_plan(self.jobs, self.aid, self.target_harness)
+        args = SimpleNamespace(automatic_retry_of=self.aid, continues_attempt_id=self.aid,
+                               turn=1, continuation_text=self.correction)
+        prompt = UC.turn_prompt(args, plan, "", BRIEF, self.jobs)
+        self.assertIn(BRIEF.strip(), prompt)
+        self.assertIn(self.correction, prompt)
+        self.assertIn("If that file already exists, continue from what is there.", prompt)
+        self.assertNotIn("usage limit", prompt)
+
+    def test_an_unproven_outcome_is_preserved_when_the_corrected_turn_starts(self):
+        source = self.interrupted(blocked=True)
+        R.close_route(self.route, self.path, jobs=self.jobs)
+        outcome = self.path.with_suffix(".outcome.json")
+        history = outcome.read_bytes()
+        self.assertFalse(json.loads(history)["terminal_gate_proven"])
+        self.assert_continued(source)
+        retained, = self.path.parent.glob(f"{self.path.stem}.superseded-*.outcome.json")
+        self.assertEqual(retained.read_bytes(), history)
+        self.assertFalse(outcome.exists())
+
+    def test_restart_reuses_the_claim_after_interruption_before_registration(self):
+        self.interrupted(blocked=True)
+        R.close_route(self.route, self.path, jobs=self.jobs)
+        outcome = self.path.with_suffix(".outcome.json")
+        previous = outcome.read_bytes()
+
+        def interrupt(command, **kwargs):
+            self.commands.append(command)
+            raise subprocess.TimeoutExpired(command, 1)
+
+        _, retained = self.correct(run=interrupt)
+        self.assertEqual((retained["reason"], retained["retained"]), ("replacement-launch-timeout", True))
+        self.assertEqual(outcome.read_bytes(), previous)
+        self.assertEqual(len(W._rows(self.jobs)), 1)
+        resume = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual(resume["state"], "running", resume.get("reason"))
+        self.assertEqual(len(self.commands), 2)
+        self.assertEqual(self.commands[0], self.commands[1])
+
+    def test_restart_claims_the_same_open_registration(self):
+        self.interrupted()
+        _, result = self.correct(run=lambda command, **kw: self.launch(command, start=False, **kw))
+        self.assertTrue(result["retained"])
+        resume = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual(resume["state"], "running", resume.get("reason"))
+        self.assertEqual(len(W._rows(self.jobs)), 2)
+        self.assertEqual(self.commands[0], self.commands[1])
+
+    def test_correct_and_start_share_one_successor_in_parallel(self):
+        self.interrupted(blocked=True)
+        entered, release = Event(), Event()
+        concurrent = []
+
+        def delayed_launcher(command, **kwargs):
+            concurrent.append(command)
+            entered.set()
+            self.assertTrue(release.wait(15))
+            return subprocess.CompletedProcess(command, 65, "check=failed\nchild_spawned=0\n", "")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            correction = pool.submit(self.correct, run=delayed_launcher)
+            try:
+                self.assertTrue(entered.wait(15), "correction did not reach the launcher")
+                resume = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+            finally:
+                release.set()
+            code, corrected = correction.result(timeout=15)
+        self.assertEqual((code, resume["state"], corrected["state"]), (0, "running", "running"))
+        self.assertEqual(concurrent, self.commands)
+        self.assertEqual(corrected["unit_attempt_id"], resume["unit_attempt_id"])
+        self.assertEqual(len(W._rows(self.jobs)), 2)
+
+    def test_a_correction_waits_for_quiescence_and_a_late_result(self):
+        self.interrupted()
+        with mock.patch("route_parent_close.owner_continuation_processes", return_value=(
+                DC.ProcessQuiescence("unverifiable", "fixture-unknown"), [])):
+            _, retained = self.correct()
+        self.assertEqual((retained["reason"], retained["retained"]), ("replacement-process-unverifiable", True))
+        self.log.write_text(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text":
+                            f"artifact: {self.report}\nverdict: PASS\nblocker: none"}})
+                            + '\n{"type": "turn.completed"}\n')
+        resume = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual(resume.get("reason"), "replacement-result-settlement-required")
+        self.assertIsNone(REPLACEMENT.source_reservation(self.jobs, self.aid))
+        self.assertEqual(self.commands, [])
+
+    def test_a_marker_for_the_interrupted_attempt_still_owns_settlement(self):
+        self.interrupted()
+        marker = R.completion_dir(self.route["route_id"], jobs=self.jobs) / "unit.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"route_id": self.route["route_id"], "route_hash": self.route["route_hash"],
+                                      "node_id": "unit", "attempt_id": self.aid, "verdict": "PASS"}))
+        _, result = self.correct()
+        self.assertEqual(result.get("reason"), "replacement-result-settlement-required")
+        self.assertEqual(self.commands, [])
 
 
 class UnitCapacityStartTest(UnitLegBase):

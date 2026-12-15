@@ -188,8 +188,8 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
     if meta.get('capability') == 'unit':
         # A recorded unit can resume a launched turn at a usage limit, or after its provider refused
         # the content (`runtime`: the selector leaves the refused pair out, a second refusal stops).
-        # Its other ends keep their ordinary unit result, including a finished review with blocking findings.
-        from unit_continue import recorded_leg
+        # A parent's kept correction can also finish an interrupted turn in its open cycle.
+        from unit_continue import interrupted_end, recorded_leg
         if (status == 'done' and meta.get('launch_started') == '1' and recorded_leg(meta)
                 and not verdict_pass(meta) and not readable_result(meta)):
             if (meta.get('note') == 'dead-capacity' or meta.get('failure_class') == 'capacity'
@@ -197,6 +197,8 @@ def _replacement_kind(status, meta, *, jobs=None, lines=None):
                 return 'capacity'
             if DR.refused_candidate(meta):
                 return 'runtime'
+        if jobs is not None and interrupted_end(status, meta) and DR.pending_unit_correction(jobs, meta, lines=lines):
+            return DR.UNIT_CORRECTED
         return None
     if meta.get('worker_type') == 'owner' and DR.never_started(status, meta):
         # The launch fence is the execution boundary. A reservation may carry a
@@ -731,7 +733,7 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         if not facts.get("resume_capacity") and not _replacement_in_flight(jobs, facts["registry_rows"], metadata):
             if kind == "capacity":
                 return ContinuationDecision(False, "capacity", "replacement-capacity-wait", "arm-capacity-resume")
-            if kind in {"runtime", "unlaunched", "corrected", "observed", "stopped"} and not (
+            if kind in {"runtime", "unlaunched", "corrected", "unit-corrected", "observed", "stopped"} and not (
                     kind == "runtime" and facts.get("bound_carrier")):
                 # An explicit `start` (resume_capacity) or the parent's bound carrier
                 # launches a runtime end; a supervisor tick waits for one of them. A stop
@@ -746,6 +748,11 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         absent = terminal.get("state") == "absent" or (terminal.get("state") == "invalid" and
             terminal.get("failure_class") in ends
             and kind in {"capacity", "frame-capacity", "runtime", "stopped"})
+        if kind == "unit-corrected":
+            # A late verdict still owns settlement. The committed BLOCKED can be answered.
+            absent = absent or (terminal.get("state") == "valid" and terminal.get("verdict") == "BLOCKED"
+                                and readable_result(metadata) == "BLOCKED") or (
+                terminal.get("state") == "invalid" and terminal.get("reason") == "missing-final-agent-message")
         return ContinuationDecision(absent, "continue" if absent else "protected",
             "" if absent else "replacement-result-settlement-required", "start" if absent else "settle")
     if action == "owner-start":
@@ -857,7 +864,7 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         kind = facts["death_kind"]
         if facts.get("fields") and kind not in {"parked", "unlaunched", "corrected", "observed"}:
             from dispatch_replacement import terminal_observation
-            choice = decide_continuation(action="replacement-result", facts={"kind": kind,
+            choice = decide_continuation(action="replacement-result", metadata=metadata, facts={"kind": kind,
                 "terminal": terminal_observation(facts["fields"], metadata)})
             if not choice.allowed:
                 return choice

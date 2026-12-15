@@ -4,10 +4,9 @@ A unit route (`compose --start --unit <unit> …`) runs one registered leg. Afte
 closes, `capability-route.py correct --route <id> --message-file <text>` asks for another turn: a new
 attempt of the same route and node that wakes the previous turn's harness session when it can and starts
 a fresh one (with the original brief and the previous result) when it cannot. The turn begins its own
-artifact cycle, a child of the previous turn's (`artifact_producer.begin(fresh_cycle=…)`): each turn has its
-own report folder and terminal evidence. This module holds the meaning those callers share: the kept text, the chain of turns, the one
-question "may the next turn start now", the session decision, the one-file session transplant and the
-turn's prompt. It owns no process, no poller and no new state beyond the text store.
+artifact cycle, a child of the previous turn's (`artifact_producer.begin(fresh_cycle=…)`). A correction
+after an interrupted attempt can finish its existing turn and report through replacement. This module
+holds the kept text, turn chain, session decision, session transplant and prompt.
 """
 from __future__ import annotations
 
@@ -141,18 +140,39 @@ def recorded_leg(meta) -> bool:
                 and meta.get("artifact_root") and not is_scratch_root(meta["artifact_root"]))
 
 
-def capacity_turn_options(source, argv) -> dict:
-    """A replacement finishes the same logical turn, carrying its original request text."""
+def request_bound(route, cycle=None) -> bool:
+    return (route.get("route_plan") is not None or "parent_cycle_id" in route
+            or bool((cycle or {}).get("request_binding")))
+
+
+def interrupted_end(status, meta) -> bool:
+    """A launched recorded attempt a parent's correction could continue after settlement."""
+    from dispatch_attempt_policy import (committed_outcome, deferred_completion, finished_verdict,
+                                         readable_result, terminal_conflict_pending, verdict_pass)
+    return (status == "done" and meta.get("launch_started") == "1" and recorded_leg(meta)
+            and all(meta.get(key) for key in ("route_id", "route_hash", "route_file"))
+            and meta.get("failure_class") not in {"cancelled", "fail"}
+            and meta.get("parent_close_requested") != "1" and not verdict_pass(meta)
+            and deferred_completion(meta) != "pending" and not terminal_conflict_pending(meta)
+            and (readable_result(meta) == "BLOCKED" and meta.get("note") == "dead-worker-blocked"
+                 or not finished_verdict(status, meta) and committed_outcome(status, meta) != "succeeded"))
+
+
+def interrupted_turn_options(source, argv, *, correction=None) -> dict:
+    """A replacement keeps the logical turn and uses its request or the parent's correction."""
     from dispatch_attempt_policy import content_refusal
     text = ("Do the requested work. Preserve any earlier completed findings."
             if content_refusal(source.get("provider_failure_kind")) else
             "Continue the unfinished work after the usage limit. Preserve any earlier completed findings.")
-    for index, token in enumerate(argv[:-1]):
-        if token == "--continuation-text":
+    for index, token in enumerate(argv):
+        if token.startswith("--continuation-text="):
+            text = token.split("=", 1)[1]
+            break
+        if token == "--continuation-text" and index + 1 < len(argv):
             text = argv[index + 1]       # The interrupted turn's own request, even across another capacity stop.
             break
     return {"--continues-attempt-id": source["attempt_id"], "--turn": str(turn_of(source)),
-            "--continuation-text": text}
+            "--continuation-text": text if correction is None else correction}
 
 
 def continued_by_later_turn(jobs, meta, *, launched=False) -> bool:
@@ -175,10 +195,16 @@ def continued_by_later_turn(jobs, meta, *, launched=False) -> bool:
                for record in registry_view(Path(jobs)).route_alias_candidates(route_id))
 
 
-def superseded_count(path) -> int:
-    """How many closure records of this route were set aside (each reopening sets one aside)."""
+def superseded_count(path, *, unit=False) -> int:
+    """How many finished turns set their closure aside."""
     route_file = Path(path)
-    return len(list(route_file.parent.glob(f"{route_file.stem}.superseded-*.outcome.json")))
+    paths = route_file.parent.glob(f"{route_file.stem}.superseded-*.outcome.json")
+    count = 0
+    for path in paths:
+        with contextlib.suppress(FileNotFoundError):  # a refused launch can restore the closure
+            if not unit or json.loads(path.read_text()).get("terminal_gate_proven") is not False:
+                count += 1
+    return count
 
 
 class Turn(NamedTuple):
@@ -189,30 +215,56 @@ class Turn(NamedTuple):
     request_id: str
 
 
+def request_attempts(jobs, route_id, node, rows, requests) -> dict:
+    """Use an ordinary turn's deterministic id or the launched replacement's pinned request."""
+    from dispatch_replacement import unit_correction_attempts
+    replacements = unit_correction_attempts(jobs, chain(rows, route_id, node)) if node != OWNER else {}
+    started = {}
+    for item in requests:
+        aid = replacements.get((item["id"], item["digest"])) or attempt_id_for(route_id, node, item["id"])
+        if aid in rows:
+            started[item["id"]] = aid
+    return started
+
+
+def pending_requests(jobs, route_id, node, rows, *, requests=None) -> list:
+    if requests is None:
+        requests = entries(jobs, route_id)
+    if not requests:
+        return []
+    started = request_attempts(jobs, route_id, node, rows, requests)
+    return [item for item in requests if item["id"] not in started and _digest(item["text"]) == item["digest"]]
+
+
 def next_turn(jobs, route, node, rows) -> Optional[Turn]:
     """The oldest kept request no turn has started yet, as the turn it would start (None when none)."""
     turns = chain(rows, route["route_id"], node)
     if not turns:
         return None
-    for entry in entries(jobs, route["route_id"]):
-        aid = attempt_id_for(route["route_id"], node, entry["id"])
-        if aid not in rows:
-            return Turn(aid, turns[-1][0], last_turn(turns) + 1, entry["text"], entry["id"])
-    return None
+    entry = next(iter(pending_requests(jobs, route["route_id"], node, rows)), None)
+    if entry is None:
+        return None
+    aid = attempt_id_for(route["route_id"], node, entry["id"])
+    return Turn(aid, turns[-1][0], last_turn(turns) + 1, entry["text"], entry["id"])
+
+
+def route_rows(jobs, route_id) -> dict:
+    from dispatch_registry_cache import registry_view
+    rows = {}
+    for record in registry_view(Path(jobs)).route_alias_candidates(route_id):
+        meta = record.completion_metadata()
+        if meta.get("route_id") == route_id and meta.get("attempt_id"):
+            rows[meta["attempt_id"]] = (record.status, meta)
+    return rows
 
 
 def waiting_request(jobs, meta) -> bool:
     """Whether a request kept for this unit leg's route has no turn yet (the end notice then names `start`)."""
-    from dispatch_completion_join import exact_attempt_row
     route_id, node = meta.get("route_id"), meta.get("route_node")
     if not route_id or not node:
         return False
-    for entry in entries(jobs, route_id):
-        try:
-            exact_attempt_row(Path(jobs), attempt_id_for(route_id, node, entry["id"]))
-        except Exception:  # noqa: BLE001 -- no row for it: it still waits
-            return True
-    return False
+    requests = entries(jobs, route_id)
+    return bool(requests and pending_requests(jobs, route_id, node, route_rows(jobs, route_id), requests=requests))
 
 
 def notice_lines(jobs, meta, agent_home=None) -> tuple:
@@ -262,6 +314,8 @@ def ready_to_continue(jobs, route, path, node, rows) -> Optional[Turn]:
     if closed:
         if closed.get("autoclose") or closed.get("finish_pending"):
             return None
+        if node != OWNER and closed.get("terminal_gate_proven") is False:
+            return None   # a corrected interruption still belongs to this turn
         if node == OWNER and closed.get("terminal_gate_proven") is not True:
             return None
         from dispatch_terminal_commit import owner_completion_state
@@ -270,13 +324,23 @@ def ready_to_continue(jobs, route, path, node, rows) -> Optional[Turn]:
         if owner_completion_state(jobs, last_status, last_meta).state not in settled:
             return None
         return turn
-    return turn if superseded_count(path) >= last_turn(turns) else None
+    return turn if superseded_count(path, unit=node != OWNER) >= last_turn(turns) else None
 
 
-def reopen(path) -> Optional[Path]:
+def reopen(path, *, expected=None) -> Optional[Path]:
     """Set the closure record aside so the route can start its next turn (never deletes it); the set-aside path."""
-    from capability_route_close import retire_stale_closure
-    return retire_stale_closure(Path(path))
+    from capability_route_close import _exclusive_lock, outcome_path, retire_stale_closure
+    path = Path(path)
+    if expected is None:
+        return retire_stale_closure(path)
+    # Share the lock used to promote an unproven outcome to a proven terminal result.
+    with _exclusive_lock(path.with_name(f".{path.stem}.outcome.lock")):
+        try:
+            if json.loads(outcome_path(path).read_text()) == expected:
+                return retire_stale_closure(path)
+        except FileNotFoundError:
+            pass
+    return None
 
 
 def restore_closure(path, set_aside) -> bool:
@@ -478,14 +542,30 @@ def previous_result(jobs, prev_attempt_id, *, after_capacity=False) -> str:
     return ""
 
 
-def _refused_turn(jobs, prev_attempt_id) -> bool:
-    """Whether the interrupted turn ended on its provider's content refusal rather than a usage limit."""
+def _interruption_context(jobs, prev_attempt_id, number, *, fresh):
+    """Use the observed stop and, for a fresh later turn, its original request."""
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
     from dispatch_attempt_policy import content_refusal
-    from dispatch_completion_join import exact_attempt_row
+    from dispatch_replacement import death_kind
+    original = ""
+    opening = "The earlier attempt ended before completing the turn."
     try:
-        return content_refusal(exact_attempt_row(Path(jobs), prev_attempt_id).metadata.get("provider_failure_kind"))
-    except Exception:  # noqa: BLE001 -- an unreadable row keeps the usage-limit wording
-        return False
+        row = exact_attempt_row(Path(jobs), prev_attempt_id)
+        meta = row.metadata
+        if content_refusal(meta.get("provider_failure_kind")):
+            opening = "The earlier attempt ended without a result."
+        elif death_kind(row.raw.split("\t"), meta, jobs=jobs) == "capacity":
+            opening = "The worker stopped at a usage limit."
+        if fresh and number > 1:
+            route_id, node = meta["route_id"], meta["route_node"]
+            attempts = {aid for aid, (_, row_meta) in route_rows(jobs, route_id).items()
+                        if row_meta.get("route_node") == node and row_meta.get("route_hash") == meta["route_hash"]
+                        and turn_of(row_meta) == number}
+            original = next((item["text"] for item in entries(jobs, route_id)
+                             if attempt_id_for(route_id, node, item["id"]) in attempts), "")
+    except (OSError, ValueError, KeyError, JoinContractError):
+        pass  # A fresh session still has the brief, current request and report path.
+    return opening, original
 
 
 def _resume_memory_metadata(args, jobs, predecessor, metadata_block):
@@ -502,22 +582,23 @@ def _resume_memory_metadata(args, jobs, predecessor, metadata_block):
 
 def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
     """What the continued turn is told. A woken session already holds the brief and the kernel's rules:
-    it gets this turn's dispatch facts and text. A capacity retry finishes the existing report.
+    it gets this turn's dispatch facts and text. A replacement finishes the existing report.
     A fresh session gets the original brief and the previous result with the text."""
     number = int(getattr(args, "turn", 0) or 2)
     text = getattr(args, "continuation_text", "") or ""
-    after_capacity = bool(getattr(args, "automatic_retry_of", None))
+    interrupted = bool(getattr(args, "automatic_retry_of", None))
     resumed = plan is not None and plan.kind == "resumed"
     if resumed:
         metadata_block = _resume_memory_metadata(args, jobs, args.continues_attempt_id, metadata_block)
-    previous = previous_result(jobs, args.continues_attempt_id, after_capacity=after_capacity)
+    previous = previous_result(jobs, args.continues_attempt_id, after_capacity=interrupted)
     carried = f"Previous turn's result (turn {number - 1}):\n{previous}\n\n" if previous else ""
-    if after_capacity:
-        opening = ("The earlier attempt ended without a result. Resume the interrupted turn"
-                   if _refused_turn(jobs, args.continues_attempt_id) else
-                   "The worker stopped at a usage limit. Resume the interrupted turn")
+    if interrupted:
+        stop, original = _interruption_context(jobs, args.continues_attempt_id, number, fresh=not resumed)
+        opening = f"{stop} Resume the interrupted turn"
         report = ("Finish the interrupted turn's report under artifact_output_dir. "
                   "If that file already exists, continue from what is there. Keep earlier findings.")
+        if original and original != text:
+            carried += f"Original request for this turn:\n{original.rstrip()}\n\n"
         request = f"{carried}Request for the interrupted turn:\n{text.rstrip()}\n"
         if resumed:
             return (f"{opening} in this session within the same scope. {report} End as before.\n\n"
