@@ -211,7 +211,14 @@ def _matches_journal_write(mem, con, op: dict, chain=()) -> bool:
         return False
     if "write_op" in op:
         state = mem._record_state(con, rid)
-        return state is not None and op.get("applied_sha", {}).get(rid) == _undo_state_sha(state)
+        if state is None or op.get("applied_sha", {}).get(rid) != _undo_state_sha(state):
+            return False
+        if str(op.get("source") or "").startswith("pref:"):
+            return True  # the head chain above already traced this batch's writes
+        # A later writer can recreate the same state in place; only this
+        # batch's own operation still heading the record proves the undo.
+        head = _expected_head(chain, op, rid)
+        return head is None or _heads(con, rid) == [head]
     if "written" in op:
         written = op["written"]
         if not written:
@@ -562,13 +569,7 @@ class Batch:
     def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str):
         mem = self.mem
         body = action["body"]
-        # The planned state this insert stores, held before the write so an
-        # interrupted batch can still prove what it wrote (written=None would
-        # make undo refuse an otherwise proven write).
-        op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label,
-                                 planned=_rule({"body": mem.sanitize(body)[0], "tags": [], "links": [],
-                                                "status": "active", "strength": 1,
-                                                "delivery_state": "ordinary"}))
+        op = None
         blocked = {}
 
         def guard(con):
@@ -584,28 +585,25 @@ class Batch:
             return False
 
         def journal_write(con, operation_id):
-            # Capture the actual address while no other writer can replace this
-            # operation, so a crash before Journal.done still reverts only the
-            # record this batch really added.
+            # Like _reinforce, the intent is first recorded here, inside the
+            # committing transaction: a crash before the write leaves no op
+            # to adopt, and a skip records no add at all.
             rid = mem.find_by_source(tier, "project", rtype, source, self.pkey, con)
             if not rid:
                 raise ApplyError("tidy add address missing during write")
-            op.update(id=rid, after=_digest(con, rid), write_op=operation_id,
-                      applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
-            self.journal.flush()
+            nonlocal op
+            op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label,
+                                     id=rid, after=_digest(con, rid), write_op=operation_id,
+                                     applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
 
         rid = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
                                journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
                                journal_cwd=self.cwd, guard=guard, before_commit=journal_write,
+                               dedup_body=False,
                                headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
         if not rid:
-            self.journal.drop(op)
             return None, blocked.get("reason", "quality")
-        con = mem.get_con()
-        try:
-            self.journal.done(op, id=rid, after=_digest(con, rid))
-        finally:
-            con.close()
+        self.journal.done(op)
         return (rid, op), ""
 
     def apply_actions(self, actions: list, budget: int, block_reason: Optional[str]) -> None:
@@ -947,8 +945,8 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
     if "write_op" in op:
         try:
             committed = con.execute("SELECT 1 FROM sync_objects WHERE op_id=?", (op["write_op"],)).fetchone()
-            if committed and op["op"] in ("add", "update"):
-                op["written"] = op.get("planned")
+            if committed and op["op"] in ("add", "update") and op.get("planned") is not None:
+                op["written"] = op["planned"]
             return committed is not None
         except sqlite3.Error:
             op["unsettled"] = "unknown"
