@@ -647,7 +647,10 @@ class Session:
     tidy_stage: str = ""
 
     def to_dict(self):
-        return _public_value(self)
+        payload = _public_value(self)
+        if not self.tidy_stage:
+            payload.pop("tidy_stage", None)
+        return payload
 
 
 @dataclass

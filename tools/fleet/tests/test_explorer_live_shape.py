@@ -234,7 +234,7 @@ def conform(live, samples, path, problems):
                 if not isinstance(live[key], bool):
                     problems.append(f"{path}.{key}: expected boolean mark")
                 continue
-            if path == "sessions[]" and key in ("sid", "cwd", "shell_upgrade_reason"):
+            if path == "sessions[]" and key in ("sid", "cwd", "shell_upgrade_reason", "tidy_stage"):
                 if live[key] is not None and not isinstance(live[key], str):
                     problems.append(f"{path}.{key}: expected optional string")
                 continue
@@ -380,6 +380,19 @@ class SectionShapes(unittest.TestCase):
         self.assertEqual(set(next(iter(fields))),
                          set(self.fixture["sessions"][0])
                          | {"sid", "cwd", "old_shell", "shell_upgrade_reason", "number_mismatch"})
+
+    def test_tidy_stage_is_only_exposed_while_present_and_keeps_the_summary(self):
+        snapshot, _ = ef.demo_snapshot()
+        source = next(s for s in snapshot.sessions if s.session_id == "demo-claude-1")
+        source.summary = "existing activity"
+        for stage in ("", "Card saved", ""):
+            source.tidy_stage = stage
+            rows = build_view_model(snapshot).to_mapping()["sessions"]
+            row = next(s for s in rows if s["sid"] == source.session_id)
+            self.assertEqual(row["now"], source.summary)
+            for record in (row, source.to_dict()):
+                self.assertEqual(record.get("tidy_stage"), stage or None)
+                self.assertEqual("tidy_stage" in record, bool(stage))
 
     def test_compute_rows_are_positional_like_the_fixture(self):
         for host in self.live["compute"]:

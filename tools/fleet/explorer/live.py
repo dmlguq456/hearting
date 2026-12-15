@@ -482,7 +482,6 @@ def _session_records(snapshot, now, resolver):
             "title": _text(_get(session, "title", "name")),
             "context": context, "window": window,
             "now": _text(_get(session, "summary", "now")),
-            "tidy_stage": _text(_get(session, "tidy_stage")),
             "last_input": _last_input(_get(session, "_prompt_display"), now),
             "received_inputs": [],
             "ask": _ask_kind(session) if state == "blocked" else None,
@@ -496,6 +495,9 @@ def _session_records(snapshot, now, resolver):
             "tokens": _context_tokens(session),
             "rest_since": _num(_get(session, "mtime")) if state == "idle" else None,
         }
+        stage = _text(_get(session, "tidy_stage"))
+        if stage and state not in ("dead", "stale"):
+            record["tidy_stage"] = stage
         if (_get(session, "_resume_attention") == "stopped"
                 and state not in ("working", "dead", "stale") and not record["ask"]):
             record["restart"] = "stopped"
