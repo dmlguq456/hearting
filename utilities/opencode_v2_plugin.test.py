@@ -1170,6 +1170,91 @@ print(json.dumps([row]))
                     else:
                         self.assertEqual(row["state"], "unverified")
 
+    def test_v2_peer_delivery_holds_new_send_while_permission_pending(self):
+        # Native OpenCode 2 returns an array directly from permission.list.
+        # Exercise both orders of a held message and an already persisted receipt.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for the native plugin harness")
+        script = r'''
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+const source = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
+const extract = (begin, end) => {
+  const a = source.indexOf(begin), b = source.indexOf(end, a)
+  assert.ok(a >= 0 && b > a)
+  return source.slice(a, b)
+}
+const code = extract('function pendingPeerSdkData(', 'function pendingPeerSdkNoContent(') +
+  extract('async function pendingPeerDeliveryV2(', '// What the prompt hook may know') +
+  '\npendingPeerDeliveryV2'
+const ok = data => ({data, response: {ok: true, status: 200}})
+async function run(mode, held) {
+  const events = [], queried = [], states = new Map()
+  let aborted = false
+  const row = {ref: 'new', state: 'pending', text: 'new'}
+  const old = {ref: 'old', state: 'queued', text: 'old', actual_message_id: 'seen'}
+  const history = [{info: {id: 'seen', sessionID: 'A', role: 'user'}, text: old.text}]
+  const rows = mode === 'receipt-only' ? [old] : [row, old, {...row, ref: 'second', text: 'another message'}]
+  const session = {
+    get: async () => ok({id: 'A'}), wait: async () => {}, messages: async () => ok(history),
+    promptAsync: async ({path, body}) => {
+      events.push('prompt:' + path.id)
+      history.push({info: {id: 'sent', sessionID: path.id, role: 'user'}, text: body.parts[0].text})
+      return {response: {ok: true}}
+    },
+  }
+  const ctx = {client: {session}}
+  if (mode !== 'unsupported') ctx.permission = {async list({sessionID}, {signal}) {
+    queried.push(sessionID)
+    if (mode === 'error') throw Error('unavailable')
+    if (mode === 'timeout') return new Promise(() => {
+      signal.addEventListener('abort', () => { aborted = true }, {once: true})
+    })
+    if (mode === 'malformed') return {}
+    if (mode === 'pending') return [{id: 'request', sessionID}]
+    if (mode === 'busy') states.set('A', 'busy')
+    if (mode === 'other') states.set('B', 'blocked')
+    return []
+  }}
+  const send = vm.runInNewContext(code, {
+    setTimeout, clearTimeout, AbortController, pendingPeerStatus: states, pendingPeerBusy: new Set(),
+    pendingPeerTrace: () => {}, carrierOrigin: () => '/fixture', pendingPeerIsNativeRoot: () => true,
+    pendingPeerRoot: () => true, pendingPeerCommandAsync: async () => rows,
+    pendingPeerProcessIdentity: () => ({pid: 1, start: '1'}),
+    promptText: m => m.text, peerSendText: r => r.text,
+    pendingPeerCommand: (_, [op, ref]) => {
+      events.push(op + ':' + ref)
+      return {...row, state: op === '--reserve' ? 'pending' : 'unverified', rpc_claim: {token: 't'}}
+    },
+    pendingPeerTransitionAsync: async (_, [op, ref]) => { events.push(op + ':' + ref); return true },
+  })
+  const sent = ['--reserve:new', '--begin-write:new', 'prompt:A', '--queued:new']
+  await send(ctx, 'A')
+  if (mode === 'timeout') assert.ok(aborted)
+  const skip = mode === 'unsupported' || mode === 'receipt-only'
+  assert.deepEqual(queried, skip ? [] : ['A'], mode)
+  assert.deepEqual(events, held || mode === 'receipt-only'
+    ? ['--received:old'] : [...sent, '--received:old'], mode)
+  if (held) {
+    mode = 'clear'
+    states.set('A', 'idle')
+    rows.splice(0, rows.length, row)
+    events.length = 0
+    await send(ctx, 'A')
+    assert.deepEqual(queried, ['A', 'A'])
+    assert.deepEqual(events, sent)
+  }
+}
+for (const mode of ['clear', 'unsupported', 'other', 'receipt-only']) await run(mode, false)
+for (const mode of ['pending', 'error', 'malformed', 'busy', 'timeout']) await run(mode, true)
+'''
+        env = dict(BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+        result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_v2_peer_delivery_holds_new_send_after_status_change(self):
         # Drive the actual delivery loop at its await boundaries. Keep an existing
         # receipt in the same batch so a held send cannot hide it in either order.
