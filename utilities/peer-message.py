@@ -3169,6 +3169,29 @@ def _request_withdrawn(row):
         return False
 
 
+def _formal_request_unreadable(row):
+    """True only for a sealed formal request/followup row whose request
+    record cannot be read back right now (missing, corrupt, or invalid).
+
+    The caller holds such a row for a later pass; nothing is cancelled and
+    the delivery duty keeps the original, so a restored record resumes the
+    ordinary flow. Rows without a request seal (ordinary texts and
+    refs-only lineage rows) are never unreadable by this check, and neither
+    are rows past pending (in-flight receipt recovery is untouched). A
+    readable record is never unreadable here, whatever its state: a
+    confirmed cancellation keeps flowing through _request_withdrawn."""
+    if not isinstance(row, dict) or row.get("state") != "pending":
+        return False
+    seal = row.get("request")
+    if not isinstance(seal, dict) or not isinstance(seal.get("id"), str) or not seal.get("id"):
+        return False
+    try:
+        import peer_request
+        return peer_request.load(seal["id"]) is None
+    except Exception:
+        return True
+
+
 def _registered_delivery_settled(row, *, read_context=None):
     try:
         from peer_obligations import registered_delivery_settled
@@ -3215,6 +3238,12 @@ def pending_messages(recipient, *, deadline=None):
                     except (OSError, ValueError):
                         continue
                     if terminal:
+                        continue
+                    # A sealed formal request whose record cannot be read
+                    # back now is held out of the list (it consumes no
+                    # delivery-window slot); a readable record, cancelled
+                    # or not, stays listed and reserve decides.
+                    if _formal_request_unreadable(row):
                         continue
                 rows.append(row)
     return rows
@@ -3760,6 +3789,8 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
                     return None
             except (OSError, ValueError):
                 return None
+            if _formal_request_unreadable(row):
+                return None
         claim = {"token": secrets.token_hex(16), "pid": claimant.get("pid"),
                  "start": claimant.get("start"), "receipt": receipt,
                  "recipient": _rpc_claim_recipient(recipient)}
@@ -3811,6 +3842,10 @@ def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None):
             try:
                 opencode_terminal = ObligationStore().message_delivery_terminal_strict(current)
             except (OSError, ValueError):
+                opencode_terminal = True
+            # Same hold for a sealed formal request whose record went
+            # unreadable after the reservation: refuse under this lock.
+            if _formal_request_unreadable(current):
                 opencode_terminal = True
         if (not current or (current.get("state") != "pending" and not recover_hook_context)
                 or current.get("rpc_claim") != claim
