@@ -3689,8 +3689,11 @@ def recovery_instructions(args):
     pending = ', '.join(str(node) for node in current_reuse.get('pending', [])) or '(none)'
     source_fields, source = _rows(lines)[prior]
     kind = death_kind(source_fields, source, jobs=jobs, lines=lines)
-    if (record.get('proof') or {}).get('death_kind') == OBSERVED:
-        kind = OBSERVED   # the claim names how this owner was created; the source may have moved on since
+    # A reply can arrive after an observed claim was saved and before this prompt is rendered.
+    observed_claim = (record.get('proof') or {}).get('death_kind') == OBSERVED
+    late_correction = observed_claim and kind == CORRECTED
+    if observed_claim and not late_correction:
+        kind = OBSERVED
     fix = kind == CORRECTED and (record.get('proof') or {}).get('source_result') == 'FAIL'
     if fix:
         opening = (f'The previous owner {prior} ended FAIL and a person approved a fix for it; this continues '
@@ -3826,7 +3829,7 @@ def recovery_instructions(args):
         proof = carried_proof if claim is carried and pinned_continuation else (claim or {}).get('proof') or {}
         if proof.get('parked_gate'):
             text += _gate_context(jobs, claim)
-        if proof.get('death_kind') == CORRECTED:
+        if proof.get('death_kind') == CORRECTED or (claim is record and late_correction):
             if claim is carried:
                 ended = ('ended with a handoff-format error and received an answer'
                          if proof.get('source_result') == 'CONTRACT' else
