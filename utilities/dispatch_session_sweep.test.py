@@ -2992,6 +2992,156 @@ try {
         # location instances cannot arm (and double-send) the same resting session.
         self.v2_service_rearm_case("other-directory")
 
+    def _cancel_peer_duty_for_exit(self, ref, sid, *, direct=False):
+        # Close the exact message duty the way the steward runner does when the
+        # recipient session has ended: the pending row itself stays pending.
+        # direct=True bypasses cancel_message_obligation's live-claim guard via the
+        # store mediation it wraps, synthesizing a duty closed while a claim is held.
+        import peer_steward_native as native
+        from fleet.collectors import steward
+
+        message = PM._read_pending(ref)
+        store = peer_obligations.ObligationStore()
+        identity = {"server": "default", "pane": "", "harness": "opencode", "session_id": sid}
+        duty = store.create("message-" + ref, "message", identity,
+            {"ref": ref, "body_digest": message["body_sha256"],
+             "from": message["from"], "to": message["to"]})
+        evidence = {"kind": "recipient-session-ended", "server": "default",
+                    "harness": "opencode", "session_id": sid, "lifetime": "ended",
+                    "recipient_binding": PM.pending_delivery_binding(message, include_acked=True)}
+        with mock.patch.object(native, "native_lifetime", return_value="ended"), \
+             mock.patch.object(steward, "session_liveness", return_value="ended"):
+            if direct:
+                closed = store.cancel_message_delivery(
+                    duty["id"], expected_revision=duty["revision"], ref=ref,
+                    body_digest=message["body_sha256"], identity=identity,
+                    message=message, evidence=evidence)
+                self.assertIsNotNone(closed)
+                self.assertEqual(closed.get("state"), "cancelled")
+            else:
+                self.assertEqual(PM.cancel_message_obligation(
+                    ref, duty_id=duty["id"], expected_revision=duty["revision"],
+                    identity=identity, message=message, evidence=evidence), "cancelled")
+        self.assertTrue(store.message_delivery_terminal(PM._read_pending(ref)))
+        return duty
+
+    def test_terminal_pending_rows_never_reserve_or_begin_write(self):
+        # A row whose message duty already ended (recipient exit) must never open a
+        # new send: reserve refuses, the listing skips it - trailer or no-trailer -
+        # while a live row to the same session still reserves and begins.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        for kwargs in ({}, {"with_trailer": False}):
+            _text, ref = PM.prepare_peer_message("terminal body", sender, recipient,
+                                                 defer=True, **kwargs)
+            self._cancel_peer_duty_for_exit(ref, self.SID)
+            self.assertIsNone(
+                PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight"), kwargs)
+            self.assertNotIn(ref, [row["ref"] for row in PM.pending_messages(recipient)], kwargs)
+        _text, live_ref = PM.prepare_peer_message("live body", sender, recipient, defer=True)
+        reserved = PM.reserve_pending_herdr(live_ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        begun = PM.begin_pending_write(reserved, recipient=recipient,
+                                       receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(begun)
+        self.assertEqual(begun["state"], "unverified")
+
+    def test_cancel_after_reserve_blocks_begin_write(self):
+        # The duty closes between reserve and begin-write: the write must refuse.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        _text, ref = PM.prepare_peer_message("race body", sender, recipient, defer=True)
+        reserved = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        self._cancel_peer_duty_for_exit(ref, self.SID, direct=True)
+        self.assertIsNone(PM.begin_pending_write(
+            reserved, recipient=recipient, receipt="opencode-prompt-inflight"))
+
+    def test_terminal_rows_do_not_consume_the_top_five_window(self):
+        # Six closed pending rows ahead of a live one: the delivery window (first
+        # five listed) must still reach the live row.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        for number in range(6):
+            _text, ref = PM.prepare_peer_message(f"closed {number}", sender, recipient, defer=True)
+            self._cancel_peer_duty_for_exit(ref, self.SID)
+        _text, live_ref = PM.prepare_peer_message("live last", sender, recipient, defer=True)
+        listed = [row["ref"] for row in PM.pending_messages(recipient)]
+        self.assertEqual(listed[:5], [live_ref])
+
+    def test_unreadable_duty_holds_opencode_delivery_until_it_reads_again(self):
+        # Duty read failures (EIO, malformed record, invalid record) hold the row:
+        # not listed, not reserved. A missing duty is not an error - once reads
+        # work again the live row reserves and begins, and the cancelled row
+        # stays blocked.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        _text, closed_ref = PM.prepare_peer_message("closed body", sender, recipient, defer=True)
+        self._cancel_peer_duty_for_exit(closed_ref, self.SID)
+        _text, live_ref = PM.prepare_peer_message("live body", sender, recipient, defer=True)
+        failures = [OSError("EIO"), ValueError("bad record"),
+                    peer_obligations.ObligationError("peer-obligation-record-invalid")]
+        for failure in failures:
+            with mock.patch.object(peer_obligations.ObligationStore, "get", side_effect=failure):
+                self.assertEqual(PM.pending_messages(recipient), [], failure)
+                self.assertIsNone(PM.reserve_pending_herdr(
+                    closed_ref, recipient, receipt="opencode-prompt-inflight"), failure)
+                self.assertIsNone(PM.reserve_pending_herdr(
+                    live_ref, recipient, receipt="opencode-prompt-inflight"), failure)
+        reserved = PM.reserve_pending_herdr(live_ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        begun = PM.begin_pending_write(reserved, recipient=recipient,
+                                       receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(begun)
+        self.assertIsNone(PM.reserve_pending_herdr(
+            closed_ref, recipient, receipt="opencode-prompt-inflight"))
+        self.assertEqual([row["ref"] for row in PM.pending_messages(recipient)], [live_ref])
+
+    def test_unreadable_duty_holds_begin_write_until_it_reads_again(self):
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        _text, ref = PM.prepare_peer_message("live body", sender, recipient, defer=True)
+        reserved = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        with mock.patch.object(peer_obligations.ObligationStore, "get",
+                               side_effect=OSError("EIO")):
+            self.assertIsNone(PM.begin_pending_write(
+                reserved, recipient=recipient, receipt="opencode-prompt-inflight"))
+        begun = PM.begin_pending_write(reserved, recipient=recipient,
+                                       receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(begun)
+
+    def test_first_input_claim_keeps_existing_begin_write_policy(self):
+        # First-input claims are outside the new terminal gate: with the duty
+        # closed after reservation, begin-write follows the pre-existing policy.
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        _text, ref = PM.prepare_peer_message("first input body", sender, recipient, defer=True)
+        reserved = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        claimed = dict(reserved)
+        claimed["rpc_claim"] = dict(reserved["rpc_claim"], first_input=True)
+        PM._save_pending(dict(PM._read_pending(ref), rpc_claim=claimed["rpc_claim"]))
+        self._cancel_peer_duty_for_exit(ref, self.SID, direct=True)
+        begun = PM.begin_pending_write(claimed, recipient=recipient,
+                                       receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(begun)
+
+    def test_v2_service_rearm_never_prompts_a_session_whose_duty_ended(self):
+        self.v2_service_rearm_case("peer-terminal")
+
     def v2_service_rearm_case(self, scenario):
         owed = {"ses-oc-parent": "delivery-" + "a" * 32}
         peer_rows = {}
@@ -3011,6 +3161,21 @@ try {
                                                      {"harness": "opencode", "session_id": sid, "name": None},
                                                      defer=True)
                 peer_rows[sid] = ref
+            owed = {}
+        if scenario == "peer-terminal":
+            # A (parent) is live; B (ses-oc-term, same directory) ended and its
+            # message duty was cancelled through the production path, yet its
+            # original row is still pending. A must deliver; B must never prompt.
+            sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                      "name": "sender"}
+            self.root.mkdir(parents=True, exist_ok=True)
+            for sid in (self.SID, "ses-oc-term"):
+                _text, ref = PM.prepare_peer_message("peer body for " + sid, sender,
+                                                     {"harness": "opencode", "session_id": sid, "name": None},
+                                                     defer=True)
+                peer_rows[sid] = ref
+            self._cancel_peer_duty_for_exit(peer_rows["ses-oc-term"], "ses-oc-term")
+            self.assertEqual(PM._read_pending(peer_rows["ses-oc-term"])["state"], "pending")
             owed = {}
         if scenario.startswith("lineage"):
             # Only the pending row is owed: sealed to A (`ses-oc-before`), its confirmed successor is
@@ -3076,6 +3241,7 @@ const table = {
   "ses-oc-child": { title: "child", parentID: "ses-oc-parent" },
   "ses-oc-worker": { title: "hearting-worker-att-0000000000000000000000000000bbbb" },
   "ses-oc-foreign": { title: "elsewhere", directory: process.env.HOME },
+  "ses-oc-term": { title: "Terminated peer" },
   "ses-oc-hidden-child": { title: "child the list does not mark", parentID: "ses-oc-parent" },
   ...(SCENARIO.startsWith("lineage") ? { "ses-oc-before": { title: "Before the clear" } } : {}),
 };
@@ -3145,7 +3311,7 @@ try {
   // Every other scenario expects the rearm look to leave things untouched (completion
   // and lineage are out of its candidate scope; ownership gates the rest), so only the
   // shared tail wait below gives a wrong arming time to show itself.
-  if (SCENARIO === "peer" || SCENARIO === "other-directory" || SCENARIO === "flaky-read") {
+  if (SCENARIO === "peer" || SCENARIO === "other-directory" || SCENARIO === "flaky-read" || SCENARIO === "peer-terminal") {
     for (let i = 0; i < 300 && !prompts.length; i++) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
@@ -3177,6 +3343,15 @@ try {
             self.assertEqual(result["prompts"], [])
             row = PM._read_pending(lineage_ref)
             self.assertEqual(row["state"], "pending", row)
+            return
+        if scenario == "peer-terminal":
+            # A delivers and is received; B (duty cancelled for exit, row still
+            # pending) is never prompted and its row/duty stay exactly as closed.
+            self.assertEqual([item["sessionID"] for item in result["prompts"]], [self.SID])
+            self.assertEqual(PM._read_pending(peer_rows[self.SID])["state"], "received")
+            term_row = PM._read_pending(peer_rows["ses-oc-term"])
+            self.assertEqual(term_row["state"], "pending", term_row)
+            self.assertTrue(peer_obligations.ObligationStore().message_delivery_terminal(term_row))
             return
         if scenario in ("peer", "other-directory", "flaky-read"):
             # Candidates are enumerated from the pending rows (foreign included), so

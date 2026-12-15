@@ -3108,10 +3108,25 @@ def pending_messages(recipient, *, deadline=None):
     # Each transition (reserve, write, receipt) still reads its row's binding afresh.
     read_context = PeerReadContext()
     rows = []
+    terminal_owner = None
+    if recipient["harness"] == "opencode":
+        from peer_obligations import ObligationStore
+        terminal_owner = ObligationStore()
     with read_context.pinned_lineage():
         for row in _pending_rows(recipient=recipient, read_context=read_context, deadline=deadline):
             current = pending_delivery_recipient(row, read_context=read_context)
             if _same_transfer_session(current, recipient):
+                # A still-pending row whose exact message duty already ended opens
+                # no new send and consumes no delivery-window slot; a duty that
+                # cannot be read is held for a later pass, never sent on. Rows
+                # already started (unverified/queued) keep their receipt recovery.
+                if terminal_owner is not None and row.get("state") == "pending":
+                    try:
+                        terminal = terminal_owner.message_delivery_terminal_strict(row)
+                    except (OSError, ValueError):
+                        continue
+                    if terminal:
+                        continue
                 rows.append(row)
     return rows
 
@@ -3576,6 +3591,15 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
             from peer_obligations import ObligationStore
             if ObligationStore().message_delivery_terminal(row):
                 return None
+        elif recipient["harness"] == "opencode":
+            # Same lock, strict read: a closed duty never opens a send, and an
+            # unreadable duty is held for the next pass instead of being sent on.
+            from peer_obligations import ObligationStore
+            try:
+                if ObligationStore().message_delivery_terminal_strict(row):
+                    return None
+            except (OSError, ValueError):
+                return None
         claim = {"token": secrets.token_hex(16), "pid": claimant.get("pid"),
                  "start": claimant.get("start"), "receipt": receipt,
                  "recipient": _rpc_claim_recipient(recipient)}
@@ -3618,13 +3642,24 @@ def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None):
             and current.get("receipt") == "hook-context-emitted"
             and receipt == "hook-context-inflight")
         exact_recipient = (_rpc_claim_recipient(recipient) == claim.get("recipient"))
+        opencode_terminal = False
+        if current and recipient.get("harness") == "opencode" and not claim.get("first_input"):
+            # A duty closed after the reservation (recipient exit) refuses the write
+            # under the same ref lock a cancel reads it under; an unreadable duty is
+            # held the same way. First-input claims keep their existing policy.
+            from peer_obligations import ObligationStore
+            try:
+                opencode_terminal = ObligationStore().message_delivery_terminal_strict(current)
+            except (OSError, ValueError):
+                opencode_terminal = True
         if (not current or (current.get("state") != "pending" and not recover_hook_context)
                 or current.get("rpc_claim") != claim
                 or not exact_recipient
                 or (not claim.get("first_input")
                     and not _pending_target_matches(current, recipient))
                 or _registered_delivery_settled(current)
-                or _request_withdrawn(current)):
+                or _request_withdrawn(current)
+                or opencode_terminal):
             # A request revision cancelled or superseded after its reservation is
             # not written; this is the same pending lock a cancel reads it under.
             return None
