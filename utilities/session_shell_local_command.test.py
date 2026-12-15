@@ -13,8 +13,10 @@ is used.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import json
 import time
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
 from fixtures.session_shell_rig import (  # noqa: E402
@@ -27,6 +29,145 @@ QUIET = 2.0
 
 
 class LocalCommandDeliveryTest(AnswerReachesIdleShellTest):
+    def codex_model_window(self, startup, turn, *, name="codex-model", timestamp="now", size=(30, 130), **env):
+        home = self.case / name
+        home.mkdir()
+        rollout = home / "sessions" / f"rollout-fixture-{SID}.jsonl"
+        rollout.parent.mkdir()
+        self.append_codex_turn(rollout, turn, "low", timestamp=timestamp)
+        rig = ShellRig(self, ENTRY, name, "codex", size=size, env={
+            "ARI_CODEX_MODEL": startup, "CODEX_HOME": str(home), **env,
+        }).start(idle=False)
+        return rig, rollout
+
+    @staticmethod
+    def append_codex_turn(rollout, model, effort, *, timestamp="now"):
+        from datetime import datetime, timezone
+        row = {"type": "turn_context", "payload": {"model": model, "effort": effort}}
+        if timestamp is not None:
+            row["timestamp"] = datetime.now(timezone.utc).isoformat() if timestamp == "now" else timestamp
+        with rollout.open("a") as stream:
+            stream.write(json.dumps(row) + "\n")
+
+    @staticmethod
+    def append_codex_count(rollout):
+        with rollout.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"total_tokens": 82000}, "model_context_window": 112000}}}) + "\n")
+
+    def expect_codex_model(self, rig, model, effort, context=None, panel=True):
+        feed = Path(rig.current_binding()["socket"]).with_name("native-display.json")
+        values = {}
+
+        def painted():
+            nonlocal values
+            try:
+                values = json.loads(feed.read_bytes())["values"]
+            except (OSError, ValueError):
+                return False
+            if (values.get("model"), values.get("effort")) != (model, effort):
+                return False
+            if context is not None and values.get("context_percent") != context:
+                return False
+            return not panel or any("MODEL" in row and model in row and effort in row for row in rig.screen().splitlines())
+
+        try:
+            rig.wait(painted, f"the native display did not show {model} {effort}", timeout=8)
+        except AssertionError as error:
+            row = next((line for line in rig.screen().splitlines() if "MODEL" in line), "")
+            self.fail(f"{error} with context {context}, feed {values!r}, row {row!r}")
+
+    def codex_choose(self, rig, command="/model", key="\r", outcome="MODEL_CHOSEN"):
+        rig.type(command + "\r")
+        rig.wait(lambda: command in rig.local_commands(), "the local menu never opened")
+        rig.wait_for(b"esc back", "the native picker did not paint")
+        rig.type(key)
+        rig.wait(lambda: outcome in rig.local_commands(), "the local menu never closed")
+
+    def test_codex_turn_context_beats_a_model_from_session_start(self):
+        rig, _rollout = self.codex_model_window("gpt-start", "gpt-a")
+        self.expect_codex_model(rig, "gpt-a", "low")
+
+    def test_codex_selection_paints_before_the_next_turn_with_an_id_only_footer(self):
+        rig, rollout = self.codex_model_window("gpt-a", "gpt-a",
+            ARI_CODEX_CHOICE_NOTICE="• Model changed to gpt-b high\n  for this session only")
+        self.expect_codex_model(rig, "gpt-a", "low")
+        before = rollout.read_bytes()
+        self.codex_choose(rig)
+        self.expect_codex_model(rig, "gpt-b", "high")
+        self.assertEqual(rollout.read_bytes(), before)
+        self.assertEqual(rig.prompts(), [])
+        # A newer file mtime and refreshed context still carry the old turn's model.
+        self.append_codex_count(rollout)
+        self.expect_codex_model(rig, "gpt-b", "high", context=70)
+        self.append_codex_turn(rollout, "gpt-a", "xhigh")
+        self.expect_codex_model(rig, "gpt-a", "xhigh")
+
+    def test_codex_picker_chunk_respects_key_order(self):
+        # Backspace on the empty composer leaves the notice eligible for parsing,
+        # so the extra key must invalidate the input evidence on its own.
+        for name, keys, expected in (("arrow-enter", "\x1b[B\r", "gpt-b"),
+                                     ("ss3-enter", "\x1bOB\r", "gpt-b"),
+                                     ("enter-extra", "\r\x7f", "gpt-a")):
+            with self.subTest(scene=name):
+                rig, _rollout = self.codex_model_window("gpt-a", "gpt-a", name=name)
+                try:
+                    self.expect_codex_model(rig, "gpt-a", "low")
+                    self.codex_choose(rig, key=keys)
+                    rig.wait_for(b"Model changed to gpt-b high", "notice did not paint")
+                    self.expect_codex_model(rig, expected, "high" if expected == "gpt-b" else "low")
+                    self.assertEqual(rig.prompts(), [])
+                finally:
+                    rig.stop()
+
+    def test_codex_undated_turn_cannot_take_back_a_local_selection(self):
+        for name, timestamp, key in (("missing", None, "\r"), ("invalid", "not-a-date", "s")):
+            with self.subTest(timestamp=name):
+                rig, rollout = self.codex_model_window("gpt-start", "gpt-a", name=name, timestamp=timestamp)
+                try:
+                    # A real rollout still supersedes the timing-free SessionStart fallback.
+                    self.expect_codex_model(rig, "gpt-a", "low")
+                    self.codex_choose(rig, key=key)
+                    self.expect_codex_model(rig, "gpt-b", "high")
+                    self.append_codex_count(rollout)
+                    # Exercise the next projection without submitting a turn.
+                    self.assertTrue(rig.session_shell.control(rig.current_binding(), "panel", expanded=True)["ok"])
+                    self.expect_codex_model(rig, "gpt-b", "high", context=70)
+                    self.append_codex_turn(rollout, "gpt-c", "xhigh")
+                    self.expect_codex_model(rig, "gpt-c", "xhigh")
+                finally:
+                    rig.stop()
+
+    def test_codex_only_takes_model_notices_after_a_proven_picker_action(self):
+        cases = (
+            ("other-command", "/status", "\r", "MODEL_CHOSEN", b"gpt-b high", {}, (30, 130)),
+            ("cancel-alert", "/model", "\x1b", "MENU_DISMISSED", b"Plan mode.",
+             {"ARI_CODEX_CANCEL_NOTICE": "1"}, (30, 130)),
+            ("body", None, None, None, b"gpt-b high", {"ARI_CODEX_BODY_REPLY": "1"}, (30, 130)),
+            ("click-body", None, None, None, b"gpt-b high",
+             {"ARI_CODEX_CLICK_REPLY": "1", "ARI_NATIVE_MOUSE": "1"}, (30, 130)),
+            ("wrapped", "/model", "\r", "MODEL_CHOSEN", b"session only",
+             {"ARI_CODEX_CHOICE_NOTICE": "• Model changed to gpt-b high\n  standard for this\n  session only"}, (30, 48)),
+            ("message-changed", "/model", "\r", "MODEL_CHOSEN", b"Model switched",
+             {"ARI_CODEX_CHOICE_NOTICE": "• Model switched to gpt-b high"}, (30, 130)),
+        )
+        for name, command, key, outcome, visible, env, size in cases:
+            with self.subTest(scene=name):
+                rig, rollout = self.codex_model_window("gpt-a", "gpt-a", name=name, size=size, **env)
+                try:
+                    self.expect_codex_model(rig, "gpt-a", "low", panel=size[1] >= 100)
+                    if command:
+                        self.codex_choose(rig, command, key, outcome)
+                    elif name == "body":
+                        rig.type("quote a model notice\r")
+                    else:
+                        rig.type("\x1b[<0;4;4M\x1b[<0;4;4m")
+                    rig.wait_for(visible, "the synthetic notice did not paint")
+                    self.append_codex_count(rollout)
+                    self.expect_codex_model(rig, "gpt-a", "low", context=70, panel=size[1] >= 100)
+                finally:
+                    rig.stop()
+
     def after_local_command(self, harness, close, *, name):
         rig = ShellRig(self, ENTRY, name, harness).start()
         command = "/models" if harness == "opencode" else "/model"

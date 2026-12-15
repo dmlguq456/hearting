@@ -2129,7 +2129,9 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
                       # The chosen choice's `▶` takes this session's harness color (spec E9 rule 53).
                       "harness": style_components("hb_" + str(harness), colors=colors, no_color=no_color)}},
             "native_display": {"model": values.get("model"), "effort": values.get("effort"),
-                               "context_percent": values.get("ctx_pct")},
+                               "context_percent": values.get("ctx_pct"),
+                               **({"codex_turn_model_at": values["codex_turn_model_at"]}
+                                  if "codex_turn_model_at" in values else {})},
             "panel": panel, "help": ui_text("fleet.session_block.editor_help")}
 
 

@@ -1060,7 +1060,7 @@ def _config_model_effort(home):
 
 
 def _turn_context_values(raw):
-    """Return non-empty model/effort values from one valid ``turn_context`` row."""
+    """Return model, effort and the record's own time from a valid ``turn_context``."""
     if b"turn_context" not in raw:
         return None
     try:
@@ -1076,7 +1076,7 @@ def _turn_context_values(raw):
     effort = payload.get("effort")
     model = model.strip() if isinstance(model, str) and model.strip() else None
     effort = effort.strip() if isinstance(effort, str) and effort.strip() else None
-    return (model, effort) if model or effort else None
+    return (model, effort, _event_timestamp(row.get("timestamp"), 0)) if model or effort else None
 
 
 def _complete_jsonl_end(handle, size, chunk=65536):
@@ -1122,7 +1122,7 @@ def _parse_latest_turn_context(path, chunk=65536):
                 if values is not None:
                     return values, complete_end
             end = start
-    return (None, None), complete_end
+    return (None, None, 0), complete_end
 
 
 def _parse_appended_turn_context(path, offset, size, previous):
@@ -1141,11 +1141,11 @@ def _parse_appended_turn_context(path, offset, size, previous):
     return values, offset + newline + 1
 
 
-def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
-    """Latest per-rollout model/effort with an append-aware, strong-stamp LRU.
+def _rollout_turn_context(path, chunk=65536, *, raise_unread=False):
+    """Latest per-rollout model/effort and its time, cached by file stamp.
 
     With ``raise_unread`` an existing rollout that could not be read raises
-    OSError instead of reading as (None, None).
+    OSError instead of returning empty values.
     """
     global _TURN_CONTEXT_CACHE_EVICTIONS
     canonical = os.path.realpath(os.path.abspath(path))
@@ -1155,7 +1155,7 @@ def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
         _TURN_CONTEXT_CACHE.pop(canonical, None)
         if raise_unread and session_registry.unread_error(error):
             raise
-        return None, None
+        return None, None, 0
     stamp = (
         before.st_dev, before.st_ino, before.st_size,
         before.st_mtime_ns, before.st_ctime_ns,
@@ -1178,7 +1178,7 @@ def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
         _TURN_CONTEXT_CACHE.pop(canonical, None)
         if raise_unread and session_registry.unread_error(error):
             raise
-        return None, None
+        return None, None, 0
     after_stamp = (
         after.st_dev, after.st_ino, after.st_size,
         after.st_mtime_ns, after.st_ctime_ns,
@@ -1197,6 +1197,11 @@ def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
         _TURN_CONTEXT_CACHE.popitem(last=False)
         _TURN_CONTEXT_CACHE_EVICTIONS += 1
     return values
+
+
+def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
+    model, effort, _at = _rollout_turn_context(path, chunk, raise_unread=raise_unread)
+    return model, effort
 
 
 def _rollout_cwd(path):
