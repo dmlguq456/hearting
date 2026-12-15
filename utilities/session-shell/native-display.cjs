@@ -239,15 +239,32 @@ function codexComposer(terminal) {
   if(!hint&&!text(p).slice(1).trim())return null;
   return {empty:true,y,mask:hint?.[0].length||0};
 }
+// The picker replaces the composer and ends with its own keyboard hints.
+function codexModelPicker(terminal, sessionOnly) {
+  const buffer=terminal.buffer.active;
+  if(buffer.viewportY!==buffer.baseY)return false;
+  const line=i=>buffer.getLine(buffer.baseY+i)?.translateToString(true)||'';
+  let last=terminal.rows-1;
+  while(last>0&&!line(last).trim())last--;
+  const hint=line(last).trim();
+  if(!/^enter (?:select|default|session)(?: · s session)? · esc back$/.test(hint)||sessionOnly&&!hint.includes(' · s session'))return false;
+  const lines=Array.from({length:last},(_,i)=>line(i));
+  const option=lines.findLastIndex(row=>/^› \d+\. /.test(row.trimStart()));
+  if(option<0)return false;
+  const title=lines.slice(0,option).findLastIndex(line=>/^(?:Select Model(?: and Effort)?|Select Reasoning Level for .+|Advanced Reasoning)$/.test(line.trim()));
+  if(title<0)return false;
+  const cell=buffer.getLine(buffer.baseY+title)?.getCell(lines[title].search(/\S/));
+  return !!cell?.isBold();
+}
 // /model also confirms the choice above the composer when the footer shows only the thread ID.
 function codexModelNotice(terminal, lines, sid) {
   if(!sid)return null;
   const prompt=lines.findLastIndex(line=>/^›(?: |$)/.test(line));
   if(prompt<0)return null;
   const last=lines.slice(0,prompt).findLastIndex(line=>!codexSeparator(line));
-  const pattern=/^• Model changed to ([\w./:-]{1,128})(?: (none|minimal|low|medium|high|xhigh|max|ultra|persistent|default))?(?: (?:standard|fast))?(?: for (?:this session only|this conversation|(?:Default|Plan) mode\.))?$/;
+  const pattern=/^• Model changed to ([\w./:-]{1,128})(?: (none|minimal|low|medium|high|xhigh|max|ultra|persistent|default))?(?: (?:standard|fast))?(?: for (?:this session only|this conversation))?$/;
   const text=lines[last]?.trim()||'';
-  const at=text.startsWith('• ')?last:last-1;
+  const at=text.startsWith('• ')?last:/^ {2,}\S/.test(lines[last]||'')?last-1:-1;
   if(at<0)return null;
   const match=(at===last?text:lines[at].trim()+' '+text).match(pattern);
   if(!match||!codexComposer(terminal)?.empty)return null;
@@ -344,4 +361,4 @@ function titleSequence(title) {
   const text=[...String(title).replace(/[\x00-\x1f\x7f-\x9f]/g,'')].slice(0,1024).join('');
   return '\x1b]2;'+text+'\x07';
 }
-module.exports={layout,fold,foldRows,NATIVE_MIN,REOPEN_MARGIN,observe,firstLine,hiddenFooterRows,footerConcealment,footerRows,codexComposer,codexModelNotice,claudeStatusRows,blockHeight,titleSequence,publisher};
+module.exports={layout,fold,foldRows,NATIVE_MIN,REOPEN_MARGIN,observe,firstLine,hiddenFooterRows,footerConcealment,footerRows,codexComposer,codexModelPicker,codexModelNotice,claudeStatusRows,blockHeight,titleSequence,publisher};

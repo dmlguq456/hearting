@@ -98,7 +98,10 @@ def paint(draft=''):
         print('\x1b[2J\x1b[H'+dialog_screen(),end='',flush=True);return
     if menu:
         # A local command's menu (`/model`): a form, never a composer.
-        box='Select model\r\n  1. Default\r\n  2. Synthetic\r\nEnter to select \u00b7 Esc to cancel\r\n'
+        if os.environ.get('ARI_CODEX_MODEL'):
+            title='Select Model and Effort' if last=='/model' else 'Session Status'
+            box=f'  \x1b[1m{title}\x1b[22m\r\n\r\n› 1. Synthetic\r\n\r\n  enter default · s session · esc back\r\n'
+        else:box='Select model\r\n  1. Default\r\n  2. Synthetic\r\nEnter to select \u00b7 Esc to cancel\r\n'
     elif harness=='claude':
         # `ARI_NATIVE_SUGGEST`: Claude's dim suggestion in an empty composer (not a draft).
         hint=os.environ.get('ARI_NATIVE_SUGGEST','') if not draft else ''
@@ -115,7 +118,8 @@ def paint(draft=''):
     else:box='\u2503  '+draft+'\r\n\u2503  Build  synthetic-model\r\n'
     prefix='\x1b[2J\x1b[H'+fill()
     if os.environ.get('ARI_CODEX_MODEL') and last.startswith('• '):
-        prefix+=f'\x1b[{os.get_terminal_size().lines-4};1H\x1b[2m• \x1b[22m'+last[2:]+'\r\n'
+        at=os.get_terminal_size().lines-4-last.count('\n')
+        prefix+=f'\x1b[{at};1H\x1b[2m• \x1b[22m'+last[2:].replace('\n','\r\n')+'\r\n'
     else:prefix+=last+'\r\n'
     print(prefix+box,end='',flush=True)
 def run(argv,line,payload=None):
@@ -153,7 +157,9 @@ def close_menu(word):
     global menu,last
     menu=False;last=word;record('idle');note(local=word)
     if word=='MODEL_CHOSEN' and os.environ.get('ARI_CODEX_MODEL'):
-        last='• Model changed to gpt-b high'
+        last=os.environ.get('ARI_CODEX_CHOICE_NOTICE','• Model changed to gpt-b high')
+    elif word=='MENU_DISMISSED' and os.environ.get('ARI_CODEX_CANCEL_NOTICE'):
+        last='• Model changed to gpt-b high for Plan mode.'
     paint()
 tty.setraw(0)
 # `ARI_NATIVE_UNSELECTED`: as OpenCode on its home route, no session is selected until the first
@@ -180,7 +186,7 @@ while True:
             continue
         if menu:
             char,buffer=buffer[0],buffer[1:]
-            if char=='\r':close_menu('MODEL_CHOSEN')
+            if char=='\r' or char=='s' and os.environ.get('ARI_CODEX_MODEL'):close_menu('MODEL_CHOSEN')
             continue
         if buffer.startswith('\x1b') and len(buffer)<6 and '\x1b[200~'.startswith(buffer):break
         # The terminal's own replies (OSC, DCS strings) are read whole, never as typed text.
@@ -189,6 +195,8 @@ while True:
         if re.match(r'\x1b[\]P_][^\x07]*$',buffer) and len(buffer)<512:break
         key=re.match(r'\x1b\[[0-9;?<>=$]*[A-Za-z~]',buffer)
         if key:
+            if os.environ.get('ARI_CODEX_CLICK_REPLY') and re.match(r'\x1b\[<\d+;\d+;\d+M',key.group()):
+                last='• Model changed to gpt-b high';paint()
             # `ARI_NATIVE_CLICK_DIALOG`: a mouse press opens the model dialog (the real OpenCode
             # pane/dialog focus a click can take), painted from its fixture screen.
             if os.environ.get('ARI_NATIVE_CLICK_DIALOG') and re.match(r'\x1b\[<\d+;\d+;\d+M',key.group()):
@@ -214,6 +222,7 @@ while True:
             note(taken=line);paint()
             while not os.path.exists(os.environ['ARI_NATIVE_GATE']):time.sleep(0.05)
         if line.startswith('/') and harness!='opencode' or line.startswith('/models'):
+            if os.environ.get('ARI_CODEX_MODEL'):last=line
             menu=True;record('waiting','dialog open');note(local=line);paint();continue
         if harness=='opencode' and line=='/new' and not unselected:
             # OpenCode's `/new`: back to its home route, no session selected (its TUI plugin's deselect).
@@ -223,7 +232,8 @@ while True:
         if unselected:unselected=False;event('start')
         event('prompt')
         note(number=prompts,prompt=line,context=context)
-        last='DONE_PROMPT_%d'%prompts;paint();event('stop')
+        last='• Model changed to gpt-b high' if os.environ.get('ARI_CODEX_BODY_REPLY') else 'DONE_PROMPT_%d'%prompts
+        paint();event('stop')
         # The turn ended with a background shell still running: Claude writes `shell`, not `idle`.
         if line=='bgshell':record('shell')
 """

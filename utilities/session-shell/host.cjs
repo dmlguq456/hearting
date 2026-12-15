@@ -301,7 +301,7 @@ let nativeContext;
 let displayValues={};
 let nativeSelected={};
 let modelReadKey='',modelReading=false;
-let codexChoiceAt=0,codexFooterKey='',codexNoticeKey='';
+let codexChoiceAt=0,codexFooterKey='',codexNoticeKey='',codexPickerInput=0;
 let nativeFooter=null,paintedCommon=[],panelSections;
 let panelModel={},panelHits=[],settings,dragging=false;
 // The route box's place in its routes (spec rule 23: rows short, it scrolls in place under the wheel)
@@ -1862,7 +1862,9 @@ function observeCodexModel(lines, observed){
   const localInput=keyRevision>=0&&Math.max(lastEnter,moused)>Math.max(0,submitted);
   const notice=nativeDisplay.codexModelNotice(terminal,lines,sid);
   const noticeKey=key(notice);
-  const chosen=localInput&&(noticeKey&&noticeKey!==codexNoticeKey?notice:footerChanged?observed:null);
+  const pickerConfirmed=codexPickerInput>0&&codexPickerInput===nativeEpoch&&noticeKey&&noticeKey!==codexNoticeKey;
+  const chosen=pickerConfirmed?notice:localInput&&footerChanged?observed:null;
+  if(pickerConfirmed)codexPickerInput=0;
   if(footerKey)codexFooterKey=footerKey;
   if(noticeKey||!localInput)codexNoticeKey=noticeKey;
   const next=chosen||(!displayValues.model&&footerKey?observed:null);
@@ -2258,9 +2260,9 @@ async function projection() {
     const freshDisplay=Object.fromEntries(Object.entries(data.native_display||{}).filter(([,value])=>value!=null));
     if(harness==='codex'){
       const {model,effort,codex_turn_model_at:turnAt,...other}=freshDisplay;
-      // Compare the turn's own time. Appended prompts, tokens and repaints do
-      // not make the model from that turn newer than a local selection.
-      if(model&&(!displayValues.model||Number.isFinite(turnAt)&&(!turnAt||turnAt>=codexChoiceAt))){
+      // An untimed turn can replace a startup or legacy seed value. A confirmed
+      // local selection yields only when the turn's own time reaches the choice.
+      if(model&&(!displayValues.model||Number.isFinite(turnAt)&&(!codexChoiceAt||turnAt>=codexChoiceAt))){
         codexChoiceAt=0;
         displayValues={...displayValues,model,effort:effort??''};
       }
@@ -2788,7 +2790,16 @@ function inputBytes(data) {
       }
     }
     const offset=data.indexOf(0x1d);
-    if(offset<0){observeInput(data);child.write(data,latencyWrite());return;}
+    if(offset<0){
+      // Bind the display observation to the picker and its input frontier.
+      // Another native key advances nativeEpoch and expires that observation.
+      const key=data.length===1?data[0]:0;
+      const choseModel=(key===13||key===10||key===115)&&harness==='codex'&&sid&&!paste&&!keyTail
+        &&nativeDisplay.codexModelPicker(terminal,key===115);
+      observeInput(data);
+      if(choseModel)codexPickerInput=nativeEpoch;
+      child.write(data,latencyWrite());return;
+    }
     const prefix=data.subarray(0,offset);
     if(prefix.length){observeInput(prefix);child.write(prefix);}
     // Escape has already reached native. Ctrl+] cannot continue an Escape/CSI
@@ -2933,7 +2944,7 @@ async function lifecycle(req) {
     // Context and session data are never carried from the previous selection.
     if(sid&&harness!=='opencode'&&!cleared)nativeSelected={};
     if(harness==='codex'){
-      codexChoiceAt=0;codexFooterKey='';codexNoticeKey='';modelReadKey='';
+      codexChoiceAt=0;codexFooterKey='';codexNoticeKey='';codexPickerInput=0;modelReadKey='';
     }
     if(harness==='codex'&&cleared&&displayValues.model){
       nativeSelected={model:displayValues.model,effort:displayValues.effort};
@@ -2979,6 +2990,7 @@ async function lifecycle(req) {
     source('register');rebuildDisplay();return {ok:true};
   }
   if(req.event==='prompt'||req.event==='submit') {
+    if(harness==='codex')codexPickerInput=0;
     submitted=lastEnter;state='working';empty=false;
     if(upgradeNote==='scrollback'){upgradeNote='';queueProjection();}
     if(currentDelivery){deliveries.set(currentDelivery,'submitted');releaseHeld(currentDelivery,true);rebuildDisplay();}
