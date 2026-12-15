@@ -192,6 +192,7 @@ class Lineage:
     def __init__(self):
         self.handover, self.graph, self.ends, self.summaries = _utility("dispatch_seat_handover"), None, {}, {}
         self.parents, self.then, self.befores, self.seats, self.windows = {}, {}, {}, {}, {}
+        self.cross_graph = None
 
     def summary(self, window):
         """`session_tidy.session_summary` of one window's ledger, folded once for the pass."""
@@ -276,6 +277,20 @@ class Lineage:
         self.then = {**self.then, **self.parents}
         self.graph, self.ends, self.summaries, self.parents, self.befores, self.seats, self.windows = (
             None, {}, {}, {}, {}, {}, {})
+        self.cross_graph = None
+
+    def target(self, harness, sid, *, cross_harness_only=True):
+        """Qualified endpoint on this pass's retire lineage, or the original pair."""
+        if self.cross_graph is None:
+            self.cross_graph = self.handover.cross_harness_lineage_graph() or False
+        if not self.cross_graph:
+            return harness, sid
+        try:
+            end, end_harness, _state = self.handover._seat_end(
+                self.cross_graph, harness, sid, cross_harness_only=cross_harness_only)
+        except ValueError:
+            return None
+        return end_harness, end
 
 
 def _seat_keys(pid, start=None):
@@ -389,7 +404,7 @@ def _endpoints(server, namespace, config, caller):
                  for socket in dict.fromkeys(sockets))
 
 
-def target_aim(harness, sid, keys=None, lineage=None, whole=True, drawn=False):
+def target_aim(harness, sid, keys=None, lineage=None, whole=True, drawn=False, release=False):
     """The one rule (12-09) naming a steward's entry, or a watch's agent, this target: the row Fleet shows. Its ID, an
     earlier ID of the window the entry recorded that Fleet's window join gives this target (`session_tidy.
     pane_session_aliases` on that window's own ledger, `_windows`: a person's /clear leaves the entry there; before the
@@ -401,7 +416,8 @@ def target_aim(harness, sid, keys=None, lineage=None, whole=True, drawn=False):
     (`row_keys`) once, only for an ID that could be another's; None: the native registry's, each session its own row.
     ``drawn``: ``keys`` are the screen's (Herdr may still name a cleared window by its old ID): a row joining a confirmed
     successor of its ID is not its own, nor one its pair succeeded only since the lock (``then``: as read before it).
-    ``lineage`` (a `Lineage`) is the pass's one read; no lineage graph. ``aimed.lock()``: from then on rows not read yet
+    ``release`` also matches both ends of a confirmed cross-harness handover.
+    ``lineage`` (a `Lineage`) is the pass's one read. ``aimed.lock()``: from then on rows not read yet
     are the native registry's (unread is no "no row") and the lineage and the window join are read again (a lock taken)."""
     tidy, lineage = _utility("session_tidy"), lineage or Lineage()
     registry = functools.cache(lambda: row_keys(harness, _registry_sessions()))
@@ -437,10 +453,24 @@ def target_aim(harness, sid, keys=None, lineage=None, whole=True, drawn=False):
     def aimed(entry):
         entry = entry if isinstance(entry, dict) else {}
         one, where = entry.get("session_id"), (entry.get("pane"), entry.get("server"), entry.get("namespace"))
-        if entry.get("harness") != harness or not one:
+        source_harness = entry.get("harness")
+        if not one:
             return False
-        if one == sid:
+        if (source_harness, one) == (harness, sid):
             return True
+        if release and source_harness in {"claude", "codex", "opencode"}:
+            source, destination = (source_harness, one), (harness, sid)
+            source_end = lineage.target(*source)
+            destination_end = lineage.target(*destination) if whole else destination
+            if source_end is None or destination_end is None:
+                return False
+            if source_end == destination:
+                return True
+            if whole and (source_end != source or destination_end != destination):
+                source_end = lineage.target(*source, cross_harness_only=False)
+                return source_end is not None and source_end == lineage.target(*destination, cross_harness_only=False)
+        if source_harness != harness:
+            return False
         with _ledger_reads():
             if one in joined(*where) and not live(one, sid):
                 return True
@@ -727,9 +757,10 @@ def _role_winners(markers, rows, evidence, relations=(), table=None, *, foreign=
     but only where the same-repository decision placed neither endpoint. A target
     in another known repository remains communication, never supervision."""
     from .peer_messages import _parse_ts
-    by_key, by_name, repos = {}, {}, {}
+    by_key, by_exact, by_name, repos = {}, {}, {}, {}
     for row in rows:
         repos[id(row)] = _repository_key(getattr(row, "cwd", None))
+        by_exact.setdefault((row.harness, row.session_id), []).append(row)
         for key in _session_keys(row):
             by_key.setdefault(key, []).append(row)
         for name in {getattr(row, "runtime_name", None), getattr(row, "_herdr_name", None)} - {None, ""}:
@@ -746,10 +777,28 @@ def _role_winners(markers, rows, evidence, relations=(), table=None, *, foreign=
 
     resolved, crossing = [], []
 
+    @functools.cache
+    def target_lineage():
+        return Lineage()
+
+    @functools.cache
+    def target_candidates(harness, sid):
+        key = (harness, sid)
+        if handover is not None:
+            try:
+                end = target_lineage().target(harness, sid)
+            except (OSError, ValueError, TypeError):
+                return by_exact.get(key, ())
+            if end is None:
+                return by_exact.get(key, ())
+            if end != key:
+                return by_exact.get(end, ())
+        return by_key.get(key, ())
+
     def add(parent, target, parent_key):
         harness = str(target.get("harness") or "").lower()
         sid = target.get("session_id")
-        candidates = by_key.get((harness, sid), ()) if sid else by_name.get((harness, target.get("name")), ())
+        candidates = target_candidates(harness, sid) if sid else by_name.get((harness, target.get("name")), ())
         child = one(candidates)
         if child is None or parent[1] is None:
             return
@@ -820,7 +869,7 @@ def _role_winners(markers, rows, evidence, relations=(), table=None, *, foreign=
             first = (instant, raw_ts)
             order = min(first, previous[3]) if previous else first
             if previous is None or rank > previous[0]:
-                owners[parent] = (rank, parent, dict(target, session_id=child[1]), order)
+                owners[parent] = (rank, parent, dict(target, harness=child[0], session_id=child[1]), order)
             else:
                 owners[parent] = (*previous[:3], order)
         return {child: max(owners.values(), key=lambda claim: claim[0])
