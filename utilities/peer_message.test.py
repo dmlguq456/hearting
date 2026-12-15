@@ -3126,22 +3126,30 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         for _ in range(4):
             window = peer_message._v2_pending_window(rows, after, "")
             self.assertEqual(len(window), 5)
-            self.assertEqual(window[-1], new[-1])
+            self.assertEqual(window[-1]["ref"], new[-1]["ref"])
             self.assertEqual(len({r["ref"] for r in window}), 5)
             seen.update(r["ref"] for r in window[:-1])
             after = window[-2]["ref"]
         self.assertEqual(seen, {r["ref"] for r in started})
-        # Recheck the first pending row and reach each later one even
-        # when an entire prefix has ambiguous history.
-        after = new[-1]["ref"]
-        for candidate in reversed(new[:-1]):
+        # Each pending row can be reached behind a stable ambiguous prefix.
+        after = ""
+        for candidate in reversed(new):
             window = peer_message._v2_pending_window(rows, "", after)
-            self.assertEqual(window, started[:3] + [new[-1], candidate])
-            after = candidate["ref"]
-        self.assertEqual(peer_message._v2_pending_window(rows, "", after)[-1], new[-1])
-        # A settled cursor row, a receipt-only pass and a pending-only pass.
+            self.assertEqual(window[-1]["ref"], candidate["ref"])
+            after = window[-1]["v2_prefix"]
+        self.assertEqual(peer_message._v2_pending_window(rows, "", after)[-1]["ref"], new[-1]["ref"])
         self.assertEqual(peer_message._v2_pending_window(started[1:], started[0]["ref"], ""), started[1:6])
-        self.assertEqual(peer_message._v2_pending_window(new, "", ""), list(reversed(new))[:5])
+        first = peer_message._v2_pending_window(new, "", "")
+        self.assertEqual([r["ref"] for r in first], [r["ref"] for r in reversed(new)][:5])
+        self.assertTrue(all("v2_prefix" not in row for row in rows))
+
+    def test_v2_pending_restarts_if_an_earlier_held_row_returns(self):
+        a, b, c, d = [dict(state="pending", created=n, ref=f"{n:032x}") for n in range(4)]
+        window = peer_message._v2_pending_window
+        through_c = window([a, c, d], "", "")[1]["v2_prefix"]
+        self.assertEqual(window([a, c, d], "", through_c)[0]["ref"], d["ref"])
+        restored = window([a, b, c, d], "", through_c)
+        self.assertEqual([r["ref"] for r in restored], [r["ref"] for r in (a, b, c, d)])
 
     def test_v2_window_is_opt_in_and_keeps_a_send_behind_five_receipts(self):
         target = {"harness": "opencode", "session_id": "ses_window"}

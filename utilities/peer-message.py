@@ -6277,18 +6277,25 @@ def _v2_pending_window(rows, receipt_after, pending_after):
     pending = sorted((row for row in rows if row["state"] == "pending"), key=_peer_order_key)
     started = [row for row in rows if row["state"] in ("queued", "unverified")]
     started.sort(key=lambda row: (row["ref"] <= receipt_after, row["ref"]))
-    send_slots = 1 if pending else 0
+    window = started[:4 if pending else 5]
+    if not pending:
+        return window
+    # A previously held row can reappear ahead of the cursor. Resume only
+    # after the same ordered prefix of immutable refs. This hint belongs to
+    # the listing, never to the stored row or its delivery evidence.
+    prefix = hashlib.sha256()
     if pending_after:
-        # The last pass saw matching history for a prefix of pending rows.
-        # Recheck the oldest, but let the next unexamined row make progress
-        # even when an ambiguous match cannot be settled.
-        for index, row in enumerate(pending):
-            if row["ref"] == pending_after and index + 1 < len(pending):
-                pending = pending[:1] + pending[index + 1:]
-                send_slots = 2
+        for index, row in enumerate(pending[:-1]):
+            prefix.update(row["ref"].encode("ascii"))
+            if prefix.hexdigest() == pending_after:
+                pending = pending[index + 1:]
                 break
-    receipts = started[:5 - send_slots]
-    return receipts + pending[:5 - len(receipts)]
+        else:
+            prefix = hashlib.sha256()
+    for row in pending[:5 - len(window)]:
+        prefix.update(row["ref"].encode("ascii"))
+        window.append(dict(row, v2_prefix=prefix.hexdigest()))
+    return window
 
 
 def cmd_pending(args):

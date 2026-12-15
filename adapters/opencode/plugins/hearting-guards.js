@@ -3712,8 +3712,9 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     }
     // V1 still resumes existing native prompts in its original order.
     // Only V2 rotates history checks, scoped to this registration.
+    const previous = registration?.pendingAfter
     const rows = await pendingPeerCommandAsync(sid, [
-      "--v2-window", registration?.receiptAfter || "", registration?.pendingAfter || "",
+      "--v2-window", registration?.receiptAfter || "", previous?.prefix || "",
     ])
     if (!Array.isArray(rows)) { pendingPeerTrace(ctx, sid, "pending", "pending-read-unavailable"); return "pending-read-unavailable" }
     if (!rows.length) return "no-pending-rows"
@@ -3726,6 +3727,20 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     if (!messages) { pendingPeerTrace(ctx, sid, "native-history", "unavailable", { host: "v2" }); return "history-unavailable" }
     let sent = false
     let permissionHeld
+    // A changed context may have made an earlier pending row sendable.
+    // Drop the old position and restart next pass. Receipts still run.
+    // Only a pending row with matching history needs a context fingerprint.
+    let historyKey
+    const fingerprint = () => {
+      if (!historyKey) {
+        const hash = createHash("sha256")
+        for (const message of messages) hash.update(JSON.stringify(message))
+        historyKey = hash.digest("hex")
+      }
+      return historyKey
+    }
+    const restart = previous && previous.history !== fingerprint()
+    if (registration) delete registration.pendingAfter
     let foundUnmatched = false
     for (const row of rows.slice(0, 5)) {
       if (!row || typeof row.ref !== "string" || !row.ref || typeof row.text !== "string") continue
@@ -3733,11 +3748,11 @@ async function pendingPeerDeliveryV2(ctx, sid) {
         registration.receiptAfter = row.ref
       }
       const matches = exact(messages, row)
-      // Advance only over pending rows with history. A session-wide hold
-      // or a failed reservation must not move past a sendable predecessor.
-      if (registration && row.state === "pending" && !foundUnmatched) {
+      if (row.state === "pending" && restart && !matches.length) continue
+      if (registration && row.state === "pending" && !foundUnmatched && !restart) {
         foundUnmatched = matches.length === 0
-        registration.pendingAfter = foundUnmatched ? "" : row.ref
+        if (foundUnmatched) delete registration.pendingAfter
+        else if (row.v2_prefix) registration.pendingAfter = { prefix: row.v2_prefix, history: fingerprint() }
       }
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {
