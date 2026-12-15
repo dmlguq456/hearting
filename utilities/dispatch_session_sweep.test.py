@@ -2886,6 +2886,9 @@ try {
       assert.equal(prompts.length, 0, "execution start must stop the in-flight delivery");
       const sidecar = `${process.env.XDG_STATE_HOME}/agent-fleet/interactions/opencode/${sessionID}.json`;
       for (const close of ["form.replied", "form.cancelled"]) {
+        // Clear the prior execution or reply status without ticking. Only the
+        // new form can then withhold the pending delivery on this pass.
+        await emit("session.execution.succeeded", { sessionID });
         const id = "form-" + close;
         await emit("form.created", { form: { sessionID, id,
           questions: [{ question: "PRIVATE-PROMPT", options: ["PRIVATE-CHOICE"] }] } });
