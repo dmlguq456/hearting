@@ -270,6 +270,7 @@ class WorkerDispatchPromptTest(unittest.TestCase):
                                     mock.patch.dict(os.environ, {"AGENT_ARTIFACT_OUTPUT_DIR": str(output_dir)}):
                                 prompt, _ = render(args)
                             self.assertIn(task, prompt)
+                            self.assertIn(WB.worker_terminal_contract(ROOT), prompt)
                             self.assertIn("Completion precedence:", prompt)
                             self.assertIn("approved endpoint and this node's assigned scope", prompt)
                             self.assertIn("Stop at an approved report endpoint", prompt)

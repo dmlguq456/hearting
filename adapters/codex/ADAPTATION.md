@@ -730,14 +730,16 @@ PID/start/namespace/leader-PGID identity and the only claim transition under
 the canonical jobs lock. The fence records `launch_started=1` immediately
 before payload exec. A duplicate or already-started claim starts zero children,
 and a dead unstarted fence is retryable only after exact group quiescence.
-Dispatch-depth-1 Codex owners run with
-`sandbox_workspace_write.network_access=true` and
-`AGENT_NESTED_HEADLESS_NETWORK=1` whatever their capability (audit included),
-intensity or entry scope, the posture a Claude or OpenCode owner process has; a
-depth-2 worker, a `read-only` sandbox and the mid-merge observation fence get no
-network, and nothing else widens it (`codex_owner_network_posture`); a `report` scope is kept by the
-owner instruction on all three, and a report or quick owner can read what it
-reviews (`gh pr view`). Their writable `CODEX_HOME` lives at
+Dispatch-depth-1 Codex owners, support workers, and reviewers in
+`workspace-write` receive general network access through
+`sandbox_workspace_write.network_access=true` or the equivalent native profile.
+The shared `codex_worker_network_posture` rule applies across capabilities,
+intensities and entry scopes. It keeps general network off for depth-2,
+`read-only` and Git observation-only launches. The separate local verification
+projection can still provide loopback for eligible launches without general
+network. The owner instruction keeps a `report` scope on all three harnesses.
+Network-enabled depth-1 owners also get `AGENT_NESTED_HEADLESS_NETWORK=1` and a
+writable `CODEX_HOME` at
 `homes/codex/<worktree-key>.<release-key>` beneath the canonical dispatch state root,
 outside the source worktree. These homes
 link existing auth/config without copying or mutating credentials and keep
@@ -833,8 +835,8 @@ added or held back to compensate for this asymmetry.
 `dispatch-headless.py --execution-access-file <execution_access_v1.json>` (or
 `AGENT_DISPATCH_EXECUTION_ACCESS_FILE`) adds only validated exact roots. The
 one-shot `codex exec` builder emits them as repeated `--add-dir`; the App Server
-supervisor builder emits repeated `--writable-root`. Existing grants and the
-owner network predicate are unchanged when the option is absent.
+supervisor builder emits repeated `--writable-root`. The shared Codex network
+predicate applies with or without an execution access request.
 Codex network access is a boolean OS-sandbox grant, not host allowlist
 enforcement, so an `enforcement_required=any` request with `network.hosts` is
 recorded as `granted-unenforced`; `os-sandbox` host enforcement is refused.

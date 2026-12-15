@@ -741,6 +741,8 @@ per-launch `permission.external_directory` rules. This is
 `tool-permission`, not an OS filesystem sandbox; network enforcement is
 `none`. Consequently an `any` network request is `granted-unenforced`, while
 `enforcement_required=os-sandbox` is refused before registration/model spawn.
+Depth-1 OpenCode owners and units use the network available in their launch
+environment under the existing tool permissions.
 The adapter never reports `enforced`, edits global configuration, or weakens
 approval defaults. Cross-launch propagation is not implemented by this slice.
 

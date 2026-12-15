@@ -1419,7 +1419,7 @@ class AdapterV11Test(unittest.TestCase):
     chosen=wrapper.prepare_nested_codex_home(worktree,source,jobs=jobs)
     self.assertEqual(chosen,predicted)
     self.assertEqual(wrapper.prepare_nested_codex_home(worktree,source,jobs=jobs),chosen)
-    args=type("Args",(),{"nested_headless_network":True,"jobs_path":jobs})()
+    args=SimpleNamespace(worker_type="owner",nested_headless_network=True,jobs_path=jobs)
     self.assertTrue(any(chosen.is_relative_to(p) for p in wrapper.nested_owner_writable_dirs(args)))
    self.assertTrue(chosen.is_relative_to(state/"homes"/"codex"))
    self.assertEqual(chosen.stat().st_uid,os.geteuid())

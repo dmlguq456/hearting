@@ -99,7 +99,8 @@ class SummaryWritableRootsTest(unittest.TestCase):
                              for path in granted))
 
     def test_non_owner_eligibility_gets_no_summary_write_roots(self):
-        args = self.args(nested_headless_network=False, nested_headless_network_eligible=False)
+        args = self.args(worker_type="support", nested_headless_network=True,
+                         nested_headless_network_eligible=False)
         with mock.patch.dict(os.environ, {"FLEET_TITLE_STATE_DIR": str(self.base / "never-created")}):
             self.assertEqual(WH.nested_owner_writable_dirs(args), ())
             with mock.patch.object(WH, "progress_writable_dirs", return_value=()), \
