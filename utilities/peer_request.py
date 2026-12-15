@@ -444,7 +444,7 @@ def _find_predecessors(harness, sid, read_context):
         import dispatch_seat_handover as handover
         from peer_read_context import PeerReadContext
         context = read_context or PeerReadContext(compact_lineage=True)
-        with context.pinned_lineage():
+        with getattr(context, "pinned_lineage", contextlib.nullcontext)():
             graph = (handover._pass_lineage_graph(context, reuse_compact=getattr(context, "compact_lineage", False))
                      if read_context is not None
                      else handover.lineage_graph(read_context=context))
