@@ -520,21 +520,27 @@ browse(sys.argv[2])
         self.assertEqual(after["cooc"]["byTopic"]["changed"]["entities"], [["changed", 1]])
 
     @unittest.skipUnless(shutil.which("node"), "node checks the graph record lookup")
-    def test_cooc_prefers_the_live_copy_of_a_restored_record(self):
-        (self.store / "deleted-records.jsonl").write_text(json.dumps({
-            "id": "g2", "headline": "Old title", "entities": ["obsolete"], "_action": "prune",
-        }) + "\n", encoding="utf-8")
+    def test_cooc_and_graph_prefer_live_then_last_archived_copy(self):
+        history = [
+            {"id": "g2", "headline": "Old title", "entities": ["obsolete"], "_action": "prune"},
+            {"id": "former", "headline": "First deletion", "_action": "prune"},
+            {"id": "former", "headline": "Merged later", "_action": "merge", "_canonical": "g2"},
+        ]
+        (self.store / "deleted-records.jsonl").write_text(
+            "".join(json.dumps(item) + "\n" for item in history), encoding="utf-8")
         page, data = self.browse_page()
         self.assertIn("g2", data["cooc"]["byTopic"]["speech"]["records"])
         block = re.search(r"/\* graph-block-start \*/([\s\S]*?)/\* graph-block-end \*/", page).group(1)
         script = ('const DATA = JSON.parse(require("fs").readFileSync(0,"utf8"));\n' +
-                  block + '\nconsole.log(JSON.stringify(GN.get("g2")))')
+                  block + '\nconsole.log(JSON.stringify([GN.get("g2"), GN.get("former")]))')
         result = subprocess.run(["node", "-e", script], input=json.dumps(data), text=True,
                                 capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        record = json.loads(result.stdout)
+        record, archived = json.loads(result.stdout)
         self.assertEqual((record["source"], record["headline"], record["entities"]),
                          ("db", "Headline g2", ["E1"]))
+        self.assertEqual((archived["headline"], archived["_action"], archived["_canonical"]),
+                         ("Merged later", "merge", "g2"))
 
     def test_cooc_recall_differs_on_flagged_and_expired(self):
         _page, data = self.browse_page()

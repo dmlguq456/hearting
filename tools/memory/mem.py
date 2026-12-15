@@ -6114,10 +6114,10 @@ function buildGraphAdj(rows, edges) {
   }
   return adj;
 }
-// A restored record may still have a graveyard copy with the same ID.
+// Prefer the live row. Otherwise the last entry in the append-only history wins.
 const GN = new Map();
 for (const r of DATA.rows) {
-  if (r.source === "db" || !GN.has(r.id)) GN.set(r.id, r);
+  if (GN.get(r.id)?.source !== "db") GN.set(r.id, r);
 }
 const GADJ = buildGraphAdj(DATA.rows, (DATA.graph && DATA.graph.edges) || []);
 let gShowWeak = false;
