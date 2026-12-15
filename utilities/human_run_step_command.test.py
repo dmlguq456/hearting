@@ -93,7 +93,10 @@ class HumanRunStepCommandTest(unittest.TestCase):
         smi.chmod(0o755)
         kept = {k: v for k, v in os.environ.items()
                 if not k.startswith(("AGENT_", "HEARTING_DISPATCH", "CODEX_DISPATCH"))}
+        # Completion CLI calls can launch a detached interim checkpoint.
+        # This fixture checks completion commands and removes its artifact root on exit.
         self.env = {**kept, "AGENT_HOME": str(ROOT), "AGENT_ARTIFACT_ROOT": str(self.art),
+                    "AGENT_ARTIFACT_CHECKPOINT": "off",
                     "AGENT_MODEL_GOVERNOR_ROOT": str(self.art / ".runtime/model-worker-governor"),
                     "AGENT_DISPATCH_JOBS": str(self.jobs),
                     "AGENT_RESOURCE_RUN_INDEX": str(base / "resource-index.json"),

@@ -1172,8 +1172,8 @@ try:
     out["network"] = bool(wrapper.nested_headless_network_enabled(ns))
     out["network_source"] = "codex dispatch-headless nested_headless_network_enabled"
 except Exception as exc:
-    from dispatch_contract_base import codex_owner_network_posture
-    out["network"] = bool(codex_owner_network_posture(
+    from dispatch_contract_base import codex_worker_network_posture
+    out["network"] = bool(codex_worker_network_posture(
         dispatch_depth=1, worker_type="owner", sandbox="workspace-write",
         observation_only=bool(projection["observation_only"])))
     out["network_source"] = "fallback %s" % type(exc).__name__
