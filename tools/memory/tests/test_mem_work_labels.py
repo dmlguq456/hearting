@@ -269,6 +269,22 @@ class WorkLabelsTest(unittest.TestCase):
         self.add(body=text)
         self.assertEqual(self.add(body=text)[1], ["field:docs", "unit:editorial/write"])
 
+    def test_symbol_or_case_only_difference_is_a_new_record_not_a_reinforcement(self):
+        # Storage equality is exact apart from whitespace: bodies differing
+        # only in operators, signs, digit separators or case are distinct
+        # records; only an exact repeat (modulo whitespace) reinforces.
+        spaced, _topics = self.add(body="Margin x>=5 applies here always.")
+        self.assertEqual(self.strength(spaced), 1)
+        self.mem("add", "durable", "preference", "Margin x>=5   applies  here always.",
+                 "--scope", "global")
+        self.assertEqual(self.strength(spaced), 2)  # whitespace-only difference still reinforces
+        for one, two in [("x>=5", "x<=5"), ("+5", "-5"), ("1.5", "1-5"),
+                         ("BuildFlag", "buildflag"), ("file/one", "file.one")]:
+            first, _topics = self.add(body=f"Threshold {one} applies here always.")
+            again, _topics = self.add(body=f"Threshold {two} applies here always.")
+            self.assertNotEqual(again, first, (one, two))
+            self.assertEqual(self.strength(first), 1, (one, two))
+
     def test_the_same_record_again_only_adds_a_missing_kind_once(self):
         text = f"{BODY} Unit only."
         self.add("--topic", "unit:editorial/write", body=text)

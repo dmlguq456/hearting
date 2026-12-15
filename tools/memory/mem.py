@@ -1245,16 +1245,20 @@ def db_iter_records(con=None, where=None, params=()):
 
 
 def find_dup(tier, scope, body, cwd_origin, con=None):
-    """Check duplicates while reusing an optional write transaction."""
-    nb = norm_body(body)
-    h = hashlib.sha256(nb.encode()).hexdigest()[:16]
+    """Check duplicates while reusing an optional write transaction.
+
+    Storage equality is exact apart from whitespace runs: symbols, digits
+    and case are significant, so ``x>=5`` never reinforces ``x<=5``.
+    ``norm_body`` stays a search/candidate tool, never this verdict.
+    """
+    nb = " ".join(body.split())
     where = "tier=? AND scope=? AND status='active'"
     params = [tier, scope]
     if scope == "project":
         where += " AND cwd_origin=?"
         params.append(cwd_origin)
     for meta, b in db_iter_records(con, where, params):
-        if hashlib.sha256(norm_body(b).encode()).hexdigest()[:16] == h:
+        if " ".join(b.split()) == nb:
             return meta["id"]
     return None
 
