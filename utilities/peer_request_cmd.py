@@ -126,13 +126,19 @@ def _received_by(row, sessions):
     """True when the revision's transfer row was received by one of ``sessions`` (exact receipt)."""
     if not row or row.get("state") != "received":
         return False
-    to = row.get("to") or {}
-    return (to.get("harness"), to.get("session_id")) in sessions
+    receipt = row.get("exact_receiver_receipt")
+    to = receipt.get("effective_recipient") if isinstance(receipt, dict) else None
+    to = to or row.get("to")
+    return isinstance(to, dict) and (to.get("harness"), to.get("session_id")) in sessions
+
+
+def _revision_receipt_sessions(me):
+    harness, sid = me["harness"], me["session_id"]
+    return {(harness, sid), *pr._predecessors(harness, sid)}
 
 
 def _receipts(steward, me):
-    harness, sid = me["harness"], me["session_id"]
-    sessions = [(harness, sid)] + [(harness, old) for old in pr._predecessors(harness, sid)]
+    sessions = _revision_receipt_sessions(me)
     return lambda ref: _received_by(_row(steward, ref), sessions)
 
 
@@ -147,6 +153,8 @@ def _delivered_to(row, sessions):
     """True when the transfer row was handed to one of ``sessions`` (queued or received)."""
     if not row or row.get("state") not in ("queued", "received"):
         return False
+    if row["state"] == "received":
+        return _received_by(row, sessions)
     to = row.get("to") or {}
     return (to.get("harness"), to.get("session_id")) in sessions
 
@@ -892,8 +900,7 @@ def report(args, steward):
         # The newest revision this session (or its confirmed predecessor) received; failing
         # that, the newest one delivered to it. A convenience only: the guidance's explicit
         # --rev is what separates a late report of an older revision.
-        mine = [(me["harness"], me["session_id"])] + [
-            (me["harness"], sid) for sid in pr._predecessors(me["harness"], me["session_id"])]
+        mine = _revision_receipt_sessions(me)
         received = [r["n"] for r in record["revisions"]
                     if _received_by(rows.get(r["transfer_ref"]), mine)]
         delivered = [r["n"] for r in record["revisions"]

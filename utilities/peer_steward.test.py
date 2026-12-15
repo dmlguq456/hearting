@@ -3676,7 +3676,8 @@ class ClosedWatchBeforeRearmTest(unittest.TestCase):
                  lambda watch_id, **k: {"holder": dict(self.holder)} if self.holder else None),
                 (handover, "_chain_end",
                  lambda graph, harness, sid: self.chain.get((harness, sid), (sid, "self"))),
-                (handover, "lineage_graph", lambda *a, **k: object())):
+                (handover, "lineage_graph",
+                 lambda *a, **k: SimpleNamespace(seat_edges=(), seat_unresolved=frozenset()))):
             patcher = patch_split(target, name, side_effect=replacement)
             patcher.start()
             self.addCleanup(patcher.stop)

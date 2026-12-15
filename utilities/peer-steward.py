@@ -109,7 +109,7 @@ from peer_steward_watch import (  # noqa: F401
     _prepare_watch_notice, _preserve_watch_native_result_unknown, _publish_observation,
     _read_json, _receipt_line,
     _record_own_watch_identity, _record_watch_native_result, _seat_claim_path,
-    _steward_check_module, _steward_seat, _stop_watch_wait, _terminal_watch_request,
+    _steward_check_module, _steward_seat, _stop_watch_wait, _TARGET_RELEASED, _terminal_watch_request,
     _until_field, _utc_now, _wake_current_watch_observer, _wake_watch_observer,
     _watch_alias_lock_key, _watch_arm_matches, _watch_arm_scope_matches,
     _watch_claim_path_for_arm, _watch_close_reason, _watch_deadline, _watch_entries,
@@ -977,11 +977,11 @@ def _observe_target(payload, target, *, server=None):
     return native_state, current, 0, None
 
 
-def _aims_at(harness, sid, screens=None):
+def _aims_at(harness, sid, screens=None, *, release=False):
     """Fleet's one rule naming an entry or a watch's agent this target, the row it shows (`target_aim`: after a person's
     /clear, an old ID with no row of its own is the target's), on the screen's rows read at most once per harness
     (``screens`` shares that read: a panel SAVE's releases; a wait as it begins and under the grant lock), their lineage
-    asked against this target alone (no lineage graph)."""
+    asked against this target alone. A release also follows confirmed cross-harness handovers."""
     fleet = peer_message._fleet_steward()
     if fleet is None:  # no Fleet: the target's own ID alone
         aimed = lambda e: isinstance(e, dict) and e.get("harness") == harness and bool(sid) and e.get("session_id") == sid  # noqa: E731
@@ -989,7 +989,7 @@ def _aims_at(harness, sid, screens=None):
         return aimed
     screens = {} if screens is None else screens
     return fleet.target_aim(harness, sid, lambda: screens[harness] if harness in screens else screens.setdefault(
-        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), drawn=True)
+        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), drawn=True, release=release)
 
 
 def _watch_agent(record):
@@ -3668,7 +3668,6 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
         return finish("agent-still-running", pending=True)
     return finish("retire-declined-background-work" + (stopped or ""), pending=True)
 _WATCH_WAKE_FD = None
-_TARGET_RELEASED = "target-released"  # `unwatch`: the steward let go of one target
 
 
 def _watch_ending(paths, reason=None):
@@ -3703,6 +3702,24 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
                 peer_obligations.ObligationStore().root, watch_id)
         return _read_json(paths.receipt)
     agent = dict((arm or {}).get("agent") or {})
+    server = (arm or {}).get("server") or "default"
+    successor = {}
+    if reason in {"session-replaced", "session-ended", "pane-exited", "normal-exit", "completed-retire"}:
+        import dispatch_seat_handover as handover
+
+        if reason == "session-replaced":
+            observation = _read_json(paths.observation) or {}
+            native = observation.get("native_wait") or {}
+            if native.get("successor_session_id"):
+                successor = {key: native[key] for key in ("successor_session_id", "successor_harness")
+                             if native.get(key)}
+        if not successor:
+            current = handover.resolve_recipient(
+                "watch-target" if reason in {"session-replaced", "session-ended"} else "cross-harness-successor",
+                harness=agent.get("harness"), session=agent.get("session_id"))
+            if current.state == "confirmed":
+                successor = {"successor_session_id": current.session_id, "successor_harness": current.harness}
+                reason = "session-replaced"
     terminal_state = {
         "watch-deadline": "timeout", "wait-timeout": "timeout",
         "steward-exited": "steward-exited", "steward-replaced": "superseded",
@@ -3712,7 +3729,7 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
     receipt = {
         "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
         "target": (arm or {}).get("target", "-"),
-        "server": (arm or {}).get("server") or "default",
+        "server": server,
         "steward": (arm or {}).get("steward") or {},
         "armed_ts": (arm or {}).get("armed_ts", ""), "done_ts": _utc_now(),
         "state": terminal_state, "agent": agent,
@@ -3720,23 +3737,8 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         "rearmed_from": (arm or {}).get("rearmed_from"),
         "refs": list((arm or {}).get("refs") or []),
         "observer_generation": (arm or {}).get("observer_generation", 1),
-        "reason": reason,
+        "reason": reason, **successor,
     }
-    if reason == "session-replaced":
-        observation = _read_json(paths.observation) or {}
-        native = observation.get("native_wait") or {}
-        successor_sid = native.get("successor_session_id")
-        if not isinstance(successor_sid, str) or not successor_sid:
-            try:
-                import dispatch_seat_handover as handover
-                graph = handover.lineage_graph()
-                end, disposition = handover._chain_end(
-                    graph, (agent or {}).get("harness"), (agent or {}).get("session_id"))
-                successor_sid = end if disposition == "successor" else None
-            except Exception:
-                successor_sid = None
-        if successor_sid:
-            receipt["successor_session_id"] = successor_sid
     _write_json_atomic(paths.receipt, receipt)
     with contextlib.suppress(OSError, ValueError):
         shared_readiness.clear_watch_transition(
@@ -3784,7 +3786,7 @@ def _live_keys(harness, lineage=None):
 
 
 def _follow_successor(watch_id, arm, receipt, again=None, told=None):
-    """Scene 5 (a target's /clear): a watch ended by a confirmed successor goes on at the end of
+    """A watch ended by a confirmed successor goes on at the end of
     its lineage, armed for the living steward holding it now (after the steward's own /clear, its
     successor) with the same until, wake and seat, while that steward still names its new ID or an
     old one with no row of its own (Fleet's `own_row`); that entry moves to the new ID. Asked again
@@ -3793,31 +3795,71 @@ def _follow_successor(watch_id, arm, receipt, again=None, told=None):
     takes the same way, its "successor" the target it watched, armed as its first notice ``told``
     it. 0 when a watch stands."""
     import dispatch_seat_handover as handover
-    agent, steward, named = arm.get("agent") or {}, arm.get("steward") or {}, receipt["successor_session_id"]
-    harness, seat, successor = agent.get("harness"), arm.get("steward_seat"), handover.chain_end(agent.get("harness"), named)[0]
+    from peer_read_context import PeerReadContext
+    agent, steward = arm.get("agent") or {}, arm.get("steward") or {}
+    origin = (agent.get("harness"), agent.get("session_id"))
+    named = (receipt.get("successor_harness") or origin[0], receipt["successor_session_id"])
+    seat = arm.get("steward_seat")
+
+    def current_target():
+        context = PeerReadContext()
+        with context.pinned_lineage():
+            current = handover.resolve_recipient("watch-target", harness=origin[0], session=origin[1],
+                                                 read_context=context)
+            if current.state == "unreadable":
+                return None
+            source = origin
+            if current.state == "no-handover" and named != origin:
+                # A native in-place observation can name a same-harness
+                # session without a booked succession row.
+                if named[0] != origin[0]:
+                    return None
+                source = named
+                current = handover.resolve_recipient("watch-target", harness=named[0], session=named[1],
+                                                     read_context=context)
+            if current.state == "unreadable":
+                return None
+            crossed = current.state == "confirmed" and handover.resolve_recipient(
+                "cross-harness-successor", harness=source[0], session=source[1], read_context=context).state == "confirmed"
+            return (current.harness, current.session_id), crossed
+
+    target = current_target()
+    if target is None:
+        return
+    successor_key, crossed = target
+    harness, successor = successor_key
     holder = (_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder") or {
         "harness": steward.get("harness"), "sid": steward.get("session_id")}
-    ids, rows = {agent.get("session_id"), named, successor} - {None}, functools.cache(lambda: _live_keys(harness))
-    lineage = functools.cache(lambda sid: named if (end := handover.chain_end(harness, sid)[0]) == sid == agent.get(
-        "session_id") and named in rows().get(sid, ((),))[0] else end)  # a successor seen in place, on its window's row
+    endpoints = {origin, named, successor_key}
+    rows = functools.cache(lambda: _live_keys(harness))
+    lineage = functools.cache(lambda sid: named[1] if (end := handover.chain_end(harness, sid)[0]) == sid == origin[1]
+                              and named[1] in rows().get(sid, ((),))[0] else end)
 
     own_row = getattr(peer_message._fleet_steward(), "own_row", None) or (lambda *_: False)  # no Fleet: no row drawn
 
-    def holds():  # the holder's marker keys naming the target, else the entries a role it holds has on it (their times)
-        mine = lambda e: e.get("harness") == harness and e.get("session_id") in ids and (  # noqa: E731
-            e["session_id"] == successor or not own_row(rows(), harness, lineage, e["session_id"]))
+    def holds(*, recheck=True):  # the holder's marker keys or inherited role entries with their original times
+        if recheck and current_target() != target:
+            return []
+
+        def mine(entry):
+            key = (entry.get("harness"), entry.get("session_id"))
+            return key in endpoints and (crossed or key == successor_key
+                                        or not own_row(rows(), harness, lineage, key[1]))
+
         marker = _read_json(peer_message.steward_marker_path(holder["harness"], holder["sid"])) or {}
         evidence = {id(entry) for entry in peer_message.steward_evidence_targets(marker)}
         keys = [key for key, entry in (marker.get("targets") or {}).items() if id(entry) in evidence and mine(entry)]
         return keys or [entry for row in peer_message.open_roles_of(holder["harness"], holder["sid"])
                         if row.get("holder") == holder for entry in row.get("targets") or () if mine(entry)]
-    root, wanted = _watch_root(), (successor, holder["sid"], sorted(arm.get("until") or []))
+    root = _watch_root()
+    wanted = (harness, successor, holder["harness"], holder["sid"], sorted(arm.get("until") or []))
     if (native_lifetime(holder["harness"], holder["sid"]) == "ended"
             or (seat and _seat_claim_path(root, arm.get("server") or "default", seat) in _ARMING) or any((
-                (other.get("agent") or {}).get("session_id"), (other.get("steward") or {}).get("session_id"),
+                (other.get("agent") or {}).get("harness"), (other.get("agent") or {}).get("session_id"),
+                (other.get("steward") or {}).get("harness"), (other.get("steward") or {}).get("session_id"),
                 sorted(other.get("until") or [])) == wanted and not _watch_ending(_watch_paths(other_id, root))
                 for other_id, other in _watch_entries(root) if isinstance(other, dict))  # or watched so already
-            or rows() is None or not holds()):  # the screen is read here: after the early outs, before the grant
+            or rows() is None or not holds(recheck=False)):  # the screen is read before the grant lock
         return
     wake = ("none", "auto") if arm.get("wake") == "hook" else (arm.get("wake") or "none", arm.get("wake_requested"))
     with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
@@ -4997,19 +5039,10 @@ def cmd_watch_run(args):
                     terminal_reason = "steward-exited"
                     break
                 if target_pidfd is not None and target_pidfd in ready:
-                    try:
-                        import dispatch_seat_handover as handover
-                        graph = handover.lineage_graph()
-                        successor, disposition = handover._chain_end(
-                            graph, expected_agent.get("harness"), expected_agent.get("session_id"))
-                    except Exception:
-                        successor, disposition = expected_agent.get("session_id"), "unresolved"
-                    if disposition == "successor" and successor != expected_agent.get("session_id"):
-                        terminal_reason = "session-replaced"
-                        state, agent = "session-replaced", expected_agent
-                    else:
-                        terminal_reason = "session-ended"
-                        state, agent = "session-ended", expected_agent
+                    # The receipt writer resolves the current target before
+                    # committing this exact process exit as the watch's end.
+                    terminal_reason = "session-ended"
+                    state, agent = terminal_reason, expected_agent
                     break
 
 
@@ -7237,9 +7270,17 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
             jobs_path, registry_view, selected=True)
     except (OSError, ValueError, RuntimeError, AttributeError):
         registry_generation = None
+    import dispatch_seat_handover as handover
     import peer_address
     changed, readiness_cache = False, {}
     census, markers = functools.cache(peer_address.native_sessions), functools.cache(_steward_marker_names)  # once a pass
+
+    @functools.cache
+    def current_target(harness, sid, exact):
+        return handover.resolve_recipient(
+            "cross-harness-successor" if exact else "watch-target",
+            harness=harness, session=sid, read_context=read_context)
+
     for (server, harness, sid, pane), watches in groups.items():
         try:
             payload = native_agent(harness, sid, pane=pane, server=server, census=census)
@@ -7249,80 +7290,51 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
         for watch_id, arm, paths in watches:
             expected = dict(arm.get("agent") or {})
             previous = _read_json(paths.observation) or {}
-            previous_wait = previous.get("native_wait") or {}
-            terminal_reason = None
-            successor_sid = None
-            if not isinstance(observed, dict):
-                lifetime = native_lifetime(
-                    harness, sid, pid=expected.get("pid"),
-                    pid_start=expected.get("pid_start"),
-                    pid_namespace=expected.get("pid_namespace"))
-                moved = why = None
-                if lifetime == "ended":
-                    terminal_reason = "session-ended"
-                else:
-                    try:
-                        import dispatch_seat_handover as handover
-                        graph = handover.lineage_graph()
-                        successor, disposition = handover._chain_end(graph, harness, sid)
-                        if disposition == "successor" and successor != sid:
-                            terminal_reason = "session-replaced"
-                            successor_sid = successor
-                    except Exception:
-                        pass
-                    # Read every pass until settled: the window's ledger may name the new session a pass late.
-                    if not terminal_reason and previous.get("state") != "terminal_pending":
-                        moved, why = _session_changed_in_place(harness, sid, expected, pane, census=census,
-                                                               steward=arm.get("steward"), markers=markers)
-                        if moved:
-                            terminal_reason, successor_sid = "session-replaced", moved
-                if terminal_reason:
-                    current = {**previous, "schema_version": _WATCH_SCHEMA,
-                               "watch_id": watch_id, "state": "terminal_pending",
-                               "reason": terminal_reason, "server": server,
-                               "native_wait": {"state": "result", "terminal_reason": terminal_reason,
-                                               "successor_session_id": successor_sid,
-                                               "agent": expected, "done_ts": _utc_now()},
-                               "observed_ts": _utc_now()}
-                    _publish_observation(paths, current)
-                    _wake_watch_observer(_read_json(paths.arm) or arm)
-                    changed = True
-                elif why and (previous.get("reason"), previous.get("unconfirmed")) != ("target-session-changed-unconfirmed", why):
-                    # The armed process now runs another session no lineage nor window joins to this one: say so,
-                    # why in one word (no receipt, no wake, no new deadline); `status` shows the reason.
-                    _publish_observation(paths, {
-                        **previous, "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
-                        "reason": "target-session-changed-unconfirmed", "unconfirmed": why, "server": server,
-                        "observed_ts": _utc_now()})
-                    changed = True
+            if previous.get("state") == "terminal_pending":
                 continue
-            current_pid, current_start = observed.get("pid"), observed.get("pid_start")
-            if (observed.get("agent") != harness
-                    or (observed.get("agent_session") or {}).get("value") != sid
-                    or observed.get("pane_id") not in {pane, "-"}
-                    or current_pid != expected.get("pid")
-                    or str(current_start or "") != str(expected.get("pid_start") or "")
-                    or observed.get("pid_namespace") != expected.get("pid_namespace")):
-                try:
-                    import dispatch_seat_handover as handover
-                    graph = handover.lineage_graph()
-                    successor, disposition = handover._chain_end(graph, harness, sid)
-                    if disposition == "successor" and successor != sid:
+            previous_wait = previous.get("native_wait") or {}
+            current_pid, current_start = (observed.get("pid"), observed.get("pid_start")) if isinstance(observed, dict) else (None, None)
+            exact = (isinstance(observed, dict) and observed.get("agent") == harness
+                     and (observed.get("agent_session") or {}).get("value") == sid
+                     and observed.get("pane_id") in {pane, "-"}
+                     and current_pid == expected.get("pid")
+                     and str(current_start or "") == str(expected.get("pid_start") or "")
+                     and observed.get("pid_namespace") == expected.get("pid_namespace"))
+            current = current_target(harness, sid, exact)
+            terminal_reason = None
+            successor = {}
+            if current.state == "confirmed":
+                terminal_reason = "session-replaced"
+                successor = {"successor_harness": current.harness, "successor_session_id": current.session_id}
+            elif not isinstance(observed, dict):
+                if native_lifetime(harness, sid, pid=expected.get("pid"), pid_start=expected.get("pid_start"),
+                                   pid_namespace=expected.get("pid_namespace")) == "ended":
+                    terminal_reason = "session-ended"
+                elif current.state == "no-handover":
+                    # The window's ledger may name an in-place successor a pass late.
+                    moved, why = _session_changed_in_place(harness, sid, expected, pane, census=census,
+                                                           steward=arm.get("steward"), markers=markers)
+                    if moved:
                         terminal_reason = "session-replaced"
-                        successor_sid = successor
-                except Exception:
-                    pass
-                if terminal_reason:
-                    current = {**previous, "schema_version": _WATCH_SCHEMA,
-                               "watch_id": watch_id, "state": "terminal_pending",
-                               "reason": terminal_reason, "server": server,
-                               "native_wait": {"state": "result", "terminal_reason": terminal_reason,
-                                               "successor_session_id": successor_sid,
-                                               "agent": expected, "done_ts": _utc_now()},
-                               "observed_ts": _utc_now()}
-                    _publish_observation(paths, current)
-                    _wake_watch_observer(_read_json(paths.arm) or arm)
-                    changed = True
+                        successor = {"successor_harness": harness, "successor_session_id": moved}
+                    elif why and (previous.get("reason"), previous.get("unconfirmed")) != (
+                            "target-session-changed-unconfirmed", why):
+                        _publish_observation(paths, {
+                            **previous, "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
+                            "reason": "target-session-changed-unconfirmed", "unconfirmed": why, "server": server,
+                            "observed_ts": _utc_now()})
+                        changed = True
+            if terminal_reason:
+                _publish_observation(paths, {
+                    **previous, "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
+                    "state": "terminal_pending", "reason": terminal_reason, "server": server, "agent": expected,
+                    "native_wait": {"state": "result", "terminal_reason": terminal_reason,
+                                    **successor, "agent": expected, "done_ts": _utc_now()},
+                    "observed_ts": _utc_now()})
+                _wake_watch_observer(_read_json(paths.arm) or arm)
+                changed = True
+                continue
+            if not exact:
                 continue
             state = observed.get("agent_status") or "unknown"
             if state not in {"idle", "done", "blocked", "working", "unknown"}:
@@ -10565,7 +10577,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     me, keys, followed, ending = {"harness": steward_harness, "sid": steward_sid}, [], [], []
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
-    aimed = _aims_at(target_harness, target_sid, screens)  # an ID live on its own row is never another row's (as in Fleet)
+    aimed = _aims_at(target_harness, target_sid, screens, release=True)
     newer = lambda ts: before is not None and str(ts or "") > before  # noqa: E731 -- both `%Y-%m-%dT%H:%M:%SZ`
 
     def booked_open(key):

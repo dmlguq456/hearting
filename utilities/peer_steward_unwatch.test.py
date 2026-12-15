@@ -197,6 +197,9 @@ class UnwatchTest(f.GrantFixture):
         self.ps._preserve_watch_native_result_unknown(paths, arm, None, 'target-identity-unverified')
         self.ps._record_watch_native_result(paths, arm, {
             'agent_state': 'idle', 'agent': dict(arm['agent']), 'reason': 'native-turn-idle'})
+        self.ps._publish_observation(paths, {
+            'schema_version': 1, 'watch_id': WATCH_IDS['child-b'], 'state': 'terminal_pending',
+            'reason': 'session-replaced', 'server': 'default', 'agent': arm['agent']})
         observation = json.loads(paths.observation.read_text())
         self.assertEqual((observation['state'], observation['reason']), ('terminal_pending', 'target-released'))
         self.assertEqual(self.ps._terminal_watch_request(paths, arm['agent'], 'default'), 'target-released')
@@ -3925,6 +3928,70 @@ class OpenCodeToClaudeTakeoverTest(_Takeover, f.GrantFixture):
 
 class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):
     harness = 'claude'
+
+    def retire_to_codex(self):
+        self.armed_on_its_process()
+        self.h, self.PANE = 'codex', '%next'
+        self.window = self.tidy._pane_seat_of(self.PANE, endpoint=self.window.endpoint)
+        self.opened('x2', 'startup', before='x')
+        self.runs('x2', elsewhere=True)
+        self.ended.add('x')
+        row = self.ho.record_retire_handover('x', 'claude', 'x2', 'codex', successor_seat=self.window)
+        self.assertEqual(row['from'], {'harness': 'claude', 'sid': 'x'})
+
+    def test_retired_claude_target_projects_and_rearms_once_on_codex(self):
+        self.retire_to_codex()
+        # The old row can linger during the handover. Only the current target
+        # gets the relationship even before the watch itself is re-armed.
+        self.session('x', self.primary, harness='claude')
+        self.assertEqual(self.winners(), {'x2': 'a1'})
+        self.runner_pass()
+        self.runner_pass()
+        receipt = self.receipt(self.first)
+        self.assertEqual((receipt['state'], receipt['agent']['harness'], receipt['agent']['session_id']),
+                         ('session-replaced', 'claude', 'x'))
+        self.assertEqual((receipt['successor_harness'], receipt['successor_session_id']), ('codex', 'x2'))
+        watch_id = self.followed()
+        self.assertEqual(len(self.spawned), 1)
+        arm = self.ps._read_json(self.ps._watch_paths(watch_id, self.root).arm)
+        self.assertEqual((arm['agent']['harness'], arm['agent']['pane']), ('codex', '%next'))
+        marker = self.ps._read_json(f.peer_message.steward_marker_path('claude', 'a1'))
+        self.assertEqual(set(marker['targets']), {'x2'})
+        self.assertEqual(marker['targets']['x2']['ts'], f.TS)
+        self.assertEqual(self.winners(), {'x2': 'a1'})
+        answer = self.unwatch('a1', 'claude:x')
+        self.assertEqual(answer, (0, ['steward-target=released harness=claude session_id=x watches=1 marker=removed']))
+        self.assertEqual(self.receipt(watch_id)['reason'], 'target-released')
+        self.assertEqual((self.open_watches(), self.winners()), ([], {}))
+
+    def test_release_of_codex_during_retire_follow_does_not_restore_the_target(self):
+        self.retire_to_codex()
+        real, answers = self.ps._mark_observed, []
+
+        def release_before_grant(*args, **kwargs):
+            answers.append(self.unwatch('a1', 'codex:x2'))
+            return real(*args, **kwargs)
+
+        with mock.patch.object(self.ps, '_mark_observed', side_effect=release_before_grant):
+            self.runner_pass()
+        self.assertEqual(answers, [self.released('x2', 1)])
+        self.assertEqual(len(self.spawned), 1)
+        self.assertEqual(self.receipt(self.last_follow())['reason'], 'target-released')
+        self.assertEqual((self.targets_of('a1'), self.open_watches(), self.winners()), ({'-'}, [], {}))
+
+    def test_conflicting_retire_edges_never_select_either_successor(self):
+        self.retire_to_codex()
+        self.session('x3', self.primary, harness='opencode')
+        self.ho._append_transition_row(self.tidy.Seat('pane', 'd4' * 8), {
+            'event': 'handover', 'source': 'retire', 'ts': time.time(),
+            'from': {'harness': 'claude', 'sid': 'x'}, 'harness': 'opencode', 'sid': 'x3', 'bindings': [],
+        })
+        self.assertEqual(self.winners(), {})
+        self.runner_pass()
+        receipt = self.receipt(self.first)
+        self.assertEqual(receipt['state'], 'session-ended')
+        self.assertNotIn('successor_session_id', receipt)
+        self.assertEqual((self.targets_of('a1'), self.spawned), ({'x'}, []))
 
 
 class CodexTargetClearTest(_TargetClear, f.GrantFixture):

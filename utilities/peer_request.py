@@ -434,7 +434,7 @@ def _request_lineage(read_context):
 
 
 def _predecessors(harness, sid, *, read_context=None):
-    """Sessions whose confirmed successor is ``sid`` (reverse lineage, verified forward)."""
+    """Qualified sessions whose confirmed endpoint is ``(harness, sid)``."""
     with _request_lineage(read_context) as context:
         return _find_predecessors(harness, sid, context)
 
@@ -444,25 +444,27 @@ def _find_predecessors(harness, sid, read_context):
         import dispatch_seat_handover as handover
         from peer_read_context import PeerReadContext
         context = read_context or PeerReadContext(compact_lineage=True)
-        graph = (handover._pass_lineage_graph(context, reuse_compact=getattr(context, "compact_lineage", False))
-                 if read_context is not None
-                 else handover.lineage_graph(read_context=context))
-        reverse = {}
-        for edge_harness, origin, target in graph.edges:
-            if edge_harness == harness:
+        with context.pinned_lineage():
+            graph = (handover._pass_lineage_graph(context, reuse_compact=getattr(context, "compact_lineage", False))
+                     if read_context is not None
+                     else handover.lineage_graph(read_context=context))
+            reverse = {}
+            for origin, target in graph.seat_edges:
                 reverse.setdefault(target, set()).add(origin)
-        found, pending = [], list(reverse.get(sid, ()))
-        seen = {sid}
-        while pending:
-            origin = pending.pop()
-            if origin in seen or not _SAFE.fullmatch(origin or ""):
-                continue
-            seen.add(origin)
-            if follow({"harness": harness, "session_id": origin},
-                      read_context=context).get("session_id") == sid:
-                found.append(origin)
-            pending.extend(reverse.get(origin, ()))
-        return found
+            current = (harness, sid)
+            found, pending, seen = [], list(reverse.get(current, ())), {current}
+            while pending:
+                origin = pending.pop()
+                if origin in seen:
+                    continue
+                seen.add(origin)
+                old_harness, old_sid = origin
+                if old_harness in _HARNESSES and _SAFE.fullmatch(old_sid):
+                    endpoint = follow({"harness": old_harness, "session_id": old_sid}, read_context=context)
+                    if (endpoint["harness"], endpoint["session_id"]) == current:
+                        found.append(origin)
+                pending.extend(reverse.get(origin, ()))
+            return found
     except Exception:  # noqa: BLE001
         return []
 
@@ -1107,7 +1109,7 @@ def session_requests(harness, sid, *, read_context=None):
 
 def _session_requests(harness, sid, read_context):
     predecessors = _find_predecessors(harness, sid, read_context)
-    keys = {"%s:%s" % (harness, sid)} | {"%s:%s" % (harness, old) for old in predecessors}
+    keys = {f"{h}:{s}" for h, s in [(harness, sid), *predecessors]}
     me = {"harness": harness, "session_id": sid}
     out, received = [], []
     for request_id, (requester_key, recipient_key) in sorted(_index().items()):
