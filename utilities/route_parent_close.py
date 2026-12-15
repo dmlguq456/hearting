@@ -18,10 +18,12 @@ from datetime import datetime
 
 import dispatch_contract as DC
 import workflow_state as WS
+from dispatch_attempt_policy import readable_result
 from dispatch_registry_cache import registry_view
 from runtime_observation import file_generation
 
 NOTE = "cancelled-by-parent"
+ACCEPTED_BY_PARENT = "accepted-by-parent"
 OPEN = {"open", "running"}
 
 
@@ -1557,21 +1559,50 @@ def _finish_close(value, outcome, jobs, *, only=None):
 SETTLED_NODE_STATES = {"STAGE_SUCCEEDED", "CANCELLED", "FAILED_TERMINAL"}
 
 
-def _cancel_ledger(route, ledger, *, legal_only=False):
+def _cancel_ledger(route, ledger, *, legal_only=False, reason=NOTE):
     """The ledger a parent's close leaves: every node not settled and the workflow CANCELLED.
 
     `legal_only`: a state the vocabulary does not let move to CANCELLED is left as it is (the COMPLETE an
     earlier turn of the route reached stays that turn's record) instead of refusing the close."""
     state = ledger.state()
+    evidence = {"reason": reason}
     for node in route.get("nodes", []):
         previous = (state["nodes"].get(node["id"]) or {}).get("state")
         if previous not in SETTLED_NODE_STATES and not (
                 legal_only and previous and not WS.can_transition(previous, "CANCELLED", ledger.registry_path)):
-            ledger.record(node["id"], "CANCELLED", evidence={"reason": NOTE}, actor="parent-close")
+            ledger.record(node["id"], "CANCELLED", evidence=evidence, actor="parent-close")
     current = ledger.state()["workflow_state"]
     if current != "CANCELLED" and not (
             legal_only and not WS.can_transition(current, "CANCELLED", ledger.registry_path)):
-        ledger.set_workflow_state("CANCELLED", evidence={"reason": NOTE}, actor="parent-close")
+        ledger.set_workflow_state("CANCELLED", evidence=evidence, actor="parent-close")
+
+
+def _ended_owner(route, jobs):
+    try:
+        owners = [(fields, meta) for fields, meta in _rows(jobs).values()
+                  if meta.get("worker_type") == "owner" and str(meta.get("dispatch_depth")) == "1"
+                  and route["route_id"] in {meta.get("owner_route_id"), meta.get("route_id")}]
+    except (OSError, ValueError):
+        return None
+    if not owners:
+        return None
+    fields, latest = owners[-1]
+    status = fields[1]
+    if (status in OPEN or DC.committed_outcome(status, latest) not in ENDED_WITHOUT_PASS
+            or DC.terminal_conflict_pending(latest)):
+        return None
+    return latest
+
+
+def ended_owner_has_result(route, *, jobs=None):
+    """The latest owner ended with a committed FAIL or BLOCKED for this route revision."""
+    latest = _ended_owner(route, jobs_path(jobs))
+    if latest is None or not readable_result(latest):
+        return False
+    return (route["route_id"], route["route_hash"]) in (
+        (latest.get("owner_route_id"), latest.get("owner_route_hash")),
+        (latest.get("route_id"), latest.get("route_hash")),
+    )
 
 
 def finish_ended_owner_close(route, outcome, *, jobs=None):
@@ -1592,17 +1623,7 @@ def finish_ended_owner_close(route, outcome, *, jobs=None):
     if outcome.get("terminal_gate_proven") is True:
         return False
     jobs = jobs_path(jobs)
-    try:
-        owners = [(fields, meta) for _aid, (fields, meta) in _rows(jobs).items()
-                  if meta.get("worker_type") == "owner" and str(meta.get("dispatch_depth")) == "1"
-                  and route["route_id"] in {meta.get("owner_route_id"), meta.get("route_id")}]
-    except (OSError, ValueError):
-        return False     # an unreadable registry decides nothing; the closure is the record
-    if not owners:
-        return False
-    status, latest = owners[-1][0][1], owners[-1][1]
-    if (status in OPEN or DC.committed_outcome(status, latest) not in ENDED_WITHOUT_PASS
-            or DC.terminal_conflict_pending(latest)):
+    if _ended_owner(route, jobs) is None:
         return False
     cycle = _open_cycle(route)
     if cycle is None:
@@ -1611,9 +1632,10 @@ def finish_ended_owner_close(route, outcome, *, jobs=None):
         return False     # a continuation shares this cycle; its own end decides it
     if jobs.exists():
         ledger = WS.WorkflowLedger(route["route_id"], route["route_hash"], jobs=jobs)
+        reason = ACCEPTED_BY_PARENT if outcome.get("reason") == ACCEPTED_BY_PARENT else NOTE
         try:
             with ledger.lock():
-                _cancel_ledger(route, ledger, legal_only=True)
+                _cancel_ledger(route, ledger, legal_only=True, reason=reason)
         except (OSError, ValueError, WS.WorkflowStateError):
             pass
     return _finish_existing_cycle(route, jobs=jobs, lock_timeout=5.0)

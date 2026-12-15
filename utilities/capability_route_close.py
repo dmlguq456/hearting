@@ -27,7 +27,7 @@ from dispatch_contract import (
 from codex_dispatch_terminal import inspect_terminal_attempt
 
 from capability_route_base import (
-    _exclusive_lock, arbitration_path, atomic_write, canonical_route_path,
+    UI_TEXT, _exclusive_lock, arbitration_path, atomic_write, canonical_route_path,
     canonical_routes_dir, classify_route_location, completion_dir,
     owner_merge_auxiliary_groups, route_path_is_exact, ROUTE_SCHEMA_VERSION,
 )
@@ -321,6 +321,18 @@ def retire_stale_closure(route_file):
 
 def outcome_path(route_file):
     path=Path(route_file); return path.with_name(path.stem+".outcome.json")
+
+
+def parent_acceptance_fields(outcome):
+    """Display the disposition of an exact outcome without changing its gate status."""
+    if outcome.get("terminal_gate_proven") is not False:
+        return {}
+    from route_parent_close import ACCEPTED_BY_PARENT
+    if outcome.get("reason") == ACCEPTED_BY_PARENT:
+        return {"close_reason": ACCEPTED_BY_PARENT,
+                "close_label": UI_TEXT.translator()("route.close.accepted_by_parent")}
+    return {}
+
 
 def _head_commit(cwd):
     probe=subprocess.run(["git","-C",str(cwd),"rev-parse","HEAD"],text=True,capture_output=True)
@@ -651,13 +663,16 @@ def close_route(route, route_file, commit=None, summary=None, publication=None,
                 terminal_commit_id=None, expected_owner_attempt_id=None,
                 expected_producer_binding_digest=None, inline_finish_id=None,
                 expected_summary_digest=None, inline_commit=None, autoclose=None,
-                registry_current=None):
+                registry_current=None, record_parent_acceptance=False):
     """Write the route's closure sidecar (or replay the one already written).
 
     `registry_current` is the closing reader's own catalog verdict: a caller that
     already ran `verify_route` passes its `_registry_current`; otherwise the verdict
     is computed here. A `_registry_current` carried in `route` is never read, since a
     route file can hold that key without changing its hash.
+
+    The explicit parent close may record acceptance of an ended owner's result.
+    The observed HEAD fallback is not an explicitly supplied result.
     """
     import route_parent_close
     if route_parent_close.intent(route, jobs):
@@ -762,6 +777,10 @@ def close_route(route, route_file, commit=None, summary=None, publication=None,
                                  else bool(registry_current)),
              "route_location":classify_route_location(route_file,route["artifact_root"]),
              "terminal_gate_proven":terminal_gate_proven(gates),"terminal_gates":gates}
+    if (record_parent_acceptance and outcome["terminal_gate_proven"] is False
+            and ((commit or "").strip() or (summary or "").strip())
+            and route_parent_close.ended_owner_has_result(route, jobs=jobs)):
+        outcome["reason"] = route_parent_close.ACCEPTED_BY_PARENT
     if expected_terminal_marker_digest is not None:
         outcome["terminal_marker_digest"]=expected_terminal_marker_digest
     if terminal_commit_id is not None:
@@ -1006,6 +1025,8 @@ def route_status(artifact_root, *, diagnostics=None, open_only=False, only=None)
                     row["finish_updates"]=finish_state["updates"]
                 row["stale_closure"]=closure.get("route_hash")!=raw.get("route_hash")
                 row["registry_current"]=closure.get("registry_current",True)
+                if not row["stale_closure"] and closure.get("route_id") == row["route_id"]:
+                    row.update(parent_acceptance_fields(closure))
                 if (raw.get("route_plan") is not None and closure.get("terminal_gate_proven") is True
                         and not closure.get("autoclose") and not row["stale_closure"]):
                     import route_plan as RP
