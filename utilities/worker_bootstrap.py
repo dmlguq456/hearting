@@ -1357,6 +1357,10 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
                     route, node, jobs, reviewed_evidence=explicit_input, record_auto_revisions=False)
             except (dispatch.DispatchNodeError, OSError, ValueError, KeyError, TypeError) as exc:
                 reason = getattr(exc, "reason", type(exc).__name__)
+                if reason == "reviewed-evidence-producer-unproven":
+                    return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
+                            "exhausted_recovery": {"recovery_hint": f"The current plan could not be read ({reason}). "
+                                "Restore the published plan or have its producer publish a corrected revision before review."}}
                 return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
                         "exhausted_recovery": {"recovery_hint": f"The review budget or current input could not be read ({reason}); report the open finding without assuming another round or a current PASS."}}
             if admission.budget.state in {"blocked-live", "blocked-unsettled"}:

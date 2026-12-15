@@ -3883,6 +3883,88 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(R._review_fix_targets({**record, 'proof_digest': 'wrong'}, self.jobs, rows), [])
         self.assertEqual(R._review_fix_targets({**record, 'route_hash': 'wrong'}, self.jobs, rows), [])
 
+    def test_corrected_review_after_owner_replacement(self):
+        self._check_review_handoff(replace_owner=True)
+
+    def test_corrected_review_after_reusing_a_passing_peer(self):
+        self._check_review_handoff(reuse_peer=True)
+
+    def test_replacement_restarts_one_review_reusing_its_predecessors_pass(self):
+        self._check_review_handoff(replace_owner=True, reuse_peer=True)
+
+    def _check_review_handoff(self, *, replace_owner=False, reuse_peer=False):
+        """Exercise the actual correction claim through the source review and test gates."""
+        import dispatch_owner_input as inbox
+        spec = importlib.util.spec_from_file_location("replacement_review_scenario",
+            Path(__file__).with_name("review_source_subject_integration.test.py"))
+        source = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {spec.name: source}):
+            spec.loader.exec_module(source)
+        work = source.SourceSubjectIntegrationTest()
+        self.addCleanup(work.doCleanups)
+        work.setUp()
+        work.solo_strong()
+        self.root, self.jobs, self.path, self.route = work.repo, work.jobs, work.route_file, work.route
+        R._route.return_value = self.path, self.route
+        self.args.jobs_path, self.args.worktree = self.jobs, str(work.repo)
+        self.args.route_id, self.args.route_node = self.route["route_id"], "one-shot"
+        self.meta.update(route_id=self.args.route_id, route_hash=self.route["route_hash"], route_node="one-shot")
+        self.meta.update(D.parse_registry_metadata(R.seal_launch_input(self.args, 'codex', 'the raw task')))
+        if replace_owner:
+            owner = self._runtime_end()
+        else:
+            self._failed_owner(test_fails=0)
+            work.solo_strong()
+        primary, peer = 'impl-review', 'impl-review-alternative'
+        write = work._row
+        aid = 'att-source'
+
+        def owned(meta, *args, **kwargs):
+            attempt = meta['attempt_id']
+            batch = 'a' if '-A' in attempt else 'b'
+            if reuse_peer and attempt == 'att-primary-B':
+                batch = 'c'
+            return write({**meta, 'parent_attempt_id': aid, 'parallel_group': primary,
+                          'batch_manifest_sha256': 'sha256:' + batch * 64}, *args, **kwargs)
+
+        with mock.patch.object(work, '_row', side_effect=owned):
+            work.blocked_leg(primary, 'att-primary-A')
+            work.blocked_leg(peer, 'att-peer-A')
+            work.commit('B')
+            if reuse_peer:
+                work.prepare_review('att-primary-B-no-verdict', note='dead-invalid-envelope')
+            work.review_leg(peer, 'att-peer-B')
+            if not (replace_owner and reuse_peer):
+                work.blocked_leg(primary, 'att-primary-B')
+        if replace_owner:
+            successor = self._successor(self._claim_runtime_end(), owner, status='open', launch_started='1')
+            aid = successor['attempt_id']
+            inbox.initialize_owner_input(self.jobs, aid, 'claude-next-turn')
+            if reuse_peer:
+                with mock.patch.object(work, '_row', side_effect=owned):
+                    work.blocked_leg(primary, 'att-primary-B')
+            self._die(successor, note='dead-worker-fail', failure_class='fail', terminal_event='dispatch.supervisor.done')
+        work.commit('C')
+        self.assertTrue(self._answer(aid=aid, text='verify the final correction', request_id='verified-fix')['retained'])
+        record = R.claim(self.jobs, aid)
+        self.assertEqual(record['proof']['answers'], ['att-primary-B'])
+
+        def budget(node):
+            return source.DISPATCH_NODE.admit_round(self.route, work.get_node(node), self.jobs,
+                                                    record_auto_revisions=False).budget
+
+        self.assertEqual(work.start_test(), [primary, peer])
+        for name, kind in [(primary, 'closure-check'), (peer, 'delta-review')]:
+            current = budget(name)
+            self.assertEqual((current.state, current.round_kind, current.verdict_rounds), ('admit', kind, 2))
+        work.review_leg(primary, 'att-primary-C')
+        self.assertEqual(work.start_test(), [peer])
+        self.assertEqual(budget(peer).state, 'admit')
+        work.review_leg(peer, 'att-peer-C')
+        self.assertIsNone(work.start_test())
+        work.commit('D')
+        self.assertEqual([budget(name).state for name in (primary, peer)], ['exhausted'] * 2)
+
     def test_approved_fix_retains_owner_closed_review_and_repairs_old_claim_read_only(self):
         import route_authority as RA
         import review_round_cap as CAP

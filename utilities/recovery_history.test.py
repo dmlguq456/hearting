@@ -142,6 +142,23 @@ class RecoveryHistoryTests(unittest.TestCase):
         self.assertEqual({member["harness"] for member in payload["manifest"]["members"]}, {"codex", "claude", "opencode"})
         self.assertEqual(self.jobs.read_bytes(), before)
 
+    def test_restarted_review_matches_the_reused_attempt_in_its_sealed_manifest(self):
+        import dispatch_replacement
+        import review_source_subject
+        self.seal()
+        failed, peer = ({**m, "parallel_group": "work", "review_subject_digest": "b" * 64}
+                        for m in self.rows[:2])
+        peer["batch_manifest_sha256"] = "sha256:" + "a" * 64
+        binding = {"family": "source", "source_epoch": 1}
+        same = dispatch_replacement._same_review_group
+        with mock.patch.object(review_source_subject, "read_binding", return_value=binding):
+            self.assertTrue(same(self.jobs, failed, peer))
+            self.assertFalse(same(self.jobs, failed, {**peer, "attempt_id": "att-unrelated"}))
+            self.assertFalse(same(self.jobs, {**failed, "batch_leg_sha256": "sha256:" + "0" * 64}, peer))
+        with mock.patch.object(review_source_subject, "read_binding",
+                               side_effect=[binding, {**binding, "source_epoch": 0}]):
+            self.assertFalse(same(self.jobs, failed, peer))
+
     def test_payload_absent_uses_original_route_axes_and_model_demand(self):
         before = self.jobs.read_bytes()
         payload = self.partial_input()

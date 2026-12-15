@@ -444,7 +444,8 @@ def admit_round(route, node, jobs, *, owner_attempt_id=None, exclude_slug=None, 
   try:
    reviewed_input = resolve_input(route,node,jobs,reviewed_evidence)
   except DispatchContractError:
-   if reviewed_evidence or route.get("ancestor_plan_refresh"):
+   if (reviewed_evidence or route.get("ancestor_plan_refresh")
+       or (has_plan_producer(route, node) and any(m.get("review_input_digest") for _, m in classified_rows))):
     raise
    # An unresolved legacy input keeps its node budget. The existing completion
    # and launch gates retain their exact producer/integrity refusal.

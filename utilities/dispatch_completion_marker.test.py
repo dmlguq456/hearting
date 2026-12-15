@@ -3094,6 +3094,7 @@ class CompletionMarkerTest(unittest.TestCase):
                 ROUTE.owner_closure_plan(route, node, memo, self.jobs, attempts[-1])
 
     def test_review_notice_follows_current_producer_after_plan_moves(self):
+        import dispatch_completion_join as join
         import review_input
         import review_round_cap as cap
         import worker_bootstrap as bootstrap
@@ -3114,12 +3115,32 @@ class CompletionMarkerTest(unittest.TestCase):
                 else:
                     ROUTE.publish_revision_locked(route, "plan", path, jobs=self.jobs, basis="user-direction",
                                                   direction=f"move-{name}", author_attempt_id=owner)
+                if i == 2:
+                    receipt = {"children": [{"attempt_id": "att-move-A", "required_action": "inspect-done-failure"}]}
+                    def notice_text():
+                        return join.completion_followup_text(receipt, jobs=str(self.jobs))
+                    self.assertIn(str(path), notice_text())
+                    parked = path.rename(path.with_name("in-transit.md"))
+                    try:
+                        missing = notice_text()
+                        self.assertIn(str(review), missing)
+                        self.assertIn("reviewed-evidence-producer-unproven", missing)
+                        self.assertIn("restore", missing.lower())
+                        self.assertNotIn("stage-dispatch-fallback", missing)
+                        with self.assertRaises(D.DispatchContractError) as refused:
+                            DISPATCH_NODE.admit_round(route, node, self.jobs, record_auto_revisions=False)
+                        self.assertEqual(refused.exception.reason, "reviewed-evidence-producer-unproven")
+                    finally:
+                        parked.rename(path)
+                    self.assertIn(str(path), notice_text())
+                    self.assertEqual(review_input.resolve_input(route, node, self.jobs)["path"], str(path))
                 if i < 3:
                     attempt = f"att-move-{name}"
                     review = self.review_blocking_row(attempt, i, directory=output)
                     self.sd161_bind_row(route, attempt, path)
                     binding = SUBJECT.seal_attempt(self.jobs, route, node, attempt,
                         worktree=self.repo, attempt_metadata=self.read_row(attempt)[1])
+                    binding = {**binding, "route_file": str(self.current_route_file)}
                     self.jobs.write_text("\n".join(line + ("," + ",".join(f"{k}={v}" for k, v in binding.items())
                         if f"attempt_id={attempt}," in line else "") for line in self.jobs.read_text().splitlines()) + "\n")
                 if i == 1:

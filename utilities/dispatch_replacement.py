@@ -1980,12 +1980,37 @@ def _approved_fix_answers(record, jobs, rows=None):
     return answers
 
 
+def _same_review_group(jobs, failure, peer):
+    """A restarted leg can reuse the other leg's settled PASS on the same revision."""
+    group = failure.get('parallel_group')
+    if (not group or group != peer.get('parallel_group')
+            or failure['review_subject_digest'] != peer['review_subject_digest']):
+        return False
+    if failure.get('batch_manifest_sha256') == peer.get('batch_manifest_sha256'):
+        return True
+    from review_source_subject import read_binding
+    from recovery_history import read_batch_input, RecoveryHistoryError
+    try:
+        # A physical batch is a launch, not a subject. The old PASS keeps its
+        # own batch id. In a sealed restart the new manifest names that peer.
+        left, right = read_binding(jobs, failure), read_binding(jobs, peer)
+        if any(left.get(k) != right.get(k) for k in ('family', 'source_epoch')):
+            return False
+        if failure.get('batch_leg_sha256'):
+            manifest = read_batch_input(jobs, [failure], group=group)['manifest']
+            return any(m['attempt_id'] == peer['attempt_id'] and m['route_node'] == peer['route_node']
+                       for m in manifest['members'])
+        return True  # Older rows have only the group and immutable subject bindings.
+    except (OSError, ValueError, KeyError, TypeError, RecoveryHistoryError):
+        return False
+
+
 def _review_fix_targets(record, jobs, rows):
     """Recover a corrected owner's last blocking reviews and their passing peers.
 
     Older claims dropped an exhausted FAIL when the source had already
-    changed. Only the original owner's settled children can supply that
-    missing link. A later owner, a prior round or an unrelated PASS cannot.
+    changed. Keep exact pins across proven owner handoffs. Only the original
+    owner's own settled failures can supply missing historical pins.
     """
     import review_round_cap as rounds
     original = record.get('original_attempt_id')
@@ -2004,23 +2029,29 @@ def _review_fix_targets(record, jobs, rows):
             return []
     except (OSError, ValueError, DC.DispatchContractError):
         return []
-    latest = {}
-    for fields, meta in rows.values():
-        if (meta.get('parent_attempt_id') == original and meta.get('worker_type') == 'review'
-                and (meta.get('route_id'), meta.get('route_hash')) == identity
-                and meta.get('route_node') and not route_authority.no_stage_authority(meta)
-                and not DC.terminal_attempt_never_started(fields[1], meta)
-                and rounds.classify_round_row(fields[1], meta, worker_type='review') == 'verdict'):
-            latest[meta['route_node']] = meta
+    pins = set(proof.get('answers') or ())
+    settled = [m for fields, m in rows.values() if m.get('worker_type') == 'review'
+               and (m.get('route_id'), m.get('route_hash')) == identity
+               and m.get('route_node') and not route_authority.no_stage_authority(m)
+               and not DC.terminal_attempt_never_started(fields[1], m)
+               and rounds.classify_round_row(fields[1], m, worker_type='review') == 'verdict']
+    # The reported failure or its passing peer can belong to a predecessor.
+    # A claim alone does not prove a launched handoff. The reporting owner
+    # may itself have been replaced since, so use history, not the live tip.
+    owners = {original}
+    if pins and owner.get('replacement_original_attempt_id'):
+        parents = {m.get('parent_attempt_id') for m in settled}
+        earlier = {p for p in parents - owners if p in rows and rows[p][1].get('worker_type') == 'owner'}
+        if earlier:
+            _, _, history = _replacement_projection(jobs, earlier)
+            owners.update(p for p in earlier if original in history.get(p, ()))
+    latest = {m['route_node']: m for m in settled if m.get('parent_attempt_id') in owners}
     bound = [m for m in latest.values() if m.get('review_subject_digest') and not DC.owner_closure_shape(m)]
-    blocked = [m for m in bound if m.get('note') == rounds.REVIEW_BLOCKING_NOTE]
-    def group(m):
-        return m.get('parallel_group'), m.get('batch_manifest_sha256'), m['review_subject_digest']
-
-    groups = {group(m) for m in blocked if m.get('parallel_group')}
+    blocked = [m for m in bound if m.get('note') == rounds.REVIEW_BLOCKING_NOTE
+               and (m.get('parent_attempt_id') == original or m['attempt_id'] in pins)]
     return [m['attempt_id'] for m in bound if m in blocked or (
         m.get('note') in rounds.SUCCESS_NOTES and m.get('failure_class') != 'fail'
-        and group(m) in groups)]
+        and any(_same_review_group(jobs, failed, m) for failed in blocked))]
 
 
 def answered_fix_revisions(jobs, route_id):
