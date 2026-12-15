@@ -3073,6 +3073,39 @@ def pending_messages(recipient, *, deadline=None):
     return rows
 
 
+def _ordered_peer_row(row):
+    """An exact session sender's message with a receiver ref of its own."""
+    return (_valid_transfer_endpoint(row.get("from")) and not row.get("no_trailer")
+            and not row.get("first_input_closed")
+            and not (row.get("dispatch_notice") or row.get("dispatch_notices")))
+
+
+def prior_peer_delivery(row, recipient):
+    """Oldest unsettled message ahead of this shell delivery for the same pair.
+
+    A queued row or uncertain write still owns its place. The carrier may try a
+    pending head using its existing ref claim, which also handles dead claimants.
+    """
+    if (not row or row["state"] != "pending" or not _ordered_peer_row(row)
+            or not _pending_target_matches(row, recipient)):
+        return None
+    from peer_obligations import ObligationStore
+
+    order = (row["created"], row["ref"])
+    earlier = sorted(
+        (other for other in pending_messages(recipient)
+         if (other["created"], other["ref"]) < order
+         and _same_transfer_session(other["from"], row["from"])
+         and _ordered_peer_row(other)),
+        key=lambda other: (other["created"], other["ref"]),
+    )
+    store = ObligationStore()
+    for other in earlier:
+        if not _request_withdrawn(other) and not store.message_delivery_terminal(other):
+            return other
+    return None
+
+
 def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), receipt="target-form-open",
                          with_trailer=True, reference_evidence=None, first_input_process=None,
                          producer_binding=None, handoff=None, original_target=None, server=None,
@@ -3454,6 +3487,11 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
             return None
         if _registered_delivery_settled(row):
             return None
+        if receipt == "session-shell-inflight" and _ordered_peer_row(row):
+            # Recheck under the ref lock shared with delivery cancellation.
+            from peer_obligations import ObligationStore
+            if ObligationStore().message_delivery_terminal(row):
+                return None
         claim = {"token": secrets.token_hex(16), "pid": claimant.get("pid"),
                  "start": claimant.get("start"), "receipt": receipt,
                  "recipient": _rpc_claim_recipient(recipient)}
@@ -5442,6 +5480,11 @@ def _receive_peer_message(text, recipient, project="", *, summary_text=""):
                             exact_receiver_receipt=proof)
             _save_pending(received)
             _ack_registered_delivery(received)
+            if (pending["state"] != "received" and recipient["harness"] == "claude"
+                    and _ordered_peer_row(pending)):
+                from peer_obligations import ObligationStore
+                from shared_readiness import wake_runner
+                wake_runner(ObligationStore().root)
             _ack_watch_refs(received, recipient, "peer-message-exact-ref")
         else:
             # Preserve both the immutable target and the effective watch holder.

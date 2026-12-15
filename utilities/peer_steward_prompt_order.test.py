@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Order shell deliveries across the immediate sender and the obligation runner."""
+import contextlib
+import importlib.util
+import io
+import multiprocessing
+import os
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
+    runner = Path(__file__).resolve().parents[1] / "tools/run-tests.py"
+    os.execv(sys.executable, [sys.executable, str(runner), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+
+spec = importlib.util.spec_from_file_location(
+    "peer_steward_test_fixture", Path(__file__).resolve().with_name("peer_steward.test.py"))
+fixture = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = fixture
+spec.loader.exec_module(fixture)
+peer_steward = fixture.peer_steward
+
+
+class ShellPeerOrderTest(fixture._TmpRootMixin, unittest.TestCase):
+    """Exercise the real pending rows and claims from the sender and the runner."""
+
+    def setUp(self):
+        super().setUp()
+        import session_shell
+
+        self.shell = session_shell
+        self.peer = peer_steward.peer_message
+        self.store = peer_steward.peer_obligations.ObligationStore()
+        self.sender = {"harness": "claude", "session_id": "ordering-sender"}
+        self.recipient = {"harness": "claude", "session_id": "ordering-recipient"}
+        self.binding = {"sid": self.recipient["session_id"]}
+        self.busy = True
+        self.wire = self.tmp_root / "injected-refs"
+        self.wire.touch()
+        self.before_inject = None
+        self.transport_reply = {"ok": True}
+        for module, name, replacement in (
+            (peer_steward, "_current_shell_binding", {"return_value": (self.binding, "")}),
+            (self.shell, "exact_binding", {"return_value": (self.binding, "")}),
+            (self.shell, "control", {"side_effect": self.control}),
+        ):
+            patch = mock.patch.object(module, name, **replacement)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def control(self, binding, operation, **args):
+        self.assertEqual(binding, self.binding)
+        if operation == "status":
+            return {"ok": True, "state": "working" if self.busy else "idle",
+                    "empty": not self.busy, "epoch": 1}
+        self.assertEqual(operation, "inject")
+        if self.before_inject:
+            self.before_inject()
+        ref = args["ref"]
+        row = self.peer._read_pending(ref)
+        self.assertEqual(row["rpc_claim"], args["claim"])
+        self.assertIsNotNone(self.peer.begin_pending_write(row, recipient=self.recipient))
+        with self.wire.open("a") as wire:
+            wire.write(ref + "\n")
+        return self.transport_reply
+
+    def send(self, body, *, sender=None, request=None, refs=(), on_prepared=None):
+        sender = sender or self.sender
+        refs_sealed = []
+
+        def prepared(ref):
+            refs_sealed.append(ref)
+            if on_prepared:
+                on_prepared(ref)
+
+        args = SimpleNamespace(target=self.recipient["session_id"], ref=list(refs), no_trailer=False)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = peer_steward._cmd_prompt_native(
+                args, body, self.recipient["harness"], self.recipient["session_id"],
+                from_identity=(sender["session_id"], sender["harness"], ""),
+                from_name=None, binding=self.binding, on_prepared=prepared, request=request)
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual(len(refs_sealed), 1)
+        return refs_sealed[0]
+
+    def row(self, ref):
+        return self.peer._read_pending(ref)
+
+    def retry(self, ref):
+        duty = self.store.get("message-" + ref)
+        self.assertIsNotNone(duty)
+        peer_steward._resume_message_obligation(duty, self.store)
+
+    def receive(self, ref):
+        self.assertEqual(self.peer.receive_peer_message(self.row(ref)["text"], self.recipient), 0)
+        self.assertEqual(self.row(ref)["state"], "received")
+        self.assertEqual(self.store.get("message-" + ref)["delivery"], "acknowledged")
+
+    def injected(self):
+        return self.wire.read_text().splitlines()
+
+    def test_idle_second_send_uses_the_older_busy_ref_before_the_runner_retries(self):
+        import shared_readiness
+
+        first = self.send("first while working")
+        self.assertEqual(self.row(first)["held"]["reason"], "busy")
+        self.busy = False
+        second = self.send("second after idle")
+        self.assertEqual(self.injected(), [first])
+        self.assertEqual((self.row(first)["state"], self.row(second)["state"]), ("queued", "pending"))
+        self.retry(second)
+        self.assertEqual(self.injected(), [first], "a socket acceptance cannot release the next ref")
+        with mock.patch.object(shared_readiness, "wake_runner") as wake:
+            self.receive(first)
+        wake.assert_called_once_with(self.store.root)
+        self.retry(second)
+        self.receive(second)
+        self.retry(first)
+        self.retry(second)
+        self.assertEqual(self.injected(), [first, second])
+
+    def test_racing_immediate_senders_and_runner_share_the_oldest_claim(self):
+        processes = multiprocessing.get_context("fork")
+        claimed, release = processes.Event(), processes.Event()
+        senders_ready = processes.Barrier(2, timeout=15)
+        first = self.send("first, retained by the runner")
+        self.busy = False
+
+        def pause():
+            claimed.set()
+            self.assertTrue(release.wait(30))
+
+        def finish(child):
+            child.join(15)
+            if child.is_alive():
+                child.terminate()
+                child.join(10)
+                self.fail("fixture child did not finish")
+            self.assertEqual(child.exitcode, 0)
+
+        self.before_inject = pause
+        runner = processes.Process(target=self.retry, args=(first,))
+        runner.start()
+        self.before_inject = None
+        senders = []
+        try:
+            self.assertTrue(claimed.wait(15), "the runner did not reserve the first ref")
+            for body in ("second send in its own process", "third send in its own process"):
+                child = processes.Process(target=self.send, args=(body,),
+                                          kwargs={"on_prepared": lambda _ref: senders_ready.wait()})
+                child.start()
+                senders.append(child)
+            for child in senders:
+                finish(child)
+            self.assertEqual(self.injected(), [], "another sender process overtook the reserved ref")
+        finally:
+            release.set()
+            for child in senders:
+                if child.is_alive():
+                    child.terminate()
+                    child.join(10)
+            finish(runner)
+        self.receive(first)
+        rest = sorted(self.peer.pending_messages(self.recipient), key=lambda row: (row["created"], row["ref"]))
+        self.assertEqual(len(rest), 2)
+        second, third = (row["ref"] for row in rest)
+        self.retry(third)
+        self.assertEqual(self.injected(), [first, second])
+        self.receive(second)
+        self.retry(third)
+        self.receive(third)
+        self.assertEqual(self.injected(), [first, second, third])
+
+    def test_ambiguous_write_holds_its_pair_but_another_sender_proceeds(self):
+        first = self.send("first with an ambiguous host reply")
+        self.busy = False
+        self.transport_reply = {"ok": False, "reason": "timeout"}
+        self.retry(first)
+        self.assertEqual(self.row(first)["state"], "unverified")
+        self.transport_reply = {"ok": True}
+        second = self.send("same sender is still waiting")
+        self.retry(first)
+        self.retry(second)
+        self.assertEqual(self.injected(), [first])
+        # The same SID on another harness is a distinct peer sender.
+        other = self.send("another sender can go", sender=dict(self.sender, harness="codex"))
+        self.receive(other)
+        self.assertEqual(self.injected(), [first, other])
+        self.receive(first)
+        self.retry(second)
+        self.receive(second)
+        self.assertEqual(self.injected(), [first, other, second])
+
+    def test_withdrawn_request_does_not_wait_for_its_delivery_duty_to_close(self):
+        import peer_request
+
+        record, reservation = peer_request.open_request(self.sender, self.recipient, title="withdrawn")
+        request_id = record["id"]
+        first = self.send("request cancelled before delivery", refs=[peer_request.ref_for(request_id, 1, "request")],
+                          request={"seal": peer_request.request_seal(request_id, 1, "request"),
+                                   "line": "request cancelled before delivery", "ref": reservation["ref"]},
+                          on_prepared=lambda ref: peer_request.commit_open(request_id, ref))
+        peer_request.cancel(request_id)
+        self.assertTrue(self.peer._request_withdrawn(self.row(first)))
+        self.assertEqual(self.store.get("message-" + first)["state"], "pending")
+        self.busy = False
+        second = self.send("after a withdrawn request")
+        self.receive(second)
+        self.assertEqual(self.injected(), [second])
+
+    def test_cancelled_transport_releases_the_row_without_an_exact_receipt(self):
+        import shared_readiness
+
+        first = self.send("first, subsequently cancelled by transport")
+        duty = self.store.get("message-" + first)
+        with mock.patch.object(shared_readiness, "wake_runner") as wake:
+            self.assertEqual(self.peer.cancel_message_obligation(
+                first, duty_id=duty["id"], expected_revision=duty["revision"],
+                identity=duty["intent"]["identity"], message=self.row(first),
+                evidence={"kind": "recipient-session-absent", "server": "default",
+                          "census_complete": True, "session_absent": True, "census_endpoint": "default",
+                          **self.recipient}), "cancelled")
+        wake.assert_called_once_with(self.store.root)
+        self.assertEqual(self.row(first)["state"], "pending")
+        self.busy = False
+        second = self.send("after a cancelled delivery")
+        self.receive(second)
+        self.shell.deliver_pending(first, "claude", self.recipient["session_id"])
+        self.assertEqual(self.injected(), [second])
+
+
+if __name__ == "__main__":
+    unittest.main()
