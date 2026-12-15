@@ -439,8 +439,7 @@ const session = {
 };
 hooks = await AgentHarnessGuards({directory: dir, worktree: dir, client: {session, app: {log: async () => {}}},
   ...(cfg.v2 ? {nativeHost: "v2"} : {})});
-// Carrier ticks start work without returning its promise. Let their callbacks
-// run and join the real CLI children before observing the next event.
+// Join the real CLI children too: V1 timer callbacks do not return their work.
 const settle = async () => {
   do {
     await Promise.all([...children]);
@@ -475,7 +474,7 @@ for (const step of cfg.steps || []) {
   else if (kind === "idle") await idle(name === "hold");
   else if (kind === "turn") await runTurns();
   else if (kind === "status") { await hooks.event({event: {type: "session.status", properties: {sessionID: sid, status: {type: name}}}}); await settle() }
-  else if (kind === "tick") { for (const cb of intervals) cb(); await settle() }
+  else if (kind === "tick") { await Promise.all(intervals.map(cb => cb())); await settle() }
   else if (kind === "tool") await tool();
   else if (kind === "call") await modelCall(name || "call-" + (++k), false);   // a tool loop's next call
   else if (kind === "text") await person(name, [{type: "text", text: "the person's message " + name}], false);
