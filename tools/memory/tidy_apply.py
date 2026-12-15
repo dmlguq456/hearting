@@ -207,8 +207,9 @@ def _matches_journal_write(mem, con, op: dict, chain=()) -> bool:
     """Compare the live row with the evidence saved by this journal's writer."""
     rid = op["id"]
     after = op.get("after") or {}
-    if str(op.get("source") or "").startswith("pref:") and not _preference_head_matches(mem, con, op, chain):
-        return False
+    if "write_op" in op or str(op.get("source") or "").startswith("pref:"):
+        if not _journal_head_matches(mem, con, op, chain):
+            return False
     if "write_op" in op:
         state = mem._record_state(con, rid)
         return state is not None and op.get("applied_sha", {}).get(rid) == _undo_state_sha(state)
@@ -561,28 +562,40 @@ class Batch:
 
     def _new_record(self, action: dict, tier: str, rtype: str, source: str, label: str):
         mem = self.mem
-        con = mem.get_con()
-        try:
+        body = action["body"]
+        op = None
+        reason = "quality"
+
+        def guard(con):
+            nonlocal reason
+            # A competing write may already own this source or body. Decide
+            # under the writer lock before an upsert or reinforcement can run.
             if mem.find_by_source(tier, "project", rtype, source, self.pkey, con):
-                return None, "source-exists"
-            body = action["body"]
+                reason = "source-exists"
+                return True
             if mem.find_dup(tier, "project", mem.sanitize(body)[0], self.pkey, con=con):
-                return None, "duplicate"
-        finally:
-            con.close()
-        op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label)
+                reason = "duplicate"
+                return True
+            return False
+
+        def journal_write(con, operation_id):
+            nonlocal op
+            # Only an actual insertion has an operation for recovery to adopt.
+            rid = mem.find_by_source(tier, "project", rtype, source, self.pkey, con)
+            if not rid:
+                raise ApplyError("tidy add address missing during write")
+            op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label,
+                                     id=rid, after=_digest(con, rid), write_op=operation_id,
+                                     applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
+
         rid = mem.write_record(tier, "project", rtype, body, cwd_origin=self.pkey, source=source, quiet=True,
                                journal_action="tidy-" + label, journal_insert_only=True, journal_actor=ACTOR,
-                               journal_cwd=self.cwd,
+                               journal_cwd=self.cwd, guard=guard, before_commit=journal_write,
+                               dedup_body=False,
                                headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
         if not rid:
-            self.journal.drop(op)
-            return None, "quality"
-        con = mem.get_con()
-        try:
-            self.journal.done(op, id=rid, after=_digest(con, rid))
-        finally:
-            con.close()
+            return None, reason
+        self.journal.done(op)
         return (rid, op), ""
 
     def apply_actions(self, actions: list, budget: int, block_reason: Optional[str]) -> None:
@@ -657,7 +670,9 @@ class Batch:
             if pref is None and remaining <= 0:
                 self.result["discarded_over_budget"] += 1
                 continue
-            source = action.get("source_key") or "tidy-add:" + _sha(" ".join(action["body"].split()).lower())[:24]
+            # Old keys folded case. Reusing their prefix would still collide
+            # when a lowercase variant follows an older mixed-case record.
+            source = action.get("source_key") or "tidy-add:v2:" + _sha(" ".join(action["body"].split()))[:24]
             made, why = (self._write_preference(action, pref, kind, target, remaining) if pref
                          else self._new_record(action, tier, rtype, source, kind))
             if made is None and why == "over-budget":
@@ -666,7 +681,7 @@ class Batch:
             if made is None:
                 self.result["skipped"].append({"kind": kind, "reason": why, "index": index})
                 continue
-            rid, _op = made[:2]
+            rid = made[0]
             if made[2:] == ("updated",):  # the same rule said later: no new record
                 self.result["preference_updated"].append(rid)
                 continue
@@ -681,7 +696,18 @@ class Batch:
 
     def _supersede(self, index: int, old_id: str, new_id: str, created: bool = False) -> None:
         mem = self.mem
+        chain = self.journal.doc["ops"]
+        target_write = next((step for step in reversed(chain)
+                             if step.get("id") == new_id and step["state"] == "done"), None)
         op = None
+        changed = False
+
+        def guard(con):
+            # Linking advances the target's head. Check the original write
+            # before the link can obscure another writer's intervening update.
+            nonlocal changed
+            changed = target_write is None or not _matches_journal_write(mem, con, target_write, chain)
+            return changed
 
         def journal_write(con, operation_id):
             nonlocal op
@@ -694,23 +720,20 @@ class Batch:
                 applied_sha={old_id: _undo_state_sha(retired), new_id: _undo_state_sha(mem._record_state(con, new_id))},
                 restored_sha=_undo_state_sha({**retired, "status": "active", "superseded_by": None, "canonical_id": old_id}))
 
-        ok, text = _quiet(mem.supersede, old_id, new_id, before_commit=journal_write)
+        ok, text = _quiet(mem.supersede, old_id, new_id, guard=guard, before_commit=journal_write)
         if not ok:
             self.result["skipped"].append({"kind": "supersede", "reason": "supersede-refused: " + text[:120],
                                            "index": index})
-            if created:
-                # The new record was only made for this supersede; do not leave it in use.
-                self._retire_created(new_id)
+            if created and target_write and not changed:
+                # Cleanup also checks ownership under its own write lock.
+                marker = _marker(mem, self.batch_id, self.pkey, self.cwd)
+                if marker:
+                    _takedown(mem, new_id, marker, target_write, chain)
             return
         self.journal.done(op)
         if created and new_id in self.result["added"]:
             self.result["added"].remove(new_id)
         self.result["superseded"].append({"old": old_id, "new": new_id})
-
-    def _retire_created(self, rid: str) -> None:
-        marker = _marker(self.mem, self.batch_id, self.pkey, self.cwd)
-        if marker:  # a takedown by the undo marker, not a replacement preference
-            _quiet(self.mem.supersede, rid, marker, allow_origin_downgrade=True)
 
     def _reinforce(self, index: int, rid: str) -> None:
         mem = self.mem
@@ -924,7 +947,7 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
     if "write_op" in op:
         try:
             committed = con.execute("SELECT 1 FROM sync_objects WHERE op_id=?", (op["write_op"],)).fetchone()
-            if committed and op["op"] in ("add", "update"):
+            if committed and op["op"] in ("add", "update") and "planned" in op:
                 op["written"] = op.get("planned")
             return committed is not None
         except sqlite3.Error:
@@ -1130,15 +1153,26 @@ def _expected_head(chain, op: dict, rid: str) -> Optional[str]:
     return head
 
 
-def _preference_head_matches(mem, con, op, chain):
+def _journal_head_matches(mem, con, op, chain):
     """Trace through this batch's references and fully reversed changes to the original write."""
     rid, expected = op["id"], op.get("write_op")
     heads = _heads(con, rid)
     if not heads or len(heads) != 1:
         return False
+    # A reference names a record. Its intervening writes must be this
+    # batch's own operations, in order, all the way back to its insertion.
+    writes = [step for step in chain if step.get("id") == rid
+              and step["seq"] <= op["seq"] and step.get("state") == "done"]
+    first, updates = op, []
+    if expected and writes and writes[0]["op"] == "add":
+        first = writes[0]
+        expected = first.get("write_op")
+        if not expected:
+            return False
+        updates = [step.get("write_op") for step in writes[1:]]
     linked = {step["old_id"]: step.get("write_op") for step in chain if step.get("op") == "supersede"
               and step.get("new_id") == rid and step.get("state") in ("done", "undone")
-              and step["seq"] > op["seq"]}
+              and step["seq"] > first["seq"]}
     legacy_reason = "record-write" if op["op"] == "add" else "source-upsert"
     current, pending, seen = heads[0], [], set()
     reversed_writes = {"tidy-undo-update": "source-upsert", "tidy-undo-reinforce": "reinforce"}
@@ -1173,6 +1207,8 @@ def _preference_head_matches(mem, con, op, chain):
                 return False
         elif kind != "put":
             return False
+        elif updates and current == updates[-1] and not pending:
+            updates.pop()
         elif reason in reversed_writes:
             pending.append(reversed_writes[reason])
         elif pending and reason == pending[-1]:
@@ -1180,7 +1216,7 @@ def _preference_head_matches(mem, con, op, chain):
         else:
             return False
         current = parents[0]
-    return not pending
+    return not pending and not updates
 
 
 def _matches_action(mem, con, op: dict, rid: str, expected: dict, chain=()) -> bool:

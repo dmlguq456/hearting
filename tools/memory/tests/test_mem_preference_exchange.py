@@ -344,16 +344,25 @@ class PreferenceExchangeEdgeTest(PreferenceExchangeTest):
                 variants = json.loads(self.mem("a", "show-conflict", rid, "--json").stdout)["variants"]
                 self.mem("a", "resolve", rid, LAST, "--headline", "My chosen title",
                          "--parents", *(v["op_id"] for v in variants))
-                # Continue the batch at the linked step after a person resolved its new record.
-                self.driver("a", (
+                # A resolution after insertion must stop a new link before it changes either store.
+                setup = (
                     "import os, tidy_apply as ta\n"
                     "os.environ['MEM_ACTOR'] = ta.ACTOR\n"
                     f"directory = ta.run_dir({batch!r})\n"
                     "journal = ta.Journal.load(directory)\n"
                     f"batch = ta.Batch(mem, {batch!r}, os.getcwd(), journal.doc['project_key'], directory)\n"
-                    "batch.journal = journal\n"
-                    f"batch._supersede(1, {old!r}, {rid!r})\n"))
+                    "batch.journal = journal\n")
+                link = f"batch._supersede(1, {old!r}, {rid!r})\n"
                 journal = self.root / "state-a/hearting/session-tidy/runs" / batch / "undo.json"
+                resolved = self.stored("a")
+                self.driver("a", setup + link)
+                self.assertEqual(self.stored("a"), resolved)
+                self.assertEqual([op["op"] for op in json.loads(journal.read_text())["ops"]], ["add"])
+
+                # Recreate an older writer's already committed link. Undo must
+                # also protect the resolution when reading either journal format.
+                self.driver("a", setup + "from unittest.mock import patch\n"
+                            "with patch.object(ta, '_matches_journal_write', return_value=True):\n    " + link)
                 doc = json.loads(journal.read_text())
                 self.assertEqual([op["op"] for op in doc["ops"]], ["add", "supersede"])
                 if legacy:
