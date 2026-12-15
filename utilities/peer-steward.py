@@ -2541,7 +2541,7 @@ def _retire_pane_info(pane, timeout=5, *, server=None):
         return None
 
 
-def _wrapped_foreground(pane, harness, info):
+def _wrapped_foreground(pane, harness, info, *, allow_unselected=False):
     """The native lifetime behind a proved carrier; never reinterpret the owner as native.
 
     The pane's shell seat (``session_shell.pane_seat``) already proves that this
@@ -2553,7 +2553,8 @@ def _wrapped_foreground(pane, harness, info):
         return None, False
     observed = False
     try:
-        binding, reason = _pane_shell_binding_result(pane, harness, info=info)
+        binding, reason = _pane_shell_binding_result(pane, harness, info=info,
+            **({"allow_unselected": True} if allow_unselected else {}))
         if binding is None:
             return None, bool(reason)
         observed = True
@@ -9183,7 +9184,8 @@ def receiver_idle(recipient, pane, *, peer=True):
         clear._continue(seat.key, req["nonce"], clear._run_continue)
 
 
-def _pane_shell_binding_result(pane, harness, sid=None, *, expected=None, info=None, server=None):
+def _pane_shell_binding_result(pane, harness, sid=None, *, expected=None, info=None, server=None,
+                               allow_unselected=False):
     """Join a native attachment to this pane's exact current foreground owner."""
     import session_shell
     # The outer foreground is the retained PTY owner, not the native TUI on its
@@ -9232,7 +9234,8 @@ def _pane_shell_binding_result(pane, harness, sid=None, *, expected=None, info=N
             if _seat_claims_no_session(binding):
                 # The host has not been told the session its native already proves: the
                 # native's own record names it, as with no seat (peer_address.native_sessions).
-                return None, None
+                # A first-input handoff needs the born process, even while the SID is unsettled.
+                return (binding if allow_unselected else None), None
             return None, "target-identity-changed"
     return binding, None
 
@@ -9485,6 +9488,16 @@ def _window_first_input(identity):
     return proof if peer_message._valid_first_input_process(proof) else None
 
 
+def _handoff_successor_foreground(candidate):
+    """Find the native lifetime even if the host has yet to publish its first SID."""
+    pane, harness, info = candidate["pane"], candidate["harness"], candidate["_pane_info"]
+    if not peer_message.usable_session_id(candidate.get("session_id")):
+        wrapped, observed = _wrapped_foreground(pane, harness, info, allow_unselected=True)
+        if observed:
+            return wrapped
+    return _retire_foreground(pane, harness, strict=False, info=info)
+
+
 def _handoff_window_candidate(row, proof):
     """Observe the booked window again without resolving a replacement by name."""
     pane, harness = proof["pane_id"], proof["harness"]
@@ -9495,7 +9508,7 @@ def _handoff_window_candidate(row, proof):
     current, reason = _prompt_current_candidate(pane, expected_harness=harness)
     if current is None:
         return None, "target-process-changed" if reason in {"target-not-found", "target-identity-changed"} else reason
-    foreground = _retire_foreground(pane, harness, strict=False, info=current["_pane_info"])
+    foreground = _handoff_successor_foreground(current)
     if foreground is None:
         return None, "target-identity-unverified"
     if (foreground["pid"], foreground["start"]) != (proof["pid"], proof["start"]):

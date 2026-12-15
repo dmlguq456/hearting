@@ -1627,6 +1627,8 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
             successor_candidate, error, _panes = steward._resolve_prompt_target(target, allow_unselected=True)
             if successor_candidate is None:
                 return f"prompted=false reason={error or 'target-identity-unverified'}", 5, "none"
+        successor_candidate = dict(successor_candidate, session_id=steward.peer_message.usable_session_id(
+            successor_candidate.get("session_id")))
         if sender is not None:
             sender_sid, sender_harness = sender.get("session_id"), sender.get("harness")
             if (caller is not None and (caller[2], caller[1]) != (sender_sid, sender_harness)) \
@@ -1679,9 +1681,7 @@ def _handoff_send(seat: "st.Seat", target: str, *, caller=None, sender=None,
                              session_id=successor_candidate["session_id"])
             successor_foreground = successor_candidate.get("_handoff_foreground")
             if successor_foreground is None:
-                successor_foreground = steward._retire_foreground(
-                    successor["pane"], successor["harness"], strict=False,
-                    info=successor_candidate["_pane_info"])
+                successor_foreground = steward._handoff_successor_foreground(successor_candidate)
             context = {"card_generation": card.get("generation"),
                 "card_body_sha256": hashlib.sha256(card["body"].rstrip("\n").encode("utf-8")).hexdigest(),
                 "target": seat.pane,
@@ -1878,17 +1878,19 @@ def supervised_handoff(source: str, *, kind=None, target=None, name=None) -> tup
         while True:
             successor, resolve_error, _ = steward._resolve_prompt_target(start_pane)
             if successor is not None:
+                successor["session_id"] = steward.peer_message.usable_session_id(successor.get("session_id"))
                 if (successor["harness"] != kind
                         or (start_sid and successor.get("session_id") not in (None, start_sid))):
                     successor, resolve_error = None, "target-identity-changed"
                 elif successor.get("session_id"):
                     break
-                else:
-                    foreground = steward._retire_foreground(start_pane, kind, strict=False,
-                                                            info=successor["_pane_info"])
-                    if not start_sid and steward._handoff_lifetime_valid(foreground):
+                elif not start_sid:
+                    foreground = steward._handoff_successor_foreground(successor)
+                    if steward._handoff_lifetime_valid(foreground):
                         successor["_handoff_foreground"] = foreground
                         break
+                    successor, resolve_error = None, "target-identity-unverified"
+                else:
                     successor, resolve_error = None, "target-identity-unverified"
             if resolve_error not in ("target-observation-unavailable", "target-identity-unverified"):
                 break
@@ -1908,6 +1910,7 @@ def supervised_handoff(source: str, *, kind=None, target=None, name=None) -> tup
                 source=source_label, source_state=state, card=card_status,
                 transcript=transcript_status,
                 verdict=f"prompted=false reason={error or 'target-identity-unverified'}"), 5
+        successor["session_id"] = steward.peer_message.usable_session_id(successor.get("session_id"))
 
     if card_status == "composed":
         try:

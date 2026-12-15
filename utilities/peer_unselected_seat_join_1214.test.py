@@ -144,7 +144,7 @@ class UnselectedSeatJoinTest(_Seat):
                         "_identity": {}}, None
             return REAL_CANDIDATE(pane, **kwargs)
 
-        def snapshot(target, wanted_tag=None):
+        def snapshot(target, wanted_tag=None, allow_unselected=False):
             found, reason = REAL_CANDIDATE(target, expected_harness=kind, expected_sid=start_sid,
                                            require_process_session=True)
             if found is None:
@@ -156,8 +156,8 @@ class UnselectedSeatJoinTest(_Seat):
                   f"session_id={start_sid or '-'} managed=-")
             return 0
 
-        def send(_seat, pane, **_kwargs):
-            sent.append(pane)
+        def send(_seat, pane, *, successor_candidate, **_kwargs):
+            sent.append((pane, successor_candidate.get("_handoff_foreground")))
             return "prompted=true ref=fixture", 0, "none"
 
         with mock.patch.object(runner, "_handoff_steward", return_value=peer), \
@@ -172,6 +172,7 @@ class UnselectedSeatJoinTest(_Seat):
              mock.patch.object(peer, "_resolve_prompt_target", side_effect=resolve), \
              mock.patch.object(peer, "_prompt_current_candidate", side_effect=candidate), \
              mock.patch.object(peer, "_prompt_candidate_snapshot", side_effect=snapshot), \
+             mock.patch("pane_ownership._native_user_tui", return_value=True), \
              mock.patch.object(peer, "_effective_retire_state", return_value=("idle", "fixture")), \
              mock.patch.object(peer, "cmd_start", side_effect=start), \
              contextlib.redirect_stdout(io.StringIO()):
@@ -185,17 +186,31 @@ class UnselectedSeatJoinTest(_Seat):
         self.assertEqual(code, 0, line)
         self.assertIn(f"pane={self.pane} session_id={self.sid}", line)
         self.assertIn("prompted=true", line)
-        self.assertEqual(sent, [self.pane])
+        self.assertEqual(sent, [(self.pane, None)])
         self.assertEqual(len(resolved), 3)  # two waits in the gap, then the selected session
 
     def test_a_supervisors_handoff_to_a_new_codex_window_reaches_it(self):
-        # A new Codex has no thread to show before its first message: the window is taken
-        # as it was with no seat (no session yet), never refused as a changed identity.
+        # The shell has yet to select the native's SID. Its process is still observable.
+        self.info["shell_pid"] = os.getpid()
         with self.gap("codex", "native-proves", "herdr-none"):
             line, code, sent, _resolved = self.handoff("codex", None)
         self.assertEqual(code, 0, line)
         self.assertIn("prompted=true", line)
-        self.assertEqual(sent, [self.pane])
+        (pane, foreground), = sent
+        self.assertEqual(pane, self.pane)
+        self.assertEqual((foreground["pid"], foreground["start"], foreground["session_id"]),
+                         (self.native["pid"], self.native["start"], "-"))
+
+    def test_a_supervisors_handoff_uses_the_unselected_opencode_home_process(self):
+        self.info["shell_pid"] = os.getpid()
+        with self.gap("opencode", "native-unproven", "herdr-none"):
+            line, code, sent, _resolved = self.handoff("opencode", None)
+        self.assertEqual(code, 0, line)
+        self.assertIn("session_id=-", line)
+        (pane, foreground), = sent
+        self.assertEqual(pane, self.pane)
+        self.assertEqual((foreground["pid"], foreground["start"]),
+                         (self.native["pid"], self.native["start"]))
 
 
 class TmuxStartWaitsForItsSessionTest(_Seat):
