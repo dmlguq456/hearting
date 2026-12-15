@@ -604,8 +604,14 @@ class QuestionAnswerLine(unittest.TestCase):
         # OpenCode 2 sends the pointer as a prompt; a person's message lands before that turn's model
         # call, and the call still carries the full text.
         signal, ref, row, body, _other = self.idle("v2-person")
-        result = self.f.opencode_plugin_session("v2-person", {"v2": True, "idles": 4, "deferTurn": True,
-                                                              "personBetween": "the person's message"})
+        # The V2 subscriber marks idle. The next carrier tick saves the pointer,
+        # then the deferred turn observes the person's message before the model call.
+        result = self.f.opencode_plugin_session("v2-person", {
+            "v2": True, "deferTurn": True, "personBetween": "the person's message",
+            "steps": ["idle", "tick", "turn", "idle", "tick"]})
+        self.assertEqual([step["promptAsync"] for step in result["log"]], [0, 1, 1, 1, 1])
+        self.assertEqual([m["text"] for m in result["history"] if m["role"] == "user"],
+                         [row["text"], "the person's message"])
         self.assert_model_calls(result, body, row["text"])
         self.settled(signal, ref)
 

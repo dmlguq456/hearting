@@ -1336,6 +1336,391 @@ await run('history', 'idle', true)
                                 env=env, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_v2_idle_event_delivery_consumes_following_events_before_sending(self):
+        # The subscribe loop awaits the idle handler, and the handler awaited the
+        # whole delivery: a form/work event arriving during the history read was
+        # not consumed until after the prompt. The idle follow-up now runs on the
+        # carrier timer slot, so the loop keeps consuming in order and the
+        # pre-reserve recheck sees the new status. No service registration is
+        # written, so rearm stays off and only the idle event drives delivery.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for the native plugin harness")
+        spec = importlib.util.spec_from_file_location("opencode_idle_peer", ROOT / "utilities/peer-message.py")
+        peer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(peer)
+        plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
+        script = r'''
+import assert from "node:assert/strict";
+import { AsyncResource } from "node:async_hooks";
+let tick;
+const interval = globalThis.setInterval;
+globalThis.setInterval = (fn, ms, ...args) => {
+  if (ms !== 5000) return interval(fn, ms, ...args);
+  tick = AsyncResource.bind(fn);
+  return {unref() {}};
+};
+import { pathToFileURL } from "node:url";
+const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH))).default;
+const SID = process.env.TARGET_SID, OTHER = process.env.OTHER_SID, CASE = process.env.CASE;
+const here = process.cwd();
+const prompts = [], contextRows = [], order = [], appLogs = [], waitOrder = [];
+let activeWaits = 0, maxActiveWaits = 0;
+const hooks = new Map();
+let gateUsed = false;
+let gateResolve = null, gateEnteredResolve = null;
+const gatePromise = new Promise(r => { gateResolve = r; });
+const gateEntered = new Promise(r => { gateEnteredResolve = r; });
+// The event has been consumed when the plugin requests the next one.
+let next;
+const emit = event => new Promise(resolve => {
+  assert(next, "event consumer is not listening");
+  const push = next;
+  next = null;
+  push({event, resolve});
+});
+const ctx = {
+  location: { directory: here, project: { id: "fixture" } },
+  app: { log: async (entry) => { appLogs.push(entry?.body?.extra ?? {}); } },
+  session: {
+    get: async ({ sessionID: sid }) => ({
+      id: sid, projectID: "fixture", agent: "build", title: "Main work", parentID: null,
+      time: { created: 1, updated: 1 }, location: { directory: here }}),
+    wait: async ({ sessionID }) => {
+      activeWaits++;
+      maxActiveWaits = Math.max(maxActiveWaits, activeWaits);
+      waitOrder.push(sessionID);
+      try {
+        if (CASE === "concurrent-serial" && sessionID === SID && !gateUsed) {
+          gateUsed = true;
+          gateEnteredResolve();
+          await gatePromise;
+        }
+      } finally { activeWaits--; }
+    },
+    prompt: async (request) => {
+      order.push("prompt");
+      prompts.push(request);
+      contextRows.push({ id: "msg_" + prompts.length, time: { created: Date.now() },
+                         type: "user", text: request.text, sessionID: request.sessionID });
+      return {};
+    },
+    context: async ({ sessionID }) => {
+      if ((CASE.startsWith("flip-") || CASE === "deleted-during" || CASE === "disposed-during") && !gateUsed) {
+        gateUsed = true;
+        order.push("context-enter");
+        gateEnteredResolve();
+        await gatePromise;
+        order.push("context-returned");
+      }
+      if (CASE === "already-sent") {
+        return { data: [{ id: "msg_hist", sessionID: SID, type: "user",
+                          text: process.env.EXPECTED_TEXT, time: { created: 1 } }] };
+      }
+      return { data: contextRows.filter(r => r.sessionID === sessionID) };
+    },
+    hook: async (name, fn) => hooks.set("session." + name, fn),
+  },
+  tool: { hook: async (name, fn) => hooks.set("tool." + name, fn) },
+  shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
+  event: { subscribe: async function* ({ signal }) {
+    while (!signal.aborted) {
+      const item = await new Promise(resolve => {
+        next = resolve;
+        signal.addEventListener("abort", () => resolve(null), {once: true});
+      });
+      if (!item) break;
+      yield item.event;
+      item.resolve();
+    }
+  } },
+  permission: { hook: async (name, fn) => hooks.set("permission." + name, fn) },
+};
+const idle = sessionID => emit({type: "session.execution.succeeded", data: {sessionID}});
+const busy = sessionID => emit({type: "session.execution.started", data: {sessionID}});
+const form = sessionID => emit({type: "form.created", data: {sessionID, form: {id: "form1"}}});
+const cleanup = await plugin.setup(ctx);
+const guard = setTimeout(() => { throw Error("idle event did not settle: " + CASE) }, 30000);
+let waitSnapshot = [];
+try {
+  if (CASE === "busy-then-idle") await busy(SID);
+  await idle(SID);
+  if (CASE === "duplicate-idle") await idle(SID);
+  if (CASE === "concurrent-serial") {
+    await idle(OTHER);
+    await idle(process.env.THIRD_SID);
+  }
+  const pass = tick();
+  if (CASE.startsWith("flip-") || CASE.endsWith("-during") || CASE === "concurrent-serial") {
+    await gateEntered;
+    if (CASE === "flip-other") await form(OTHER);
+    if (CASE === "flip-form") await form(SID);
+    if (CASE === "flip-busy") await busy(SID);
+    if (CASE === "deleted-during") await emit({type:"session.deleted", data:{sessionID:SID}});
+    if (CASE === "disposed-during") await cleanup();
+    if (CASE === "concurrent-serial") waitSnapshot = [...waitOrder];
+    gateResolve();
+  }
+  await pass;
+  assert(!appLogs.some(r => r.delivery_reason === "unavailable" && r.stage === "native-history"),
+    "a history timeout would hide a late send");
+  if (CASE === "duplicate-idle") {
+    await idle(SID);
+    await tick();
+  }
+  console.log(JSON.stringify({ prompts: prompts.map(p => p.sessionID ?? "?"),
+    promptTexts: prompts.map(p => p.text ?? p.body?.parts?.[0]?.text ?? ""),
+    waitOrder, waitSnapshot, maxActiveWaits, order,
+    logs: appLogs.map(e => (e.stage || "") + ":" + (e.reason || "")).slice(-25) }));
+} finally { clearTimeout(guard); await cleanup(); }
+'''
+        for case in ("control", "flip-form", "flip-busy", "flip-other", "duplicate-idle",
+                     "already-sent", "deleted-during", "disposed-during",
+                     "busy-then-idle", "concurrent-serial"):
+            with self.subTest(case=case), ExitStack() as stack:
+                tmp = fixture_tempdir(stack)
+                root = Path(tmp)
+                peer_root = root / "peer"
+                dispatch_root = root / "harness" / "dispatch"
+                dispatch_root.mkdir(parents=True, exist_ok=True)
+                (dispatch_root / "jobs.log").touch()
+                sid = "ses_deliveryfixture"
+                recipient = {"harness": "opencode", "session_id": sid}
+                with mock.patch.dict(os.environ, {
+                        "HOME": str(root / "home"), "XDG_STATE_HOME": str(root / "state"),
+                        "AGENT_PEER_LEDGER_ROOT": str(peer_root),
+                        "HARNESS_STATE_ROOT": str(root / "harness"),
+                        "AGENT_DISPATCH_JOBS": str(root / "harness" / "dispatch" / "jobs.log"),
+                        "AGENT_RUNTIME_ROOT": str(root / "runtime")}):
+                    _text, ref = peer.prepare_peer_message("idle-order body", {
+                        "harness": "codex", "session_id": "sender"}, recipient, defer=True)
+                    expected_text = peer._read_pending(ref)["text"]
+                    extra_refs = {}
+                    completion_id = None
+                    if case == "concurrent-serial":
+                        for extra_sid in ("ses_oc_other", "ses_oc_third"):
+                            _t, extra_ref = peer.prepare_peer_message("idle-order body", {
+                                "harness": "codex", "session_id": "sender"},
+                                {"harness": "opencode", "session_id": extra_sid, "name": None}, defer=True)
+                            extra_refs[extra_sid] = extra_ref
+                    if case == "busy-then-idle":
+                        import dispatch_pending_delivery as pending
+                        jobs = dispatch_root / "jobs.log"
+                        body = {"schema_version": 2, "state": "delivered",
+                                "parent_attempt_id": "att-owner", "job_registry": str(jobs),
+                                "children": [{"attempt_id": "att-owner", "status": "done",
+                                              "readiness": "ready", "reason": "waiting",
+                                              "required_action": "inspect-done-failure",
+                                              "harness": "claude",
+                                              "delivery_classification": "attention"}],
+                                "delivery_classification": "attention"}
+                        record = pending.create(
+                            dispatch_root, recipient_kind="opencode-turn", recipient_key=sid,
+                            delivery_id="delivery-" + "d" * 32, session_generation="g1",
+                            session_generation_supported="1", attempt_ids=["att-owner"],
+                            parent_attempt_id="att-owner", route_id="route-fixture",
+                            route_node="execute", receipt=body,
+                            receipt_digest=pending._canonical_receipt_digest(body),
+                            row_revisions={"att-owner": "revision-1"})
+                        completion_id = record["delivery_id"]
+                    driver = root / "idle-driver.mjs"
+                    driver.write_text(script, encoding="utf-8")
+                    env = {**BASE_ENV, "HOME": str(root / "home"),
+                           "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"),
+                           "XDG_DATA_HOME": str(root / "data"), "XDG_CACHE_HOME": str(root / "cache"),
+                           "AGENT_HOME": str(ROOT), "AGENT_PEER_LEDGER_ROOT": str(peer_root),
+                           "HARNESS_STATE_ROOT": str(root / "harness"),
+                           "AGENT_DISPATCH_JOBS": str(root / "harness" / "dispatch" / "jobs.log"),
+                           "AGENT_RUNTIME_ROOT": str(root / "runtime"),
+                           "PLUGIN_PATH": str(plugin), "TARGET_SID": sid,
+                           "OTHER_SID": "ses_oc_other", "THIRD_SID": "ses_oc_third",
+                           "EXPECTED_TEXT": expected_text,
+                           "CASE": case, "PYTHONDONTWRITEBYTECODE": "1",
+                           "OPENCODE_VERSION": "1.19.0"}
+                    run = subprocess.run([node, str(driver)], cwd=dispatch_root, env=env,
+                                         text=True, capture_output=True, timeout=90)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    result = json.loads(run.stdout.strip().splitlines()[-1])
+                    row = peer._read_pending(ref)
+                    if case in ("flip-form", "flip-busy",
+                                "deleted-during", "disposed-during"):
+                        self.assertEqual(result["prompts"], [], json.dumps(result))
+                        self.assertEqual(row["state"], "pending", case)
+                        self.assertIsNone(row.get("rpc_claim"), case)
+                    elif case == "already-sent":
+                        self.assertEqual(result["prompts"], [], json.dumps(result))
+                        self.assertIn(row["state"], {"queued", "received"}, case)
+                    elif case == "busy-then-idle":
+                        # busy -> idle must clear the completion table too: the peer
+                        # prompt goes first, then the completion record is delivered
+                        # and acked in the same follow-up sequence.
+                        self.assertIn(sid, result["prompts"], json.dumps(result))
+                        self.assertEqual(result["promptTexts"][0], expected_text, json.dumps(result))
+                        self.assertEqual(pending.read(dispatch_root, sid, completion_id)["state"],
+                                         "acked", json.dumps(result))
+                    elif case == "concurrent-serial":
+                        self.assertEqual(result["prompts"], [sid, "ses_oc_other", "ses_oc_third"],
+                                         json.dumps(result))
+                        self.assertEqual(result["waitSnapshot"], [sid], json.dumps(result))
+                        self.assertEqual(result["maxActiveWaits"], 1, json.dumps(result))
+                    else:
+                        self.assertEqual(result["prompts"], [sid], json.dumps(result))
+                        self.assertIn(row["state"], {"queued", "received"}, case)
+
+    def test_v2_timer_does_not_resume_a_replaced_registration(self):
+        # Use the real scheduler with a manual tick. Hold a prior watch lookup
+        # across re-registration and an activation across disposal.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for the native plugin harness")
+        script = r'''
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks'
+const text = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
+const start = text.indexOf('function createCompletionCarrier(ctx)')
+const end = text.indexOf('// Session card / tidy notice', start)
+assert.ok(start >= 0 && end > start)
+const build = text.slice(start, end) + '\ncreateCompletionCarrier(ctx)'
+const context = new AsyncLocalStorage()
+function fixture() {
+  let tick, activate, list, lookupStarted, unblock, firstStarted
+  const activating = new Promise(resolve => { activate = resolve })
+  const listing = new Promise(resolve => { list = resolve })
+  const reachedList = new Promise(resolve => { lookupStarted = resolve })
+  const first = new Promise(resolve => { firstStarted = resolve })
+  const held = new Promise(resolve => { unblock = resolve })
+  const events = []
+  const ctx = {nativeHost: 'v2', armedSessions: new Map(), client: {session: {
+    promptAsync: async () => { events.push('watch'); return {error: 'no native service'} },
+  }}}
+  const api = vm.runInNewContext(build, {
+    ctx, setTimeout, clearTimeout, clearInterval, v2ActiveSession: context,
+    setInterval(fn) { tick = AsyncResource.bind(fn); return {unref() {}} },
+    isWorkerSession: () => false, knownChildSession: () => false, v2ForeignSession: () => false,
+    carrierOrigin: () => '/fixture', pendingPeerRoot: () => true, pendingPeerStatus: new Map(),
+    CARRIER_KIND: 'opencode-turn', CARRIER_INTERVAL_MS: 5000, CARRIER_ROOTS_RETRY_MS: 1000,
+    WATCH_HEADER: 'fixture', WATCH_SEND_LIMIT: 1, WATCH_MAX_ROWS: 4, watchReceiptLine: () => '',
+    carrierCommand: async (op, sid) => {
+      if (op === 'activate') return activating
+      if (op === 'roots') { events.push('roots:' + sid + ':' + context.getStore()); return ['/fixture'] }
+      return null
+    },
+    watchReceiptWaiting: () => true,
+    stewardCommand: () => { lookupStarted(); return listing },
+    pendingPeerDelivery: async (_, sid) => {
+      events.push('peer:' + sid + ':' + context.getStore())
+      if (sid === 'A') { firstStarted(); await held }
+    },
+  })
+  return {api, events, activate, list, reachedList, first, unblock, tick: () => tick}
+}
+const deadline = setTimeout(() => { throw Error('missing carrier callback') }, 5000)
+try {
+  const a = fixture()
+  const activation = a.api.activate('A')
+  a.api.dispose(true)
+  a.activate(true)
+  assert.equal(await activation, false)
+  assert.equal(a.tick(), undefined)
+
+  const b = fixture()
+  context.run('A', () => b.api.env('A'))
+  b.api.status('A', 'busy')
+  b.api.env('B')
+  b.api.status('B', 'idle')
+  const pass = b.tick()()
+  await b.reachedList
+  b.api.forget('B')
+  b.api.env('B')
+  b.api.status('B', 'idle')
+  b.list(JSON.stringify({watches: [{watch_id: '123456789abcdef0'}]}))
+  await pass
+  assert.deepEqual(b.events, ['roots:B:B'])
+  b.api.dispose(true)
+
+  const c = fixture()
+  context.run('A', () => c.api.env('A'))
+  c.api.env('B')
+  c.api.status('A', 'idle')
+  c.api.markIdle('A')
+  c.api.idleReady('A')
+  c.list('{}')
+  const sweep = c.tick()()
+  await c.first
+  c.api.markIdle('B')
+  c.unblock()
+  await sweep
+  assert.deepEqual(c.events.filter(x => x.startsWith('peer:')), ['peer:A:A'])
+  c.api.forget('A')
+  c.api.idleReady('B')
+  await c.tick()()
+  assert.deepEqual(c.events.filter(x => x.startsWith('peer:')), ['peer:A:A','peer:B:B'])
+  c.api.dispose(true)
+} finally { clearTimeout(deadline) }
+'''
+        env = dict(BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+        result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_v2_peer_delivery_submitted_stamp_respects_newer_status_cycle(self):
+        # idle -> busy -> idle during one pass: the returned-to-idle value alone
+        # must not let the late submitted stamp overwrite the newer cycle.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for the native plugin harness")
+        script = r'''
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+const source = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
+const start = source.indexOf('async function pendingPeerDeliveryV2(')
+const end = source.indexOf('// What the prompt hook may know', start)
+assert.ok(start >= 0 && end > start)
+const deliver = source.slice(start, end) + '\npendingPeerDeliveryV2'
+const status = new Map([['A', 'idle']])
+const fresh = {ref: 'new', state: 'pending', text: 'new body'}
+const history = []
+const saved = row => ({info: {sessionID: 'A', role: 'user', id: row.ref + '-id'}, text: row.text})
+const calls = []
+const session = {
+  get: async () => ({id: 'A'}),
+  wait: async () => { status.set('A', 'busy') },
+  messages: async () => { status.set('A', 'idle'); return history },
+  promptAsync: async ({path, body}) => {
+    calls.push(['prompt', path.id, body.parts[0].text])
+    history.push(saved(fresh))
+    return {response: {ok: true}}
+  },
+}
+const send = vm.runInNewContext(deliver, {
+  setTimeout, clearTimeout, pendingPeerStatus: status, pendingPeerBusy: new Set(),
+  pendingPeerTrace: () => {}, carrierOrigin: () => '/fixture', pendingPeerSdkData: r => r,
+  pendingPeerIsNativeRoot: () => true, pendingPeerRoot: () => true,
+  pendingPeerCommandAsync: async () => [fresh],
+  pendingPeerProcessIdentity: () => ({pid: 1, start: '1'}),
+  promptText: m => m.text, peerSendText: row => row.text,
+  pendingPeerCommand: (sid, [op, ref]) => {
+    calls.push([op, sid, ref])
+    return {...fresh, state: op === '--reserve' ? 'pending' : 'unverified', rpc_claim: {token: 't'}}
+  },
+  pendingPeerTransitionAsync: async (sid, [op, ref, , id]) => {
+    calls.push([op, sid, ref, id])
+    return true
+  },
+})
+const ctx = {client: {session}}
+await send(ctx, 'A')
+assert.deepEqual(calls.map(c => c[0]), ['--reserve', '--begin-write', 'prompt', '--queued'])
+assert.equal(status.get('A'), 'idle', 'late submitted stamp overwrote the newer status cycle')
+'''
+        env = dict(BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+        result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
+                                env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_peer_prompt_write_boundary_orders_reserve_recheck_begin_and_no_reply(self):
         source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text()
         start = source.index('const reserveStarted = performance.now()',
