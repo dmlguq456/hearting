@@ -4646,24 +4646,26 @@ def _stage_projection(route, node_states):
     return running, next_stage
 
 
-def _closed_terminal_projection(route, route_file, gates, node_states, claims):
+def _status_outcome(route, route_file):
+    from capability_route_close import outcome_path
+    try:
+        outcome = json.loads(outcome_path(route_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if (isinstance(outcome, dict) and outcome.get("route_id") == route.get("route_id")
+            and outcome.get("route_hash") == route.get("route_hash")):
+        return outcome
+    return {}
+
+
+def _closed_terminal_projection(outcome, gates, node_states):
     """Read-only proof that a closed route's exact terminal gate is current."""
-    if not route_file or not gates:
+    if not gates or outcome.get("terminal_gate_proven") is not True:
         return False
     if any(str(row.get("state", "")).startswith("FAILED")
            or row.get("state") == "RUNNING" for row in node_states.values()):
         return False
-    try:
-        outcome = json.loads(route_module().outcome_path(route_file).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return False
-    return bool(
-        isinstance(outcome, dict)
-        and outcome.get("route_id") == route.get("route_id")
-        and outcome.get("route_hash") == route.get("route_hash")
-        and outcome.get("terminal_gate_proven") is True
-        and route_module().terminal_gate_proven(gates) is True
-    )
+    return route_module().terminal_gate_proven(gates) is True
 
 
 def _status_registry(jobs):
@@ -4854,7 +4856,8 @@ def cmd_status(args):
     failed = {node: row for node, row in node_states.items()
               if str(row.get("state", "")).startswith("FAILED")}
     running, next_stage = _stage_projection(route, node_states)
-    closed_complete = _closed_terminal_projection(route, route_file, gates, node_states, claims)
+    outcome = _status_outcome(route, route_file)
+    closed_complete = _closed_terminal_projection(outcome, gates, node_states)
     derived = WS.derive_workflow_state(
         node_states, terminal_nodes,
         terminal_gates_passed=bool(gates) and all(row["passed"] for row in gates.values()),
@@ -4881,6 +4884,8 @@ def cmd_status(args):
             declared = {entry["id"] for entry in route.get("nodes") or ()}
             running = [node] if node in declared else (list(declared) if len(declared) == 1 else ["_owner"])
             next_stage = [node for node in next_stage if node not in running]
+    from capability_route_close import parent_acceptance_fields
+    close_fields = parent_acceptance_fields(outcome)
     payload = {
         "route_id": route["route_id"],
         "route_file": str(Path(route_file).resolve()),
@@ -4915,6 +4920,7 @@ def cmd_status(args):
         "claims": claims,
         "resource_children": resource_children(route, ledger),
         **ledger_metadata(jobs, ledger),
+        **close_fields,
     }
     # The registry `owner` was read from (`--jobs`, else the default one), read once for both.
     payload["owner_completion_delivery"] = (
@@ -4965,7 +4971,8 @@ def cmd_status(args):
         label = (payload['capability'] if payload['capability'] == "unit"
                  else f"{payload['capability']}/{payload['capability_mode']} {payload['effective_intensity']}")
         print(f"route      {payload['route_id']} ({label})")
-        print(f"workflow   {payload['workflow_state']} (derived {derived})")
+        workflow_label = close_fields.get("close_label") or f"{payload['workflow_state']} (derived {derived})"
+        print(f"workflow   {workflow_label}")
         print(f"owner      {owner.get('attempt_id') or '-'} {owner.get('liveness')} reason={owner.get('reason')}")
         print(f"stage      current={payload['current_stage'] or '-'} "
               f"next={payload['next_stage'] or '-'}")
@@ -5322,7 +5329,7 @@ def _survey_route_row(route_row, stale_after_seconds, now):
         workflow_state = ledger_state.get("workflow_state", "CREATED")
         running, next_stage = _stage_projection(route, node_states)
         journal_workflow_state = workflow_state
-        closed_complete = _closed_terminal_projection(route, path, gates, node_states, claims)
+        closed_complete = _closed_terminal_projection(_status_outcome(route, path), gates, node_states)
         derived = WS.derive_workflow_state(
             node_states, terminal_nodes,
             terminal_gates_passed=bool(gates) and proven is True,

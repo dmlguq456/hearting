@@ -75,7 +75,9 @@ def route_evidence(visibility, unit=False):
     nxt = codes.get("next") or {}
     kind = nxt.get("kind")
     kind = kind if kind in {"closed", "attention", "no-response", "wait", "resume", "person", "start", "close"} else "unknown"
-    following = evidence_text(" · ".join(filter(None, [text("next_" + kind), nxt.get("node"), nxt.get("harness")])))
+    accepted = verification.get("close_reason") == "accepted-by-parent"
+    next_label = ui_text("route.close.accepted_by_parent") if accepted else text("next_" + kind)
+    following = evidence_text(" · ".join(filter(None, [next_label, nxt.get("node"), nxt.get("harness")])))
     lines.append([text("evidence_next"), following, "info"])
     return {"summary": summary[0] + " · " + " ".join(summary[1:]), "next": following, "lines": lines}
 

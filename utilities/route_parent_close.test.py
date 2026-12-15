@@ -3335,14 +3335,93 @@ class ParentCloseTest(unittest.TestCase):
         return record["state"], (AP._published_cycle_state(self.artifacts, record)
                                  if record["state"] == "sealed" else None)
 
+    def test_failed_owner_close_with_commit_and_summary_records_parent_acceptance(self):
+        from fleet import route_visibility, session_panel
+
+        os.environ["FLEET_NOW_LANG"] = "en"
+        AP, begun, _output, command = self.ended_owner_close_fixture(note="dead-worker-fail", failure_class="fail")
+        head = "a" * 40
+        summary = "Reviewed and accepted the owner's result."
+        done = subprocess.run([*command, "--commit", head, "--summary", summary],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        outcome = json.loads(done.stdout)
+        self.assertEqual((outcome["head_commit"], outcome["summary"]), (head, summary))
+        self.assertIs(outcome["terminal_gate_proven"], False)
+        self.assertIn("terminal-gate-unproven", done.stderr)
+        self.assertEqual(self.cycle_reading(AP, begun), ("sealed", "abandoned"))
+        ledger = WS.WorkflowLedger(self.route["route_id"], self.route["route_hash"], jobs=self.jobs)
+        self.assertEqual(ledger.state()["workflow_state"], "CANCELLED")
+        label = "Parent accepted (gate unproven)"
+        with self.subTest(surface="records"):
+            self.assertEqual(outcome.get("reason"), "accepted-by-parent")
+            self.assertEqual(ledger.journal()[-1]["evidence"]["reason"], "accepted-by-parent")
+            self.assertEqual({node["evidence"]["reason"] for node in ledger.state()["nodes"].values()},
+                             {"accepted-by-parent"})
+        with self.subTest(surface="supervisor"):
+            status = subprocess.run([sys.executable, str(HERE / "workflow-supervisor.py"), "status",
+                                     "--route", str(self.path)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertIn(f"workflow   {label}", status.stdout)
+        with self.subTest(surface="route list"):
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+                listing = subprocess.run([sys.executable, str(HERE / "capability-route.py"), "status",
+                                          "--artifact-root", str(self.artifacts)],
+                                         capture_output=True, text=True, timeout=60)
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            self.assertIn("부모 수락(gate 미증명)", listing.stdout)
+            rows = json.loads(listing.stdout)
+            self.assertTrue(rows[0]["closed"])
+            self.assertEqual(rows[0].get("close_reason"), "accepted-by-parent")
+            self.assertEqual(rows[0].get("close_label"), "부모 수락(gate 미증명)")
+        with self.subTest(surface="fleet"):
+            fleet = route_visibility.bounded(route_visibility.describe(self.route))
+            self.assertIn(label, fleet["card"])
+            self.assertEqual(fleet["next"], label)
+            self.assertNotEqual(fleet["codes"]["verification"]["gate"], "proven")
+            self.assertEqual(session_panel.route_evidence(fleet)["next"], label)
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+                local = route_visibility.bounded(route_visibility.describe(self.route))
+                self.assertEqual(local["card"], "부모 수락(gate 미증명)")
+                self.assertEqual(session_panel.route_evidence(local)["next"], local["card"])
+        entries = ledger.journal()
+        again = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        self.assertEqual((again.returncode, json.loads(again.stdout)), (0, outcome))
+        self.assertEqual(ledger.journal(), entries)
+
+    def test_blocked_owner_close_can_accept_a_summary_alone(self):
+        _ap, _begun, _output, command = self.ended_owner_close_fixture(
+            note="dead-worker-blocked", failure_class="blocked")
+        done = subprocess.run([*command, "--summary", "Accepted partial result."],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        outcome = json.loads(done.stdout)
+        self.assertIs(outcome["terminal_gate_proven"], False)
+        self.assertEqual(outcome.get("reason"), "accepted-by-parent")
+
+    def test_failed_owner_close_can_accept_a_commit_alone(self):
+        _ap, _begun, _output, command = self.ended_owner_close_fixture(
+            note="dead-worker-fail", failure_class="fail")
+        done = subprocess.run([*command, "--commit", "b" * 40],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        outcome = json.loads(done.stdout)
+        self.assertIs(outcome["terminal_gate_proven"], False)
+        self.assertEqual(outcome.get("reason"), "accepted-by-parent")
+
     def test_closing_a_failed_owners_route_seals_its_cycle_abandoned_and_records_the_ledger_cancelled(self):
         # (가) The owner had already ended FAIL: the close found no running owner, so only the record closed and
         # the cycle stayed open. Now the new unproven closure ends both as stopping a running owner does.
         AP, begun, output, command = self.ended_owner_close_fixture(note="dead-worker-fail", failure_class="fail")
+        subprocess.run(["git", "init", "-q", str(self.base)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.base), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                        "commit", "--allow-empty", "-qm", "Fixture head"], check=True, capture_output=True)
         first = subprocess.run(command, capture_output=True, text=True, timeout=60)
         self.assertEqual(first.returncode, 0, first.stderr)
         outcome = json.loads(first.stdout)
         self.assertIs(outcome["terminal_gate_proven"], False)
+        self.assertTrue(outcome["head_commit"])     # Automatically observed HEAD is not an explicit result.
+        self.assertNotIn("reason", outcome)
         self.assertIn("terminal-gate-unproven", first.stderr)
         self.assertEqual(self.cycle_reading(AP, begun), ("sealed", "abandoned"))
         self.assertEqual(output.read_text(), "fixture output")          # the files stay in the cycle folder
@@ -3350,6 +3429,12 @@ class ParentCloseTest(unittest.TestCase):
         state = ledger.state()
         self.assertEqual(state["workflow_state"], "CANCELLED")
         self.assertEqual({row["state"] for row in state["nodes"].values()}, {"CANCELLED"})
+        self.assertEqual(ledger.journal()[-1]["evidence"]["reason"], "cancelled-by-parent")
+        self.assertNotIn("close_label", ROUTE.route_status(self.artifacts)[0])
+        status = subprocess.run([sys.executable, str(HERE / "workflow-supervisor.py"), "status",
+                                 "--route", str(self.path)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("workflow   CANCELLED", status.stdout)
         self.assertIsNone(CLOSE.intent(self.route, self.jobs))           # no running owner's stop was requested
         # What `start --route` reads before it says `route-closed-unproven` (the scenario runs that start).
         from dispatch_notice_state import closed_outcome
@@ -3368,8 +3453,10 @@ class ParentCloseTest(unittest.TestCase):
         # abandoned: the completion that follows still consumes the unproven close and seals it completed.
         AP, begun, _output, command = self.ended_owner_close_fixture(note="completed-supervisor",
                                                                      failure_class="pass")
-        done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        done = subprocess.run([*command, "--commit", "c" * 40, "--summary", "Owner ended PASS."],
+                              capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("reason", json.loads(done.stdout))
         self.assertEqual(self.cycle_reading(AP, begun), ("open", None))
         ledger = WS.WorkflowLedger(self.route["route_id"], self.route["route_hash"], jobs=self.jobs)
         self.assertNotEqual(ledger.state()["workflow_state"], "CANCELLED")
