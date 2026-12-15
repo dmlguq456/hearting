@@ -1706,29 +1706,23 @@ def _overview_harness_end(use, c):
 
 
 def _now_display(session, width=None):
-    """The NOW line with the in-progress tidy stage appended when present.
-
-    The activity summary itself is never rewritten; the stage rides the same
-    line after it (or alone when there is no summary). With a cell width, a
-    long summary is clipped to leave the stage's head a share of the cell
-    (at least 8 cells, up to a third) so a stage stays distinguishable even
-    in a narrow NOW; without a stage the line is returned untouched."""
+    """Share a folded NOW cell, keeping any space the other part does not need."""
     now = str(session.get("now") or "")
     stage = str(session.get("tidy_stage") or "")
     if not stage:
         return now
-    stage_part = f" · {stage}" if now else stage
-    joined = f"{now}{stage_part}"
-    if width is None:
+    sep = " · "
+    joined = now + sep + stage if now else stage
+    if width is None or _seg_width(joined) <= width:
         return joined
-    width = int(width)
     if width <= 0:
         return ""
-    if _seg_width(joined) <= width:
-        return joined
-    keep = min(_seg_width(stage_part), max(8, width // 3), width)
-    head = _clip(now, width - keep) if now else ""
-    return head + _clip(stage_part, keep)
+    room = width - _seg_width(sep)
+    # Allow at least one wide character and an ellipsis on either side.
+    if not now or room < 6:
+        return _clip(now or stage, width)
+    head = _clip(now, max(room // 2, room - _seg_width(stage)))
+    return head + sep + _clip(stage, room - _seg_width(head))
 
 
 def _clip(text, width):
