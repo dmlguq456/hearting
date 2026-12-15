@@ -374,6 +374,18 @@ class ShellBoxRowsTests(unittest.TestCase):
             self.assertEqual(by_call["late"]["completed_at"], start + 11)
             self.assertEqual(by_call["reset"]["native_status"], "running")
 
+    def test_codex_wait_without_a_target_does_not_close_a_later_cell(self):
+        start = int(NOW) - 60
+        events = [
+            {"timestamp": iso(start), "type": "session_meta", "payload": {
+                "id": "thr-a", "cli_version": "0.171.0"}},
+            self.codex_call("wait", "wait-old", start + 1, {"cell_id": "1"}),
+            self.codex_call("exec", "new", start + 2),
+            self.codex_output("new", start + 3, "Script running with cell ID 1"),
+            self.codex_output("wait-old", start + 4, "Script completed", listed=False),
+        ]
+        self.assertEqual(self.codex_batch_and_ticks("unbound-wait", events), [("1", "running", None)])
+
     def test_codex_reused_host_number_does_not_establish_replacement(self):
         start = int(NOW) - 60
         events = [

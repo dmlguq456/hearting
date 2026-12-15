@@ -1406,10 +1406,13 @@ def _codex_cell_result(state, call, payload, row, stamp, common):
                       and state.get("codex_cli_version") == "0.171.0" else None)
     else:
         requested = args.get("cell_id")
-        cell = cell or (requested if ended and isinstance(requested, str) else None)
-        if isinstance(requested, str) and cell != requested:
+        if not isinstance(requested, str):
             return
-        job_key = (call.get("job_key") or state["handles"].get("cell:" + cell)) if cell else None
+        cell = cell or (requested if ended else None)
+        if cell != requested:
+            return
+        # A reused cell ID cannot identify a wait that had no target when issued.
+        job_key = call.get("job_key")
     prior = state["jobs"].get(job_key, {}) if job_key else {}
     inferred = prior.get("native_status_source") in {_CODEX_CELL_TURN_END, _CODEX_CELL_HOST_END}
     if not job_key or (_terminal_job(prior) and not inferred):
