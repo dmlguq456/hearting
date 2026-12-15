@@ -2031,8 +2031,12 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # A result line (a continue that was not sent) otherwise waits for the next hook,
     # which in a cleared window is the person's next input. Display only. Its own
     # field: Claude's `notice` below is the native status row's segments.
-    notice, notice_paths, notice_level = (session_tidy.waiting_notice_display(seat, harness, sid, with_level=True)
-                                          if seat is not None else ("", [], ""))
+    # A predecessor may only be linked in the physical pane ledger. Check
+    # its result on the same seat whose in-progress reservation we display.
+    notice_seat = reservation_seat or seat
+    notice, notice_paths, notice_level = (
+        session_tidy.waiting_notice_display(notice_seat, harness, sid, with_level=True)
+        if notice_seat is not None else ("", [], ""))
     # 11-16 (the person: "알림이 알림이 아니라 경고 같아서"): a line the writer marked as work that ended well
     # (`done`) shows quietly (`tidy_quiet`: dim, no `⚠`), its inner words left out of the panel's line; the line
     # the session receives stays whole. What leaves the person something to do keeps the caution look.
@@ -2040,10 +2044,9 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # (카드 저장됨 — /compact 예약 … → 압축 확인됨 — 이어서해 전송 대기), read from the
     # existing reservation record; the finished result line above still wins.
     stage = ""
-    stage_seat = reservation_seat or seat
-    if not notice and stage_seat is not None:
+    if not notice and notice_seat is not None:
         try:
-            stage, stage_paths = session_tidy.stage_notice_display(stage_seat, harness, sid)
+            stage, stage_paths = session_tidy.stage_notice_display(notice_seat, harness, sid)
         except Exception:
             stage, stage_paths = "", []
         # The reservation file is watched even before any stage shows, so the
