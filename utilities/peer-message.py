@@ -6280,21 +6280,28 @@ def _v2_pending_window(rows, receipt_after, pending_after):
     window = started[:4 if pending else 5]
     if not pending:
         return window
-    # A previously held row can reappear ahead of the cursor. Resume only
-    # after the same ordered prefix of immutable refs. This hint belongs to
-    # the listing, never to the stored row or its delivery evidence.
+    # Resume only after the same ordered send texts. A reservation can
+    # fix a delay header even if it is then released with the same ref.
+    # The returned hints are private to this listing and never persisted.
     prefix = hashlib.sha256()
+
+    def advance(row):
+        fields = (row["ref"], row.get("delay_header"), row.get("text"),
+                  row.get("no_trailer"), row.get("created"))
+        prefix.update(json.dumps(fields).encode("ascii"))
+        return prefix.hexdigest()
+
+    continued = False
     if pending_after:
         for index, row in enumerate(pending[:-1]):
-            prefix.update(row["ref"].encode("ascii"))
-            if prefix.hexdigest() == pending_after:
+            if advance(row) == pending_after:
                 pending = pending[index + 1:]
+                continued = True
                 break
         else:
             prefix = hashlib.sha256()
     for row in pending[:5 - len(window)]:
-        prefix.update(row["ref"].encode("ascii"))
-        window.append(dict(row, v2_prefix=prefix.hexdigest()))
+        window.append(dict(row, v2_prefix=advance(row), v2_continued=continued))
     return window
 
 

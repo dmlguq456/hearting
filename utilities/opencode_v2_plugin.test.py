@@ -1527,6 +1527,9 @@ try {
   }
   if (CASE === "ambiguous-backlog") {
     for (let n = 0; n < 3; n++) {
+      // Unrelated activity must not force a restart at the ambiguous row.
+      contextRows.push({id:"msg_other_" + n, sessionID: SID, type:"user",
+                        time:{created: Date.now()}, text:"other user input " + n});
       await idle(SID);
       await tick();
     }

@@ -3151,6 +3151,18 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         restored = window([a, b, c, d], "", through_c)
         self.assertEqual([r["ref"] for r in restored], [r["ref"] for r in (a, b, c, d)])
 
+    def test_v2_pending_rechecks_a_header_fixed_after_listing(self):
+        a, b, c = [dict(state="pending", created=n, text=f"message {n}", ref=f"{n:032x}")
+                   for n in range(3)]
+        rows = [a, b, c]
+        window = peer_message._v2_pending_window
+        through_b = window(rows, "", "")[1]["v2_prefix"]
+        self.assertEqual(window(rows, "", through_b)[0]["ref"], c["ref"])
+        # The first reservation fixes the delay header. Releasing it can
+        # leave a pending row with the same ref and different send text.
+        b["delay_header"] = "delayed message\n"
+        self.assertEqual([r["ref"] for r in window(rows, "", through_b)], [r["ref"] for r in rows])
+
     def test_v2_window_is_opt_in_and_keeps_a_send_behind_five_receipts(self):
         target = {"harness": "opencode", "session_id": "ses_window"}
         sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012"}
