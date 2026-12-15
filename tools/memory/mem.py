@@ -5920,6 +5920,7 @@ _BROWSE_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Memory browse</title>
 <style>
 body{font:14px system-ui,sans-serif;margin:1em;color:#222}
@@ -5933,20 +5934,39 @@ tr.selected{background:#dde}
 .detail{border:1px solid #888;padding:.5em;margin-top:.5em;white-space:pre-wrap;word-break:break-word}
 .detail dt{font-weight:bold}
 .detail dd{margin:0 0 .25em 0}
-.cooc-grid{display:flex;gap:16px;align-items:flex-start;margin-top:.5em}
-.cooc-side{flex:0 0 300px}
-.cooc-detail{flex:1 1 auto;min-width:0;border:1px solid #ccc;border-radius:8px;padding:.6em .8em}
-.topic-row{display:block;width:100%;text-align:left;background:#f8fafc;border:1px solid #ccd6e0;border-radius:8px;padding:8px 10px;margin:0 0 8px;cursor:pointer;font:inherit;color:inherit}
-.topic-row.on{border-color:#0369a1;background:#e0f2fe}
-.topic-row .count{float:right;color:#52657a}
-.cbar{height:8px;background:#e2e8f0;border-radius:4px;margin-top:6px;overflow:hidden}
+#cooc-view{max-width:1180px;margin:0 auto;line-height:1.55;color:#1e293b;overflow-wrap:anywhere}
+#cooc-view *{box-sizing:border-box}
+#cooc-view h2{font-size:16px;margin:0 0 10px}
+#cooc-view button{font:inherit;color:inherit;cursor:pointer}
+#cooc-view .gnote{font-size:13px;word-break:keep-all}
+#cooc-note{margin-bottom:14px}
+#cooc-view h1{font-size:clamp(20px,3vw,25px);line-height:1.3}
+#cooc-back,#open-cooc{background:white;border:1px solid #94a3b8;border-radius:6px;padding:6px 10px;color:#075985;cursor:pointer}
+#cooc-view p.gnote{margin:10px 0 0}
+#cooc-view :focus-visible{outline:2px solid #0284c7;outline-offset:1px}
+#cooc-coverage{padding:10px 14px;color:#075985;background:#f0f9ff;border-radius:8px;font-weight:bold;margin:12px 0}
+.cooc-grid[hidden]{display:none}
+.cooc-grid{display:grid;grid-template-columns:300px minmax(0,1fr);gap:16px;align-items:start}
+.cooc-side,.cooc-detail{min-width:0;border:1px solid #d5dde5;border-radius:10px;padding:16px}
+.topic-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 8px;width:100%;text-align:left;background:#f8fafc;border:1px solid #ccd6e0;border-radius:8px;padding:9px 12px;margin:0 0 8px}
+.topic-row:hover,.topic-row.on{border-color:#0369a1;background:#e0f2fe}
+.topic-row .name{font-weight:bold}
+.topic-row .count,.ent-row .times{white-space:nowrap;font-variant-numeric:tabular-nums;color:#475569}
+.cbar{display:block;grid-column:1/-1;height:6px;background:#e2e8f0;border-radius:4px;overflow:hidden}
 .cbar>i{display:block;height:100%;background:#0369a1}
+.cbar.amber{grid-column:auto}
 .cbar.amber>i{background:#b45309}
-.ent-row{display:flex;align-items:center;gap:10px;margin:6px 0;font-size:13px}
-.ent-row .ename{flex:0 0 170px;overflow-wrap:anywhere}
-.ent-row .cbar{flex:1 1 auto;margin-top:0}
-.ent-row .times{flex:0 0 96px;text-align:right;color:#52657a}
-.rec-line{font-size:13px;margin:5px 0;cursor:pointer}
+.ent-row{display:grid;grid-template-columns:minmax(0,25%) 1fr auto;align-items:center;gap:10px;margin:10px 0}
+.rec-line{display:block;width:100%;padding:8px 0;text-align:left;border:0;border-top:1px solid #e2e8f0;background:none}
+.rec-line:hover{background:#f0f9ff}
+.rec-line small{display:block;color:#52657a}
+@media(max-width:800px){
+  .cooc-grid{grid-template-columns:minmax(0,1fr);gap:12px}
+  .cooc-side,.cooc-detail{padding:12px}
+  #cooc-topics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;max-height:32vh;overflow:auto}
+  .topic-row{grid-template-columns:minmax(0,1fr);padding:8px;margin:0;gap:2px}
+  .ent-row{grid-template-columns:minmax(0,36%) 1fr auto;gap:8px}
+}
 code{background:#eee;padding:.1em .3em}
 .graph-sec{margin-top:1em;border-top:1px solid #ccc;padding-top:.5em}
 .graph-sec svg{display:block;width:100%;height:auto;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px}
@@ -5967,6 +5987,7 @@ code{background:#eee;padding:.1em .3em}
 </style>
 </head>
 <body>
+<div id="list-view">
 <h1>Memory browse</h1>
 <div class="controls">
 <input id="q" type="search" placeholder="search headline or id">
@@ -5990,7 +6011,6 @@ code{background:#eee;padding:.1em .3em}
 <label><input id="show-graveyard" type="checkbox"> include graveyard</label>
 <button id="open-cooc" type="button">주제별로 함께 나온 개체 보기</button>
 </div>
-<div id="list-view">
 <div id="count"></div>
 <table><thead><tr>
 <th>id</th><th>headline</th><th>tier</th><th>scope</th><th>type</th><th>status</th>
@@ -5998,7 +6018,8 @@ code{background:#eee;padding:.1em .3em}
 </tr></thead><tbody id="rows"></tbody></table>
 <div id="detail" class="detail" hidden></div>
 </div>
-<div id="cooc-view" hidden>
+<div id="cooc-view" lang="ko" hidden>
+<h1>주제별로 함께 나온 개체 보기</h1>
 <div class="gcontrols">
 <button id="cooc-back" type="button">\u2190 \uBAA9\uB85D\uC73C\uB85C</button>
 <span id="cooc-scope" class="gnote"></span>
@@ -6006,7 +6027,8 @@ code{background:#eee;padding:.1em .3em}
 <div id="cooc-coverage" class="gnote"></div>
 <div id="cooc-note" class="gnote"></div>
 <div class="cooc-grid">
-<div class="cooc-side"><h2>상위 주제별 수</h2><div id="cooc-topics"></div></div>
+<div class="cooc-side"><h2>주제별 기록 수</h2><div id="cooc-topics"></div>
+<p class="gnote">상위 30개 주제를 전체 기록 대비 비율로 표시합니다. 주제가 여러 개인 기록은 각 주제에 포함됩니다.</p></div>
 <div id="cooc-detail" class="cooc-detail"></div>
 </div>
 </div>
@@ -6092,7 +6114,11 @@ function buildGraphAdj(rows, edges) {
   }
   return adj;
 }
-const GN = new Map(DATA.rows.map(r => [r.id, r]));
+// A restored record may still have a graveyard copy with the same ID.
+const GN = new Map();
+for (const r of DATA.rows) {
+  if (r.source === "db" || !GN.has(r.id)) GN.set(r.id, r);
+}
 const GADJ = buildGraphAdj(DATA.rows, (DATA.graph && DATA.graph.edges) || []);
 let gShowWeak = false;
 let gMaxDepth = 2;
@@ -6286,15 +6312,18 @@ function showGraph(row, detail) {
   renderGraph(row.id, svg, note);
 }
 
-const COOC = DATA.cooc || {total: 0, withTopic: 0, withEntity: 0, topics: [], byTopic: {}};
+const COOC = DATA.cooc;
 let coocTopic = null;
 function renderCoocDetail(topic) {
   coocTopic = topic;
-  document.querySelectorAll(".topic-row").forEach(b => b.classList.toggle("on", b.dataset.topic === topic));
+  document.querySelectorAll(".topic-row").forEach(b => {
+    b.classList.toggle("on", b.dataset.topic === topic);
+    b.setAttribute("aria-pressed", String(b.dataset.topic === topic));
+  });
   const d = $("cooc-detail"); d.replaceChildren();
   const info = (COOC.byTopic || {})[topic];
   const h = document.createElement("h2");
-  h.textContent = "주제 " + topic + " — 함께 등장한 개체와 원기록";
+  h.textContent = topic + " · 함께 나온 개체";
   d.appendChild(h);
   if (!info) {
     const p = document.createElement("p");
@@ -6308,14 +6337,18 @@ function renderCoocDetail(topic) {
     p.textContent = "이 주제의 기록에는 개체가 없습니다.";
     d.appendChild(p);
   }
-  const maxEnt = ents.length ? ents[0][1] : 1;
+  const scope = document.createElement("div");
+  scope.className = "gnote";
+  scope.textContent = "이 주제의 기록 " + info.total + "건 중 각 개체가 등장한 기록 수입니다.";
+  d.appendChild(scope);
   for (const [name, n] of ents) {
     const row = document.createElement("div"); row.className = "ent-row";
     const nm = document.createElement("span"); nm.className = "ename"; nm.textContent = name;
     const bar = document.createElement("span"); bar.className = "cbar amber";
-    const fill = document.createElement("i"); fill.style.width = Math.max(4, Math.round(100 * n / (info.total || maxEnt))) + "%";
+    const fill = document.createElement("i");
+    fill.style.width = (100 * n / info.total) + "%";
     bar.appendChild(fill);
-    const times = document.createElement("span"); times.className = "times"; times.textContent = n + "회 함께 등장";
+    const times = document.createElement("span"); times.className = "times"; times.textContent = n + "건";
     row.append(nm, bar, times);
     d.appendChild(row);
   }
@@ -6327,25 +6360,35 @@ function renderCoocDetail(topic) {
   for (const rid of info.records) {
     const r = GN.get(rid);
     if (!r) continue;
-    const line = document.createElement("p");
+    const line = document.createElement("button");
+    line.type = "button";
     line.className = "rec-line";
     line.title = rid;
     const code = document.createElement("code");
     code.textContent = r.type + " · " + r.tier;
-    const head = (r.headline || "").slice(0, 40) + ((r.headline || "").length > 40 ? "\u2026" : "");
-    line.append(code, " " + head + "  (함께 든 개체: " + ((r.entities || []).join(", ") || "없음") + ")");
-    line.addEventListener("click", () => { closeCooc(); show(r); });
+    const extra = document.createElement("small");
+    const names = Array.isArray(r.entities) ? [...new Set(r.entities)] : [];
+    extra.textContent = names.join(" · ") || "개체 없음";
+    line.append(code, " ", r.headline || rid, extra);
+    line.addEventListener("click", () => {
+      closeCooc();
+      show(r);
+      $("detail").scrollIntoView();
+    });
     d.appendChild(line);
   }
-  const note = document.createElement("div");
-  note.className = "gnote";
-  note.textContent = "횟수는 같은 기록에 주제와 개체가 함께 든 경우만 셉니다(같은 기록의 중복은 한 번).";
-  d.appendChild(note);
 }
 function renderCooc() {
+  if (!COOC) {
+    $("cooc-scope").textContent = "주제 정보를 확인할 수 없습니다. 목록은 계속 볼 수 있습니다.";
+    $("cooc-coverage").hidden = true;
+    document.querySelector(".cooc-grid").hidden = true;
+    return;
+  }
   const pct = n => COOC.total ? Math.round(100 * n / COOC.total) : 0;
-  $("cooc-scope").textContent = "집계 범위: 현재 프로젝트와 전역 기록 중 활성·표시 대상 " + COOC.total + "건 (mem topics와 같은 모집단)";
-  $("cooc-note").textContent = "이 집계에는 만료일이 지난 활성 기록과 주입 플래그가 표시된 기록도 포함됩니다 (mem topics와 같은 기준이며, recall --topic은 둘 다 제외합니다).";
+  $("cooc-scope").textContent = "현재 프로젝트와 전역에서 표시 가능한 활성 기록 " + COOC.total +
+    "건을 집계합니다." + (COOC.indexed ? "" : " 주제 색인이 없어 기록에 저장된 주제를 사용했습니다.");
+  $("cooc-note").textContent = "만료일이 지났거나 지시문 삽입이 의심돼 자동 회상에서 제외된 활성 기록도 포함됩니다.";
   $("cooc-coverage").textContent = "주제를 가진 기록 " + COOC.withTopic + "/" + COOC.total + " (" + pct(COOC.withTopic) + "%) · 개체를 가진 기록 " + COOC.withEntity + "/" + COOC.total + " (" + pct(COOC.withEntity) + "%)";
   const list = $("cooc-topics"); list.replaceChildren();
   const counts = COOC.topics || [];
@@ -6354,7 +6397,6 @@ function renderCooc() {
     $("cooc-detail").replaceChildren();
     return;
   }
-  const maxCount = counts[0].count || 1;
   for (const tp of counts) {
     const b = document.createElement("button");
     b.type = "button"; b.className = "topic-row"; b.dataset.topic = tp.name;
@@ -6362,7 +6404,8 @@ function renderCooc() {
     const ct = document.createElement("span"); ct.className = "count";
     ct.textContent = tp.count + "건 · " + pct(tp.count) + "%";
     const bar = document.createElement("span"); bar.className = "cbar";
-    const fill = document.createElement("i"); fill.style.width = Math.max(4, COOC.total ? Math.round(100 * tp.count / COOC.total) : 0) + "%";
+    const fill = document.createElement("i");
+    fill.style.width = (100 * tp.count / COOC.total) + "%";
     bar.appendChild(fill);
     b.append(nm, ct, bar);
     b.addEventListener("click", () => renderCoocDetail(tp.name));
@@ -6370,8 +6413,8 @@ function renderCooc() {
   }
   renderCoocDetail(coocTopic && COOC.byTopic[coocTopic] ? coocTopic : counts[0].name);
 }
-function openCooc() { $("list-view").hidden = true; $("cooc-view").hidden = false; renderCooc(); }
-function closeCooc() { $("cooc-view").hidden = true; $("list-view").hidden = false; }
+function openCooc() { $("list-view").hidden = true; $("cooc-view").hidden = false; renderCooc(); $("cooc-back").focus(); }
+function closeCooc() { $("cooc-view").hidden = true; $("list-view").hidden = false; $("open-cooc").focus(); }
 $("open-cooc").addEventListener("click", openCooc);
 $("cooc-back").addEventListener("click", closeCooc);
 
@@ -6450,47 +6493,29 @@ def _browse_cooc(con, db_rows):
     `record_topics` table when present, else the records' topics JSON.
     Same-record duplicates count once; bodies never enter the payload.
     """
-    by_id = {r.get("id"): r for r in db_rows if r.get("id")}
-
-    def parse_list(value):
-        if isinstance(value, list):
-            return [str(x) for x in value]
-        if isinstance(value, str) and value:
-            try:
-                parsed = json.loads(value)
-            except ValueError:
-                return []
-            return [str(x) for x in parsed] if isinstance(parsed, list) else []
-        return []
-
-    pkey = project_key(Path.cwd())
-    try:
-        settled = settled_preference_sql(con, "records.id")
-        pop_ids = [r[0] for r in con.execute(
-            f"SELECT id FROM records WHERE status='active' "
-            f"AND (scope='global' OR cwd_origin=?) AND {settled}", (pkey,))]
-    except Exception:
-        # The settled fence could not be evaluated (legacy schema): keep an
-        # exclusion rather than dropping it - preferences stay out entirely
-        # instead of risking a disputed one presenting as current.
-        pop_ids = [r["id"] for r in db_rows
-                   if r.get("id") and r.get("status") == "active" and r.get("type") != "preference"
-                   and (r.get("scope") == "global" or r.get("cwd_origin") == pkey)]
-    pop = [by_id[i] for i in pop_ids if i in by_id]
-    topics_of = None
-    try:
-        topics_of = {}
+    settled = settled_preference_sql(con, "r.id")
+    eligible = {rid for rid, in con.execute(
+        "SELECT r.id FROM records r WHERE r.status='active' "
+        f"AND (r.scope='global' OR r.cwd_origin=?) AND {settled}",
+        (project_key(Path.cwd()),))}
+    by_id = {r["id"]: r for r in db_rows if r.get("id") in eligible}
+    indexed = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='record_topics'"
+    ).fetchone() is not None
+    topics_of = {}
+    if indexed:
         for rid, topic in con.execute("SELECT record_id, topic FROM record_topics"):
-            topics_of.setdefault(rid, []).append(topic)
-    except Exception:
-        topics_of = None
+            if rid in by_id:
+                topics_of.setdefault(rid, set()).add(topic)
+    else:
+        # Match _sync_capsule_row without creating an index in an older store.
+        for rid, record in by_id.items():
+            topics_of[rid] = {t.casefold() for t in _normalize_capsule_list(record.get("topics"))}
     counts, per_topic_entities, per_topic_records = {}, {}, {}
     with_topic = with_entity = 0
-    for row in pop:
-        rid = row["id"]
-        topics = sorted(set(topics_of.get(rid, []) if topics_of is not None
-                            else parse_list(row.get("topics"))))
-        entities = sorted(set(parse_list(row.get("entities"))))
+    for rid, record in by_id.items():
+        topics = topics_of.get(rid, ())
+        entities = _normalize_capsule_list(record.get("entities"))
         if topics:
             with_topic += 1
         if entities:
@@ -6512,7 +6537,7 @@ def _browse_cooc(con, db_rows):
             "records": recs[:100],
             "total": len(recs),
         }
-    return {"total": len(pop), "withTopic": with_topic, "withEntity": with_entity,
+    return {"indexed": indexed, "total": len(by_id), "withTopic": with_topic, "withEntity": with_entity,
             "topics": [{"name": n, "count": c} for n, c in top], "byTopic": by_topic}
 
 
@@ -6535,6 +6560,7 @@ def browse(out=None):
     try:
         con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
         try:
+            con.execute("BEGIN")  # Use one read snapshot for records, visibility and topic membership.
             columns = {row[1] for row in con.execute("PRAGMA table_info(records)")}
             fields = [c for c in _BROWSE_META_COLUMNS if c in columns]
             select = ", ".join(fields)
@@ -6543,8 +6569,9 @@ def browse(out=None):
                     for row in con.execute(f"SELECT {select} FROM records")]
             try:
                 cooc = _browse_cooc(con, rows)
-            except Exception:
-                cooc = {"total": 0, "withTopic": 0, "withEntity": 0, "topics": [], "byTopic": {}}
+            except sqlite3.Error:
+                # Keep the list available without guessing membership or showing a false zero.
+                cooc = None
         finally:
             con.close()
     except (OSError, sqlite3.Error) as exc:
