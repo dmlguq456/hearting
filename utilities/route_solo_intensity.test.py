@@ -408,7 +408,7 @@ class SoloIntensity(Base):
         passed = ("done", {"attempt_id": "att-p", "note": CELL.PASSING, "failure_class": "pass", "worker_type": "review",
                            "review_subject_digest": "d1"})
         again = self.decide(route, anchor, [passed], "d2")
-        self.assertEqual((again.allowed, again.budget.round_kind, again.budget.verdict_rounds), (True, "first", 1))
+        self.assertEqual((again.allowed, again.budget.round_kind, again.budget.verdict_rounds), (True, "delta-review", 1))
 
     def test_a_review_again_on_content_a_pass_judged_has_no_prior_list_to_close(self):
         # A resumed owner restarted a team review on the bytes one PASS already judged: no 🔴 list is open.

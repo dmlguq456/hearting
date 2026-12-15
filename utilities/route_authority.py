@@ -926,10 +926,11 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                 if has_review_subject(route, candidate, jobs):
                     try:
                         source_digest = observe(route, candidate, worktree=route.get("cwd"), jobs=jobs)["digest"]
-                        current_history = [(status, metadata) for status, metadata in
-                            annotate_rows(jobs, history)
-                            if metadata.get("_review_subject_digest") == source_digest
-                            or metadata.get("review_subject_digest") == source_digest]
+                        annotated = annotate_rows(jobs, history)
+                        current_history = (annotated if candidate.get("kind") == "review-worker" else
+                            [(status, metadata) for status, metadata in annotated
+                             if metadata.get("_review_subject_digest") == source_digest
+                             or metadata.get("review_subject_digest") == source_digest])
                     except SourceSubjectError as exc:
                         # This is an owner fix handoff, not a current-PASS or
                         # fresh-review admission. Preserve legacy failure
@@ -949,7 +950,7 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                 revisions=[{"answers": [failed]}],
                 facts=({"source_subject_digest": source_digest}
                        if source_digest is not None else None))
-            if failed and choice.budget.round_kind == "closure-check":
+            if failed and choice.allowed and choice.budget.round_kind == "closure-check":
                 answers.append(failed)
             elif owner_closure_shape(last) != "registered-review":
                 fallback.append(candidate["id"] + ":" + choice.state)
@@ -971,8 +972,6 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                     raise _contract_error("owner-closure-intensity-unknown", "owner-closure-intensity-unknown:" + route["effective_intensity"])
                 raise
         worker_type = node.get("worker_type") or ("review" if node.get("kind") == "review-worker" else "test")
-        # The middle cell's review (`solo` at `standard` and up): the owner both makes the work and starts this review,
-        # so the review's rounds are counted on its lineage, not once per reviewed content.
         review_cell = _is_one_shot_review(route, node)
         same_content_rows = None
         # Strict terminal no-start rows remain in the physical registry and in
@@ -1010,9 +1009,9 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                                    or meta.get("review_subject_digest") == source_digest]
                     budget_kinds = [_ROUND.classify_round_row(s, m,
                         worker_type=m.get("worker_type") or worker_type) for s, m in budget_rows]
-                    if review_cell:
-                        # Rounds of this review count on the node's lineage; the rows that judged these
-                        # exact bytes still decide whether the owner has corrected anything since.
+                    if review_cell or node.get("kind") == "review-worker":
+                        # A correction remains in this node lineage. Content is
+                        # still needed for unchanged and returned-input guards.
                         same_content_rows = budget_rows
                         budget_rows, budget_kinds = rows, kinds
         if same_content_rows is None:
@@ -1023,8 +1022,8 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
             attempt in subject_attempts
             for attempt in (*tuple(revision.get("answers") or ()), *tuple(revision.get("supersedes") or ()))
         )] if source_aware else revisions
-        # Content owns verdict budgets, not the stall bound. An edited brief
-        # cannot turn two launched BLOCKED rounds into a fresh registered try.
+        # Review verdict budgets and the stall bound follow the node lineage.
+        # Content bindings still establish evidence currency.
         budget_kinds_for_streak = kinds
         budget_rows_for_progress = rows
         streak = 0
@@ -1064,17 +1063,21 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                 and node.get("kind") == "review-worker"
                 and _ROUND.open_blocking_verdict(same_content_rows, worker_type) is not None):
             state = "review-correction-required"
-        # The verdict budget stays with the content subject, but the round kind
-        # follows the node lineage: a correction always changes the reviewed
+        # The verdict budget and round kind follow the node lineage: a correction always changes the reviewed
         # content, so a review whose lineage ends in a blocking verdict checks
         # that 🔴 list and the delta instead of auditing the new subject from
         # scratch. A list the owner already disposed (owner-closure) is not
         # open, and attempt history alone (crash, capacity death, invalid
         # envelope) never establishes a prior judgment.
-        lineage_closure = bool(source_aware and (review_cell or not verdicts) and node.get("kind") == "review-worker"
+        lineage_closure = bool(source_aware and node.get("kind") == "review-worker"
                                and _ROUND.open_blocking_verdict(rows, worker_type) is not None)
+        prior_pass_delta = bool(source_aware and node.get("kind") == "review-worker" and last_row
+                                and last_row[1].get("note") in _ROUND.SUCCESS_NOTES
+                                and last_row[1].get("failure_class") != "fail"
+                                and last_row[1].get("_review_subject_digest", last_row[1].get("review_subject_digest"))
+                                and last_row[1].get("_review_subject_digest", last_row[1].get("review_subject_digest")) != source_digest)
         # A correction answers an open 🔴 list; a PASS (or a disposed list) leaves none to close.
-        round_kind = ("closure-check" if closure or lineage_closure else "correction"
+        round_kind = ("closure-check" if closure or lineage_closure else "delta-review" if prior_pass_delta else "correction"
                       if verdicts and _ROUND.open_blocking_verdict(budget_rows, worker_type) is not None else "first")
         budget = _ROUND.RoundBudget(len(verdicts), counted, budget_kinds_for_streak.count("verdict-less"), cap, state,
             len(rows) + 1, len(rows) + 1 if rows else 0,

@@ -72,19 +72,24 @@ gate must converge, not peel one layer per pass.
   by cause, and for each proposed correction also name the follow-on gaps that
   correction will predictably open (new steps, callers, allowlists, ordering, tests).
   The 5–7 cap below applies to 🟡 only; 🔴 is never truncated to stay under it.
-- **Round ≥ 2 — closure check, not a fresh audit.** Read the prior round's 🔴 list
+- **After a blocking verdict — closure check.** Read the prior round's 🔴 list
   first. Your verdict is decided by exactly two questions: (1) is every prior 🔴
   closed, and (2) did the delta since that round introduce a correctness defect?
   Report each prior 🔴 as `closed` / `open` / `regressed` with evidence. A finding
   that is neither a prior 🔴 nor a defect introduced by the delta goes to 🟡 as
   `deferred` and cannot flip the verdict. Do not re-audit unchanged material.
+- **After a PASS.** Independently assess the changes and their interactions against
+  that review and its applicable evidence. The earlier PASS is not the verdict
+  on the changed subject; unchanged scope needs no fresh audit.
 - **Verdict.** `✅` when all prior 🔴 are closed and the delta is clean; otherwise
   `🔴` listing only the open/regressed/new-delta items. Never fail a round on a
   gap that was visible and unreported in an earlier round you could have raised.
 
-A corrected plan is a new content subject but not a new review: if a substantive
-verdict exists in the lineage, read the nearest one as the prior round even when verdict-less attempts follow it, and use the closure
-questions for that finding set plus the delta.
+A corrected plan remains in the same review budget. Read the nearest substantive
+verdict even when verdict-less attempts follow it. After a blocking verdict, use
+the closure questions for its findings and the delta. After a PASS, independently
+judge the change and its interactions against that review without inheriting its
+PASS or auditing unchanged scope again.
 
 ### Output
 

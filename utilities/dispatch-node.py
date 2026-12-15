@@ -525,7 +525,7 @@ def _decoded_artifact(encoded):
   return None
 
 
-def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None):
+def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None, prior_pass=False):
  """Exact inputs a closure check reads, from records the runtime already keeps.
 
  The lineage's open blocking verdict (`open_blocking_verdict`: not one the
@@ -534,14 +534,18 @@ def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None):
  binding manifest against the admitted subject's manifest is the delta. Only
  paths are rendered, never file bodies; an unreadable record renders nothing.
  """
- prior = REVIEW_ROUND_CAP.open_blocking_verdict(
-  [(cols[1] if isinstance(cols, (list, tuple)) else cols, meta) for cols, meta in rows], worker_type)
+ history = [(cols[1] if isinstance(cols, (list, tuple)) else cols, meta) for cols, meta in rows]
+ if prior_pass:
+  prior = next((meta for status, meta in reversed(history)
+                if REVIEW_ROUND_CAP.classify_round_row(status, meta, worker_type=meta.get("worker_type") or worker_type) == "verdict"), None)
+ else:
+  prior = REVIEW_ROUND_CAP.open_blocking_verdict(history, worker_type)
  if prior is None:
   return ""
  lines = []
  artifact = _decoded_artifact(str(prior.get("review_artifact_b64") or ""))
  if artifact is not None and artifact.is_file():
-  lines.append(f"- Prior blocking review ({prior.get('attempt_id', 'unknown')}): `{artifact}`")
+  lines.append(f"- Prior {'passing' if prior_pass else 'blocking'} review ({prior.get('attempt_id', 'unknown')}): `{artifact}`")
  if jobs and current_manifest is not None:
   from review_source_subject import SourceSubjectError, read_binding
   try:
@@ -601,6 +605,12 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
          "- Earlier findings are context only; verdict-less attempts provide execution context only. "
          "Complete the assigned task and assess its full original scope.\n")
   return "\n\n"+head+body
+ if budget.round_kind == "delta-review":
+  return (f"\n\nRound protocol (round {budget.next_round} of route node `{node_id}`):\n"
+          "- Independently judge the changed subject. Read your prior PASS and evidence, "
+          "then examine the changes and their interactions; do not inherit PASS or re-audit unchanged scope. "
+          "Report any substantiated defect introduced or exposed by the change.\n"
+          + closure_materials(rows, worker_type, jobs=jobs, current_manifest=current_manifest, prior_pass=True))
  if budget.next_round<2: return ""
  history_parts=[]
  for cols,meta in rows:

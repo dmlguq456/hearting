@@ -2067,7 +2067,7 @@ class CompletionMarkerTest(unittest.TestCase):
         self.stable_home.mkdir()
         self.stable_dispatch = self.stable_home / ".local" / "state" / "hearting" / "dispatch"
 
-    def _scope89_impl_review_closure_fixture(self, name):
+    def _scope89_impl_review_closure_fixture(self, name, *, change_between=False):
         import artifact_producer as P
 
         self._scope89_workspace(name)
@@ -2091,9 +2091,14 @@ class CompletionMarkerTest(unittest.TestCase):
                     },
                 )
         attempts = (f"att-scope89-{name}-r1", f"att-scope89-{name}-r2")
-        reviews = tuple(self.review_blocking_row(
-            attempt, round_no, directory=source_output, node_id=node_id, source_bound=True,
-        ) for round_no, attempt in enumerate(attempts, 1))
+        reviews = []
+        for round_no, attempt in enumerate(attempts, 1):
+            if change_between and round_no == 2:
+                (self.repo / "source" / "api.py").write_text("def api(): return 2\n", encoding="utf-8")
+            reviews.append(self.review_blocking_row(
+                attempt, round_no, directory=source_output, node_id=node_id, source_bound=True,
+            ))
+        reviews = tuple(reviews)
 
         with mock.patch.dict(os.environ, self.base_env(), clear=True):
             route = ROUTE.build_continuation_route(
@@ -2200,6 +2205,26 @@ class CompletionMarkerTest(unittest.TestCase):
                     self.assertEqual(json.loads(replay.stdout.splitlines()[0]), payload)
                     self.assertEqual(marker_path.read_bytes(), marker_bytes)
                     self.assertFalse(marker_path.with_name(f"{node['id']}.2.json").exists())
+
+    def test_impl_review_closure_accounts_for_changed_prior_review(self):
+        _source, route, node, route_path, _source_path, memo, attempts, reviews = \
+            self._scope89_impl_review_closure_fixture("changed-prior", change_between=True)
+        # Both findings are required even though only the second reviewed the
+        # current revision; the stale guard stays in force for later edits.
+        missing = memo.read_text(encoding="utf-8").replace(attempts[0], "omitted")
+        original = memo.read_text(encoding="utf-8")
+        memo.write_text(missing, encoding="utf-8")
+        denied = self._scope89_complete(route_path, node, memo, attempts[-1], action="check", jobs_mode="explicit")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("owner-closure-evidence-unlinked", denied.stderr)
+        memo.write_text(original, encoding="utf-8")
+        checked = self._scope89_complete(route_path, node, memo, attempts[-1], action="check", jobs_mode="explicit")
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        completed = self._scope89_complete(route_path, node, memo, attempts[-1], action="writer", jobs_mode="explicit")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        marker = json.loads(completed.stdout.splitlines()[0])
+        self.assertEqual(marker["review_independence"], "owner-overridden")
+        self.assertEqual({r["attempt_id"] for r in marker["owner_closure_proof"]["reviews"]}, set(attempts))
 
     def test_impl_review_owner_closure_keeps_stale_subject_refusal(self):
         _source_route, route, node, route_path, _source_path, memo, attempts, _reviews = \
@@ -2930,13 +2955,15 @@ class CompletionMarkerTest(unittest.TestCase):
             self.assertEqual(ROUTE._dependency_revisions(route, node, self.jobs, reviewed_input=old), [])
             self.assertEqual(len(ROUTE._dependency_revisions(route, node, self.jobs, reviewed_input=revised)), 1)
             recovery = ROUTE.REVIEW_ROUND_CAP.recovery_fields("review-worker", route=route, node=node, jobs=self.jobs)
-            self.assertIn("--answers att-input-r2", recovery["recovery_revise_command"])
-            # An old FAIL without its sealed input can still use owner closure,
-            # but cannot invent an input revision from the review's output.
+            self.assertEqual(recovery["review_attempt_id"], "att-input-r2")
+            self.assertEqual(recovery["required_action"], "report-unresolved-verification")
+            self.assertNotIn("recovery_revise_command", recovery)
+            self.assertNotIn("recovery_check_command", recovery)
+            # An unbound legacy FAIL cannot establish that it judged current input.
             self.jobs.write_text(self.jobs.read_text().replace(",review_input_digest=", ",legacy_input_digest="))
             recovery = ROUTE.REVIEW_ROUND_CAP.recovery_fields("review-worker", route=route, node=node, jobs=self.jobs)
             self.assertNotIn("recovery_revise_command", recovery)
-            self.assertIn("recovery_check_command", recovery)
+            self.assertNotIn("recovery_check_command", recovery)
             with self.assertRaisesRegex(ValueError, "review-input-revision-source-mismatch"):
                 ROUTE._dependency_revisions(route, node, self.jobs)
 
@@ -2966,7 +2993,9 @@ class CompletionMarkerTest(unittest.TestCase):
             self.assertEqual(len(ROUTE._dependency_revisions(current, current_node, self.jobs)), 3)
             recovery = ROUTE.REVIEW_ROUND_CAP.recovery_fields("review-worker", route=current,
                 node=current_node, jobs=self.jobs, route_file=path)
-            self.assertIn("att-lineage-r3", recovery["recovery_check_command"])
+            self.assertEqual(recovery["review_attempt_id"], "att-lineage-r3")
+            self.assertEqual(recovery["required_action"], "report-unresolved-verification")
+            self.assertNotIn("recovery_check_command", recovery)
             self.assertNotIn("recovery_revise_command", recovery)
 
     def test_sd161_input_revision_refuses_wrong_answer_owner_unchanged_and_outside_cycle(self):
@@ -3406,29 +3435,16 @@ class CompletionMarkerTest(unittest.TestCase):
         memo = self.owner_closure(route, attempts=("att-original-fail",), artifacts=(review.name,))
         return route, path, node, directory, memo
 
-    def test_upstream_superseded_pass_admits_original_fail_owner_closure(self):
+    def test_upstream_superseded_pass_does_not_close_an_older_fail(self):
         route, path, node, directory, memo = self.upstream_superseded_review_fixture()
-        history = {p.name: p.read_bytes() for p in directory.glob("plan-check.*.json")
-                   if p.name != "plan-check.attempt.json"}  # mutable compatibility pointer
+        before = (directory / "plan-check.json").read_bytes()
         with mock.patch.dict(os.environ, self.base_env(), clear=True):
-            before = {str(p): (p.read_bytes(), p.stat().st_mtime_ns)
-                      for root in (self.artifact, self.stable_dispatch) for p in root.rglob("*") if p.is_file()}
-            proof = ROUTE.owner_closure_plan(route, node, memo, self.jobs, "att-original-fail")
-            self.assertEqual(proof["source_attempt_id"], "att-original-fail")
-            self.assertEqual(before, {str(p): (p.read_bytes(), p.stat().st_mtime_ns)
-                                     for root in (self.artifact, self.stable_dispatch) for p in root.rglob("*") if p.is_file()})
+            with self.assertRaisesRegex(ValueError, "owner-closure-source-not-latest-verdict"):
+                ROUTE.owner_closure_plan(route, node, memo, self.jobs, "att-original-fail")
         result = self.complete(path, "plan-check", memo, jobs=self.jobs, attempt_id="att-original-fail")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        marker = json.loads((directory / "plan-check.json").read_text())
-        self.assertEqual(marker["review_independence"], "owner-overridden")
-        self.assertEqual(marker["review_gate_closure"], "owner-closure")
-        self.assertNotIn("state", marker)
-        for name, raw in history.items():
-            self.assertEqual((directory / name).read_bytes(), raw)
-        with mock.patch.dict(os.environ, self.base_env(), clear=True):
-            self.assertEqual(D.gate_currency(route, node, directory / "plan-check.json", observe=True).state, "current")
-        _, meta = self.read_row("att-original-fail")
-        self.assertEqual(meta["failure_class"], "fail")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("owner-closure-source-not-latest-verdict", result.stderr)
+        self.assertEqual((directory / "plan-check.json").read_bytes(), before)
 
     def test_supersession_reader_proves_original_attempt_link_in_both_gate_modes(self):
         route, _, node, directory, _ = self.upstream_superseded_review_fixture()

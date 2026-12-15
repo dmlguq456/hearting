@@ -430,10 +430,36 @@ def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=No
                     and (meta.get("route_node") or meta.get("node")) == node["id"]):
                 rows.append((cols, meta))
         rows = [(cols[1], meta) for cols, meta in logical_round_records(rows, jobs=jobs)]
+        def report_stale(latest, reviewed, current):
+            result = {**fields, "review_attempt_id": latest.get("attempt_id", ""),
+                "reviewed_subject_digest": reviewed or "unknown", "current_subject_digest": current or "unknown",
+                "recovery_hint": "The latest review does not judge the current revision. Preserve its findings and reviewed revision, identify the current revision, and report the unresolved verification to the owner; do not reuse the old verdict or start a new round past the cap."}
+            encoded = latest.get("review_artifact_b64")
+            if encoded:
+                try:
+                    artifact = Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8")).resolve()
+                    artifact.relative_to(Path(route["artifact_root"]).resolve())
+                    if artifact.is_file():
+                        result["review_artifact"] = str(artifact)
+                except (ValueError, OSError, UnicodeDecodeError):
+                    pass
+            return result
+
         source_digest = None
+        reviewed_input = None
         from review_source_subject import has_review_subject, observe, read_binding
-        if has_review_subject(route, node, jobs):
-            source_digest = observe(route, node, worktree=route.get("cwd"), jobs=jobs)["digest"]
+        if review_input.is_review_node(node):
+            previous = next((meta for status, meta in reversed(rows)
+                             if classify_round_row(status, meta, worker_type="review") == "verdict"), None)
+            prior_input = (review_input.read_binding(jobs, previous)
+                           if previous and previous.get(review_input.KEY) else None)
+            reviewed_input = review_input.resolve_input(route, node, jobs,
+                prior_input["path"] if prior_input and not prior_input.get("producer") else None)
+            if previous and (not prior_input or prior_input.get("sha256") != reviewed_input.get("sha256")):
+                return report_stale(previous, (prior_input or {}).get("sha256"), reviewed_input.get("sha256"))
+        if has_review_subject(route, node, jobs, reviewed_input):
+            source_digest = observe(route, node, worktree=route.get("cwd"), jobs=jobs,
+                                    reviewed_input=reviewed_input)["digest"]
             bound_rows = []
             for status, meta in rows:
                 binding = read_binding(jobs, meta, required=False)
@@ -442,13 +468,37 @@ def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=No
                 }))
             rows = bound_rows
         verdicts = [(status, meta) for status, meta in rows
-                    if source_digest is None or meta.get("_review_subject_digest") == source_digest
                     if classify_round_row(status, meta, worker_type="review") == "verdict"]
-        if source_digest is not None and verdicts and verdicts[-1][1].get("note") in SUCCESS_NOTES:
-            return _repeated_pass_fields(fields, rows, verdicts)
-        if not verdicts or verdicts[-1][1].get("note") != REVIEW_BLOCKING_NOTE:
+        if not verdicts:
             return fields
         latest = verdicts[-1][1]
+        if source_digest is not None:
+            matching = [(status, meta) for status, meta in verdicts
+                        if meta.get("_review_subject_digest") == source_digest]
+            # A prior result on these bytes is historical if a newer verdict
+            # exists or if the source epoch changed on an A -> B -> A return.
+            from review_source_subject import source_epoch
+            from dispatch_contract import _route_module
+            binding = read_binding(jobs, latest, required=False)
+            current = observe(route, node, worktree=route.get("cwd"), jobs=jobs,
+                              reviewed_input=reviewed_input)
+            epoch = source_epoch(route, node, source_digest,
+                _route_module().completion_dir(route["route_id"], jobs=jobs),
+                family=current.get("family", "source"), jobs=jobs)
+            if (binding is None or binding.get("subject_digest") != source_digest
+                    or binding.get("family", "source") != current.get("family", "source")
+                    or binding.get("source_epoch") != epoch):
+                return report_stale(latest, (binding or {}).get("subject_digest"), source_digest)
+            if latest.get("note") in SUCCESS_NOTES:
+                from dispatch_contract import owner_closure_shape
+                # An owner disposition is not an independent PASS. The normal
+                # completion reader may reuse its current marker with its actual
+                # provenance; this fallback must not relabel it as a PASS.
+                if owner_closure_shape(latest) or latest.get("failure_class") == "fail":
+                    return fields
+                return _repeated_pass_fields(fields, rows, matching)
+        if latest.get("note") != REVIEW_BLOCKING_NOTE:
+            return fields
         encoded_review = latest.get("review_artifact_b64")
         if not encoded_review:
             return fields
@@ -526,7 +576,7 @@ def _repeated_pass_fields(fields, rows, subject_verdicts):
 
     Only repeating the same content with the same result is refused; the
     refusal names what to do instead of an unresolved-verification dead end.
-    Changed content is a new subject with its own budget and is admitted.
+    A different subject does not make this earlier PASS current or replenish the review budget.
     """
     latest = subject_verdicts[-1][1]
     passes = [meta.get("attempt_id") for _status, meta in subject_verdicts
@@ -538,8 +588,7 @@ def _repeated_pass_fields(fields, rows, subject_verdicts):
     if current:
         fields.update(next_action="successor-start", required_action="use-current-pass",
             recovery_hint="This exact content already passed (" + (latest.get("attempt_id") or "-")
-                + "); continue with the next node's printed start. Changing the reviewed content "
-                "admits a fresh verification automatically.")
+                + "); continue with the next node's printed start. Changed content needs its own judgment within the existing review budget.")
     else:
         fields.update(required_action="report-unresolved-verification",
             recovery_hint="This content returned to an earlier revision that already passed ("

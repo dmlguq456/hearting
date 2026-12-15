@@ -18,6 +18,7 @@ from pathlib import Path
 
 import route_identity as ROUTE_IDENTITY
 import route_authority as ROUTE_AUTHORITY
+import review_round_cap as REVIEW_ROUND_CAP
 from dispatch_contract import (
     DispatchContractError, owner_operation_fence, deferred_completion, verdict_pass,
     success_note, _atomic_registry_replace, _delivery_intent_values, _terminal_cleanup_values,
@@ -606,7 +607,7 @@ def producer_revision_admission(route, nodes, jobs):
 
 
 def _owner_closure_eligibility(route, node, node_id, evidence, row_metadata, lines,
-                               *, rounds=None, check_canonical=True, jobs=None):
+                               *, rounds=None, check_canonical=True, jobs=None, historical=False):
     """Admit `complete` on a `completed-review-blocking` row, or raise a typed refusal.
 
     Returns the closure facts the caller seals on the row. Checks, in order:
@@ -649,7 +650,7 @@ def _owner_closure_eligibility(route, node, node_id, evidence, row_metadata, lin
                                  family=current.get("family", "source"), jobs=jobs)
         except (SourceSubjectError, OSError, ValueError) as exc:
             refuse("source-subject-unverifiable", getattr(exc, "reason", str(exc)))
-        if (binding is not None and (binding["subject_digest"] != current["digest"]
+        if (not historical and binding is not None and (binding["subject_digest"] != current["digest"]
                 or binding.get("family", "source") != current.get("family", "source")
                 or binding["source_epoch"] != epoch)):
             refuse("source-subject-stale", row_metadata.get("attempt_id", ""))
@@ -666,13 +667,13 @@ def _owner_closure_eligibility(route, node, node_id, evidence, row_metadata, lin
                if source_subject_digest is not None else None))
     ROUTE_AUTHORITY.require_continuation(choice)
     budget = choice.budget
-    closure_rounds = rounds
-    if source_subject_digest is not None:
-        closure_rounds = [(status, metadata) for status, metadata in rounds
-                          if metadata.get("_review_subject_digest") == source_subject_digest
-                          or metadata.get("review_subject_digest") == source_subject_digest]
-    terminated=[(status,metadata) for status,metadata in closure_rounds
+    # The selected review must still be current (checked above); the
+    # disposition accounts for every blocking round in the same lineage.
+    terminated=[(status,metadata) for status,metadata in rounds
                 if status not in _LIVE_ROW_STATUSES]
+    substantive = [(status, metadata) for status, metadata in rounds
+                   if REVIEW_ROUND_CAP.classify_round_row(status, metadata,
+                       worker_type=metadata.get("worker_type") or "review") == "verdict"]
     max_round=budget.cap
     own=row_metadata.get("attempt_id")
     canonical=completion_dir(route["route_id"])/f"{node_id}.json"
@@ -700,6 +701,8 @@ def _owner_closure_eligibility(route, node, node_id, evidence, row_metadata, lin
             superseded=superseded or own==latest_blocking
         if existing.get("attempt_id")!=own and not superseded:
             refuse("node-already-complete",f"attempt={existing.get('attempt_id') or '-'}")
+    if not historical and substantive and substantive[-1][1].get("attempt_id") != row_metadata.get("attempt_id"):
+        refuse("source-not-latest-verdict", row_metadata.get("attempt_id", ""))
     terminal=inspect_terminal_attempt(
         row_metadata.get("log_file"),
         worktree=route["cwd"],
@@ -898,7 +901,8 @@ def continuation_owner_closure_plan(route, node, evidence, jobs, attempt_id, *,
         if (identity in blocking_attempts and row_status == "done"
                 and meta.get("note") == REVIEW_BLOCKING_NOTE):
             reviewed = _owner_closure_eligibility(parent, node, node["id"], evidence, meta, lines,
-                                                 rounds=rounds, check_canonical=False, jobs=jobs)
+                                                 rounds=rounds, check_canonical=False, jobs=jobs,
+                                                 historical=identity != attempt_id)
             encoded = reviewed["review_artifact_b64"]
             artifact = Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8"))
             reviews.append({"attempt_id": identity, "route_id": parent["route_id"],

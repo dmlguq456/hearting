@@ -122,7 +122,7 @@ class RoundBudgetTest(unittest.TestCase):
         back_to_a = AUTH.decide_continuation(route(cap=2), action="round", node=node,
             rows=[blocked, blocked_b], revisions=[{"answers": ["att-A"]}],
             facts={"source_subject_digest": "subject-A"})
-        self.assertEqual((back_to_a.reason, back_to_a.budget.verdict_rounds), ("review-subject-unchanged", 1))
+        self.assertEqual((back_to_a.reason, back_to_a.budget.verdict_rounds), ("review-round-budget-exhausted", 2))
         live = row("open", "", extra={"attempt_id": "att-live"})
         self.assertEqual(AUTH.decide_continuation(route(cap=2), action="round", node=node,
             rows=[blocked, live], facts={"source_subject_digest": "subject-A"}).budget.state, "blocked-live")
@@ -226,7 +226,7 @@ class RoundBudgetTest(unittest.TestCase):
         self.assertEqual((within_cap.state, within_cap.round_kind, within_cap.verdict_rounds),
                          ("admit", "closure-check", 1))
 
-    def test_corrected_subject_after_blocking_review_is_a_closure_check_in_its_own_budget(self):
+    def test_corrected_subject_after_blocking_review_shares_lineage_budget(self):
         node = {"id": "impl-review", "kind": "review-worker", "unit": "qa/code-review",
                 "completion_gate": "code-impl-review"}
         corrected = {"source_subject_digest": "subject-B"}
@@ -234,22 +234,21 @@ class RoundBudgetTest(unittest.TestCase):
             "attempt_id": "att-review-A", "review_subject_digest": "subject-A"})
         budget = AUTH.decide_continuation(route(cap=2), action="round", node=node,
                                           rows=[blocked_a], facts=corrected).budget
-        # The corrected content keeps its own verdict budget; only the round
-        # kind follows the lineage's open blocking verdict.
+        # Corrected content stays in the same verdict budget and closes the open list.
         self.assertEqual((budget.state, budget.verdict_rounds, budget.round_kind),
-                         ("admit", 0, "closure-check"))
+                         ("admit", 1, "closure-check"))
         self.assertFalse(budget.closure_check_used)
         crashed = row("done", "dead-invalid-envelope", extra={
             "attempt_id": "att-review-B-crash", "review_subject_digest": "subject-B"})
         self.assertEqual(AUTH.decide_continuation(route(cap=2), action="round", node=node,
             rows=[blocked_a, crashed], facts=corrected).budget.round_kind, "closure-check")
-        # Two blocking corrections in a row never exhaust the next subject.
+        # Changing content again cannot reset two substantive verdicts.
         blocked_b = row("done", "completed-review-blocking", failure_class="fail", extra={
             "attempt_id": "att-review-B", "review_subject_digest": "subject-B"})
         third = AUTH.decide_continuation(route(cap=2), action="round", node=node,
             rows=[blocked_a, blocked_b], facts={"source_subject_digest": "subject-C"}).budget
         self.assertEqual((third.state, third.verdict_rounds, third.round_kind),
-                         ("admit", 0, "closure-check"))
+                         ("exhausted", 2, "closure-check"))
 
         # A list the owner already disposed by owner-closure is not open: the
         # corrected subject gets an independent first review again.
@@ -266,7 +265,10 @@ class RoundBudgetTest(unittest.TestCase):
             "attempt_id": "att-review-A-pass", "review_subject_digest": "subject-A"})
         after_pass = AUTH.decide_continuation(route(cap=2), action="round", node=node,
                                               rows=[blocked_a, passed_a], facts=corrected).budget
-        self.assertEqual((after_pass.state, after_pass.round_kind), ("admit", "first"))
+        self.assertEqual((after_pass.state, after_pass.round_kind), ("exhausted", "delta-review"))
+        peer = AUTH.decide_continuation(route(cap=2), action="round", node=node,
+                                        rows=[passed_a], facts=corrected).budget
+        self.assertEqual((peer.state, peer.verdict_rounds, peer.round_kind), ("admit", 1, "delta-review"))
         crash_only = AUTH.decide_continuation(route(cap=2), action="round", node=node,
                                               rows=[crashed], facts=corrected).budget
         self.assertEqual(crash_only.round_kind, "first")

@@ -350,7 +350,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
                              SUBJECT.read_binding(self.jobs, b_candidate)["subject_digest"])
             (output / "designs/02_tokens/tokens.json").write_bytes(b'{"color":"blue"}\n')
             a_again = self.admission()
-            self.assertEqual(a_again.budget.verdict_rounds, 2)
+            self.assertEqual(a_again.budget.verdict_rounds, 3)
             self.assertEqual(a_again.budget.state, "exhausted")
             self.assertEqual(self.currency(first).state, "superseded")
             legacy_closure = {"review_gate_closure": "owner-closure",
@@ -487,7 +487,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         digest_a = SUBJECT.read_binding(self.jobs, metadata_a)["subject_digest"]
         self.assertEqual(admission_a.source_subject_digest, digest_a)
 
-        # A substantive plan update gets its own content budget before execute.
+        # A substantive plan update retains the prior review in its lineage budget.
         publish_plan("att-plan-B", "Plan B changes the API contract\n", "- [ ] implement\n")
         admission_b = DISPATCH_NODE.admit_round(
             self.route, review, self.jobs, record_auto_revisions=False)
@@ -496,7 +496,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.assertNotEqual(candidate_a["sha256"], candidate_b["sha256"])
         self.assertNotEqual(digest_a, digest_b)
         self.assertEqual(admission_b.source_subject_digest, digest_b)
-        self.assertEqual(admission_b.budget.verdict_rounds, 0)
+        self.assertEqual(admission_b.budget.verdict_rounds, 1)
 
         # Execute consumes the current plan-check, then records routine progress
         # in the companion checklist. Test depends directly on execute.
@@ -518,19 +518,14 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
             str(self.route_file), "test", "start", self.agent_home, self.jobs))
 
         # Registration must use the same full subject as normal admission:
-        # unchanged plan bytes plus changed consumed checklist, after two old
-        # verdicts, is the first review of this subject at the unchanged cap.
+        # unchanged plan bytes plus changed consumed checklist retain the two
+        # earlier verdicts in the same capped lineage.
         current = DISPATCH_NODE.admit_round(
             self.route, review, self.jobs, record_auto_revisions=False)
         self.assertEqual((current.budget.state, current.budget.verdict_rounds,
                           current.budget.cap, current.budget.round_kind),
-                         ("admit", 0, 2, "first"))
-        self.assertTrue(self._claim_document_review("att-plan-check-progress"))
-        registered = self._row_metadata("att-plan-check-progress")
-        self.assertEqual(INPUT.read_binding(self.jobs, registered)["sha256"],
-                         candidate_b["sha256"])
-        self.assertEqual(SUBJECT.read_binding(self.jobs, registered)["subject_digest"],
-                         current.source_subject_digest)
+                         ("exhausted", 2, 2, "delta-review"))
+        self.assertNotEqual(current.source_subject_digest, digest_b)
 
     def test_handoff_consumer_requires_both_critic_group_completions(self):
         visual = {"id": "visual-verify", "kind": "review-worker", "depends_on": [],
@@ -1146,13 +1141,13 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.assertEqual(self.currency(a2).state, "superseded")
         b_admission = self.admission()
         self.assertEqual((b_admission.budget.state, b_admission.budget.verdict_rounds,
-                          b_admission.budget.round_kind), ("admit", 0, "first"))
+                          b_admission.budget.round_kind), ("exhausted", 2, "delta-review"))
         new_source_prompt = DISPATCH_NODE.round_protocol_block(
             b_admission.budget, prior_rows, "review", self.review_node["id"])
-        # The lineage's latest verdict passed, so changed content is new work:
-        # an independent first review, not a closure check.
-        self.assertIn("independent first review", new_source_prompt)
-        self.assertIn("Earlier findings are context only", new_source_prompt)
+        # A prior PASS makes the changed subject an independent delta review;
+        # the already-spent lineage budget still prevents another launch.
+        self.assertIn("Independently judge the changed subject", new_source_prompt)
+        self.assertIn("do not inherit PASS", new_source_prompt)
         _bmeta, b1 = self.complete_review("att-review-B1")
         self.assertEqual(self.currency(b1).state, "current")
         canonical_before_late_a = (ROUTE_WRITER.completion_dir(self.route["route_id"], jobs=self.jobs)
@@ -1177,8 +1172,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.assertEqual(self.admission().budget.state, "exhausted")
 
         # A->B->A changes the source epoch, so historical A cannot revive;
-        # its content budget remains exhausted. C then gets its own ordinary
-        # first review after normal execute/smoke completion.
+        # the lineage budget remains exhausted, including on C.
         (self.repo / "engine.py").write_text("value = 'A'\n", encoding="utf-8")
         self.current_smoke_markers("A2")
         self.assertEqual(self.currency(a2).state, "superseded")
@@ -1187,7 +1181,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.current_smoke_markers("C1")
         c_admission = self.admission()
         self.assertEqual((c_admission.budget.state, c_admission.budget.verdict_rounds,
-                          c_admission.budget.round_kind), ("admit", 0, "first"))
+                          c_admission.budget.round_kind), ("exhausted", 4, "delta-review"))
 
         fields = CAP.recovery_fields("review-worker", "exhausted", route=self.route,
             node=self.review_node, jobs=self.jobs, route_file=self.route_file)
@@ -1222,7 +1216,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.current_smoke_markers("B1")
         admission = self.admission()
         self.assertEqual((admission.budget.state, admission.budget.verdict_rounds,
-                          admission.budget.round_kind), ("admit", 0, "closure-check"))
+                          admission.budget.round_kind), ("admit", 1, "closure-check"))
         rows = DISPATCH_NODE.prior_round_attempts(
             self.jobs, self.route["route_id"], self.review_node["id"], route=self.route)
         block = DISPATCH_NODE.round_protocol_block(
@@ -1236,15 +1230,71 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         bare = DISPATCH_NODE.round_protocol_block(admission.budget, rows, "review", self.review_node["id"])
         self.assertNotIn("Delta since that review", bare)
 
-        # The closure check on B blocks again; the next correction is still
-        # admitted inside its own subject budget as a closure check.
+        # The closure check on B blocks again; another content change does not
+        # renew the spent correction budget.
         self.prepare_review("att-review-B-blocked", note="completed-review-blocking",
                             extra={"failure_class": "fail"})
         (self.repo / "engine.py").write_text("value = 'C'\n", encoding="utf-8")
         self.current_smoke_markers("C1")
         again = self.admission()
         self.assertEqual((again.budget.state, again.budget.verdict_rounds, again.budget.round_kind),
-                         ("admit", 0, "closure-check"))
+                         ("exhausted", 2, "closure-check"))
+
+    def test_exhausted_recovery_keeps_current_and_stale_subjects_distinct(self):
+        import base64
+        from unittest import mock
+        self.current_smoke_markers("recovery-A")
+        for index, value in enumerate(("A", "B"), 1):
+            if index == 2:
+                (self.repo / "engine.py").write_text("value = 'B'\n", encoding="utf-8")
+                self.current_smoke_markers("recovery-B")
+            review = self.artifact_root / f"blocked-{index}.md"
+            review.write_text(f"blocking finding {index}\n", encoding="utf-8")
+            encoded = base64.urlsafe_b64encode(str(review).encode()).decode().rstrip("=")
+            self.prepare_review(f"att-blocked-{index}", note="completed-review-blocking",
+                extra={"failure_class": "fail", "review_artifact_b64": encoded})
+        with mock.patch("route_lineage.verified_route_lineage", return_value=[self.route]), \
+             mock.patch("dispatch_contract.observe_terminal_review_failure", return_value={}):
+            current = CAP.recovery_fields("review-worker", "exhausted", route=self.route,
+                node=self.review_node, jobs=self.jobs, route_file=self.route_file)
+            self.assertEqual(current["next_action"], "owner-closure")
+            self.assertIn("att-blocked-2", current["recovery_check_command"])
+            (self.repo / "engine.py").write_text("value = 'C'\n", encoding="utf-8")
+            self.current_smoke_markers("recovery-C")
+            stale = CAP.recovery_fields("review-worker", "exhausted", route=self.route,
+                node=self.review_node, jobs=self.jobs, route_file=self.route_file)
+            self.assertEqual(stale["required_action"], "report-unresolved-verification")
+            self.assertEqual(stale["review_attempt_id"], "att-blocked-2")
+            self.assertEqual(stale["review_artifact"], str(review))
+            self.assertNotEqual(stale["reviewed_subject_digest"], stale["current_subject_digest"])
+            self.assertNotIn("recovery_check_command", stale)
+            self.assertEqual(self.admission().budget.state, "exhausted")
+            # The latest reviewed bytes return after another completed revision;
+            # matching digest alone must not resurrect their earlier epoch.
+            (self.repo / "engine.py").write_text("value = 'B'\n", encoding="utf-8")
+            self.current_smoke_markers("recovery-return-B")
+            returned_b = CAP.recovery_fields("review-worker", "exhausted", route=self.route,
+                node=self.review_node, jobs=self.jobs, route_file=self.route_file)
+            self.assertEqual(returned_b["reviewed_subject_digest"], returned_b["current_subject_digest"])
+            self.assertNotIn("recovery_check_command", returned_b)
+            # Returning to old bytes does not make the old verdict current.
+            (self.repo / "engine.py").write_text("value = 'A'\n", encoding="utf-8")
+            self.current_smoke_markers("recovery-return-A")
+            returned = CAP.recovery_fields("review-worker", "exhausted", route=self.route,
+                node=self.review_node, jobs=self.jobs, route_file=self.route_file)
+            self.assertEqual(returned["review_attempt_id"], "att-blocked-2")
+            self.assertNotIn("recovery_check_command", returned)
+
+    def test_owner_disposition_is_not_advertised_as_independent_pass(self):
+        self.current_smoke_markers("owner-disposition")
+        self.prepare_review("att-owner-disposed", note="completed-marker", extra={
+            "failure_class": "fail", "review_gate_closure": "owner-closure",
+            "review_independence": "owner-overridden"})
+        with mock.patch("route_lineage.verified_route_lineage", return_value=[self.route]):
+            fields = CAP.recovery_fields("review-worker", "exhausted", route=self.route,
+                node=self.review_node, jobs=self.jobs, route_file=self.route_file)
+        self.assertNotEqual(fields.get("required_action"), "use-current-pass")
+        self.assertNotIn("subject_pass_attempt_ids", fields)
 
     def test_a_closure_check_names_the_harness_of_the_review_it_closes(self):
         # The closure round goes back to the harness whose review blocked, read from that attempt's own
@@ -1265,7 +1315,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         (self.repo / "engine.py").write_text("value = 'C'\n", encoding="utf-8")
         self.current_smoke_markers("C1")
         fresh = self.admission()
-        self.assertEqual((fresh.budget.round_kind, fresh.closure_harness), ("first", None))
+        self.assertEqual((fresh.budget.round_kind, fresh.closure_harness), ("delta-review", None))
 
     def test_each_blocked_leg_of_a_solo_group_names_its_own_reviewer(self):
         # Two review legs of the middle cell: the leg that blocked closes on its reviewer's harness; the
@@ -1286,6 +1336,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
                            for node_id in ("impl-review", "impl-review-alternative"))
         self.assertEqual((blocked.budget.round_kind, blocked.closure_harness), ("closure-check", "codex"))
         self.assertIsNone(passed.closure_harness)
+        self.assertEqual((passed.budget.state, passed.budget.round_kind), ("admit", "delta-review"))
 
     def _row_metadata(self, attempt_id):
         for line in self.jobs.read_text(encoding="utf-8").splitlines():
@@ -1396,8 +1447,8 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         second_revision = self.revise_execute("att-execute-revision-B-same", "second execute evidence for B")
         self.assertIn("impl-review", second_revision["tombstoned"])
         admission = self.admission()
-        self.assertEqual(admission.budget.verdict_rounds, 1)
-        self.assertEqual(admission.budget.round_kind, "closure-check")
+        self.assertEqual(admission.budget.verdict_rounds, 2)
+        self.assertEqual(admission.budget.state, "exhausted")
 
     def test_same_content_revision_after_two_passes_keeps_public_admission_exhausted(self):
         self.current_smoke_markers("A-cap")

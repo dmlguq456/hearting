@@ -43,10 +43,9 @@ and execution conditions. A new source subject still requires its own independen
 and reusing command evidence never substitutes for that judgment or makes a
 historical PASS current.
 
-Returning to earlier content reuses that subject's existing budget (what a
-subject and its budget are: see 참고, "how the runtime helps"). Reports,
-marker sequence, timestamps, staging alone, and identical-content commits do
-not create a new subject. A PASS remains attached to the content it reviewed
+Verdict budgets follow the review node lineage across corrections and resume.
+Reports, marker sequence, timestamps, staging alone, and identical-content commits do
+not create a new subject or budget. A PASS remains attached to the content it reviewed
 and cannot be reused for changed content.
 
 A review node may run more than once on the same route. The round number and the
@@ -58,7 +57,7 @@ gate must converge, not peel one layer per pass.
   by cause, and for each proposed correction also name the follow-on gaps that
   correction will predictably open (new steps, callers, allowlists, ordering, tests).
   The 5–7 cap below applies to 🟡 only; 🔴 is never truncated to stay under it.
-- **Round ≥ 2 — closure check, not a fresh audit.** Read the prior round's 🔴 list
+- **After a blocking verdict — closure check.** Read the prior round's 🔴 list
   first. Your verdict is decided by exactly two questions: (1) is every prior 🔴
   closed, and (2) did the delta since that round introduce a correctness defect?
   Report each prior 🔴 as `closed` / `open` / `regressed` with evidence. A finding
@@ -66,6 +65,9 @@ gate must converge, not peel one layer per pass.
   `deferred` and cannot flip the verdict. Do not re-audit unchanged material.
   The runtime starts this check on the prior reviewer's harness when it can, but as
   a new session: read the prior review file; do not rely on remembering it.
+- **After a PASS.** Independently assess the changes and their interactions against
+  that review and its applicable evidence. The earlier PASS is not the verdict
+  on the changed subject; unchanged scope needs no fresh audit.
 - **Verdict.** `✅` when all prior 🔴 are closed and the delta is clean; otherwise
   `🔴` listing only the open/regressed/new-delta items. Never fail a round on a
   gap that was visible and unreported in an earlier round you could have raised.
@@ -129,8 +131,8 @@ harness bootstrap.
 ### Round Protocol — how the runtime helps
 
 For implementation reviews, the runtime binds the reviewed source content at
-registration and verifies it at launch. A different content subject gets its
-own verdict budget, but the round kind follows the node lineage: while the
+registration and verifies it at launch. The verdict budget and round kind follow
+the node lineage across changed content: while the
 lineage's latest verdict is blocking, the review of corrected content is the
 closure check above, and the delta is the change since that verdict. Otherwise
 assess the changed source and its interactions using applicable prior findings
