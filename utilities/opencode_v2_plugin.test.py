@@ -1356,7 +1356,8 @@ import { pathToFileURL } from "node:url";
 const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH))).default;
 const SID = process.env.TARGET_SID, OTHER = process.env.OTHER_SID, CASE = process.env.CASE;
 const here = process.cwd();
-const prompts = [], contextRows = [], order = [], appLogs = [];
+const prompts = [], contextRows = [], order = [], appLogs = [], waitOrder = [];
+let activeWaits = 0, maxActiveWaits = 0;
 const hooks = new Map();
 let gateUsed = false;
 let gateResolve = null, gateEnteredResolve = null;
@@ -1377,7 +1378,18 @@ const ctx = {
     get: async ({ sessionID: sid }) => ({
       id: sid, projectID: "fixture", agent: "build", title: "Main work", parentID: null,
       time: { created: 1, updated: 1 }, location: { directory: here }}),
-    wait: async () => {},
+    wait: async ({ sessionID }) => {
+      activeWaits++;
+      maxActiveWaits = Math.max(maxActiveWaits, activeWaits);
+      waitOrder.push(sessionID);
+      try {
+        if (CASE === "concurrent-serial" && sessionID === SID && !gateUsed) {
+          gateUsed = true;
+          gateEnteredResolve();
+          await gatePromise;
+        }
+      } finally { activeWaits--; }
+    },
     prompt: async (request) => {
       order.push("prompt");
       prompts.push(request);
@@ -1426,9 +1438,22 @@ const started = (sid) => { flipEvent = { type: "session.execution.started", data
 const deleted = (sid) => pushEvent({ type: "session.deleted", data: { sessionID: sid } });
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const cleanup = await plugin.setup(ctx);
+let waitSnapshot = [];
 try {
   const guard = setTimeout(() => { console.error("no callback"); process.exit(3); }, 45000);
-  idle(SID);
+  if (CASE === "busy-then-idle") {
+    started(SID);
+    await sleep(400);
+    idle(SID);
+  } else if (CASE === "concurrent-serial") {
+    idle(SID);
+    idle(OTHER);
+    idle(process.env.THIRD_SID);
+    await Promise.race([gateEntered, sleep(10000)]);
+    await sleep(900);
+    waitSnapshot = [...waitOrder];
+    gateResolve();
+  } else idle(SID);
   if (CASE.startsWith("flip-")) {
     await Promise.race([gateEntered, sleep(10000)]);
     if (CASE === "flip-other") formCreated(OTHER);
@@ -1449,19 +1474,24 @@ try {
     await sleep(300);
     idle(SID);
   }
-  for (let i = 0; i < 280 && !prompts.length; i++) await sleep(50);
+  const wantPrompts = CASE === "concurrent-serial" ? 3 : 1;
+  for (let i = 0; i < 300 && prompts.length < wantPrompts; i++) await sleep(50);
   if (CASE === "duplicate-idle" && prompts.length) {
     await sleep(1500);
     idle(SID);
     await sleep(6500);
   }
+  if (CASE === "busy-then-idle" && prompts.length) await sleep(4000);
   clearTimeout(guard);
-  console.log(JSON.stringify({ prompts: prompts.map(p => p.sessionID ?? "?"), order,
+  console.log(JSON.stringify({ prompts: prompts.map(p => p.sessionID ?? "?"),
+    promptTexts: prompts.map(p => p.text ?? p.body?.parts?.[0]?.text ?? ""),
+    waitOrder, waitSnapshot, maxActiveWaits, order,
     logs: appLogs.map(e => `${e.stage ?? ""}:${e.reason ?? ""}`).slice(-25) }));
 } finally { await cleanup(); }
 '''
         for case in ("control", "flip-form", "flip-busy", "flip-other", "duplicate-idle",
-                     "already-sent", "deleted-during", "disposed-during"):
+                     "already-sent", "deleted-during", "disposed-during",
+                     "busy-then-idle", "concurrent-serial", "flip-form-fast", "flip-busy-fast"):
             with self.subTest(case=case), ExitStack() as stack:
                 tmp = fixture_tempdir(stack)
                 root = Path(tmp)
@@ -1480,6 +1510,34 @@ try {
                     _text, ref = peer.prepare_peer_message("idle-order body", {
                         "harness": "codex", "session_id": "sender"}, recipient, defer=True)
                     expected_text = peer._read_pending(ref)["text"]
+                    extra_refs = {}
+                    completion_id = None
+                    if case == "concurrent-serial":
+                        for extra_sid in ("ses_oc_other", "ses_oc_third"):
+                            _t, extra_ref = peer.prepare_peer_message("idle-order body", {
+                                "harness": "codex", "session_id": "sender"},
+                                {"harness": "opencode", "session_id": extra_sid, "name": None}, defer=True)
+                            extra_refs[extra_sid] = extra_ref
+                    if case == "busy-then-idle":
+                        import dispatch_pending_delivery as pending
+                        jobs = dispatch_root / "jobs.log"
+                        body = {"schema_version": 2, "state": "delivered",
+                                "parent_attempt_id": "att-owner", "job_registry": str(jobs),
+                                "children": [{"attempt_id": "att-owner", "status": "done",
+                                              "readiness": "ready", "reason": "waiting",
+                                              "required_action": "inspect-done-failure",
+                                              "harness": "claude",
+                                              "delivery_classification": "attention"}],
+                                "delivery_classification": "attention"}
+                        record = pending.create(
+                            dispatch_root, recipient_kind="opencode-turn", recipient_key=sid,
+                            delivery_id="delivery-" + "d" * 32, session_generation="g1",
+                            session_generation_supported="1", attempt_ids=["att-owner"],
+                            parent_attempt_id="att-owner", route_id="route-fixture",
+                            route_node="execute", receipt=body,
+                            receipt_digest=pending._canonical_receipt_digest(body),
+                            row_revisions={"att-owner": "revision-1"})
+                        completion_id = record["delivery_id"]
                     driver = root / "idle-driver.mjs"
                     driver.write_text(script, encoding="utf-8")
                     env = {**BASE_ENV, "HOME": str(root / "home"),
@@ -1490,7 +1548,8 @@ try {
                            "AGENT_DISPATCH_JOBS": str(root / "harness" / "dispatch" / "jobs.log"),
                            "AGENT_RUNTIME_ROOT": str(root / "runtime"),
                            "PLUGIN_PATH": str(plugin), "TARGET_SID": sid,
-                           "OTHER_SID": "ses_oc_other", "EXPECTED_TEXT": expected_text,
+                           "OTHER_SID": "ses_oc_other", "THIRD_SID": "ses_oc_third",
+                           "EXPECTED_TEXT": expected_text,
                            "CASE": case, "PYTHONDONTWRITEBYTECODE": "1",
                            "OPENCODE_VERSION": "1.19.0"}
                     run = subprocess.run([node, str(driver)], cwd=dispatch_root, env=env,
@@ -1498,16 +1557,88 @@ try {
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                     result = json.loads(run.stdout.strip().splitlines()[-1])
                     row = peer._read_pending(ref)
-                    if case in ("flip-form", "flip-busy", "deleted-during", "disposed-during"):
+                    if case in ("flip-form", "flip-busy", "flip-form-fast", "flip-busy-fast",
+                                "deleted-during", "disposed-during"):
                         self.assertEqual(result["prompts"], [], json.dumps(result))
                         self.assertEqual(row["state"], "pending", case)
                         self.assertIsNone(row.get("rpc_claim"), case)
                     elif case == "already-sent":
                         self.assertEqual(result["prompts"], [], json.dumps(result))
                         self.assertIn(row["state"], {"queued", "received"}, case)
+                    elif case == "busy-then-idle":
+                        # busy -> idle must clear the completion table too: the peer
+                        # prompt goes first, then the completion record is delivered
+                        # and acked in the same follow-up sequence.
+                        self.assertIn(sid, result["prompts"], json.dumps(result))
+                        self.assertEqual(result["promptTexts"][0], expected_text, json.dumps(result))
+                        self.assertEqual(pending.read(dispatch_root, sid, completion_id)["state"],
+                                         "acked", json.dumps(result))
+                    elif case == "concurrent-serial":
+                        self.assertEqual(result["prompts"], [sid, "ses_oc_other", "ses_oc_third"],
+                                         json.dumps(result))
+                        self.assertEqual(result["waitSnapshot"], [sid], json.dumps(result))
+                        self.assertEqual(result["maxActiveWaits"], 1, json.dumps(result))
                     else:
                         self.assertEqual(result["prompts"], [sid], json.dumps(result))
                         self.assertIn(row["state"], {"queued", "received"}, case)
+
+    def test_v2_peer_delivery_submitted_stamp_respects_newer_status_cycle(self):
+        # idle -> busy -> idle during one pass: the returned-to-idle value alone
+        # must not let the late submitted stamp overwrite the newer cycle.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for the native plugin harness")
+        script = r'''
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+const source = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
+const start = source.indexOf('async function pendingPeerDeliveryV2(')
+const end = source.indexOf('// What the prompt hook may know', start)
+assert.ok(start >= 0 && end > start)
+const deliver = source.slice(start, end) + '\npendingPeerDeliveryV2'
+const status = new Map([['A', 'idle']])
+const gens = new Map()
+const setStatus = (sid, v) => { if (status.get(sid) !== v) gens.set(sid, (gens.get(sid) || 0) + 1); status.set(sid, v) }
+const fresh = {ref: 'new', state: 'pending', text: 'new body'}
+const history = []
+const saved = row => ({info: {sessionID: 'A', role: 'user', id: row.ref + '-id'}, text: row.text})
+const calls = []
+const session = {
+  get: async () => ({id: 'A'}),
+  wait: async () => { setStatus('A', 'busy') },
+  messages: async () => { setStatus('A', 'idle'); return history },
+  promptAsync: async ({path, body}) => {
+    calls.push(['prompt', path.id, body.parts[0].text])
+    history.push(saved(fresh))
+    return {response: {ok: true}}
+  },
+}
+const send = vm.runInNewContext(deliver, {
+  setTimeout, clearTimeout, pendingPeerStatus: status, pendingPeerBusy: new Set(),
+  pendingPeerTrace: () => {}, carrierOrigin: () => '/fixture', pendingPeerSdkData: r => r,
+  pendingPeerIsNativeRoot: () => true, pendingPeerRoot: () => true,
+  pendingPeerCommandAsync: async () => [fresh],
+  pendingPeerProcessIdentity: () => ({pid: 1, start: '1'}),
+  promptText: m => m.text, peerSendText: row => row.text,
+  pendingPeerCommand: (sid, [op, ref]) => {
+    calls.push([op, sid, ref])
+    return {...fresh, state: op === '--reserve' ? 'pending' : 'unverified', rpc_claim: {token: 't'}}
+  },
+  pendingPeerTransitionAsync: async (sid, [op, ref, , id]) => {
+    calls.push([op, sid, ref, id])
+    return true
+  },
+})
+const ctx = {client: {session}, peerStatusGeneration: sid => gens.get(sid) || 0}
+await send(ctx, 'A')
+assert.deepEqual(calls.map(c => c[0]), ['--reserve', '--begin-write', 'prompt', '--queued'])
+assert.equal(status.get('A'), 'idle', 'late submitted stamp overwrote the newer status cycle')
+'''
+        env = dict(BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+        result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
+                                env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_peer_prompt_write_boundary_orders_reserve_recheck_begin_and_no_reply(self):
         source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text()
