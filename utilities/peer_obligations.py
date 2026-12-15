@@ -2565,12 +2565,26 @@ class ObligationStore:
         return _read_record(self._record_path(duty_id))
 
     def message_delivery_terminal(self, message: dict) -> bool:
-        """Read the exact message duty, which may have settled without a receipt."""
-        duty_id = "message-" + message["ref"]
+        """Read the exact message duty, which may have settled without a receipt.
+
+        Compatibility bool: an unreadable duty record reads as not terminal.
+        Callers that must tell an unreadable duty from a missing one use
+        message_delivery_terminal_strict instead.
+        """
         try:
-            record = self.get(duty_id)
+            return self.message_delivery_terminal_strict(message)
         except (OSError, ValueError):
             return False
+
+    def message_delivery_terminal_strict(self, message: dict) -> bool:
+        """Exact-duty terminal check that raises on an unreadable duty record.
+
+        A genuinely missing duty (get returns None) is False (deliverable); only
+        a read failure propagates, so callers can hold the row for a later retry
+        instead of sending on an unknown duty state.
+        """
+        duty_id = "message-" + message["ref"]
+        record = self.get(duty_id)
         return (record is not None and record.get("id") == duty_id
                 and record.get("state") in {"complete", "cancelled"}
                 and record["intent"].get("kind") == "message"
