@@ -1163,9 +1163,21 @@ def _preference_head_matches(mem, con, op, chain):
     heads = _heads(con, rid)
     if not heads or len(heads) != 1:
         return False
+    # A later update in this batch can be the current version of a
+    # reference. Trace its parents all the way to the original addition.
+    first, updates = op, []
+    if expected and op["op"] == "update":
+        prior = [step for step in chain if step.get("id") == rid and step["seq"] < op["seq"]
+                 and step["op"] in ("add", "update") and step.get("state") == "done"]
+        if prior and prior[0]["op"] == "add":
+            first = prior[0]
+            expected = first.get("write_op")
+            if not expected:
+                return False
+            updates = [step.get("write_op") for step in prior[1:]] + [op["write_op"]]
     linked = {step["old_id"]: step.get("write_op") for step in chain if step.get("op") == "supersede"
               and step.get("new_id") == rid and step.get("state") in ("done", "undone")
-              and step["seq"] > op["seq"]}
+              and step["seq"] > first["seq"]}
     legacy_reason = "record-write" if op["op"] == "add" else "source-upsert"
     current, pending, seen = heads[0], [], set()
     reversed_writes = {"tidy-undo-update": "source-upsert", "tidy-undo-reinforce": "reinforce"}
@@ -1200,6 +1212,8 @@ def _preference_head_matches(mem, con, op, chain):
                 return False
         elif kind != "put":
             return False
+        elif updates and current == updates[-1] and reason == "source-upsert" and not pending:
+            updates.pop()
         elif reason in reversed_writes:
             pending.append(reversed_writes[reason])
         elif pending and reason == pending[-1]:
@@ -1207,7 +1221,7 @@ def _preference_head_matches(mem, con, op, chain):
         else:
             return False
         current = parents[0]
-    return not pending
+    return not pending and not updates
 
 
 def _matches_action(mem, con, op: dict, rid: str, expected: dict, chain=()) -> bool:
