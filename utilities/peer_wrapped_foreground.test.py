@@ -244,6 +244,85 @@ class WrappedForegroundTest(unittest.TestCase):
         self.assertEqual(self.actions, [])
         self.assertIn("reason=draft", output)
 
+    def accept_card(self, body):
+        messages = peer.peer_message
+        source = tidy.session_seat(tidy._pane_seat_of(self.pane), "claude", self.sid)
+        card = tidy.write_session_card(source, "claude", self.sid, body)
+        foreground = peer._retire_foreground(self.pane, "claude", strict=False)
+        predecessor = peer._retire_request_identity(self.ident, foreground)
+        successor = {"harness": "codex", "session_id": "next-session", "pane": "w2:pNext",
+                     "server": predecessor["server"], "name": "next"}
+        next_foreground = {"pid": self.host["pid"], "start": self.host["start"]}
+        next_seat = tidy._pane_seat_of(successor["pane"])
+        text, ref = messages.prepare_peer_message(card["body"], predecessor, successor, defer=True,
+            handoff={"target": self.pane, "predecessor": predecessor,
+                     "successor": dict(successor, foreground=next_foreground),
+                     "requester": {key: successor[key] for key in ("harness", "session_id", "pane", "server")},
+                     "source_seat": dict(source.as_dict(), session={"harness": "claude", "sid": self.sid}),
+                     "prompt_seq": card["prompt_seq"]})
+        messages.receive_peer_message(text, successor)
+        with mock.patch.object(peer, "_prompt_current_candidate", return_value=(
+                 {"_pane_info": {}, "_identity": successor, "session_id": "next-session"}, None)), \
+             mock.patch.object(peer, "_retire_foreground", return_value=next_foreground):
+            line, rc = tidy_runner.accept_handoff(ref, (next_seat, "codex", "next-session"), steward=peer)
+        self.assertEqual(rc, 0, line)
+        self.assertIn("retire=reserved", line)
+        self.assertNotIn("retired=true", line)
+        return messages._read_pending(ref), source
+
+    def test_accepted_handoff_restarts_retire_and_waits_for_the_draft_to_clear(self):
+        row, source = self.accept_card("card before exit")
+        messages = peer.peer_message
+        reply = messages._read_pending(row["acceptance"]["reply_ref"])
+        messages.receive_peer_message(reply["text"], row["from"])
+        now = tidy.now_epoch()
+        seq = tidy.bump_prompt_seq(source, "claude", self.sid, now)
+        origin = messages.prompt_origin(reply["text"], "claude", self.sid)
+        self.assertTrue(tidy.record_prompt_origin(source, "claude", self.sid, seq, origin))
+        tidy.mark_prompt_source(source, "claude", self.sid, seq, "peer")
+        tidy.record_prompt_display(source, "claude", self.sid, seq, reply["text"], now)
+        duty_id = row["acceptance"]["retire_id"]
+        self.screen_reason = "draft"
+        with contextlib.redirect_stdout(io.StringIO()) as first:
+            peer._resume_retire_obligation(self.store.get(duty_id), self.store)
+        self.assertIn("retired=false reason=draft", first.getvalue())
+        self.assertEqual(self.actions, [])
+        self.assertEqual(self.store.get(duty_id)["state"], "pending")
+
+        self.screen_reason = None
+        with contextlib.redirect_stdout(io.StringIO()) as after_restart:
+            peer._resume_retire_obligation(self.store.get(duty_id), self.store)
+        self.assertIn("retired=true reason=normal-exit", after_restart.getvalue())
+        self.assertEqual(self.actions, [("send-text", "/exit"), ("send-keys", "enter"), ("close", self.pane)])
+        duty, = self.store.list(kinds={"retire"}, states={"pending", "complete"})
+        self.assertEqual((duty["id"], duty["state"], duty["result"]), (duty_id, "complete", "normal-exit"))
+
+    def test_new_source_input_after_acceptance_requires_a_current_card_before_exit(self):
+        row, source = self.accept_card("first card")
+        duty_id = row["acceptance"]["retire_id"]
+
+        def human_arrived():
+            # A new prompt reaches the source after the first readiness read.
+            self.before_ready = lambda: None
+            now = tidy.now_epoch()
+            seq = tidy.bump_prompt_seq(source, "claude", self.sid, now)
+            tidy.mark_prompt_source(source, "claude", self.sid, seq, "real")
+            tidy.record_prompt_display(source, "claude", self.sid, seq, "new instruction", now)
+
+        self.before_ready = human_arrived
+        _rc, output = self.retire(duty_id)
+        self.assertIn("retired=false reason=handoff-context-new-input", output)
+        self.assertEqual(self.actions, [])
+        self.assertEqual(tidy.prompt_state(source)["last_human_prompt"]["text"], "new instruction")
+
+        updated, _source = self.accept_card("updated card includes the new instruction")
+        next_duty = updated["acceptance"]["retire_id"]
+        self.assertEqual(self.store.get(duty_id)["state"], "cancelled")
+        self.assertEqual(self.store.get(next_duty)["intent"]["retry_of"], duty_id)
+        _rc, output = self.retire(next_duty)
+        self.assertIn("retired=true reason=normal-exit", output)
+        self.assertEqual(self.actions.count(("close", self.pane)), 1)
+
     def unbound_request(self):
         self.select("claude")
         self.current_sid = ""

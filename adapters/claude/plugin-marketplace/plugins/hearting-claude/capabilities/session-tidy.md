@@ -322,9 +322,13 @@ A supervisor or user may run the same transfer for a session it names:
 It names only the source session and the successor harness; the runtime starts
 the successor beside the source, delivers the current card (or, when the card is
 older or missing, the source conversation's transcript location), and records
-the same logical handover. Acceptance and retirement stay the existing ones. A
-working source is handed over immediately; its window closes after the work
-finishes. A start failure leaves no card generation, lineage row, pending
+the same logical handover. A successor without a session ID receives the card
+through the original window's native process. Its exact session ID is bound
+when observed for that process. The successor accepts the card explicitly.
+The retire duty waits for the source to become idle and for its composer to be
+empty. If new work arrives, send and accept an updated card for the same
+successor before retiring. Report the window as closed after a confirmed normal
+exit. A start failure leaves no card generation, lineage row, pending
 message, or retry notice. Only live windows are eligible, and the supervisor
 role is not moved. Report the command's one result line.
 

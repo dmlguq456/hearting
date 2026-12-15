@@ -11,11 +11,12 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 from pathlib import Path
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
 import session_shell
-from fixtures.session_shell_rig import SID, AnswerReachesIdleShellTest, ShellRig  # noqa: E402
+from fixtures.session_shell_rig import SID, AnswerReachesIdleShellTest, ShellRig, _peer_module  # noqa: E402
 
 ENTRY = ROOT / "utilities/session-shell/entry.py"
 
@@ -58,6 +59,39 @@ class StartSeatTest(AnswerReachesIdleShellTest):
                 "claude", rig.binding["host_pid"]))["sid"], SID)
         finally:
             rig.stop()
+
+    def test_codex_host_admits_one_typed_card_at_its_unselected_native(self):
+        peer = _peer_module()
+        pane = "w1:pCodex"
+        rig = ShellRig(self, ENTRY, "handoff", "codex", env={
+            "ARI_NATIVE_UNSELECTED": "1", "ARI_CODEX_AGENTS": "1"}).start(selected=False)
+        seat = rig.binding
+        native = {"pid": seat["native_pid"], "start": seat["native_start"]}
+        proof = dict(native, schema="peer-first-input-process-v1", harness="codex", pane_id=pane,
+                     pid_namespace=os.readlink(f"/proc/{native['pid']}/ns/pid"), home_round=seat["round"])
+        sender = {"harness": "claude", "session_id": "claude-predecessor"}
+        successor = {"harness": "codex", "session_id": None, "pane": pane, "server": "default"}
+        _text, ref = peer.prepare_peer_message("first card", sender,
+            {"harness": "codex", "session_id": None, "pane_id": pane}, defer=True,
+            handoff={"target": "w1:pOld", "predecessor": dict(sender, pane="w1:pOld"),
+                     "successor": dict(successor, foreground=native), "requester": successor},
+            first_input_process=proof, original_target=pane, server="default")
+        rig.wait(lambda: session_shell.control(seat, "status", courier=True).get("empty"),
+                 "the Codex startup composer did not admit the first card")
+        session_shell.deliver_pending(ref, "codex", None)
+        prompt = rig.wait(rig.prompts, "the proven native did not take the card")[0]["prompt"]
+        current = session_shell.exact_binding("codex", SID)[0]
+        self.assertIsNotNone(current)
+        self.assertEqual(current["native_pid"], native["pid"])
+        with mock.patch("pane_ownership.codex_tui_process_bindings", return_value=[
+            {"pid": native["pid"], "pid_start": native["start"], "pane": pane}
+        ]):
+            peer.receive_peer_message(prompt, {"harness": "codex", "session_id": SID})
+        session_shell.deliver_pending(ref, "codex", None)
+        self.assertEqual(len(rig.prompts()), 1)
+        row = peer._read_pending(ref)
+        self.assertEqual(row["state"], "received")
+        self.assertEqual(row["handoff"]["successor"]["session_id"], SID)
 
 
 if __name__ == "__main__":
