@@ -199,6 +199,42 @@ class TidyAddOwnershipTest(TidyApplyCase):
         self.assertEqual(undo.returncode, 1, undo.stdout + undo.stderr)
         self.assertEqual(self.rows(), saved)
 
+    def assert_refreshed_target_survives(self, refuse):
+        old = self.seed("durable", "lesson", "The original lesson must stay active.")
+        body = "The replacement has a different writer before linking."
+        source = "refreshed-target"
+        path, batch = self.actions([{"kind": "supersede", "old_id": old, "body": body, "source_key": source}])
+        targets = []
+        with self.iso.patched_environ():
+            import tidy_apply
+            mem = load_fresh_mem("mem_refresh_before_link")
+            supersede = mem.supersede
+
+            def refresh(rid, by, **kwargs):
+                if rid == old:
+                    targets.append(by)
+                    self.assertEqual(self.seed("durable", "lesson", body, "--source", source), by)
+                    if refuse:
+                        return False
+                return supersede(rid, by, **kwargs)
+
+            args = type("Args", (), {"actions": str(path), "input": None, "cwd": str(self.proj)})()
+            with mock.patch.object(mem, "supersede", refresh), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tidy_apply.apply_command(mem, args), 0)
+        self.assertEqual(len(targets), 1)
+        before = self.rows()
+        self.assertEqual(before[old][0], "active")
+        self.assertEqual(before[targets[0]][0], "active")
+        undo = self.mem("tidy-undo", batch)
+        self.assertEqual(undo.returncode, 1, undo.stdout + undo.stderr)
+        self.assertEqual(self.rows(), before)
+
+    def test_supersede_does_not_link_a_target_after_another_write(self):
+        self.assert_refreshed_target_survives(refuse=False)
+
+    def test_refused_supersede_does_not_retire_a_refreshed_target(self):
+        self.assert_refreshed_target_survives(refuse=True)
+
     def test_implicit_source_distinguishes_case_across_an_upgrade(self):
         import hashlib
         upper = "Keep the exact field name BuildFlag."

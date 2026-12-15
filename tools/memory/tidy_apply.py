@@ -642,12 +642,12 @@ class Batch:
                 self.result["rejected"].append({"index": index, "kind": kind, "reason": "preference-keyed"})
                 continue
             if kind == "supersede" and action.get("new_ref"):
-                new_id = refs.get(action["new_ref"])
-                if not new_id:
+                addition = refs.get(action["new_ref"])
+                if not addition:
                     self.result["rejected"].append({"index": index, "kind": kind,
                                                     "reason": "new-ref-not-created"})
                     continue
-                self._supersede(index, action["old_id"], new_id)
+                self._supersede(index, action["old_id"], addition)
                 old_used.add(action["old_id"])
                 continue
             if kind == "add":
@@ -683,7 +683,7 @@ class Batch:
             if made is None:
                 self.result["skipped"].append({"kind": kind, "reason": why, "index": index})
                 continue
-            rid, _op = made[:2]
+            rid, addition = made[:2]
             if made[2:] == ("updated",):  # the same rule said later: no new record
                 self.result["preference_updated"].append(rid)
                 continue
@@ -691,14 +691,23 @@ class Batch:
             if kind == "add" or (pref and keyed and target is None):
                 self.result["added"].append(rid)
                 if action.get("new_ref"):
-                    refs[str(action["new_ref"])] = rid
+                    refs[str(action["new_ref"])] = addition
             else:
-                self._supersede(index, action["old_id"], rid, created=True)
+                self._supersede(index, action["old_id"], addition, created=True)
                 old_used.add(action["old_id"])
 
-    def _supersede(self, index: int, old_id: str, new_id: str, created: bool = False) -> None:
+    def _supersede(self, index: int, old_id: str, addition: dict, created: bool = False) -> None:
         mem = self.mem
+        new_id = addition["id"]
         op = None
+        changed = False
+
+        def guard(con):
+            # Linking advances the target's head. Check the original write
+            # before the link can obscure another writer's intervening update.
+            nonlocal changed
+            changed = not _matches_journal_write(mem, con, addition, self.journal.doc["ops"])
+            return changed
 
         def journal_write(con, operation_id):
             nonlocal op
@@ -711,23 +720,20 @@ class Batch:
                 applied_sha={old_id: _undo_state_sha(retired), new_id: _undo_state_sha(mem._record_state(con, new_id))},
                 restored_sha=_undo_state_sha({**retired, "status": "active", "superseded_by": None, "canonical_id": old_id}))
 
-        ok, text = _quiet(mem.supersede, old_id, new_id, before_commit=journal_write)
+        ok, text = _quiet(mem.supersede, old_id, new_id, guard=guard, before_commit=journal_write)
         if not ok:
             self.result["skipped"].append({"kind": "supersede", "reason": "supersede-refused: " + text[:120],
                                            "index": index})
-            if created:
-                # The new record was only made for this supersede; do not leave it in use.
-                self._retire_created(new_id)
+            if created and not changed:
+                # Cleanup also checks ownership under its own write lock.
+                marker = _marker(mem, self.batch_id, self.pkey, self.cwd)
+                if marker:
+                    _takedown(mem, new_id, marker, addition, self.journal.doc["ops"])
             return
         self.journal.done(op)
         if created and new_id in self.result["added"]:
             self.result["added"].remove(new_id)
         self.result["superseded"].append({"old": old_id, "new": new_id})
-
-    def _retire_created(self, rid: str) -> None:
-        marker = _marker(self.mem, self.batch_id, self.pkey, self.cwd)
-        if marker:  # a takedown by the undo marker, not a replacement preference
-            _quiet(self.mem.supersede, rid, marker, allow_origin_downgrade=True)
 
     def _reinforce(self, index: int, rid: str) -> None:
         mem = self.mem
