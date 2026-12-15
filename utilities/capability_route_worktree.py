@@ -244,7 +244,7 @@ def _worktree_git(cwd, *args):
         return result
 
 
-def _primary_worktree(cwd, common):
+def _primary_worktree(cwd, common, *, allow_listing=True):
     """Find the primary worktree belonging to this common Git directory."""
     # The ordinary common directory identifies the primary directly. Do not
     # inspect every unrelated linked checkout just to rediscover that identity.
@@ -262,6 +262,8 @@ def _primary_worktree(cwd, common):
         return None
     if OWNER_WRITE_ADVISORY.git_topology(cwd) == "primary":
         return os.path.realpath(current)
+    if not allow_listing:
+        return None
     result = _worktree_git(cwd, "worktree", "list", "--porcelain")
     if result.returncode != 0:
         return None
@@ -680,7 +682,9 @@ def prepare_isolated_worktree(cwd, slug, *, artifact_root=None, preparation_key=
                                 "path": reused["path"], "requested_path": approved_path}
                     return {"state": "reused", **reused, "preparation_key": key,
                             "reason": "approved-linked-task"}
-            primary = _primary_worktree(original, common)
+            # An approved checkout is already usable. Preserve an unknown
+            # primary for separate Git directories without probing its siblings.
+            primary = _primary_worktree(original, common, allow_listing=False)
             primary = os.path.realpath(primary) if primary else None
             record = {"schema_version": 1, "state": "ready", "key": key,
                       "common_dir": common, "primary_top": primary, "origin_cwd": original,

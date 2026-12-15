@@ -85,6 +85,13 @@ Internal artifacts belong under `_internal/`, including plan reviews, dev review
 
 ## Artifact Producer Lifecycle
 
+An approved `applies` path is handed to the code worker with the sealed copy and
+digest. The worker runs read-only `hearting run deliverables apply-check` and
+then replaces it as an ordinary edit in its own work tree. The list links the
+replacement only when the committed blob bytes match. A route's `chosen` field
+is the person's design decision, including the comparison with its finished
+version. See `core/CORE.md` §3.
+
 W7C write-cutover contract (`utilities/artifact_producer.py`, registry table
 `producer_lifecycle` in `capabilities/topologies.json`). The same lifecycle
 binds `direct`, `quick`, and `standard+`; only the acting owner differs.

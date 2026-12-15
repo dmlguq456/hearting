@@ -292,10 +292,72 @@ written again as the work moves, without the section.
   drew it (`core/references/session-shell.md`); a section it does not know is a folded line,
   so a new heading never breaks it.
 
+### `.runtime/artifact-producer/v1/deliverable-decisions*.jsonl`
+
+The append-only decision ledger holds a `deliverable-decisions-header/v1` header
+with the root identity and display-only `started_at`, then numbered pieces of
+`deliverable-decision/v1` events. Every event has `deliverable_id`, action,
+`event_id`, `at` and actor (`session` with harness and SID, or `cli`); `path` is
+a display path and `move` also records `from`. Optional `reason` records why;
+`add` and `move` carry the result row for the new location and its command-time
+version. The first piece is `deliverable-decisions.jsonl` and later pieces are
+`.2.jsonl`, `.3.jsonl`, and so on. Pieces hold at most 4 MiB and lines 64 KiB.
+Automatic inclusion follows the record format, not the header time. `add`,
+`confirm`, `retire` and `move` record the person's decisions without moving
+files. An occupied location is refused. A path confirmation resolves the read
+copy first and then a completed cycle source; an unknown or ambiguous path
+writes no event and exits 1. Events for an ID not yet read apply when it appears.
+Numbered pieces are read in order; invalid lines make coverage partial and remain
+intact. A foreign root identity refuses the ledger. Writes append under the
+ledger lock and never shorten existing history. Occupancy is checked under that
+lock against the published decision offsets, location summary and later ledger
+events; a conflicting move exits 2 and an already-listed add exits 0. A decision
+is applied to the read copy immediately when possible; a busy updater leaves it
+for the next worker and reports that it was recorded.
+
+| Deleted | Effect |
+|---|---|
+| read copy only | rebuild from sources and decisions; coverage is partial while rebuilding |
+| ledger only | person decisions disappear; route-sealed `chosen` remains |
+| both | rebuild automatic results from sources; manual additions must be added again |
+
+### `.runtime/deliverables/`
+
+This is a rebuildable read copy, not the source of results. `state.json` holds
+the cursor, 60-second rescan window, seen sources, decision offsets, failures,
+coverage and remaining work. `sources/` relates sources to their facts;
+`groups/` holds summaries and bounded fact pieces; `keys/` maps IDs, aliases and
+locations to groups; `recent.json` holds at most 500 recent summaries. Only an
+update writes keys. A lookup finding a missing or stale key may write a request
+in `repair/`, which the next worker verifies and repairs under the update lock.
+The worker processes sources in bounded batches and resumes remaining work;
+foreground commands apply decisions and eligible retries without scanning sources.
+Failures remain visible as partial coverage and never block a finish or seal.
+
+Cycle records may carry `completion` once, when a completed document is first
+sealed or the transaction's previous manifest state is known and was not
+completed. An already sealed cycle with unknown previous state, or a previously
+completed cycle with or without a `cycle_state` cache, does not gain it on refresh.
+For a Git document stage, optional `completion.candidate_ids` is a bounded pool
+of opaque artifact IDs allocated in the pre-publication journal. It gives each
+sorted commit-diff candidate without a declared target a stable ID across a
+rebuild, including when Git was unavailable at sealing; recovery reuses the pool.
+The route's optional `delivers`, `replaces`, `applies` and `chosen` fields carry
+purpose, requested replacements, approved replacements and a chosen design.
+`applies` records `path`, `repo_path`, `copy`, `sha256`, `cycle_id`;
+`repository_paths` records `prefix`, `checkout_top`, `primary_top`; `chosen`
+records `path`, `sha256`, `match`, `artifact_id` and, when bound to a cycle,
+`cycle_id`, `rel`, `completed_sha256`; its optional `at` and `unit` preserve the
+choice time and whether the selected result was a file or folder. `deliverables apply-check` reads and
+checks the sealed copy without writing project files. A replacement is linked
+only when the commit blob's original bytes hash to the sealed copy's sha256;
+filters are not run, and differing bytes wait as `applied-bytes-differ`.
+
 ### Root `README.md` / `index.html` — the read entrance
 
-Eight files directly under the artifact root, written by `utilities/artifact_entrance.py`:
-`README.md` and `index.html` (the entrance), `all-campaigns.md` / `all-campaigns.html`
+Ten files directly under the artifact root, written by `utilities/artifact_entrance.py`:
+`README.md` and `index.html` (the entrance), `all-deliverables.md` / `all-deliverables.html`
+(results), `all-campaigns.md` / `all-campaigns.html`
 (every campaign), `all-spec.md` / `all-spec.html` (every spec topic, plus the contents line below) and
 `recent-route-reports.md` / `recent-route-reports.html` (the recent route reports). They are a derived reading surface, not canonical records: admission,
 census and residue never take them as input, and deleting them is safe — the next publish
@@ -303,7 +365,8 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 
 - **When.** Right after a seal (the first seal and a re-seal refresh alike), and whenever
   `hearting reports` or `hearting open` runs. No other write path touches them.
-- **Content.** The entrance has up to four sections, top to bottom: **spec** (the 3 most
+- **Content.** The entrance has up to five sections, top to bottom: **results**
+  (up to five recent results and a link to `all-deliverables.*`), **spec** (the 3 most
   recently changed spec topics, each with the day it was last changed and its title, and
   one "N more" line, N being the topics not shown, absent when none is hidden, that opens
   `all-spec.*`), **campaigns** (the 3 most recent campaigns with date, title and the
@@ -332,6 +395,10 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   lines), with a link back to the entrance. Every link is a
   relative path; there is no absolute path, host name, user name, script or external
   resource in any file.
+  Results show their place, version, producing work and links to its records and
+  materials. Pages link only inside the artifact root; an outside result instead
+  gives `hearting open <id>`, which prints its checked path without launching an
+  external program. Candidates, pending choices and incomplete coverage remain visible.
 - **Reading rule.** A document row marked `audience: "user"` is user-facing; a row without
   that key (an older sealed cycle) follows the same name rule described above. The
   representative document per cycle is ranked by name only (`현황.md`/`STATUS.md`, then
@@ -357,7 +424,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **Ownership.** Each file starts with `<!-- hearting:artifact-entrance v1 -->` (an HTML
   file keeps `<!DOCTYPE html>` above it). A same-named file without that marker, or a
   symbolic link at that name, is never overwritten, followed, or moved — it stays its
-  owner's; this holds for all eight files. Rewriting is byte-deterministic: identical root
+  owner's; this holds for all ten files. Rewriting is byte-deterministic: identical root
   content and declared language produce identical bytes.
 - **First record.** When a root first shows a user-facing document, one call with a
   cycle id writes `.runtime/artifact-entrance.json`
@@ -880,3 +947,29 @@ unknown, never inferred from a path or mtime. A versioned journal finish binds
 one immutable entry revision digest. Appending another entry cannot change that
 proof. Confirmed corrections append provenance and keep historical revisions;
 hand-edited drift is reported without inventing a correction event.
+
+Journal results, cycle facts and decisions use the same result-row format:
+
+| Field | Meaning |
+|---|---|
+| `path` | absolute result path; declared paths retain their checked original components |
+| `version` | object: `kind` (`commit`, `blob`, `sha256`, `unknown`), `value`, optional `commit`, `sha256`, `source` |
+| `role` | `deliverable`, `candidate`, or `changed`; absent in old rows |
+| `unit` | `file`, `folder`, or `repository` |
+| `repository` | sealed Git common-dir realpath for repository results |
+| `kind` | `code`, `document`, `design`, `research`, `experiment`, or `other` |
+| `artifact_id` | opaque `art_` ID assigned when a deliverable or candidate is recorded |
+| `observed` | `finish`, `git-snapshot`, `native-write`, `cycle`, `command`, or `chosen` |
+| `prior` | optional earlier evidence: `sha256` or `commit` |
+| `finished_at` | transaction time for ordering work, without changing the entry's original observation time |
+| `declared_path` | original worktree path when `path` is the canonical location |
+| `primary`, `title` | optional representative file and display title |
+| `note` | optional string or list: dirty, deleted, in-linked-worktree, path-unsafe, refreshed-after-seal, completion-copy-missing, unbound-completion, published-unverified, unbound-revision, not-applied-tracked, tracked-written, purpose-ambiguous, chosen-changed, chosen-unverified, applied-bytes-differ, object-unavailable, location-unverified, target-mismatch, version-unbound, staged-differs |
+| `observed_commit`, `observed_commits`, `source` | existing finish and automatic-observation fields |
+| `coverage` | optional `dropped`, `sampled`, `failed`, `unverified_existing`; the last remains only on that work's finish summary row |
+
+`version.sha256` and `prior.sha256` are lowercase 64-character hex, without the
+manifest `sha256:` prefix. Version `source` is `record-time-read`, `manifest`,
+`commit-tree`, `writer-record`, `completion-read`, `finish`, `command`, or
+`chosen`. The finish binds the exact journal revision. Old rows without `role`
+remain readable and are not added to the results list.

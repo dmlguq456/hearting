@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -748,7 +749,7 @@ def native_facts(harness, sid, before, payload=None, until=None):
     return turn_observations(harness, sid, before.get("native_anchor") or {}, payload, until=until)
 
 
-def outside_writes(facts, top: Path, root: str, base: str, env):
+def outside_writes(facts, top: Path, root: str, base: str, env, *, original_paths=None):
     """``(paths, unnamed)``: the files this turn's native file-write tool calls named that the
     Git snapshot cannot see, in the artifact root or outside work tree ``top`` (relative
     paths from ``base``), and how many such calls named no path. A call known to have failed
@@ -764,16 +765,92 @@ def outside_writes(facts, top: Path, root: str, base: str, env):
         targets = item.get("targets") or []
         unnamed += not targets
         for raw in targets:
-            path = Path(os.path.realpath(os.path.join(base, os.path.expanduser(raw))))
-            inside = path == top or top in path.parents
-            if inside and not gate._artifact_path(path, top, root):
+            # Classify by the resolved location, but retain the path the tool
+            # actually named for the later no-follow eligibility check.
+            original = Path(os.path.join(base, os.path.expanduser(raw))).absolute()
+            path = Path(os.path.abspath(original))
+            resolved = Path(os.path.realpath(original))
+            inside = resolved == top or top in resolved.parents
+            if inside and not gate._artifact_path(resolved, top, root):
                 continue  # a work tree file: the Git snapshot compares it
-            if gate._excluded(path, env, git_project=inside) or any(path == home or home in path.parents
+            if gate._excluded(resolved, env, git_project=inside) or any(resolved == home or home in resolved.parents
                                                                     for home in homes):
                 continue
             if str(path) not in paths:
                 paths.append(str(path))
+                if original_paths is not None:
+                    original_paths[str(path)] = str(original)
+            elif original_paths is not None and original_paths.get(str(path)) != str(original):
+                # Ambiguous aliases cannot prove which name was written.
+                original_paths[str(path)] = None
     return paths, unnamed
+
+
+def _capture_written_versions(paths, *, original_paths=None):
+    """Capture only immediate Stop observations; delayed ends do not call this."""
+    versions, eligible = {}, {}
+    for raw in paths:
+        original = original_paths.get(raw) if original_paths is not None else raw
+        if not isinstance(original, str):
+            eligible[raw] = "symlink"
+            continue
+        try:
+            # Walk the exact name the tool supplied, including '..', with
+            # no-follow descriptors. Hash the opened file, not a resolved alias.
+            parts = Path(original).parts
+            if not parts or parts[0] != "/":
+                raise ValueError("path-not-absolute")
+            parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for component in parts[1:-1]:
+                    child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                    os.close(parent)
+                    parent = child
+                before = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                if stat.S_ISLNK(before.st_mode):
+                    eligible[raw] = "symlink"
+                    continue
+                if not stat.S_ISREG(before.st_mode):
+                    eligible[raw] = "other"
+                    continue
+                eligible[raw] = "regular"
+                try:
+                    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                except OSError:
+                    after = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                    if (after.st_dev, after.st_ino, after.st_mode) != (before.st_dev, before.st_ino, before.st_mode):
+                        eligible[raw] = "replaced"
+                    continue
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+                        eligible[raw] = "replaced"
+                        continue
+                    data, after = None, None
+                    if info.st_size <= 1024 * 1024:
+                        try:
+                            with os.fdopen(os.dup(fd), "rb") as stream:
+                                data = stream.read(info.st_size + 1)
+                            after = os.fstat(fd)
+                        except OSError:
+                            pass  # Eligibility remains; a failed read proves no version.
+                    named = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                    if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
+                        eligible[raw] = "replaced"
+                        continue
+                    if (data is not None and after is not None and len(data) == info.st_size and
+                            (info.st_mtime_ns, info.st_ctime_ns, info.st_ino) ==
+                            (after.st_mtime_ns, after.st_ctime_ns, after.st_ino)):
+                        versions[raw] = hashlib.sha256(data).hexdigest()
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(parent)
+        except FileNotFoundError:
+            eligible[raw] = "missing"
+        except (OSError, ValueError):
+            eligible[raw] = "symlink"
+    return versions, eligible
 
 
 def observation_section(harness, sid, before, payload=None, until=None, facts=None):
@@ -1494,24 +1571,30 @@ def turn_end(harness: str, sid: str, cwd: str, env, *, now=None, recorder=None, 
         source, commits = changes(before, after, top_path, root, began, env)
         result["state"] = "unchanged"
         meta = _change_meta(before, after, source)
-        written, unnamed = [], 0
+        written, unnamed, original_paths = [], 0, {}
         if mode == "record":
             facts = native_facts(harness, sid, before, payload, until) if facts is None else facts
-            written, unnamed = outside_writes(facts, top_path, root, before.get("capture_cwd") or top, env)
+            written, unnamed = outside_writes(facts, top_path, root, before.get("capture_cwd") or top, env,
+                                              original_paths=original_paths)
             if written or unnamed:
                 meta.update(source_count=None, tail_unknown=True)
         if source or meta['tail_unknown']:
             overlap = concurrent_sessions(env, harness, sid, top, began, now)
             pending = state.setdefault("pending", [])
             observations = observation_section(harness, sid, before, payload, until, facts=facts)
+            sampled_written = _sample_paths(written)
             item = {
                 "id": f"{began:.6f}", "root": root, "top": top, "began": began,
                 "at": before.get("turn_started_iso"), "ended": now,
                 **meta, "source": _sample_paths(source), "commits": commits, "observations": observations,
                 "fresh": _sample_paths(p for p in source if p not in (before.get("entries") or {})),
-                "written": _sample_paths(written), "written_unnamed": unnamed,
+                "written": sampled_written, "written_unnamed": unnamed,
+                "written_truncated": len(written) - len(sampled_written),
                 "section": _bounded(observations + "\n" + turn_section(harness, sid, top_path, source, commits,
                     before, after, began, now, overlap, env, meta, written, unnamed))}
+            if mode == "record" and before is state and _record_wait is None and not before.get("deferred_end"):
+                item["written_versions"], item["written_eligible"] = _capture_written_versions(
+                    sampled_written, original_paths=original_paths)
             if mode == "route-held":
                 item["supplement"] = True
             pending.append(item)

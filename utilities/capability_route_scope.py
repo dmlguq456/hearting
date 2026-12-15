@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import NamedTuple
 
@@ -612,6 +613,23 @@ def _is_hearting_checkout(path) -> bool:
                ("utilities/capability-route.py", "core/WORKFLOW.md", "capabilities/README.md"))
 
 
+def _result_path_advice(route):
+    if route.get("capability") not in ("autopilot-design", "autopilot-research"):
+        return []
+    text = (route.get("work_request") or {}).get("text") or ""
+    pattern = r"(?<![\w/.-])[\w.-]+(?:/[\w.-]+)+\.[A-Za-z0-9]{1,8}(?![A-Za-z0-9_/])"
+    for match in list(re.finditer(pattern, text))[:3]:
+        path = re.sub(r"[가-힣]+$", "", match.group())
+        if any(part in ("", ".", "..") for part in path.split("/")):
+            continue
+        try:
+            if stat.S_ISREG((Path(route["cwd"]) / path).lstat().st_mode):
+                return [("result-path", path)]
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    return []
+
+
 def frame_advice(route) -> list:
     """`[(kind, detail), ...]`: why a directly opened `solo` or `staged` route may be worth a frame first.
 
@@ -619,20 +637,21 @@ def frame_advice(route) -> list:
     It reuses the signals the frame width already reads (`route_plan.frame_signals`). A part's start
     approval is not one: the card already shows it and the approval itself stops that step. A framed route, a route made from a proposal (its direction was
     settled), a route that carries its own frame legs, a unit route and the inline `direct` shape get none.
-    Advice also stays inside a Hearting checkout: in another project the protected names are that
-    project's own directories and the spec/ship kinds do not make its direction Hearting's to settle."""
+    Protected-path and spec/ship signals stay inside a Hearting checkout; an existing
+    result path in a design or research request also receives advice elsewhere."""
     selection = route.get("selection") or {}
     if (selection.get("shape") not in ("solo", "staged") or route.get("route_plan")
             or route.get("capability") in (ROUTE_PLAN.CAPABILITY, TOPO.UNIT_CAPABILITY)
             or ROUTE_PLAN.frame_legs(route)):    # a preset that carries its own frame settles the direction itself
         return []
+    result_advice = _result_path_advice(route)
     if not _is_hearting_checkout(route.get("cwd")):
-        return []
+        return result_advice
     text = (route.get("work_request") or {}).get("text") or ""
     # The path pattern runs to the next space, so a Korean particle ("core/x.md의") rides along; drop it.
     signals = [(kind, re.sub(r"[가-힣]+$", "", detail) if kind == "protected-path" else detail)
                for kind, detail in ROUTE_PLAN.frame_signals(text, route.get("capability"))]
-    return signals
+    return signals + result_advice
 
 
 def frame_advice_reason(signals, t=None) -> str:

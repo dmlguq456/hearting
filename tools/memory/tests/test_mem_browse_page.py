@@ -340,5 +340,243 @@ console.log(JSON.stringify(out));
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class BrowseCoocTest(unittest.TestCase):
+    """Co-occurrence view aggregates mirror the `mem topics` population."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="mem-browse-cooc-", dir="/tmp")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"; self.home.mkdir()
+        self.store = self.root / "store"; self.store.mkdir()
+        self.state = self.root / "state"
+        self.db = self.store / "memory.db"
+        self.pkey = re.sub(r"[/._]", "-", str(self.root))  # enc_cwd, non-git fixture root
+        con = sqlite3.connect(self.db)
+        con.execute("CREATE TABLE records(id TEXT PRIMARY KEY, tier TEXT, scope TEXT, type TEXT, status TEXT,"
+                    " delivery_state TEXT, cwd_origin TEXT, headline TEXT, body TEXT, created TEXT,"
+                    " updated TEXT, strength INTEGER, last_accessed TEXT, expires TEXT, source TEXT,"
+                    " canonical_id TEXT, superseded_by TEXT, injection_flag INTEGER,"
+                    " capsule_version INTEGER, tags TEXT, links TEXT, entities TEXT, topics TEXT,"
+                    " artifact_refs TEXT, aliases TEXT)")
+        con.execute("CREATE TABLE record_topics(record_id TEXT REFERENCES records(id), topic TEXT)")
+        rows = [
+            row("g1", "durable", "global", "note", "active", "Headline g1", "SECRET-G1",
+                cwd_origin="global", topics='["speech","speech"]', entities='["E1","E1","E2"]'),
+            row("g2", "durable", "global", "note", "active", "Headline g2", "SECRET-G2",
+                cwd_origin="global", topics='["speech"]', entities='["E1"]'),
+            row("p-other", "durable", "project", "note", "active", "Other project", "SECRET-PO",
+                cwd_origin="git:other/repo", topics='["speech"]', entities='["E1"]'),
+            row("p-here", "durable", "project", "note", "active", "Here project", "SECRET-PH",
+                cwd_origin=self.pkey, topics='["vision"]', entities='[]'),
+            row("sup", "durable", "global", "note", "superseded", "Superseded", "SECRET-SUP",
+                cwd_origin="global", topics='["speech"]', entities='["E1"]'),
+            row("flag", "durable", "global", "note", "active", "Flagged", "SECRET-FLAG",
+                cwd_origin="global", topics='["speech"]', entities='["E9"]', injection_flag=1),
+            row("old", "durable", "global", "note", "active", "Expired", "SECRET-OLD",
+                cwd_origin="global", topics='["speech"]', entities='[]', expires="2000-01-01"),
+        ]
+        rows += [row(f"gt{i:02d}", "durable", "global", "note", "active", f"Topic row {i}",
+                     f"SECRET-T{i}", cwd_origin="global", topics=f'["t{i:02d}"]', entities='[]')
+                 for i in range(35)]
+        con.executemany(f"INSERT INTO records VALUES({','.join('?' * 25)})", rows)
+        for rid, tops in [("g1", ["speech"]), ("g2", ["speech"]), ("p-other", ["speech"]),
+                          ("p-here", ["vision"]), ("sup", ["speech"]), ("flag", ["speech"]),
+                          ("old", ["speech"])] + [(f"gt{i:02d}", [f"t{i:02d}"]) for i in range(35)]:
+            for tp in tops:
+                con.execute("INSERT INTO record_topics VALUES(?,?)", (rid, tp))
+        con.commit(); con.close()
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("MEM_", "AGENT_", "CODEX_", "OPENCODE_", "FLEET_"))}
+        self.env.pop("PYTHONPYCACHEPREFIX", None)
+        self.env.update({"HOME": str(self.home), "XDG_STATE_HOME": str(self.state),
+                         "MEM_STORE": str(self.store), "MEM_EXCHANGE_AUTO": "0", "TMPDIR": "/tmp"})
+
+    def run_mem(self, *args):
+        return subprocess.run([sys.executable, str(MEM), *args], cwd=self.root, env=self.env,
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+
+    def browse_page(self):
+        out = self.root / "browse.html"
+        result = self.run_mem("browse", "--out", str(out))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = out.read_text(encoding="utf-8")
+        raw = re.search(r'<script type="application/json" id="data">(.*?)</script>', page, re.S).group(1)
+        return page, json.loads(raw.replace("<\\/", "</"))
+
+    def test_cooc_matches_topics_population_counts_and_ids(self):
+        page, data = self.browse_page()
+        cooc = data["cooc"]
+        # mem topics CLI is the oracle for the same population and counts
+        cli = self.run_mem("topics")
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        cli_counts = {}
+        for line in cli.stdout.splitlines():
+            m = re.match(r"\s{2}(.+): (\d+)\s*$", line)
+            if m:
+                cli_counts[m.group(1)] = int(m.group(2))
+        self.assertEqual({t["name"]: t["count"] for t in cooc["topics"]},
+                         cli_counts)
+        self.assertEqual(cooc["topics"][0]["name"], "speech")
+        self.assertEqual(cooc["topics"][0]["count"], 4)  # g1,g2,flag,old; other-project and superseded out
+        self.assertEqual(cooc["total"], 5 + 35)  # population includes the 35 topic rows
+        self.assertEqual(cooc["withTopic"], 5 + 35)
+        self.assertNotIn("SECRET-G1", page)
+        # per-topic records match `mem topics speech`; entity duplicates count once
+        cli_topic = self.run_mem("topics", "speech")
+        cli_ids = {ln.split("] ", 1)[1].split(":", 1)[0] for ln in cli_topic.stdout.splitlines()
+                   if ln.startswith("  [")}
+        self.assertEqual(set(cooc["byTopic"]["speech"]["records"]), cli_ids)
+        self.assertEqual(dict(cooc["byTopic"]["speech"]["entities"]).get("E1"), 2)
+        # top-30 boundary: t30..t34 fall off the list
+        names = [t["name"] for t in cooc["topics"]]
+        self.assertEqual(len(names), 30)
+        self.assertIn("t00", names); self.assertNotIn("t30", names)
+        self.assertEqual(cooc["byTopic"]["t00"]["entities"], [])  # topic with records but no entities
+        self.assertIn("지시문 삽입이 의심돼 자동 회상에서 제외된 활성 기록도 포함됩니다", page)  # expired/flagged inclusion disclosed
+        self.assertIn("100 * tp.count / COOC.total", page)  # topic bars: denominator = whole population
+        self.assertIn("100 * n / info.total", page)  # entity bars: denominator = selected topic records
+        for needle in ("주제별로 함께 나온 개체 보기", "현재 프로젝트와 전역에서 표시 가능한 활성 기록",
+                       "주제별 기록 수", "연결 따라가기", 'id="cooc-back"', 'id="list-view"'):
+            self.assertIn(needle, page)
+
+    def test_cooc_index_table_is_exclusive_when_present(self):
+        # A record whose topics exist only in JSON (no record_topics row) is
+        # not counted while the index table exists: no per-row JSON mixing.
+        # (The read-write CLI backfills the index on open, so this state is
+        # only reachable in a read-only browse of a not-yet-migrated store.)
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            row("jsononly", "durable", "global", "note", "active", "Json only", "SECRET-JO",
+                cwd_origin="global", topics='["jsononly"]', entities='["E1"]'))
+        con.commit(); con.close()
+        _page, data = self.browse_page()
+        self.assertNotIn("jsononly", {t["name"] for t in data["cooc"]["topics"]})
+        self.assertEqual(data["cooc"]["total"], 6 + 35)  # row counts in population, topic does not
+
+    def test_cooc_uses_normalized_legacy_topics_only_without_an_index(self):
+        con = sqlite3.connect(self.db)
+        con.execute("DROP TABLE record_topics")
+        con.execute("UPDATE records SET topics=? WHERE id='g1'",
+                    (json.dumps([" Speech ", "SPEECH", "", 42]),))
+        con.commit()
+        con.close()
+        page, data = self.browse_page()
+        self.assertFalse(data["cooc"]["indexed"])
+        self.assertIn("주제 색인이 없어", page)
+        self.assertEqual(data["cooc"]["topics"][0], {"name": "speech", "count": 4})
+
+    def test_cooc_unreadable_membership_does_not_guess_or_erase_the_list(self):
+        con = sqlite3.connect(self.db)
+        con.execute("ALTER TABLE record_topics RENAME COLUMN topic TO invalid")
+        con.commit()
+        con.close()
+        page, data = self.browse_page()
+        self.assertIsNone(data["cooc"])
+        self.assertIn("주제 정보를 확인할 수 없습니다", page)
+        self.assertIn("g1", [r["id"] for r in data["rows"]])
+
+    def test_cooc_unreadable_conflicts_do_not_relax_visibility(self):
+        con = sqlite3.connect(self.db)
+        con.execute("CREATE TABLE sync_conflicts(unexpected TEXT)")
+        con.commit()
+        con.close()
+        _, data = self.browse_page()
+        self.assertIsNone(data["cooc"])
+        self.assertTrue(data["rows"])
+
+    def test_cooc_rows_and_topics_use_one_snapshot(self):
+        # A second writer commits between the metadata scan and the topic query.
+        con = sqlite3.connect(self.db)
+        self.assertEqual(con.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        con.close()
+        code = """
+import runpy, sqlite3, sys
+browse = runpy.run_path(sys.argv[1])["browse"]
+env = browse.__globals__
+original = env["_browse_cooc"]
+def interleave(reader, rows):
+    writer = sqlite3.connect(env["DB"])
+    with writer:
+        writer.execute("UPDATE records SET entities=? WHERE id='g2'", ('["changed"]',))
+        writer.execute("UPDATE record_topics SET topic='changed' WHERE record_id='g2'")
+    writer.close()
+    return original(reader, rows)
+env["_browse_cooc"] = interleave
+browse(sys.argv[2])
+"""
+        out = self.root / "snapshot.html"
+        result = subprocess.run([sys.executable, "-c", code, str(MEM), str(out)],
+                                cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        raw = re.search(r'<script type="application/json" id="data">(.*?)</script>',
+                        out.read_text(encoding="utf-8"), re.S).group(1)
+        before = json.loads(raw)["cooc"]["byTopic"]
+        self.assertIn("g2", before["speech"]["records"])
+        self.assertEqual(dict(before["speech"]["entities"])["E1"], 2)
+        self.assertNotIn("changed", before)
+        _, after = self.browse_page()
+        self.assertEqual(after["cooc"]["byTopic"]["changed"]["entities"], [["changed", 1]])
+
+    @unittest.skipUnless(shutil.which("node"), "node checks the graph record lookup")
+    def test_cooc_and_graph_prefer_live_then_last_archived_copy(self):
+        history = [
+            {"id": "g2", "headline": "Old title", "entities": ["obsolete"], "_action": "prune"},
+            {"id": "former", "headline": "First deletion", "_action": "prune"},
+            {"id": "former", "headline": "Merged later", "_action": "merge", "_canonical": "g2"},
+        ]
+        (self.store / "deleted-records.jsonl").write_text(
+            "".join(json.dumps(item) + "\n" for item in history), encoding="utf-8")
+        page, data = self.browse_page()
+        self.assertIn("g2", data["cooc"]["byTopic"]["speech"]["records"])
+        block = re.search(r"/\* graph-block-start \*/([\s\S]*?)/\* graph-block-end \*/", page).group(1)
+        script = ('const DATA = JSON.parse(require("fs").readFileSync(0,"utf8"));\n' +
+                  block + '\nconsole.log(JSON.stringify([GN.get("g2"), GN.get("former")]))')
+        result = subprocess.run(["node", "-e", script], input=json.dumps(data), text=True,
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record, archived = json.loads(result.stdout)
+        self.assertEqual((record["source"], record["headline"], record["entities"]),
+                         ("db", "Headline g2", ["E1"]))
+        self.assertEqual((archived["headline"], archived["_action"], archived["_canonical"]),
+                         ("Merged later", "merge", "g2"))
+
+    def test_cooc_recall_differs_on_flagged_and_expired(self):
+        _page, data = self.browse_page()
+        cooc_ids = set(data["cooc"]["byTopic"]["speech"]["records"])
+        self.assertIn("flag", cooc_ids)   # mem topics population includes flagged rows
+        self.assertIn("old", cooc_ids)    # ...and expired-but-active rows
+        rebuild = self.run_mem("index", "--rebuild")  # direct-inserted fixture rows need capsules
+        self.assertEqual(rebuild.returncode, 0, rebuild.stderr)
+        recall = self.run_mem("recall", "speech", "--topic", "speech", "--json", "--no-touch")
+        self.assertEqual(recall.returncode, 0, recall.stderr)
+        recall_ids = {r["id"] for r in json.loads(recall.stdout)["results"]}
+        self.assertNotIn("flag", recall_ids)  # recall excludes injection-flagged
+        self.assertNotIn("old", recall_ids)   # recall excludes expired
+        self.assertTrue({"g1", "g2"} <= recall_ids)
+
+    def test_cooc_old_schema_db_still_opens_the_list(self):
+        db = self.store / "old.db"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE records(id TEXT, tier TEXT, scope TEXT, type TEXT, status TEXT,"
+                    " headline TEXT, created TEXT, updated TEXT, cwd_origin TEXT)")
+        con.execute("INSERT INTO records VALUES('old1','durable','global','note','active','Old headline','2026-01-01','2026-01-02','global')")
+        con.commit(); con.close()
+        out = self.root / "old-browse.html"
+        # point MEM_STORE at a store whose memory.db is the old-schema file
+        (self.store / "memory.db").rename(self.store / "memory-modern.db")
+        db.rename(self.store / "memory.db")
+        try:
+            result = self.run_mem("browse", "--out", str(out))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            page = out.read_text(encoding="utf-8")
+            self.assertIn('id="rows"', page)
+            self.assertIn("주제별로 함께 나온 개체 보기", page)
+        finally:
+            (self.store / "memory.db").rename(db)
+            (self.store / "memory-modern.db").rename(self.store / "memory.db")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

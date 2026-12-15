@@ -68,8 +68,9 @@ When the design is the first half of a development job that changes the screen
 (`core/WORKFLOW.md` "Screen first"), the route's end product is one to three
 options with a comparison for the person to choose from. The choosing is not a
 stage and not a unit: it is the conversation between the opening session and
-the person. The chosen option's path then goes to the development task as a
-decision. Leave the `handoff` stage out of such a route
+the person. The chosen option goes to the development task with `--chosen <path>`
+(and `--parent-cycle` for the design cycle); the list confirms it only when its
+sealed finished version matches. Leave the `handoff` stage out of such a route
 (`--shape team --graph refs,build,visual-verify,critic-review`, which compose
 accepts); the development handoff is packaged after the choice. A route that is
 meant to hand over straight away keeps `handoff`. Neither form adds a gate or a
@@ -101,10 +102,17 @@ binds `direct`, `quick`, and `standard+`; only the acting owner differs.
    `<artifact-root>/designs/` remains the standalone legacy layout; once active it
    issues `campaign_id`/`cycle_id`/`producer_id` and the cycle directory
    `campaigns/<campaign-locator>/<cycle-locator>/artifacts/` before any artifact exists.
-2. **write only inside the open cycle.** Every durable artifact goes under
+2. **write records inside the open cycle.** Design records and cycle copies go under
    `<cycle_dir>/artifacts/designs/...` (`AGENT_ARTIFACT_OUTPUT_DIR`), using
    cycle-local `designs/01_refs`, `02_tokens`, `03_components`, `04_review`,
-   and `05_handoff` paths. The producer cycle is already the outer namespace.
+   and `05_handoff` paths. A handoff or quick owner with `render-output` also
+   writes a requested or customary project location when it is not tracked
+   source, records `path` and cycle copy `from` in `target.json`, and keeps the
+   copy in the cycle. A tracked target stays untouched and is recorded with
+   `applied: false`; approved code work replaces it. For a request to replace
+   tracked files, seal each as `--replace <path>`; the completion receipt gives
+   an informational apply command for those paths only. See `core/CORE.md` §3.
+   The producer cycle is already the outer namespace.
    `artifact_producer.py` owns cycle output paths and shared revisions.
 3. **stage workers join, never fork.** `team` stage workers receive
    `AGENT_ARTIFACT_CAMPAIGN_ID`/`CYCLE_ID`/`PRODUCER_ID`/`CYCLE_DIR`/`OUTPUT_DIR`
@@ -116,7 +124,7 @@ binds `direct`, `quick`, and `standard+`; only the acting owner differs.
    result and transaction, retries without a model turn, and carries a recovery
    notice. `roles/worker-types/owner.md` defines this shared contract. Explicit
    close/finalize commands remain for inline work and legacy recovery.
-5. **shared admission.** This capability's output is cycle-local; it is never admitted to `shared/` (only `spec`, `analysis`, and explicitly promoted `research` are shared kinds).
+5. **shared admission.** The cycle's design records and copies are never admitted to `shared/` (only `spec`, `analysis`, and explicitly promoted `research` are shared kinds).
 
 ## Role Requirements
 

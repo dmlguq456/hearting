@@ -48,6 +48,16 @@ Internal artifacts belong under `_internal/`, including raw search metadata, sou
 
 ## Artifact Producer Lifecycle
 
+The report is a deliverable when research itself is requested. An optional
+`--delivers deliverable|reference` states its purpose on a route without a plan;
+an approved leg carries `delivers`. An unstated standalone or mixed-plan purpose
+is a candidate, and follow-up research inherits the parent's purpose. For a
+deliverable, the report worker or quick owner may use `render-output` for an
+untracked requested or customary project path, keeping a cycle copy and recording
+`path` and `from` in `target.json`. Tracked paths stay untouched with
+`applied: false`; use `--replace` for requested replacements, which approved code
+work applies. See `core/CORE.md` §3.
+
 W7C write-cutover contract (`utilities/artifact_producer.py`, registry table
 `producer_lifecycle` in `capabilities/topologies.json`). The same lifecycle
 binds `direct`, `quick`, and `standard+`; only the acting owner differs.
@@ -61,7 +71,7 @@ binds `direct`, `quick`, and `standard+`; only the acting owner differs.
    sealing after PASS and process cleanup. Interrupted closure retains the
    result and transaction, retries without a model turn, and carries a recovery
    notice. `roles/worker-types/owner.md` defines this shared contract.
-5. **shared admission.** `research/<topic>` output stays cycle-local. It reaches `shared/research/` only through an explicit promotion: `admit-shared --kind research --promote-research --promotion-evidence <artifacts path>`; the whole `research/` bucket is never treated as shared by default.
+5. **shared admission.** The `research/<topic>` cycle records and copies stay cycle-local. They reach `shared/research/` only through an explicit promotion: `admit-shared --kind research --promote-research --promotion-evidence <artifacts path>`; the whole `research/` bucket is never treated as shared by default.
 
 ## Role Requirements
 

@@ -58,6 +58,10 @@ Artifact root: `core/CONVENTIONS.md §5.1`; output placement: `§5`.
 
 ## Artifact Producer Lifecycle
 
+The deliverable is the published report bundle, or the run outputs if no report
+exists; configurations, smoke runs and raw material remain work material. See
+`core/CORE.md` §3.
+
 W7C write-cutover contract (`utilities/artifact_producer.py`, registry table
 `producer_lifecycle` in `capabilities/topologies.json`). The same lifecycle
 binds `direct`, `quick`, and `standard+`; only the acting owner differs.

@@ -495,6 +495,13 @@ class RegistryRegistrationTest(unittest.TestCase):
         # flat-design delta, then compare the original framed-route surface.
         registry = copy.deepcopy(self.registry())
         self.assertEqual(registry["artifact_buckets"]["designs"], "designs")
+        for capability, node_id in (("autopilot-design", "handoff"), ("autopilot-research", "report")):
+            recipe = next(row for row in registry["recipes"] if row["capability"] == capability)
+            node = next(row for row in recipe["standard_plus"]["nodes"] if row["id"] == node_id)
+            self.assertEqual(recipe["quick"]["write_scope"].count("render-output"), 1)
+            self.assertEqual(node["write_scope"].count("render-output"), 1)
+            recipe["quick"]["write_scope"].remove("render-output")
+            node["write_scope"].remove("render-output")
         def restore(value):
             if isinstance(value, str):
                 self.assertNotIn("designs/<cycle>", value)

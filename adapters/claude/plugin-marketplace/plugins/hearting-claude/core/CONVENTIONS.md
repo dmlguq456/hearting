@@ -627,13 +627,19 @@ Skills run from the project root. Resolve the project-wide write surface with
 primary worktree's canonical root using `CORE.md` §3. Discovery stays
 read-only. `analyze-project`
 reads the current source checkout and `autopilot-code` mutates code there.
-Code and document deliverables live at their project location. A new document
-is created there from its first draft, at the user's stated path or directly
-under the project cwd when none was stated. Draft/refine/apply keep that same canonical target;
-planning, material analysis, reviews, pre-change copies and history live below
-the canonical artifact root. Each process record identifies its target path and
-version (a source commit or captured content hash). Cross-project work changes
-cwd to the selected project.
+Deliverables use the person's stated path, then an existing project location for
+the kind, then the default: the repository for code, the project folder for a
+document, and the cycle result location for design, research and experiments.
+Draft/refine/apply write the document target. Media, design handoff and research
+report workers can write a non-tracked project path through `render-output`,
+keeping a cycle copy and its location in `target.json`; experiments use the
+published report bundle. Tracked source is replaced only by approved code work
+in its own work tree after the read-only `deliverables apply-check`. The list
+does not copy or move results. Planning, material analysis, reviews, pre-change
+copies and history live below the canonical artifact root. Each process record
+identifies its target path and version (a source commit or captured content
+hash); the runtime reads it into the deliverables list (`core/CORE.md` §3).
+Cross-project work changes cwd to the selected project.
 
 Non-Git cwd resolution never inherits a strict ancestor's root by mere
 discovery. The cwd's own root (`.agent_reports/` or legacy `.claude_reports/`)
@@ -700,7 +706,7 @@ classification or copying.
 
 | Tier | Meaning | Location |
 |---|---|---|
-| **T1 primary** | Core index, artifact outputs and references to project deliverables | Artifact directory root; code/document deliverables stay at their project paths |
+| **T1 primary** | Core index, artifact outputs, the deliverable when its kind's default place is the cycle, and references to project deliverables | Artifact directory root; deliverables otherwise stay at their project paths |
 | **T2 secondary** | Chapters, strategy, analysis, logs, and supporting assets read as needed | Named subdirectories |
 | **T3 tertiary** | Reviews, raw metadata, and version snapshots rarely read directly | `_internal/` |
 
@@ -729,6 +735,13 @@ reuses one `v{N}` directory for every changed file in the same artifact.
 #### §5.4.1. Research
 
 The standalone default `$AGENT_ARTIFACT_OUTPUT_DIR/research/<topic>/` contains T1 `pipeline_summary.md`, `pipeline_state.yaml`, `00_briefing.md`, and numerically ordered report chapters; T2 `analysis_summary.md`, `cards/`, `code_resources/`, and `figures/`; and T3 search results, batches, access classification, chaining, code search, prefetch, reviews, and versions under `_internal/`. A routed invocation follows its node's declared outputs.
+
+The report is the deliverable when research was the request; the route's optional
+`delivers` (`deliverable` or `reference`) states the purpose first: compose
+`--delivers` for a route opened without a plan, or the approved leg's `delivers`.
+Research started under non-research work is material. An unstated purpose in a
+standalone route or mixed plan remains a candidate until a person confirms it;
+follow-up research takes its parent's `delivers`.
 
 #### §5.4.2. Documents
 
@@ -1037,6 +1050,9 @@ with opaque artifact/revision IDs; its immutable revision digest, rather than
 the mutable day file, binds completion. Entries retain original session, turn,
 time and offset, observed changes, checks and actual results. Saved does not
 mean tests passed. Long evidence and corrections stay in that same file.
+Result rows follow the single result-row table in `core/ARTIFACT_META.md` Journal
+records; automatic records also keep native writes outside the work tree and the
+artifact root as candidate rows.
 
 Results stay at their project locations. Plans, reviews, preimages and history
 stay in `.agent_reports`. Each entry records result locations and versions

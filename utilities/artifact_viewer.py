@@ -323,6 +323,27 @@ class ViewerHandler(BaseHTTPRequestHandler):
         if parts == ['__hearting_viewer__'] and not trailing:
             data = json.dumps({'protocol': PROTOCOL, 'root_key': root_key(self.server.root)}, separators=(',', ':')).encode()
             self._respond(data, 'application/json', sandbox=False); return
+        if len(parts) == 3 and parts[0] == '__hearting_completion__' and not trailing:
+            # Expose only a cycle's verified completion snapshot, never the
+            # hidden runtime tree or arbitrary historical files.
+            import artifact_identity
+            import artifact_producer_store
+            import deliverables
+            cycle_id, revision = parts[1:]
+            if not (artifact_identity.is_well_formed(cycle_id, 'cycle') and
+                    artifact_identity.is_well_formed(revision, 'manifest_revision')):
+                self._error(404); return
+            try:
+                record = artifact_producer_store.read_cycle_record(Path(self.server.root), cycle_id)
+                if not record or (record.get('completion') or {}).get('revision_id') != revision:
+                    self._error(404); return
+                document, error = deliverables.completion_snapshot(Path(self.server.root), record)
+                if error:
+                    self._error(404); return
+                data = json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2).encode('utf-8')
+                self._respond(data, 'application/json; charset=utf-8', sandbox=False); return
+            except (OSError, ValueError, TypeError, artifact_producer_store.ProducerError):
+                self._error(404); return
         # Logical addresses remain browsable even when their bytes are held
         # by an earlier immutable revision. Requested hidden paths were already
         # refused by parse_target; source bytes use the common verified reader.

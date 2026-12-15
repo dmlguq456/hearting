@@ -99,7 +99,7 @@ RUNTIME_OWNED_EXACT = ("_scratch",)          # `.`-prefix is a separate predicat
 # (`all-spec.*`) are the same kind of file.
 ENTRANCE_NAMES = ("README.md", "index.html", "all-campaigns.md", "all-campaigns.html",
                   "recent-route-reports.md", "recent-route-reports.html",
-                  "all-spec.md", "all-spec.html")
+                  "all-spec.md", "all-spec.html", "all-deliverables.md", "all-deliverables.html")
 # CORE §3 root documents that a person or a session writes (`backlog.md` and its closed record
 # `backlog-closed.md`). Not canonical records: admission, census and residue never take them as input,
 # and Hearting only reads them. They are not entrance files (Hearting does not rewrite them), so they
