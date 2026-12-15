@@ -89,6 +89,8 @@ current project folder itself. Write the first draft there and refine it in
 place. Keep pipeline records, analysis, reviews, pre-change copies and history
 in the cycle; each record names the document path and version. Existing sealed
 targets keep their binding without automatic migration.
+For an uncommitted changed document, record its version in `target.json` so the
+finished version can be distinguished from a later checkout (`core/CORE.md` §3).
 
 ## Artifact Producer Lifecycle
 

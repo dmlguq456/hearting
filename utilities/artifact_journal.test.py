@@ -33,6 +33,25 @@ spec.loader.exec_module(turns)
 
 
 class EntryTest(unittest.TestCase):
+    def test_native_candidate_keeps_stop_version_and_id_across_correction(self):
+        import hashlib
+        outside = Path(self.tmp.name) / "outside.md"
+        outside.write_bytes(b"later bytes")
+        earlier = hashlib.sha256(b"stop bytes").hexdigest()
+        items = [{"id": "turn", "began": 1793977198, "ended": 1793977202,
+                  "section": "first observation", "top": self.tmp.name, "source": [],
+                  "written": [str(outside)], "written_versions": {str(outside): earlier},
+                  "written_eligible": {str(outside): "regular"}, "written_unnamed": 0, "written_truncated": 0}]
+        envelope = F.automatic_evidence("codex", "sid", items, "evidence")
+        self.assertIn(earlier, envelope)
+        first = F.record_items(self.root, self.binding, {"harness": "codex", "sid": "sid"}, items)[0]
+        candidate = next(row for row in first["results"] if row.get("role") == "candidate")
+        self.assertEqual(candidate["version"]["sha256"], earlier)
+        items[0]["section"] = "corrected observation"
+        second = F.record_items(self.root, self.binding, {"harness": "codex", "sid": "sid"}, items)[0]
+        updated = next(row for row in second["results"] if row.get("role") == "candidate")
+        self.assertEqual(updated["artifact_id"], candidate["artifact_id"])
+
     def test_directory_fsync_unsupported_uses_checked_syncfs(self):
         real_sync = os.fsync
         def unsupported(fd):
@@ -306,7 +325,47 @@ class CompletionTest(turns.EndToEndTest):
     test_one_closed_unassigned_record_that_later_turns_append_to = None
     test_a_route_left_open_by_a_failed_close_is_closed_at_the_next_turn = None
 
-    def direct(self, slug, *, capability=None, mode=None):
+    def test_external_write_is_found_from_normal_turn_finish_and_reports(self):
+        import artifact_entrance
+        import deliverables
+        outside = self.tmp / "other-project" / "utility-model-v3.md"
+        outside.parent.mkdir()
+        native = self.tmp / f"{turns.SID}.jsonl"
+        native.touch()
+        started = turns.T.turn_start("claude", turns.SID, str(self.repo), self.env,
+                                     payload={"transcript_path": str(native)})
+        self.assertEqual(started["state"], "baseline", started)
+        outside.write_text("original specification revision 3\n")
+        turns.NativeWriteTest.claude_tool(self, native, "Write", {"file_path": str(outside), "content": "specification"})
+        finished = turns.T.turn_end("claude", turns.SID, str(self.repo), self.env,
+                                    payload={"transcript_path": str(native)})
+        self.wait_for_entrance()
+        self.assertIn(str(self.root), finished.get("records", {}), finished)
+        entry = finished["records"][str(self.root)]
+        self.assertTrue(entry["closed"], finished)
+        finish = inline_finish.pending_state(self.root, entry["route_id"])
+        ref = finish["receipt"]["entries"][0]["path"]
+        recorded = next(row for row in J.read_reference(ref)["results"] if row.get("role") == "candidate")
+        saved = recorded["version"]["sha256"]
+        outside.write_text("a later local draft\n")
+        self.assertEqual(deliverables.update(self.root, git=True)["coverage"], "complete")
+        snapshot = deliverables.entrance_snapshot(self.root)
+        row = next(row for row in snapshot["candidates"] if row["id"] == recorded["artifact_id"])
+        self.assertEqual((row["version_short"], row["state"]), (saved[:12], "changed-after-record"))
+        artifact_entrance.refresh(self.root)
+        for name in (artifact_entrance.DELIVERABLES_MD, artifact_entrance.DELIVERABLES_HTML):
+            page = (self.root / name).read_text()
+            self.assertNotIn("other-project", page)
+            self.assertNotIn(str(outside), page)
+            self.assertIn(ref.split("#")[1], page)
+        with mock.patch.object(artifact_entrance, "_open_externally") as outside_opener:
+            self.assertEqual(artifact_entrance._command_open(self.root, [row["id"]]), 0)
+        outside_opener.assert_not_called()
+        self.assertEqual(outside.read_text(), "a later local draft\n")
+
+    row = turns.NativeWriteTest.row
+
+    def direct(self, slug, *, capability=None, mode=None, start=False):
         work = self.tmp / slug
         work.mkdir()
         (work / "task.md").write_text("Known scoped direct request " + slug)
@@ -316,7 +375,8 @@ class CompletionTest(turns.EndToEndTest):
         # A direct compose names its kind (or field); these fixtures record code work.
         selection = (["--capability", capability, "--capability-mode", mode] if capability
                      else ["--capability", "autopilot-code"])
-        result = turns.T._run(turns.T._route_command("compose", "--shape", "direct", *selection, "--cwd", str(self.repo),
+        start_option = ["--start"] if start else []
+        result = turns.T._run(turns.T._route_command("compose", *start_option, "--shape", "direct", *selection, "--cwd", str(self.repo),
             "--artifact-root", str(self.root), "--campaign-key", "journal-example", "--slug", slug,
             "--parent-harness", "claude", "--prompt-file", str(work / "task.md"),
             "--spec-read", "fixture", "--drift-verdict", "within-spec", "--artifact-guard", "fixture"), env, 60)
@@ -481,6 +541,63 @@ class CompletionTest(turns.EndToEndTest):
         entry = J.read_reference(receipt["entries"][0]["path"])
         self.assertEqual(entry["results"][0]["version"], {"kind": "unknown"})
         self.assertEqual(entry["results"][0]["observed_commit"], receipt["commit"])
+
+    def test_direct_code_commits_and_their_record_links_share_one_result(self):
+        import deliverables
+        observed = []
+        for number in (1, 2):
+            _, _, env, command = self.direct(f"repository-version-{number}")
+            (self.repo / "greet.py").write_text(f"print({number})\n")
+            turns.git(self.repo, "add", "greet.py")
+            turns.git(self.repo, "commit", "-qm", f"version {number}")
+            result = turns.T._run(command, env, 60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipt = turns.T._last_json(result.stdout)
+            reference = receipt["entries"][0]["path"]
+            fact = next(row for row in J.read_reference(reference)["results"] if row.get("role") == "deliverable")
+            self.assertEqual((fact["kind"], fact["unit"], fact["observed"]), ("code", "repository", "finish"))
+            self.assertEqual((fact["path"], fact["version"]["value"]), (str(self.repo), receipt["commit"]))
+            observed.append((fact["artifact_id"], reference))
+        self.wait_for_entrance()
+        self.assertEqual(deliverables.update(self.root, git=True)["coverage"], "complete")
+        group = deliverables.lookup(self.root, observed[1][0])
+        self.assertEqual(len(group["items"]), 1)
+        item = group["items"][0]
+        self.assertEqual(item["id"], observed[0][0])
+        self.assertEqual([row["record_link"] for row in item["works"]], [entry[1] for entry in observed])
+        self.assertEqual(item["history_total"], 2)
+
+    def test_direct_document_start_and_finish_bind_staged_and_new_file_observations(self):
+        import hashlib
+        import deliverables
+        path, _, env, command = self.direct("document-paths", capability="autopilot-draft", mode="doc", start=True)
+        route = json.loads(Path(path).read_text())
+        self.assertTrue((self.root / ".runtime/inline-finish/v1" / route["route_id"] / "start-files.json").is_file())
+        execution = Path(route["cwd"])
+        original = (self.repo / "README.md").read_bytes()
+        tracked = execution / "README.md"
+        tracked.write_text("Staged version\n")
+        turns.git(execution, "add", "README.md")
+        tracked.write_text("Worktree version\n")
+        new = execution / "new guide.md"
+        new.write_text("Created for this work\n")
+        os.utime(new, (1, 1))
+        done = turns.T._run(command, env, 60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        receipt = turns.T._last_json(done.stdout)
+        entry = J.read_reference(receipt["entries"][0]["path"])
+        candidates = {row["path"]: row for row in entry["results"] if row.get("role") == "candidate"}
+        self.assertEqual(set(candidates), {str(self.repo / tracked.name), str(self.repo / new.name)}, entry["results"])
+        self.assertIn("staged-differs", candidates[str(self.repo / tracked.name)]["note"])
+        for target in (tracked, new):
+            row = candidates[str(self.repo / target.name)]
+            self.assertEqual(row["declared_path"], str(target))
+            self.assertEqual(row["version"]["sha256"], hashlib.sha256(target.read_bytes()).hexdigest())
+            self.assertIn("dirty", row["note"])
+        self.assertEqual((self.repo / "README.md").read_bytes(), original)
+        self.assertFalse((self.repo / new.name).exists())
+        self.assertEqual(deliverables.update(self.root, git=True)["coverage"], "complete")
+        self.assertEqual({row["target"] for row in deliverables.entrance_snapshot(self.root)["candidates"]}, set(candidates))
 
     def test_A15_non_git_direct_keeps_result_location_with_unknown_version_and_no_init(self):
         import shutil

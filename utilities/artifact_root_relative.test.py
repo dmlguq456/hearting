@@ -15,6 +15,7 @@ os.environ.setdefault("AGENT_ARTIFACT_CHECKPOINT", "off")
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import artifact_campaign as C
+import artifact_journal
 import artifact_producer as P
 import campaign_document
 
@@ -92,15 +93,81 @@ def _without_git_base(value):
     return json.dumps(cache, sort_keys=True)
 
 
+def _without_stat_times_and_inodes(value, *, state):
+    """The fixture restores files by copying; producer writes also get a new mtime.
+
+    Only normalize the known five-field deliverables._stat_signature values.
+    Compare keys, paths, size, device, missing dependencies and all result data.
+    """
+    # _write_projection writes canonical bytes and a newline. Only transform
+    # a lossless round trip, so even duplicate keys and whitespace still count.
+    try:
+        raw = bytes.fromhex(value)
+        cache = json.loads(raw)
+        if not isinstance(cache, dict) or raw != artifact_journal.canonical(cache) + b"\n":
+            return value
+    except (TypeError, ValueError):
+        return value
+    signatures = [] if state else [cache.get("signature")]
+    for field in (("seen", "decision_signatures") if state else ("dependencies",)):
+        entries = cache.get(field, {})
+        if not isinstance(entries, dict):
+            return value
+        signatures.extend(entries.values())
+    for signature in signatures:
+        if signature is None:  # missing dependency
+            continue
+        if not (isinstance(signature, list) and len(signature) == 5
+                and all(type(n) is int for n in signature)):
+            return value
+        signature[0] = signature[2] = signature[3] = None
+    return artifact_journal.canonical(cache) + b"\n"
+
+
 def comparable(snapshot, root_name):
     def value(key, raw):
         relative = key[len(root_name) + 1:]
+        if relative == ".runtime/deliverables/state.json":
+            return _without_stat_times_and_inodes(raw, state=True)
+        if re.fullmatch(r"\.runtime/deliverables/sources/[0-9a-f]{64}\.json", relative):
+            return _without_stat_times_and_inodes(raw, state=False)
         return _without_git_base(raw) if relative.startswith(WORKER_CACHE) else _without_pass_time(raw)
     kept = {k: value(k, v) for k, v in snapshot.items()
             if not k.startswith(root_name + "/" + HISTORY) and k[len(root_name) + 1:] not in RUN_SPECIFIC
             and k[len(root_name) + 1:] != WORKER_PASS_MARK}
     history = sorted(k for k in snapshot if k.startswith(root_name + "/" + HISTORY) and k.endswith(".jsonl"))
     return kept, len(history)
+
+
+class DeliverableCacheComparisonTest(unittest.TestCase):
+    def test_only_stat_times_and_inodes_can_vary(self):
+        source = "sources/" + "a" * 64 + ".json"
+
+        def compare(name, raw):
+            return comparable({"root/.runtime/deliverables/" + name: raw.hex()}, "root")
+
+        sig = [1, 2, 3, 4, 5]
+        for name, row in (("state.json", {"seen": {"x": sig}, "decision_signatures": {"d": sig}}),
+                          (source, {"signature": sig, "dependencies": {"x": sig}})):
+            with self.subTest(name=name):
+                raw = artifact_journal.canonical({**row, "path": "doc"}) + b"\n"
+                expected = compare(name, raw)
+                changed = raw.replace(b"[1,2,3,4,5]", b"[8,2,9,6,5]")
+                self.assertEqual(expected, compare(name, changed))
+                reordered = json.dumps(dict(reversed(list(json.loads(raw).items()))),
+                                       separators=(",", ":")).encode() + b"\n"
+                for other in (raw.replace(b"{", b"{ ", 1), raw.rstrip(),
+                              reordered,
+                              raw.replace(b'"doc"', br'"\u0064oc"'),
+                              raw.replace(b'"path":', b'"path":"other","path":'),
+                              raw.replace(b'"x"', b'"y"'), raw.replace(b'"doc"', b'"other"'),
+                              raw.replace(b"[1,2,3,4,5]", b"null"),
+                              raw.replace(b"[1,2,3,4,5]", b"[null,2,null,null,5]"),
+                              raw.replace(b"1,2,3", b"1,7,3"), raw.replace(b"4,5]", b"4,8]"),
+                              raw.replace(b"4,5]", b"4]")):
+                    self.assertNotEqual(expected, compare(name, other), other)
+                for other_name in ("recent.json", "sources/" + "a" * 64 + "/facts-0.json"):
+                    self.assertNotEqual(compare(other_name, raw), compare(other_name, changed))
 
 
 class RelativeRootBase(F.ProducerTestBase):

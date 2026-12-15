@@ -2201,13 +2201,18 @@ class NativeWriteTest(Fixture):
         self.assertIn("unknown (at least 0 observed)", item["section"])
 
     def test_a_codex_patch_outside_the_work_tree_is_queued(self):
+        import hashlib
         native = self.jsonl()
 
         def act():
             (self.outside / "cut-01.txt").write_text("frame\n")
             self.codex_patch(native)
         self.assertEqual(self.turn("codex", native, act), "recorded")  # before: unchanged
-        self.assert_unknown_with(self.outside / "cut-01.txt")
+        target = self.outside / "cut-01.txt"
+        item = self.assert_unknown_with(target)
+        self.assertEqual(item["written_versions"][str(target)], hashlib.sha256(b"frame\n").hexdigest())
+        self.assertEqual(item["written_eligible"][str(target)], "regular")
+        self.assertEqual(item["written_truncated"], 0)
 
     def test_a_codex_exec_patch_outside_the_work_tree_is_queued(self):
         native = self.jsonl()

@@ -199,7 +199,7 @@ class ProducerTestBase(unittest.TestCase):
         binding = L.admit_runtime_route(self.root, route)
         return route, Path(binding.route_file)
 
-    def close(self, route, route_file):
+    def close(self, route, route_file, *, commit="a" * 40):
         evidence = Path(self._tmp.name) / f"evidence-{route['route_id']}.txt"
         evidence.write_text("terminal evidence\n", encoding="utf-8")
         for node in route["nodes"]:
@@ -215,8 +215,9 @@ class ProducerTestBase(unittest.TestCase):
             }
             R.write_completion_marker(route, node, node["id"], evidence,
                                       attempt_id=f"att-fixture-{node['id']}", attempt_metadata=metadata)
-        outcome, _ = R.close_route(route, route_file, commit="a" * 40, summary="fixture")
+        outcome, _ = R.close_route(route, route_file, commit=commit, summary="fixture")
         self.assertTrue(outcome["terminal_gate_proven"], outcome)
+        return outcome
 
     def begin(self, intensity="direct", capability="autopilot-code", mode="dev", **kw):
         route, route_file = self.route(intensity, capability, mode)
@@ -3159,6 +3160,1382 @@ class DirectoryBundleFinalizeTest(ProducerTestBase):
 
 
 class RecoveryTest(ProducerTestBase):
+    def test_design_copy_to_approved_code_commit_uses_bound_bytes(self):
+        import artifact_entrance
+        import deliverables
+        import work_start
+        import worker_bootstrap
+        self.activate()
+        project = Path(self._tmp.name) / "app"
+        (project / "assets").mkdir(parents=True)
+        logo = project / "assets/logo.svg"
+        logo.write_bytes(b"old-logo")
+        env = {**os.environ, "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.test",
+               "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+        subprocess.run(["git", "init", "-q", str(project)], check=True, env=env)
+        subprocess.run(["git", "-C", str(project), "add", "assets/logo.svg"], check=True, env=env)
+        subprocess.run(["git", "-C", str(project), "commit", "-qm", "initial"], check=True, env=env)
+        origin = Path(self._tmp.name) / "origin"
+        subprocess.run(["git", "clone", "-q", "--bare", str(project), str(origin)], check=True, env=env)
+        subprocess.run(["git", "-C", str(project), "remote", "add", "origin", str(origin)], check=True, env=env)
+        design = R.compose_route(capability="autopilot-design", capability_mode=None, shape="solo", graph=None,
+            slug="logo-design", cwd=str(project), artifact_root=str(self.root), intensity="quick",
+            registered_headless_evidence=registered_headless(), unassigned=True, replaces=["assets/logo.svg"])
+        design_file = Path(L.admit_runtime_route(self.root, design).route_file)
+        result = P.begin(self.root, route_file=design_file, capability="autopilot-design", intensity="quick")
+        payload = b"approved-logo"
+        self.write_output(result, "designs/01_refs/target.json", b'{"palette":"blue"}')
+        self.write_output(result, "designs/05_handoff/exports/logo.svg", payload)
+        self.write_output(result, "designs/05_handoff/target.json", json.dumps({
+            "path": "assets/logo.svg", "from": "designs/05_handoff/exports/logo.svg", "applied": False}).encode())
+        self.close(design, design_file)
+        P.finalize(self.root, cycle_id=result["cycle_id"])
+        bound = deliverables.artifact_producer_store.read_cycle_record(self.root, result["cycle_id"])
+        self.assertFalse(bound["completion"]["truncated"])
+        copies, missing = deliverables.resolve_applies(self.root, result["cycle_id"], ["assets/logo.svg"], cwd=project)
+        self.assertFalse(missing)
+        self.assertEqual(copies[0]["sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertEqual(deliverables.update(self.root, git=True)["coverage"], "complete")
+        copy_path = Path(result["cycle_dir"]) / "artifacts/designs/05_handoff/exports/logo.svg"
+        listed = deliverables.lookup(self.root, str(copy_path))["items"][0]
+        self.assertEqual((listed["kind"], listed["note"]), ("design", "not-applied-tracked"))
+        self.assertEqual(deliverables.open_target(self.root, listed["id"])["path"], str(copy_path))
+        artifact_entrance.refresh(self.root)
+        chapter = (self.root / artifact_entrance.DELIVERABLES_MD).read_text()
+        self.assertIn("logo.svg", chapter)
+        self.assertIn("manifest.json", chapter)
+        self.assertNotIn(str(project), chapter)
+        followup = deliverables.apply_followup(design)
+        self.assertEqual([row["path"] for row in followup["targets"]], ["assets/logo.svg"])
+        self.assertIn("--start", followup["argv"])
+
+        def capture_start(route, path, jobs, **kwargs):
+            return {"state": "started", "route_file": str(path), "route_id": route["route_id"], "launches": []}
+
+        prompt = self.enterContext(tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=self._tmp.name))
+        prompt.write(followup["prompt"] + "\n")
+        prompt.seek(0)
+        with (mock.patch.object(sys, "argv", followup["argv"][1:]),
+              mock.patch.object(sys, "stdin", prompt),
+              mock.patch.object(R, "_compose_readiness", return_value={**registered_headless(), "tuples": []}),
+              mock.patch.object(work_start, "start_work", side_effect=capture_start) as start,
+              contextlib.redirect_stdout(io.StringIO()),
+              contextlib.redirect_stderr(io.StringIO()) as diagnostic):
+            self.assertEqual(R.main(), 0, diagnostic.getvalue())
+        code, path, _ = start.call_args.args
+        code_file = Path(path)
+        self.assertNotEqual(Path(code["cwd"]), project)
+        self.assertEqual(code["repository_paths"]["primary_top"], str(project))
+        scope = worker_bootstrap.NodeScope(str(self.root), code["cwd"], (), ("source-scoped",), "env")
+        self.assertIn("Approved to replace", worker_bootstrap.node_scope_prompt(scope, code, str(code_file)))
+        self.assertEqual(code["applies"][0]["sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertTrue(deliverables.apply_check(code)["ok"])
+        self.assertEqual(logo.read_bytes(), b"old-logo")
+        (Path(code["cwd"]) / "assets/logo.svg").write_bytes(payload)  # the code worker's normal edit
+        subprocess.run(["git", "-C", code["cwd"], "add", "assets/logo.svg"], check=True, env=env)
+        subprocess.run(["git", "-C", code["cwd"], "commit", "-qm", "apply logo"], check=True, env=env)
+        head = subprocess.check_output(["git", "-C", code["cwd"], "rev-parse", "HEAD"], env=env).decode().strip()
+        outcome = self.close(code, code_file, commit=head)
+        applied = deliverables.applied_results(self.root, code, outcome, git=True)
+        self.assertEqual(applied[0]["continuity"], "applied")
+        self.assertEqual(applied[0]["version"]["sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertEqual(deliverables.update(self.root, git=True)["coverage"], "complete")
+        item = deliverables.lookup(self.root, listed["id"])["items"][0]
+        self.assertEqual((item["id"], item["path"], item["continuity"]), (listed["id"], str(logo), "applied"))
+        self.assertEqual(item["history_total"], 2)
+        with mock.patch.object(artifact_entrance, "_open_externally") as external, mock.patch.object(
+                artifact_entrance, "_show_viewer") as viewer, contextlib.redirect_stdout(io.StringIO()) as stream:
+            self.assertEqual(artifact_entrance._command_reports(self.root), 0)
+            self.assertIn(str(logo), stream.getvalue())
+            self.assertIn("1. ", stream.getvalue())
+            self.assertEqual(artifact_entrance._command_open(self.root, ["1"]), 0)
+            self.assertEqual(artifact_entrance._command_open(self.root, [item["id"]]), 0)
+            self.assertEqual(artifact_entrance._command_open(self.root, ["logo.svg"]), 0)
+        external.assert_not_called()
+        viewer.assert_not_called()
+        self.assertEqual(logo.read_bytes(), b"old-logo")
+
+    def test_chosen_design_is_projected_from_the_sealed_development_route(self):
+        import deliverables
+        import dispatch_parent_completion
+        import human_wait_state
+        import questions
+        import session_tidy
+        from fixtures.message_questions import MessageQuestionFixture
+        self.enterContext(mock.patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "tools"), *sys.path]))
+        from fleet import process_identity
+        self.activate()
+        project = Path(self._tmp.name) / "app"
+        project.mkdir()
+        design = R.compose_route(capability="autopilot-design", capability_mode=None, shape="solo", graph=None,
+            slug="choose-option", cwd=str(project), artifact_root=str(self.root), intensity="quick",
+            registered_headless_evidence=registered_headless(), unassigned=True)
+        design_file = Path(L.admit_runtime_route(self.root, design).route_file)
+        result = P.begin(self.root, route_file=design_file, capability="autopilot-design", intensity="quick")
+        rel = "designs/03_components/"
+        self.write_output(result, rel + "first/index.html", b"<h1>First option</h1>")
+        self.write_output(result, rel + "second.html", b"<h1>Second option</h1>")
+        self.close(design, design_file)
+        P.finalize(self.root, cycle_id=result["cycle_id"])
+        first = Path(result["cycle_dir"]) / "artifacts" / rel / "first"
+        second = first.with_name("second.html")
+        with (MessageQuestionFixture() as fixture,
+              mock.patch.object(dispatch_parent_completion, "interactive_parent_identity",
+                                return_value=("claude", "native-question-session")),
+              mock.patch.object(session_tidy, "resolve_seat", return_value=fixture.seat()),
+              mock.patch.object(process_identity, "current_launch_context", return_value=None)):
+            with contextlib.redirect_stdout(io.StringIO()) as stream:
+                self.assertEqual(questions.main(["ask", "Pick a design", "--choice", str(second),
+                                                 "--choice", str(first), "--json"]), 0)
+            question = json.loads(stream.getvalue())["id"]
+            board = {"items": [{"id": question, "source": "S1", "owner": {
+                "harness": "claude", "session_id": "native-question-session"}}]}
+            with (mock.patch.object(questions, "load_board", return_value=board),
+                  mock.patch.object(human_wait_state, "submit_selected_response",
+                                    side_effect=lambda *args, action_id: {"state": "applied", "action_id": action_id}) as submit,
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(questions.main(["answer", question, "--choice", "2"]), 0)
+            selection = submit.call_args.args[1]["answers"]["message-response"][0]
+            self.assertEqual(selection, str(first))
+        code = R.compose_route(capability="autopilot-code", capability_mode="dev", shape="direct", graph=None,
+            slug="use-chosen-option", cwd=str(project), artifact_root=str(self.root), intensity="direct",
+            parent_cycle_id=result["cycle_id"], chosen=[selection])
+        L.admit_runtime_route(self.root, code)
+        self.assertEqual((code["chosen"][0]["match"], code["chosen"][0]["unit"]), ("completed-copy", "folder"))
+        (first / "index.html").write_bytes(b"later bytes from another edit")
+        self.assertEqual(deliverables.update(self.root, git=True)["coverage"], "complete")
+        chosen = deliverables.lookup(self.root, code["chosen"][0]["artifact_id"])["items"][0]
+        self.assertEqual((chosen["path"], chosen["role"], chosen["continuity"]), (str(first), "deliverable", "chosen"))
+        self.assertEqual(chosen["version"]["sha256"], code["chosen"][0]["completed_sha256"])
+        self.assertEqual(deliverables.observe(chosen), "changed-after-record")
+        self.assertEqual(deliverables.lookup(self.root, str(second))["items"][0]["role"], "candidate")
+        second_id = deliverables.lookup(self.root, str(second))["items"][0]["id"]
+        shutil.rmtree(self.root / deliverables.LIST_DIR)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(deliverables.main(["confirm", str(second), "--artifact-root", str(self.root)]), 0)
+        event = deliverables.read_decisions(self.root)["events"][-1]
+        self.assertEqual((event["deliverable_id"], event["path"]), (second_id, str(second)))
+        self.assertEqual(deliverables.update(self.root, git=True)["coverage"], "complete")
+        rebuilt = deliverables.lookup(self.root, code["chosen"][0]["artifact_id"])["items"][0]
+        self.assertEqual((rebuilt["id"], rebuilt["version"], rebuilt["continuity"]),
+                         (chosen["id"], chosen["version"], chosen["continuity"]))
+        self.assertEqual(deliverables.lookup(self.root, second_id)["items"][0]["role"], "deliverable")
+        previous_directory = Path(result["cycle_dir"])
+        moved_directory = previous_directory.with_name(previous_directory.name + "-moved")
+        previous_directory.rename(moved_directory)
+        P.reconcile_root(self.root)
+        replacement = R.compose_route(capability="autopilot-design", capability_mode=None, shape="solo", graph=None,
+            slug="different-choice", cwd=str(project), artifact_root=str(self.root), intensity="quick",
+            registered_headless_evidence=registered_headless(), unassigned=True)
+        replacement_file = Path(L.admit_runtime_route(self.root, replacement).route_file)
+        replacement_cycle = P.begin(self.root, route_file=replacement_file, capability="autopilot-design", intensity="quick")
+        self.write_output(replacement_cycle, rel + "first/index.html", b"<h1>First option</h1>")
+        self.close(replacement, replacement_file)
+        P.finalize(self.root, cycle_id=replacement_cycle["cycle_id"])
+        Path(replacement_cycle["cycle_dir"]).rename(previous_directory)
+        P.reconcile_root(self.root)
+        shutil.rmtree(self.root / deliverables.LIST_DIR)
+        self.assertEqual(deliverables.update(self.root, git=True)["coverage"], "complete")
+        moved = deliverables.lookup(self.root, chosen["id"])["items"][0]
+        self.assertEqual((moved["path"], moved["id"], moved["role"]),
+                         (str(moved_directory / first.relative_to(previous_directory)), chosen["id"], "deliverable"))
+        unchosen = [row for row in deliverables.entrance_snapshot(self.root)["candidates"] if row["target"] == str(first)]
+        self.assertEqual(len(unchosen), 1)
+
+    def test_research_projection_follows_the_purpose_and_declared_report_location(self):
+        import deliverables
+        self.activate()
+        project = Path(self._tmp.name) / "project"
+        (project / "reports").mkdir(parents=True)
+        for label, purpose in (("reference", "reference"), ("unconfirmed", None), ("standalone", "deliverable")):
+            route = R.compose_route(capability="autopilot-research", capability_mode=None, shape="solo", graph=None,
+                slug=label, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                registered_headless_evidence=registered_headless(), unassigned=True, delivers=purpose)
+            route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+            result = P.begin(self.root, route_file=route_file, capability="autopilot-research", intensity="quick")
+            report = "research/" + label + "/report/"
+            payload = f"<h1>{label}</h1>".encode()
+            path = project / "reports" / (label + ".html")
+            if purpose == "deliverable":
+                path.write_bytes(payload)
+            self.write_output(result, report + "index.html", payload)
+            self.write_output(result, report + "target.json", json.dumps({
+                "path": str(path), "from": report + "index.html"}).encode())
+            self.close(route, route_file)
+            P.finalize(self.root, cycle_id=result["cycle_id"])
+        self.assertEqual(deliverables.update(self.root, git=True)["coverage"], "complete")
+        snapshot = deliverables.entrance_snapshot(self.root)
+        self.assertEqual([row["target"] for row in snapshot["deliverables"]],
+                         [str(project / "reports/standalone.html")])
+        self.assertEqual([(row["name"], row["note"]) for row in snapshot["candidates"]],
+                         [("index.html", "purpose-ambiguous")])
+        self.assertEqual(list((project / "reports").iterdir()), [project / "reports/standalone.html"])
+        identifier = snapshot["deliverables"][0]["id"]
+        record = P.read_cycle_record(self.root, result["cycle_id"])
+        sealed = L.manifest_snapshot_path(self.root, result["cycle_id"], record["completion"]["revision_id"])
+        bound = json.loads(sealed.read_text())
+        bound["cycle"]["summary"] = "changed proof"
+        sealed.write_text(json.dumps(bound))
+        self.assertEqual(deliverables.update(self.root, result["cycle_id"], git=True)["coverage"], "partial")
+        unavailable = deliverables.entrance_snapshot(self.root)["deliverables"][0]
+        self.assertEqual((unavailable["id"], unavailable["version_kind"]), (identifier, "unknown"))
+        self.assertIn("refreshed-after-seal", unavailable["note"])
+        self.assertEqual((project / "reports/standalone.html").read_bytes(), payload)
+
+    def test_recovery_reuses_the_journaled_candidate_id_pool(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        self.write_output(result)
+        self.close(route, route_file)
+        ids = ["art_" + format(index, "032x") for index in range(20)]
+        pools = {route["route_id"]: ids}
+        evidence = {"targets": [], "publication": None, "truncated": False, "candidate_ids": ids,
+                    "candidate_ids_by_route": pools, "candidate_route_order": [route["route_id"]], "targets_complete": True}
+        with mock.patch("artifact_producer_finalize._capture_completion_targets", return_value=evidence):
+            with self.assertRaises(adm.AdmissionRecoveryRequired):
+                P.finalize(self.root, cycle_id=result["cycle_id"], crash_after_manifest=True)
+        journal = P._read_json(P.journal_path(self.root, result["cycle_id"]))
+        self.assertEqual(journal["completion_targets"]["candidate_ids"], ids)
+        self.assertEqual(journal["completion_targets"]["candidate_ids_by_route"], pools)
+        P.recover(self.root)
+        self.assertEqual(P.read_cycle_record(self.root, result["cycle_id"])["completion"]["candidate_ids"], ids)
+        completion = P.read_cycle_record(self.root, result["cycle_id"])["completion"]
+        self.assertEqual(completion["candidate_ids_by_route"], pools)
+        self.assertEqual(completion["candidate_route_order"], [route["route_id"]])
+        self.assertTrue(completion["targets_complete"])
+
+    def test_completion_targets_are_identical_after_crash_and_recovery(self):
+        self.activate()
+        target = Path(self._tmp.name) / "project-result.md"
+        target.write_text("finished")
+        rows = []
+        for crash in (False, True):
+            route, route_file = self.route(slug="bound-crash" if crash else "bound-normal")
+            result = P.begin(self.root, route_file=route_file, capability="autopilot-code", intensity="direct")
+            self.write_output(result, "draft/target.json", json.dumps({"path": str(target)}).encode())
+            self.close(route, route_file)
+            if crash:
+                with self.assertRaises(adm.AdmissionRecoveryRequired):
+                    P.finalize(self.root, cycle_id=result["cycle_id"], crash_after_manifest=True)
+                journal = P._read_json(P.journal_path(self.root, result["cycle_id"]))
+                journaled = journal["completion_targets"]["targets"]
+                target.write_text("changed after publication")
+                P.recover(self.root)
+            else:
+                P.finalize(self.root, cycle_id=result["cycle_id"])
+            captured = P.read_cycle_record(self.root, result["cycle_id"])["completion"]["targets"]
+            self.assertEqual(captured[0]["route_id"], route["route_id"])
+            if crash:
+                self.assertEqual(captured, journaled)
+            rows.append([{key: value for key, value in row.items() if key != "route_id"} for row in captured])
+        self.assertEqual(rows[0], rows[1])
+        self.assertEqual(len(rows[0]), 1)
+        self.assertEqual(rows[0][0]["completed_sha256"], hashlib.sha256(b"finished").hexdigest())
+
+    def test_scoped_damage_survives_normal_seal_and_recovery(self):
+        import deliverables as d
+        self.activate()
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+               "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+        for crash in (False, True):
+            with self.subTest(crash=crash):
+                project = Path(self._tmp.name) / ("recover-project" if crash else "normal-project")
+                design = Path(self._tmp.name) / ("recover-design" if crash else "normal-design")
+                project.mkdir(); design.mkdir()
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+                git("init", "-q"); git("commit", "-qm", "initial", "--allow-empty")
+                def compose(cwd, capability, mode, slug):
+                    route = R.compose_route(capability=capability, capability_mode=mode, shape="solo",
+                        graph=None, slug=slug, cwd=str(cwd), artifact_root=str(self.root), intensity="quick",
+                        registered_headless_evidence=registered_headless(), unassigned=True)
+                    return route, Path(L.admit_runtime_route(self.root, route).route_file)
+                draft, draft_path = compose(project, "autopilot-draft", "doc", project.name)
+                logo, logo_path = compose(design, "autopilot-design", "default", design.name)
+                self.close(logo, logo_path)
+                run = P.begin(self.root, route_file=draft_path, capability="autopilot-draft", intensity="quick")
+                destination = project / "guide.md"; destination.write_bytes(b"committed-guide")
+                git("add", "guide.md"); git("commit", "-qm", "guide"); commit = git("rev-parse", "HEAD")
+                self.close(draft, draft_path, commit=commit)
+                rel = "artifacts/designs/05_handoff/target.json"
+                self.write_output(run, rel.removeprefix("artifacts/"), b"damaged")
+                def capture(root, record, doc, **kwargs):
+                    rows = [row for row in doc["artifact_revisions"] if row["locator"]["path"] != rel]
+                    valid = b'{"path":"logo.svg"}'
+                    rows.append({"locator": {"path": rel}, "byte_size": len(valid),
+                        "content_digest": "sha256:" + hashlib.sha256(valid).hexdigest(),
+                        "provenance": {"producer_route_id": logo["route_id"]}})
+                    refs = [{key: route[key] for key in ("route_id", "route_hash")} for route in (draft, logo)]
+                    return d.target_membership(root, record, {**doc, "routes": refs, "artifact_revisions": rows})
+                with mock.patch("artifact_producer_finalize._capture_completion_targets", side_effect=capture):
+                    if crash:
+                        with self.assertRaises(adm.AdmissionRecoveryRequired):
+                            P.finalize(self.root, cycle_id=run["cycle_id"], crash_after_manifest=True)
+                        journal = P._read_json(P.journal_path(self.root, run["cycle_id"]))["completion_targets"]
+                        P.recover(self.root)
+                    else:
+                        P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                completion = record["completion"]
+                self.assertFalse(completion["targets_complete"])
+                self.assertEqual(completion["incomplete_target_routes"], [logo["route_id"]])
+                if crash:
+                    self.assertEqual(completion["incomplete_target_routes"], journal["incomplete_target_routes"])
+                for legacy in (False, True):
+                    state = dict(completion)
+                    if legacy:
+                        del state["candidate_ids_by_route"], state["candidate_route_order"]
+                    rows = d.cycle_results(self.root, {**record, "completion": state}, git=True)
+                    row = next(row for row in rows if row.get("path") == str(destination))
+                    self.assertEqual(row["artifact_id"], completion["candidate_ids"][0])
+                    self.assertEqual(row["version"]["commit"], commit)
+                    self.assertEqual(row["version"]["sha256"], hashlib.sha256(b"committed-guide").hexdigest())
+
+    def test_completed_document_uses_same_node_copy_outside_final(self):
+        import deliverables as d
+        self.activate()
+        for case in ("missing", "completion-read", "writer-record", "no-from", "matching", "conflict", "read-conflict"):
+            with self.subTest(case=case):
+                project = Path(self._tmp.name) / case
+                project.mkdir()
+                destination = project / "guide.md"
+                other = b"changed during handoff"
+                body = b"requested deliverable"
+                if case not in ("missing", "completion-read"):
+                    destination.write_bytes(body if case in ("matching", "no-from") else other)
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=case, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                self.write_output(run, "draft/guide.md", body)
+                target = {"path": "guide.md"}
+                if case != "no-from":
+                    target["from"] = "draft/guide.md"
+                if case == "writer-record":
+                    target["version"] = {"sha256": hashlib.sha256(other).hexdigest()}
+                if case == "matching":
+                    target["version"] = {"sha256": hashlib.sha256(body).hexdigest()}
+                if case == "conflict":
+                    target["version"] = {"sha256": hashlib.sha256(b"third version").hexdigest()}
+                self.write_output(run, "draft/target.json", json.dumps(target).encode())
+                self.close(route, route_file)
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                self.assertTrue(record["completion"]["targets_complete"])
+                if case == "completion-read":
+                    self.assertFalse(record["completion"]["targets"][0].get("completed_sha256"))
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                copy = next(row for row in manifest["artifact_revisions"]
+                            if row["locator"]["path"] == "artifacts/draft/guide.md")
+                declaration = next(row for row in manifest["artifact_revisions"]
+                                   if row["locator"]["path"] == "artifacts/draft/target.json")
+                fact = next(row for row in d.cycle_results(self.root, record) if row.get("path") == str(destination))
+                if case in ("conflict", "read-conflict"):
+                    self.assertEqual(fact["version"], {"kind": "unknown"})
+                    self.assertEqual(fact["role"], "candidate")
+                    self.assertEqual(fact["note"], "target-mismatch")
+                    self.assertEqual(fact["artifact_id"], declaration["artifact_id"])
+                elif case == "writer-record":
+                    self.assertEqual(fact["version"]["sha256"], hashlib.sha256(other).hexdigest())
+                    self.assertEqual(fact["version"]["source"], "writer-record")
+                    self.assertEqual(fact["artifact_id"], declaration["artifact_id"])
+                else:
+                    self.assertEqual(fact["version"]["sha256"], hashlib.sha256(body).hexdigest())
+                    self.assertEqual(fact["version"]["source"], "manifest")
+                    self.assertEqual(fact["artifact_id"], copy["artifact_id"])
+                self.assertTrue(fact["record_link"].endswith("manifest.json"))
+                d.update(self.root, run["cycle_id"], git=True)
+                snapshot = d.entrance_snapshot(self.root)
+                entries = snapshot["deliverables"] + snapshot.get("candidates", [])
+                entry = next(row for row in entries if row.get("target") == str(destination))
+                self.assertEqual(entry["id"], fact["artifact_id"])
+                self.assertTrue(entry["works"][0]["record_link"].endswith("manifest.json"))
+                if case == "writer-record":
+                    self.assertEqual(entry["state"], "current")
+                    self.assertEqual(entry["version_short"], hashlib.sha256(other).hexdigest()[:12])
+                    self.assertEqual(entry["works"][0]["version_short"], entry["version_short"])
+                if case in ("conflict", "read-conflict"):
+                    self.assertEqual(entry["role"], "candidate")
+                    self.assertEqual(entry["version_kind"], "unknown")
+
+    def test_document_copy_attribution_with_git_and_multiple_targets(self):
+        import deliverables as d
+        self.activate()
+        digest = lambda body: hashlib.sha256(body).hexdigest()
+        for case in ("git-commit", "git-unchanged", "git-final-mismatch", "plain-two-targets", "plain-explicit"):
+            with self.subTest(case=case):
+                project = Path(self._tmp.name) / case
+                project.mkdir()
+                env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                       "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+                is_git = case.startswith("git-")
+                body = b"published guide"
+                if is_git:
+                    git("init", "-q")
+                    if case == "git-unchanged":
+                        (project / "guide.md").write_bytes(body)
+                        git("add", "guide.md")
+                    git("commit", "-qm", "initial", "--allow-empty")
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=case, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                if is_git:
+                    (project / "guide.md").write_bytes(body)
+                    if case != "git-unchanged":
+                        git("add", "guide.md")
+                        git("commit", "-qm", "publish")
+                    self.write_output(run, "draft/guide.md", b"obsolete draft")
+                    if case == "git-final-mismatch":
+                        self.write_output(run, "draft/final/guide.md", b"different final")
+                    self.write_output(run, "draft/target.json", json.dumps(
+                        {"path": "guide.md", "version": {"sha256": digest(body)}}).encode())
+                    self.close(route, route_file, commit=git("rev-parse", "HEAD"))
+                else:
+                    examples = (("web", b"web guide", "draft/web/guide.md"),
+                                ("mobile", b"mobile guide", "draft/mobile-handbook.md")) if case == "plain-two-targets" else (
+                                ("", body, "draft/final-copy.md"),)
+                    if case == "plain-explicit":
+                        self.write_output(run, "draft/guide.md", b"obsolete draft")
+                    for name, data, copy_path in examples:
+                        destination = project / name / "guide.md"
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        destination.write_bytes(data)
+                        self.write_output(run, copy_path, data)
+                        declaration = f"draft/{name}/target.json" if name else "draft/target.json"
+                        self.write_output(run, declaration, json.dumps({"path": str(destination.relative_to(project)),
+                            "from": copy_path, "version": {"sha256": digest(data)}}).encode())
+                    self.close(route, route_file)
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                ids = {row["locator"]["path"]: row["artifact_id"] for row in manifest["artifact_revisions"]}
+                facts = {str(Path(row["path"]).relative_to(project)): row for row in
+                         d.cycle_results(self.root, record, git=True) if row.get("kind") == "document"}
+                if case == "git-unchanged":
+                    self.assertEqual(facts, {})
+                elif case == "git-commit":
+                    self.assertEqual(facts["guide.md"]["version"]["source"], "commit-tree")
+                    self.assertEqual(facts["guide.md"]["version"]["sha256"], digest(body))
+                    self.assertEqual(facts["guide.md"]["artifact_id"], ids["artifacts/draft/target.json"])
+                elif case == "git-final-mismatch":
+                    self.assertEqual(facts["guide.md"]["version"], {"kind": "unknown"})
+                    self.assertEqual(facts["guide.md"]["note"], "target-mismatch")
+                    self.assertEqual(facts["guide.md"]["artifact_id"], ids["artifacts/draft/final/guide.md"])
+                else:
+                    for name, data, copy_path in examples:
+                        rel = f"{name}/guide.md" if name else "guide.md"
+                        self.assertEqual(facts[rel]["version"]["sha256"], digest(data))
+                        self.assertEqual(facts[rel]["artifact_id"], ids["artifacts/" + copy_path])
+                    d.update(self.root, run["cycle_id"], git=True)
+                    destinations = {str(project / name / "guide.md") for name, _, _ in examples}
+                    entries = [row for row in d.entrance_snapshot(self.root)["deliverables"]
+                               if row.get("target") in destinations]
+                    self.assertEqual(len(entries), len(examples))
+                    self.assertEqual(len({row["id"] for row in entries}), len(examples))
+                    self.assertTrue(all(row.get("state") != "changed-after-record" for row in entries))
+
+    def test_final_document_survives_stale_from_and_prior(self):
+        import deliverables as d
+        self.activate()
+        digest = lambda body: hashlib.sha256(body).hexdigest()
+        for case in ("writer-mirror", "other-mirror", "no-mirror"):
+            with self.subTest(case=case):
+                project = Path(self._tmp.name) / case
+                project.mkdir()
+                actual, previous = b"released guide", b"previous guide"
+                destination = project / "guide.md"
+                destination.write_bytes(actual)
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=case, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                self.write_output(run, "draft/final/guide.md", actual)
+                target = {"path": "guide.md", "version": {"sha256": digest(previous)},
+                          "prior": {"sha256": digest(previous)}}
+                if case != "no-mirror":
+                    self.write_output(run, "draft/mirror.md", previous if case == "writer-mirror" else b"discarded")
+                    target["from"] = "draft/mirror.md"
+                self.write_output(run, "draft/target.json", json.dumps(target).encode())
+                self.close(route, route_file)
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                copy = next(row for row in manifest["artifact_revisions"]
+                            if row["locator"]["path"] == "artifacts/draft/final/guide.md")
+                fact = next(row for row in d.cycle_results(self.root, record, git=True)
+                            if row.get("path") == str(destination))
+                self.assertEqual(fact["version"]["sha256"], digest(actual))
+                self.assertEqual(fact["artifact_id"], copy["artifact_id"])
+                d.update(self.root, run["cycle_id"], git=True)
+                entry = next(row for row in d.entrance_snapshot(self.root)["deliverables"]
+                             if row.get("target") == str(destination))
+                self.assertEqual(entry["id"], copy["artifact_id"])
+                self.assertEqual(entry["state"], "current")
+                self.assertEqual(entry["version_short"], digest(actual)[:12])
+                self.assertEqual(entry["works"][0]["version_short"], digest(actual)[:12])
+                self.assertTrue(entry["works"][0]["record_link"].endswith("manifest.json"))
+
+    def test_final_document_record_neighbor_and_conflicting_evidence(self):
+        import deliverables as d
+        self.activate()
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        released, previous, unrelated = b"released", b"previous", b"unrelated"
+        cases = (
+            ("record-neighbor", "summary.md", released, released, previous,
+             "draft/released.md", {"draft/released.md": released, "draft/final/summary.md": unrelated},
+             "deliverable", digest(released), "draft/released.md"),
+            ("explicit-final-neighbor", "guide.md", previous, released, previous,
+             "draft/final/en/guide.md", {"draft/final/en/guide.md": released, "draft/final/ko/guide.md": unrelated},
+             "deliverable", digest(released), "draft/final/en/guide.md"),
+            ("final-copy-conflict", "guide.md", released, released, previous,
+             "draft/final/guide.md", {"draft/final/guide.md": unrelated},
+             "deliverable", digest(released), "draft/target.json"),
+            ("final-three-versions", "guide.md", previous, released, None,
+             "draft/final/guide.md", {"draft/final/guide.md": unrelated},
+             "candidate", None, "draft/target.json"),
+        )
+        for slug, name, actual, writer, prior, source, copies, role, expected, identity in cases:
+            with self.subTest(case=slug):
+                project = Path(self._tmp.name) / slug
+                project.mkdir()
+                destination = project / name
+                destination.write_bytes(actual)
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=slug, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                for rel, body in copies.items():
+                    self.write_output(run, rel, body)
+                target = {"path": name, "from": source, "version": {"sha256": digest(writer)}}
+                if prior is not None:
+                    target["prior"] = {"sha256": digest(prior)}
+                self.write_output(run, "draft/target.json", json.dumps(target).encode())
+                self.close(route, route_file)
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                expected_id = next(row["artifact_id"] for row in manifest["artifact_revisions"]
+                                   if row["locator"]["path"] == "artifacts/" + identity)
+                fact = next(row for row in d.cycle_results(self.root, record, git=True)
+                            if row.get("path") == str(destination))
+                self.assertEqual((fact["role"], fact["version"].get("sha256"), fact["artifact_id"]),
+                                 (role, expected, expected_id))
+                if role == "candidate":
+                    self.assertEqual(fact["note"], "target-mismatch")
+                if slug == "final-copy-conflict":
+                    incomplete_evidence = json.loads(json.dumps(record))
+                    bound = incomplete_evidence["completion"]["targets"][0]
+                    bound.pop("completed_sha256")
+                    rows = d._manifest_facts(manifest)
+                    self.assertEqual(d._document_reference(incomplete_evidence, route, bound, rows)[1], "target-mismatch")
+                    bound.pop("version")
+                    version, source_kind, _ = d._document_reference(incomplete_evidence, route, bound, rows)
+                    self.assertEqual((version, source_kind), (digest(unrelated), "manifest"))
+                d.update(self.root, run["cycle_id"], git=True)
+                entrance = d.entrance_snapshot(self.root)
+                entry = next(row for row in entrance["deliverables"] + entrance["candidates"]
+                             if row.get("target") == str(destination))
+                self.assertEqual(entry["id"], expected_id)
+                self.assertEqual(entry["version_short"], expected[:12] if expected else None)
+                if actual == writer:
+                    self.assertEqual(entry["state"], "current")
+
+    def test_multi_document_identities_survive_recovery_and_rebuild(self):
+        import deliverables as d
+        import shutil
+        self.activate()
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        for case in ("distinct-copies", "uncertain-copies", "shared-copy", "shared-uncertain", "shared-mixed", "final-pair"):
+            with self.subTest(case=case):
+                project = Path(self._tmp.name) / case
+                project.mkdir()
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=case, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                declarations, expected = [], {}
+                for area in ("web", "mobile"):
+                    path = project / area / "guide.md"
+                    path.parent.mkdir()
+                    body = (area + " released").encode()
+                    path.write_bytes(body)
+                    source = ("draft/shared.md" if case.startswith("shared-") else
+                              f"draft/final/{area}/guide.md" if case == "final-pair" else f"draft/{area}/guide.md")
+                    self.write_output(run, source, body if case == "final-pair" else b"discarded copy")
+                    writer = (b"other writer" if case in ("uncertain-copies", "shared-uncertain")
+                              or (case == "shared-mixed" and area == "mobile") else body)
+                    declarations.append({"path": f"{area}/guide.md", "from": source,
+                                         "version": {"sha256": digest(writer)}})
+                    expected[str(path)] = digest(body)
+                self.write_output(run, "draft/target.json", json.dumps(declarations).encode())
+                self.close(route, route_file)
+                with self.assertRaises(adm.AdmissionRecoveryRequired):
+                    P.finalize(self.root, cycle_id=run["cycle_id"], crash_after_manifest=True)
+                P.recover(self.root)
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                self.assertEqual(len({row["artifact_id"] for row in record["completion"]["targets"]}), 2)
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                revisions = {row[0]: row[3] for row in d._manifest_facts(manifest)}
+                facts = [row for row in d.cycle_results(self.root, record, git=True) if row.get("path") in expected]
+                self.assertEqual(len(facts), 2)
+                self.assertEqual(len({row["artifact_id"] for row in facts}), 2)
+                for fact in facts:
+                    area = Path(fact["path"]).parent.name
+                    evidence_path = (f"artifacts/draft/final/{area}/guide.md" if case == "final-pair"
+                                     else "artifacts/draft/target.json")
+                    self.assertEqual(fact["artifact_revision_id"], revisions[evidence_path])
+                    if case in ("uncertain-copies", "shared-uncertain") or (case == "shared-mixed" and area == "mobile"):
+                        self.assertEqual((fact["role"], fact["note"]), ("candidate", "target-mismatch"))
+                    else:
+                        self.assertEqual((fact["role"], fact["version"]["sha256"]),
+                                         ("deliverable", expected[fact["path"]]))
+                        if case == "distinct-copies":
+                            self.assertEqual(fact["version"]["source"], "writer-record")
+                identities = {fact["path"]: fact["artifact_id"] for fact in facts}
+                # Older completion records have no per-target fallback IDs.
+                # They can still reuse distinct copy identities, but must not
+                # invent two identities for an inseparable shared copy.
+                legacy = json.loads(json.dumps(record))
+                for target in legacy["completion"]["targets"]:
+                    target.pop("artifact_id", None)
+                legacy_facts = d.cycle_results(self.root, legacy, git=True)
+                legacy_rows = [row for row in legacy_facts if row.get("path") in expected]
+                if case.startswith("shared-"):
+                    self.assertFalse(legacy_rows)
+                    self.assertTrue(any(row.get("completion_targets_incomplete") for row in legacy_facts))
+                else:
+                    self.assertEqual({row["path"]: row["artifact_id"] for row in legacy_rows}, identities)
+                for rebuild in (False, True):
+                    if rebuild:
+                        shutil.rmtree(self.root / d.LIST_DIR)
+                    d.update(self.root, run["cycle_id"], git=True)
+                    for path, identifier in identities.items():
+                        matches = d._match_results(self.root, [identifier])
+                        self.assertEqual(len(matches), 1)
+                        self.assertEqual(matches[0][1]["path"], path)
+                        self.assertEqual(d.open_target(self.root, identifier)["path"], path)
+                        expected_revision = next(fact["artifact_revision_id"] for fact in facts if fact["path"] == path)
+                        entrance = d.entrance_snapshot(self.root)
+                        entry = next(row for row in entrance["deliverables"] + entrance["candidates"]
+                                     if row["id"] == identifier)
+                        self.assertEqual(entry["works"][0]["artifact_revision_id"], expected_revision)
+                        output = io.StringIO()
+                        with contextlib.redirect_stdout(output):
+                            self.assertEqual(d.main(["--artifact-root", str(self.root), "show", identifier, "--json"]), 0)
+                        shown = json.loads(output.getvalue())
+                        self.assertEqual(shown["works"][0]["artifact_revision_id"], expected_revision)
+                        if case == "distinct-copies":
+                            self.assertEqual((shown["version"]["sha256"], shown["version"]["source"]),
+                                             (expected[path], "writer-record"))
+                            self.assertEqual(entry["works"][0]["version_short"], expected[path][:12])
+
+    def test_legacy_multi_document_unchanged_target_does_not_hide_changed_target(self):
+        import deliverables as d
+        self.activate()
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        project = Path(self._tmp.name) / "legacy-one-change"
+        project.mkdir()
+        route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+            graph=None, slug="legacy-one-change", cwd=str(project), artifact_root=str(self.root), intensity="quick",
+            registered_headless_evidence=registered_headless(), unassigned=True)
+        route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+        run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+        declarations = []
+        for area in ("web", "mobile"):
+            path = project / area / "guide.md"
+            path.parent.mkdir()
+            body = (area + " released").encode()
+            path.write_bytes(body)
+            prior = body if area == "web" else b"previous guide"
+            declarations.append({"path": f"{area}/guide.md", "version": {"sha256": digest(body)},
+                                 "prior": {"sha256": digest(prior)}})
+        self.write_output(run, "draft/target.json", json.dumps(declarations).encode())
+        self.close(route, route_file)
+        membership = d.target_membership
+        def legacy_membership(*args, **kwargs):
+            result = membership(*args, **kwargs)
+            for target in result["targets"]:
+                target.pop("artifact_id", None)
+            return result
+        with mock.patch.object(d, "target_membership", side_effect=legacy_membership):
+            P.finalize(self.root, cycle_id=run["cycle_id"])
+        record = P.read_cycle_record(self.root, run["cycle_id"])
+        self.assertTrue(record["completion"]["targets_complete"])
+        self.assertTrue(all("artifact_id" not in row for row in record["completion"]["targets"]))
+        manifest, note = d.completion_snapshot(self.root, record)
+        self.assertIsNone(note)
+        declaration = next(row for row in d._manifest_facts(manifest) if row[0] == "artifacts/draft/target.json")
+        for rebuild in (False, True):
+            if rebuild:
+                shutil.rmtree(self.root / d.LIST_DIR)
+            d.update(self.root, run["cycle_id"], git=True)
+            entrance = d.entrance_snapshot(self.root)
+            rows = [row for row in entrance["deliverables"] + entrance["candidates"]
+                    if row.get("target") in {str(project / area / "guide.md") for area in ("web", "mobile")}]
+            self.assertEqual([(row["id"], row["target"], row["state"]) for row in rows],
+                             [(declaration[2], str(project / "mobile/guide.md"), "current")])
+            self.assertEqual(rows[0]["version_short"], digest(b"mobile released")[:12])
+            self.assertEqual(rows[0]["works"][0]["artifact_revision_id"], declaration[3])
+            self.assertEqual(d.open_target(self.root, declaration[2])["path"], str(project / "mobile/guide.md"))
+
+    def test_shared_copy_claimed_by_unchanged_document_is_not_a_lookup_id(self):
+        import artifact_entrance
+        import deliverables as d
+        self.activate()
+        digest = lambda body: hashlib.sha256(body).hexdigest()
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), mock.patch.object(artifact_entrance, "request_refresh"):
+                project = Path(self._tmp.name) / f"shared-unchanged-{legacy}"
+                bodies = {"web": b"new web", "mobile": b"new mobile", "archive": b"unchanged archive"}
+                declarations = []
+                for area, body in bodies.items():
+                    path = project / area / "guide.md"
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(body)
+                    declarations.append({"path": f"{area}/guide.md",
+                                         "from": "draft/mobile.md" if area == "mobile" else "draft/shared.md",
+                                         "version": {"sha256": digest(body)},
+                                         "prior": {"sha256": digest(body if area == "archive" else b"before")}})
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=project.name, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                membership = d.target_membership
+                def publish(*args, **kwargs):
+                    result = membership(*args, **kwargs)
+                    if legacy:
+                        for target in result["targets"]:
+                            target.pop("artifact_id", None)
+                    return result
+                with mock.patch.object(d, "target_membership", side_effect=publish):
+                    run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                    self.write_output(run, "draft/shared.md", bodies["archive"])
+                    self.write_output(run, "draft/mobile.md", b"older mobile")
+                    self.write_output(run, "draft/target.json", json.dumps(declarations).encode())
+                    self.close(route, route_file)
+                    P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                self.assertTrue(record["completion"]["targets_complete"])
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                shared_id = next(row[2] for row in d._manifest_facts(manifest)
+                                 if row[0] == "artifacts/draft/shared.md")
+                web_id = next(row.get("artifact_id") for row in record["completion"]["targets"]
+                              if row["path"] == str(project / "web/guide.md"))
+                for rebuild in (False, True):
+                    if (self.root / d.LIST_DIR).exists():
+                        shutil.rmtree(self.root / d.LIST_DIR)
+                    facts = d.cycle_results(self.root, record, git=True)
+                    self.assertEqual(any(row.get("completion_targets_incomplete") for row in facts), legacy)
+                    d.update(self.root, run["cycle_id"], git=True)
+                    entrance = d.entrance_snapshot(self.root)
+                    rows = [row for row in entrance["deliverables"] + entrance["candidates"]
+                            if row.get("target", "").startswith(str(project) + "/")]
+                    self.assertFalse(any(row["target"] == str(project / "archive/guide.md") for row in rows))
+                    web = next((row for row in rows if row["target"] == str(project / "web/guide.md")), None)
+                    self.assertFalse(d.open_target(self.root, shared_id)["ok"])
+                    if legacy:
+                        self.assertIsNone(web)
+                        self.assertEqual(entrance["coverage"], "partial")
+                    else:
+                        self.assertEqual(web["id"], web_id)
+                        self.assertEqual(web["version_short"], digest(bodies["web"])[:12])
+                        self.assertEqual(d.open_target(self.root, web_id)["path"], str(project / "web/guide.md"))
+
+    def test_unreadable_git_documents_do_not_hide_independent_candidate(self):
+        import artifact_entrance
+        import deliverables as d
+        self.activate()
+        project = Path(self._tmp.name) / "git-unavailable"
+        project.mkdir()
+        outside = project.parent / "outside.md"
+        outside.write_bytes(b"sealed outside copy")
+        digest = lambda body: hashlib.sha256(body).hexdigest()
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+               "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+        git("init", "-q")
+        (project / "web").mkdir()
+        (project / "web/guide.md").write_bytes(b"web")
+        git("add", "web")
+        git("commit", "-qm", "initial")
+        initial = git("rev-parse", "HEAD")
+        route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+            graph=None, slug=project.name, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+            registered_headless_evidence=registered_headless(), unassigned=True)
+        route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+        membership = d.target_membership
+        def legacy(*args, **kwargs):
+            result = membership(*args, **kwargs)
+            for target in result["targets"]:
+                target.pop("artifact_id", None)
+            return result
+        with mock.patch.object(artifact_entrance, "request_refresh"), mock.patch.object(d, "target_membership", side_effect=legacy):
+            run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+            declarations = []
+            for area in ("web", "mobile"):
+                path = project / area / "guide.md"
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(area.encode())
+                declarations.append({"path": f"{area}/guide.md", "version": {"sha256": digest(area.encode())}})
+            git("add", "web", "mobile")
+            git("commit", "-qm", "published")
+            self.write_output(run, "draft/final/outside.md", outside.read_bytes())
+            declarations.append({"path": str(outside), "version": {"sha256": digest(outside.read_bytes())}})
+            self.write_output(run, "draft/target.json", json.dumps(declarations).encode())
+            self.close(route, route_file, commit=git("rev-parse", "HEAD"))
+            P.finalize(self.root, cycle_id=run["cycle_id"])
+        record = P.read_cycle_record(self.root, run["cycle_id"])
+        self.assertTrue(record["completion"]["targets_complete"])
+        manifest, note = d.completion_snapshot(self.root, record)
+        self.assertIsNone(note)
+        copy_id = next(row[2] for row in d._manifest_facts(manifest) if row[0] == "artifacts/draft/final/outside.md")
+        declaration_id = next(row[2] for row in d._manifest_facts(manifest) if row[0] == "artifacts/draft/target.json")
+        # If only the web read fails, it may still need the shared declaration
+        # ID. The otherwise readable mobile target must not claim it yet.
+        original_change = d.staged_target_change
+        def one_unreadable(record_arg, route_arg, outcome_arg, target, **kwargs):
+            if target.get("path") == str(project / "web/guide.md"):
+                raise ValueError("git-tree-unavailable")
+            return original_change(record_arg, route_arg, outcome_arg, target, **kwargs)
+        with mock.patch.object(d, "staged_target_change", side_effect=one_unreadable):
+            uncertain = d.cycle_results(self.root, record, git=True)
+        self.assertTrue(any(row.get("document_retry_reason") == "git-tree-unavailable" for row in uncertain))
+        self.assertFalse(any(row.get("path") == str(project / "mobile/guide.md") for row in uncertain))
+        self.assertTrue(any(row.get("path") == str(outside) for row in uncertain))
+        commit_object = project / ".git" / "objects" / initial[:2] / initial[2:]
+        saved_object = project.parent / "unavailable-initial-commit"
+        commit_object.rename(saved_object)
+        for restore in (False, True):
+            if restore:
+                saved_object.rename(commit_object)
+            for rebuild in (False, True):
+                if rebuild and (self.root / d.LIST_DIR).exists():
+                    shutil.rmtree(self.root / d.LIST_DIR)
+                facts = d.cycle_results(self.root, record, git=True)
+                self.assertEqual(any(row.get("completion_targets_incomplete") for row in facts), not restore)
+                failures = [row for row in facts if row.get("document_retry_reason")]
+                self.assertEqual(len(failures), 0 if restore else 2)
+                # Restoration is discovered by the ordinary failed-source
+                # retry, without forcing the cycle or rebuilding the copy.
+                d.update(self.root, None if restore and not rebuild else run["cycle_id"], git=True)
+                entrance = d.entrance_snapshot(self.root)
+                candidate = next(row for row in entrance["candidates"] if row.get("target") == str(outside))
+                self.assertEqual(candidate["id"], copy_id)
+                self.assertEqual(candidate["version_short"], digest(outside.read_bytes())[:12])
+                opened = d.open_target(self.root, copy_id)
+                self.assertEqual(opened["path"], str(outside))
+                self.assertEqual(opened["version"]["sha256"], digest(outside.read_bytes()))
+                self.assertEqual(entrance["coverage"], "complete" if restore else "partial")
+                rows = entrance["deliverables"] + entrance["candidates"]
+                self.assertFalse(any(row.get("target") == str(project / "web/guide.md") for row in rows))
+                mobile = next((row for row in rows if row.get("target") == str(project / "mobile/guide.md")), None)
+                if restore:
+                    self.assertEqual(mobile["id"], declaration_id)
+                    self.assertEqual(d.open_target(self.root, declaration_id)["path"], str(project / "mobile/guide.md"))
+                else:
+                    self.assertIsNone(mobile)
+                state = json.loads((self.root / d.LIST_DIR / "state.json").read_text())
+                failure = state["failures"].get("cycle:" + run["cycle_id"])
+                if restore:
+                    self.assertIsNone(failure)
+                else:
+                    self.assertEqual((failure["reason"], failure["needs_git"]), ("git-diff-unavailable", True))
+
+    def test_document_partial_git_failure_keeps_stable_links_and_prior_facts(self):
+        import artifact_entrance
+        import deliverables as d
+        self.activate()
+        digest = lambda body: hashlib.sha256(body).hexdigest()
+        for legacy, web_changed in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(legacy=legacy, web_changed=web_changed), mock.patch.object(artifact_entrance, "request_refresh"):
+                project = Path(self._tmp.name) / f"retry-{legacy}-{web_changed}"
+                project.mkdir()
+                env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                       "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+                git("init", "-q")
+                (project / "web").mkdir()
+                (project / "web/guide.md").write_bytes(b"web before")
+                git("add", "web")
+                git("commit", "-qm", "initial")
+                initial = git("rev-parse", "HEAD")
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=project.name, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                membership = d.target_membership
+                def seal(*args, **kwargs):
+                    result = membership(*args, **kwargs)
+                    if legacy:
+                        for target in result["targets"]:
+                            target.pop("artifact_id", None)
+                    return result
+                with mock.patch.object(d, "target_membership", side_effect=seal):
+                    run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                    if web_changed:
+                        (project / "web/guide.md").write_bytes(b"web after")
+                    (project / "mobile").mkdir()
+                    (project / "mobile/guide.md").write_bytes(b"mobile after")
+                    git("add", "web", "mobile")
+                    git("commit", "-qm", "published")
+                    declarations = [{"path": f"{area}/guide.md", "version": {"sha256": digest((project / area / "guide.md").read_bytes())}}
+                                    for area in ("web", "mobile")]
+                    self.write_output(run, "draft/target.json", json.dumps(declarations).encode())
+                    self.close(route, route_file, commit=git("rev-parse", "HEAD"))
+                    P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                manifest, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                declaration_id = next(row[2] for row in d._manifest_facts(manifest) if row[0] == "artifacts/draft/target.json")
+                sealed_id = next(row.get("artifact_id") for row in record["completion"]["targets"] if row["path"] == str(project / "mobile/guide.md"))
+                expected = sealed_id if web_changed and not legacy else declaration_id
+                original = d._git_read
+                def unreadable_web(repo, args, **kwargs):
+                    if args[0] == "ls-tree" and "web/guide.md" in args:
+                        return subprocess.CompletedProcess(args, 128, b"", b"fixture unavailable")
+                    return original(repo, args, **kwargs)
+                def row():
+                    view = d.entrance_snapshot(self.root)
+                    return view, next((item for item in view["deliverables"] + view["candidates"]
+                                       if item.get("target") == str(project / "mobile/guide.md")), None)
+                if (self.root / d.LIST_DIR).exists():
+                    shutil.rmtree(self.root / d.LIST_DIR)
+                with mock.patch.object(d, "_git_read", side_effect=unreadable_web):
+                    d.update(self.root, run["cycle_id"], git=True)
+                    view, mobile = row()
+                    self.assertEqual(view["coverage"], "partial")
+                    self.assertIsNone(mobile)
+                    if sealed_id:
+                        self.assertEqual(d.open_target(self.root, sealed_id)["reason"], "not-found")
+                d.update(self.root, run["cycle_id"], git=True)
+                view, mobile = row()
+                if legacy and web_changed:
+                    self.assertIsNone(mobile)
+                    self.assertEqual(view["coverage"], "partial")
+                    self.assertEqual(d.open_target(self.root, declaration_id)["reason"], "not-found")
+                    shutil.rmtree(self.root / d.LIST_DIR)
+                    d.update(self.root, run["cycle_id"], git=True)
+                    self.assertIsNone(row()[1])
+                    continue
+                self.assertEqual(view["coverage"], "complete")
+                self.assertEqual(mobile["id"], expected)
+                self.assertEqual(d.open_target(self.root, expected)["path"], str(project / "mobile/guide.md"))
+                with mock.patch.object(d, "_git_read", side_effect=unreadable_web):
+                    d.update(self.root, run["cycle_id"], git=True)
+                    view, mobile = row()
+                    self.assertEqual(view["coverage"], "partial")
+                    self.assertEqual(mobile["id"], expected)
+                    self.assertEqual(mobile["version_short"], digest(b"mobile after")[:12])
+                    self.assertEqual(d.open_target(self.root, expected)["path"], str(project / "mobile/guide.md"))
+                blob_id = git("rev-parse", "HEAD:mobile/guide.md")
+                blob = project / ".git" / "objects" / blob_id[:2] / blob_id[2:]
+                saved_blob = project.parent / (project.name + "-mobile-blob")
+                blob.rename(saved_blob)
+                try:
+                    with mock.patch.object(d, "_git_read", side_effect=unreadable_web):
+                        d.update(self.root, run["cycle_id"], git=True)
+                        view, mobile = row()
+                        self.assertEqual(view["coverage"], "partial")
+                        self.assertEqual(mobile["id"], expected)
+                        self.assertIsNone(mobile["version_short"])
+                        self.assertEqual(d.open_target(self.root, expected)["version"], {"kind": "unknown"})
+                finally:
+                    saved_blob.rename(blob)
+                d.update(self.root, run["cycle_id"], git=True)
+                self.assertEqual(d.open_target(self.root, expected)["version"]["sha256"], digest(b"mobile after"))
+                if not legacy and not web_changed:
+                    # A whole-source failure did not reverify any saved row,
+                    # even if it was verified in an earlier refresh.
+                    with mock.patch.object(d, "_collect_facts", side_effect=ValueError("git-diff-unavailable")):
+                        d.update(self.root, run["cycle_id"], git=True)
+                    self.assertEqual(d.open_target(self.root, expected)["version"], {"kind": "unknown"})
+                    d.update(self.root, run["cycle_id"], git=True)
+                # A transient failure cannot erase a link already published
+                # from this very same seal. An unreadable Git version is unknown.
+                obj = project / ".git" / "objects" / initial[:2] / initial[2:]
+                saved = project.parent / (project.name + "-initial-object")
+                obj.rename(saved)
+                try:
+                    d.update(self.root, run["cycle_id"], git=True)
+                    view, mobile = row()
+                    self.assertEqual(view["coverage"], "partial")
+                    self.assertEqual(mobile["id"], expected)
+                    self.assertIsNone(mobile["version_short"])
+                    opened = d.open_target(self.root, expected)
+                    self.assertEqual(opened["path"], str(project / "mobile/guide.md"))
+                    self.assertEqual(opened["version"], {"kind": "unknown"})
+                finally:
+                    saved.rename(obj)
+                for rebuild in (False, True):
+                    if rebuild:
+                        shutil.rmtree(self.root / d.LIST_DIR)
+                    d.update(self.root, run["cycle_id"] if rebuild else None, git=True)
+                    view, mobile = row()
+                    self.assertEqual(view["coverage"], "complete")
+                    self.assertEqual(mobile["id"], expected)
+                    self.assertEqual(mobile["version_short"], digest(b"mobile after")[:12])
+                    self.assertEqual(d.open_target(self.root, expected)["path"], str(project / "mobile/guide.md"))
+
+    def test_partial_document_identity_and_overlapping_object_failures(self):
+        import artifact_entrance
+        import deliverables as d
+        self.activate()
+        sha = lambda body: hashlib.sha256(body).hexdigest()
+        for legacy, copies in ((False, False), (True, True), (True, False)):
+            with self.subTest(legacy=legacy, copies=copies), mock.patch.object(artifact_entrance, "request_refresh"):
+                project = Path(self._tmp.name) / f"three-docs-{legacy}-{copies}"
+                project.mkdir()
+                env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                       "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+                git("init", "-q")
+                git("commit", "--allow-empty", "-qm", "initial")
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=project.name, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                membership = d.target_membership
+                def seal(*args, **kwargs):
+                    result = membership(*args, **kwargs)
+                    if legacy:
+                        for target in result["targets"]:
+                            target.pop("artifact_id", None)
+                    return result
+                with mock.patch.object(d, "target_membership", side_effect=seal):
+                    run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                    declarations = []
+                    for area in ("web", "mobile", "tablet"):
+                        body = f"new {area}".encode()
+                        path = project / area / "guide.md"
+                        path.parent.mkdir()
+                        path.write_bytes(body)
+                        target = {"path": f"{area}/guide.md", "version": {"sha256": sha(body)}}
+                        if copies and area != "web":
+                            target["from"] = f"draft/{area}/guide.md"
+                            self.write_output(run, target["from"], body)
+                        declarations.append(target)
+                    git("add", ".")
+                    git("commit", "-qm", "published")
+                    self.write_output(run, "draft/target.json", json.dumps(declarations).encode())
+                    self.close(route, route_file, commit=git("rev-parse", "HEAD"))
+                    P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                snapshot, snapshot_note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(snapshot_note)
+                manifest_rows = d._manifest_facts(snapshot)
+                expected_ids = {}
+                for target in record["completion"]["targets"]:
+                    area = Path(target["path"]).parent.name
+                    if copies and area != "web":
+                        expected_ids[area] = next(row[2] for row in manifest_rows
+                                                  if row[0] == f"artifacts/draft/{area}/guide.md")
+                    elif not legacy:
+                        expected_ids[area] = target["artifact_id"]
+                original = d._git_read
+                def fail_web(repo, args, **kwargs):
+                    if args[0] == "ls-tree" and "web/guide.md" in args:
+                        return subprocess.CompletedProcess(args, 128, b"", b"unreadable tree")
+                    return original(repo, args, **kwargs)
+                def rows():
+                    view = d.entrance_snapshot(self.root)
+                    return view, {Path(row["target"]).parent.name: row for row in view["deliverables"] + view["candidates"]
+                                  if row.get("target") and Path(row["target"]).is_relative_to(project)}
+                if (self.root / d.LIST_DIR).exists():
+                    shutil.rmtree(self.root / d.LIST_DIR)
+                with mock.patch.object(d, "_git_read", side_effect=fail_web):
+                    d.update(self.root, run["cycle_id"], git=True)
+                    view, partial = rows()
+                    self.assertEqual(view["coverage"], "partial")
+                    if legacy and not copies:
+                        self.assertEqual(partial, {})
+                    else:
+                        self.assertEqual(set(partial), {"mobile", "tablet"})
+                        for area in partial:
+                            self.assertEqual(partial[area]["id"], expected_ids[area])
+                            self.assertEqual(d.open_target(self.root, partial[area]["id"])["version"]["sha256"], sha(f"new {area}".encode()))
+                d.update(self.root, run["cycle_id"], git=True)
+                view, complete = rows()
+                if legacy and not copies:
+                    self.assertEqual(view["coverage"], "partial")
+                    self.assertEqual(complete, {})
+                    continue
+                # A legacy web target without an ID remains ambiguous even
+                # though the two unique copies have stable lookup IDs.
+                self.assertEqual(view["coverage"], "partial" if legacy else "complete")
+                self.assertEqual({area: partial[area]["id"] for area in partial},
+                                 {area: complete[area]["id"] for area in partial})
+                mobile_id = complete["mobile"]["id"]
+                blob_id = git("rev-parse", "HEAD:mobile/guide.md")
+                blob = project / ".git" / "objects" / blob_id[:2] / blob_id[2:]
+                saved = project.parent / (project.name + "-mobile-blob")
+                blob.rename(saved)
+                try:
+                    with mock.patch.object(d, "_git_read", side_effect=fail_web):
+                        d.update(self.root, run["cycle_id"], git=True)
+                        view, failed = rows()
+                        self.assertEqual(view["coverage"], "partial")
+                        self.assertEqual(failed["mobile"]["id"], mobile_id)
+                        self.assertIsNone(failed["mobile"]["version_short"])
+                        opened = d.open_target(self.root, mobile_id)
+                        self.assertEqual(opened["path"], str(project / "mobile/guide.md"))
+                        self.assertEqual(opened["version"], {"kind": "unknown"})
+                        self.assertEqual(failed["tablet"]["version_short"], sha(b"new tablet")[:12])
+                        self.assertEqual(d.open_target(self.root, failed["tablet"]["id"])["version"]["sha256"], sha(b"new tablet"))
+                finally:
+                    saved.rename(blob)
+                for rebuild in (False, True):
+                    if rebuild:
+                        shutil.rmtree(self.root / d.LIST_DIR)
+                    d.update(self.root, run["cycle_id"], git=True)
+                    view, recovered = rows()
+                    self.assertEqual(view["coverage"], "partial" if legacy else "complete")
+                    self.assertEqual({area: row["id"] for area, row in recovered.items()},
+                                     {area: row["id"] for area, row in complete.items()})
+                    self.assertEqual(d.open_target(self.root, mobile_id)["version"]["sha256"], sha(b"new mobile"))
+
+    def test_unreadable_unchanged_blob_does_not_confirm_identity_collision(self):
+        import artifact_entrance
+        import deliverables as d
+        self.activate()
+        sha = lambda body: hashlib.sha256(body).hexdigest()
+        for legacy_copy in (False, True):
+            with self.subTest(legacy_copy=legacy_copy), mock.patch.object(artifact_entrance, "request_refresh"):
+                project = Path(self._tmp.name) / f"uncertain-collision-{legacy_copy}"
+                project.mkdir()
+                env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                       "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+                git("init", "-q")
+                bodies = {area: f"{area} guide".encode() for area in ("web", "mobile", "tablet")}
+                for area in ("web", "tablet"):
+                    path = project / area / "guide.md"
+                    path.parent.mkdir()
+                    path.write_bytes(bodies[area])
+                git("add", ".")
+                git("commit", "-qm", "initial")
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=project.name, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                membership = d.target_membership
+                def seal(*args, **kwargs):
+                    result = membership(*args, **kwargs)
+                    if legacy_copy:
+                        for target in result["targets"]:
+                            target.pop("artifact_id", None)
+                    return result
+                with mock.patch.object(d, "target_membership", side_effect=seal):
+                    run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                    mobile = project / "mobile/guide.md"
+                    mobile.parent.mkdir()
+                    mobile.write_bytes(bodies["mobile"])
+                    git("add", ".")
+                    git("commit", "-qm", "published")
+                    targets = [{"path": f"{area}/guide.md", "version": {"sha256": sha(body)}}
+                               for area, body in bodies.items()]
+                    if legacy_copy:
+                        targets[1]["from"] = "draft/mobile/guide.md"
+                        self.write_output(run, targets[1]["from"], bodies["mobile"])
+                    self.write_output(run, "draft/target.json", json.dumps(targets).encode())
+                    self.close(route, route_file, commit=git("rev-parse", "HEAD"))
+                    P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                snapshot, note = d.completion_snapshot(self.root, record)
+                self.assertIsNone(note)
+                decl_id = next(row[2] for row in d._manifest_facts(snapshot) if row[0] == "artifacts/draft/target.json")
+                original = d._git_read
+                def fail_web(repo, args, **kwargs):
+                    if args[0] == "ls-tree" and "web/guide.md" in args:
+                        return subprocess.CompletedProcess(args, 128, b"", b"unreadable web tree")
+                    return original(repo, args, **kwargs)
+                def rows():
+                    view = d.entrance_snapshot(self.root)
+                    return view, {Path(row["target"]).parent.name: row for row in view["deliverables"] + view["candidates"]
+                                  if row.get("target") and Path(row["target"]).is_relative_to(project)}
+                blob_id = git("rev-parse", "HEAD:tablet/guide.md")
+                blob = project / ".git" / "objects" / blob_id[:2] / blob_id[2:]
+                saved = project.parent / (project.name + "-tablet-object")
+                for warm in (False, True):
+                    if (self.root / d.LIST_DIR).exists():
+                        shutil.rmtree(self.root / d.LIST_DIR)
+                    if warm:
+                        d.update(self.root, run["cycle_id"], git=True)
+                        self.assertEqual(rows()[1]["mobile"]["id"], decl_id)
+                    blob.rename(saved)
+                    try:
+                        with mock.patch.object(d, "_git_read", side_effect=fail_web):
+                            d.update(self.root, run["cycle_id"], git=True)
+                            view, partial = rows()
+                            self.assertEqual(view["coverage"], "partial")
+                            self.assertEqual(set(partial), {"mobile"} if warm else set())
+                            if warm:
+                                self.assertEqual(partial["mobile"]["id"], decl_id)
+                                self.assertEqual(d.open_target(self.root, decl_id)["version"]["sha256"], sha(bodies["mobile"]))
+                    finally:
+                        saved.rename(blob)
+                    d.update(self.root, run["cycle_id"], git=True)
+                    view, restored = rows()
+                    self.assertEqual(view["coverage"], "complete")
+                    self.assertEqual(set(restored), {"mobile"})
+                    self.assertEqual(restored["mobile"]["id"], decl_id)
+                    self.assertTrue(d.open_target(self.root, decl_id)["ok"])
+
+    def test_old_current_document_source_survives_bounded_history(self):
+        import artifact_entrance
+        import deliverables as d
+        self.activate()
+        project = Path(self._tmp.name) / "history-project"
+        project.mkdir()
+        outside = project.parent / "outside-history.md"
+        sha = lambda body: hashlib.sha256(body).hexdigest()
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+               "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+        git("init", "-q")
+        git("commit", "--allow-empty", "-qm", "initial")
+        initial = git("rev-parse", "HEAD")
+        summary_item = d._summary_item
+        def old_summary(item, *, recent=False):
+            row = summary_item(item, recent=recent)
+            row.pop("current_source_key", None)
+            return row
+        with mock.patch.object(artifact_entrance, "request_refresh"):
+            for i in range(6):
+                # Completion events have second-resolution timestamps. Keep
+                # the intended chronology distinct from their ID tie-breaker.
+                if i:
+                    time.sleep(1.05)
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=f"history-{i}", cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                body = f"outside version {i}".encode()
+                outside.write_bytes(body)
+                targets = [{"path": str(outside), "version": {"sha256": sha(body)}}]
+                if i == 0:
+                    (project / "git-guide.md").write_bytes(b"git guide")
+                    git("add", "git-guide.md")
+                    git("commit", "-qm", "guide")
+                    targets.append({"path": "git-guide.md", "version": {"sha256": sha(b"git guide")}})
+                self.write_output(run, "draft/final/outside-history.md", body)
+                self.write_output(run, "draft/target.json", json.dumps(targets).encode())
+                self.close(route, route_file, commit=git("rev-parse", "HEAD"))
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                if i == 0:
+                    first_cycle = run["cycle_id"]
+                    first = next(fact for fact in d.cycle_results(self.root, record, git=True) if fact.get("path") == str(outside))
+                    first_id = first["artifact_id"]
+                with mock.patch.object(d, "_summary_item", side_effect=old_summary):
+                    d.update(self.root, run["cycle_id"], git=True)
+            def check(expected_coverage):
+                view = d.entrance_snapshot(self.root)
+                row = next(row for row in view["candidates"] if row["target"] == str(outside))
+                self.assertEqual(view["coverage"], expected_coverage)
+                self.assertEqual(row["version_short"], sha(b"outside version 0")[:12])
+                self.assertEqual(row["history_total"], 6)
+                self.assertEqual(row["pending"], 5)
+                self.assertEqual(d.open_target(self.root, first_id)["version"]["sha256"], sha(b"outside version 0"))
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), mock.patch.object(d, "foreground"):
+                    self.assertEqual(d.main(["--artifact-root", str(self.root), "show", first_id, "--json"]), 0)
+                shown = json.loads(output.getvalue())
+                self.assertEqual(shown["version"]["sha256"], sha(b"outside version 0"))
+                self.assertEqual(len(shown["pending"]), 5)
+                summary = next(item for item in d.lookup(self.root, first_id)["items"] if item["id"] == first_id)
+                self.assertEqual(len(summary["works"]), 5)
+                self.assertEqual(summary["current_source_key"], first["source_key"])
+            old = next(item for item in d.lookup(self.root, first_id)["items"] if item["id"] == first_id)
+            self.assertNotIn("current_source_key", old)
+            self.assertEqual(len(old["works"]), 5)
+            obj = project / ".git" / "objects" / initial[:2] / initial[2:]
+            saved = project.parent / "history-initial-object"
+            obj.rename(saved)
+            try:
+                d.update(self.root, first_cycle, git=True)
+                refreshed = next(item for item in d.lookup(self.root, first_id)["items"] if item["id"] == first_id)
+                self.assertEqual(refreshed.get("current_source_key"), first["source_key"])
+                check("partial")
+                state = json.loads((self.root / d.LIST_DIR / "state.json").read_text())
+                self.assertIn(first["source_key"], state["failures"]["cycle:" + first_cycle]["document_verified_keys"])
+            finally:
+                saved.rename(obj)
+            for rebuild in (False, True):
+                if rebuild:
+                    shutil.rmtree(self.root / d.LIST_DIR)
+                d.update(self.root, first_cycle, git=True)
+                check("complete")
+
+    def test_completed_document_ignores_stale_from_copy(self):
+        import deliverables as d
+        self.activate()
+        for use_git in (False, True):
+            with self.subTest(git=use_git):
+                project = Path(self._tmp.name) / ("git-doc" if use_git else "plain-doc")
+                project.mkdir()
+                env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                       "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test"}
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args], env=env).decode().strip()
+                if use_git:
+                    git("init", "-q"); git("commit", "-qm", "initial", "--allow-empty")
+                route = R.compose_route(capability="autopilot-draft", capability_mode="doc", shape="solo",
+                    graph=None, slug=project.name, cwd=str(project), artifact_root=str(self.root), intensity="quick",
+                    registered_headless_evidence=registered_headless(), unassigned=True)
+                route_file = Path(L.admit_runtime_route(self.root, route).route_file)
+                run = P.begin(self.root, route_file=route_file, capability="autopilot-draft", intensity="quick")
+                body = b"actual-completed-version"; digest = hashlib.sha256(body).hexdigest()
+                destination = project / "guide.md"; destination.write_bytes(body)
+                self.write_output(run, "draft/mirror.md", b"obsolete-mirror")
+                self.write_output(run, "draft/target.json", json.dumps({"path": "guide.md", "from": "draft/mirror.md",
+                    "version": {"sha256": digest}}).encode())
+                if use_git:
+                    git("add", "guide.md"); git("commit", "-qm", "guide"); commit = git("rev-parse", "HEAD")
+                self.close(route, route_file, **({"commit": commit} if use_git else {}))
+                P.finalize(self.root, cycle_id=run["cycle_id"])
+                record = P.read_cycle_record(self.root, run["cycle_id"])
+                self.assertTrue(record["completion"]["targets_complete"])
+                self.assertEqual(record["completion"]["targets"][0]["completed_sha256"], digest)
+                fact = next(row for row in d.cycle_results(self.root, record, git=True) if row.get("path") == str(destination))
+                self.assertEqual(fact["role"], "deliverable")
+                self.assertEqual(fact["version"]["sha256"], digest)
+                self.assertEqual(fact["version"]["source"], "commit-tree" if use_git else "writer-record")
+                document, note = d.completion_snapshot(self.root, record)
+                declaration = next(row for row in document["artifact_revisions"] if row["locator"]["path"] == "artifacts/draft/target.json")
+                self.assertEqual(fact["artifact_id"], declaration["artifact_id"])
+                if not use_git:
+                    d.update(self.root, run["cycle_id"], git=True)
+                    item = next(row for row in d.entrance_snapshot(self.root)["deliverables"] if row["name"] == "guide.md")
+                    self.assertNotEqual(item["state"], "changed-after-record")
+
     def _sealing_crash(self):
         self.activate()
         route, route_file, result = self.begin()
@@ -3178,6 +4555,11 @@ class RecoveryTest(ProducerTestBase):
         self.assertEqual(P.read_cycle_record(self.root, result["cycle_id"])["state"], "sealed")
         self.assertIn(result["cycle_id"], adm.load_index(self.root).manifests)
         self.assertEqual(P.status(self.root)["pending_journals"], [])
+        record = P.read_cycle_record(self.root, result["cycle_id"])
+        document = json.loads((Path(result["cycle_dir"]) / "manifest.json").read_text())
+        self.assertEqual(record["completion"]["manifest_digest"], m.manifest_digest(document))
+        self.assertEqual(record["completion"]["at"], next(e["recorded_at"] for e in document["events"]
+                                                          if e["event_type"] == "cycle.completed"))
 
     def test_crash_before_manifest_rolls_back_and_cycle_stays_open(self):
         self.activate()
@@ -4395,6 +5777,33 @@ class FinalizeStateConflictTest(ProducerTestBase):
     """Sealed storage is not task completion: a request whose `state` does not
     match the *published* `manifest.json` cycle state is a typed conflict,
     never a silent `already-sealed`."""
+
+    def test_completion_is_bound_once_and_old_completed_refresh_is_not_retroactive(self):
+        self.activate()
+        route, route_file, result = self.begin()
+        output = self.write_output(result)
+        self.close(route, route_file)
+        cycle = result["cycle_id"]
+        P.finalize(self.root, cycle_id=cycle)
+        before = P.read_cycle_record(self.root, cycle)
+        document = json.loads((Path(result["cycle_dir"]) / "manifest.json").read_text())
+        self.assertEqual(before["completion"]["manifest_digest"], m.manifest_digest(document))
+        output.write_text("changed after completion\n")
+        P.refresh_cycle(self.root, cycle, trigger="explicit")
+        after = P.read_cycle_record(self.root, cycle)
+        self.assertEqual(after["completion"], before["completion"])
+        legacy = dict(after)
+        legacy.pop("completion")
+        P._write_cycle_record(self.root, legacy, exclusive=False)
+        output.write_text("changed again\n")
+        P.refresh_cycle(self.root, cycle, trigger="explicit")
+        self.assertNotIn("completion", P.read_cycle_record(self.root, cycle))
+        without_cache = dict(P.read_cycle_record(self.root, cycle))
+        without_cache.pop("cycle_state", None)
+        P._write_cycle_record(self.root, without_cache, exclusive=False)
+        output.write_text("changed once more\n")
+        P.refresh_cycle(self.root, cycle, trigger="explicit")
+        self.assertNotIn("completion", P.read_cycle_record(self.root, cycle))
 
     def test_active_snapshot_refuses_abandon_request_and_leaves_manifest_untouched(self):
         self.activate()

@@ -5,11 +5,11 @@
   "audit": "sha256:864129a7015a1597c75bba9a89ef098c0fd35be218e716c2d246ba6f0d2b2184",
   "autopilot-apply": "sha256:e5d392dc81feefea6dc1e303ef8d95b5f272ddf72c50fd330f0693817752a674",
   "autopilot-code": "sha256:f4849d62940f74ae592cd33d55c27569a6449fcf9955429fd8f654d91ea93d6b",
-  "autopilot-design": "sha256:3b0d1a5c14b5a4a67e96a08da3ed1e175c0f3ff213f336c42857050acd1cae6c",
+  "autopilot-design": "sha256:8404f85374113a4ce58cc379711c48c5d9aebcb6777d0fb3a4af2242ef9626ad",
   "autopilot-draft": "sha256:58acd4f751a209ab8a05dc06beff7f817675e67c8cd8c534e9fd82e101ce9d1f",
   "autopilot-lab": "sha256:dfd0c5d6fdf4be58139e779a98480ba31ed20210f2524435910acd75fcc87caa",
   "autopilot-refine": "sha256:518ac2d39cdb317b244afab5d39f3b478d915808a88ab221dd7a6043c8b0fd68",
-  "autopilot-research": "sha256:17a63825378bb30bb475fd6761d126d1cea8eebff9b7e762774530e597838757",
+  "autopilot-research": "sha256:9a9d6f5c47a6e9ca82d2aa0229f4686f8f284ee8a9b1275918dc2f41034fbc26",
   "autopilot-ship": "sha256:8ac0fef484525f662f52ba9cd53f5b423a10eb919e5c8b56345f8905941a5aa6",
   "autopilot-spec": "sha256:16dce01691a1070dba73b8e51ae833c1c332346bd41244fb47968fcfda88eb99",
   "route-frame": "sha256:73cf71e71f9ea661bcb534838705cd2e2939335ed53ee04246dee33b528778c6"
@@ -187,14 +187,14 @@
     "critic-review": "e0d4125ed9442d07030d",
     "frame": "7c8d3e8fa3acf4f34a8e",
     "frame-alternative": "00547b15a7d09f81a17a",
-    "handoff": "909a8e04c7a61afe7546",
+    "handoff": "f0707561dea18e3f5a17",
     "refs": "09d2ecd431f293e84ae7",
     "refs-alternative": "f044d83bb49409a86090",
     "visual-verify": "f762b3a7bfc101811e4d"
    },
    "card": "[경로] autopilot-design · team(standard) frame→frame-alternative→refs→refs-alternative→build→visual-verify→critic-review→handoff · route <rt> · origin compose · 사람 게이트 frame-review\n  cwd <ROOT> · slug sd165\n  field design (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
    "completion_gates": "38b9e69ad8dc899ec595",
-   "composed_recipe": "906ab9927d36c6f317f3",
+   "composed_recipe": "e554cff039e5256ceed5",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "2b60d578c2167df7eb77",
    "human_gates": "5b005605a5f0ddb1dfdf",
@@ -214,7 +214,7 @@
     "critic-review": "457a3367117d185e2249",
     "frame": "0f35fbcdf1606bfe2b2b",
     "frame-alternative": "ec2d18ca403cab0e1f98",
-    "handoff": "0e000c11ed4597de23f5",
+    "handoff": "535b8e46c2e72f222d24",
     "refs": "c7f6c64cd66a2f671e7c",
     "refs-alternative": "9531b31562d6260a3804",
     "visual-verify": "f6ebc8e8cee0739c5942"
@@ -373,14 +373,14 @@
   "full:autopilot-research:academic": {
    "briefs": {
     "claim-verify": "97fcb53d5083ac686d64",
-    "report": "b92e489c8e4d062dd92f",
+    "report": "10630a434262a39f935f",
     "retrieval": "42cd19b5a9c653a5b563",
     "retrieval-alternative": "0bca4352f7dca3293d9a",
     "synthesis": "9d8ff0c31160f1ba778e"
    },
    "card": "[경로] autopilot-research · team(standard) retrieval→retrieval-alternative→synthesis→report→claim-verify · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
    "completion_gates": "001d6a372d8da666c2a7",
-   "composed_recipe": "f9caa7326e1b14345955",
+   "composed_recipe": "ef5d48026ace0cfd8d7f",
    "conditional_extensions": "3190e5c9e1ee25d039c9",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -394,7 +394,7 @@
    ],
    "nodes": {
     "claim-verify": "28416038dfb316da9bc9",
-    "report": "5ea219a2bd08d9be0e67",
+    "report": "20d7870e945b8bfe8c36",
     "retrieval": "5b5c0a171e667fc8f184",
     "retrieval-alternative": "f947cff3cb75ef9b4d6e",
     "synthesis": "13df7898d82a5243c305"
@@ -657,7 +657,7 @@
   },
   "partial:autopilot-research:technology:retrieval,synthesis,report:thorough": {
    "briefs": {
-    "report": "f9d686f061e244539387",
+    "report": "2a278737452c094efba8",
     "retrieval": "fd950525c4209e1891c1",
     "retrieval-alternative": "50785bfa9eeb0f6aee52",
     "retrieval-assumption": "99569a907dbdacab98be",
@@ -665,7 +665,7 @@
    },
    "card": "[경로] autopilot-research · team(thorough) retrieval→retrieval-alternative→retrieval-assumption→synthesis→report · route <rt> · origin compose · 사람 게이트 없음\n  cwd <ROOT> · slug sd165\n  field research (preset)\n  캠페인 미배정 (_unassigned, degraded) · 활성 캠페인 0개",
    "completion_gates": "6ee3b4332fbd4edcf78e",
-   "composed_recipe": "7b378aaaa7a90a993e7f",
+   "composed_recipe": "2f9ec426e345426df564",
    "conditional_extensions": "4f53cda18c2baa0c0354",
    "human_gate_bindings": "4f53cda18c2baa0c0354",
    "human_gates": "4f53cda18c2baa0c0354",
@@ -678,7 +678,7 @@
     "report"
    ],
    "nodes": {
-    "report": "fb8064cbfb960803114a",
+    "report": "565eea0da1a72b2497f6",
     "retrieval": "a3c2b95fe9fab583e04e",
     "retrieval-alternative": "45747dfcc7dc3f8ee03a",
     "retrieval-assumption": "b71ad81362a390ed87f0",
@@ -1135,7 +1135,7 @@
     "critic-review": "e0d4125ed9442d07030d",
     "frame": "7c8d3e8fa3acf4f34a8e",
     "frame-alternative": "00547b15a7d09f81a17a",
-    "handoff": "909a8e04c7a61afe7546",
+    "handoff": "f0707561dea18e3f5a17",
     "refs": "09d2ecd431f293e84ae7",
     "refs-alternative": "f044d83bb49409a86090",
     "visual-verify": "f762b3a7bfc101811e4d"
@@ -1161,7 +1161,7 @@
     "critic-review": "4aa7b8016e560305b742",
     "frame": "0f35fbcdf1606bfe2b2b",
     "frame-alternative": "ec2d18ca403cab0e1f98",
-    "handoff": "c2a6bb79069d9d72e9ac",
+    "handoff": "8505a0329973fce3f9b9",
     "refs": "5a741344a33df2ce8f18",
     "refs-alternative": "f9f91c6201ef39ff1006",
     "visual-verify": "75e4c94681519f6bf897"
@@ -1177,7 +1177,7 @@
     "critic-review-alternative": "b5d55065287e7a833863",
     "frame": "86dabd96cdcd32bd2569",
     "frame-alternative": "7165ec8e335a4036ad5a",
-    "handoff": "ee57c0c820b044fda892",
+    "handoff": "da6bafca3f00b9a8fa57",
     "refs": "9c3d300aac1cac610042",
     "refs-alternative": "90017b2ea46b67ffcb36",
     "visual-verify": "59f183af02618c2f5f88",
@@ -1207,7 +1207,7 @@
     "critic-review-alternative": "d568a080982746c04269",
     "frame": "0f35fbcdf1606bfe2b2b",
     "frame-alternative": "ec2d18ca403cab0e1f98",
-    "handoff": "088db96645c850112268",
+    "handoff": "aee6fe8a6e3ed4043e3d",
     "refs": "5a741344a33df2ce8f18",
     "refs-alternative": "f9f91c6201ef39ff1006",
     "visual-verify": "639c15bedb3b9fe8a727",
@@ -1224,7 +1224,7 @@
     "critic-review-alternative": "fbbed7cafb5bd5a6ccea",
     "frame": "976043675d9c40ec4636",
     "frame-alternative": "7a0801cde21afef44824",
-    "handoff": "7ffcf2a24b6ac2819c92",
+    "handoff": "c546190b2799b79b0a39",
     "refs": "f03c20dd416e56841a1b",
     "refs-alternative": "a478d6d164eef08c5a00",
     "visual-verify": "7ecbd42bf81d5e5a957e",
@@ -1254,7 +1254,7 @@
     "critic-review-alternative": "d568a080982746c04269",
     "frame": "0f35fbcdf1606bfe2b2b",
     "frame-alternative": "ec2d18ca403cab0e1f98",
-    "handoff": "088db96645c850112268",
+    "handoff": "aee6fe8a6e3ed4043e3d",
     "refs": "5a741344a33df2ce8f18",
     "refs-alternative": "f9f91c6201ef39ff1006",
     "visual-verify": "639c15bedb3b9fe8a727",
@@ -1741,7 +1741,7 @@
   "preset:autopilot-research:academic:standard": {
    "briefs": {
     "claim-verify": "97fcb53d5083ac686d64",
-    "report": "b92e489c8e4d062dd92f",
+    "report": "10630a434262a39f935f",
     "retrieval": "42cd19b5a9c653a5b563",
     "retrieval-alternative": "0bca4352f7dca3293d9a",
     "synthesis": "9d8ff0c31160f1ba778e"
@@ -1761,7 +1761,7 @@
    ],
    "nodes": {
     "claim-verify": "100c2c9157f15c1a775b",
-    "report": "e44cf9cbfb67f5a75b5f",
+    "report": "78e532c6084ed1095903",
     "retrieval": "b8bb66a2cf3f726b0c19",
     "retrieval-alternative": "0134eeef535f08b22374",
     "synthesis": "25e60e5887aa6530cd97"
@@ -1774,7 +1774,7 @@
    "briefs": {
     "claim-verify": "2e11d6073acec584ca6b",
     "claim-verify-alternative": "9df65c61e53ae6236cc1",
-    "report": "c70221b5b6c744522c80",
+    "report": "e8fd21114c926f8aade2",
     "retrieval": "88293cf4db831cb8db56",
     "retrieval-alternative": "50a44a6a3df7064e0b6c",
     "synthesis": "c47c41179fa8b9ebc1da"
@@ -1796,7 +1796,7 @@
    "nodes": {
     "claim-verify": "06e56309aed49054af61",
     "claim-verify-alternative": "97bcfcbe6dda84553316",
-    "report": "e44cf9cbfb67f5a75b5f",
+    "report": "78e532c6084ed1095903",
     "retrieval": "b8bb66a2cf3f726b0c19",
     "retrieval-alternative": "0134eeef535f08b22374",
     "synthesis": "25e60e5887aa6530cd97"
@@ -1809,7 +1809,7 @@
    "briefs": {
     "claim-verify": "53448c85b1f250b1099b",
     "claim-verify-alternative": "517315b2a6b002580cf2",
-    "report": "bff0bf48115ef07e584e",
+    "report": "8c2c0840f03551f4cbee",
     "retrieval": "494a7dddc6ad2d6cf288",
     "retrieval-alternative": "0388abbd6f1c0d028734",
     "retrieval-assumption": "a35ad8eedb11dafe8666",
@@ -1833,7 +1833,7 @@
    "nodes": {
     "claim-verify": "06e56309aed49054af61",
     "claim-verify-alternative": "97bcfcbe6dda84553316",
-    "report": "e44cf9cbfb67f5a75b5f",
+    "report": "78e532c6084ed1095903",
     "retrieval": "c60ecd6a1b6bf79bf7dc",
     "retrieval-alternative": "5c3c84cac3eda1dd5f2c",
     "retrieval-assumption": "7d84df66331ad8ecb6d3",

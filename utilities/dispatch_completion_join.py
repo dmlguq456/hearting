@@ -1737,12 +1737,22 @@ def _completion_work_followup(receipt: dict, *, jobs: str, legacy: bool = False,
     if completed_work and all(child["attempt_id"] in completed_work for child in receipt["children"]):
         notes = [f"The approved route plan names a next leg (index {child['next_leg']['index']}): "
                  f"{child['next_leg']['compose_command']}" for child in receipt["children"] if child.get("next_leg")]
+        has_command = bool(notes)
+        for child in receipt["children"]:
+            followup = child.get("apply_followup") or {}
+            if followup.get("targets"):
+                has_command = True
+                names = ", ".join(item["path"] for item in followup["targets"])
+                notes.append(f"The request asked these files to be replaced by this route's results, which are not applied yet ({names}). Open the apply task: {followup['display']}")
+            if followup.get("unrequested"):
+                names = ", ".join(followup["unrequested"])
+                notes.append(f"Results not applied to tracked files and not marked for replacement by the request: {names}.")
         return (RUNTIME_V1_FOLLOWUP_PREFIXES[bool(summaries)]
                 + "".join("\n" + summary for summary in summaries)
                 + "".join("\n" + note for note in kept_notes)
                 + ("".join("\n" + note for note in notes)
                    + ("\nIf this next leg is already approved, execute it in this turn or its existing registered continuation. "
-                      "Nothing starts it from receipt alone; obtain approval only for work outside the existing scope." if notes else "")))
+                      "Nothing starts it from receipt alone; obtain approval only for work outside the existing scope." if has_command else "")))
     if work_commands and not other_work and unit_reports and len(unit_reports) == len(work_commands):
         # A unit route's review that ended failed and was not read as finished work: no frame is
         # involved, so say what the handle returns and where the report is.
@@ -2169,6 +2179,26 @@ def _completed_next_leg(jobs: Path, attempt_id: str):
         return None
 
 
+def _completed_apply_followup(jobs: Path, attempt_id: str):
+    try:
+        row = exact_attempt_row(Path(jobs), attempt_id)
+        meta = row.metadata
+        if meta.get("worker_type") != "owner" or meta.get("dispatch_depth") != "1":
+            return None
+        from dispatch_terminal_commit import owner_completion_state
+        if owner_completion_state(Path(jobs), row.status, meta).state != "complete":
+            return None
+        from route_identity import route_hash
+        route = json.loads(Path(meta.get("owner_route_file") or meta.get("route_file") or "").read_text())
+        if (route.get("route_hash") != route_hash(route)
+                or route["route_hash"] != (meta.get("owner_route_hash") or meta.get("route_hash"))):
+            return None
+        import deliverables
+        return deliverables.apply_followup(route)
+    except (OSError, ValueError, KeyError, TypeError, JoinContractError, DispatchContractError):
+        return None
+
+
 def settle_open_pass(jobs: Path, attempt_id: str) -> bool:
     """Close an open stage child whose process has exited and whose own envelope is a
     readable PASS, through the runtime's own settlement (`settle_finished_attempt`), so a
@@ -2270,6 +2300,11 @@ def receipt_with_delivery_observability(
             child["next_leg"] = next_leg
         else:
             child.pop("next_leg", None)
+        apply_followup = _completed_apply_followup(jobs, attempt_id) if classification == "success" else None
+        if apply_followup is not None:
+            child["apply_followup"] = apply_followup
+        else:
+            child.pop("apply_followup", None)
         children.append(child)
     projected = dict(receipt)
     projected["children"] = children

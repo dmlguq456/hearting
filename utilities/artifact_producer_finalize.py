@@ -67,7 +67,7 @@ from artifact_producer_lease import (
 )
 
 from artifact_producer_refresh import (
-    _binding_route_unrecorded, _commit_sealed, _drop_unpublished_snapshot,
+    _binding_route_unrecorded, _capture_completion_targets, _commit_sealed, _drop_unpublished_snapshot,
     _keep_prescan_digests, _Prescan, _prescan_cycle, _prescan_misses, _refresh_cycle_locked,
     _refresh_journal_resume, _refresh_lock, _reread_misses, _StaleScan,
 )
@@ -592,8 +592,9 @@ def _finalize(
                 record.pop("skipped_continuations", None)
             _write_cycle_record(root, record, exclusive=False)
         manifest_bytes = artifact_manifest.canonical_bytes(document)
+        completion_targets = _capture_completion_targets(root, record, document)
         _write_journal(root, cycle_id, state="sealing", manifest_digest=digest, cycle_path=cycle_path,
-                       manifest_revision_id=document["manifest_revision_id"])
+                       manifest_revision_id=document["manifest_revision_id"], completion_targets=completion_targets)
         # §45 D-124: the document is kept as published before it is published.
         artifact_lifecycle.preserve_manifest_snapshot(root, cycle_id, manifest_bytes)
         # COMMIT POINT: exclusive manifest creation.
@@ -607,7 +608,8 @@ def _finalize(
             # The admission lock has been held since `index` was read, so it is still current.
             _commit_sealed(root, record, document, digest, now=now, index=index, prepared=prepared_index,
                            excluded_count=len(excluded_hidden) + len(excluded_symlinks),
-                           excluded_roots=prescan.excluded_roots if prescan else ())
+                           excluded_roots=prescan.excluded_roots if prescan else (),
+                           completion_targets=completion_targets)
         except BaseException as exc:
             raise artifact_admission.AdmissionRecoveryRequired(
                 f"cycle {cycle_id} manifest published but post-publish update failed; run recover"
@@ -752,7 +754,8 @@ def _recover_exact_cycle_locked(root: Path, cycle_id: str, expected_binding: Opt
             inline_finish_id=expected_binding.get("inline_finish_id") if isinstance(expected_binding, Mapping) else None)
         if not completion.ok:
             raise ProducerError("completion-rejected", ";".join(v.code for v in completion.reasons))
-        _commit_sealed(root, record, document, journal["manifest_digest"], now=now)
+        _commit_sealed(root, record, document, journal["manifest_digest"], now=now,
+                       completion_targets=journal.get("completion_targets"))
         return _verify_sealed_cycle_locked(root, read_cycle_record(root, cycle_id), expected_binding)
     if journal is not None:
         if journal.get("directory_bundles"):
@@ -1127,7 +1130,7 @@ def _recover_locked(root: Path, *, now: Optional[float] = None,
                     prepared_index = artifact_locator.prepare_index_update(
                         root, [record["campaign_id"]], hand_over=True)
                     _commit_sealed(root, record, document, journal["manifest_digest"], now=now,
-                                   prepared=prepared_index)
+                                   prepared=prepared_index, completion_targets=journal.get("completion_targets"))
                 except (artifact_locator.LocatorError, ProducerError) as exc:
                     if not _is_recoverable_locator_defect(exc) or record["campaign_id"] == target_campaign_id:
                         raise
@@ -1148,7 +1151,7 @@ def _recover_locked(root: Path, *, now: Optional[float] = None,
                         prepared_index = artifact_locator.prepare_index_update(
                             root, [record["campaign_id"]], hand_over=True)
                         _commit_sealed(root, record, original, journal["manifest_digest"], now=now,
-                                       prepared=prepared_index)
+                                       prepared=prepared_index, completion_targets=journal.get("completion_targets"))
                     except (artifact_locator.LocatorError, ProducerError) as exc:
                         if not _is_recoverable_locator_defect(exc) or record["campaign_id"] == target_campaign_id:
                             raise

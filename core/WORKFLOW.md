@@ -435,6 +435,10 @@ whether or not the session follows it; `--explain` shows the line before the
 route starts. These are the signs the frame width
 already reads (`route_plan.frame_signals`); a unit route, `direct`, a framed
 route and a route made from a proposal get no advice.
+For design or research, an existing project file named in the request also
+brings `result-path` advice regardless of frame width. When the request asks the
+result to replace existing project files, open the route with `--replace <path>`
+for each; the completion receipt then prints the apply task for exactly those files.
 
 **Screen first.** Development that changes what the person sees (layout,
 color, wording, the order of lines) shows a mockup before it opens, and opens
@@ -445,9 +449,11 @@ session draws one mockup (one HTML page) itself. A larger change: open a design
 route (`--capability autopilot-design`) whose end product is one to three
 options with their comparison. The choice is one registered question
 (`hearting run questions ask`) whose options are the mockups, not a unit and
-not a series of free questions. Hand the chosen mockup's path to the
-development task as a decision (받는 것: 결정); development does not decide the
-look again. A mockup or any other HTML page reaches the person through
+not a series of free questions. Hand the chosen mockup to the development task
+as a decision (받는 것: 결정): compose the development route with `--chosen <path>`
+(and `--parent-cycle <design cycle>` when a design route made the options). The
+development worker sees the decision and the deliverables list shows the chosen
+design; nothing else is asked of the person. A mockup or any other HTML page reaches the person through
 `hearting show` (`roles/response-policy.md`, Pages through one command). Development that changes no screen opens at once. When the person
 says to go without a mockup, open at once: this is a default, not a gate, and
 no flag or check refuses it. To open the design route ahead of the choice, leave
@@ -585,6 +591,12 @@ An explicit `--route-plan` is binding: read/validation errors stop compose befor
 preparation or publication. Absolute record paths may name another artifact root;
 relative paths stay inside the selected root. A manual first leg's receipt lists
 the existing complete/close/finalize commands for its frame, retaining the decision.
+Optional leg `delivers` states the purpose of research or design; code leg
+`applies` names approved replacement paths, while `hands_over` names material to
+read. A finished design or research route whose `--replace` files are still not
+applied gets an informational compose command for exactly those files; other
+unapplied results get an information line without a command. That compose command
+uses `--parent-cycle <cycle> --apply <path>` for each requested replacement.
 An unanswered interview can be corrected in its existing round; recorded answers
 and decisions are immutable. Native full and partial replies commit under the
 same interview lock and belong only to the exact registered interview bytes.
@@ -1149,8 +1161,10 @@ work, or user-impacting limit, asks for at most one decision the person must
 make in the self-contained form of `roles/response-policy.md` Decision requests
 (a clear recommended follow-up is reported as proceeding, not asked), and gives
 one pointer to the detailed record. Preserve unknowns and explicitly requested
-output or format. Render any labels in the
-user's communication language. In Korean, one optional presentation is:
+output or format. The record pointer names the record; the result itself is
+listed in the artifact entrance's results section with its place and version.
+Render any labels in the user's communication language. In Korean, one optional
+presentation is:
 
 ```text
 [완료 보고]
@@ -1784,8 +1798,13 @@ Code uses sibling `spec/` and `plans/` buckets.
 | Code blueprint | `spec/`: current `prd.md`, `stack.md`, optional `design/`, `ship.md`, `pipeline_state.yaml`, and prior specs under `_internal/versions/v{N}/` |
 | Code work | `plans/<date>_<slug>/`: plans, dev logs, test logs, and `_internal`, regardless of whether a spec exists |
 | Experiment prototype | `experiments/<date>_<slug>/` plus `experiments/_RUNLOG.md` |
-| Document | `documents/<date>_<name>/` |
+| Document | the document stays at its project path; `documents/<date>_<name>/` holds its records |
 | Prior research and analysis | `research/<topic>/` and `analysis_project/<mode>/` |
+
+Deliverables, work material and records: `core/CORE.md` §3. When opening a
+research route, pass `--delivers deliverable` if the person asked for research
+itself and `--delivers reference` if it only feeds other work; without it the
+report shows as a candidate in the results list.
 
 Numeric prefixes such as `00_`, `01_`, `02_`, and `05_` are retired. Use plain names inside `spec/`, separating user-facing files from machine-oriented `_internal/`. The spec transaction helper snapshots the exact prior `prd.md` automatically whenever an existing PRD changes, regardless of intensity; initial creation and no-op updates do not allocate a version. See `CONVENTIONS §§5 and 6.5`.
 

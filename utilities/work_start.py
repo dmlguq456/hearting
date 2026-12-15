@@ -2759,6 +2759,12 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
         plan = plan_leg_prompt(route, node_id="inline")
         if plan:
             task = task.rstrip() + "\n\n" + plan
+        if any("target-artifact" in (node.get("write_scope") or []) for node in route.get("nodes") or []):
+            try:
+                import deliverables
+                deliverables.capture_start_files(route)
+            except Exception:  # start never depends on this best-effort observation
+                pass
         return {**result, "state": "inline", "required_action": "execute-inline",
                 "task": task, "cwd": cwd,
                 "next_step": f"Do this inline work in {cwd}. Then run finish for this route with the result evidence and summary.",

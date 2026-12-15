@@ -1136,18 +1136,25 @@ def canonical_repository_identity(path: str | Path) -> str:
     return str(common.resolve(strict=False))
 
 
-def diagnose_repository_start(path: str | Path) -> dict[str, str]:
+def diagnose_repository_start(path: str | Path, *, deadline: float | None = None) -> dict[str, str]:
     """Distinguish a normal non-Git folder from a broken/unavailable Git probe."""
     candidate = Path(path).expanduser().resolve(strict=False)
     env = os.environ.copy()
     env["LC_ALL"] = "C"
     env.pop("LANGUAGE", None)
+    def timeout():
+        if deadline is None:
+            return 60
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("git rev-parse", 0)
+        return remaining
     try:
         result = subprocess.run(["git", "-C", str(candidate), "rev-parse", "--show-toplevel"],
-                                text=True, capture_output=True, timeout=60, env=env)
+                                text=True, capture_output=True, timeout=timeout(), env=env)
         if result.returncode == 0:
             bare = subprocess.run(["git", "-C", str(candidate), "rev-parse", "--is-bare-repository"],
-                                  text=True, capture_output=True, timeout=60, env=env)
+                                  text=True, capture_output=True, timeout=timeout(), env=env)
             if bare.returncode or bare.stdout.strip() == "true":
                 return {"state": "error", "detail": (bare.stderr or "bare Git repository").strip()}
             return {"state": "git", "root": result.stdout.strip()}
