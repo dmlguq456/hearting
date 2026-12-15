@@ -1248,6 +1248,7 @@ def _codex_output_objects(value):
 # before ``Wall time``/``Output:``; command output never stands on that first line.
 _CODEX_CELL_STATUS = re.compile(r"^Script (?:running with cell ID (\S{1,32})|(completed|failed))\s*$")
 _CODEX_CELL_TURN_END = "codex.task_complete.command-session-exited"
+_CODEX_CELL_HOST_END = "codex.exec.cell-generation-replaced"
 _CODEX_CELL_GENERATION = re.compile(r"(?:g([1-9][0-9]*):)?[1-9][0-9]*")
 _CODEX_SINGLE_POLL = re.compile(
     r"\s*const\s+(?P<result>[A-Za-z_]\w*)\s*=\s*await\s+"
@@ -1354,25 +1355,51 @@ def _codex_command_sessions(state, payload, stamp):
     state["codex_sessions_at"] = stamp
 
 
-def _codex_retire_host_cells(state, call, cell, row, stamp):
-    """Recognize a replaced Code Mode host from its public cell ID generation."""
+@dataclass
+class _CodexCellHost:
+    generation: str
+    observed_at: float
+    retired_at: float | None = None
+
+
+def _codex_stop_host_cell(job, stamp):
+    job.update(native_status="stopped", native_status_source=_CODEX_CELL_HOST_END, completed_at=stamp)
+    _set_current_event(job, row={"timestamp": stamp}, source=_CODEX_CELL_HOST_END, terminal=True)
+
+
+def _codex_observe_cell_host(state, call, cell, stamp):
+    """Resolve the yielding cell's host before accepting any host replacement."""
     match = _CODEX_CELL_GENERATION.fullmatch(cell)
-    if not match or stamp is None or call.get("started_at") is None:
+    started_at = call.get("started_at")
+    if not match or stamp is None or started_at is None:
         return
     generation = match[1] or "1"  # Codex emits bare IDs for generation 1.
-    previous = state.get("codex_cell_host")
-    if previous and call["started_at"] < previous[1]:
-        return   # an overlapping call can deliver an older yield late
-    if previous and generation != previous[0]:
-        source = "codex.exec.cell-generation-replaced"
+    current = state.get("codex_cell_host")
+    issued = call.get("cell_host")
+    if current is not None:
+        if generation == current.generation:
+            # A reset can reuse a generation number while an older call is outstanding.
+            if issued is not None and issued is not current and generation == issued.generation:
+                return None
+            return current
+        if issued is not current or started_at < current.observed_at:
+            return issued if issued is not None and generation == issued.generation else None
+
+        current.retired_at = stamp
         for key, prior in list(state["jobs"].items()):
-            if prior.get("_cell_host_generation") != previous[0] or _terminal_job(prior):
+            if prior.get("_cell_host") is not current or _terminal_job(prior):
                 continue
-            job = dict(prior, native_status="stopped", native_status_source=source, completed_at=stamp)
-            _set_current_event(job, row=row, source=source, terminal=True)
+            job = dict(prior)
+            _codex_stop_host_cell(job, stamp)
             _store_task(state, key, job)
-    state["codex_cell_host"] = (generation, stamp)
-    return generation
+    host = _CodexCellHost(generation, stamp)
+    state["codex_cell_host"] = host
+    if current is None:
+        # Requests already in flight can still identify this first host by its ID.
+        for pending in state["calls"].values():
+            if pending.get("name") == "exec":
+                pending["cell_host"] = host
+    return host
 
 
 def _codex_cell_status(output):
@@ -1384,26 +1411,30 @@ def _codex_cell_status(output):
 
 
 def _codex_cell_result(state, call, payload, row, stamp, common):
-    """Apply the cell's own status, which can supersede an inferred turn-end completion."""
+    """Apply the cell's own status, which can supersede an inferred end."""
     cell, ended = _codex_cell_status(payload.get("output"))
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
-    if call.get("name") == "exec":
+    is_exec = call.get("name") == "exec"
+    if is_exec:
         job_key = "cell:%s:%s" % (cell, call.get("call_id")) if cell else None
-        generation = (_codex_retire_host_cells(state, call, cell, row, stamp)
-                      if cell and row.get("type") == "response_item"
-                      and state.get("codex_cli_version") == "0.171.0" else None)
+        host = (_codex_observe_cell_host(state, call, cell, stamp)
+                if cell and row.get("type") == "response_item"
+                and state.get("codex_cli_version") == "0.171.0" else None)
     else:
-        cell = cell or (args.get("cell_id") if ended and isinstance(args.get("cell_id"), str) else None)
-        job_key = state["handles"].get("cell:" + cell) if cell else None
+        requested = args.get("cell_id")
+        cell = cell or (requested if ended and isinstance(requested, str) else None)
+        if isinstance(requested, str) and cell != requested:
+            return
+        job_key = (call.get("job_key") or state["handles"].get("cell:" + cell)) if cell else None
     prior = state["jobs"].get(job_key, {}) if job_key else {}
-    inferred = prior.get("native_status_source") == _CODEX_CELL_TURN_END
+    inferred = prior.get("native_status_source") in {_CODEX_CELL_TURN_END, _CODEX_CELL_HOST_END}
     if not job_key or (_terminal_job(prior) and not inferred):
         return
     job = dict(prior, **common)
     if inferred:
         job.pop("exit_code", None)
-    if call.get("name") == "exec":
-        job["_cell_host_generation"] = generation
+    if is_exec:
+        job["_cell_host"] = host
         if "poll_session" in call:
             job["_cell_poll"] = call["poll_session"]
     else:
@@ -1427,8 +1458,15 @@ def _codex_cell_result(state, call, payload, row, stamp, common):
         job["current_generation_valid"] = True
     _set_current_event(job, row=row if _row_time(row) is not None else payload,
                        source=job["native_status_source"], terminal=bool(ended))
+    if is_exec and host is not None and host.retired_at is not None:
+        _codex_stop_host_cell(job, host.retired_at)
     _store_task(state, job_key, job)
-    state["handles"]["cell:" + cell] = job_key
+    if is_exec:
+        handle = "cell:" + cell
+        current = state.get("codex_cell_host")
+        bound = state["jobs"].get(state["handles"].get(handle), {}).get("_cell_host")
+        if current is None or bound is not current or host is current:
+            state["handles"][handle] = job_key
 
 
 def _codex_cell_command(state, event, *, native_event):
@@ -1647,6 +1685,10 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
                     "handle": str(handle) if handle is not None else None,
                     "job_key": target,
                 }
+                if name == "wait" and isinstance(args, dict) and isinstance(args.get("cell_id"), str):
+                    call["job_key"] = state["handles"].get("cell:" + args["cell_id"])
+                if name == "exec" and state.get("codex_cli_version") == "0.171.0":
+                    call["cell_host"] = state.get("codex_cell_host")
                 if name == "exec" and kind == "custom_tool_call" and state.get("codex_turn_id"):
                     poll_handle = _codex_single_poll_handle(payload.get("input"))
                     session = state.get("codex_command_sessions", {}).get(poll_handle)
@@ -1808,7 +1850,7 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
     for item in list(state.get("retired_jobs", ())) + list(state["jobs"].values()):
         current = dict(item)
         current.pop("_cell_poll", None)
-        current.pop("_cell_host_generation", None)
+        current.pop("_cell_host", None)
         current["observed_at"] = collection_at
         if state.get("overflow"):
             current["observation_state"] = "partial"

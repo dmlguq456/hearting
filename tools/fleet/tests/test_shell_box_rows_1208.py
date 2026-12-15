@@ -320,6 +320,79 @@ class ShellBoxRowsTests(unittest.TestCase):
                               [("g15:60", "completed", None), ("g15:61", "completed", None),
                                ("1", "running", None)])
 
+    def test_codex_overlapping_yields_keep_their_host_when_the_host_is_replaced(self):
+        start = int(NOW) - 60
+        events = [
+            {"timestamp": iso(start), "type": "session_meta", "payload": {
+                "id": "thr-a", "cli_version": "0.171.0"}},
+            self.codex_call("exec", "a", start + 1),
+            self.codex_call("exec", "b", start + 2),
+            self.codex_output("b", start + 3, "Script running with cell ID g15:2"),
+            self.codex_output("a", start + 4, "Script running with cell ID g15:1"),
+            self.codex_call("exec", "replacement", start + 5),
+            self.codex_output("replacement", start + 6, "Script running with cell ID 1"),
+        ]
+        self.assertCountEqual(self.codex_batch_and_ticks("out-of-order", events),
+                              [("g15:1", "completed", None), ("g15:2", "completed", None),
+                               ("1", "running", None)])
+
+    def test_codex_old_yield_cannot_replace_the_new_host_and_wait_wins(self):
+        start = int(NOW) - 60
+        events = [
+            {"timestamp": iso(start), "type": "session_meta", "payload": {
+                "id": "thr-a", "cli_version": "0.171.0"}},
+            self.codex_call("exec", "late", start + 1),
+            self.codex_call("exec", "old", start + 2),
+            self.codex_output("old", start + 3, "Script running with cell ID g15:2"),
+            self.codex_call("wait", "wait-old", start + 4, {"cell_id": "g15:2"}),
+            self.codex_call("exec", "replacement", start + 5),
+            self.codex_output("replacement", start + 6, "Script running with cell ID 1"),
+            self.codex_output("late", start + 7, "Script running with cell ID g15:1"),
+        ]
+        self.assertCountEqual(self.codex_batch_and_ticks("late-old", events),
+                              [("g15:1", "completed", None), ("g15:2", "completed", None),
+                               ("1", "running", None)])
+        events.extend([
+            self.codex_output("wait-old", start + 8, "Script failed", listed=False),
+            self.codex_call("wait", "wait-late", start + 8.5, {"cell_id": "g15:1"}),
+            self.codex_call("exec", "reset", start + 9),
+            self.codex_output("reset", start + 10, "Script running with cell ID g15:1"),
+            self.codex_output("wait-late", start + 11, "Script completed", listed=False),
+        ])
+        self.assertCountEqual(self.codex_batch_and_ticks("number-reused", events),
+                              [("g15:1", "completed", None), ("g15:2", "completed", None),
+                               ("1", "completed", None), ("g15:1", "running", None)])
+        for method in ("batch", "ticks"):
+            jobs = shell_jobs.read_codex_jobs(self.root / f"number-reused-{method}.jsonl",
+                                             session_id="thr-a", now=NOW)
+            by_call = {job["native_call_id"]: job for job in jobs}
+            old = by_call["old"]
+            self.assertEqual((old["native_status"], old["native_status_source"], old["completed_at"]),
+                             ("failed", "codex.wait.cell-status-line", start + 8))
+            self.assertEqual(by_call["late"]["completed_at"], start + 11)
+            self.assertEqual(by_call["reset"]["native_status"], "running")
+
+    def test_codex_unknown_host_generation_keeps_native_cell_status(self):
+        start = int(NOW) - 60
+        for version, cell in (("0.172.0", "g15:1"), ("0.171.0", "g15:opaque")):
+            with self.subTest(version=version, cell=cell):
+                events = [
+                    {"timestamp": iso(start), "type": "session_meta", "payload": {
+                        "id": "thr-a", "cli_version": version}},
+                    self.codex_call("exec", "first", start + 1),
+                    self.codex_output("first", start + 2, f"Script running with cell ID {cell}"),
+                    self.codex_call("exec", "second", start + 3),
+                    self.codex_output("second", start + 4, "Script running with cell ID 1"),
+                ]
+                self.assertCountEqual(self.codex_batch_and_ticks(version, events),
+                                      [(cell, "running", None), ("1", "running", None)])
+                events.extend([
+                    self.codex_call("wait", "wait", start + 5, {"cell_id": cell}),
+                    self.codex_output("wait", start + 6, "Script completed", listed=False),
+                ])
+                self.assertCountEqual(self.codex_batch_and_ticks(f"{version}-wait", events),
+                                      [(cell, "completed", None), ("1", "running", None)])
+
     def test_codex_turn_ends_before_poll_exits_or_allocation_changes(self):
         start = int(NOW) - 60
         for label, event, index in (
