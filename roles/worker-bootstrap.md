@@ -52,9 +52,11 @@ that intermediate wait turn.
 For a stage-authoritative attempt, use `PASS` only when the assigned completion
 gate is met. A supplied sub-session context defines its narrower PASS. Use
 `FAIL` for observed wrong behavior: the work or review was checked and does not
-meet its gate or slice. Use `BLOCKED` when no judgment was reached: missing
-authority, input or runtime state, or assigned items left unfinished; the
-blocker line names what remains. A producing stage's handed-over check is not
+meet its gate or slice. Continue in the same attempt while you can make progress
+within the approved scope. Use `BLOCKED` only when no judgment was reached and
+missing authority, missing input, an unresolved runtime condition, or a person's
+decision prevents further progress. Name what blocks progress on the blocker line.
+A producing stage's handed-over check is not
 one of its unfinished items. `artifact: -` is allowed only for atomic read-only support
 with no durable output.
 

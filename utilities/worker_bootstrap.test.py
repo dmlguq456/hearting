@@ -757,7 +757,15 @@ class WorkerBootstrapTest(unittest.TestCase):
         self.assertIn(W.handoff_template(), contract)
         self.assertIn("runtime_wait: registered-children", contract)
         self.assertIn("assigned completion", contract)
-        self.assertIn("no judgment was reached", contract)
+        prose = " ".join(contract.split())
+        self.assertIn("Continue in the same attempt while you can make progress within the approved scope.", prose)
+        self.assertIn(
+            "Use `BLOCKED` only when no judgment was reached and missing authority, missing input, "
+            "an unresolved runtime condition, or a person's decision prevents further progress.",
+            prose,
+        )
+        self.assertIn("Name what blocks progress on the blocker line.", prose)
+        self.assertNotIn("assigned items left unfinished", prose)
         self.assertNotIn("Portable Worker Kernel", contract)
         self.assertNotIn("memory lifecycle", contract)
         self.assertNotIn("worker-terminal-contract:", W.render_worker_bootstrap(ROOT, "stage"))
