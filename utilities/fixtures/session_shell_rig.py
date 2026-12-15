@@ -101,7 +101,12 @@ def paint(draft=''):
         # `ARI_NATIVE_SUGGEST`: Claude's dim suggestion in an empty composer (not a draft).
         hint=os.environ.get('ARI_NATIVE_SUGGEST','') if not draft else ''
         box='\u276f '+draft+('\x1b[2m'+hint+'\x1b[22m' if hint else '')+'\r\n'+'\u2500'*18+'\r\n'
-    elif harness=='codex':box='\u203a '+draft+'\r\n\r\n'
+    elif harness=='codex':
+        box='\u203a '+draft+'\r\n\r\n'
+        if os.environ.get('ARI_CODEX_AGENTS'):
+            hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
+            help_row='  ← for agents · ? for shortcuts' if not draft else ''
+            box=f'\x1b[{os.get_terminal_size().lines-3};1H› {draft}{hint}\r\n\r\n  {sid}\r\n{help_row}'
     else:box='\u2503  '+draft+'\r\n\u2503  Build  synthetic-model\r\n'
     print('\x1b[2J\x1b[H'+fill()+last+'\r\n'+box,end='',flush=True)
 def run(argv,line,payload=None):
@@ -148,6 +153,7 @@ buffer='';draft='';pasting=False;prompts=0;warmed=False;history=[]
 while True:
     data=os.read(0,65536)
     if not data or data==b'\x03':break
+    if os.environ.get('ARI_CODEX_AGENTS'):note(keys=data.hex())
     buffer+=data.decode(errors='replace')
     while buffer:
         if pasting:

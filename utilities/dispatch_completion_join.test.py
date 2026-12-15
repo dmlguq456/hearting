@@ -40,6 +40,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "tools"))
 from fixture_processes import unique_attempt_id  # noqa: E402
 import dispatch_contract as D  # noqa: E402
+import dispatch_contract_delivery as DELIVERY  # noqa: E402
+import dispatch_registry_cache as REGISTRY  # noqa: E402
 import dispatch_observation_log as OBS  # noqa: E402
 import dispatch_terminal_commit as TERMINAL  # noqa: E402
 import dispatch_supervision  # noqa: E402
@@ -1204,6 +1206,126 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         self.assertEqual((state.status, state.verdict), ("done", "PASS"))
         self.assertEqual(JOIN.delivery_classification(state), "success")
         self.assertEqual(state.owned_children, 0)
+
+    def test_readonly_delivery_snapshots_match_direct_reads_across_generations(self):
+        ready_spec = importlib.util.spec_from_file_location("delivery_ready_fixture", HERE / "dispatch-attempt-ready.py")
+        ready = importlib.util.module_from_spec(ready_spec)
+        ready_spec.loader.exec_module(ready)
+        raw = self.marker_delivery_fixture().replace("\topen\t", "\tdone\t")
+        child = ("2026-08-25T00:00:01Z\topen\t/r\t/w\tchild\t"
+                 "attempt_id=att-child,parent_attempt_id=att-delivery,registered_worker=1")
+        other = "2026-08-25T00:00:02Z\tdone\t/r\t/w\tother\tattempt_id=att-other"
+        meta = D.parse_registry_metadata(raw.split("\t")[5])
+        kwargs = dict(parent_attempt_id="att-delivery",
+                      expected_row_revision=hashlib.sha256(raw.encode()).hexdigest(),
+                      expected_process_identity=D.marker_bound_process_identity(meta),
+                      process_observation=D.ProcessQuiescence("quiescent", "fixture"), advance=False)
+
+        def observe(payload, *, direct, race=None, evict=False, transition=None):
+            self.jobs.write_bytes(base if transition else payload)
+            REGISTRY.clear_cache()
+            if transition:
+                REGISTRY.registry_snapshot(self.jobs)
+                if transition == "append":
+                    with self.jobs.open("ab") as out:
+                        out.write(payload[len(base):])
+                else:
+                    replacement = self.root / "replacement.log"
+                    replacement.write_bytes(payload)
+                    os.replace(replacement, self.jobs)
+            if evict:
+                REGISTRY.registry_snapshot(self.jobs)
+                REGISTRY.clear_cache()
+            def before_lock(_jobs):
+                if race is not None:
+                    self.jobs.write_bytes(race)
+            with mock.patch.object(DELIVERY, "registry_scope_active", return_value=direct), \
+                 mock.patch.object(DELIVERY, "ensure_global_registry_writable", side_effect=before_lock):
+                try:
+                    result = DELIVERY.marker_bound_delivery_transaction(self.jobs, "att-delivery", **kwargs)
+                except D.DispatchContractError as exc:
+                    return ("error", exc.reason)
+                rows = ready.selected_rows(self.jobs, attempt_id="att-delivery")
+                # Keep the join deterministic while exercising its real ready delivery path.
+                joined = {"children": [{"attempt_id": "att-delivery", "readiness": "ready"}],
+                          "recovery_diagnostics": []}
+                with mock.patch.object(JOIN, "join_selected_attempts", return_value=joined), \
+                     mock.patch.object(JOIN, "attempt_process_quiescence",
+                                       return_value=D.ProcessQuiescence("quiescent", "fixture")):
+                    classification = ready.classify_selection(self.jobs, rows)
+                with mock.patch.object(JOIN, "attempt_process_quiescence",
+                                       return_value=D.ProcessQuiescence("quiescent", "fixture")):
+                    full_classification = ready.classify_selection(self.jobs, rows)
+                return json.dumps({"rows": rows, "classification": classification,
+                                   "full_classification": full_classification,
+                                   "delivery": vars(result)}, sort_keys=True, ensure_ascii=False)
+
+        base = (raw + "\n").encode()
+        changed = raw.replace("never-launched", "never-launchEd")
+        scenarios = {
+            "stable": (base, None, False, None),
+            "append": (base + (other + "\n").encode(), None, False, "append"),
+            "same-size-replacement": ((changed + "\n").encode(), None, False, "replace"),
+            "prelock-change-and-child": (base, (changed + "\n" + child + "\n").encode(), False, None),
+            "partial-tail": (base + b"unfinished", None, False, None),
+            "nonstandard-separator": ((raw + "\u2028" + other + "\n").encode(), None, False, None),
+            "evicted-fd": (base, None, True, None),
+            "duplicate-id": (base + (raw + "\n").encode(), None, False, None),
+        }
+        for name, (payload, race, evict, transition) in scenarios.items():
+            with self.subTest(name=name):
+                before = observe(payload, direct=True, race=race, evict=evict, transition=transition)
+                after = observe(payload, direct=False, race=race, evict=evict, transition=transition)
+                self.assertEqual(after, before)
+                if name == "duplicate-id":
+                    self.assertEqual(after, ("error", "attempt-row-not-unique"))
+                elif name == "prelock-change-and-child":
+                    decision = json.loads(after)["delivery"]
+                    self.assertEqual(decision["owned_children"], 1)
+                    self.assertFalse(decision["quiescent"])
+
+    def test_readonly_delivery_uses_cache_and_keeps_outer_scope_fresh(self):
+        raw = self.marker_delivery_fixture().replace("\topen\t", "\tdone\t")
+        self.jobs.write_text(raw + "\n")
+        metadata = D.parse_registry_metadata(raw.split("\t")[5])
+        kwargs = dict(parent_attempt_id="att-delivery",
+                      expected_row_revision=hashlib.sha256(raw.encode()).hexdigest(),
+                      expected_process_identity=D.marker_bound_process_identity(metadata),
+                      process_observation=D.ProcessQuiescence("quiescent", "fixture"), advance=False)
+        original_read = Path.read_text
+        direct = []
+        def count_read(path, *args, **options):
+            if path == self.jobs:
+                direct.append(path)
+            return original_read(path, *args, **options)
+        REGISTRY.clear_cache()
+        with mock.patch.object(REGISTRY, "_settled_read", return_value=True):
+            REGISTRY.registry_snapshot(self.jobs)
+            REGISTRY.reset_metrics()
+            with mock.patch.object(DELIVERY, "registry_scope_active", return_value=True), \
+                 mock.patch.object(Path, "read_text", count_read):
+                original = DELIVERY.marker_bound_delivery_transaction(self.jobs, "att-delivery", **kwargs)
+            self.assertEqual(len(direct), 3)
+            direct.clear()
+            with mock.patch.object(Path, "read_text", count_read):
+                one = DELIVERY.marker_bound_delivery_transaction(self.jobs, "att-delivery", **kwargs)
+                two = DELIVERY.marker_bound_delivery_transaction(self.jobs, "att-delivery", **kwargs)
+            self.assertEqual(original, one)
+            self.assertEqual(one, two)
+            self.assertEqual(direct, [])
+            metrics = REGISTRY.metrics_snapshot()
+            self.assertEqual(metrics["bytes_read"], 0)
+            self.assertEqual(metrics["delta_bytes_read"], 0)
+            self.assertGreaterEqual(metrics["cache_hits"], 6)
+            with REGISTRY.registry_read_scope():
+                REGISTRY.registry_snapshot(self.jobs)  # pin the old row
+                changed = raw.replace("never-launched", "never-launchEd")
+                self.jobs.write_text(changed + "\n")
+                with mock.patch.object(Path, "read_text", count_read):
+                    current = DELIVERY.marker_bound_delivery_transaction(self.jobs, "att-delivery", **kwargs)
+                self.assertEqual(current.row_revision, hashlib.sha256(changed.encode()).hexdigest())
+                self.assertFalse(current.quiescent)
+                self.assertEqual(len(direct), 3)
 
     def test_current_delivery_state_revision_race_is_attention_without_retry(self):
         self.marker_delivery_fixture("att-delivery-race")

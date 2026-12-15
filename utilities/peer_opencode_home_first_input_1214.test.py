@@ -452,6 +452,70 @@ class ServiceReceiptTest(_Home):
                          (MADE, MADE))
 
 
+class PluginPromptReceiveTest(_Home):
+    """The plugin's `chat.message` starts the receive for every peer text; the receive tells its rows.
+
+    No session list decides first any more (12-14 field check ③: that list outlived its 1.5 s bound
+    on the account's retained rows, so the window's first input was never received). The receive
+    reads the one row its trailer's ref names: the plugin's own pending send into the session keeps
+    its receipt at the idle observation of the persisted text; a window's first input is bound and
+    received."""
+
+    def setUp(self):
+        super().setUp()
+        _code, first = self.prompt("first look")
+        _code, second = self.prompt("second look")
+        self.first_ref, self.second_ref = REF.search(first)[1], REF.search(second)[1]
+        self.made()
+        self.session = {"harness": "opencode", "session_id": MADE}
+
+    def plugin_send(self):
+        """The plugin's own transport of the window's next row (`pending --reserve`, `--begin-write`)."""
+        reserved = pm.reserve_pending_herdr(self.second_ref, self.session, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(reserved)
+        written = pm.begin_pending_write(reserved, recipient=self.session, receipt="opencode-prompt-inflight")
+        self.assertEqual((written["state"], written["receipt"]), ("unverified", "opencode-prompt-inflight"))
+        return written["text"]
+
+    def pending(self, **flags):
+        return pm.cmd_pending(SimpleNamespace(to_harness="opencode", to_session_id=MADE, **flags))
+
+    def test_the_windows_first_input_is_bound_and_received_by_the_receive(self):
+        self.assertEqual(self.receive(self.payloads[0]["text"]), 0)
+        row = pm._read_pending(self.first_ref)
+        self.assertEqual((row["state"], row["receipt"]), ("received", "exact-peer-ref"))
+        self.assertEqual(row["bound_to"], {**self.session, "pane_id": self.pane})
+        self.assertTrue(pm._peer_notice_exists(self.first_ref, self.session))
+
+    def test_the_plugins_own_send_keeps_its_receipt_for_the_idle_observation(self):
+        self.assertEqual(self.receive(self.payloads[0]["text"]), 0)  # binds the window's rows
+        text = self.plugin_send()
+        # Its prompt callback receives the text it just wrote: the row stays the plugin's.
+        self.assertEqual(self.receive(text), 0)
+        row = pm._read_pending(self.second_ref)
+        self.assertEqual((row["state"], row["receipt"]), ("unverified", "opencode-prompt-inflight"))
+        self.assertFalse(pm._received_notice_exists(self.second_ref, self.session))
+        self.assertEqual(self.pending(queued=self.second_ref, message_id="msg_saved"), 0)
+        self.assertEqual(self.receive(text), 0)
+        self.assertEqual(pm._read_pending(self.second_ref)["state"], "queued")
+        # The idle observation of the persisted text receives it; a late callback changes nothing.
+        self.assertEqual(self.pending(received=self.second_ref, message_id="msg_saved"), 0)
+        self.assertEqual(self.receive(text), 0)
+        row = pm._read_pending(self.second_ref)
+        self.assertEqual((row["state"], row["receipt"], row["actual_message_id"]),
+                         ("received", "exact-native-history", "msg_saved"))
+        self.assertFalse(pm._peer_notice_exists(self.second_ref, self.session))
+
+    def test_the_same_text_for_another_session_or_harness_is_not_the_plugins(self):
+        self.assertEqual(self.receive(self.payloads[0]["text"]), 0)
+        row = dict(pm._read_pending(self.second_ref), state="unverified", receipt="opencode-prompt-inflight")
+        self.assertTrue(pm._opencode_transport_owns_receipt(row, self.session))
+        self.assertFalse(pm._opencode_transport_owns_receipt(row, {"harness": "opencode", "session_id": AGAIN}))
+        self.assertFalse(pm._opencode_transport_owns_receipt(row, {"harness": "claude", "session_id": MADE}))
+        # A row no transport of the plugin's holds is received by the receive, as before.
+        self.assertFalse(pm._opencode_transport_owns_receipt(pm._read_pending(self.second_ref), self.session))
+
+
 class StartNameTest(_Home):
     """(e) The name a supervisor started the window under finds that window while its native holds it."""
 

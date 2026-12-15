@@ -25,7 +25,10 @@ TOOL = HERE / 'page_delivery.py'
 CHROME_WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
 HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36'
 # Runs the remote command locally with the laptop's HOME. FAKE_SSH_MODE: down (no
-# tunnel), hang (the copy never finishes), partial (one file lost on the way).
+# tunnel), hang (the copy never finishes), partial (one file lost on the way),
+# index-fail (the list cannot be renamed into place), listing-cut (the laptop
+# folder listing never reaches its end), slow-walk (counting a folder from
+# outside Hearting takes 25 seconds).
 FAKE_SSH = r'''#!/usr/bin/env python3
 import os, sys, time
 mode = os.environ.get('FAKE_SSH_MODE')
@@ -41,6 +44,12 @@ if 'tar -xf' in command and mode == 'hang':
     sys.exit(255)
 if mode == 'partial':
     command = command.replace('tar -xf -;', 'tar -xf -; rm -f style.css;')
+if mode == 'index-fail':
+    command = command.replace('elif mv -f', 'elif false')
+if mode == 'listing-cut':
+    command = command.replace('@@end', '@@cut')
+if mode == 'slow-walk':
+    command = command.replace('du -sk', 'sleep 25; du -sk')
 os.environ['HOME'] = os.environ['FAKE_LAPTOP_HOME']
 os.execvp('sh', ['sh', '-c', command])
 '''
@@ -454,6 +463,90 @@ class ShowTests(unittest.TestCase):
         self.assertIn('State: handed over, not yet confirmed', done.stdout)
         self.assertNotIn('Laptop', done.stdout)
         self.assertEqual(status()['states'], ['pending'])
+
+    def laptop_list(self):
+        return (self.laptop_home / 'agent_delivery' / 'index.html').read_text(encoding='utf-8')
+
+    def test_each_laptop_copy_rewrites_the_one_page_list(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'ssh_port': 2222, 'dir': '~/agent_delivery'})
+        foreign = self.laptop_home / 'agent_delivery' / 'AX_delivery'
+        foreign.mkdir(parents=True)
+        (foreign / 'deck.pdf').write_bytes(b'%PDF-fixture')
+        report = self.show_json(str(self.page), '--name', 'analysis')
+        base = (self.laptop_home / 'agent_delivery').resolve()
+        self.assertEqual(report['laptop_index'], {'state': 'written', 'url': 'file://' + str(base / 'index.html')})
+        self.assertEqual(report['bundle']['states'], ['arrived'])
+        page = self.laptop_list()
+        self.assertIn('<meta name="generator" content="hearting-show-index">', page)
+        self.assertIn('href="AX_delivery/">Open folder</a>', page)        # listed, never touched
+        self.assertEqual([p.name for p in foreign.iterdir()], ['deck.pdf'])
+        bundle = report['bundle']
+        if D.index_page.is_scratch(str(self.page)):      # a /tmp source is a test hand-over: hidden, named below
+            self.assertNotIn(f'data-id="{bundle["id"]}"', page)
+            self.assertIn('test deliveries from /tmp hidden (analysis)', page)
+        else:
+            self.assertIn(f'data-id="{bundle["id"]}"', page)
+        record = next(iter(json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles'].values()))
+        self.assertEqual(record['about']['title'], None)                 # the fixture page has no <title>
+        self.assertNotIn('index', record['laptop'])
+        self.assertEqual(sorted(p.name for p in Path(bundle['laptop']['dir']).iterdir() if p.name.startswith('.')),
+                         ['.hearting-show'])                             # the list's temporary member is gone
+        done = self.run_show(str(self.page))
+        self.assertIn('List (laptop): file://' + str(base / 'index.html'), done.stdout)
+        status = self.run_show('--status')
+        self.assertNotIn('List (laptop)', status.stdout)                 # --status prints what it printed before
+
+    def test_a_list_that_cannot_be_written_never_fails_the_hand_over(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'ssh_port': 2222, 'dir': '~/agent_delivery'})
+        base = self.laptop_home / 'agent_delivery'
+        base.mkdir()
+        (base / 'index.html').write_text('<!doctype html><title>my own index</title>')
+        cases = ((None, 'an index.html not made by Hearting is there; it is left alone'),
+                 ('index-fail', 'writing on the laptop failed'),
+                 ('listing-cut', 'the laptop folder could not be read in time'))
+        for mode, reason in cases:
+            done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': mode} if mode else None)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn('Laptop: arrival confirmed', done.stdout, mode)
+            self.assertIn(f'List (laptop): not written ({reason}); the page itself was handed over', done.stdout)
+            self.assertEqual(done.stdout.count('List (laptop)'), 1)
+            if mode is None:
+                self.assertEqual((base / 'index.html').read_text(), '<!doctype html><title>my own index</title>')
+                (base / 'index.html').unlink()
+            self.assertEqual([p.name for p in base.rglob('.hearting-index-*')], [])
+        self.assertFalse((base / 'index.html').exists())
+
+    def test_a_slow_folder_walk_never_holds_the_copy(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
+        foreign = self.laptop_home / 'agent_delivery' / 'Library'
+        foreign.mkdir(parents=True)
+        (foreign / 'big.bin').write_bytes(b'x' * 100)
+        self.show_json(str(self.page), '--name', 'first')                 # the server is up before timing
+        started = time.monotonic()
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'slow-walk'})
+        elapsed = time.monotonic() - started
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('Laptop: arrival confirmed', done.stdout)
+        self.assertIn('List (laptop): file://', done.stdout)              # names were read; only the count waited
+        self.assertLess(elapsed, 20, done.stdout)
+        page = self.laptop_list()
+        row = page[page.index('Library'):]
+        self.assertIn('size not counted in time', row[:row.index('</div></div>')])
+
+    def test_two_hand_overs_at_once_leave_a_whole_list(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
+        self.show_json(str(self.page), '--name', 'first')               # the server is up before the race
+        other = self.make_bundle(self.base / 'work' / 'other')
+        runs = [subprocess.Popen([sys.executable, str(TOOL), str(folder), '--name', name], cwd=self.base, env=self.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for folder, name in ((self.page, 'first'), (other, 'second'))]
+        for run in runs:
+            out, err = run.communicate(timeout=120)
+            self.assertEqual(run.returncode, 0, err)
+            self.assertIn('Laptop: arrival confirmed', out)
+        page = self.laptop_list()
+        self.assertTrue(page.endswith('</html>\n'))
+        self.assertEqual(list((self.laptop_home / 'agent_delivery').rglob('.hearting-index-*')), [])
 
     def test_a_partial_copy_is_reported_as_incomplete(self):
         self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})

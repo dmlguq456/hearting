@@ -203,6 +203,9 @@ _project_cache = {}
 # themselves; a ``backlog`` tag on them names the topic, not a pending item.
 _FINISHED_TYPES = frozenset(("completion", "observation", "artifact-pointer", "feedback",
                              "user-correction", "decision"))
+# Rules that are kept rather than done: the ``backlog`` tag names their topic too. Unlike the
+# finished kinds, an explicit open ``[백로그]``-style headline marker still opens them.
+_KEPT_TYPES = frozenset(("lesson", "교훈", "preference", "convention", "컨벤션", "contract"))
 _FINISHED_TAGS = frozenset(("resolved", "done", "closed"))
 _OPEN_MARKER_WORDS = ("백로그", "진행", "미확인", "부분 설치", "미해결", "수리")
 _HEADLINE_MARKER = re.compile(r"^\s*\[([^\]]{1,40})\]")
@@ -236,7 +239,7 @@ def open_stage(record, routes=()):
     tags = {str(tag).strip("[]\"' ").casefold() for tag in record.get("tags") or ()}
     if rtype in _FINISHED_TYPES or tags & _FINISHED_TAGS:
         return None
-    if not (rtype in _OPEN_TYPES or "backlog" in tags
+    if not (rtype in _OPEN_TYPES or ("backlog" in tags and rtype not in _KEPT_TYPES)
             or any(word in marker for word in _OPEN_MARKER_WORDS)):
         return None
     refs = tuple(record.get("links") or ()) + tuple(record.get("artifact_refs") or ())

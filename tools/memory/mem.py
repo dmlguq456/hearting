@@ -5920,6 +5920,7 @@ _BROWSE_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Memory browse</title>
 <style>
 body{font:14px system-ui,sans-serif;margin:1em;color:#222}
@@ -5933,10 +5934,60 @@ tr.selected{background:#dde}
 .detail{border:1px solid #888;padding:.5em;margin-top:.5em;white-space:pre-wrap;word-break:break-word}
 .detail dt{font-weight:bold}
 .detail dd{margin:0 0 .25em 0}
+#cooc-view{max-width:1180px;margin:0 auto;line-height:1.55;color:#1e293b;overflow-wrap:anywhere}
+#cooc-view *{box-sizing:border-box}
+#cooc-view h2{font-size:16px;margin:0 0 10px}
+#cooc-view button{font:inherit;color:inherit;cursor:pointer}
+#cooc-view .gnote{font-size:13px;word-break:keep-all}
+#cooc-note{margin-bottom:14px}
+#cooc-view h1{font-size:clamp(20px,3vw,25px);line-height:1.3}
+#cooc-back,#open-cooc{background:white;border:1px solid #94a3b8;border-radius:6px;padding:6px 10px;color:#075985;cursor:pointer}
+#cooc-view p.gnote{margin:10px 0 0}
+#cooc-view :focus-visible{outline:2px solid #0284c7;outline-offset:1px}
+#cooc-coverage{padding:10px 14px;color:#075985;background:#f0f9ff;border-radius:8px;font-weight:bold;margin:12px 0}
+.cooc-grid[hidden]{display:none}
+.cooc-grid{display:grid;grid-template-columns:300px minmax(0,1fr);gap:16px;align-items:start}
+.cooc-side,.cooc-detail{min-width:0;border:1px solid #d5dde5;border-radius:10px;padding:16px}
+.topic-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 8px;width:100%;text-align:left;background:#f8fafc;border:1px solid #ccd6e0;border-radius:8px;padding:9px 12px;margin:0 0 8px}
+.topic-row:hover,.topic-row.on{border-color:#0369a1;background:#e0f2fe}
+.topic-row .name{font-weight:bold}
+.topic-row .count,.ent-row .times{white-space:nowrap;font-variant-numeric:tabular-nums;color:#475569}
+.cbar{display:block;grid-column:1/-1;height:6px;background:#e2e8f0;border-radius:4px;overflow:hidden}
+.cbar>i{display:block;height:100%;background:#0369a1}
+.cbar.amber{grid-column:auto}
+.cbar.amber>i{background:#b45309}
+.ent-row{display:grid;grid-template-columns:minmax(0,25%) 1fr auto;align-items:center;gap:10px;margin:10px 0}
+.rec-line{display:block;width:100%;padding:8px 0;text-align:left;border:0;border-top:1px solid #e2e8f0;background:none}
+.rec-line:hover{background:#f0f9ff}
+.rec-line small{display:block;color:#52657a}
+@media(max-width:800px){
+  .cooc-grid{grid-template-columns:minmax(0,1fr);gap:12px}
+  .cooc-side,.cooc-detail{padding:12px}
+  #cooc-topics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;max-height:32vh;overflow:auto}
+  .topic-row{grid-template-columns:minmax(0,1fr);padding:8px;margin:0;gap:2px}
+  .ent-row{grid-template-columns:minmax(0,36%) 1fr auto;gap:8px}
+}
 code{background:#eee;padding:.1em .3em}
+.graph-sec{margin-top:1em;border-top:1px solid #ccc;padding-top:.5em}
+.graph-sec svg{display:block;width:100%;height:auto;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px}
+.gnode{cursor:pointer}
+.gnode text{text-anchor:middle;pointer-events:none;fill:#1e293b}
+.gnode .kind{font-size:25px;fill:#64748b}
+.gnode .head{font-size:25px}
+.gnode rect{fill:#fff;stroke:#94a3b8}
+.gnode.center rect{fill:#e0f2fe;stroke:#0369a1}
+.gnode:hover rect{stroke:#1e293b}
+.gedge-link{stroke:#0369a1;stroke-width:2}
+.gedge-canon{stroke:#b45309;stroke-width:2.2}
+.gedge-weak{stroke:#64748b;stroke-width:1.6;stroke-dasharray:5 5}
+#gtip{position:fixed;pointer-events:none;background:#fff;border:1px solid #94a3b8;border-radius:8px;padding:8px 10px;font-size:12px;max-width:340px;display:none;z-index:10;line-height:1.5;color:#1e293b;box-shadow:0 2px 8px rgba(0,0,0,.15)}
+.gcontrols{display:flex;gap:1em;align-items:center;flex-wrap:wrap;margin:.4em 0}
+.gcontrols button.on{background:#0369a1;color:#fff;border-color:#0369a1}
+.gnote{font-size:12px;color:#475569;margin-top:.3em}
 </style>
 </head>
 <body>
+<div id="list-view">
 <h1>Memory browse</h1>
 <div class="controls">
 <input id="q" type="search" placeholder="search headline or id">
@@ -5958,6 +6009,7 @@ code{background:#eee;padding:.1em .3em}
 </select>
 <label><input id="show-superseded" type="checkbox"> include superseded</label>
 <label><input id="show-graveyard" type="checkbox"> include graveyard</label>
+<button id="open-cooc" type="button">주제별로 함께 나온 개체 보기</button>
 </div>
 <div id="count"></div>
 <table><thead><tr>
@@ -5965,6 +6017,22 @@ code{background:#eee;padding:.1em .3em}
 <th>delivery</th><th>cwd_origin</th><th>created</th><th>updated</th><th>strength</th><th>last_accessed</th>
 </tr></thead><tbody id="rows"></tbody></table>
 <div id="detail" class="detail" hidden></div>
+</div>
+<div id="cooc-view" lang="ko" hidden>
+<h1>주제별로 함께 나온 개체 보기</h1>
+<div class="gcontrols">
+<button id="cooc-back" type="button">\u2190 \uBAA9\uB85D\uC73C\uB85C</button>
+<span id="cooc-scope" class="gnote"></span>
+</div>
+<div id="cooc-coverage" class="gnote"></div>
+<div id="cooc-note" class="gnote"></div>
+<div class="cooc-grid">
+<div class="cooc-side"><h2>주제별 기록 수</h2><div id="cooc-topics"></div>
+<p class="gnote">상위 30개 주제를 전체 기록 대비 비율로 표시합니다. 주제가 여러 개인 기록은 각 주제에 포함됩니다.</p></div>
+<div id="cooc-detail" class="cooc-detail"></div>
+</div>
+</div>
+<div id="gtip"></div>
 <script type="application/json" id="data">__ROWS_JSON__</script>
 <script>
 "use strict";
@@ -5995,6 +6063,14 @@ function show(row){
   btn.addEventListener("click", () => { navigator.clipboard?.writeText(cmd); });
   p.append("Read the body with: ", code, " ", btn);
   d.appendChild(p);
+  const back=document.createElement("button"); back.textContent="\u2190 \uBAA9\uB85D\uC73C\uB85C";
+  back.addEventListener("click", () => {
+    d.hidden=true;
+    document.querySelectorAll("tr.selected").forEach(x => x.classList.remove("selected"));
+    $("rows").scrollIntoView();
+  });
+  d.appendChild(back);
+  showGraph(row, d);
   document.querySelectorAll("tr.selected").forEach(t => t.classList.remove("selected"));
 }
 function render(){
@@ -6026,6 +6102,322 @@ function render(){
 }
 for (const id of ["q","f-tier","f-scope","f-type","f-status","f-delivery","f-cwd","sort","show-superseded","show-graveyard"])
   $(id).addEventListener("input", render);
+/* graph-block-start */
+function buildGraphAdj(rows, edges) {
+  const adj = new Map(rows.map(r => [r.id, new Map()]));
+  for (const e of edges || []) {
+    if (!adj.has(e.a) || !adj.has(e.b) || e.a === e.b) continue;
+    for (const [x, y] of [[e.a, e.b], [e.b, e.a]]) {
+      if (!adj.get(x).has(y)) adj.get(x).set(y, new Set());
+      adj.get(x).get(y).add(e.t);
+    }
+  }
+  return adj;
+}
+// Prefer the live row. Otherwise the last entry in the append-only history wins.
+const GN = new Map();
+for (const r of DATA.rows) {
+  if (GN.get(r.id)?.source !== "db") GN.set(r.id, r);
+}
+const GADJ = buildGraphAdj(DATA.rows, (DATA.graph && DATA.graph.edges) || []);
+let gShowWeak = false;
+let gMaxDepth = 2;
+const GCX = 930, GCY = 930, GR1 = 460, GR2 = 650, GRW = 840;
+function gWeakShared(a, b, nodeMap) {
+  const A = nodeMap.get(a), B = nodeMap.get(b);
+  if (!A || !B) return false;
+  if ((A.topics || []).some(x => (B.topics || []).includes(x))) return true;
+  return (A.entities || []).some(x => (B.entities || []).includes(x));
+}
+function graphReachable(centerId, adj) {
+  const seen = new Set([centerId]);
+  let frontier = [centerId];
+  for (let d = 0; d < gMaxDepth; d++) {
+    const next = [];
+    for (const id of frontier) {
+      for (const nb of (adj.get(id) || new Map()).keys()) {
+        if (!seen.has(nb)) { seen.add(nb); next.push(nb); }
+      }
+    }
+    frontier = next;
+  }
+  return seen.size - 1;
+}
+function graphLayout(centerId, nodeMap, adj) {
+  const maxNodes = 30;
+  const deg = id => (adj.get(id) ? adj.get(id).size : 0);
+  const fit = r => Math.floor(Math.PI / Math.asin(Math.min(1, 178 / (2 * r))));
+  const pos = new Map([[centerId, {x: GCX, y: GCY, ring: 0}]]);
+  const place = (ids, r, ring) => {
+    const taken = ids.slice(0, Math.min(maxNodes - pos.size, fit(r)));
+    taken.forEach((id, i) => {
+      const a = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(taken.length, 1);
+      pos.set(id, {x: GCX + r * Math.cos(a), y: GCY + r * Math.sin(a), ring});
+    });
+  };
+  const ring1 = [...(adj.get(centerId) || new Map()).keys()].sort((a, b) => deg(b) - deg(a));
+  place(ring1, GR1, 1);
+  if (gMaxDepth >= 2 && pos.size < maxNodes) {
+    const cand = [];
+    for (const parent of [...pos.keys()]) {
+      if (parent === centerId) continue;
+      const sibs = [...(adj.get(parent) || new Map()).keys()]
+        .filter(id => !pos.has(id) && id !== centerId)
+        .sort((a, b) => deg(b) - deg(a));
+      for (const id of sibs) if (!cand.includes(id)) cand.push(id);
+    }
+    place(cand, GR2, 2);
+  }
+  if (gShowWeak && pos.size < maxNodes) {
+    const weakIds = [...nodeMap.keys()].filter(id => id !== centerId && !pos.has(id) && gWeakShared(centerId, id, nodeMap));
+    place(weakIds, GRW, 3);
+  }
+  return pos;
+}
+function edgePoint(from, to, hw, hh) {
+  const dx = to.x - from.x, dy = to.y - from.y;
+  const t = Math.min(dx ? hw / Math.abs(dx) : Infinity, dy ? hh / Math.abs(dy) : Infinity);
+  return {x: to.x - dx * t, y: to.y - dy * t};
+}
+/* graph-block-end */
+const GNS = "http://www.w3.org/2000/svg";
+function gel(tag, attrs) {
+  const e = document.createElementNS(GNS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  return e;
+}
+function renderGraph(centerId, svg, noteEl) {
+  const row = GN.get(centerId);
+  while (svg.childNodes.length) svg.removeChild(svg.firstChild);
+  const defs = gel("defs", {});
+  const marker = gel("marker", {id: "g-arrow-canon", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse"});
+  marker.appendChild(gel("path", {d: "M0,0 L10,5 L0,10 z", fill: "#b45309"}));
+  defs.appendChild(marker);
+  svg.appendChild(defs);
+  const pos = graphLayout(centerId, GN, GADJ);
+  const shown = new Set(pos.keys());
+  const lines = gel("g", {});
+  const drawn = new Set();
+  for (const e of (DATA.graph && DATA.graph.edges) || []) {
+    if (!shown.has(e.a) || !shown.has(e.b)) continue;
+    const key = e.t === "canon" ? e.a + ">" + e.b + e.t : [e.a, e.b].sort().join("|") + e.t;
+    if (drawn.has(key)) continue;
+    drawn.add(key);
+    const A = pos.get(e.a), B = pos.get(e.b);
+    const wa = e.a === centerId ? 240 : 170, ha = 64, wb = e.b === centerId ? 240 : 170, hb = 64;
+    const S = edgePoint(B, A, wa / 2, ha / 2), E = edgePoint(A, B, wb / 2, hb / 2);
+    const ln = gel("line", {x1: S.x, y1: S.y, x2: E.x, y2: E.y, class: e.t === "canon" ? "gedge-canon" : "gedge-link"});
+    if (e.t === "canon") ln.setAttribute("marker-end", "url(#g-arrow-canon)");
+    lines.appendChild(ln);
+  }
+  if (gShowWeak) {
+    const ids = [...shown];
+    for (let i = 0; i < ids.length; i++) {
+      for (let j = i + 1; j < ids.length; j++) {
+        const a = ids[i], b = ids[j];
+        if (!(pos.get(a).ring <= 1 || pos.get(b).ring <= 1)) continue;
+        if (GADJ.get(a) && GADJ.get(a).has(b)) continue;
+        if (!gWeakShared(a, b, GN)) continue;
+        const A = pos.get(a), B = pos.get(b);
+        const wa = a === centerId ? 240 : 170, wb = b === centerId ? 240 : 170;
+        const S = edgePoint(B, A, wa / 2, 32), E = edgePoint(A, B, wb / 2, 32);
+        lines.appendChild(gel("line", {x1: S.x, y1: S.y, x2: E.x, y2: E.y, class: "gedge-weak"}));
+      }
+    }
+  }
+  svg.appendChild(lines);
+  const tip = $("gtip");
+  for (const [id, p] of pos) {
+    const n = GN.get(id);
+    const g = gel("g", {class: "gnode" + (id === centerId ? " center" : ""), "data-id": id});
+    const title = gel("title", {});
+    title.textContent = (n.headline || "") + "\\n" + n.type + " · " + n.tier + " · " + (n.status || "") + "\\n" + id;
+    g.appendChild(title);
+    const w = id === centerId ? 240 : 170, h = id === centerId ? 64 : 64;
+    g.appendChild(gel("rect", {x: p.x - w / 2, y: p.y - h / 2, width: w, height: h, rx: 10}));
+    const t1 = gel("text", {x: p.x, y: p.y - 9, class: "kind"});
+    t1.textContent = n.type + " · " + n.tier + (n.status && n.status !== "active" ? " · " + n.status : "");
+    g.appendChild(t1);
+    const t2 = gel("text", {x: p.x, y: p.y + 21, class: "head"});
+    const head40 = (n.headline || "").slice(0, 40);
+    t2.textContent = head40 + ((n.headline || "").length > 40 ? "\u2026" : "");
+    g.appendChild(t2);
+    g.addEventListener("click", () => { if (id !== centerId) show(n); });
+    g.addEventListener("mousemove", ev => {
+      tip.style.display = "block";
+      tip.style.left = (ev.clientX + 14) + "px";
+      tip.style.top = (ev.clientY + 14) + "px";
+      tip.textContent = (n.headline || "") + "  [" + n.type + " · " + n.tier + " · " + (n.status || "") + "]";
+    });
+    g.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+    svg.appendChild(g);
+    if (t1.getComputedTextLength() > w - 18) { t1.setAttribute("textLength", w - 18); t1.setAttribute("lengthAdjust", "spacingAndGlyphs"); }
+    if (t2.getComputedTextLength() > w - 18) {
+      let label = head40;
+      while (label.length > 1) { label = label.slice(0, -1); t2.textContent = label + "\u2026"; if (t2.getComputedTextLength() <= w - 18) break; }
+      if (t2.getComputedTextLength() > w - 18) t2.textContent = "\u2026";
+    }
+  }
+  const reachable = graphReachable(centerId, GADJ);
+  const shownStrong = [...pos.values()].filter(p => p.ring <= 2).length - 1;
+  const notes = [];
+  if (reachable === 0 && pos.size === 1) notes.push("연결 없음 — 이 기록과 이어진 간선이 없습니다.");
+  if (reachable > shownStrong) notes.push("강한 연결이 많아 " + reachable + "개 중 " + shownStrong + "개만 표시합니다.");
+  let dangling = 0;
+  for (const ref of [row.canonical_id, row.superseded_by]) {
+    if (ref && ref !== centerId && !GN.has(ref)) dangling++;
+  }
+  if (dangling) notes.push("닿지 않는 참조 " + dangling + "건 — 정본·대체 대상이 목록에 없습니다.");
+  noteEl.textContent = notes.join(" ");
+}
+function showGraph(row, detail) {
+  const sec = document.createElement("div");
+  sec.className = "graph-sec";
+  const head = document.createElement("div");
+  head.textContent = "연결 따라가기";
+  head.style.fontWeight = "bold";
+  sec.appendChild(head);
+  const controls = document.createElement("div");
+  controls.className = "gcontrols";
+  const weakLabel = document.createElement("label");
+  const weakBox = document.createElement("input");
+  weakBox.type = "checkbox";
+  weakBox.checked = gShowWeak;
+  weakLabel.append(weakBox, " 약한 간선 보이기");
+  controls.appendChild(weakLabel);
+  const depthLabel = document.createElement("span");
+  depthLabel.textContent = "따라갈 단계: ";
+  const mkBtn = (label, depth) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.classList.toggle("on", gMaxDepth === depth);
+    b.addEventListener("click", () => { gMaxDepth = depth; controls.querySelectorAll("button").forEach(x => x.classList.remove("on")); b.classList.add("on"); renderGraph(row.id, svg, note); });
+    return b;
+  };
+  depthLabel.append(mkBtn("1단계", 1), " ", mkBtn("2단계", 2));
+  controls.appendChild(depthLabel);
+  sec.appendChild(controls);
+  const svg = gel("svg", {viewBox: "0 0 1860 1860", role: "img"});
+  sec.appendChild(svg);
+  const note = document.createElement("div");
+  note.className = "gnote";
+  sec.appendChild(note);
+  const legend = document.createElement("div");
+  legend.className = "gnote";
+  legend.textContent = "링크(실선) · 대체·합침 — 정본으로 가는 간선, 화살표는 대체된 옛 기록을 가리킵니다(실선) · 같은 topic·entity(약한 간선, 점선)";
+  sec.appendChild(legend);
+  detail.appendChild(sec);
+  weakBox.addEventListener("change", ev => { gShowWeak = ev.target.checked; renderGraph(row.id, svg, note); });
+  renderGraph(row.id, svg, note);
+}
+
+const COOC = DATA.cooc;
+let coocTopic = null;
+function renderCoocDetail(topic) {
+  coocTopic = topic;
+  document.querySelectorAll(".topic-row").forEach(b => {
+    b.classList.toggle("on", b.dataset.topic === topic);
+    b.setAttribute("aria-pressed", String(b.dataset.topic === topic));
+  });
+  const d = $("cooc-detail"); d.replaceChildren();
+  const info = (COOC.byTopic || {})[topic];
+  const h = document.createElement("h2");
+  h.textContent = topic + " · 함께 나온 개체";
+  d.appendChild(h);
+  if (!info) {
+    const p = document.createElement("p");
+    p.textContent = "이 주제의 집계가 없습니다.";
+    d.appendChild(p);
+    return;
+  }
+  const ents = info.entities || [];
+  if (!ents.length) {
+    const p = document.createElement("p");
+    p.textContent = "이 주제의 기록에는 개체가 없습니다.";
+    d.appendChild(p);
+  }
+  const scope = document.createElement("div");
+  scope.className = "gnote";
+  scope.textContent = "이 주제의 기록 " + info.total + "건 중 각 개체가 등장한 기록 수입니다.";
+  d.appendChild(scope);
+  for (const [name, n] of ents) {
+    const row = document.createElement("div"); row.className = "ent-row";
+    const nm = document.createElement("span"); nm.className = "ename"; nm.textContent = name;
+    const bar = document.createElement("span"); bar.className = "cbar amber";
+    const fill = document.createElement("i");
+    fill.style.width = (100 * n / info.total) + "%";
+    bar.appendChild(fill);
+    const times = document.createElement("span"); times.className = "times"; times.textContent = n + "건";
+    row.append(nm, bar, times);
+    d.appendChild(row);
+  }
+  const rh = document.createElement("h2");
+  rh.style.marginTop = "16px";
+  rh.textContent = "원기록 " + info.total + "건" +
+    (info.records.length < info.total ? " (앞 " + info.records.length + "건만 표시)" : "");
+  d.appendChild(rh);
+  for (const rid of info.records) {
+    const r = GN.get(rid);
+    if (!r) continue;
+    const line = document.createElement("button");
+    line.type = "button";
+    line.className = "rec-line";
+    line.title = rid;
+    const code = document.createElement("code");
+    code.textContent = r.type + " · " + r.tier;
+    const extra = document.createElement("small");
+    const names = Array.isArray(r.entities) ? [...new Set(r.entities)] : [];
+    extra.textContent = names.join(" · ") || "개체 없음";
+    line.append(code, " ", r.headline || rid, extra);
+    line.addEventListener("click", () => {
+      closeCooc();
+      show(r);
+      $("detail").scrollIntoView();
+    });
+    d.appendChild(line);
+  }
+}
+function renderCooc() {
+  if (!COOC) {
+    $("cooc-scope").textContent = "주제 정보를 확인할 수 없습니다. 목록은 계속 볼 수 있습니다.";
+    $("cooc-coverage").hidden = true;
+    document.querySelector(".cooc-grid").hidden = true;
+    return;
+  }
+  const pct = n => COOC.total ? Math.round(100 * n / COOC.total) : 0;
+  $("cooc-scope").textContent = "현재 프로젝트와 전역에서 표시 가능한 활성 기록 " + COOC.total +
+    "건을 집계합니다." + (COOC.indexed ? "" : " 주제 색인이 없어 기록에 저장된 주제를 사용했습니다.");
+  $("cooc-note").textContent = "만료일이 지났거나 지시문 삽입이 의심돼 자동 회상에서 제외된 활성 기록도 포함됩니다.";
+  $("cooc-coverage").textContent = "주제를 가진 기록 " + COOC.withTopic + "/" + COOC.total + " (" + pct(COOC.withTopic) + "%) · 개체를 가진 기록 " + COOC.withEntity + "/" + COOC.total + " (" + pct(COOC.withEntity) + "%)";
+  const list = $("cooc-topics"); list.replaceChildren();
+  const counts = COOC.topics || [];
+  if (!counts.length) {
+    list.textContent = "주제 정보가 없습니다.";
+    $("cooc-detail").replaceChildren();
+    return;
+  }
+  for (const tp of counts) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "topic-row"; b.dataset.topic = tp.name;
+    const nm = document.createElement("span"); nm.className = "name"; nm.textContent = tp.name;
+    const ct = document.createElement("span"); ct.className = "count";
+    ct.textContent = tp.count + "건 · " + pct(tp.count) + "%";
+    const bar = document.createElement("span"); bar.className = "cbar";
+    const fill = document.createElement("i");
+    fill.style.width = (100 * tp.count / COOC.total) + "%";
+    bar.appendChild(fill);
+    b.append(nm, ct, bar);
+    b.addEventListener("click", () => renderCoocDetail(tp.name));
+    list.appendChild(b);
+  }
+  renderCoocDetail(coocTopic && COOC.byTopic[coocTopic] ? coocTopic : counts[0].name);
+}
+function openCooc() { $("list-view").hidden = true; $("cooc-view").hidden = false; renderCooc(); $("cooc-back").focus(); }
+function closeCooc() { $("cooc-view").hidden = true; $("list-view").hidden = false; $("open-cooc").focus(); }
+$("open-cooc").addEventListener("click", openCooc);
+$("cooc-back").addEventListener("click", closeCooc);
+
 render();
 </script>
 </body>
@@ -6043,12 +6435,119 @@ def _browse_meta(text):
     return value
 
 
+def _browse_graph(all_rows):
+    """Strong record-to-record edges for the browse page's connection view.
+
+    Canonical/superseded references become one ``canon`` edge from the
+    successor (canonical_id / superseded_by target) to the record that points
+    at it; ``links`` entries naming another embedded record become ``link``
+    edges. References to records that are not embedded are counted as
+    missing (canonical/superseded only — loose link strings such as
+    ``commit:...`` are not record references). Bodies never enter the payload.
+    """
+    ids = {row.get("id") for row in all_rows if row.get("id")}
+    edges, seen = [], set()
+    missing = {"canonical": 0, "superseded_by": 0}
+
+    def add(a, b, kind):
+        key = (a, b, kind)
+        if a in ids and b in ids and a != b and key not in seen:
+            seen.add(key)
+            edges.append({"a": a, "b": b, "t": kind})
+
+    for row in all_rows:
+        own = row.get("id")
+        if not own:
+            continue
+        canon = row.get("canonical_id")
+        if canon and canon != own:
+            if canon in ids:
+                add(canon, own, "canon")
+            else:
+                missing["canonical"] += 1
+        sup = row.get("superseded_by")
+        if sup and sup != own and sup != canon:
+            if sup in ids:
+                add(sup, own, "canon")
+            else:
+                missing["superseded_by"] += 1
+        if row.get("_action") == "merge" and row.get("_canonical"):
+            target = row["_canonical"]
+            if target in ids:
+                add(target, own, "canon")
+            elif target != own:
+                missing["canonical"] += 1
+        for entry in row.get("links") or []:
+            if isinstance(entry, str):
+                add(own, entry, "link")
+    return {"edges": edges, "missing": missing}
+
+
+def _browse_cooc(con, db_rows):
+    """Topic/entity co-occurrence aggregates over the `mem topics` population.
+
+    Population mirrors `topics()`: active records in the current project or
+    global scope that pass the settled-preference fence. (Expiry and the
+    injection flag are not filtered here, matching `topics()`; `recall
+    --topic` differs on both.) Topics come from the normalized
+    `record_topics` table when present, else the records' topics JSON.
+    Same-record duplicates count once; bodies never enter the payload.
+    """
+    settled = settled_preference_sql(con, "r.id")
+    eligible = {rid for rid, in con.execute(
+        "SELECT r.id FROM records r WHERE r.status='active' "
+        f"AND (r.scope='global' OR r.cwd_origin=?) AND {settled}",
+        (project_key(Path.cwd()),))}
+    by_id = {r["id"]: r for r in db_rows if r.get("id") in eligible}
+    indexed = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='record_topics'"
+    ).fetchone() is not None
+    topics_of = {}
+    if indexed:
+        for rid, topic in con.execute("SELECT record_id, topic FROM record_topics"):
+            if rid in by_id:
+                topics_of.setdefault(rid, set()).add(topic)
+    else:
+        # Match _sync_capsule_row without creating an index in an older store.
+        for rid, record in by_id.items():
+            topics_of[rid] = {t.casefold() for t in _normalize_capsule_list(record.get("topics"))}
+    counts, per_topic_entities, per_topic_records = {}, {}, {}
+    with_topic = with_entity = 0
+    for rid, record in by_id.items():
+        topics = topics_of.get(rid, ())
+        entities = _normalize_capsule_list(record.get("entities"))
+        if topics:
+            with_topic += 1
+        if entities:
+            with_entity += 1
+        for topic in topics:
+            counts[topic] = counts.get(topic, 0) + 1
+            bag = per_topic_entities.setdefault(topic, {})
+            for ent in entities:
+                bag[ent] = bag.get(ent, 0) + 1
+            per_topic_records.setdefault(topic, []).append(rid)
+    top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:30]
+    by_topic = {}
+    for name, _count in top:
+        recs = sorted(per_topic_records.get(name, []),
+                      key=lambda rid: str(by_id[rid].get("updated") or ""), reverse=True)
+        by_topic[name] = {
+            "entities": [[e, n] for e, n in sorted(
+                per_topic_entities.get(name, {}).items(), key=lambda kv: (-kv[1], kv[0]))],
+            "records": recs[:100],
+            "total": len(recs),
+        }
+    return {"indexed": indexed, "total": len(by_id), "withTopic": with_topic, "withEntity": with_entity,
+            "topics": [{"name": n, "count": c} for n, c in top], "byTopic": by_topic}
+
+
 def browse(out=None):
     """Write an offline HTML page to browse every record's metadata (read-only).
 
     The database is opened `mode=ro` and no access date is touched; bodies are
     never embedded — a row's detail carries its metadata plus the copyable
-    `mem show <id> --no-touch` command. Superseded and graveyard rows ride
+    `mem show <id> --no-touch` command and a connection graph over the
+    strong canonical/link edges. Superseded and graveyard rows ride
     along hidden behind their toggles. The output defaults to the user state
     folder (outside any repository) and is written 0600."""
     if not DB.exists():
@@ -6061,12 +6560,18 @@ def browse(out=None):
     try:
         con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
         try:
+            con.execute("BEGIN")  # Use one read snapshot for records, visibility and topic membership.
             columns = {row[1] for row in con.execute("PRAGMA table_info(records)")}
             fields = [c for c in _BROWSE_META_COLUMNS if c in columns]
             select = ", ".join(fields)
             rows = [{**{c: (None if c not in fields else row[fields.index(c)]) for c in _BROWSE_META_COLUMNS},
                      "source": "db"}
                     for row in con.execute(f"SELECT {select} FROM records")]
+            try:
+                cooc = _browse_cooc(con, rows)
+            except sqlite3.Error:
+                # Keep the list available without guessing membership or showing a false zero.
+                cooc = None
         finally:
             con.close()
     except (OSError, sqlite3.Error) as exc:
@@ -6089,10 +6594,12 @@ def browse(out=None):
                     continue
                 grave_rows.append({**{c: entry.get(c) for c in _BROWSE_META_COLUMNS
                                      if c != "body"},
-                                   "source": "graveyard", "deleted_at": entry.get("_deleted_at")})
+                                   "source": "graveyard", "deleted_at": entry.get("_deleted_at"),
+                                   "_action": entry.get("_action"),
+                                   "_canonical": entry.get("_canonical")})
         except OSError:
             grave_rows = []
-    payload = json.dumps({"rows": [*rows, *grave_rows]},
+    payload = json.dumps({"rows": [*rows, *grave_rows], "graph": _browse_graph([*rows, *grave_rows]), "cooc": cooc},
                          ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     page = _BROWSE_PAGE.replace("__ROWS_JSON__", payload)
     out.parent.mkdir(parents=True, exist_ok=True)

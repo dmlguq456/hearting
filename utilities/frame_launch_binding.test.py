@@ -468,6 +468,37 @@ raise SystemExit(launch())
                 with mock.patch.object(B, "_persistent_identity", return_value=identity):
                     self.launch(self.source, 65)
 
+    def governor_entry(self, recorded, live):
+        """The governor's own entry (`process_entry` reading `--route-file`), no child."""
+        source = {key: {**evidence, "persistent": recorded} for key, evidence in self.source.items()}
+        self.route_file.write_text(json.dumps({
+            "route_id": "fixture", "cwd": str(self.worktree), "artifact_root": str(self.root),
+            "source_commit": self.commit, "source_repository": source}))
+
+        @B.process_entry
+        def reserve(argv):
+            return 0
+
+        output = StringIO()
+        with mock.patch.object(B, "_persistent_identity", return_value=live), redirect_stdout(output):
+            return reserve(["--route-file", str(self.route_file)]), output.getvalue()
+
+    def test_nfs_bind_mount_subpath_is_the_same_object_both_ways(self):
+        # A Codex workspace-write sandbox bind-mounts the worktree and `.git`, so
+        # mountinfo shows the export plus a subpath for the very same handle.
+        export = {"filesystem": ["nfs", "srv:/vol"], "handle_type": 1, "handle": "ab"}
+        sandboxed = {**export, "filesystem": ["nfs", "srv:/vol/sub/worktree"]}
+        for recorded, live in ((export, sandboxed), (sandboxed, export)):
+            with self.subTest(recorded=recorded["filesystem"], live=live["filesystem"]):
+                rc, output = self.governor_entry(recorded, live)
+                self.assertEqual(rc, 0, output)
+        for changed in ({"filesystem": ["nfs", "other:/vol"]}, {"handle": "ac"},
+                        {"handle_type": 2}, {"filesystem": ["nfs4", "srv:/vol"]}):
+            with self.subTest(changed=changed):
+                rc, output = self.governor_entry(export, {**sandboxed, **changed})
+                self.assertEqual(rc, 65, output)
+                self.assertIn("reason=repository-preparation-manual:", output)
+
 
 if __name__=='__main__':
     names=[n for n in LaunchBinding.__dict__ if n.startswith('test_')]

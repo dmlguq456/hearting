@@ -1867,9 +1867,13 @@ function render() {
     const selectedChanged=!!observed?.model&&(observed.model!==displayValues.model||(observed.effort||'')!==(displayValues.effort||''));
     const footerMask=fleetView?{rows:new Set(),cells:new Map()}:nativeDisplay.footerConcealment(harness,nativeLines,sid,nativeFooter,paintedCommon,(panelModel.status||[]).map(row=>row.map(p=>p.text).join('')));
     const concealed=footerMask.rows;
+    if(!fleetView&&harness==='codex'){
+      const left=nativeDisplay.codexComposer(terminal);
+      if(left?.mask)footerMask.cells.set(left.y,left.mask);
+    }
     let notice=-1,ownLine=-1;
     // Codex's footer row and OpenCode's bottom bar (rule 60): the row itself becomes the shell's line.
-    if(!fleetView&&activated&&!relay&&harness!=='claude'){const own=nativeDisplay.footerRows(harness,nativeLines);for(const y of own)concealed.add(y);ownLine=own.at(-1)??-1;}
+    if(!fleetView&&activated&&!relay&&harness!=='claude'){const own=nativeDisplay.footerRows(harness,nativeLines,sid);for(const y of own)concealed.add(y);ownLine=own.at(-1)??-1;}
     if(harness==='claude'){
       // The first concealed row (the top of the status area) carries the notice;
       // any further concealed row stays blank.
@@ -2561,6 +2565,8 @@ function displayReporter(req){
 mouseInput=require('./panel-mouse.cjs')({
   suppressed:()=>relay||!!fleetView,
   pasting:()=>paste||block.pasting||settingsPaste,
+  frameLeft:()=>harness==='codex'&&!settings&&!table&&!block.focused&&!currentDelivery
+    &&!keyTail&&nativeDisplay.codexComposer(terminal)?.empty,
   bytes:inputBytes,
   mouse:(code,x,y,release,raw)=>{
     if(popupMouse(code,x,y,release))return;
@@ -2734,6 +2740,18 @@ function inputBytes(data) {
       // native PTY, so a display-host failure cannot lose another held draft.
       view.child.write('\x1b\x1bq');
       const rest=data.subarray(exit+1);if(rest.length){observeInput(rest);child.write(rest);}return;
+    }
+    // An empty frame can predate typed bytes, or a deletion can still be
+    // awaiting paint. Codex handles Left repeat as a cursor move but only
+    // a press opens Agents (chat_composer/agents_navigation.rs). Account
+    // for the physical cursor key, not a synthetic edit.
+    if(data[0]===27&&!paste&&!keyTail&&/^\x1b(?:\[(?:1(?:;1)?)?D|OD)$/.test(data.toString('latin1'))
+        &&harness==='codex'&&!block.focused){
+      const composer=nativeDisplay.codexComposer(terminal);
+      if(composer?.empty&&typed<=Math.max(0,submitted))return;
+      if(composer&&(composer.empty||eraseStreak)){
+        observeInput(data);child.write(Buffer.from('\x1b[1;1:2D'),latencyWrite());return;
+      }
     }
     const offset=data.indexOf(0x1d);
     if(offset<0){observeInput(data);child.write(data,latencyWrite());return;}

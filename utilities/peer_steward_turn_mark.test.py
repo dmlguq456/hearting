@@ -1001,7 +1001,14 @@ class TwiceWatchTest(_Twice, unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, f"notice {ref} still {row['state']}: {row.get('receipt')}")
             time.sleep(0.02)
             row = peer._read_pending(ref)
-        (text,) = [text for injected, text in self.host.injected if injected == ref]
+        texts = [text for injected, text in self.host.injected if injected == ref]
+        if not texts:
+            # The shared runner's own pass may have taken the hook-context
+            # boundary instead of this window's host inject (queued without an
+            # injected entry); the text it emitted is the row's pasted text.
+            self.assertIn(row.get("receipt"), ("hook-context-emitted", "context-emitted"))
+            texts = [peer.pasted_text(peer._read_pending(ref))]
+        (text,) = texts
         self.assertEqual(peer.receive_peer_message(text, self.target), 0)
 
     def test_8_an_idle_target_notice_turn_then_its_next_work_then_nothing(self):
@@ -1058,25 +1065,38 @@ class TwiceWatchTest(_Twice, unittest.TestCase):
         for steward in HARNESSES:
             for scene in ("notice-turn-asks", "taken-while-asking"):
                 with self.subTest(steward=steward, scene=scene):
-                    if scene == "taken-while-asking":
-                        self.write("working")
-                        self.write("blocked")
-                    watch_id = self.panel_watch(steward)
-                    self._wait_for_lock(watch_id)
-                    if scene == "notice-turn-asks":
+                    completed = False
+                    try:
+                        if scene == "taken-while-asking":
+                            self.write("working")
+                            self.write("blocked")
+                        watch_id = self.panel_watch(steward)
+                        self._wait_for_lock(watch_id)
+                        if scene == "notice-turn-asks":
+                            self.passes(watch_id, 2)
+                            self.take()
+                            self.working(watch_id)
+                            self.write("blocked")
                         self.passes(watch_id, 2)
-                        self.take()
-                        self.working(watch_id)
-                        self.write("blocked")
-                    self.passes(watch_id, 2)
-                    again = self.noticed(watch_id, steward, first=True, state="blocked")
-                    self.still_asking(again)
-                    self.working(again)   # answered: the work goes on
-                    self.write("idle")
-                    self.passes(again, 2)
-                    self.assertIsNone(self.noticed(again, steward, first=False))
-                    self.no_more(again)
-                    self.release(steward)
+                        again = self.noticed(watch_id, steward, first=True, state="blocked")
+                        self.still_asking(again)
+                        self.working(again)   # answered: the work goes on
+                        self.write("idle")
+                        self.passes(again, 2)
+                        self.assertIsNone(self.noticed(again, steward, first=False))
+                        self.no_more(again)
+                        completed = True
+                    finally:
+                        # A failed subTest must not leave its watch standing:
+                        # the next panel_watch would dedupe onto it and arm
+                        # nothing new (the CI cascade behind the unpack error).
+                        if completed:
+                            self.release(steward)
+                        else:
+                            try:
+                                self.release(steward)
+                            except Exception:
+                                pass
 
     def test_8d_no_promise_of_a_second_notice_that_does_not_stand(self):
         """Review r4: the first notice says one more comes only when its observer's follow armed it. Here an open watch

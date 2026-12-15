@@ -276,6 +276,16 @@ class OwnerInputTest(unittest.TestCase):
                 control.completed(harness+'-turn')
                 self.assertEqual(self.state()[-1]['state'], 'turn-completed')
 
+    def test_a_relayed_correction_is_held_against_the_approved_scope(self):
+        # core/WORKFLOW.md §0.4: a mid-run request that opens a new choice goes back as that one choice.
+        I.submit(self.jobs, self.attempt, 'print the result as a table instead of one line', 'scope')
+        prompt = self.control.prepare('same-session continuation')
+        self.assertIn('print the result as a table', prompt)
+        for expected in ('approved scope', 'result, cost, or compatibility', 'not applied silently',
+                         'impact, options, and recommendation', 'blocker line of a BLOCKED',
+                         'restatement of what is already agreed, is no new choice'):
+            self.assertIn(expected, prompt)
+
     def test_undelivered_notice_uses_existing_carrier_and_survives_terminal_result(self):
         import dispatch_supervision as supervision
         import dispatch_completion_join as join

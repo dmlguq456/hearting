@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""The laptop's one-page list of handed pages: `<laptop dir>/index.html`.
+
+`hearting show` rewrites this page each time it copies a page to the laptop, so
+the person keeps one page open and reloads it to find every hand-over. The
+page groups deliveries by project, newest first; each row carries the page's
+`<title>`, the work it belongs to (campaign and item, from the source path and
+the campaign `meta.json`), the folder name, size, whether the laptop holds it,
+and a relative link to the copy beside it. Deliveries older than seven days
+fold into one closed row; a `/tmp` source is a test and is hidden; a source
+that is gone shows dimmed. Folders placed on the laptop outside Hearting are
+listed by name, time, file count and size only. Nothing on the laptop is moved,
+renamed or deleted, and the page needs no network: CSS and script are inline.
+
+This module only reads and renders. `page_delivery.py` reads the laptop folder
+(`LISTING`) and writes the page within the copy's own ssh calls.
+"""
+from __future__ import annotations
+
+import html
+import json
+import os
+import posixpath
+import re
+import time
+import unicodedata
+from pathlib import Path
+from urllib.parse import quote
+
+MARK = 'hearting-show-index'          # the page's ownership mark; any other index.html is left alone
+ROOT_NAMES = ('.agent_reports', '.claude_reports')
+SCRATCH_ROOTS = ('/tmp/', '/var/tmp/', '/dev/shm/')
+PAST_SECONDS = 7 * 86400
+OTHER = '__other'
+ORPHAN = '__orphan'
+MARKER_RE = re.compile(r'[0-9a-f]{8}')
+# Laptop outcomes recorded by `page_delivery.copy_to_laptop` that the list explains in words.
+REASONS = frozenset({'unreachable', 'name-taken', 'timeout', 'copy-failed', 'too-large'})
+# Folder names that say how a page was made rather than what it is about.
+GENERIC = frozenset({'show', 'show2', 'page', 'page-impl', 'pages', 'preview', 'research', 'artifacts',
+                     'designs', 'plans', 'draft', 'evidence', 'html', 'out', 'output'})
+
+# Shell text run on the laptop with `$base` set. First the names: one `@@ent`
+# row per visible folder (mtime, marker id or `-`, name), then `@@end`. Then
+# the counts, which may be cut short: one `@@size` row (file count, KB, name)
+# per folder without a hand-over marker, then `@@sized`. A marked folder is
+# never walked; its size is in the record.
+LISTING = r'''
+( set +e
+  case $(uname -s 2>/dev/null) in Darwin|*BSD) mt='stat -f %m';; *) mt='stat -c %Y';; esac
+  for d in "$base"/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    n=${d##*/}
+    case $n in *'
+'*) continue;; esac
+    m=$(head -n 1 "$d/.hearting-show" 2>/dev/null) || m=
+    t=$($mt "$d" 2>/dev/null) || t=0
+    printf '@@ent\t%s\t%s\t%s\n' "${t:-0}" "${m:--}" "$n"
+  done
+  printf '@@end\n'
+  for d in "$base"/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    n=${d##*/}
+    case $n in *'
+'*) continue;; esac
+    [ -n "$(head -n 1 "$d/.hearting-show" 2>/dev/null)" ] && continue
+    c=$(find "$d" -type f 2>/dev/null | wc -l | tr -d ' '); k=$(du -sk "$d" 2>/dev/null | cut -f1)
+    printf '@@size\t%s\t%s\t%s\n' "${c:-0}" "${k:-0}" "$n"
+  done ) || true
+printf '@@sized\n'
+'''
+
+STYLE = '''
+:root { --ink: #1f2328; --ink2: #59636e; --ink3: #8a939c; --line: #d8dee4; --line2: #eaeef2; --bg: #f6f8fa;
+  --accent: #0969da; --accent-bg: #ddf4ff; --ok: #1a7f37; --ok-bg: #dafbe1; --warn: #9a6700; --warn-bg: #fff8c5; }
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: #fff; color: var(--ink);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans CJK KR", "Malgun Gothic", sans-serif; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 20px 24px 40px; }
+.idx-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 10px; }
+.idx-head .h { font-size: 18px; font-weight: 700; }
+.idx-head .m { color: var(--ink2); font-size: 12px; }
+.idx-head input { margin-left: auto; width: 260px; max-width: 100%; font: inherit; font-size: 13px; padding: 4px 8px;
+  border: 1px solid var(--line); border-radius: 6px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.chip { font: inherit; font-size: 12px; border: 1px solid var(--line); background: #fff; color: var(--ink);
+  border-radius: 12px; padding: 1px 9px; cursor: pointer; }
+.chip[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+.chip .c, .sec > h3 .c { color: var(--ink3); margin-left: 4px; font-weight: 500; }
+.chip[aria-pressed="true"] .c { color: #c9d1d9; }
+.note { font-size: 12px; color: var(--ink2); margin: 4px 2px 8px; }
+.sec { margin-top: 14px; }
+.sec > h3 { font-size: 14px; margin: 0 0 2px; padding-bottom: 4px; border-bottom: 1px solid var(--line);
+  display: flex; flex-wrap: wrap; gap: 0 8px; align-items: baseline; }
+.sec > h3 .r { margin-left: auto; color: var(--ink3); font-weight: 400; font-size: 12px; }
+.row { display: grid; grid-template-columns: 78px minmax(0, 1fr) auto 64px; grid-template-areas: "w m s o";
+  gap: 2px 10px; align-items: center; padding: 6px 2px; border-bottom: 1px solid var(--line2); }
+.row:last-child { border-bottom: 0; }
+.row .when { grid-area: w; font-size: 11px; color: var(--ink2); line-height: 1.3; }
+.row .when b { font-size: 13px; color: var(--ink); font-weight: 600; }
+.row .main { grid-area: m; min-width: 0; }
+.row .st { grid-area: s; }
+.row .open { grid-area: o; }
+.row .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .meta { font-size: 12px; color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row.gone { opacity: .5; }
+.row.other .t { font-weight: 500; }
+.work { font: inherit; font-size: 11px; font-weight: 600; color: #0550ae; background: var(--accent-bg);
+  border: 1px solid #b6e3ff; border-radius: 4px; padding: 0 5px; margin-right: 6px; cursor: pointer; }
+.badge { font-size: 11px; font-weight: 600; border-radius: 10px; padding: 1px 8px; white-space: nowrap; }
+.badge.ok { color: var(--ok); background: var(--ok-bg); }
+.badge.warn { color: var(--warn); background: var(--warn-bg); border: 1px solid #eac54f; }
+.open { font-size: 12px; font-weight: 600; color: var(--accent); text-decoration: none; text-align: right; }
+a.open:hover { text-decoration: underline; }
+.open.off { color: var(--ink3); }
+.fold { width: 14px; height: 11px; vertical-align: -1px; margin-right: 5px; }
+details.past { margin-top: 14px; font-size: 12px; color: var(--ink2); }
+details.past summary { cursor: pointer; padding: 4px 2px; }
+details.past .row { font-size: 14px; color: var(--ink); }
+.foot { margin-top: 14px; padding-top: 8px; border-top: 1px dashed var(--line); font-size: 12px; color: var(--ink2);
+  display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.hide { display: none !important; }
+@media (max-width: 560px) {
+  .wrap { padding: 14px 12px 32px; }
+  .idx-head input { margin-left: 0; width: 100%; }
+  .row { grid-template-columns: 52px minmax(0, 1fr) auto; grid-template-areas: "w m o" "w s o"; }
+  .row .st { justify-self: start; }
+  .row .meta { white-space: normal; }
+  .sec > h3 .r { margin-left: 0; flex-basis: 100%; }
+}
+'''
+
+# Filters stay in this tab across a reload (sessionStorage); nothing reloads by itself.
+SCRIPT = r'''
+(function () {
+  'use strict';
+  var root = document.getElementById('list'), KEY = 'hearting-show-index';
+  var input = root.querySelector('input[type=search]'), bar = root.querySelector('.workbar');
+  var state = { p: '', q: '', w: '' };
+  try { var saved = JSON.parse(sessionStorage.getItem(KEY) || '{}');
+    ['p', 'q', 'w'].forEach(function (k) { if (typeof saved[k] === 'string') state[k] = saved[k]; }); } catch (e) {}
+  function has(sel, attr, value) {
+    return Array.prototype.some.call(root.querySelectorAll(sel), function (el) { return el.getAttribute(attr) === value; });
+  }
+  if (state.p && !has('.chip', 'data-f', state.p)) state.p = '';
+  if (state.w && !has('.work', 'data-work', state.w)) state.w = '';
+  input.value = state.q;
+  function apply() {
+    var q = state.q.trim().toLowerCase();
+    root.querySelectorAll('.chip').forEach(function (c) {
+      c.setAttribute('aria-pressed', c.getAttribute('data-f') === state.p ? 'true' : 'false'); });
+    root.querySelectorAll('[data-group]').forEach(function (g) {
+      var any = false;
+      g.querySelectorAll('.row').forEach(function (r) {
+        var ok = (!state.p || r.getAttribute('data-proj') === state.p) &&
+          (!q || r.getAttribute('data-text').indexOf(q) >= 0) &&
+          (!state.w || r.getAttribute('data-work') === state.w);
+        r.classList.toggle('hide', !ok); any = any || ok;
+      });
+      g.classList.toggle('hide', !any);
+    });
+    var label = '';
+    root.querySelectorAll('.work').forEach(function (w) { if (w.getAttribute('data-work') === state.w) label = w.textContent; });
+    bar.classList.toggle('hide', !state.w);
+    bar.querySelector('b').textContent = label;
+    try { sessionStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
+  }
+  root.addEventListener('click', function (e) {
+    var c = e.target.closest('.chip'), w = e.target.closest('.work');
+    if (c) { state.p = c.getAttribute('data-f'); apply(); }
+    if (w) { e.preventDefault(); state.w = state.w === w.getAttribute('data-work') ? '' : w.getAttribute('data-work'); apply(); }
+    if (e.target.closest('.clr')) { e.preventDefault(); state.w = ''; apply(); }
+  });
+  input.addEventListener('input', function () { state.q = input.value; apply(); });
+  apply();
+})();
+'''
+
+FOLDER = ('<svg class="fold" viewBox="0 0 14 11" aria-hidden="true"><path d="M0 1.5C0 .7.7 0 1.5 0h3.3l1.4 1.5h6.3c.8 '
+          '0 1.5.7 1.5 1.5v6.5c0 .8-.7 1.5-1.5 1.5h-11C.7 11 0 10.3 0 9.5z" fill="#54aeff"/></svg>')
+
+
+# ---------------------------------------------------------------- what a delivery is about
+
+def page_title(path: str | os.PathLike) -> str | None:
+    """The page's `<title>`, whitespace folded; None when absent or unreadable."""
+    try:
+        with open(path, 'rb') as handle:
+            text = handle.read(200_000).decode('utf-8', 'replace')
+    except OSError:
+        return None
+    match = re.search(r'<title[^>]*>(.*?)</title>', text, re.S | re.I)
+    title = html.unescape(' '.join(match.group(1).split())) if match else ''
+    return unicodedata.normalize('NFC', title)[:200] or None
+
+
+def campaign_key(folder: str) -> str:
+    """`2026-12-13_2026-12-08-x` (registered) and `2026-12-08_x` (made by hand) share the key `2026-12-08-x`."""
+    match = re.fullmatch(r'\d{4}-\d{2}-\d{2}_(\d{4}-\d{2}-\d{2}-.+)', folder)
+    if match:
+        return match.group(1)
+    match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})_(.+)', folder)
+    return f'{match.group(1)}-{match.group(2)}' if match else folder
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _text(value) -> str | None:
+    return (value.strip()[:200] or None) if isinstance(value, str) else None
+
+
+def _obj(value) -> dict:
+    """A JSON object, or {} for anything else (a `meta.json` field of the wrong type reads as absent)."""
+    return value if isinstance(value, dict) else {}
+
+
+def _campaign_titles(campaigns: Path, folder: str) -> tuple[dict, dict]:
+    """(this folder's meta, the titled meta of a folder with the same campaign key)."""
+    own = _read_json(campaigns / folder / 'meta.json')
+    if _text(_obj(own.get('campaign')).get('title')):
+        return own, own
+    key = campaign_key(folder)
+    try:
+        names = sorted(entry.name for entry in os.scandir(campaigns) if entry.is_dir())
+    except OSError:
+        return own, {}
+    for name in names:
+        if name != folder and campaign_key(name) == key:
+            other = _read_json(campaigns / name / 'meta.json')
+            if _text(_obj(other.get('campaign')).get('title')):
+                return own, other
+    return own, {}
+
+
+def _git_project(source: str) -> str | None:
+    path = Path(source)
+    for candidate in [path, *path.parents][:16]:
+        if candidate == candidate.parent:
+            break
+        if (candidate / '.git').exists():
+            return candidate.name
+    return None
+
+
+def about(source: str, entry: str) -> dict:
+    """Page title, project, campaign (key, short id, title), cycle and item, from the path and `meta.json`.
+
+    A field that cannot be inferred stays empty. Recorded at registration from
+    now on; older records are inferred the same way when the list is written.
+    """
+    info = {'title': page_title(os.path.join(source, entry)), 'project': None, 'campaign_key': None,
+            'campaign_dir': None, 'campaign_short': None, 'campaign_title': None,
+            'cycle_short': None, 'cycle_title': None, 'item': None}
+    parts = source.split('/')
+    idx = next((i for i in range(len(parts) - 1, 0, -1) if parts[i] in ROOT_NAMES), None)
+    if idx is None:
+        info['project'] = _git_project(source)
+        return info
+    info['project'] = parts[idx - 1] or None
+    if len(parts) <= idx + 2 or parts[idx + 1] != 'campaigns':
+        return info
+    folder = parts[idx + 2]
+    campaigns = Path('/'.join(parts[:idx + 2]))
+    own, titled = _campaign_titles(campaigns, folder)
+    camp = _obj(titled.get('campaign'))
+    info.update(campaign_key=campaign_key(folder), campaign_dir=folder,
+                campaign_short=_text(camp.get('short_id')), campaign_title=_text(camp.get('title')))
+    rest = parts[idx + 3:]
+    if rest:
+        cycle_id = _read_json(campaigns / folder / rest[0] / '.cycle.json').get('cycle_id')
+        if isinstance(cycle_id, str) and cycle_id:
+            cycle = _obj(_obj(own.get('cycles')).get(cycle_id))
+            info.update(cycle_short=_text(cycle.get('short_id')), cycle_title=_text(cycle.get('title')))
+            fallback = info['cycle_short'] or rest[0]
+            rest = rest[1:]
+            if rest[:1] == ['artifacts']:
+                rest = rest[1:]
+            info['item'] = next((p for p in rest if p not in GENERIC), None) or fallback
+            return info
+    info['item'] = next((p for p in rest if p not in GENERIC), None)
+    return info
+
+
+# ---------------------------------------------------------------- the laptop folder
+
+def parse_listing(text: str) -> tuple[list[dict], bool]:
+    """(folders read by `LISTING`, whether every name was read).
+
+    `files` and `bytes` stay None for a folder that was not counted: one with
+    a hand-over marker, or one the counting did not reach in time.
+    """
+    folders: dict[str, dict] = {}
+    sizes: dict[str, tuple[int, int]] = {}
+    complete = False
+    for line in text.splitlines():
+        if line == '@@end':
+            complete = True
+        elif line.startswith('@@ent\t'):
+            fields = line.split('\t', 3)
+            if len(fields) == 4 and fields[1].isdigit() and fields[3]:
+                folders[fields[3]] = {'dir': fields[3], 'mtime': int(fields[1]), 'marked': fields[2] != '-',
+                                      'marker': fields[2] if MARKER_RE.fullmatch(fields[2]) else None,
+                                      'files': None, 'bytes': None}
+        elif line.startswith('@@size\t'):
+            fields = line.split('\t', 3)
+            if len(fields) == 4 and fields[1].strip().isdigit() and fields[2].strip().isdigit():
+                sizes[fields[3]] = (int(fields[1]), int(fields[2]) * 1024)
+    for name, (files, count) in sizes.items():
+        if name in folders and not folders[name]['marked']:
+            folders[name].update(files=files, bytes=count)
+    return list(folders.values()), complete
+
+
+# ---------------------------------------------------------------- the page
+
+def size_text(count: float) -> str:
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if count < 1024 or unit == 'GB':
+            return f'{int(count)} {unit}' if unit == 'B' else f'{count:.1f} {unit}'
+        count /= 1024
+    return str(count)
+
+
+def is_scratch(source: str, roots=SCRATCH_ROOTS) -> bool:
+    return source.startswith(tuple(roots))
+
+
+def _esc(value) -> str:
+    return html.escape('' if value is None else str(value), quote=True)
+
+
+def _href(*parts: str) -> str:
+    return '/'.join(quote(p, safe='/') for p in parts)
+
+
+def _when(ts: float, now: float, days: list[str]) -> tuple[str, str]:
+    local = time.localtime(ts)
+    year = '' if local.tm_year == time.localtime(now).tm_year else f'{local.tm_year}-'
+    return (f'{year}{local.tm_mon:02d}-{local.tm_mday:02d} ({days[local.tm_wday]})',
+            f'{local.tm_hour:02d}:{local.tm_min:02d}')
+
+
+def _short_key(key: str | None) -> str:
+    return re.sub(r'^\d{4}-\d{2}-\d{2}-', '', key or '')
+
+
+def _number(value) -> float:
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def _about_of(record: dict) -> dict:
+    """The recorded `about`, or one inferred now; a failure empties this delivery's fields only."""
+    if isinstance(record.get('about'), dict):
+        return record['about']
+    entry = record.get('entry') if isinstance(record.get('entry'), str) else 'index.html'
+    try:
+        return about(record['source'], entry)
+    except Exception:       # an unreadable page or meta.json never stops the list
+        return {}
+
+
+def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATCH_ROOTS) -> dict:
+    """The list's content: shown rows grouped by project, older rows, other folders, hidden tests."""
+    on_laptop = {f['marker']: f for f in folders if f['marker']}
+    rows = []
+    for record in bundles.values():
+        if not isinstance(record, dict) or not isinstance(record.get('source'), str):
+            continue
+        info = {k: v for k, v in _about_of(record).items() if isinstance(v, str) or v is None}
+        folder = on_laptop.get(record.get('id'))
+        laptop = _obj(record.get('laptop'))
+        rows.append({**info, 'id': str(record.get('id') or ''), 'name': str(record.get('name') or ''),
+                     'source': record['source'],
+                     'entry': record.get('entry') if isinstance(record.get('entry'), str) else 'index.html',
+                     'updated': float(_number(record.get('updated'))),
+                     'files': int(_number(record.get('files'))), 'bytes': _number(record.get('bytes')),
+                     'laptop_dir': folder['dir'] if folder else None,
+                     'laptop_state': laptop.get('state'),
+                     'laptop_reason': laptop.get('reason') if isinstance(laptop.get('reason'), str) else None,
+                     'scratch': is_scratch(record['source'], scratch),
+                     'gone': not os.path.isdir(record['source'])})
+    # One campaign key may live in two folders (made by hand and registered): a title found for one names both.
+    titles = {}
+    for row in rows:
+        if row.get('campaign_key') and row.get('campaign_title'):
+            titles.setdefault(row['campaign_key'], (row.get('campaign_short'), row['campaign_title']))
+    for row in rows:
+        if row.get('campaign_key') and not row.get('campaign_title') and row['campaign_key'] in titles:
+            row['campaign_short'], row['campaign_title'] = titles[row['campaign_key']]
+    rows.sort(key=lambda r: r['updated'], reverse=True)
+    hidden = [r for r in rows if r['scratch']]
+    recent = [r for r in rows if not r['scratch'] and now - r['updated'] <= PAST_SECONDS]
+    past = [r for r in rows if not r['scratch'] and now - r['updated'] > PAST_SECONDS]
+    groups: dict = {}
+    for row in recent:
+        groups.setdefault(row.get('project') or '', []).append(row)
+    known = {r['id'] for r in rows}
+    newest = dict(key=lambda f: f['mtime'], reverse=True)
+    # A folder with a hand-over marker the record does not hold was made by Hearting (a reset
+    # state folder, another computer): listed apart, never as a folder from outside.
+    others = sorted((f for f in folders if not f.get('marked', bool(f['marker']))), **newest)
+    orphans = sorted((f for f in folders if f.get('marked', bool(f['marker'])) and f['marker'] not in known),
+                     **newest)
+    return {'groups': list(groups.items()), 'past': past, 'hidden': hidden, 'others': others,
+            'orphans': orphans, 'shown': len(recent) + len(past), 'folders': len(folders)}
+
+
+def _work(row: dict) -> tuple[str, str]:
+    """(filter key, chip label) of the work a delivery belongs to; ('', '') when unknown."""
+    if not row.get('campaign_key'):
+        return '', ''
+    label = row.get('campaign_short') or _short_key(row['campaign_key'])
+    if row.get('item'):
+        label += ' · ' + row['item']
+    return f"{row['campaign_key']}|{row.get('item') or ''}", label
+
+
+def _row(row: dict, t, now: float, days: list[str]) -> str:
+    day, clock = _when(row['updated'], now, days)
+    key, label = _work(row)
+    title = row.get('title') or row['name']
+    project = row.get('project') or ''
+    folder = row['laptop_dir']
+    if folder and row.get('laptop_state') == 'mismatch':
+        badge = '<span class="badge warn">' + _esc(t('show.index.incomplete')) + '</span>'
+    elif folder:
+        badge = '<span class="badge ok">' + _esc(t('show.index.on_laptop')) + '</span>'
+    else:
+        badge = '<span class="badge warn">' + _esc(t('show.index.not_on_laptop')) + '</span>'
+    meta = [_esc(row['name']), _esc(t('show.index.files', files=row['files'], size=size_text(row['bytes'])))]
+    if not folder and row.get('laptop_reason') in REASONS:
+        meta.append(_esc(t('show.reason.' + row['laptop_reason'])))
+    if row['gone']:
+        meta.append(_esc(t('show.index.source_gone')))
+    chip = f'<button class="work" data-work="{_esc(key)}">{_esc(label)}</button>' if key else ''
+    text = ' '.join(filter(None, [title, row['name'], label, row.get('campaign_title'), project, row.get('item')])).lower()
+    link = (f'<a class="open" href="{_esc(_href(folder, row["entry"]))}">{_esc(t("show.index.open"))}</a>' if folder
+            else '<span class="open off">—</span>')
+    return (f'<div class="row{" gone" if row["gone"] else ""}" data-id="{_esc(row["id"])}" data-proj="{_esc(project)}" '
+            f'data-work="{_esc(key)}" data-text="{_esc(text)}">'
+            f'<div class="when">{_esc(day)}<br><b>{_esc(clock)}</b></div>'
+            f'<div class="main"><div class="t" title="{_esc(title)}">{_esc(title)}</div>'
+            f'<div class="meta">{chip}{" · ".join(meta)}</div></div>'
+            f'<div class="st">{badge}</div>{link}</div>')
+
+
+def _other_row(folder: dict, t, now: float, days: list[str], group: str = OTHER) -> str:
+    day, clock = _when(folder['mtime'], now, days)
+    name = unicodedata.normalize('NFC', folder['dir'])
+    if folder.get('files') is not None and folder.get('bytes') is not None:
+        meta = t('show.index.files', files=folder['files'], size=size_text(folder['bytes']))
+    else:       # a marked folder is not counted; one from outside was not reached in time
+        meta = '—' if group == ORPHAN else t('show.index.not_counted')
+    return (f'<div class="row other" data-proj="{group}" data-work="" data-text="{_esc(name.lower())}">'
+            f'<div class="when">{_esc(day)}<br><b>{_esc(clock)}</b></div>'
+            f'<div class="main"><div class="t">{FOLDER}{_esc(name)}</div>'
+            f'<div class="meta">{_esc(meta)}</div></div>'
+            f'<div class="st"></div><a class="open" href="{_esc(_href(folder["dir"]) + "/")}">'
+            f'{_esc(t("show.index.open_folder"))}</a></div>')
+
+
+def build(bundles: dict, folders: list[dict], *, base: str, now: float, t, lang: str = 'en',
+          scratch=SCRATCH_ROOTS) -> str:
+    """The whole page as text: one file, no outside resource, opened as `file://`."""
+    days = t('show.index.weekdays').split(',')
+    data = deliveries(bundles, folders, now=now, scratch=scratch)
+    groups, past, others, hidden = data['groups'], data['past'], data['others'], data['hidden']
+    orphans = data['orphans']
+    folder_name = posixpath.basename(base.rstrip('/')) or base
+    day, clock = _when(now, now, days)
+    counts: dict = {}
+    for row in [r for _, rs in groups for r in rs] + past:
+        counts[row.get('project') or ''] = counts.get(row.get('project') or '', 0) + 1
+    chip = '<button class="chip" aria-pressed="{p}" data-f="{f}">{label}<span class="c">{n}</span></button>'
+    chips = [chip.format(p='true', f='', label=_esc(t('show.index.all')), n=data['shown'] + len(others) + len(orphans))]
+    chips += [chip.format(p='false', f=_esc(name), label=_esc(name or t('show.index.no_project')), n=n)
+              for name, n in counts.items()]
+    if others:
+        chips.append(chip.format(p='false', f=OTHER, label=_esc(t('show.index.other_chip')), n=len(others)))
+    if orphans:
+        chips.append(chip.format(p='false', f=ORPHAN, label=_esc(t('show.index.orphan_chip')), n=len(orphans)))
+    out = [f'<!doctype html>\n<html lang="{_esc(lang)}">\n<head>\n<meta charset="utf-8">\n'
+           '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+           f'<meta name="generator" content="{MARK}">\n<title>{_esc(t("show.index.title", folder=folder_name))}</title>\n'
+           f'<style>{STYLE}</style>\n</head>\n<body>\n<div class="wrap" id="list">\n'
+           f'<div class="idx-head"><span class="h">{_esc(folder_name)}</span><span class="m">'
+           f'{_esc(t("show.index.summary", shown=data["shown"], others=len(others) + len(orphans), when=f"{day} {clock}"))}</span>'
+           f'<input type="search" placeholder="{_esc(t("show.index.search"))}" aria-label="{_esc(t("show.index.search"))}"></div>\n'
+           f'<div class="chips">{"".join(chips)}</div>\n'
+           f'<div class="workbar note hide">{_esc(t("show.index.work"))} <b></b> · '
+           f'<a href="#" class="clr">{_esc(t("show.index.clear"))}</a></div>\n']
+    for name, rows in groups:
+        head = rows[0]
+        work = ' '.join(filter(None, [head.get('campaign_short'), head.get('campaign_title') or _short_key(head.get('campaign_key'))]))
+        out.append(f'<section class="sec" data-group data-proj="{_esc(name)}"><h3>{_esc(name or t("show.index.no_project"))}'
+                   f'<span class="c">{len(rows)}</span><span class="r">{_esc(work)}</span></h3>'
+                   + ''.join(_row(r, t, now, days) for r in rows) + '</section>\n')
+    if others:
+        out.append(f'<section class="sec" data-group data-proj="{OTHER}"><h3>{_esc(t("show.index.others"))}'
+                   f'<span class="c">{len(others)}</span><span class="r">{_esc(t("show.index.others_note"))}</span></h3>'
+                   + ''.join(_other_row(f, t, now, days) for f in others) + '</section>\n')
+    if orphans:
+        out.append(f'<section class="sec" data-group data-proj="{ORPHAN}"><h3>{_esc(t("show.index.orphans"))}'
+                   f'<span class="c">{len(orphans)}</span><span class="r">{_esc(t("show.index.orphans_note"))}</span></h3>'
+                   + ''.join(_other_row(f, t, now, days, ORPHAN) for f in orphans) + '</section>\n')
+    if past:
+        out.append(f'<details class="past" data-group><summary>{_esc(t("show.index.past", count=len(past)))}</summary>'
+                   + ''.join(_row(r, t, now, days) for r in past) + '</details>\n')
+    foot = [t('show.index.folders', count=data['folders'])]
+    if hidden:
+        foot.append(t('show.index.hidden', count=len(hidden), names=', '.join(r['name'] for r in hidden[:5])))
+    out.append('<div class="foot">' + ''.join(f'<span>{_esc(line)}</span>' for line in foot) + '</div>\n'
+               f'</div>\n<script>{SCRIPT}</script>\n</body>\n</html>\n')
+    return ''.join(out)
+

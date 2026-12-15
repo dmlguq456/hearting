@@ -35,7 +35,7 @@ capability contract. It is adapter-owned output, not a legacy compatibility Skil
 - Invocation class: `entry-router`
 - Supported modes: `init, update`
 - Argument shape: `<aspect> [--source <path>] [--mode init|update] [--from discover|analyze|verify|qa|output|summary] [--user-refine]`
-- Portable meaning: Create or update a cross-project user-preference profile from coding, writing, and analysis patterns.
+- Portable meaning: Create or update cross-project durable user preferences from coding, writing, and analysis patterns.
 
 
 ## Shared Procedure References

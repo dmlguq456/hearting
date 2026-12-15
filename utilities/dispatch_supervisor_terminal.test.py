@@ -263,7 +263,7 @@ class SupervisorTerminalIntegrationTest(unittest.TestCase):
         self.assertEqual(parse_registry_metadata(fields[5])["provider_failure_kind"], "cyberPolicy")
         # An earlier reader builds SupervisorTerminal(**payload) without this field.
         names = {field.name for field in dataclasses.fields(SUPERVISOR.SupervisorTerminal)}
-        self.assertEqual(set(events[0]["terminal"]), names - {"provider_failure_kind"})
+        self.assertEqual(set(events[0]["terminal"]), names - {"provider_failure_kind", "blocked_kind"})
         self.assertEqual(events[0].get("provider_failure_kind"), "cyberPolicy")
         self.assertEqual(SUPERVISOR.supervisor_terminal_from_event(
             {**events[0], "provider_failure_kind": "private-fixture-token"}).provider_failure_kind, "")
@@ -271,6 +271,50 @@ class SupervisorTerminalIntegrationTest(unittest.TestCase):
         later = dataclasses.replace(terminal, provider_failure_kind="serverOverloaded")
         self.assertEqual(SUPERVISOR.reconcile_supervisor_terminal(self.jobs, attempt, later), "already-terminal")
         self.assertEqual(self.jobs.read_bytes(), committed)
+
+    def test_blocked_kind_rides_evidence_and_the_row(self):
+        # 12-14: the worker's own blocker text names the kind once, in one
+        # short code beside reconcile_reason; unknown text writes nothing.
+        from dispatch_contract import parse_registry_metadata
+
+        cases = (
+            ("sandbox has no network access", "sandbox"),
+            ("샌드박스 네트워크 없음", "sandbox"),
+            ("permission denied by policy", "permission"),
+            ("권한이 없어 승인 대기", "permission"),
+            ("provider refused the model (cyberPolicy)", "model"),
+            ("모델 제공자 거절", "model"),
+            ("tool command not found", "tool"),
+            ("실행 파일 없음", "tool"),
+            ("something vague happened", ""),
+        )
+        for blocker, kind in cases:
+            with self.subTest(blocker=blocker):
+                result = SUPERVISOR._handoff_terminal(
+                    f"artifact: -\nverdict: BLOCKED\nblocker: {blocker}", event="stop", process_exit=0)
+                self.assertEqual(result.note, "dead-worker-blocked")
+                self.assertEqual(result.blocked_kind, kind)
+                evidence = result.evidence()
+                if kind:
+                    self.assertEqual(evidence["blocked_kind"], kind)
+                else:
+                    self.assertNotIn("blocked_kind", evidence)
+        attempt = "att-fixture-blocked-kind"
+        self.jobs.write_text(self.row("open", attempt, "PASS", "none"), encoding="utf-8")
+        terminal = SUPERVISOR._handoff_terminal(
+            "artifact: -\nverdict: BLOCKED\nblocker: sandbox has no network", event="stop", process_exit=0)
+        events = []
+        self.assertEqual(SUPERVISOR.reconcile_supervisor_terminal(
+            self.jobs, attempt, terminal, emit=events.append), "closed")
+        fields = self.jobs.read_text(encoding="utf-8").strip().split("\t")
+        self.assertEqual(parse_registry_metadata(fields[5])["blocked_kind"], "sandbox")
+        self.assertNotIn("blocked_kind", events[0]["terminal"])
+        self.assertEqual(events[0].get("blocked_kind"), "sandbox")
+        self.assertEqual(SUPERVISOR.supervisor_terminal_from_event(
+            {**events[0], "blocked_kind": "bogus"}).blocked_kind, "")
+        parent_wait = SUPERVISOR.classify_parent_deploy_wait_blocked(
+            "permission denied while deploying")
+        self.assertEqual(parent_wait.blocked_kind, "permission")
 
     def test_interrupted_terminal_write_is_recovered_with_the_refused_pair(self):
         from unittest import mock

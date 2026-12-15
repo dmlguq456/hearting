@@ -176,6 +176,10 @@ class DispatchArtifactRootTests(unittest.TestCase):
         body = prompt.read_text(encoding="utf-8")
         self.assertIn(self.canonical, body)
         self.assertIn("read-only shadow state", body)
+        # 12-14: a linked-worktree worker told of the root only as a write place looked for the
+        # backlog in the worktree's `.agent_reports` and a `backlog/` folder first.
+        self.assertIn("Read earlier records there as well", body)
+        self.assertIn("`backlog.md`", body)
         return result
 
     def test_claude_scopes_add_dir_and_metadata(self):

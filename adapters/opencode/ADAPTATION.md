@@ -647,7 +647,12 @@ or `parent-attempt-not-found` and starts zero children. The shared
 eligibility probe now reaches the same `command_check` runtime probe used by
 every other harness instead of a blanket `opencode-standard-depth2-unsupported`
 refusal. The adapter's `nested-headless` diagnostic establishes dispatch-depth-2
-parity together with this binding.
+parity together with this binding. A route-less standard+ depth-1 owner is
+the exception: without a route binding it starts one-shot (`opencode run`,
+`completion_delivery=one-shot`, no supervisor lease or correction input)
+rather than supervised — `_supervised_owner` in
+`adapters/opencode/bin/dispatch-headless.py` (parity register PG-60 in
+`core/ADAPTATION.md`).
 The parent-bound foreground branch (`wait_foreground(..., parent_is_live=…)`) is
 byte-identical to the Claude wrapper's. A 2026-08-10 acceptance cell now exercises
 all three wrappers with the callback enabled and also runs the OpenCode wrapper in

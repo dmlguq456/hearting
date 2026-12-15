@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import json
+import re
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / 'tools' / 'i18n'))
+import delivery_index as X  # noqa: E402
+import ui_text  # noqa: E402
+
+DAY = 86400
+
+
+class DeliveryIndexTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='dix-')
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.now = time.time()
+        self.t = ui_text.translator('ko')
+        self.scratch = (str(self.base / 'scratch') + '/',)
+        reports = self.base / 'SR_SD' / '.claude_reports' / 'campaigns'
+        # A campaign folder made by hand and the registered campaign with the same key.
+        self.hand = reports / '2026-12-08_clearnote-video'
+        registered = reports / '2026-12-13_2026-12-08-clearnote-video'
+        cycle = registered / '2026-12-14_research-pc'
+        (cycle / 'artifacts' / 'research' / 'R12-35' / 'research').mkdir(parents=True)
+        (cycle / '.cycle.json').write_text(json.dumps({'cycle_id': 'cyc_1'}))
+        (registered / 'meta.json').write_text(json.dumps({'campaign': {'short_id': 'APP-03', 'title': 'ClearNote 영상 검수'},
+                                                          'cycles': {'cyc_1': {'short_id': 'APP-03.2', 'title': 'PC 조사'}}},
+                                                         ensure_ascii=False), encoding='utf-8')
+        self.research = cycle / 'artifacts' / 'research' / 'R12-35' / 'research'
+        self.page(self.research, 'ClearNote PC 영상 구성 조사')
+        self.r33 = self.page(self.hand / 'R12-33' / 'show', 'ClearNote 시작 화면 &amp; 시안')
+        self.r38 = self.page(self.hand / 'R12-38' / 'show', 'PC 녹음 장면')
+        self.model = self.page(self.base / 'SR_V2' / '.agent_reports' / 'campaigns' / '2026-11-21_sr-v2'
+                               / 'phase03-split' / 'preview', 'Phase 0·3 | 직접 출력')
+        self.tmp_page = self.page(self.base / 'scratch' / 'delivery-check', '전달 확인')
+        self.gone = str(self.base / 'SR_SD' / '.claude_reports' / 'campaigns' / '2026-12-08_clearnote-video' / 'R12-30' / 'show')
+
+    def page(self, folder, title):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'index.html').write_text(f'<!doctype html><html lang="ko"><title>\n {title} </title>', encoding='utf-8')
+        return str(folder)
+
+    def record(self, rid, name, source, age, **extra):
+        return {'id': rid, 'name': name, 'source': source, 'entry': 'index.html', 'page': None,
+                'updated': self.now - age, 'created': self.now - age, 'files': 3, 'bytes': 2048,
+                'laptop': {'state': 'arrived'}, **extra}
+
+    def registry(self):
+        return {
+            't1': self.record('aaaaaaa1', 'clearnote-research-r12-35', str(self.research), 3600),
+            't2': self.record('aaaaaaa2', 'clearnote-start-r12-33', self.r33, 2 * 3600),
+            't3': self.record('aaaaaaa3', 'clearnote-frame-r12-38', self.r38, 3 * 3600,
+                              laptop={'state': 'missing', 'reason': 'unreachable'}),
+            't4': self.record('aaaaaaa4', 'sr-phase03-split', self.model, 600),
+            't5': self.record('aaaaaaa5', 'delivery-check', self.tmp_page, 60,
+                              laptop={'state': 'missing', 'reason': 'unreachable'}),
+            't6': self.record('aaaaaaa6', 'clearnote-old-r12-30', self.gone, 9 * DAY),
+        }
+
+    def laptop(self):
+        return [{'dir': 'clearnote-research-r12-35', 'mtime': int(self.now - 3600), 'marker': 'aaaaaaa1', 'files': 0, 'bytes': 0},
+                {'dir': 'clearnote-start-r12-33', 'mtime': int(self.now - 7200), 'marker': 'aaaaaaa2', 'files': 0, 'bytes': 0},
+                {'dir': 'sr-phase03-split', 'mtime': int(self.now - 600), 'marker': 'aaaaaaa4', 'files': 0, 'bytes': 0},
+                {'dir': 'clearnote-old-r12-30', 'mtime': int(self.now - 9 * DAY), 'marker': 'aaaaaaa6', 'files': 0, 'bytes': 0},
+                {'dir': 'AX_delivery', 'mtime': int(self.now - 5000), 'marker': None, 'files': 24, 'bytes': 43 << 20},
+                {'dir': 'LG share', 'mtime': int(self.now - 4 * DAY), 'marker': None, 'files': 3, 'bytes': 51 << 20}]
+
+    def build(self, bundles=None, folders=None):
+        return X.build(self.registry() if bundles is None else bundles, self.laptop() if folders is None else folders,
+                       base='/Users/me/agent_delivery', now=self.now, t=self.t, lang='ko', scratch=self.scratch)
+
+    @staticmethod
+    def rows(page, section):
+        return re.findall(r'data-id="([0-9a-f]{8})"', section)
+
+    @staticmethod
+    def row(page, rid):
+        start = page.rfind('<div class="row', 0, page.index(f'data-id="{rid}"'))
+        ends = [i for i in (page.find('<div class="row', start + 1), page.find('</section>', start),
+                            page.find('</details>', start)) if i > 0]
+        return page[start:min(ends)]
+
+    def section(self, page, marker):
+        start = page.index(marker)
+        end = min(i for i in (page.find('</section>', start), page.find('</details>', start)) if i > 0)
+        return page[start:end]
+
+    def test_projects_are_grouped_newest_first_and_rows_carry_title_work_and_link(self):
+        page = self.build()
+        groups = re.findall(r'<section class="sec" data-group data-proj="([^"]*)">', page)
+        self.assertEqual(groups, ['SR_V2', 'SR_SD', X.OTHER])          # the group with the newest delivery first
+        sd = self.section(page, 'data-proj="SR_SD"><h3>')
+        self.assertEqual(self.rows(page, sd), ['aaaaaaa1', 'aaaaaaa2', 'aaaaaaa3'])
+        self.assertIn('>ClearNote 시작 화면 &amp; 시안</div>', sd)        # the page's <title>, escaped once
+        self.assertIn('href="clearnote-research-r12-35/index.html">열기</a>', sd)
+        self.assertIn('>APP-03 · R12-35</button>', sd)
+        head = page[:page.index('<section')]
+        self.assertIn('하팅 전달 5 · 다른 폴더 2', head)
+        self.assertIn('data-f="SR_SD">SR_SD<span class="c">4</span>', head)    # three recent + one folded
+        self.assertNotIn('http://', page)
+        self.assertNotIn('https://', page)
+        self.assertNotRegex(page, r'<(?:link|img|script)[^>]*\s(?:src|href)=')  # nothing loaded from outside
+        self.assertIn(f'<meta name="generator" content="{X.MARK}">', page)
+
+    def test_campaign_key_joins_a_hand_folder_to_the_registered_campaign(self):
+        hand = X.about(self.r33, 'index.html')
+        self.assertEqual((hand['project'], hand['campaign_short'], hand['campaign_title'], hand['item']),
+                         ('SR_SD', 'APP-03', 'ClearNote 영상 검수', 'R12-33'))
+        self.assertEqual(hand['title'], 'ClearNote 시작 화면 & 시안')
+        cycle = X.about(str(self.research), 'index.html')
+        self.assertEqual((cycle['cycle_short'], cycle['cycle_title'], cycle['item']), ('APP-03.2', 'PC 조사', 'R12-35'))
+        model = X.about(self.model, 'index.html')
+        self.assertEqual((model['project'], model['campaign_short'], model['item']), ('SR_V2', None, 'phase03-split'))
+        outside = X.about(str(self.base / 'nowhere'), 'index.html')
+        self.assertEqual((outside['title'], outside['campaign_key']), (None, None))   # unknown fields stay empty
+        page = self.build()
+        self.assertIn('>sr-v2 · phase03-split</button>', page)           # no meta.json: the key names the work
+        self.assertEqual(page.count('data-work="2026-12-08-clearnote-video|R12-33"'), 2)   # row and its chip
+
+    def test_a_recorded_about_is_used_as_it_is(self):
+        bundles = {'t': self.record('bbbbbbb1', 'x', self.r33, 60,
+                                    about={'title': '기록된 제목', 'project': 'P', 'campaign_key': 'k', 'item': 'I'})}
+        page = self.build(bundles, [{'dir': 'x', 'mtime': 0, 'marker': 'bbbbbbb1', 'files': 0, 'bytes': 0}])
+        self.assertIn('기록된 제목', page)
+        self.assertIn('>k · I</button>', page)
+
+    def test_older_than_seven_days_folds_and_tmp_tests_are_hidden(self):
+        page = self.build()
+        past = self.section(page, '<details class="past"')
+        self.assertEqual(self.rows(page, past), ['aaaaaaa6'])
+        self.assertIn('지난 전달(7일 넘음) 1', past)
+        self.assertNotIn('aaaaaaa6', page[:page.index('<details')])
+        self.assertNotIn('data-id="aaaaaaa5"', page)                      # /tmp source: hidden
+        self.assertIn('/tmp 원본 시험 전달 1건 숨김 (delivery-check)', page)
+
+    def test_a_removed_source_is_dimmed_and_a_missing_copy_is_marked(self):
+        page = self.build()
+        old = self.row(page, 'aaaaaaa6')
+        self.assertTrue(old.startswith('<div class="row gone"'), old)
+        self.assertIn('원본 없음', old)
+        self.assertIn('href="clearnote-old-r12-30/index.html"', old)     # the laptop copy still opens
+        r38 = self.row(page, 'aaaaaaa3')
+        self.assertTrue(r38.startswith('<div class="row"'), r38)          # the source is there: not dimmed
+        self.assertIn('노트북에 없음', r38)
+        self.assertIn('노트북 연결 없음', r38)
+        self.assertIn('<span class="open off">—</span>', r38)
+        self.assertNotIn('href=', r38)
+
+    def test_folders_from_outside_hearting_are_listed_only(self):
+        page = self.build()
+        others = self.section(page, f'data-proj="{X.OTHER}"><h3>')
+        self.assertIn('하팅 밖에서 넣은 폴더', others)
+        self.assertLess(others.index('AX_delivery'), others.index('LG share'))   # newest first
+        self.assertIn('href="LG%20share/">폴더 열기</a>', others)
+        self.assertIn('24 파일 · 43.0 MB', others)
+        self.assertNotIn('data-id', others)
+
+    def test_the_listing_script_reads_names_markers_times_and_sizes(self):
+        base = self.base / 'laptop'
+        (base / 'ours').mkdir(parents=True)
+        (base / 'ours' / '.hearting-show').write_text('cccccccc\n')
+        (base / 'ours' / 'big.bin').write_bytes(b'x' * 5000)
+        (base / '그 폴더').mkdir()
+        (base / '그 폴더' / 'a.txt').write_text('a')
+        (base / '.hidden').mkdir()
+        (base / 'index.html').write_text('<!doctype html>')
+        (base / 'link').symlink_to(base / '그 폴더')
+        done = subprocess.run(['sh', '-c', f'base={base}' + X.LISTING], capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        folders, complete = X.parse_listing(done.stdout)
+        self.assertTrue(complete)
+        by_name = {f['dir']: f for f in folders}
+        self.assertEqual(sorted(by_name), ['ours', '그 폴더'])
+        self.assertEqual((by_name['ours']['marker'], by_name['ours']['files']), ('cccccccc', None))   # not walked
+        self.assertEqual((by_name['그 폴더']['marker'], by_name['그 폴더']['files']), (None, 1))
+        self.assertGreater(by_name['그 폴더']['mtime'], 0)
+        self.assertIn('@@sized', done.stdout)
+        # Names arrive first; counts may be cut short and then stay unknown.
+        cut, complete = X.parse_listing('@@ent\t1\t-\tA\n@@ent\t2\t-\tB\n@@end\n@@size\t1\t 4\tA\n@@ent\tbad\n')
+        self.assertEqual([(f['dir'], f['files'], f['bytes']) for f in cut], [('A', 1, 4096), ('B', None, None)])
+        self.assertTrue(complete)
+        self.assertFalse(X.parse_listing('@@ent\t1\t-\tA\n')[1])
+
+    def test_a_broken_meta_json_empties_only_its_own_row(self):
+        broken = self.base / 'P' / '.agent_reports' / 'campaigns' / '2026-12-10_broken'
+        (broken / '2026-12-11_cyc').mkdir(parents=True)
+        (broken / 'meta.json').write_text(json.dumps({'campaign': 'oops', 'cycles': ['x']}))
+        (broken / '2026-12-11_cyc' / '.cycle.json').write_text(json.dumps({'cycle_id': ['not', 'a', 'name']}))
+        page_dir = self.page(broken / '2026-12-11_cyc' / 'artifacts' / 'R1', '망가진 메타 옆 페이지')
+        bundles = {**self.registry(),
+                   'b1': self.record('bbbbbbb1', 'broken-meta', page_dir, 30),
+                   'b2': self.record('bbbbbbb2', 'bad-about', self.r33, 40, about='not a mapping'),
+                   'b3': self.record('bbbbbbb3', 'title-raises', self.model, 50)}
+        folders = self.laptop() + [{'dir': n, 'mtime': int(self.now), 'marker': m, 'files': 0, 'bytes': 0}
+                                   for n, m in (('broken-meta', 'bbbbbbb1'), ('bad-about', 'bbbbbbb2'),
+                                                ('title-raises', 'bbbbbbb3'))]
+        real_title = X.page_title
+
+        def title(path):
+            if 'phase03-split' in str(path):
+                raise RuntimeError('unreadable')
+            return real_title(path)
+
+        with mock.patch.object(X, 'page_title', side_effect=title):
+            page = self.build(bundles, folders)
+        broken_row = self.row(page, 'bbbbbbb1')
+        self.assertIn('망가진 메타 옆 페이지', broken_row)                 # the page's own title still shows
+        # meta.json fields empty, path fields kept: a cycle id that is not a name is no cycle, so the item is its folder
+        self.assertIn('>broken · 2026-12-11_cyc</button>', broken_row)
+        self.assertNotIn('oops', page)
+        self.assertIn('ClearNote 시작 화면', self.row(page, 'bbbbbbb2'))     # a bad recorded about is inferred again
+        self.assertIn('>title-raises</div>', self.row(page, 'bbbbbbb3'))    # that row's fields empty, its name shown
+        self.assertEqual(len(re.findall(r'data-id="', page)), 8)            # every other row is still listed
+
+    def test_a_marked_folder_missing_from_the_record_is_not_called_foreign(self):
+        base = self.base / 'laptop'
+        (base / 'old-hand-over').mkdir(parents=True)
+        (base / 'old-hand-over' / '.hearting-show').write_text('dddddddd\n')
+        (base / 'old-hand-over' / 'index.html').write_text('x' * 4000)
+        (base / 'AX_delivery').mkdir()
+        (base / 'AX_delivery' / 'deck.pdf').write_text('pdf')
+        done = subprocess.run(['sh', '-c', f'base={base}' + X.LISTING], capture_output=True, text=True, timeout=30)
+        folders, complete = X.parse_listing(done.stdout)
+        self.assertTrue(complete)
+        page = self.build({}, folders)
+        foreign = self.section(page, f'data-proj="{X.OTHER}"><h3>')
+        self.assertIn('AX_delivery', foreign)
+        self.assertNotIn('old-hand-over', foreign)
+        orphan = self.section(page, f'data-proj="{X.ORPHAN}"><h3>')
+        self.assertIn('기록 없는 하팅 폴더', orphan)
+        self.assertIn('old-hand-over', orphan)
+        self.assertNotIn('0 파일 · 0 B', orphan)                           # not counted, so not shown as empty
+        self.assertIn('<span class="c">2</span>', page[:page.index('<section')])  # both counted as other folders
+
+    def test_english_page_and_empty_laptop(self):
+        page = X.build({}, [], base='/home/me/', now=self.now, t=ui_text.translator('en'), lang='en')
+        self.assertIn('<title>me — handed pages</title>', page)
+        self.assertIn('0 Hearting deliveries · 0 other folders', page)
+        self.assertTrue(page.endswith('</html>\n'))
+
+
+if __name__ == '__main__':
+    unittest.main()

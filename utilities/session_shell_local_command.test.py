@@ -137,6 +137,35 @@ class LocalCommandDeliveryTest(AnswerReachesIdleShellTest):
                 self.assertEqual(self.pending_state(ref), "pending")
                 rig.stop()
 
+    def test_codex_left_stays_in_empty_chat_but_edits_drafts_and_navigates_menus(self):
+        rig = ShellRig(self, ENTRY, "codex-left", "codex", env={"ARI_CODEX_AGENTS": "1"}).start()
+
+        def keys():
+            return bytes.fromhex("".join(n.get("keys", "") for n in rig.notes()))
+
+        # In this source checkout the right end reads "hearting" without
+        # a release number. The left end is the rig's working directory.
+        def footer():
+            screen = rig.screen()
+            return screen if "? for shortcuts" in screen and any(
+                "/project" in row and "hearting" in row for row in screen.splitlines()) else None
+
+        screen = rig.wait(footer, "missing folder or Hearting footer")
+        self.assertNotIn("← for agents", screen)
+        self.assertNotIn(SID, screen)
+        left = "\x1b[D"
+        rig.type(left + "\x1bOD" + "\x1b[1;1D" + "sampledraft")
+        rig.wait(lambda: "sampledraft" in rig.screen(), "draft never reached Codex")
+        self.assertEqual(keys().split(b"warm\r")[-1], b"sampledraft")
+        rig.type(left + "\x1b[1;5D" + "\r")
+        rig.wait_for(b"DONE_PROMPT_1", "draft was not submitted")
+        self.assertIn(b"sampledraft\x1b[D\x1b[1;5D\r", keys())
+        rig.type("/agents\r")
+        rig.wait_for(b"Select model", "the synthetic local command menu never opened")
+        rig.type(left + "\r")
+        rig.wait(lambda: "MODEL_CHOSEN" in rig.local_commands(), "menu did not take Enter")
+        self.assertIn(b"/agents\r\x1b[D\r", keys())
+
     def test_codex_start_gate_reads_the_same_idle_empty_window(self):
         # Codex takes messages from its own queue; the shell's reading only gates whether an
         # interrupted thread may start (`_codex_shell_start_gate`). It is the same reading.

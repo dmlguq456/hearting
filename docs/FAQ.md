@@ -82,7 +82,9 @@ free one, or `--port 8766` chooses one.
 An HTML page an agent made (a mockup, an analysis page) comes from
 `hearting show`: one fixed `http://localhost:<port>/` address from your own
 preview server, plus a copy on your laptop when `~/.config/hearting/show.json`
-names one. `hearting show --status` says whether your browser opened it.
+names one. Each copy also rewrites one list page beside the copies
+(`<laptop dir>/index.html`): keep it open and reload it to find every page.
+`hearting show --status` says whether your browser opened it.
 
 Planned work uses one cycle folder,
 `campaigns/<campaign>/<cycle>/artifacts/`, holding `plans/` (plan, checklist,
