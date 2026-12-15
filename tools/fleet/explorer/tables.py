@@ -457,7 +457,7 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 # Spec rule 28: the folded row's cell is what the session is on now, in
                 # the NOW cell's own colors (bright while it works or waits); the last
                 # input moves to the unfolded lines.
-                now = session.get("now")
+                now = _now_display(session)
                 now_text = _clip(str(now or "·"), max(0, now_end - now_start))
                 grid.put(now_start, y, now_text, _now_key(session) if now else "dim",
                          limit=now_end)
@@ -468,7 +468,7 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
             if session_table and c["now"] is None:
                 # The repo page keeps the same table columns; a narrow pane puts
                 # the session's NOW directly below its session.
-                now = session.get("now")
+                now = _now_display(session)
                 grid.put(x + IND + 3, y, _clip(str(now or "·"), max(0, right - x - IND - 4)),
                          _now_key(session) if now else "dim", limit=right)
                 y += 1
@@ -829,7 +829,7 @@ def _session_unfold(grid, vm, x, use, y, session, c, now_shown=False, title_whol
         y += 1
     if c["now"] is None and not now_shown:
         grid.put(x_lab, y, "NOW", "label")
-        now = session.get("now")
+        now = _now_display(session)
         for line in (_wrap_cells(now, x + use - x_val) if now else ["·"]):
             grid.put(x_val, y, line, "now_sub" if now else "dim")
             y += 1
@@ -1703,6 +1703,18 @@ def _overview_harness_end(use, c):
         return None
     end = use - AGE_W - c.get("gap", GAP)
     return end if end - c["h"] >= 5 else None
+
+
+def _now_display(session):
+    """The NOW line with the in-progress tidy stage appended when present.
+
+    The activity summary itself is never rewritten; the stage rides the same
+    line after it (or alone when there is no summary)."""
+    now = str(session.get("now") or "")
+    stage = str(session.get("tidy_stage") or "")
+    if stage and now:
+        return f"{now} · {stage}"
+    return stage or now
 
 
 def _clip(text, width):

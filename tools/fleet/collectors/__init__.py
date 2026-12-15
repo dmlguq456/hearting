@@ -461,12 +461,31 @@ def shell_upgrade_view(sessions):
         by_key.setdefault((row.get("harness"), row.get("sid")), []).append(row)
     for session in sessions:
         session.shell_upgrade_reason = None
+        session.tidy_stage = ""
         sids = [sid for sid in (session.session_id,
                                 *(getattr(session, "session_aliases", None) or ())) if sid]
         rows = [row for sid in sids for row in by_key.get((session.harness, sid), ())]
         if len(rows) != 1:
             continue
         binding = rows[0]
+        # Tidy stage for this exact window, on the panel's own terms: the
+        # finished result line wins (waiting_notice_display), otherwise the
+        # in-progress stage from the reservation record. Any failure leaves
+        # the row exactly as it was (tidy_stage stays "").
+        try:
+            import session_tidy
+
+            _harness = binding.get("harness") or session.harness or ""
+            _sid = binding.get("sid") or session.session_id or ""
+            _seat = session_tidy.resolve_seat(
+                _harness, cwd=getattr(session, "cwd", None), env={}, sid=_sid)
+            _notice = session_tidy.waiting_notice_display(
+                _seat, _harness, _sid, with_level=True)[0]
+            if not _notice:
+                _stage, _paths = session_tidy.stage_notice_display(_seat, _harness, _sid)
+                session.tidy_stage = _stage or ""
+        except Exception:
+            session.tidy_stage = ""
         try:
             session.old_shell = session_shell.release_behind(binding) is True
             # A merged background row describes the viewer's window. For all

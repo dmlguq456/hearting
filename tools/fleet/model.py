@@ -641,6 +641,10 @@ class Session:
     association_ambiguity: Optional[str] = None
     _context_evidence: Optional[ContextEvidence] = field(default=None, repr=False, compare=False)
     _refresh_source: Optional[dict] = field(default=None, repr=False, compare=False)
+    # In-progress tidy stage sentence for this exact window (display only):
+    # set by the collectors pass from session_tidy.stage_notice_display when
+    # no finished tidy result is waiting; "" everywhere else.
+    tidy_stage: str = ""
 
     def to_dict(self):
         return _public_value(self)

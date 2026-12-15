@@ -482,6 +482,7 @@ def _session_records(snapshot, now, resolver):
             "title": _text(_get(session, "title", "name")),
             "context": context, "window": window,
             "now": _text(_get(session, "summary", "now")),
+            "tidy_stage": _text(_get(session, "tidy_stage")),
             "last_input": _last_input(_get(session, "_prompt_display"), now),
             "received_inputs": [],
             "ask": _ask_kind(session) if state == "blocked" else None,
