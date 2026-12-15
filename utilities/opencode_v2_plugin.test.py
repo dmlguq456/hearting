@@ -1336,6 +1336,105 @@ await run('history', 'idle', true)
                                 env=env, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_v2_peer_delivery_holds_new_send_for_archived_session(self):
+        # A session archived after registration (get reports time.archived)
+        # must not start a new prompt, while an already queued receipt in the
+        # same batch is still reconciled. An idle stamp consumed during the
+        # wait/history reads must not clear the hold within the pass, and a
+        # later unarchived get resumes the send exactly once.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for the native plugin harness")
+        script = r'''
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+const source = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
+const extract = (begin, end) => {
+  const a = source.indexOf(begin), b = source.indexOf(end, a)
+  assert.ok(a >= 0 && b > a)
+  return source.slice(a, b)
+}
+const code = extract('function pendingPeerSdkData(', 'function pendingPeerSdkNoContent(') +
+  extract('async function pendingPeerDeliveryV2(', '// What the prompt hook may know') +
+  '\npendingPeerDeliveryV2'
+const ok = data => ({data, response: {ok: true, status: 200}})
+async function run(archivedFirst, freshFirst, staleIdle, archiveDuring = false, otherArchive = false) {
+  const events = [], queried = [], states = new Map()
+  let archivedNow = archivedFirst
+  let injected = false
+  const row = {ref: 'new', state: 'pending', text: 'new'}
+  const old = {ref: 'old', state: 'queued', text: 'old', actual_message_id: 'seen'}
+  const history = [{info: {id: 'seen', sessionID: 'A', role: 'user'}, text: old.text}]
+  const rows = freshFirst ? [row, old] : [old, row]
+  const session = {
+    get: async () => ok(archivedNow ? {id: 'A', time: {archived: 123}} : {id: 'A', time: {}}),
+    wait: async () => { if (staleIdle) states.set('A', 'idle') },
+    messages: async () => {
+      if (staleIdle) states.set('A', 'idle')
+      if ((archiveDuring || otherArchive) && !injected) {
+        injected = true
+        states.set(archiveDuring ? 'A' : 'B', 'archived')
+      }
+      return ok(history)
+    },
+    promptAsync: async ({path, body}) => {
+      events.push('prompt:' + path.id)
+      history.push({info: {id: 'sent', sessionID: path.id, role: 'user'}, text: body.parts[0].text})
+      return {response: {ok: true}}
+    },
+  }
+  const ctx = {client: {session}, permission: {async list({sessionID}) {
+    queried.push(sessionID)
+    return []
+  }}}
+  const send = vm.runInNewContext(code, {
+    setTimeout, clearTimeout, AbortController, pendingPeerStatus: states, pendingPeerBusy: new Set(),
+    pendingPeerTrace: () => {}, carrierOrigin: () => '/fixture', pendingPeerIsNativeRoot: () => true,
+    pendingPeerRoot: () => true, pendingPeerCommandAsync: async () => rows,
+    pendingPeerProcessIdentity: () => ({pid: 1, start: '1'}),
+    promptText: m => m.text, peerSendText: r => r.text,
+    pendingPeerCommand: (_, [op, ref]) => {
+      events.push(op + ':' + ref)
+      return {...row, state: op === '--reserve' ? 'pending' : 'unverified', rpc_claim: {token: 't'}}
+    },
+    pendingPeerTransitionAsync: async (_, [op, ref]) => { events.push(op + ':' + ref); return true },
+  })
+  const sent = ['--reserve:new', '--begin-write:new', 'prompt:A', '--queued:new']
+  const label = JSON.stringify({archivedFirst, freshFirst, staleIdle, archiveDuring, otherArchive})
+  await send(ctx, 'A')
+  if (archivedFirst || archiveDuring) {
+    // Receipt preserved, new send held before any reserve/prompt/query.
+    assert.deepEqual(events, ['--received:old'], label)
+    assert.deepEqual(queried, [], label)
+    // Unarchive: the next get reports no archive time (and any notice
+    // marker is cleared) and the send resumes.
+    archivedNow = false
+    states.delete('A')
+    rows.splice(0, rows.length, row)
+    events.length = 0
+    await send(ctx, 'A')
+    assert.deepEqual(queried, ['A'], label)
+    assert.deepEqual(events, sent, label)
+    return
+  }
+  assert.deepEqual(queried, ['A'], label)
+  assert.deepEqual(events, freshFirst ? [...sent, '--received:old'] : ['--received:old', ...sent], label)
+}
+await run(true, false, false)
+await run(true, true, false)
+await run(true, false, true)
+await run(true, true, true)
+await run(false, false, false, true)
+await run(false, true, false, false, true)
+await run(false, false, false)
+await run(false, true, false)
+'''
+        env = dict(BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+        result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_v2_idle_event_delivery_consumes_following_events_before_sending(self):
         # The subscribe loop awaits the idle handler, and the handler awaited the
         # whole delivery: a form/work event arriving during the history read was

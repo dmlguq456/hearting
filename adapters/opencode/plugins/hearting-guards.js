@@ -2905,6 +2905,20 @@ function createCompletionCarrier(ctx) {
       const idle = sessions.get(sid)?.idle
       if (idle) idle.ready = true
     },
+    // Registration-lifetime archive notices: only an already-registered
+    // session is marked, so a stray notice cannot create state.
+    archiveNotice(sid) {
+      const entry = sessions.get(sid)
+      if (!entry) return false
+      entry.archived = true
+      return true
+    },
+    unarchiveNotice(sid) {
+      const entry = sessions.get(sid)
+      if (!entry) return false
+      entry.archived = false
+      return true
+    },
     // A finished turn also looks past its own records (a seat handover stores them elsewhere).
     async idle(sid) {
       if (!sid) return
@@ -2915,6 +2929,7 @@ function createCompletionCarrier(ctx) {
     },
     forget(sid) {
       sessions.delete(sid); status.delete(sid); forgetDeferred(sid, [...deferredIds(sid)])
+      if (pendingPeerStatus.get(sid) === "archived") pendingPeerStatus.delete(sid)
       recipientCache.delete(sid)
       opened.delete(sid)
       skips.delete(sid)
@@ -2924,6 +2939,9 @@ function createCompletionCarrier(ctx) {
       disposed = true
       if (timer) clearInterval(timer); timer = null
       if (rearmTimer) clearInterval(rearmTimer); rearmTimer = null
+      for (const sid of sessions.keys()) {
+        if (pendingPeerStatus.get(sid) === "archived") pendingPeerStatus.delete(sid)
+      }
       sessions.clear()
     },
   }
@@ -3693,6 +3711,14 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       pendingPeerTrace(ctx, sid, "native-root", "rejected", { host: "v2" })
       return "not-root-session"
     }
+    // Archived after registration: this pass's get is the authority and the
+    // status map carries the same marker so an archive notice consumed
+    // during the wait/history reads holds this pass too. Idle stamps cannot
+    // overwrite the marker; receipt recovery below still runs, only a new
+    // send is held, and a later unarchived get (or unarchived notice) resumes it.
+    const archived = !!info?.time?.archived
+    if (archived) pendingPeerStatus.set(sid, "archived")
+    else if (pendingPeerStatus.get(sid) === "archived") pendingPeerStatus.delete(sid)
     const rows = await pendingPeerCommandAsync(sid)
     if (!Array.isArray(rows)) { pendingPeerTrace(ctx, sid, "pending", "pending-read-unavailable"); return "pending-read-unavailable" }
     if (!rows.length) return "no-pending-rows"
@@ -3705,6 +3731,17 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     if (!messages) { pendingPeerTrace(ctx, sid, "native-history", "unavailable", { host: "v2" }); return "history-unavailable" }
     let sent = false
     let permissionHeld
+    let archivedHeld = false
+    const holdArchived = () => {
+      if (archived || pendingPeerStatus.get(sid) === "archived") {
+        if (!archivedHeld) {
+          archivedHeld = true
+          pendingPeerTrace(ctx, sid, "guard", "archived-held", { host: "v2" })
+        }
+        return true
+      }
+      return false
+    }
     for (const row of rows.slice(0, 5)) {
       if (!row || typeof row.ref !== "string" || !row.ref || typeof row.text !== "string") continue
       const matches = exact(messages, row)
@@ -3723,6 +3760,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       }
       // One send per pass: the prompt starts a native turn, so the session is busy afterwards.
       if (sent || row.state !== "pending") continue
+      if (holdArchived()) continue
       // The wait, history read or an earlier receipt may have yielded to a
       // status change. Hold new sends but still reconcile later history matches.
       if (locallyBlocked()) continue
@@ -3741,6 +3779,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
         }
         // A same-session event may have arrived during the permission read.
         if (locallyBlocked()) continue
+        if (holdArchived()) continue
       }
       if (permissionHeld) continue
       if (ctx.deliverySignal?.aborted || ctx.armedSessions?.get(sid) !== registration) continue
@@ -4089,13 +4128,22 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     if (event && event.type === "session.status") {
       const statusSid = event.properties?.sessionID || ""
       const statusType = event.properties?.status?.type || ""
-      if (statusSid && statusType) pendingPeerStatus.set(statusSid, String(statusType).toLowerCase())
+      if (statusSid && statusType && pendingPeerStatus.get(statusSid) !== "archived") pendingPeerStatus.set(statusSid, String(statusType).toLowerCase())
       completionCarrier.status(statusSid, statusType)
       observeCompactRuntimeStatus(ctx, statusSid, statusType)
     }
+    if (event && event.type === "session.archived") {
+      const sid = event.properties?.sessionID || ""
+      if (sid && completionCarrier.archiveNotice(sid)) pendingPeerStatus.set(sid, "archived")
+    }
+    if (event && event.type === "session.unarchived") {
+      const sid = event.properties?.sessionID || ""
+      if (sid && completionCarrier.unarchiveNotice(sid)
+          && pendingPeerStatus.get(sid) === "archived") pendingPeerStatus.delete(sid)
+    }
     if (event && ["question.asked", "permission.asked"].includes(event.type)) {
       const sid = event.properties?.sessionID || ""
-      if (sid) { pendingPeerStatus.set(sid, "blocked"); completionCarrier.status(sid, "blocked") }
+      if (sid) { if (pendingPeerStatus.get(sid) !== "archived") pendingPeerStatus.set(sid, "blocked"); completionCarrier.status(sid, "blocked") }
       observeCompactRuntimeStatus(ctx, sid, "blocked")
       if (sid) noteInteractionRequest(sid, event.properties?.id, "open")
       if (sid && !isWorkerSession()) {
@@ -4105,7 +4153,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     }
     if (event && ["question.replied", "question.rejected", "permission.replied"].includes(event.type)) {
       const sid = event.properties?.sessionID || ""
-      if (sid) { pendingPeerStatus.set(sid, "working"); completionCarrier.status(sid, "working") }
+      if (sid) { if (pendingPeerStatus.get(sid) !== "archived") pendingPeerStatus.set(sid, "working"); completionCarrier.status(sid, "working") }
       observeCompactRuntimeStatus(ctx, sid, "working")
       if (sid) noteInteractionRequest(sid, event.properties?.requestID, "closed")
       if (sid && !isWorkerSession()) {
@@ -4115,7 +4163,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     }
     if (event && event.type === "session.idle") {
       const eventSid = (event.properties && event.properties.sessionID) || ""
-      if (eventSid) pendingPeerStatus.set(eventSid, "idle")
+      if (eventSid && pendingPeerStatus.get(eventSid) !== "archived") pendingPeerStatus.set(eventSid, "idle")
       if (eventSid && ctx.nativeHost === "v2") completionCarrier.status(eventSid, "idle")
       // The turn ended: a secret answer's text a model call carried goes before this idle's delivery.
       if (eventSid) endPeerSecretTurn(eventSid)
