@@ -311,6 +311,23 @@ class SummaryAndIdempotenceTest(TidyApplyCase):
 
 class UndoTest(TidyApplyCase):
 
+    def test_undo_of_a_different_operator_preserves_the_first_record(self):
+        original = self.seed("durable", "lesson", "Check the condition x>=5 before continuing.")
+        before = self.rows()[original]
+        changed = "Check the condition x<=5 before continuing."
+        result, batch = self.apply([self.add_action(1, body=changed)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        added = self.result_json(batch)["added"]
+        self.assertEqual(len(added), 1)
+        self.assertEqual(self.rows()[added[0]][5], changed)
+        self.assertEqual(self.rows()[original], before)
+
+        undo = self.mem("tidy-undo", batch)
+        self.assertEqual(undo.returncode, 0, undo.stderr)
+        after = self.rows()
+        self.assertEqual(after[original], before)
+        self.assertNotEqual(after[added[0]][0], "active")
+
     def test_apply_then_undo_returns_the_old_records_and_deletes_nothing(self):
         old = self.seed("durable", "lesson", "an old lesson that the batch will replace")
         hot = self.seed("durable", "lesson", "a lesson that the batch will reinforce")

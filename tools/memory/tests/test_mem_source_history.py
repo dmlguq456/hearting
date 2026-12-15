@@ -192,6 +192,19 @@ class SourceHistoryTest(unittest.TestCase):
         self.mem("history", first, "--restore", "1", cwd=self.other_project)
         self.assertEqual(self.row(first)[0], FIRST)
 
+    def test_ordinary_source_update_keeps_a_pending_thread_without_expiry(self):
+        source = "fixture:pending-thread"
+        kind = dict(tier="working", rtype="thread")
+        rid = self.written_id(self.add(FIRST, source, "--requires-consume", **kind))
+        self.assertEqual(self.written_id(self.add(SECOND, source, **kind)), rid)
+        self.assertEqual(self.row(rid), (SECOND, "pending", "active"))
+        with sqlite3.connect(self.store / "memory.db") as con:
+            query = "SELECT expires FROM records WHERE id=?"
+            self.assertIsNone(con.execute(query, (rid,)).fetchone()[0])
+            self.mem("consume", rid)
+            self.assertEqual(self.row(rid), (SECOND, "consumed", "active"))
+            self.assertIsNotNone(con.execute(query, (rid,)).fetchone()[0])
+
     def test_pending_handoff_keeps_id_and_stays_pending(self):
         source = "handoff:test-thread"
         first = self.written_id(self.add(
