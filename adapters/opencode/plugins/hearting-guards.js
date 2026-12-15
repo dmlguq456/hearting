@@ -1377,6 +1377,8 @@ async function setupOpenCodeV2(ctx) {
       project: ctx.project,
     },
   }
+  legacyContext.followUpInvalidated = (targetSid) =>
+    followUpTickets.get(legacyContext)?.get(targetSid)?.invalidated === true
   registerPaneContext(legacyContext)
   const hooks = await AgentHarnessGuards(legacyContext, { initialize: false })
 
@@ -2368,6 +2370,9 @@ function createCompletionCarrier(ctx) {
   let peerSweep = null
   let rearmTimer = null
   let rearming = false
+  const followUps = new Map()   // sid -> {ticket, promise, again} idle-event follow-up slots
+  const inflight = new Map()    // sid -> promise of the timer's deliver+watch chain
+  let disposed = false
   const prompter = () => ctx.client?.session
   const available = () => !isWorkerSession() && typeof prompter()?.promptAsync === "function"
   const skips = new Map()
@@ -2714,6 +2719,37 @@ function createCompletionCarrier(ctx) {
     }
   }
 
+  const ticketValid = (sid, slot) =>
+    !disposed && followUps.get(sid) === slot && !slot.ticket.invalidated
+  // One sid's idle follow-up, run by the timer tick: wait out any completion or
+  // watch work already in flight for this sid, then peer delivery, then the
+  // completion pass (deliver(sid, false), so handover-stored records are
+  // included) and watch wake, in that order. A second idle arriving while this
+  // runs queues exactly one more round; a delete/dispose invalidates the ticket
+  // and stops the sequence before the next step.
+  function startFollowUp(sid, slot) {
+    if (slot.promise) return slot.promise
+    slot.promise = (async () => {
+      try {
+        for (;;) {
+          slot.again = false
+          const prior = inflight.get(sid)
+          if (prior) { try { await prior } catch {} }
+          if (!ticketValid(sid, slot)) break
+          await pendingPeerDelivery(ctx, sid).catch(() => {})
+          if (!ticketValid(sid, slot)) break
+          await deliver(sid, false).catch(() => {})
+          if (ticketValid(sid, slot)) await watchWake(sid).catch(() => {})
+          if (!slot.again) break
+        }
+      } finally {
+        slot.promise = null
+        if (followUps.get(sid) === slot && !slot.again) followUps.delete(sid)
+      }
+    })()
+    return slot.promise
+  }
+
   return {
     async activate(sid) {
       if (!sid || !available()) return false
@@ -2744,9 +2780,19 @@ function createCompletionCarrier(ctx) {
             // until then, so a pass started beside it would always turn back), and not at all
             // when the carrier just opened this session's turn.
             opened.delete(id)
-            deliver(id).catch(() => {}).finally(() => {
-              if (status.get(id) === "idle" && !opened.has(id)) watchWake(id).catch(() => {})
-            })
+            const slot = followUps.get(id)
+            if (slot) {
+              // An idle follow-up owns this sid: the slot runner sequences peer,
+              // completion and watch for it; do not start the normal arms beside it.
+              if (!slot.promise) startFollowUp(id, slot)
+              continue
+            }
+            const chain = (async () => {
+              await deliver(id).catch(() => {})
+              if (status.get(id) === "idle" && !opened.has(id)) await watchWake(id).catch(() => {})
+            })()
+            inflight.set(id, chain)
+            chain.finally(() => { if (inflight.get(id) === chain) inflight.delete(id) })
             // A just-armed resting session has no local status yet (no event ever recorded one):
             // it is still a peer candidate, and the V2 pass's own native wait is the idle proof.
             if (status.get(id) === "idle" || (v2 && status.get(id) === undefined)) idlePeers.push(id)
@@ -2857,6 +2903,20 @@ function createCompletionCarrier(ctx) {
       } finally { busy.delete(sid) }
     },
     status(sid, type) { if (sid && type) status.set(sid, type) },
+    // Record an idle follow-up for the timer slot runner (startFollowUp). A
+    // second idle while one is pending coalesces into the same slot; while one
+    // is running it queues exactly one more round.
+    markIdle(sid) {
+      if (!sid || disposed || isWorkerSession()) return
+      let bySid = followUpTickets.get(ctx)
+      if (!bySid) { bySid = new Map(); followUpTickets.set(ctx, bySid) }
+      const existing = followUps.get(sid)
+      if (existing) { existing.again = true; return }
+      const prior = bySid.get(sid)
+      const ticket = prior && !prior.invalidated ? prior : { invalidated: false }
+      bySid.set(sid, ticket)
+      followUps.set(sid, { ticket, promise: null, again: false })
+    },
     // A finished turn also looks past its own records (a seat handover stores them elsewhere).
     async idle(sid) {
       if (!sid) return
@@ -2865,8 +2925,20 @@ function createCompletionCarrier(ctx) {
       await deliver(sid, false)
       await watchWake(sid)
     },
-    forget(sid) { sessions.delete(sid); status.delete(sid); forgetDeferred(sid, [...deferredIds(sid)]) },
-    dispose(silent = false) { if (!silent) log("dispose", "", "context-disposed", { sessions: [...sessions] }); if (timer) clearInterval(timer); timer = null; if (rearmTimer) clearInterval(rearmTimer); rearmTimer = null; sessions.clear() },
+    forget(sid) {
+      sessions.delete(sid); status.delete(sid); forgetDeferred(sid, [...deferredIds(sid)])
+      const slot = followUps.get(sid)
+      if (slot) { slot.ticket.invalidated = true; followUps.delete(sid) }
+    },
+    dispose(silent = false) {
+      if (!silent) log("dispose", "", "context-disposed", { sessions: [...sessions] })
+      disposed = true
+      for (const slot of followUps.values()) slot.ticket.invalidated = true
+      followUps.clear()
+      if (timer) clearInterval(timer); timer = null
+      if (rearmTimer) clearInterval(rearmTimer); rearmTimer = null
+      sessions.clear()
+    },
   }
 }
 
@@ -3120,6 +3192,10 @@ function reconnectPeerObligations() {
 const pendingPeerBusy = new Set()
 const pendingPeerStatus = new Map()
 const pendingPeerTraceAt = new Map()
+// Idle follow-up tickets per plugin ctx: a mark left by an idle event, shared with
+// the in-flight delivery pass so a delete/dispose landing mid-pass still holds the
+// new send at reserve time. A missing ticket (timer/rearm-only path) never holds.
+const followUpTickets = new WeakMap()
 
 function pendingPeerTrace(ctx, sid, stage, reason, extra = {}) {
   const key = `${sid}:${stage}:${reason}`
@@ -3599,6 +3675,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     return true
   }
   if (locallyBlocked()) return "root-or-status-blocked"
+  const statusAtEntry = pendingPeerStatus.get(sid)
   const origin = carrierOrigin(ctx)
   if (!origin) return "root-or-status-blocked"
   pendingPeerBusy.add(sid)
@@ -3683,6 +3760,9 @@ async function pendingPeerDeliveryV2(ctx, sid) {
         if (locallyBlocked()) continue
       }
       if (permissionHeld) continue
+      // A delete/dispose that landed while this pass was in flight invalidates
+      // the idle follow-up: never open a new send for it.
+      if (ctx.followUpInvalidated?.(sid) === true) continue
       const identity = pendingPeerProcessIdentity()
       if (!identity) return "claim-unavailable"
       const reserved = pendingPeerCommand(sid, ["--reserve", row.ref,
@@ -3719,7 +3799,11 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       const mid = saved.length === 1 ? saved[0].info.id : ""
       const queued = typeof mid === "string" && !!mid
         && await pendingPeerTransitionAsync(sid, ["--queued", row.ref, "--message-id", mid])
-      if (queued) pendingPeerStatus.set(sid, "submitted")
+      // A late submitted must not overwrite a status observed while this pass
+      // was in flight (busy/blocked/idle from a newer event).
+      if (queued && pendingPeerStatus.get(sid) === statusAtEntry) {
+        pendingPeerStatus.set(sid, "submitted")
+      }
       pendingPeerTrace(ctx, sid, "prompt", queued ? "persisted-queued" : "persisted-unverified", {
         refs: [row.ref], prompt_accepted: accepted, match_count: saved.length, host: "v2",
       })
@@ -4060,6 +4144,11 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
       observePaneCallback(ctx, "session.idle", eventSid)
       const exactCurrentRoot = eventSid && pendingPeerRoot(ctx, eventSid)
       if (exactCurrentRoot && (paneNativeOrigin?.bare || ctx.nativeHost === "v2")) completionCarrier.env(eventSid)
+      // V2: record this sid's idle follow-up before the first async work below.
+      // The timer slot runs it later, so this handler returns and the subscribe
+      // loop keeps consuming the next events in order instead of waiting behind
+      // the delivery (which would send before a following form/start is seen).
+      if (exactCurrentRoot && ctx.nativeHost === "v2") completionCarrier.markIdle(eventSid)
       if (eventSid && (exactCurrentRoot || paneNativeOrigin?.bare)) {
         const binding = paneContexts.get(ctx)
         pendingPeerTrace(ctx, eventSid, "idle-event", exactCurrentRoot
@@ -4082,8 +4171,13 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
         await projectPane(eventSid, ctx)
       }
       spawnCheckpoint(eventSid)
-      await pendingPeerDelivery(ctx, eventSid)
-      completionCarrier.idle(eventSid).catch(() => {})
+      if (ctx.nativeHost === "v2") {
+        // Peer -> completion -> watch sequencing for this sid is owned by the
+        // timer slot runner (marked above); do not await it here.
+      } else {
+        await pendingPeerDelivery(ctx, eventSid)
+        completionCarrier.idle(eventSid).catch(() => {})
+      }
       // Liveness side-channel: touch the heartbeat for the active dispatch slug
       // so dispatch-liveness.py can detect stale/crashed headless sessions even
       // when the OpenCode SQLite session mtime is inconclusive.
