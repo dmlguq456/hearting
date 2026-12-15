@@ -434,7 +434,7 @@ def _request_lineage(read_context):
 
 
 def _predecessors(harness, sid, *, read_context=None):
-    """Sessions whose confirmed successor is ``sid`` (reverse lineage, verified forward)."""
+    """Qualified sessions whose confirmed endpoint is ``(harness, sid)``."""
     with _request_lineage(read_context) as context:
         return _find_predecessors(harness, sid, context)
 
@@ -444,25 +444,27 @@ def _find_predecessors(harness, sid, read_context):
         import dispatch_seat_handover as handover
         from peer_read_context import PeerReadContext
         context = read_context or PeerReadContext(compact_lineage=True)
-        graph = (handover._pass_lineage_graph(context, reuse_compact=getattr(context, "compact_lineage", False))
-                 if read_context is not None
-                 else handover.lineage_graph(read_context=context))
-        reverse = {}
-        for edge_harness, origin, target in graph.edges:
-            if edge_harness == harness:
+        with getattr(context, "pinned_lineage", contextlib.nullcontext)():
+            graph = (handover._pass_lineage_graph(context, reuse_compact=getattr(context, "compact_lineage", False))
+                     if read_context is not None
+                     else handover.lineage_graph(read_context=context))
+            reverse = {}
+            for origin, target in graph.seat_edges:
                 reverse.setdefault(target, set()).add(origin)
-        found, pending = [], list(reverse.get(sid, ()))
-        seen = {sid}
-        while pending:
-            origin = pending.pop()
-            if origin in seen or not _SAFE.fullmatch(origin or ""):
-                continue
-            seen.add(origin)
-            if follow({"harness": harness, "session_id": origin},
-                      read_context=context).get("session_id") == sid:
-                found.append(origin)
-            pending.extend(reverse.get(origin, ()))
-        return found
+            current = (harness, sid)
+            found, pending, seen = [], list(reverse.get(current, ())), {current}
+            while pending:
+                origin = pending.pop()
+                if origin in seen:
+                    continue
+                seen.add(origin)
+                old_harness, old_sid = origin
+                if old_harness in _HARNESSES and _SAFE.fullmatch(old_sid):
+                    endpoint = follow({"harness": old_harness, "session_id": old_sid}, read_context=context)
+                    if (endpoint["harness"], endpoint["session_id"]) == current:
+                        found.append(origin)
+                pending.extend(reverse.get(origin, ()))
+            return found
     except Exception:  # noqa: BLE001
         return []
 
@@ -973,6 +975,14 @@ def reserve_message(request_id, *, label=None, digest=None, received=None):
         return record, entry
 
 
+class ReportRecipientChanged(ValueError):
+    """The reporting session lost the request before a new report was reserved."""
+
+    def __init__(self, recipient):
+        super().__init__("recipient-handed-over")
+        self.recipient = recipient
+
+
 def reserve_report(request_id, *, kind, revision, result="", remaining="", artifact="",
                    reporter=None, digest=None, received=None):
     """Reserve one report: ``(record, reservation)``; its number is fixed here.
@@ -1008,10 +1018,18 @@ def reserve_report(request_id, *, kind, revision, result="", remaining="", artif
         late = target.get("state") != "current" or record["state"] in _CLOSED_STATES
         number = max([r["n"] for r in record["reports"]] + [e["n"] for e in _sending(record, "report")]
                      + [0]) + 1
+        if reporter is not None:
+            if not _endpoint(reporter):
+                raise ValueError("reporter-not-recipient")
+            # This is the admission boundary for a new report. The caller may
+            # have observed a different recipient before entering the lock.
+            recipient = current_recipient(record)
+            if not _same(recipient, reporter):
+                raise ReportRecipientChanged(recipient)
         entry = _reservation(record, "report", "late-report" if late else "report", revision, number,
                              kind=kind, result=clean(result, _RESULT_LIMIT),
                              remaining=clean(remaining, 400), artifact=clean(artifact, 300),
-                             reporter=_identity(reporter) if _endpoint(reporter) else None,
+                             reporter=_identity(reporter) if reporter is not None else None,
                              late=late)
         if discussion:
             entry["discussion_digest"] = digest
@@ -1107,7 +1125,7 @@ def session_requests(harness, sid, *, read_context=None):
 
 def _session_requests(harness, sid, read_context):
     predecessors = _find_predecessors(harness, sid, read_context)
-    keys = {"%s:%s" % (harness, sid)} | {"%s:%s" % (harness, old) for old in predecessors}
+    keys = {f"{h}:{s}" for h, s in [(harness, sid), *predecessors]}
     me = {"harness": harness, "session_id": sid}
     out, received = [], []
     for request_id, (requester_key, recipient_key) in sorted(_index().items()):

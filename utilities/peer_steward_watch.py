@@ -45,6 +45,7 @@ _WATCH_TRANSITION_LOCK_BUDGET_SEC = 0.2
 _WATCH_RECEIPT_CONTENDED = "contended"
 _WATCH_RECEIPT_PENDING = "pending"
 _WATCH_RECEIPT_EXPIRED = "watch-deadline"
+_TARGET_RELEASED = "target-released"
 
 
 class _WatchTransitionLockBusy(RuntimeError):
@@ -247,19 +248,15 @@ class _WatchCloseEvidence:
     """Memoized native lifetime and lineage evidence for one close pass."""
 
     def __init__(self, recipient_census=None):
-        self._chain = {}
+        self._targets = {}
         self._liveness = {}
 
-    def chain_end(self, harness, sid):
+    def target(self, harness, sid):
         key = (harness, sid)
-        if key not in self._chain:
-            try:
-                import dispatch_seat_handover as handover
-                graph = handover.lineage_graph()
-                self._chain[key] = handover._chain_end(graph, harness, sid)
-            except Exception:
-                self._chain[key] = (sid, "unresolved")
-        return self._chain[key]
+        if key not in self._targets:
+            import dispatch_seat_handover as handover
+            self._targets[key] = handover.resolve_recipient("watch-target", harness=harness, session=sid)
+        return self._targets[key]
 
     def liveness(self, harness, sid, agent=None):
         key = (harness, sid)
@@ -282,8 +279,7 @@ def _watch_close_reason(watch_id, arm, evidence):
     target_harness, target_sid = expected.get("harness"), expected.get("session_id")
     if (isinstance(target_harness, str) and isinstance(target_sid, str)
             and target_harness not in {"", "-"} and target_sid not in {"", "-"}):
-        end, disposition = evidence.chain_end(target_harness, target_sid)
-        if disposition == "successor" and end != target_sid:
+        if evidence.target(target_harness, target_sid).state == "confirmed":
             return "session-replaced"
         if evidence.liveness(target_harness, target_sid, expected) == "ended":
             return "session-ended"
@@ -639,15 +635,14 @@ def _read_json(path):
 
 
 def _publish_observation(paths, observation):
-    """Every observation write, one at a time under the watch's observation lock; a stale
-    non-terminal one never replaces a pending end request (retire, closed steward,
-    release). Returns what is stored."""
+    """Serialize observations and preserve a pending release through terminal races."""
     fd = _open_lock(paths.lock.with_name(paths.lock.stem + ".observation.lock"))
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         current = _read_json(paths.observation)
         if (isinstance(current, dict) and current.get("state") == "terminal_pending"
-                and observation.get("state") != "terminal_pending"):
+                and (observation.get("state") != "terminal_pending"
+                     or current.get("reason") == _TARGET_RELEASED)):
             return current
         _write_json_atomic(paths.observation, observation)
         return observation
