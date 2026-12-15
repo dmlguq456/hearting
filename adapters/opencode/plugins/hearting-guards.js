@@ -1377,8 +1377,9 @@ async function setupOpenCodeV2(ctx) {
       project: ctx.project,
     },
   }
-  legacyContext.followUpBegin = (targetSid) => followUpBegin(legacyContext, targetSid)
-  legacyContext.peerStatusGeneration = (targetSid) => peerStatusGenerations.get(targetSid) || 0
+  // An arm belongs to this plugin instance and this lifetime of the session.
+  legacyContext.armedSessions = new Map()
+  legacyContext.deliverySignal = controller.signal
   registerPaneContext(legacyContext)
   const hooks = await AgentHarnessGuards(legacyContext, { initialize: false })
 
@@ -1662,7 +1663,7 @@ async function setupOpenCodeV2(ctx) {
         if (native.type === "session.deleted") {
           contextObservations.delete(sessionID)
           // Invalidate at consumption time, before any awaited handler work below.
-          followUpInvalidate(legacyContext, sessionID)
+          legacyContext.armedSessions.delete(sessionID)
         }
         if (native.type === "session.deleted" && v2WorkerSessions.has(sessionID)) {
           v2WorkerSessions.delete(sessionID)
@@ -2351,7 +2352,8 @@ function carrierCommand(action, sid, handed, observe = () => {}, synchronous = f
 }
 
 function createCompletionCarrier(ctx) {
-  const sessions = new Set()
+  // A fresh registration for the same id never inherits the former one's work.
+  const sessions = ctx.armedSessions ?? new Map()
   const status = new Map()
   const busy = new Set()
   const recipientCache = new Map()
@@ -2374,11 +2376,9 @@ function createCompletionCarrier(ctx) {
   let peerSweep = null
   let rearmTimer = null
   let rearming = false
-  const followUps = new Map()   // sid -> {ready, again} idle-event follow-up marks
-  const inflight = new Map()    // sid -> promise of the timer's deliver+watch chain
   let disposed = false
   const prompter = () => ctx.client?.session
-  const available = () => !isWorkerSession() && typeof prompter()?.promptAsync === "function"
+  const available = () => !disposed && !isWorkerSession() && typeof prompter()?.promptAsync === "function"
   const skips = new Map()
   const command = (action, sid, handed) => carrierCommand(action, sid, handed,
     (reason, extra) => log("command", sid, reason, extra))
@@ -2410,10 +2410,11 @@ function createCompletionCarrier(ctx) {
   // Sessions whose completion carrier opened a turn; the timer's watch pass leaves those to it.
   const opened = new Set()
   async function watchWake(sid) {
-    if (!sid || busy.has(sid) || !available() || knownChildSession(sid)) return
+    const registration = sessions.get(sid)
+    if (!registration || busy.has(sid) || !available() || knownChildSession(sid)) return
     if (["busy", "retry", "blocked", "working"].includes(status.get(sid))) return
     await loadRoots(sid)
-    if (!watchReceiptWaiting(roots, sid)) return
+    if (sessions.get(sid) !== registration || !watchReceiptWaiting(roots, sid)) return
     busy.add(sid)
     let timeout
     try {
@@ -2426,7 +2427,7 @@ function createCompletionCarrier(ctx) {
       if (!rows.length) { log("skip", sid, "no-undelivered-watch"); return }
       // Read at the last moment: a turn the user started meanwhile carries it instead.
       // A deleted/forgotten session must not be prompted on a stale status read.
-      if (!sessions.has(sid) || ["busy", "retry", "blocked", "working"].includes(status.get(sid))) return
+      if (sessions.get(sid) !== registration || ["busy", "retry", "blocked", "working"].includes(status.get(sid))) return
       const text = [WATCH_HEADER, ...rows.map(watchReceiptLine)].join("\n")
       for (const row of rows) watchSent.set(row.watch_id, (watchSent.get(row.watch_id) || 0) + 1)
       let taken = false
@@ -2542,7 +2543,8 @@ function createCompletionCarrier(ctx) {
     }
     const origin = carrierOrigin(ctx)
     const client = prompter()
-    const current = () => available() && sessions.has(sid) && !paused()
+    const registration = sessions.get(sid)
+    const current = () => available() && registration && sessions.get(sid) === registration && !paused()
       && prompter() === client && carrierOrigin(ctx) === origin && pendingPeerRoot(ctx, sid)
     // Use the peer carrier's exact root and native status interpretation. An
     // empty complete status map is idle; unavailable or malformed is unknown.
@@ -2727,9 +2729,9 @@ function createCompletionCarrier(ctx) {
   return {
     async activate(sid) {
       if (!sid || !available()) return false
+      const registration = sessions.get(sid)
       const result = await command("activate", sid)
-      if (result === null) return false
-      sessions.add(sid)
+      if (result === null || disposed || sessions.get(sid) !== registration) return false
       // The existing timer and idle callback deliver the retained receipt;
       // session creation by itself never acknowledges it.
       this.env(sid)
@@ -2741,78 +2743,67 @@ function createCompletionCarrier(ctx) {
       // A child (task) session's turn belongs to its parent; deliver() admits root
       // sessions only, so a launch from it must not be told this carrier will wake it.
       if (knownChildSession(sid)) return null
-      sessions.add(sid)
+      if (!sessions.has(sid)) sessions.set(sid, {})
       if (!timer) {
         timer = setInterval(() => {
           const v2 = ctx.nativeHost === "v2"
-          const peerWork = []
-          for (const id of sessions) {
-            // OpenCode 2: every plugin instance of the shared service sees every
-            // session; one known to be another directory's or a child spawns nothing.
+          const peers = []
+          for (const [id, entry] of sessions) {
             if (v2 && v2ForeignSession(ctx, id)) continue
-            // The watch pass runs after the completion carrier has settled (deliver holds `busy`
-            // until then, so a pass started beside it would always turn back), and not at all
-            // when the carrier just opened this session's turn.
-            const slot = followUps.get(id)
-            if (slot) {
-              // An idle follow-up owns this sid's peer -> completion -> watch
-              // sequence in the sweep below; start no normal arm beside it.
-              peerWork.push({ id, followUp: true })
+            if (!v2) {
+              // V1 handles idle events directly and keeps its original timer order.
+              opened.delete(id)
+              deliver(id).catch(() => {}).finally(() => {
+                if (status.get(id) === "idle" && !opened.has(id)) watchWake(id).catch(() => {})
+              })
+              if (status.get(id) === "idle") peers.push(id)
               continue
             }
-            if (inflight.has(id)) {
-              // A completion/watch chain is still running for this sid: keep its
-              // promise (and opened marker) intact. The sweep awaits it before
-              // any peer pass for this sid.
-              if (status.get(id) === "idle" || (v2 && status.get(id) === undefined)) peerWork.push({ id, followUp: false })
-              continue
+            // Timers inherit the first session's async context. Even a normal
+            // completion check must use its own session's directory and role.
+            if (!entry.idle && !entry.chain) {
+              opened.delete(id)
+              entry.chain = v2ActiveSession.run(id, async () => {
+                await deliver(id).catch(() => {})
+                if (sessions.get(id) === entry && !entry.idle && status.get(id) === "idle" && !opened.has(id)) {
+                  await watchWake(id).catch(() => {})
+                }
+              }).finally(() => { entry.chain = null })
             }
-            opened.delete(id)
-            const chain = (async () => {
-              await deliver(id).catch(() => {})
-              if (status.get(id) === "idle" && !opened.has(id)) await watchWake(id).catch(() => {})
-            })()
-            inflight.set(id, chain)
-            chain.finally(() => { if (inflight.get(id) === chain) inflight.delete(id) })
-            // A just-armed resting session has no local status yet (no event ever recorded one):
-            // it is still a peer candidate, and the V2 pass's own native wait is the idle proof.
-            if (status.get(id) === "idle" || (v2 && status.get(id) === undefined)) peerWork.push({ id, followUp: false })
+            if (entry.idle || status.get(id) === "idle" || !status.has(id)) peers.push([id, entry])
           }
           if (!v2) {
-            for (const { id } of peerWork) pendingPeerDelivery(ctx, id).catch(() => {})
+            for (const id of peers) pendingPeerDelivery(ctx, id).catch(() => {})
             return
           }
-          // One idle-peer pass at a time, one session after another: the helper
-          // children never pile up on the shared service, however many are idle.
-          // Each sid runs in its own AsyncLocalStorage context (the timer
-          // callback inherits the context of whoever created the timer).
-          if (peerSweep) return
+          if (peerSweep) return peerSweep
+          // One peer pass at a time across all sessions. Re-read the idle
+          // marker after earlier work: the event may still be projecting.
           peerSweep = (async () => {
-            for (const { id, followUp } of peerWork) {
+            for (const [id, entry] of peers) {
               await v2ActiveSession.run(id, async () => {
-                const prior = inflight.get(id)
-                if (prior) { try { await prior } catch {} }
-                if (!sessions.has(id)) return
-                if (!followUp) {
-                  if (status.get(id) === "idle" || status.get(id) === undefined) {
-                    await pendingPeerDelivery(ctx, id).catch(() => {})
-                  }
+                if (entry.chain) await entry.chain
+                if (sessions.get(id) !== entry) return
+                const idle = entry.idle
+                if (!idle) {
+                  if (!status.has(id) || status.get(id) === "idle") await pendingPeerDelivery(ctx, id)
                   return
                 }
-                const slot = followUps.get(id)
-                if (!slot?.ready) return
-                slot.again = false
+                if (!idle.ready) return
+                // A later idle replaces this marker. Its follow-up belongs to
+                // the next sweep, even if it arrived during a history read.
+                const current = () => sessions.get(id) === entry && entry.idle === idle
                 try {
-                  await pendingPeerDelivery(ctx, id).catch(() => {})
-                  if (disposed || followUps.get(id) !== slot) return
-                  await deliver(id, false).catch(() => {})
-                  if (!disposed && followUps.get(id) === slot) await watchWake(id).catch(() => {})
+                  await pendingPeerDelivery(ctx, id)
+                  if (current()) await deliver(id, false)
+                  if (current()) await watchWake(id)
                 } finally {
-                  if (followUps.get(id) === slot && !slot.again) followUps.delete(id)
+                  if (current()) entry.idle = null
                 }
               }).catch(() => {})
             }
           })().finally(() => { peerSweep = null })
+          return peerSweep
         }, CARRIER_INTERVAL_MS)
         timer.unref?.()
       }
@@ -2905,19 +2896,14 @@ function createCompletionCarrier(ctx) {
       } finally { busy.delete(sid) }
     },
     status(sid, type) { if (sid && type) status.set(sid, type) },
-    // Record an idle follow-up for the timer sweep. A second idle while one is
-    // pending coalesces into the same slot; while one is running it queues
-    // exactly one more round (and re-gates on ready until its own handler's
-    // checkpoint work has run).
+    // Mark synchronously; let the existing sweep take it after projection.
     markIdle(sid) {
-      if (!sid || disposed || isWorkerSession()) return
-      const existing = followUps.get(sid)
-      if (existing) { existing.again = true; existing.ready = false; return }
-      followUps.set(sid, { ready: false, again: false })
+      const entry = sessions.get(sid)
+      if (entry) entry.idle = { ready: false }
     },
     idleReady(sid) {
-      const slot = followUps.get(sid)
-      if (slot) slot.ready = true
+      const idle = sessions.get(sid)?.idle
+      if (idle) idle.ready = true
     },
     // A finished turn also looks past its own records (a seat handover stores them elsewhere).
     async idle(sid) {
@@ -2929,14 +2915,13 @@ function createCompletionCarrier(ctx) {
     },
     forget(sid) {
       sessions.delete(sid); status.delete(sid); forgetDeferred(sid, [...deferredIds(sid)])
-      followUps.delete(sid)
-      if (typeof followUpInvalidate === "function") followUpInvalidate(ctx, sid)
+      recipientCache.delete(sid)
+      opened.delete(sid)
+      skips.delete(sid)
     },
     dispose(silent = false) {
-      if (!silent) log("dispose", "", "context-disposed", { sessions: [...sessions] })
+      if (!silent) log("dispose", "", "context-disposed", { sessions: [...sessions.keys()] })
       disposed = true
-      if (typeof followUpInvalidateAll === "function") followUpInvalidateAll(ctx)
-      followUps.clear()
       if (timer) clearInterval(timer); timer = null
       if (rearmTimer) clearInterval(rearmTimer); rearmTimer = null
       sessions.clear()
@@ -3192,50 +3177,8 @@ function reconnectPeerObligations() {
 }
 
 const pendingPeerBusy = new Set()
-// Every observed status change bumps a per-session generation, so a late
-// receipt stamp can tell "still the status this pass entered with" apart from
-// an idle -> busy -> idle cycle that merely looks the same by value.
-const peerStatusGenerations = new Map()
-class PeerStatusMap extends Map {
-  set(sid, value) {
-    if (this.get(sid) !== value) {
-      peerStatusGenerations.set(sid, (peerStatusGenerations.get(sid) || 0) + 1)
-    }
-    return super.set(sid, value)
-  }
-  delete(sid) {
-    if (this.has(sid)) peerStatusGenerations.set(sid, (peerStatusGenerations.get(sid) || 0) + 1)
-    return super.delete(sid)
-  }
-}
-const pendingPeerStatus = new PeerStatusMap()
+const pendingPeerStatus = new Map()
 const pendingPeerTraceAt = new Map()
-// Idle follow-up tickets per plugin ctx: a mark left by an idle event, shared with
-// the in-flight delivery pass so a delete/dispose landing mid-pass still holds the
-// new send at reserve time. A missing ticket (timer/rearm-only path) never holds.
-// Pass tokens per plugin ctx: each delivery pass captures the token minted at
-// its entry; delete/dispose invalidate every live token for the session, so an
-// in-flight pass holds its new send at reserve time even if the session is
-// re-registered meanwhile (the captured object itself is what gets checked).
-const followUpTickets = new WeakMap()   // ctx -> Map<sid, Set<{invalidated:boolean}>>
-function followUpBegin(ctx, sid) {
-  let bySid = followUpTickets.get(ctx)
-  if (!bySid) { bySid = new Map(); followUpTickets.set(ctx, bySid) }
-  let set = bySid.get(sid)
-  if (!set) { set = new Set(); bySid.set(sid, set) }
-  for (const token of set) token.invalidated = true
-  const token = { invalidated: false }
-  set.clear(); set.add(token)
-  return token
-}
-function followUpInvalidate(ctx, sid) {
-  const set = followUpTickets.get(ctx)?.get(sid)
-  if (set) for (const token of set) token.invalidated = true
-}
-function followUpInvalidateAll(ctx) {
-  const bySid = followUpTickets.get(ctx)
-  if (bySid) for (const set of bySid.values()) for (const token of set) token.invalidated = true
-}
 
 function pendingPeerTrace(ctx, sid, stage, reason, extra = {}) {
   const key = `${sid}:${stage}:${reason}`
@@ -3715,9 +3658,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     return true
   }
   if (locallyBlocked()) return "root-or-status-blocked"
-  const statusAtEntry = pendingPeerStatus.get(sid)
-  const statusGenAtEntry = ctx.peerStatusGeneration?.(sid)
-  const followUpToken = ctx.followUpBegin?.(sid)
+  const registration = ctx.armedSessions?.get(sid)
   const origin = carrierOrigin(ctx)
   if (!origin) return "root-or-status-blocked"
   pendingPeerBusy.add(sid)
@@ -3802,9 +3743,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
         if (locallyBlocked()) continue
       }
       if (permissionHeld) continue
-      // A delete/dispose that landed while this pass was in flight invalidates
-      // the idle follow-up: never open a new send for it.
-      if (followUpToken?.invalidated) continue
+      if (ctx.deliverySignal?.aborted || ctx.armedSessions?.get(sid) !== registration) continue
       const identity = pendingPeerProcessIdentity()
       if (!identity) return "claim-unavailable"
       const reserved = pendingPeerCommand(sid, ["--reserve", row.ref,
@@ -3841,13 +3780,8 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       const mid = saved.length === 1 ? saved[0].info.id : ""
       const queued = typeof mid === "string" && !!mid
         && await pendingPeerTransitionAsync(sid, ["--queued", row.ref, "--message-id", mid])
-      // A late submitted must not overwrite a status observed while this pass
-      // was in flight: value equality alone cannot tell idle -> busy -> idle
-      // apart, so the observation generation must be unchanged too.
-      if (queued && pendingPeerStatus.get(sid) === statusAtEntry
-          && ctx.peerStatusGeneration?.(sid) === statusGenAtEntry) {
-        pendingPeerStatus.set(sid, "submitted")
-      }
+      // The queued row records submission. Only native events own the V2
+      // status: even an identical idle value may be from a newer turn.
       pendingPeerTrace(ctx, sid, "prompt", queued ? "persisted-queued" : "persisted-unverified", {
         refs: [row.ref], prompt_accepted: accepted, match_count: saved.length, host: "v2",
       })
@@ -4182,7 +4116,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     if (event && event.type === "session.idle") {
       const eventSid = (event.properties && event.properties.sessionID) || ""
       if (eventSid) pendingPeerStatus.set(eventSid, "idle")
-      if (eventSid) completionCarrier.status(eventSid, "idle")
+      if (eventSid && ctx.nativeHost === "v2") completionCarrier.status(eventSid, "idle")
       // The turn ended: a secret answer's text a model call carried goes before this idle's delivery.
       if (eventSid) endPeerSecretTurn(eventSid)
       observeCompactRuntimeStatus(ctx, eventSid, "idle")

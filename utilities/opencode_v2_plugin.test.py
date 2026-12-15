@@ -1351,7 +1351,15 @@ await run('history', 'idle', true)
         spec.loader.exec_module(peer)
         plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
         script = r'''
-import fs from "node:fs";
+import assert from "node:assert/strict";
+import { AsyncResource } from "node:async_hooks";
+let tick;
+const interval = globalThis.setInterval;
+globalThis.setInterval = (fn, ms, ...args) => {
+  if (ms !== 5000) return interval(fn, ms, ...args);
+  tick = AsyncResource.bind(fn);
+  return {unref() {}};
+};
 import { pathToFileURL } from "node:url";
 const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH))).default;
 const SID = process.env.TARGET_SID, OTHER = process.env.OTHER_SID, CASE = process.env.CASE;
@@ -1363,14 +1371,14 @@ let gateUsed = false;
 let gateResolve = null, gateEnteredResolve = null;
 const gatePromise = new Promise(r => { gateResolve = r; });
 const gateEntered = new Promise(r => { gateEnteredResolve = r; });
-let flipEvent = null;
-const eventQueue = [];
-let eventResolve = null;
-const pushEvent = (e) => {
-  if (e === flipEvent) order.push("flip-pushed");
-  if (eventResolve) { const r = eventResolve; eventResolve = null; r(e); }
-  else eventQueue.push(e);
-};
+// The event has been consumed when the plugin requests the next one.
+let next;
+const emit = event => new Promise(resolve => {
+  assert(next, "event consumer is not listening");
+  const push = next;
+  next = null;
+  push({event, resolve});
+});
 const ctx = {
   location: { directory: here, project: { id: "fixture" } },
   app: { log: async (entry) => { appLogs.push(entry?.body?.extra ?? {}); } },
@@ -1417,81 +1425,58 @@ const ctx = {
   shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
   event: { subscribe: async function* ({ signal }) {
     while (!signal.aborted) {
-      let e = null;
-      if (eventQueue.length) e = eventQueue.shift();
-      else {
-        e = await new Promise(res => {
-          eventResolve = res;
-          signal.addEventListener("abort", () => res(null), { once: true });
-        });
-        if (!e) break;
-      }
-      if (e === flipEvent) order.push("flip-yielded");
-      yield e;
+      const item = await new Promise(resolve => {
+        next = resolve;
+        signal.addEventListener("abort", () => resolve(null), {once: true});
+      });
+      if (!item) break;
+      yield item.event;
+      item.resolve();
     }
   } },
   permission: { hook: async (name, fn) => hooks.set("permission." + name, fn) },
 };
-const idle = (sid) => pushEvent({ type: "session.execution.succeeded", data: { sessionID: sid } });
-const formCreated = (sid) => { flipEvent = { type: "form.created", data: { sessionID: sid, form: { id: "form1" } } }; pushEvent(flipEvent); };
-const started = (sid) => { flipEvent = { type: "session.execution.started", data: { sessionID: sid } }; pushEvent(flipEvent); };
-const deleted = (sid) => pushEvent({ type: "session.deleted", data: { sessionID: sid } });
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const idle = sessionID => emit({type: "session.execution.succeeded", data: {sessionID}});
+const busy = sessionID => emit({type: "session.execution.started", data: {sessionID}});
+const form = sessionID => emit({type: "form.created", data: {sessionID, form: {id: "form1"}}});
 const cleanup = await plugin.setup(ctx);
+const guard = setTimeout(() => { throw Error("idle event did not settle: " + CASE) }, 30000);
 let waitSnapshot = [];
 try {
-  const guard = setTimeout(() => { console.error("no callback"); process.exit(3); }, 45000);
-  if (CASE === "busy-then-idle") {
-    started(SID);
-    await sleep(400);
-    idle(SID);
-  } else if (CASE === "concurrent-serial") {
-    idle(SID);
-    idle(OTHER);
-    idle(process.env.THIRD_SID);
-    await Promise.race([gateEntered, sleep(10000)]);
-    await sleep(900);
-    waitSnapshot = [...waitOrder];
-    gateResolve();
-  } else idle(SID);
-  if (CASE.startsWith("flip-")) {
-    await Promise.race([gateEntered, sleep(10000)]);
-    if (CASE === "flip-other") formCreated(OTHER);
-    else if (CASE === "flip-busy") started(SID);
-    else formCreated(SID);
-    await sleep(300);
-    gateResolve();
-  } else if (CASE === "deleted-during") {
-    await Promise.race([gateEntered, sleep(10000)]);
-    deleted(SID);
-    await sleep(6000);
-    gateResolve();
-  } else if (CASE === "disposed-during") {
-    await Promise.race([gateEntered, sleep(10000)]);
-    await cleanup();
-    gateResolve();
-  } else if (CASE === "duplicate-idle") {
-    await sleep(300);
-    idle(SID);
+  if (CASE === "busy-then-idle") await busy(SID);
+  await idle(SID);
+  if (CASE === "duplicate-idle") await idle(SID);
+  if (CASE === "concurrent-serial") {
+    await idle(OTHER);
+    await idle(process.env.THIRD_SID);
   }
-  const wantPrompts = CASE === "concurrent-serial" ? 3 : 1;
-  for (let i = 0; i < 300 && prompts.length < wantPrompts; i++) await sleep(50);
-  if (CASE === "duplicate-idle" && prompts.length) {
-    await sleep(1500);
-    idle(SID);
-    await sleep(6500);
+  const pass = tick();
+  if (CASE.startsWith("flip-") || CASE.endsWith("-during") || CASE === "concurrent-serial") {
+    await gateEntered;
+    if (CASE === "flip-other") await form(OTHER);
+    if (CASE === "flip-form") await form(SID);
+    if (CASE === "flip-busy") await busy(SID);
+    if (CASE === "deleted-during") await emit({type:"session.deleted", data:{sessionID:SID}});
+    if (CASE === "disposed-during") await cleanup();
+    if (CASE === "concurrent-serial") waitSnapshot = [...waitOrder];
+    gateResolve();
   }
-  if (CASE === "busy-then-idle" && prompts.length) await sleep(4000);
-  clearTimeout(guard);
+  await pass;
+  assert(!appLogs.some(r => r.delivery_reason === "unavailable" && r.stage === "native-history"),
+    "a history timeout would hide a late send");
+  if (CASE === "duplicate-idle") {
+    await idle(SID);
+    await tick();
+  }
   console.log(JSON.stringify({ prompts: prompts.map(p => p.sessionID ?? "?"),
     promptTexts: prompts.map(p => p.text ?? p.body?.parts?.[0]?.text ?? ""),
     waitOrder, waitSnapshot, maxActiveWaits, order,
-    logs: appLogs.map(e => `${e.stage ?? ""}:${e.reason ?? ""}`).slice(-25) }));
-} finally { await cleanup(); }
+    logs: appLogs.map(e => (e.stage || "") + ":" + (e.reason || "")).slice(-25) }));
+} finally { clearTimeout(guard); await cleanup(); }
 '''
         for case in ("control", "flip-form", "flip-busy", "flip-other", "duplicate-idle",
                      "already-sent", "deleted-during", "disposed-during",
-                     "busy-then-idle", "concurrent-serial", "flip-form-fast", "flip-busy-fast"):
+                     "busy-then-idle", "concurrent-serial"):
             with self.subTest(case=case), ExitStack() as stack:
                 tmp = fixture_tempdir(stack)
                 root = Path(tmp)
@@ -1557,7 +1542,7 @@ try {
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                     result = json.loads(run.stdout.strip().splitlines()[-1])
                     row = peer._read_pending(ref)
-                    if case in ("flip-form", "flip-busy", "flip-form-fast", "flip-busy-fast",
+                    if case in ("flip-form", "flip-busy",
                                 "deleted-during", "disposed-during"):
                         self.assertEqual(result["prompts"], [], json.dumps(result))
                         self.assertEqual(row["state"], "pending", case)
@@ -1582,6 +1567,104 @@ try {
                         self.assertEqual(result["prompts"], [sid], json.dumps(result))
                         self.assertIn(row["state"], {"queued", "received"}, case)
 
+    def test_v2_timer_does_not_resume_a_replaced_registration(self):
+        # Use the real scheduler with a manual tick. Hold a prior watch lookup
+        # across re-registration and an activation across disposal.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for the native plugin harness")
+        script = r'''
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks'
+const text = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
+const start = text.indexOf('function createCompletionCarrier(ctx)')
+const end = text.indexOf('// Session card / tidy notice', start)
+assert.ok(start >= 0 && end > start)
+const build = text.slice(start, end) + '\ncreateCompletionCarrier(ctx)'
+const context = new AsyncLocalStorage()
+function fixture() {
+  let tick, activate, list, lookupStarted, unblock, firstStarted
+  const activating = new Promise(resolve => { activate = resolve })
+  const listing = new Promise(resolve => { list = resolve })
+  const reachedList = new Promise(resolve => { lookupStarted = resolve })
+  const first = new Promise(resolve => { firstStarted = resolve })
+  const held = new Promise(resolve => { unblock = resolve })
+  const events = []
+  const ctx = {nativeHost: 'v2', armedSessions: new Map(), client: {session: {
+    promptAsync: async () => { events.push('watch'); return {error: 'no native service'} },
+  }}}
+  const api = vm.runInNewContext(build, {
+    ctx, setTimeout, clearTimeout, clearInterval, v2ActiveSession: context,
+    setInterval(fn) { tick = AsyncResource.bind(fn); return {unref() {}} },
+    isWorkerSession: () => false, knownChildSession: () => false, v2ForeignSession: () => false,
+    carrierOrigin: () => '/fixture', pendingPeerRoot: () => true, pendingPeerStatus: new Map(),
+    CARRIER_KIND: 'opencode-turn', CARRIER_INTERVAL_MS: 5000, CARRIER_ROOTS_RETRY_MS: 1000,
+    WATCH_HEADER: 'fixture', WATCH_SEND_LIMIT: 1, WATCH_MAX_ROWS: 4, watchReceiptLine: () => '',
+    carrierCommand: async (op, sid) => {
+      if (op === 'activate') return activating
+      if (op === 'roots') { events.push('roots:' + sid + ':' + context.getStore()); return ['/fixture'] }
+      return null
+    },
+    watchReceiptWaiting: () => true,
+    stewardCommand: () => { lookupStarted(); return listing },
+    pendingPeerDelivery: async (_, sid) => {
+      events.push('peer:' + sid + ':' + context.getStore())
+      if (sid === 'A') { firstStarted(); await held }
+    },
+  })
+  return {api, events, activate, list, reachedList, first, unblock, tick: () => tick}
+}
+const deadline = setTimeout(() => { throw Error('missing carrier callback') }, 5000)
+try {
+  const a = fixture()
+  const activation = a.api.activate('A')
+  a.api.dispose(true)
+  a.activate(true)
+  assert.equal(await activation, false)
+  assert.equal(a.tick(), undefined)
+
+  const b = fixture()
+  context.run('A', () => b.api.env('A'))
+  b.api.status('A', 'busy')
+  b.api.env('B')
+  b.api.status('B', 'idle')
+  const pass = b.tick()()
+  await b.reachedList
+  b.api.forget('B')
+  b.api.env('B')
+  b.api.status('B', 'idle')
+  b.list(JSON.stringify({watches: [{watch_id: '123456789abcdef0'}]}))
+  await pass
+  assert.deepEqual(b.events, ['roots:B:B'])
+  b.api.dispose(true)
+
+  const c = fixture()
+  context.run('A', () => c.api.env('A'))
+  c.api.env('B')
+  c.api.status('A', 'idle')
+  c.api.markIdle('A')
+  c.api.idleReady('A')
+  c.list('{}')
+  const sweep = c.tick()()
+  await c.first
+  c.api.markIdle('B')
+  c.unblock()
+  await sweep
+  assert.deepEqual(c.events.filter(x => x.startsWith('peer:')), ['peer:A:A'])
+  c.api.forget('A')
+  c.api.idleReady('B')
+  await c.tick()()
+  assert.deepEqual(c.events.filter(x => x.startsWith('peer:')), ['peer:A:A','peer:B:B'])
+  c.api.dispose(true)
+} finally { clearTimeout(deadline) }
+'''
+        env = dict(BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+        result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_v2_peer_delivery_submitted_stamp_respects_newer_status_cycle(self):
         # idle -> busy -> idle during one pass: the returned-to-idle value alone
         # must not let the late submitted stamp overwrite the newer cycle.
@@ -1598,16 +1681,14 @@ const end = source.indexOf('// What the prompt hook may know', start)
 assert.ok(start >= 0 && end > start)
 const deliver = source.slice(start, end) + '\npendingPeerDeliveryV2'
 const status = new Map([['A', 'idle']])
-const gens = new Map()
-const setStatus = (sid, v) => { if (status.get(sid) !== v) gens.set(sid, (gens.get(sid) || 0) + 1); status.set(sid, v) }
 const fresh = {ref: 'new', state: 'pending', text: 'new body'}
 const history = []
 const saved = row => ({info: {sessionID: 'A', role: 'user', id: row.ref + '-id'}, text: row.text})
 const calls = []
 const session = {
   get: async () => ({id: 'A'}),
-  wait: async () => { setStatus('A', 'busy') },
-  messages: async () => { setStatus('A', 'idle'); return history },
+  wait: async () => { status.set('A', 'busy') },
+  messages: async () => { status.set('A', 'idle'); return history },
   promptAsync: async ({path, body}) => {
     calls.push(['prompt', path.id, body.parts[0].text])
     history.push(saved(fresh))
@@ -1630,7 +1711,7 @@ const send = vm.runInNewContext(deliver, {
     return true
   },
 })
-const ctx = {client: {session}, peerStatusGeneration: sid => gens.get(sid) || 0}
+const ctx = {client: {session}}
 await send(ctx, 'A')
 assert.deepEqual(calls.map(c => c[0]), ['--reserve', '--begin-write', 'prompt', '--queued'])
 assert.equal(status.get('A'), 'idle', 'late submitted stamp overwrote the newer status cycle')
