@@ -1406,8 +1406,7 @@ def _flock_current(fd, path, info):
     them) would otherwise leave this process holding a lock that the next
     opener, locking a new file at the same path, never sees. False means the
     name moved; the caller closes ``fd`` and retries or reports busy. A held
-    lock raises BlockingIOError: a hook never waits behind an RPC writer, and
-    the next normal callback retries.
+    lock raises BlockingIOError so the next normal callback can retry.
     """
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -2361,12 +2360,12 @@ def _valid_index_entries(entries):
     return True
 
 
-def _valid_index_payload(payload, harness, session_id):
+def _valid_index_payload(payload, harness, session_id, *, candidates=False):
     if not isinstance(payload, dict) or payload.get("schema") != _RECIPIENT_INDEX_SCHEMA:
         return False
     if payload.get("harness") != harness or payload.get("session_id") != session_id:
         return False
-    if payload.get("complete") is not True:
+    if not (payload.get("complete") is True or candidates and payload.get("complete") is False):
         return False
     if (not isinstance(payload.get("files_digest"), str)
             or type(payload.get("file_count")) is not int):
@@ -2393,7 +2392,7 @@ def _index_payload(harness, session_id, rows, names, sent=None):
     return payload
 
 
-def read_recipient_index(dispatch_root, harness, session_id, *, sent=False):
+def read_recipient_index(dispatch_root, harness, session_id, *, sent=False, candidates=False):
     """The rows one recipient may still need, or ``complete=False`` when stale.
 
     Currentness needs the published edge generation's equivalent for this
@@ -2402,6 +2401,9 @@ def read_recipient_index(dispatch_root, harness, session_id, *, sent=False):
     state is re-read and re-verified by the caller, so a stale settlement view
     never delivers anything on its own. ``sent=True`` also requires the
     session's sender list under the same rule and returns it as ``.sent``.
+
+    ``candidates=True`` gives the Claude hook previously indexed refs without
+    checking the global file set. They are hints and carry no completeness.
     """
     harness = str(harness or "").lower()
     if harness not in _RECIPIENT_HARNESSES or not isinstance(session_id, str) or not session_id:
@@ -2411,24 +2413,30 @@ def read_recipient_index(dispatch_root, harness, session_id, *, sent=False):
     except ValueError:
         return RecipientIndexRows()
     payload = _index_json(path)
-    if not _valid_index_payload(payload, harness, session_id):
+    if not _valid_index_payload(payload, harness, session_id, candidates=candidates):
         return RecipientIndexRows()
-    if sent and not _valid_index_entries(payload.get("sent")):
-        return RecipientIndexRows()
+    outbound = payload.get("sent") if sent else []
+    if not _valid_index_entries(outbound):
+        if not candidates:
+            return RecipientIndexRows()
+        outbound = []
     pending = _pending_dir()
+    if candidates:
+        if payload.get("source_roots") != [str(pending)]:
+            return RecipientIndexRows()
+        return RecipientIndexRows(payload["rows"], sent=outbound)
     names = _pending_names(pending)
     if (names is None or payload["file_count"] != len(names)
             or payload["files_digest"] != _pending_names_digest(names)):
         return RecipientIndexRows()
-    for entry in payload["rows"] + (payload["sent"] if sent else []):
+    for entry in payload["rows"] + outbound:
         try:
             info = os.lstat(pending / (entry["ref"] + ".json"))
         except OSError:
             return RecipientIndexRows()
         if info.st_mtime_ns != entry["mtime_ns"]:
             return RecipientIndexRows()
-    return RecipientIndexRows(payload["rows"], complete=True,
-                              sent=payload["sent"] if sent else ())
+    return RecipientIndexRows(payload["rows"], complete=True, sent=outbound)
 
 
 def _index_key(endpoint):
@@ -2492,7 +2500,7 @@ def _update_recipient_index(row, *, created):
 
 
 def _update_session_index(dispatch_root, harness, session_id, row, fields, *, created):
-    """Apply one row write to one session's index, or retire it.
+    """Apply one row write, retaining stale refs as hints for Claude.
 
     Every write first bumps the session's generation, so a publisher whose
     scan overlapped it does not certify. The published name set must be
@@ -2507,31 +2515,29 @@ def _update_session_index(dispatch_root, harness, session_id, row, fields, *, cr
             if not path.is_file():
                 return  # Implicit publication owns creation, never a state transition.
             payload = _index_json(path)
-            if not _valid_index_payload(payload, harness, session_id):
+            hints = harness == "claude"
+            if not _valid_index_payload(payload, harness, session_id, candidates=hints):
                 return
-            names = _pending_names(_pending_dir())
-            if names is None:
-                return
+            names = _pending_names(_pending_dir()) if payload["complete"] else None
             sent = payload.get("sent")
             if sent is not None and not _valid_index_entries(sent):
                 sent = None  # Unpublished or foreign: it stays unclaimed.
             current = {"rows": payload["rows"], "sent": sent}
             own = row["ref"] + ".json"
-            proven = [name for name in names if not (created and name == own)]
+            proven = [name for name in names or () if not (created and name == own)]
             # A non-received row this write adds to a list it was missing from
             # (a row rebound to this recipient) is a row the index never proved.
             added = row.get("state") != "received" and any(
                 current[field] is not None
                 and row["ref"] not in {item["ref"] for item in current[field]}
                 for field in fields)
-            if ((added and not created) or (created and own not in names)
-                    or len(proven) != payload["file_count"]
-                    or _pending_names_digest(proven) != payload["files_digest"]):
-                # Republish only over the exact name set this index already
-                # proved, plus the one file this write created. Any other change
-                # (another writer's new row, a removal, a row rebound to this
-                # recipient) may be a row this index does not list, so retire
-                # it and let the next read rebuild it from a full scan.
+            complete = (names is not None and (created or not added)
+                        and (not created or own in names)
+                        and len(proven) == payload["file_count"]
+                        and _pending_names_digest(proven) == payload["files_digest"])
+            if not complete and not hints:
+                if names is None:
+                    return
                 with contextlib.suppress(OSError):
                     os.unlink(path)
                 return
@@ -2539,18 +2545,26 @@ def _update_session_index(dispatch_root, harness, session_id, row, fields, *, cr
                 return
             entry = None
             if row.get("state") != "received":
-                entry = {"ref": row["ref"], "state": row["state"],
-                         "mtime_ns": _pending_path(row["ref"]).lstat().st_mtime_ns}
+                entry = _pending_index_entry(row, _pending_path(row["ref"]).lstat().st_mtime_ns)
             for field in fields:
                 if current[field] is None:
                     continue  # No sender list was published; it stays unclaimed.
                 current[field] = [item for item in current[field] if item["ref"] != row["ref"]]
                 if entry is not None:
                     current[field].append(entry)
-            _atomic_index_write(path, _index_payload(
-                harness, session_id, current["rows"], names, current["sent"]))
+            if complete:
+                payload = _index_payload(harness, session_id, current["rows"], names, current["sent"])
+            else:
+                # The global scan still owns completeness. Keep the exact refs
+                # it found last time, incorporating this known write only.
+                payload = dict(payload, complete=False, **current)
+            _atomic_index_write(path, payload)
     except (OSError, ValueError, KeyError):
         return
+
+
+def _pending_index_entry(row, mtime_ns):
+    return {"ref": row["ref"], "state": row["state"], "mtime_ns": mtime_ns, "created": row["created"]}
 
 
 def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
@@ -2622,7 +2636,7 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
             mtime_ns = path.lstat().st_mtime_ns
         except OSError:
             continue
-        entry = {"ref": row["ref"], "state": row["state"], "mtime_ns": mtime_ns}
+        entry = _pending_index_entry(row, mtime_ns)
         for key, field in ((recipient_key, "rows"), (sender_key, "sent")):
             if key is not None:
                 groups.setdefault(key, {"rows": [], "sent": []})[field].append(entry)
@@ -2671,9 +2685,15 @@ def _stamp_handover(row):
 def _save_pending(row):
     row = _stamp_handover(row)
     path = _pending_path(row["ref"])
+    created = not os.path.lexists(path)
+    target = row["to"]
+    if (created and row["state"] == "pending" and target.get("harness") == "claude"
+            and _valid_transfer_endpoint(target) and _ordered_peer_row(row)):
+        # Order by creation of the pending file. Concurrent creates can still
+        # cross between this stamp and rename. Ref locks start at delivery.
+        row["created"] = time.time()
     if len(json.dumps(row, ensure_ascii=False).encode("utf-8")) > 65536:
         raise ValueError("peer-pending-oversized")
-    created = not os.path.lexists(path)
     fd, tmp = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -2760,7 +2780,7 @@ def _quarantine_pending(path, expected):
 
 
 def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False,
-                          deadline=None):
+                          deadline=None, candidates=False):
     """Rows named by a current session index, or ``None`` to take the full scan.
 
     ``sent`` adds the rows this session sent, in the full scan's ref order.
@@ -2769,14 +2789,25 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
     dispatch_root = _recipient_index_write_root()
     if dispatch_root is None:
         return None
-    indexed = read_recipient_index(dispatch_root, recipient.get("harness"),
-                                   recipient.get("session_id"), sent=sent)
-    if not indexed.complete:
+    session = dispatch_root, recipient.get("harness"), recipient.get("session_id")
+    indexed = read_recipient_index(*session, sent=sent, candidates=candidates)
+    if not candidates and not indexed.complete:
         return None
     received_refs = {entry["ref"] for entry in indexed}
     sent_refs = {entry["ref"] for entry in indexed.sent}
+    order = None
+    if candidates:
+        # Read old index entries without a timestamp before the new ones.
+        created = {entry["ref"]: entry.get("created") for entry in indexed.sent + indexed}
+
+        def order(ref):
+            stamp = created[ref]
+            age_key = stamp if type(stamp) in (int, float) and math.isfinite(stamp) else -math.inf
+            return ref not in received_refs, age_key, ref
+
     rows = []
-    for ref in sorted(received_refs | sent_refs):
+    deliverable = False
+    for ref in sorted(received_refs | sent_refs, key=order):
         if deadline is not None and time.monotonic() >= deadline:
             break
         try:
@@ -2785,18 +2816,31 @@ def _indexed_pending_rows(pending, recipient, *, roots, read_context, sent=False
             # A newer schema is another reader's; its bytes stay in place.
             continue
         except (OSError, ValueError):
-            # The index named a row this reader cannot verify right now. Fall
-            # back to the full scan, which owns quarantine and retry semantics.
+            if candidates:
+                continue
+            # The full scan owns quarantine and retry semantics.
             return None
         if not row or row["state"] == "received":
             continue
-        if ref in received_refs and not _same_transfer_session(
-                pending_delivery_recipient(row, read_context=read_context), recipient):
-            return None
-        if ref in sent_refs and not _same_transfer_session(row.get("from"), recipient):
+        incoming = ref in received_refs and _same_transfer_session(
+            pending_delivery_recipient(row, read_context=read_context), recipient)
+        outgoing = ref in sent_refs and _same_transfer_session(row.get("from"), recipient)
+        if candidates:
+            if not (incoming or outgoing):
+                continue
+        elif (ref in received_refs and not incoming) or (ref in sent_refs and not outgoing):
             return None
         if not _registered_delivery_settled(row, read_context=read_context):
             rows.append(row)
+            if candidates and incoming:
+                deliverable |= row["state"] == "pending" or (
+                    row.get("receipt") == "hook-context-emitted"
+                    and (not _ordered_peer_row(row) or _recent_claude_peer_write(row, time.time())))
+    if candidates and not deliverable:
+        if deadline is not None and time.monotonic() >= deadline:
+            return rows
+        if not read_recipient_index(*session, sent=sent).complete:
+            return None
     return rows
 
 
@@ -2833,7 +2877,7 @@ _SCAN_MARKER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 
 
 def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=False, received_match=None,
-                  deadline=None, ref=None):
+                  deadline=None, ref=None, indexed_candidates=False):
     """Retained rows for ``recipient``/``sender`` (every row when neither is given),
     or only the rows whose ``refs`` carry ``ref`` (a ``peer-watch:<id>`` settle).
 
@@ -2886,7 +2930,8 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     if use_index:
         indexed = _indexed_pending_rows(pending, recipient, roots=roots,
                                         read_context=read_context,
-                                        sent=sender is not None, deadline=deadline)
+                                        sent=sender is not None, deadline=deadline,
+                                        candidates=indexed_candidates)
         if indexed is not None:
             for row in indexed:
                 yield row
@@ -2957,7 +3002,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
         receiver_match = recipient is not None and _same_transfer_session(current_recipient, recipient)
         sender_match = sender is not None and _same_transfer_session(row.get("from"), sender)
         if observed is not None and expected is not None:
-            entry = {"ref": row["ref"], "state": row["state"], "mtime_ns": expected.st_mtime_ns}
+            entry = _pending_index_entry(row, expected.st_mtime_ns)
             if receiver_match:
                 observed.append(entry)
             if _same_transfer_session(row.get("from"), recipient):
@@ -3071,6 +3116,77 @@ def pending_messages(recipient, *, deadline=None):
             if _same_transfer_session(current, recipient):
                 rows.append(row)
     return rows
+
+
+def _ordered_peer_row(row):
+    """An exact session sender's message with a receiver ref of its own."""
+    return (_valid_transfer_endpoint(row.get("from")) and not row.get("no_trailer")
+            and not row.get("first_input_closed")
+            and not (row.get("dispatch_notice") or row.get("dispatch_notices")))
+
+
+# The Claude shell and receive hook share this order. A native write normally
+# gets its exact receipt at prompt submission or hook flush, within this window.
+_CLAUDE_PEER_RECEIPT_WINDOW = 30.0
+_CLAUDE_PEER_WRITE_RECEIPTS = frozenset({
+    "session-shell-inflight", "claude-pty-prompt-submitted",
+    "hook-context-inflight", "hook-context-emitted",
+})
+
+
+def _recent_claude_peer_write(row, now):
+    stamp = row.get("handed_over_at")
+    return (row.get("receipt") in _CLAUDE_PEER_WRITE_RECEIPTS
+            and type(stamp) in (int, float) and 0 <= now - stamp < _CLAUDE_PEER_RECEIPT_WINDOW)
+
+
+def _peer_order_key(row):
+    return row["created"], row["ref"]
+
+
+def _holds_claude_peer_order(row, recipient, now):
+    claim = row.get("rpc_claim")
+    pending = row["state"] == "pending"
+    if not claim:
+        return pending or _recent_claude_peer_write(row, now)
+    from dispatch_contract import process_identity_disposition
+
+    # A dead pending claimant can be replaced by the normal ref reservation.
+    if (isinstance(claim, dict) and _same_transfer_session(claim.get("recipient"), recipient)
+            and type(claim.get("pid")) is int and claim["pid"] > 0 and isinstance(claim.get("start"), str)):
+        owner = process_identity_disposition(claim["pid"], claim["start"])
+        if owner == "live" or (pending and owner == "dead"):
+            return True
+    return not pending and _recent_claude_peer_write(row, now)
+
+
+def prior_peer_delivery(row, recipient, *, rows=None, batch_refs=(), deadline=None):
+    """Find the same Claude pair's first eligible or in-flight predecessor."""
+    if (not row or recipient["harness"] != "claude" or not _ordered_peer_row(row)
+            or not _pending_target_matches(row, recipient)):
+        return None
+    from peer_obligations import ObligationStore
+
+    order = _peer_order_key(row)
+    earlier = sorted(
+        (other for other in (pending_messages(recipient) if rows is None else rows)
+         if _peer_order_key(other) < order and other["ref"] not in batch_refs
+         and _same_transfer_session(other["from"], row["from"])
+         and _ordered_peer_row(other)),
+        key=_peer_order_key,
+    )
+    if not earlier:
+        return None
+    store = ObligationStore()
+    now = time.time()
+    for other in earlier:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if (_holds_claude_peer_order(other, recipient, now)
+                and (rows is None or _pending_target_matches(other, recipient))
+                and not _request_withdrawn(other) and not store.message_delivery_terminal(other)):
+            return other
+    return None
 
 
 def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), receipt="target-form-open",
@@ -3435,6 +3551,7 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
             and row.get("state") == "queued"
             and row.get("receipt") == "hook-context-emitted"
             and not row.get("no_trailer")
+            and (not _ordered_peer_row(row) or _recent_claude_peer_write(row, time.time()))
         )
         old_claim = (row or {}).get("rpc_claim") or {}
         if old_claim:
@@ -3454,6 +3571,12 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
             return None
         if _registered_delivery_settled(row):
             return None
+        if (recipient["harness"] == "claude" and receipt in {"session-shell-inflight", "hook-context-inflight"}
+                and _ordered_peer_row(row)):
+            # Recheck under the ref lock shared with delivery cancellation.
+            from peer_obligations import ObligationStore
+            if ObligationStore().message_delivery_terminal(row):
+                return None
         claim = {"token": secrets.token_hex(16), "pid": claimant.get("pid"),
                  "start": claimant.get("start"), "receipt": receipt,
                  "recipient": _rpc_claim_recipient(recipient)}
@@ -5442,6 +5565,11 @@ def _receive_peer_message(text, recipient, project="", *, summary_text=""):
                             exact_receiver_receipt=proof)
             _save_pending(received)
             _ack_registered_delivery(received)
+            if (pending["state"] != "received" and recipient["harness"] == "claude"
+                    and _ordered_peer_row(pending)):
+                from peer_obligations import ObligationStore
+                from shared_readiness import wake_runner
+                wake_runner(ObligationStore().root)
             _ack_watch_refs(received, recipient, "peer-message-exact-ref")
         else:
             # Preserve both the immutable target and the effective watch holder.
@@ -5570,12 +5698,16 @@ def _fit_claude_context(claims, context):
     while len(claims) > 1 and len("\n\n".join(context)) > CLAUDE_CONTEXT_CHARS:
         ordinary = [claim for claim in claims if not claim.get("secret_answer")]
         row = ordinary[-1] if ordinary else claims[-1]   # a secret answer is the last to wait
-        claims.remove(row)
-        release_pending_herdr_claim(row)
-        try:
-            context.remove(row.get("shown_text", row["text"]))
-        except ValueError:
-            pass
+        # Fitting must leave a prefix of every ordered sender's claims.
+        dropped = [row]
+        if _ordered_peer_row(row):
+            dropped.extend(other for other in claims[claims.index(row) + 1:]
+                           if _ordered_peer_row(other) and _same_transfer_session(row["from"], other["from"]))
+        for other in dropped:
+            claims.remove(other)
+            release_pending_herdr_claim(other)
+            with contextlib.suppress(ValueError):
+                context.remove(other.get("shown_text", other["text"]))
     if len(claims) == 1 and len("\n\n".join(context)) > CLAUDE_CONTEXT_CHARS:
         row = claims[0]
         try:
@@ -5680,13 +5812,23 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
             return 1
         return 3
 
+    claude = recipient["harness"] == "claude"
     if recipient["harness"] == "codex":
         retry_pending_codex(recipient, deadline=deadline)
-    rows = list(_pending_rows(recipient=recipient, sender=recipient, deadline=deadline))
-    body_boundary = recipient["harness"] == "claude" or (
+    scan_deadline = deadline
+    if claude and deadline is not None:
+        # Spend only half the remaining hook time on discovery so even a
+        # partial scan can still reserve, flush and settle the rows it found.
+        scan_deadline = (time.monotonic() + deadline) / 2
+    rows = list(_pending_rows(recipient=recipient, sender=recipient, deadline=scan_deadline,
+                              indexed_candidates=claude and native_delivery))
+    body_boundary = claude or (
         recipient["harness"] == "opencode" and native_delivery and event == "PostToolUse")
     if body_boundary:
-        for row in rows:
+        candidates = sorted(rows, key=_peer_order_key) if claude else rows
+        batch_refs = set()
+        waiting_senders = set()
+        for row in candidates:
             if len(claims) >= claim_limit() or expired():
                 break
             if not _same_transfer_session(pending_delivery_recipient(row), recipient):
@@ -5707,6 +5849,15 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 # OpenCode appends this context to the finished tool result, which its TUI may draw
                 # for the person, and a one-line form row's text is the whole old text.
                 continue
+            if claude and _ordered_peer_row(row):
+                sender = _index_key(row["from"])
+                if sender in waiting_senders:
+                    continue
+                if prior_peer_delivery(row, recipient, rows=rows, batch_refs=batch_refs, deadline=deadline):
+                    waiting_senders.add(sender)
+                    continue
+                if expired():
+                    break
             native_boundary = bool(native_delivery and event in _NATIVE_BOUNDARY_EVENTS)
             try:
                 claimed = reserve_pending_herdr(
@@ -5737,6 +5888,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                     shown = prefix + shown
                     claimed["shown_text"] = shown
                 claims.append(claimed)
+                batch_refs.add(claimed["ref"])
                 context.append(shown)
     now = time.time()
     for row in rows:
@@ -5786,15 +5938,19 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
         context.append(extra_context)
     if not context:
         return
-    if recipient["harness"] == "claude" and claims:
+    if claude and claims:
         _fit_claude_context(claims, context)
     begun = []
+    failed_senders = set()
     for row in claims:
-        writing = begin_pending_write(row, recipient=recipient,
-                                      receipt="hook-context-inflight")
+        sender = _index_key(row["from"]) if claude and _ordered_peer_row(row) else None
+        writing = (None if sender in failed_senders else
+                   begin_pending_write(row, recipient=recipient, receipt="hook-context-inflight"))
         if writing:
             begun.append(writing)
         else:
+            if sender is not None:
+                failed_senders.add(sender)
             release_pending_herdr_claim(row)
             if native_delivery and event in _NATIVE_BOUNDARY_EVENTS:
                 note_prompt_miss(row["ref"], "not-current")

@@ -1043,10 +1043,23 @@ def deliver_pending(ref: str, harness: str, sid: str | None) -> dict:
         return {"ok": False, "reason": "not-idle-empty", "hold": _hold(binding, before), "not_started": True,
                 "held": _held_detail("status", before)}
     recipient = {"harness": harness, "session_id": sid}
-    reserved = peer.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
+    # The exact Claude shell and receive hook use the same ordering policy.
+    prior = peer.prior_peer_delivery(row, recipient) if row and row["state"] == "pending" else None
+    delivery_ref = ref
+    waiting = None
+    if prior is not None:
+        waiting = {"ok": False, "reason": "awaiting-prior-peer-message",
+                   "hold": "awaiting-prior-peer-message", "not_started": True}
+        if prior["state"] != "pending":
+            return waiting
+        delivery_ref = prior["ref"]
+    try:
+        reserved = peer.reserve_pending_herdr(delivery_ref, recipient, receipt="session-shell-inflight")
+    except BlockingIOError:
+        reserved = None
     if reserved is None:
-        return {"ok": False, "reason": "peer-delivery-already-claimed", "not_started": True}
-    result = control(binding, "inject", ref=ref, claim=reserved["rpc_claim"], epoch=before.get("epoch"))
+        return waiting or {"ok": False, "reason": "peer-delivery-already-claimed", "not_started": True}
+    result = control(binding, "inject", ref=delivery_ref, claim=reserved["rpc_claim"], epoch=before.get("epoch"))
     if result.get("not_started") is True and result.get("reason") in ("not-idle-empty", "input-changed"):
         # The host's own inject check turned it away after a free reading: say so, with its word
         # (an older host names none), so this refusal is told apart from the reading's.
@@ -1056,8 +1069,9 @@ def deliver_pending(ref: str, harness: str, sid: str | None) -> dict:
         if not peer.release_unstarted_pending_write(reserved, receipt="session-shell-not-started"):
             peer.release_pending_herdr_claim(reserved, receipt="session-shell-not-started")
     elif result.get("ok"):
-        peer.mark_pending_prompt_queued(ref, reserved["rpc_claim"])
-    return result
+        peer.mark_pending_prompt_queued(delivery_ref, reserved["rpc_claim"])
+    # This call still reports the requested ref's outcome when it moved an older one.
+    return waiting or result
 
 
 def _codex_selected_root(binding):
