@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pre-deploy reviews count their round cap per reviewed deploy-request inputs."""
+"""Pre-deploy reviews bind inputs while preserving the lineage round cap."""
 from __future__ import annotations
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
@@ -98,19 +99,32 @@ class DeployReviewSubjectTest(unittest.TestCase):
         self.write_request()
         self.assertNotEqual(self.subject(), first["digest"])
 
-    def test_changed_inputs_get_one_first_review_and_the_same_inputs_stay_capped(self):
+    def test_changed_deploy_inputs_do_not_reset_the_review_lineage(self):
         legacy = [("done", {"attempt_id": f"att-old-{i}", "note": "completed-marker",
                             "worker_type": "review"}) for i in (1, 2)]
         self.assertEqual(self.budget(legacy, None).state, "exhausted")
         self.write_request()
         digest = self.subject()
         fresh = self.budget(legacy, digest)
-        self.assertEqual((fresh.state, fresh.round_kind), ("admit", "first"))
+        self.assertEqual((fresh.state, fresh.round_kind), ("exhausted", "first"))
         bound = [(status, {**meta, "_review_subject_digest": digest}) for status, meta in legacy]
         self.assertEqual(self.budget(bound, digest).state, "exhausted")
         once = legacy + [("done", {"attempt_id": "att-new-1", "note": "completed-marker",
                                    "worker_type": "review", "_review_subject_digest": digest})]
-        self.assertEqual(self.budget(once, digest).state, "admit")
+        self.assertEqual(self.budget(once, digest).state, "exhausted")
+        self.route["artifact_root"] = str(self.artifacts)
+        lines = []
+        for _, meta in legacy:
+            row = {**meta, "route_id": self.route["route_id"], "route_hash": self.route["route_hash"],
+                   "route_node": self.review["id"]}
+            lines.append("now\tdone\twt\troot\ttask\t" + ",".join(f"{k}={v}" for k, v in row.items()))
+        self.jobs.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with mock.patch("route_lineage.verified_route_lineage", return_value=[self.route]):
+            fields = ROUND.recovery_fields("review-worker", "exhausted", route=self.route,
+                node=self.review, jobs=self.jobs)
+        self.assertEqual(fields["required_action"], "report-unresolved-verification")
+        self.assertEqual(fields["current_subject_digest"], digest)
+        self.assertNotIn("recovery_check_command", fields)
 
     def test_launch_binding_records_and_rechecks_the_deploy_subject(self):
         self.write_request()

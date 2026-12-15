@@ -634,12 +634,18 @@ def _owner_closure_eligibility(route, node, node_id, evidence, row_metadata, lin
         import review_input
         if review_input.is_review_node(node):
             try:
-                reviewed_input = review_input.resolve_input(route, node, jobs)
+                prior_input = (review_input.read_binding(jobs, row_metadata)
+                               if row_metadata.get("review_input_digest") else None)
+                reviewed_input = review_input.resolve_input(route, node, jobs,
+                    prior_input["path"] if prior_input and not prior_input.get("producer") else None)
+                if (not historical and prior_input and reviewed_input
+                        and prior_input.get("sha256") != reviewed_input.get("sha256")):
+                    refuse("source-subject-stale", row_metadata.get("attempt_id", ""))
             except DispatchContractError:
                 if row_metadata.get("review_input_digest"):
                     raise
     from review_source_subject import (SourceSubjectError, annotate_rows, has_review_subject,
-                                       observe, read_binding, source_epoch)
+                                       is_implementation_review, observe, read_binding, source_epoch)
     if has_review_subject(route, node, jobs, reviewed_input):
         try:
             binding = read_binding(jobs, row_metadata, required=False) if jobs else None
@@ -650,6 +656,11 @@ def _owner_closure_eligibility(route, node, node_id, evidence, row_metadata, lin
                                  family=current.get("family", "source"), jobs=jobs)
         except (SourceSubjectError, OSError, ValueError) as exc:
             refuse("source-subject-unverifiable", getattr(exc, "reason", str(exc)))
+        if (not historical and binding is None and
+                (is_implementation_review(route, node)
+                 or any(meta.get("review_subject_digest") or meta.get("review_subject_binding_digest")
+                        for _status, meta in rounds))):
+            refuse("source-subject-unverifiable", "review binding missing")
         if (not historical and binding is not None and (binding["subject_digest"] != current["digest"]
                 or binding.get("family", "source") != current.get("family", "source")
                 or binding["source_epoch"] != epoch)):

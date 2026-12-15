@@ -260,6 +260,11 @@ class RoundBudgetTest(unittest.TestCase):
         self.assertEqual(AUTH.decide_continuation(route(cap=2), action="round", node=node,
             rows=[blocked_a, disposed_a], facts=corrected).budget.round_kind, "first")
         self.assertEqual(CAP.open_blocking_verdict([blocked_a, crashed], "review"), blocked_a[1])
+        legacy_disposition = row("done", "completed-marker", extra={
+            "attempt_id": "att-owner-legacy", "review_subject_digest": "subject-A",
+            "review_gate_closure": "owner-closure", "review_independence": "owner-overridden"})
+        self.assertNotEqual(AUTH.decide_continuation(route(cap=2), action="round", node=node,
+            rows=[legacy_disposition], facts=corrected).budget.round_kind, "delta-review")
 
         passed_a = row("done", "completed-marker", extra={
             "attempt_id": "att-review-A-pass", "review_subject_digest": "subject-A"})
@@ -521,6 +526,32 @@ class RecoveryFieldsTest(unittest.TestCase):
             self.assertEqual(fields['recovery_surface'], 'owner-report')
             self.assertNotIn('recovery_complete_command', fields)
             self.assertNotIn('recovery_check_command', fields)
+
+    def test_spec_review_without_selected_input_returns_structured_recovery(self):
+        r = {**route(), "route_id": "rt-spec-fixture", "route_hash": "sha256:fixture"}
+        node = {"id": "plan-check", "kind": "review-worker", "unit": "qa/plan-review"}
+        r["nodes"] = [node]
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch("route_lineage.verified_route_lineage", return_value=[r]), \
+             mock.patch("review_input.is_review_node", return_value=True), \
+             mock.patch("review_input.resolve_input", return_value=None), \
+             mock.patch("review_source_subject.has_review_subject", return_value=False), \
+             mock.patch("dispatch_contract.observe_terminal_review_failure", return_value={}):
+            r["artifact_root"] = directory
+            artifact = Path(directory) / "review.md"
+            artifact.write_text("finding", encoding="utf-8")
+            encoded = base64.urlsafe_b64encode(str(artifact).encode()).decode().rstrip("=")
+            jobs = Path(directory) / "jobs.log"
+            rows = []
+            for i in (1, 2):
+                meta = {"route_id": r["route_id"], "route_hash": r["route_hash"], "route_node": node["id"],
+                        "attempt_id": f"att-{i}", "worker_type": "review", "note": "completed-review-blocking",
+                        "review_artifact_b64": encoded}
+                rows.append("now\tdone\twt\troot\ttask\t" + ",".join(f"{k}={v}" for k, v in meta.items()))
+            jobs.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            fields = CAP.recovery_fields("review-worker", "exhausted", route=r, node=node, jobs=jobs)
+            self.assertEqual(fields["next_action"], "owner-closure")
+            self.assertEqual(fields["revision_unavailable"], "review-input-binding-missing")
 
     def test_deterministic_smoke_gate_names_an_owner_run_check_not_a_report(self):
         # BC-AMI-SMOKE-ROUND-CAP-1109 (req. 4): a spent reviewer budget left the

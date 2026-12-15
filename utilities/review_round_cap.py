@@ -267,9 +267,9 @@ def reuse_deterministic_pass(route, node, jobs, budget):
             "review_independence": marker.get("review_independence", "degraded")}
 
 
-def recovery_fields(node_kind, state="exhausted", *, route=None, node=None, jobs=None, route_file=None):
+def recovery_fields(node_kind, state="exhausted", *, route=None, node=None, jobs=None, route_file=None, reviewed_evidence=None):
     fields = _review_recovery_fields(node_kind, state, route=route, node=node, jobs=jobs,
-                                     route_file=route_file)
+                                     route_file=route_file, reviewed_evidence=reviewed_evidence)
     from route_form import one_shot_test_node
     test = one_shot_test_node(route)
     if test is not None and isinstance(node, Mapping) and node.get("id") == test["id"]:
@@ -385,7 +385,7 @@ def _deterministic_check_fields(fields, *, route, node, jobs, route_file):
     return result
 
 
-def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=None, jobs=None, route_file=None):
+def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=None, jobs=None, route_file=None, reviewed_evidence=None):
     fields = _base_recovery_fields(node_kind, state)
     if state == "review-correction-required" and route and node and jobs and route_file:
         try:
@@ -414,6 +414,7 @@ def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=No
     import base64
     from pathlib import Path
     import shlex
+    import route_authority
     from route_lineage import verified_route_lineage, canonical_route_path
     from dispatch_contract import parse_registry_metadata, DispatchContractError
     import review_input
@@ -427,7 +428,8 @@ def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=No
                 continue
             meta = parse_registry_metadata(cols[5])
             if ((meta.get("route_id") or meta.get("route"), meta.get("route_hash")) in identities
-                    and (meta.get("route_node") or meta.get("node")) == node["id"]):
+                    and (meta.get("route_node") or meta.get("node")) == node["id"]
+                    and not route_authority.no_stage_authority(meta)):
                 rows.append((cols, meta))
         rows = [(cols[1], meta) for cols, meta in logical_round_records(rows, jobs=jobs)]
         def report_stale(latest, reviewed, current):
@@ -454,8 +456,8 @@ def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=No
             prior_input = (review_input.read_binding(jobs, previous)
                            if previous and previous.get(review_input.KEY) else None)
             reviewed_input = review_input.resolve_input(route, node, jobs,
-                prior_input["path"] if prior_input and not prior_input.get("producer") else None)
-            if previous and (not prior_input or prior_input.get("sha256") != reviewed_input.get("sha256")):
+                reviewed_evidence or (prior_input["path"] if prior_input and not prior_input.get("producer") else None))
+            if reviewed_input is not None and previous and (not prior_input or prior_input.get("sha256") != reviewed_input.get("sha256")):
                 return report_stale(previous, (prior_input or {}).get("sha256"), reviewed_input.get("sha256"))
         if has_review_subject(route, node, jobs, reviewed_input):
             source_digest = observe(route, node, worktree=route.get("cwd"), jobs=jobs,
@@ -495,6 +497,17 @@ def _review_recovery_fields(node_kind, state="exhausted", *, route=None, node=No
                 # completion reader may reuse its current marker with its actual
                 # provenance; this fallback must not relabel it as a PASS.
                 if owner_closure_shape(latest) or latest.get("failure_class") == "fail":
+                    return fields
+                from dispatch_contract import completion_marker_is_current, completion_attempt_readiness
+                marker_path = _route_module().completion_dir(route["route_id"], jobs=jobs) / (node["id"] + ".json")
+                try:
+                    import json
+                    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+                    if (marker.get("attempt_id") != latest.get("attempt_id")
+                            or not completion_marker_is_current(route, node, marker_path, marker, jobs=jobs)
+                            or completion_attempt_readiness(route, node, marker, Path(jobs)).state != "ready"):
+                        return fields
+                except (OSError, ValueError, TypeError, KeyError):
                     return fields
                 return _repeated_pass_fields(fields, rows, matching)
         if latest.get("note") != REVIEW_BLOCKING_NOTE:

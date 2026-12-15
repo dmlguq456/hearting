@@ -3452,7 +3452,8 @@ def main(argv: list[str] | None = None) -> int:
             capped = next((n for n in nodes if n["id"] == getattr(exc, "route_node", None)), {})
             state = ("verdictless-bound" if reason == "review-verdictless-bound" else
                      "review-correction-required" if reason == "review-subject-unchanged" else "exhausted")
-            extra.update(DISPATCH_NODE.review_budget_recovery_fields(capped.get("kind"), state, route=route, node=capped, jobs=jobs, route_file=args.route))
+            extra.update(DISPATCH_NODE.review_budget_recovery_fields(capped.get("kind"), state, route=route, node=capped, jobs=jobs, route_file=args.route,
+                reviewed_evidence=getattr(args, "reviewed_evidence", None)))
             if reason == "review-subject-unchanged":
                 from worker_bootstrap import _lineage_rows, continuation_followup_fields, continuation_followup_text
                 import review_round_cap

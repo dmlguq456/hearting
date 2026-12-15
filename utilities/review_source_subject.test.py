@@ -531,9 +531,7 @@ class SourceSubjectTest(unittest.TestCase):
         self.assertEqual(SUBJECT.observe(route, verify)["digest"], mixed["digest"])
 
     def test_corrected_lab_smoke_is_a_new_subject_and_same_content_repeat_names_next_step(self):
-        """rt-3ec5731859156379: two PASS rounds on the pre-correction scaffold
-        must not refuse the corrected scaffold's smoke, and only a repeat of the
-        same content with the same result is refused, with the next step named."""
+        """Legacy unbound results stay unknown and do not reset a review budget."""
         import artifact_producer
         import review_round_cap as CAP
         import route_authority as AUTH
@@ -598,40 +596,13 @@ class SourceSubjectTest(unittest.TestCase):
             dataset.write_text("MIN_SECONDS = 0.30\n", encoding="utf-8")
             corrected = admission()
             self.assertEqual((corrected.allowed, corrected.budget.state,
-                              corrected.budget.verdict_rounds), (True, "admit", 0))
-
-            # The corrected content passes twice; a third identical run is the
-            # same content with the same result and is refused with a next step.
-            record("att-smoke-new-1", bound=True)
-            self.assertEqual(admission().budget.state, "admit")
-            record("att-smoke-new-2", bound=True)
-            repeat = admission()
-            self.assertEqual((repeat.allowed, repeat.reason), (False, "review-round-budget-exhausted"))
-            fields = CAP.recovery_fields("review-worker", repeat.state, route=route, node=smoke,
-                                         jobs=jobs, route_file=root / "route.json")
-            self.assertEqual((fields["next_action"], fields["required_action"]),
-                             ("successor-start", "use-current-pass"))
-            self.assertIn("att-smoke-new-2", fields["recovery_hint"])
-            self.assertEqual(fields["subject_pass_attempt_ids"], "att-smoke-new-1|att-smoke-new-2")
-
-            # Another code change is a new revision with its own budget, with no
-            # manual registry or marker edit.
-            config.write_text("threshold: 0.20\n", encoding="utf-8")
-            again = admission()
-            self.assertEqual((again.allowed, again.budget.verdict_rounds), (True, 0))
-
-            # A -> B -> A keeps A's spent budget and cannot advertise an old
-            # PASS as current. The return-to-A advisory now has explicit coverage.
-            record("att-smoke-B", bound=True)
-            config.write_text("threshold: 0.96\n", encoding="utf-8")
-            returned = admission()
-            self.assertEqual((returned.allowed, returned.budget.state), (False, "exhausted"))
-            fields = CAP.recovery_fields("review-worker", returned.state, route=route, node=smoke,
+                              corrected.budget.verdict_rounds), (False, "exhausted", 2))
+            fields = CAP.recovery_fields("review-worker", corrected.budget.state, route=route, node=smoke,
                                          jobs=jobs, route_file=root / "route.json")
             self.assertEqual(fields["required_action"], "report-unresolved-verification")
             self.assertNotEqual(fields.get("next_action"), "successor-start")
-            self.assertIn("without claiming a current PASS", fields["recovery_hint"])
-            self.assertIn("att-smoke-new-2", fields["subject_pass_attempt_ids"])
+            # The real hash-bound smoke gate retains its separate deterministic
+            # replay path, exercised by test_smoke_pass_reuse in integration.
 
     def test_missing_optional_artifact_bytes_do_not_create_a_new_input_gate(self):
         import artifact_producer

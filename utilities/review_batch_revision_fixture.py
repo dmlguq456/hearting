@@ -782,31 +782,14 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         self.assert_atomic_refusal(reason="review-round-budget-exhausted")
         self.assertEqual(self.jobs.read_bytes(), rows)
 
-        # A real source change opens the ordinary independent-review path for
-        # B. Its two verdicts then exhaust B's own budget; a same-source
-        # revision still cannot admit another one.
+        # Changing the source after two substantive verdicts cannot reopen
+        # this same approved review group. The public start leaves history intact.
         (self.repo / "x").write_text("source B\n")
         self.revise_execute(round_two, 6)
-        self.prompt.write_text("Independent review for source B.")
-        round_three = self.launch()
-        self.settle(round_three)
-        self.assertEqual(self.launch()["newly_started"], 0)
-        self.revise_execute(round_three, 8)
-        for leg in round_three["legs"]:
-            budget = self.admission(leg["node"]).budget
-            self.assertEqual((budget.state, budget.verdict_rounds, budget.round_kind),
-                             ("admit", 1, "closure-check"), repr(budget))
-        self.prompt.write_text("Second in-cap verdict for source B.")
-        round_four = self.launch()
-        self.settle(round_four)
-        self.assertEqual(self.launch()["newly_started"], 0)
-        for leg in round_four["legs"]:
-            budget = self.admission(leg["node"]).budget
-            self.assertEqual((budget.state, budget.verdict_rounds), ("exhausted", 2), repr(budget))
-        self.revise_execute(round_four, 10)
-        self.prompt.write_text("A third verdict for source B cannot be admitted.")
+        self.prompt.write_text("Changed source still uses the same review budget.")
         rows = self.jobs.read_bytes()
-        spent = self.assert_atomic_refusal(reason="review-round-budget-exhausted")
+        refused = self.assert_atomic_refusal(reason="review-round-budget-exhausted")
+        self.assertEqual(refused["started"], "0")
         self.assertEqual(self.jobs.read_bytes(), rows)
 
     def _case_test_death_partial_replacement_then_revision_and_cap_replay(self):
@@ -1061,11 +1044,20 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         # The real correction changes the reviewed source; only then does the
         # same start open the closure round for both the FAIL and its peer.
         (self.repo / 'x').write_text('source B\n')
-        second = self.launch()
+        if not one_sided:
+            self.env['FIXTURE_FAIL_NODE'] = sibling['node']
+        second = self.launch(expected=(0, 70))
         self.assertEqual(second['newly_started'], 2, second)
         self.settle(second)
         self.assert_selection(second)
-        self.assertEqual(self.launch()['newly_started'], 0)
+        if not one_sided:
+            after = REPLACEMENT._rows(self.jobs.read_text().splitlines())
+            self.assertEqual(after[next(leg['attempt_id'] for leg in second['legs'] if leg['node'] == fail['node'])][1]['note'], 'completed-marker')
+            self.assertEqual(after[next(leg['attempt_id'] for leg in second['legs'] if leg['node'] == sibling['node'])][1]['note'], 'completed-review-blocking')
+            (self.repo / 'x').write_text('source C\n')
+            self.assert_atomic_refusal(reason='review-round-budget-exhausted')
+        else:
+            self.assertEqual(self.launch()['newly_started'], 0)
         self.assertTrue(self.jobs.read_bytes().startswith(original_rows))
         for path, data in original.items():
             self.assertEqual(path.read_bytes(), data, str(path))

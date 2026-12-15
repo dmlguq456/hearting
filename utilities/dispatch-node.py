@@ -544,6 +544,32 @@ def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None, pr
   return ""
  lines = []
  artifact = _decoded_artifact(str(prior.get("review_artifact_b64") or ""))
+ if prior_pass and (artifact is None or not artifact.is_file()):
+  # The PASS artifact is bound to the immutable numbered completion, not
+  # the blocking-review registry field. Validate identity and bytes first.
+  try:
+   from dispatch_contract import evidence_digest
+   from capability_route_base import _attempt_completion_path, completion_dir
+   history = Path(prior["completion_marker_history"])
+   link_path = _attempt_completion_path({"route_id": prior["route_id"]}, prior["route_node"], prior["attempt_id"], jobs=jobs)
+   link = json.loads(link_path.read_text(encoding="utf-8"))
+   if (link.get("schema_version") != 2 or link.get("attempt_id") != prior["attempt_id"] or link.get("route_id") != prior["route_id"]
+       or link.get("node_id") != prior["route_node"] or Path(link["completion_marker_history"]) != history):
+    raise ValueError("completion link mismatch")
+   marker = json.loads(history.read_text(encoding="utf-8"))
+   if history.resolve() != (completion_dir(prior["route_id"], jobs=jobs) / f"{prior['route_node']}.{marker['sequence']}.json").resolve():
+    raise ValueError("completion history path mismatch")
+   if (marker.get("attempt_id") != prior.get("attempt_id") or marker.get("route_id") != prior.get("route_id")
+       or marker.get("node_id") != prior.get("route_node") or marker.get("route_hash") != prior.get("route_hash")):
+    raise ValueError("completion identity mismatch")
+   candidate = Path(marker["evidence"]["path"]).resolve()
+   candidate.relative_to(Path(prior["artifact_root"]).resolve())
+   if (evidence_digest(candidate) != marker["evidence"]["sha256"]
+       or link.get("evidence_sha256") != marker["evidence"]["sha256"]):
+    raise ValueError("completion evidence changed")
+   artifact = candidate
+  except (OSError, ValueError, TypeError, KeyError):
+   lines.append("- Prior passing review: unavailable; locate its exact completion evidence before judging the delta")
  if artifact is not None and artifact.is_file():
   lines.append(f"- Prior {'passing' if prior_pass else 'blocking'} review ({prior.get('attempt_id', 'unknown')}): `{artifact}`")
  if jobs and current_manifest is not None:
@@ -554,10 +580,23 @@ def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None, pr
    binding = None
   if binding is not None:
    def entries(manifest):
-    return {str(item["path"]): (item.get("kind"), item.get("content_sha256"))
-            for item in manifest or () if isinstance(item, dict) and item.get("path")}
-   before, after = entries(binding.get("manifest")), entries(current_manifest)
-   changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+    result = {}
+    for item in manifest:
+     if isinstance(item, dict) and isinstance(item.get("path"), str):
+      path = item["path"]
+     elif isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str):
+      path = item[0]
+     else:
+      raise ValueError("unknown manifest entry")
+     if path in result: raise ValueError("duplicate manifest path")
+     result[path] = json.dumps(item, sort_keys=True, separators=(",", ":"))
+    return result
+   try:
+    before, after = entries(binding["manifest"]), entries(current_manifest)
+    changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+   except (TypeError, KeyError, ValueError):
+    lines.append("- Delta since that review: unavailable; compare the recorded and current inputs before judgment")
+    return "".join(line + "\n" for line in lines)
    head = str((binding.get("provenance") or {}).get("head") or "")
    since = f" (reviewed at `{head[:12]}`)" if head else ""
    if changed:
@@ -1054,7 +1093,8 @@ def main():
            "next_action":choice.next_action, "retry_when":choice.retry_when, "child_spawned":0}
    if choice.state in {"exhausted", "verdictless-bound", "review-correction-required"}:
     fields.update(review_budget_recovery_fields(node.get("kind"),choice.state,
-                  route=route, node=node, jobs=registry.path, route_file=a.route))
+                  route=route, node=node, jobs=registry.path, route_file=a.route,
+                  reviewed_evidence=a.reviewed_evidence))
    for key,value in fields.items(): print(f"{key}={value}")
    raise SystemExit(78 if choice.state=="blocked-live" else 65)
  try:

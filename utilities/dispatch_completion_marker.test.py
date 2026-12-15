@@ -2226,6 +2226,25 @@ class CompletionMarkerTest(unittest.TestCase):
         self.assertEqual(marker["review_independence"], "owner-overridden")
         self.assertEqual({r["attempt_id"] for r in marker["owner_closure_proof"]["reviews"]}, set(attempts))
 
+    def test_impl_review_unbound_legacy_failure_cannot_close_changed_source(self):
+        import re
+        _source, route, node, route_path, _source_path, memo, attempts, _reviews = \
+            self._scope89_impl_review_closure_fixture("unbound-old")
+        lines = self.jobs.read_text().splitlines()
+        for i, line in enumerate(lines):
+            if any(f"attempt_id={attempt}," in line for attempt in attempts):
+                lines[i] = re.sub(r",review_subject_(?:digest|binding_digest)=[^,\t]*", "", line)
+        self.jobs.write_text("\n".join(lines) + "\n")
+        (self.repo / "source" / "api.py").write_text("def api(): return 2\n", encoding="utf-8")
+        before = self.jobs.read_bytes()
+        for action in ("check", "writer"):
+            result = self._scope89_complete(route_path, node, memo, attempts[-1], action=action, jobs_mode="explicit")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("owner-closure-source-subject-unverifiable", result.stderr)
+        self.assertEqual(self.jobs.read_bytes(), before)
+        marker = ROUTE.completion_dir(route["route_id"], jobs=self.jobs) / f"{node['id']}.json"
+        self.assertFalse(marker.exists())
+
     def test_impl_review_owner_closure_keeps_stale_subject_refusal(self):
         _source_route, route, node, route_path, _source_path, memo, attempts, _reviews = \
             self._scope89_impl_review_closure_fixture("stale-subject")
@@ -2966,6 +2985,61 @@ class CompletionMarkerTest(unittest.TestCase):
             self.assertNotIn("recovery_check_command", recovery)
             with self.assertRaisesRegex(ValueError, "review-input-revision-source-mismatch"):
                 ROUTE._dependency_revisions(route, node, self.jobs)
+
+    def test_document_fix_selection_keeps_first_failure_before_edit(self):
+        import route_authority
+        route, node, output, owner = self.sd161_input_fixture()
+        evidence = output / "plan.md"
+        evidence.write_text("initial plan", encoding="utf-8")
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            self.review_blocking_row("att-document-fix", 1, directory=output)
+            self.sd161_bind_row(route, "att-document-fix", evidence)
+            answers, fallback = route_authority.fix_answers(route, self.jobs.read_text().splitlines(), self.jobs)
+            self.assertEqual((answers, fallback), (["att-document-fix"], []))
+
+    def test_self_input_closure_checks_bound_current_plan_and_preserves_old_findings(self):
+        import review_input
+        import review_source_subject as subject
+        route, node, output, owner = self.sd161_input_fixture()
+        path = output / "plan.md"
+        artifacts = []
+        attempts = ("att-plan-bound-a", "att-plan-bound-b")
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            for i, attempt in enumerate(attempts, 1):
+                path.write_text(f"plan revision {i}\n", encoding="utf-8")
+                artifacts.append(self.review_blocking_row(attempt, i, directory=output))
+                self.sd161_bind_row(route, attempt, path)
+                _, meta = self.read_row(attempt)
+                binding = subject.seal_attempt(self.jobs, route, node, attempt,
+                    worktree=self.repo, attempt_metadata=meta)
+                self.jobs.write_text("\n".join(line + ("," + ",".join(f"{k}={v}" for k, v in binding.items())
+                    if f"attempt_id={attempt}," in line else "") for line in self.jobs.read_text().splitlines()) + "\n")
+            memo = self.owner_closure(route, attempts=attempts, artifacts=tuple(x.name for x in artifacts),
+                                      node=node["id"], directory=output)
+            proof = ROUTE.owner_closure_plan(route, node, memo, self.jobs, attempts[-1])
+            self.assertEqual(set(proof["closure"]["blocking_attempts"]), set(attempts))
+            path.write_text("plan revision 3\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "owner-closure-source-subject-stale"):
+                ROUTE.owner_closure_plan(route, node, memo, self.jobs, attempts[-1])
+
+    def test_recovery_uses_the_explicit_candidate_instead_of_prior_path(self):
+        import review_round_cap
+        route, node, output, owner = self.sd161_input_fixture()
+        prior = output / "old-plan.md"
+        candidate = output / "candidate-plan.md"
+        prior.write_text("previous plan", encoding="utf-8")
+        candidate.write_text("new candidate", encoding="utf-8")
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            for i in (1, 2):
+                attempt = f"att-candidate-{i}"
+                self.review_blocking_row(attempt, i, directory=output)
+                self.sd161_bind_row(route, attempt, prior)
+            fields = review_round_cap.recovery_fields("review-worker", "exhausted", route=route,
+                node=node, jobs=self.jobs, reviewed_evidence=str(candidate))
+            self.assertEqual(fields["review_attempt_id"], "att-candidate-2")
+            self.assertEqual(fields["current_subject_digest"], hashlib.sha256(candidate.read_bytes()).hexdigest())
+            self.assertEqual(fields["reviewed_subject_digest"], hashlib.sha256(prior.read_bytes()).hexdigest())
+            self.assertNotIn("recovery_check_command", fields)
 
     def test_sd161_continuation_cannot_reset_input_revision_budget(self):
         import artifact_producer as P

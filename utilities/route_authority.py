@@ -950,7 +950,7 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                 revisions=[{"answers": [failed]}],
                 facts=({"source_subject_digest": source_digest}
                        if source_digest is not None else None))
-            if failed and choice.allowed and choice.budget.round_kind == "closure-check":
+            if failed and (choice.allowed or choice.state == "review-correction-required") and choice.budget.round_kind == "closure-check":
                 answers.append(failed)
             elif owner_closure_shape(last) != "registered-review":
                 fallback.append(candidate["id"] + ":" + choice.state)
@@ -1071,9 +1071,11 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         # envelope) never establishes a prior judgment.
         lineage_closure = bool(source_aware and node.get("kind") == "review-worker"
                                and _ROUND.open_blocking_verdict(rows, worker_type) is not None)
+        from dispatch_contract import owner_closure_shape
         prior_pass_delta = bool(source_aware and node.get("kind") == "review-worker" and last_row
                                 and last_row[1].get("note") in _ROUND.SUCCESS_NOTES
                                 and last_row[1].get("failure_class") != "fail"
+                                and not owner_closure_shape(last_row[1])
                                 and last_row[1].get("_review_subject_digest", last_row[1].get("review_subject_digest"))
                                 and last_row[1].get("_review_subject_digest", last_row[1].get("review_subject_digest")) != source_digest)
         # A correction answers an open 🔴 list; a PASS (or a disposed list) leaves none to close.

@@ -68,10 +68,9 @@ class RevisionPreviewTest(FIX.CompletionMarkerTest):
             admission=N.admit_round(route,node,self.jobs,owner_attempt_id=owner,
                 reviewed_evidence=str(evidence),record_auto_revisions=False)
             self.assertEqual(admission.auto_revisions,())
-            self.assertEqual(admission.budget.state,'admit')
-            # The legacy raw-row cap+1 contract still holds. Content-aware
-            # admission also proves the changed B input starts its own budget,
-            # reviewed as a closure check of the lineage's blocking verdict.
+            self.assertEqual(admission.budget.state,'exhausted')
+            # Legacy raw-row cap+1 remains; a bound review keeps the sealed
+            # lineage cap while the changed input invalidates old verdicts.
             rows=N.prior_round_attempts(self.jobs,route['route_id'],node['id'],route=route)
             legacy=R.REVIEW_ROUND_CAP.round_budget(route,node,
                 [(cols[1],meta) for cols,meta in rows],
@@ -80,7 +79,7 @@ class RevisionPreviewTest(FIX.CompletionMarkerTest):
             self.assertEqual(legacy.verdict_rounds,2)
             self.assertEqual(legacy.state,'admit')
             self.assertEqual(admission.budget.round_kind,'closure-check')
-            self.assertEqual(admission.budget.verdict_rounds,0)
+            self.assertEqual(admission.budget.verdict_rounds,2)
             self.assertEqual(admission.reviewed_input['path'],str(evidence))
             self.assertEqual(before,self.snapshot())
             written=R.publish_review_input_revision(route,node['id'],evidence,

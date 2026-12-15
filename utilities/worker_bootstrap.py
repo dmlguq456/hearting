@@ -1355,6 +1355,25 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
                         "closure_spent": verdicts >= cap, "corrections": cap - 1,
                         **dialogue,
                         **({"group": True} if node.get("parallel_group") else {})}
+            # Terminal notices and fresh start use the same admission. Once a
+            # review is spent, judge the last reviewed revision before editing.
+            from review_input import _dispatch_node_module
+            try:
+                admission = _dispatch_node_module().admit_round(
+                    route, node, jobs, reviewed_evidence=explicit_input, record_auto_revisions=False)
+            except (OSError, ValueError, KeyError, TypeError):
+                return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
+                        "exhausted_recovery": {"recovery_hint": "The review budget or current input could not be read; report the open finding without assuming another round or a current PASS."}}
+            if admission.budget.state in {"blocked-live", "blocked-unsettled"}:
+                return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
+                        "exhausted_recovery": {"recovery_hint": "A review attempt is still live or unsettled. Wait for its exact result before deciding whether a correction round remains."}}
+            if admission.budget.state in {"exhausted", "verdictless-bound"}:
+                recovery = ROUND.recovery_fields(node.get("kind"), admission.budget.state,
+                    route=route, node=node, jobs=jobs, route_file=route_file,
+                    reviewed_evidence=explicit_input)
+                return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
+                        "exhausted_recovery": recovery, "source": source_review, "target": "",
+                        "command": command, "producer_command": ""}
             targets = [reviewed["path"]] if reviewed else []
             if (reviewed and subject and any(item.get("path") == "checklist.md"
                     for item in subject.get("manifest", ()) if isinstance(item, dict))):
@@ -1470,6 +1489,16 @@ def _continuation_followup_text(fields):
     def command(value):
         value = str(value or "")
         return value if len(value) <= 1200 else "[command omitted; inspect the exact result]"
+    def recovery_detail(recovery):
+        detail = recovery.get("recovery_hint", "Report the unresolved verification.")
+        reviewed = recovery.get("reviewed_subject_digest")
+        current = recovery.get("current_subject_digest")
+        if reviewed or current:
+            detail += f" Last reviewed: {bounded(reviewed)}; current: {bounded(current)}."
+        check = recovery.get("recovery_check_command")
+        if check:
+            detail += f" Check: {command(check)}"
+        return detail
     if isinstance(fields, list):
         if not fields:
             return ""
@@ -1492,6 +1521,15 @@ def _continuation_followup_text(fields):
                     f"start the closure checks with the same command: {commands}. "
                     "Do not review it yourself and do not close any of them inline.")
         if all(item.get("kind") == "review" for item in fields):
+            if any(item.get("exhausted_recovery") for item in fields):
+                artifacts = ", ".join(dict.fromkeys(bounded(item.get("artifact")) for item in fields))
+                details = []
+                for item in fields:
+                    recovery = item.get("exhausted_recovery") or {}
+                    if recovery:
+                        details.append(f"{item.get('attempt')}: {recovery_detail(recovery)}")
+                return ("Review FAIL: preserve all open findings in " + artifacts + ". " + " ".join(details)
+                        + " Assess the last reviewed revision before making further changes.")
             artifacts = list(dict.fromkeys(bounded(item.get("artifact")) for item in fields))
             targets = list(dict.fromkeys(bounded(item.get("target")) for item in fields if item.get("target")))
             producers = list(dict.fromkeys(command(item.get("producer_command")) for item in fields if item.get("producer_command")))
@@ -1540,6 +1578,11 @@ def _continuation_followup_text(fields):
                 f"finding in {bounded(fields['artifact'])} in this worktree in one pass, run the same checks you "
                 f"ran before, commit, then start the closure check with the same command: {command(fields['command'])}. "
                 "Do not review it yourself and do not close it inline.")
+    if fields.get("kind") == "review" and fields.get("exhausted_recovery"):
+        recovery = fields["exhausted_recovery"]
+        return (f"Review FAIL {fields['attempt']}: preserve findings in {bounded(fields['artifact'])}. "
+                + recovery_detail(recovery)
+                + " Assess the last reviewed revision before making further changes.")
     if fields.get("kind") == "review":
         target = bounded(fields.get("target")) or ("the source through the bounded producing stage" if fields.get("source") else "the reviewed inputs")
         producer = (" First use " + command(fields["producer_command"]) + ".") if fields.get("producer_command") else ""

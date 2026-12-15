@@ -66,7 +66,9 @@ class WorkerBootstrapTest(unittest.TestCase):
             with mock.patch.object(W, "attempt_outcome", return_value={"artifact": str(artifact)}), \
                  mock.patch.object(DC, "observe_terminal_review_failure"), \
                  mock.patch.object(review_input, "read_binding", return_value={"path": str(target)}), \
-                 mock.patch.object(review_source_subject, "read_binding", return_value={"family": "document:plan"}):
+                 mock.patch.object(review_source_subject, "read_binding", return_value={"family": "document:plan"}), \
+                 mock.patch.object(review_input, "_dispatch_node_module", return_value=SimpleNamespace(
+                     admit_round=lambda *args, **kwargs: SimpleNamespace(budget=SimpleNamespace(state="admit")))):
                 fields = W.continuation_followup_fields(route, node, metadata, jobs, root / "route.json")
             self.assertEqual(fields["artifact"], str(artifact))
             self.assertEqual(fields["target"], str(target))
