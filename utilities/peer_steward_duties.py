@@ -105,7 +105,6 @@ def _settled_handoff_acceptance_duties(store):
                         retired_identity.get("harness"), retired_identity.get("session_id"))
                        != (predecessor.get("server"), predecessor.get("pane"),
                            predecessor.get("harness"), predecessor.get("session_id"))
-                    or (retire.get("intent") or {}).get("target") != target
                     or context.get("target") != target):
                 continue
         except (OSError, ValueError, KeyError, TypeError):

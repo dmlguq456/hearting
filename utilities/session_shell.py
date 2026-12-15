@@ -18,6 +18,7 @@ import socket
 import stat
 import struct
 import sys
+import time
 from typing import Mapping
 
 # The process reader beside this file, also when it is run or loaded by its path alone
@@ -707,6 +708,10 @@ def control(binding: dict, operation: str, **fields) -> dict:
     if "broker_pid" in binding:
         identity.update(broker_pid=binding["broker_pid"], broker_start=binding["broker_start"])
     request = {**fields, "op": operation, **identity}
+    if operation == "retire-keys":
+        # The caller can hold the source card lock while waiting for this RPC.
+        # A host delayed beyond the transport budget must leave the keys alone.
+        request["deadline_ms"] = time.monotonic_ns() // 1_000_000 + 2000
     raw = (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
     if len(raw) > MAX_CONTROL_BYTES:
         return {"ok": False, "reason": "control-too-large", "not_started": True}
@@ -923,10 +928,11 @@ def _close_first_input(peer, ref, harness, session_id, *, by_window=False):
 
 
 def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
-    """A row bound to a window with no session yet (OpenCode's home route): its first input.
+    """A row bound to a window with no session yet: its first input.
 
     Only the native process that held the window when the row was sealed takes it (the row's
-    ``first_input_process``: same pid and birth), and only in the home round it was sealed in (the
+    ``first_input_process``: same pid and birth). Codex admits only a typed handoff in its
+    untouched startup seat. On OpenCode it also takes only the home round it was sealed in (the
     seat's ``round``). While that native's seat is in that round its host submits one row through
     the ordinary ``inject`` (idle, empty composer, no other first input of the round in flight): the
     earliest sealed of the round's waiting rows, so a request sent first is the first input. The
@@ -941,7 +947,8 @@ def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
     Another process in the window never takes a row. A row with no trailer can never be bound, so it
     is never submitted here."""
     proof = peer.pending_first_input_process(row) if row else None
-    if harness != "opencode" or proof is None or proof["harness"] != harness:
+    if (proof is None or proof["harness"] != harness
+            or harness != "opencode" and not (harness == "codex" and isinstance(row.get("handoff"), dict))):
         return {"ok": False, "reason": "target-session-unresolved", "not_started": True}
     if row.get("first_input_closed"):
         return {"ok": False, "reason": FIRST_INPUT_CLOSED, "not_started": True}
@@ -960,6 +967,10 @@ def _deliver_first_input(peer, ref: str, harness: str, row) -> dict:
                     and (other.get("rpc_claim") or other.get("state") in ("unverified", "queued"))
                     for other in mates)
     if seat["sid"] != "-":
+        if harness == "codex":
+            # The typed handoff courier uses the native queue if the SID was
+            # observed before submission. An input already sent waits for ACK.
+            return {"ok": False, "reason": FIRST_INPUT_WAIT, "not_started": True}
         peer.bind_window_rows(proof, {"harness": harness, "session_id": seat["sid"]}, rows)
         current = peer._read_pending(ref)
         bound = peer.pending_delivery_recipient(current)
@@ -1004,7 +1015,7 @@ def deliver_pending(ref: str, harness: str, sid: str | None) -> dict:
     """Use the existing peer claim once; socket acceptance is not a receipt.
 
     ``sid`` None is a row bound to a window with no session yet (``_deliver_first_input``)."""
-    if harness not in ("claude", "opencode"):
+    if harness not in ("claude", "opencode") and not (harness == "codex" and sid is None):
         return {"ok": False, "reason": "native-queue-required", "not_started": True}
     # A request revision superseded or cancelled before delivery is not sent (peer_request).
     peer = _peer_message()
@@ -1022,6 +1033,8 @@ def deliver_pending(ref: str, harness: str, sid: str | None) -> dict:
             except (OSError, ValueError):
                 return {"ok": False, "reason": "peer-pending-unavailable", "not_started": True}
         sid = bound["session_id"]
+    if harness == "codex":
+        return {"ok": False, "reason": "native-queue-required", "not_started": True}
     if harness == "opencode" and peer_text_row(row):
         # OpenCode peer rows reach the session through its plugin callback
         # (`pendingPeerDelivery`: promptAsync plus exact-history ACK), not by
@@ -3142,9 +3155,10 @@ def _input_readiness(binding, request):
     lines, why = screen_lines(request.get("screen"))
     if lines is None:
         return {"ok": False, "reason": why}
-    reason = _screen_ready(binding["harness"], lines,
+    codex_startup = (binding["harness"], binding["sid"]) == ("codex", "-")
+    reason = _screen_ready(binding["harness"], lines, first_input=codex_startup,
                            touched=request.get("composerTouched") is True)
-    idle = request.get("state") == "idle"
+    idle = request.get("state") == "idle" or codex_startup and request.get("state") == "unknown"
     if binding["harness"] == "claude":
         from fleet import session_registry
         record = session_registry.read("claude", binding["native_pid"])
@@ -3290,14 +3304,18 @@ def _backend_operation(request: dict) -> dict:
         # A window's first input (`_deliver_first_input`): this seat is still the home route, and
         # its native is the process the row was sealed for (same pid and birth).
         proof = peer.pending_first_input_process(row) if row else None
+        first_owner = (proof is not None and proof["harness"] == harness
+                       and (proof["pid"], proof["start"]) == (binding["native_pid"], binding["native_start"]))
         first_input = bool(
             isinstance(claim, dict) and claim.get("first_input") is True and sid == "-"
-            and proof is not None and proof["harness"] == harness
-            and (proof["pid"], proof["start"]) == (binding["native_pid"], binding["native_start"])
+            and first_owner
+            and (harness != "codex" or isinstance(row.get("handoff"), dict))
             and claim.get("recipient") == {"harness": harness, "session_id": None,
                                            "pane_id": proof["pane_id"]})
         if (not row or row.get("state") != "pending" or row.get("no_trailer")
                 or not isinstance(claim, dict) or row.get("rpc_claim") != claim
+                or (harness == "codex" and not first_input)
+                or (proof is not None and row.get("handoff") and not first_owner)
                 or not (first_input or peer._pending_target_matches(row, {"harness": harness, "session_id": sid}))):
             return {"ok": False, "reason": "peer-claim-changed"}
         owner = process(claim.get("pid"))

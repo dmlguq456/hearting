@@ -3890,6 +3890,25 @@ class ObligationStore:
             os.close(fd)
             self._invalidate_list_record(duty_id)
 
+    def bind_retire_handoff(self, duty_id: str, ref: str) -> dict | None:
+        """Attach an accepted card without changing a retire's identity or phase."""
+        path = self._record_path(duty_id)
+        fd = self._lock(duty_id)
+        try:
+            record = _read_record(path)
+            if (record is None or record["intent"].get("kind") != "retire"
+                    or record.get("state") == "cancelled"):
+                return None
+            if record.get("state") != "complete" and record["intent"].get("handoff_ref") != ref:
+                record["intent"]["handoff_ref"] = ref
+                record["revision"] = int(record.get("revision", 0)) + 1
+                record["updated_at"] = time.time()
+                self._write_record(path, record)
+            return record
+        finally:
+            os.close(fd)
+            self._invalidate_list_record(duty_id)
+
 
 def stable_duty_id(kind: str, identity: dict, discriminator: str = "") -> str:
     if kind not in _DUTY_KINDS:

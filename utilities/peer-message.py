@@ -1766,7 +1766,7 @@ def bind_unresolved_pending_recipient(ref, recipient):
         return row
 
 
-def bind_pending_recipient(ref, recipient, *, process_proof=None):
+def bind_pending_recipient(ref, recipient, *, process_proof=None, unsubmitted=False):
     """Bind a SID-less message only to its prompt-time proven foreground process."""
     if not _valid_transfer_endpoint(recipient):
         return None
@@ -1775,6 +1775,8 @@ def bind_pending_recipient(ref, recipient, *, process_proof=None):
         original = (row or {}).get("to") or {}
         if (not row or row.get("state") not in {"pending", "unverified", "queued"}
                 or not _valid_pane_bound_endpoint(original)):
+            return None
+        if unsubmitted and (row.get("state") != "pending" or row.get("rpc_claim") or row.get("first_input_closed")):
             return None
         if (recipient.get("harness") != original.get("harness")
                 or recipient.get("pane_id") != original.get("pane_id")):
@@ -1795,22 +1797,18 @@ def bind_pending_recipient(ref, recipient, *, process_proof=None):
                 return None
             successor = context.get("successor")
             requester = context.get("requester")
-            if isinstance(successor, dict) and isinstance(requester, dict):
-                foreground = successor.get("foreground") or {}
-                if ((successor.get("harness"), successor.get("pane"))
-                        == (proposed["harness"], proposed["pane_id"])
-                        and successor.get("session_id") in (None, "", "-", proposed["session_id"])
-                        and (requester.get("harness"), requester.get("pane"), requester.get("server"))
-                            == (successor.get("harness"), successor.get("pane"), successor.get("server"))
-                        and requester.get("session_id") in (None, "", "-", proposed["session_id"])
-                        and (foreground.get("pid"), str(foreground.get("start") or ""))
-                            == (expected["pid"], expected["start"])):
-                    updated_context = dict(context)
-                    updated_successor = dict(successor, session_id=proposed["session_id"])
-                    updated_requester = dict(requester, session_id=proposed["session_id"])
-                    updated_context["successor"] = updated_successor
-                    updated_context["requester"] = updated_requester
-                    updated["handoff"] = updated_context
+            if not isinstance(successor, dict) or not isinstance(requester, dict):
+                return None
+            foreground = successor.get("foreground")
+            if (not isinstance(foreground, dict)
+                    or (successor.get("harness"), successor.get("pane")) != (proposed["harness"], proposed["pane_id"])
+                    or any(requester.get(key) != successor.get(key) for key in ("harness", "pane", "server"))
+                    or any(endpoint.get("session_id") not in (None, "", "-", proposed["session_id"])
+                           for endpoint in (successor, requester))
+                    or (foreground.get("pid"), foreground.get("start")) != (expected["pid"], expected["start"])):
+                return None
+            updated["handoff"] = dict(context, successor=dict(successor, session_id=proposed["session_id"]),
+                                      requester=dict(requester, session_id=proposed["session_id"]))
         _save_pending(updated)
         return updated
 
@@ -1841,7 +1839,7 @@ def reserve_pending_first_input(ref, recipient, process_proof, *, claimant=None)
                 dead = False
             if not dead:
                 return None
-        if (not row or row.get("state") != "pending" or row.get("first_input_closed")
+        if (not row or row.get("state") != "pending" or row.get("first_input_closed") or row.get("bound_to")
                 or not _valid_pane_bound_endpoint(original)
                 or original.get("harness") != recipient["harness"]
                 or original.get("pane_id") != recipient["pane_id"]
@@ -1939,7 +1937,7 @@ def bind_window_rows(proof, recipient, rows=None):
             if row.get("state") == "pending" and not row.get("rpc_claim") and not row.get("first_input_closed")
             and pending_delivery_recipient(row) is None and same_home_round(row, window_home_round(maker))
             and type(row.get("created")) in (int, float) and row["created"] <= maker["received_at"]
-            and bind_pending_recipient(row["ref"], target, process_proof=proof)]
+            and bind_pending_recipient(row["ref"], target, process_proof=proof, unsubmitted=True)]
 
 
 def close_window_row(ref, reason, session_id=None):
@@ -2049,7 +2047,7 @@ def _read_pending(ref, *, roots=None, state_root=None):
         if _valid_pane_bound_endpoint(row.get("to")) and _valid_transfer_endpoint(bound_context):
             for key in ("successor", "requester"):
                 endpoint = expected_context.get(key)
-                if isinstance(endpoint, dict) and endpoint.get("session_id") is None:
+                if isinstance(endpoint, dict) and endpoint.get("session_id") in (None, "", "-"):
                     endpoint["session_id"] = bound_context["session_id"]
         if row.get("handoff") != expected_context:
             raise ValueError("peer-pending-handoff-invalid")
@@ -3327,7 +3325,8 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
             return True
         if _valid_pane_bound_endpoint(target):
             return (target.get("harness") == recipient.get("harness")
-                    and target.get("pane_id") == recipient.get("pane_id"))
+                    and target.get("pane_id") == recipient.get("pane_id")
+                    and (handoff is None or same_namespace(row)))
         return (_valid_transfer_endpoint(bound) and _same_transfer_session(bound, recipient)
                 or not _unresolved_target(target)
                 and not _unresolved_target(recipient) and _same_transfer_session(bound, recipient))
@@ -3968,6 +3967,12 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             steer_turn = None
 
     first_attempt = False
+    first_input_process = pending_first_input_process(row) if row.get("handoff") else None
+
+    def check_window_owner():
+        if first_input_process is not None and not _first_input_process_is_current(
+                first_input_process, recipient["session_id"]):
+            raise QueueDeliveryError("target-native-process-changed")
 
     def before_add(*, first_input=False):
         nonlocal first_attempt
@@ -3977,6 +3982,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
             before_first_add()
         elif before_submit is not None:
             before_submit()
+        check_window_owner()
         if not message_answer_submission_current(row):
             raise QueueDeliveryError("question-current-session-unverified")
         with pending_lock(ref):
@@ -3998,6 +4004,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
         from peer_obligations import message_answer_submission_current
         if before_submit is not None:
             before_submit()
+        check_window_owner()
         if not message_answer_submission_current(row):
             raise QueueDeliveryError("question-current-session-unverified")
         with pending_lock(ref):
@@ -5480,6 +5487,7 @@ def _receive_peer_message(text, recipient, project="", *, summary_text=""):
                 if _valid_pane_bound_endpoint(original):
                     proof = pending_first_input_process(pending)
                     if (proof is None or proof["harness"] != recipient.get("harness")
+                            or pending["body_sha256"] not in _arrived_body_digests(text, candidate_ref)
                             or not _first_input_process_is_current(proof, recipient.get("session_id"))):
                         return 0
                     bound = pending_delivery_recipient(pending)

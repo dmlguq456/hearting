@@ -406,9 +406,8 @@ function projectionAnswered(data){
 // MAX_SCREEN_BYTES is the same number): a 300 × 800 window filled to the width is about 440 KB.
 // Past it the screen is `screen-large`, its input box not read; a cut screen is never judged.
 const SCREEN_BYTES=1024*1024;
-// `home`: OpenCode's home route (no session yet) reads its own composer and takes its first input
-// for a courier's delivery (`status` with `courier`, then `inject`); the backend admits only that
-// seat's own native's first-input claim. Any other reading of a seat with no session asks nothing.
+// `home`: a courier can read the unselected composer's readiness for first input.
+// The backend admits only a claim sealed to that seat's own native process.
 function source(op, extra={}, home=false) {
   const SCREEN_OPS=new Set(['readiness','payload']),limit=SCREEN_OPS.has(op)?1024*1024:65536;
   if(op==='action'||op==='answer')return readAction(extra,op);
@@ -3018,14 +3017,15 @@ async function request(req) {
   }
   if(req.op==='event')return lifecycle(req);
   if(!exact(req))return {ok:false,reason:'attachment-changed',not_started:true};
+  const firstInput=()=>!sid&&(harness==='opencode'||harness==='codex'&&nativeEpoch===0);
   if(req.op==='input-latency')return {ok:true,input_latency:readLatency()};
   if(req.op==='native-selection')return {ok:!relay,native_frame:nativeSelectionFrame()};
   if(req.op==='status'){
-    await refreshReadiness(req.courier===true&&!sid&&harness==='opencode');if(empty)checkRelease();
+    await refreshReadiness(req.courier===true&&firstInput());if(empty)checkRelease();
     const now=status();
     // A courier's own reading (`courier`): a hold now owes it a wake when the window frees.
     if(req.courier===true&&now.hold)owe();
-    return {ok:true,...now};
+    return {ok:true,...now,retire_deadline:true};
   }
   // The native cells under the panel and frame: the seat's own screen for draft/form judgments.
   if(req.op==='screen'){
@@ -3045,6 +3045,8 @@ async function request(req) {
     if(retireKeys.has(req.ref))return {ok:true,duplicate:true,sent:0};
     await refreshReadiness();
     if(retireKeys.has(req.ref))return {ok:true,duplicate:true,sent:0};
+    if(Number.isSafeInteger(req.deadline_ms)&&process.hrtime.bigint()/1000000n>=BigInt(req.deadline_ms))
+      return refused(req,'retire-deadline');
     const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery;
     if(!safe())return refused(req);
     const keys=Array.isArray(req.keys)?req.keys:[];
@@ -3065,14 +3067,15 @@ async function request(req) {
     if(retireKeys.size>=128)retireKeys.delete(retireKeys.keys().next().value);
     return {ok:true,sent:bytes.length};
   }
-  if(req.op!=='inject'||harness==='codex')return {ok:false,reason:'unsupported-operation',not_started:true};
+  const codexFirst=()=>firstInput()&&req.claim?.first_input===true;
+  if(req.op!=='inject'||harness==='codex'&&!codexFirst())return {ok:false,reason:'unsupported-operation',not_started:true};
   if(!running||succeeding)return refused(req,succeeding?'succeeding':'not-running');
   if(typeof req.ref!=='string'||req.ref.length>128)return {ok:false,reason:'peer-ref-unavailable',not_started:true};
   if(deliveries.has(req.ref))return {ok:true,duplicate:true,state:deliveries.get(req.ref)};
-  const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode;
+  const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode&&(harness!=='codex'||codexFirst());
   if(!safe())return refused(req);
   const selected=selection,revision=screenRevision;
-  const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state},!sid&&harness==='opencode');
+  const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state},firstInput());
   // The window moved while the backend read the payload: owed a wake like any refusal. A payload the
   // backend refused (its authority, not the window) keeps its own reason.
   if(data.ok&&(selected!==selection||revision!==screenRevision||!safe()))return {...refused(req,injectRefusal(req)||'input-changed'),reason:'input-changed'};

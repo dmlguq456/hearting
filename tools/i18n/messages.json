@@ -5151,8 +5151,8 @@
    "ko": " 외 기록 {count}개도 일부만 읽음"
   },
   "tidy.runner.still_working": {
-   "en": "Previous session still working: {harness} {sid} is still doing its work. The old window closes once that work ends.",
-   "ko": "앞 세션 작업 중: {harness} {sid}는 아직 하던 일을 진행 중입니다. 옛 창은 그 일이 끝난 뒤 닫힙니다."
+   "en": "Previous session still working: {harness} {sid} is still doing its work. After acceptance, retirement waits for the previous session to become idle.",
+   "ko": "앞 세션 작업 중: {harness} {sid}는 아직 하던 일을 진행 중입니다. 인계가 수락되면 앞 세션이 유휴 상태가 된 뒤 종료를 시도합니다."
   },
   "tidy.runner.stopped": {
    "en": "[tidy] The memory tidy stopped partway ({landed}). The rest continues in the next tidy. (reason: {reason}) — undo: mem tidy-undo {batch}",
