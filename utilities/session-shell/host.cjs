@@ -2260,6 +2260,7 @@ async function projection() {
     const freshDisplay=Object.fromEntries(Object.entries(data.native_display||{}).filter(([,value])=>value!=null));
     if(harness==='codex'){
       const {model,effort,codex_turn_model_at:turnAt,...other}=freshDisplay;
+      // Codex rollout timestamp example: 2026-09-30T01:00:00.000Z.
       // An untimed turn can replace a startup or legacy seed value. A confirmed
       // local selection yields only when the turn's own time reaches the choice.
       if(model&&(!displayValues.model||Number.isFinite(turnAt)&&(!codexChoiceAt||turnAt>=codexChoiceAt))){
@@ -2437,13 +2438,15 @@ async function refreshReadiness() {
   if(empty&&state!=='idle'){state='idle';queueDisplay();queueProjection();}
   return result.ok===true||result.reason==='screen-large'?'':'unavailable';
 }
-function observeInput(data) {
+function observeInput(data, pickerKeys=false) {
   // All keys invalidate an in-flight observation, but only native-bound bytes
   // can leave an unsubmitted native draft. Block/Fleet keys have no such bytes.
   epoch+=data.length;empty=false;const before=nativeEpoch;
   for(let offset=0;offset<data.length;offset++) {
     nativeEpoch++;
     const c=String.fromCharCode(data[offset]);
+    if(pickerKeys&&!paste&&!keyTail&&(c==='\r'||c==='\n'||c==='s')
+        &&harness==='codex'&&sid&&nativeDisplay.codexModelPicker(terminal,c==='s'))codexPickerInput=nativeEpoch;
     // A string the terminal sends (an OSC or DCS reply) ends at BEL or ST. An
     // Escape that starts no ST, or another control byte, ends it unfinished (as
     // typed) and is read as the key it is: a paste's start, an Enter.
@@ -2791,13 +2794,8 @@ function inputBytes(data) {
     }
     const offset=data.indexOf(0x1d);
     if(offset<0){
-      // Bind the display observation to the picker and its input frontier.
-      // Another native key advances nativeEpoch and expires that observation.
-      const key=data.length===1?data[0]:0;
-      const choseModel=(key===13||key===10||key===115)&&harness==='codex'&&sid&&!paste&&!keyTail
-        &&nativeDisplay.codexModelPicker(terminal,key===115);
-      observeInput(data);
-      if(choseModel)codexPickerInput=nativeEpoch;
+      // Record a picker key at its input frontier; later bytes expire it.
+      observeInput(data,true);
       child.write(data,latencyWrite());return;
     }
     const prefix=data.subarray(0,offset);

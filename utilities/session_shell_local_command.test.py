@@ -103,6 +103,23 @@ class LocalCommandDeliveryTest(AnswerReachesIdleShellTest):
         self.append_codex_turn(rollout, "gpt-a", "xhigh")
         self.expect_codex_model(rig, "gpt-a", "xhigh")
 
+    def test_codex_picker_chunk_respects_key_order(self):
+        # Backspace on the empty composer leaves the notice eligible for parsing,
+        # so the extra key must invalidate the input evidence on its own.
+        for name, keys, expected in (("arrow-enter", "\x1b[B\r", "gpt-b"),
+                                     ("ss3-enter", "\x1bOB\r", "gpt-b"),
+                                     ("enter-extra", "\r\x7f", "gpt-a")):
+            with self.subTest(scene=name):
+                rig, _rollout = self.codex_model_window("gpt-a", "gpt-a", name=name)
+                try:
+                    self.expect_codex_model(rig, "gpt-a", "low")
+                    self.codex_choose(rig, key=keys)
+                    rig.wait_for(b"Model changed to gpt-b high", "notice did not paint")
+                    self.expect_codex_model(rig, expected, "high" if expected == "gpt-b" else "low")
+                    self.assertEqual(rig.prompts(), [])
+                finally:
+                    rig.stop()
+
     def test_codex_undated_turn_cannot_take_back_a_local_selection(self):
         for name, timestamp, key in (("missing", None, "\r"), ("invalid", "not-a-date", "s")):
             with self.subTest(timestamp=name):
