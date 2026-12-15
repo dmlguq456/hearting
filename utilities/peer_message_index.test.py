@@ -401,6 +401,57 @@ class RecipientIndexTest(IndexTestCase):
             finally:
                 locked.chmod(0o600)
 
+    def _pause_rebuild_after_first_row(self):
+        elapsed = 0.0
+        raw_read = peer_message._raw_pending_row
+
+        def read(path):
+            nonlocal elapsed
+            elapsed += 1.1
+            return raw_read(path)
+
+        clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: elapsed})
+        with mock.patch.object(peer_message, "_raw_pending_row", read), \
+                mock.patch.object(peer_message, "time", clock):
+            first = peer_message.rebuild_recipient_index(self.dispatch_root)
+        self.assertFalse(first["complete"])
+        self.assertEqual(first["scanned"], 1)
+        return first["resume"]
+
+    def test_a_new_name_behind_the_cursor_does_not_make_the_snapshot_current(self):
+        self.received_history(1, start=1)
+        with mock.patch.object(peer_message.secrets, "token_hex", return_value="f" * 32):
+            _, original = self.pending(recipient=self.other)
+        resume = self._pause_rebuild_after_first_row()
+        with mock.patch.object(peer_message.secrets, "token_hex", return_value="0" * 32), \
+                mock.patch.object(peer_message, "_update_recipient_index"):
+            _, added = self.pending("added behind the cursor", recipient=self.other)
+
+        observed = peer_message.rebuild_recipient_index(self.dispatch_root, resume=resume)
+        self.assertEqual(observed["scanned"], 2)
+        self.assertFalse(observed["complete"])
+        self.assertNotIn("resume", observed)
+        session = self.dispatch_root, self.other["harness"], self.other["session_id"]
+        self.assertFalse(peer_message.read_recipient_index(*session).complete)
+        self.assertEqual([entry["ref"] for entry in
+                          peer_message.read_recipient_index(*session, candidates=True)], [original])
+
+        self.assertTrue(peer_message.rebuild_recipient_index(self.dispatch_root)["complete"])
+        self.assertEqual([entry["ref"] for entry in peer_message.read_recipient_index(*session)],
+                         [added, original])
+
+    def test_a_write_between_slices_cannot_certify_the_old_observation(self):
+        with mock.patch.object(peer_message.secrets, "token_hex", return_value="0" * 32):
+            _, bound = peer_message.prepare_peer_message(
+                "addressed by name", self.other, {"name": "fixture-name"}, defer=True)
+        self.pending()
+        resume = self._pause_rebuild_after_first_row()
+        self.assertIsNotNone(peer_message.bind_unresolved_pending_recipient(bound, self.recipient))
+
+        peer_message.rebuild_recipient_index(self.dispatch_root, resume=resume)
+        self.assertFalse(self.index_path().exists())
+        self.assertIn(bound, [row["ref"] for row in self.scan()])
+
 
 class CallSitePinTest(IndexTestCase):
     def test_sender_only_and_mixed_session_scans_keep_reading_every_row(self):

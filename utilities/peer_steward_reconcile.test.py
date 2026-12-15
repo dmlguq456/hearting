@@ -1091,6 +1091,44 @@ class ReconcileDutyTest(IsolatedCase):
         second = peer_steward._publish_peer_indexes(self.root)
         self.assertFalse(second["published"])
 
+    def test_peer_index_duty_resumes_from_its_record_and_publishes_both_slices(self):
+        pm = peer_steward.peer_message
+        sender = {"harness": "codex", "session_id": "sender"}
+        recipient = {"harness": "claude", "session_id": "A"}
+        refs = sorted(pm.prepare_peer_message(f"report {i}", sender, recipient, defer=True)[1]
+                      for i in range(2))
+        raw_read = pm._raw_pending_row
+        elapsed = 0.0
+        opened = []
+
+        def read(path):
+            nonlocal elapsed
+            elapsed += 1.1
+            opened.append(path.stem)
+            return raw_read(path)
+
+        clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: elapsed})
+        with mock.patch.object(pm, "time", clock), mock.patch.object(pm, "_raw_pending_row", read):
+            first = peer_steward._publish_peer_indexes(self.root)
+            record = peer_obligations.read_runner_duty_state(self.root, "peer-index")
+            self.assertFalse(first["complete"])
+            self.assertEqual(record["last_pass_ns"], 0)
+            self.assertEqual(record["scan"]["offset"], 1)
+            self.assertFalse(pm.recipient_index_path(self.root, "claude", "A").exists())
+            second = peer_steward._publish_peer_indexes(self.root)
+
+        self.assertEqual(opened, refs)
+        self.assertTrue(second["complete"])
+        for endpoint, field in ((recipient, "rows"), (sender, "sent")):
+            index = pm.read_recipient_index(self.root, endpoint["harness"], endpoint["session_id"],
+                                            sent=True)
+            self.assertTrue(index.complete)
+            self.assertEqual([row["ref"] for row in (index.sent if field == "sent" else index)], refs)
+        record = peer_obligations.read_runner_duty_state(self.root, "peer-index")
+        self.assertNotIn("scan", record)
+        self.assertGreater(record["last_pass_ns"], 0)
+        self.assertFalse(peer_steward._publish_peer_indexes(self.root)["due"])
+
     def test_steward_relations_publish_and_refresh_on_edge_change(self):
         marker_dir = peer_steward.peer_message.peer_state_root() / "peer-steward" / "claude"
         marker_dir.mkdir(parents=True, exist_ok=True)
