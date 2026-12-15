@@ -1254,12 +1254,18 @@ async function setupOpenCodeV2(ctx) {
       }
     }
   }
+  // One marker per live registration. It invalidates an in-flight peer
+  // read, even if the session becomes idle or is restored in the meantime.
+  const armedSessions = new Map()
+  const noteArchive = entry => { if (entry) entry.lastArchive = Symbol() }
   const sessionInfo = async (sessionID) => {
     if (!sessionID || typeof ctx.session?.get !== "function") return null
     try {
+      const entry = armedSessions.get(sessionID)
       const result = await ctx.session.get({ sessionID })
       const value = result?.data ?? result
       if (value && typeof value === "object") {
+        if (value.id === sessionID && value.time?.archived) noteArchive(entry)
         v2SessionInfo.set(sessionID, value)
         return value
       }
@@ -1378,7 +1384,7 @@ async function setupOpenCodeV2(ctx) {
     },
   }
   // An arm belongs to this plugin instance and this lifetime of the session.
-  legacyContext.armedSessions = new Map()
+  legacyContext.armedSessions = armedSessions
   legacyContext.deliverySignal = controller.signal
   registerPaneContext(legacyContext)
   const hooks = await AgentHarnessGuards(legacyContext, { initialize: false })
@@ -1659,6 +1665,9 @@ async function setupOpenCodeV2(ctx) {
           // SID's event_sequence.seq from the native database.
           observation.contextRequest = { ...observation.contextRequest, observed_event_seq: seq }
           publishContext(observation)
+        }
+        if (native.type === "session.archived" || (info?.id === sessionID && info.time?.archived)) {
+          noteArchive(armedSessions.get(sessionID))
         }
         if (native.type === "session.deleted") {
           contextObservations.delete(sessionID)
@@ -3659,6 +3668,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
   }
   if (locallyBlocked()) return "root-or-status-blocked"
   const registration = ctx.armedSessions?.get(sid)
+  const initialArchive = registration?.lastArchive
   const origin = carrierOrigin(ctx)
   if (!origin) return "root-or-status-blocked"
   pendingPeerBusy.add(sid)
@@ -3693,6 +3703,13 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       pendingPeerTrace(ctx, sid, "native-root", "rejected", { host: "v2" })
       return "not-root-session"
     }
+    // Each pass gets a fresh archive state. Keep history reconciliation
+    // independent of new sends and leave busy/form status untouched.
+    const newSendBlocked = () => {
+      if (!info.time?.archived && registration?.lastArchive === initialArchive) return locallyBlocked()
+      pendingPeerTrace(ctx, sid, "guard", "archived-held", { host: "v2" })
+      return true
+    }
     const rows = await pendingPeerCommandAsync(sid)
     if (!Array.isArray(rows)) { pendingPeerTrace(ctx, sid, "pending", "pending-read-unavailable"); return "pending-read-unavailable" }
     if (!rows.length) return "no-pending-rows"
@@ -3725,7 +3742,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       if (sent || row.state !== "pending") continue
       // The wait, history read or an earlier receipt may have yielded to a
       // status change. Hold new sends but still reconcile later history matches.
-      if (locallyBlocked()) continue
+      if (newSendBlocked()) continue
       // V2 session.wait can finish with a permission still open. Query only
       // for new sends, once per pass. The native API returns an array directly.
       if (permissionHeld === undefined && typeof ctx.permission?.list === "function") {
@@ -3740,7 +3757,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
             Array.isArray(requests) ? "permission-pending" : "permission-unreadable", { host: "v2" })
         }
         // A same-session event may have arrived during the permission read.
-        if (locallyBlocked()) continue
+        if (newSendBlocked()) continue
       }
       if (permissionHeld) continue
       if (ctx.deliverySignal?.aborted || ctx.armedSessions?.get(sid) !== registration) continue

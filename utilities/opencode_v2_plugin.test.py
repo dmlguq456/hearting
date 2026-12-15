@@ -1205,7 +1205,8 @@ async function run(mode, held) {
       return {response: {ok: true}}
     },
   }
-  const ctx = {client: {session}}
+  const registration = {}
+  const ctx = {client: {session}, armedSessions: new Map([['A', registration]])}
   if (mode !== 'unsupported') ctx.permission = {async list({sessionID}, {signal}) {
     queried.push(sessionID)
     if (mode === 'error') throw Error('unavailable')
@@ -1215,6 +1216,7 @@ async function run(mode, held) {
     if (mode === 'malformed') return {}
     if (mode === 'pending') return [{id: 'request', sessionID}]
     if (mode === 'busy') states.set('A', 'busy')
+    if (mode === 'archive') registration.lastArchive = Symbol()
     if (mode === 'other') states.set('B', 'blocked')
     return []
   }}
@@ -1248,7 +1250,7 @@ async function run(mode, held) {
   }
 }
 for (const mode of ['clear', 'unsupported', 'other', 'receipt-only']) await run(mode, false)
-for (const mode of ['pending', 'error', 'malformed', 'busy', 'timeout']) await run(mode, true)
+for (const mode of ['pending', 'error', 'malformed', 'busy', 'archive', 'timeout']) await run(mode, true)
 '''
         env = dict(BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
         result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
@@ -1280,7 +1282,7 @@ async function run(stage, state, freshFirst, target = 'A') {
   const history = [saved(old)]
   const observed = where => { if (where === stage) status.set(target, state) }
   const session = {
-    get: async () => ({id: 'A'}),
+    get: async () => ({id: 'A', time: stage === 'archived' ? {archived: 123} : {}}),
     wait: async () => observed('wait'),
     messages: async () => { observed('history'); return history },
     promptAsync: async ({path, body}) => {
@@ -1330,6 +1332,7 @@ for (const state of ['blocked', 'working', 'busy', 'retry']) {
 }
 await run('history', 'blocked', false, 'B')
 await run('history', 'idle', true)
+for (const freshFirst of [true, false]) await run('archived', null, freshFirst)
 '''
         env = dict(BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
         result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
@@ -1367,7 +1370,7 @@ const here = process.cwd();
 const prompts = [], contextRows = [], order = [], appLogs = [], waitOrder = [];
 let activeWaits = 0, maxActiveWaits = 0;
 const hooks = new Map();
-let gateUsed = false;
+let gateUsed = false, inPass = false, archiveVisible = false;
 let gateResolve = null, gateEnteredResolve = null;
 const gatePromise = new Promise(r => { gateResolve = r; });
 const gateEntered = new Promise(r => { gateEnteredResolve = r; });
@@ -1383,9 +1386,17 @@ const ctx = {
   location: { directory: here, project: { id: "fixture" } },
   app: { log: async (entry) => { appLogs.push(entry?.body?.extra ?? {}); } },
   session: {
-    get: async ({ sessionID: sid }) => ({
-      id: sid, projectID: "fixture", agent: "build", title: "Main work", parentID: null,
-      time: { created: 1, updated: 1 }, location: { directory: here }}),
+    get: async ({ sessionID: sid }) => {
+      if (CASE === "flip-get" && inPass && !gateUsed) {
+        gateUsed = true;
+        gateEnteredResolve();
+        await gatePromise;
+        order.push("get-returned");
+      }
+      return { id: sid, projectID: "fixture", agent: "build", title: "Main work", parentID: null,
+        time: { created: 1, updated: 1, ...(archiveVisible ? {archived: 222} : {}) },
+        location: { directory: here } };
+    },
     wait: async ({ sessionID }) => {
       activeWaits++;
       maxActiveWaits = Math.max(maxActiveWaits, activeWaits);
@@ -1406,7 +1417,8 @@ const ctx = {
       return {};
     },
     context: async ({ sessionID }) => {
-      if ((CASE.startsWith("flip-") || CASE === "deleted-during" || CASE === "disposed-during") && !gateUsed) {
+      const flipHistory = CASE.startsWith("flip-") && CASE !== "flip-get";
+      if ((flipHistory || CASE.endsWith("-during")) && !gateUsed) {
         gateUsed = true;
         order.push("context-enter");
         gateEnteredResolve();
@@ -1450,9 +1462,27 @@ try {
     await idle(OTHER);
     await idle(process.env.THIRD_SID);
   }
+  inPass = true;
   const pass = tick();
   if (CASE.startsWith("flip-") || CASE.endsWith("-during") || CASE === "concurrent-serial") {
     await gateEntered;
+    if (CASE === "flip-lookup") {
+      archiveVisible = true;
+      await idle(SID); // the idle handler's fresh session read observes the archive
+    }
+    if (CASE === "flip-info") {
+      const info = {id: SID, time: {archived: 222}};
+      await emit({type: "session.updated", data: {sessionID: SID, info}});
+    }
+    if (CASE === "flip-get" || CASE.startsWith("flip-archive")) {
+      const sessionID = CASE === "flip-archive-other" ? OTHER : SID;
+      await emit({type: "session.archived", data: {sessionID}, durable: {aggregateID: sessionID}});
+      if (CASE === "flip-archive-form") await form(sessionID);
+      else await idle(sessionID);
+      if (CASE === "flip-archive-form" || CASE === "flip-archive-restore") {
+        await emit({type: "session.unarchived", data: {sessionID}, durable: {aggregateID: sessionID}});
+      }
+    }
     if (CASE === "flip-other") await form(OTHER);
     if (CASE === "flip-form") await form(SID);
     if (CASE === "flip-busy") await busy(SID);
@@ -1464,6 +1494,13 @@ try {
   await pass;
   assert(!appLogs.some(r => r.delivery_reason === "unavailable" && r.stage === "native-history"),
     "a history timeout would hide a late send");
+  if (CASE === "flip-get") {
+    assert.ok(order.includes("get-returned") && waitOrder.includes(SID), "a timed-out get would hide a send");
+  }
+  if (CASE === "flip-archive-restore") {
+    assert.deepEqual(prompts, [], "a restore cannot validate an earlier read");
+    await tick();
+  }
   if (CASE === "duplicate-idle") {
     await idle(SID);
     await tick();
@@ -1475,6 +1512,8 @@ try {
 } finally { clearTimeout(guard); await cleanup(); }
 '''
         for case in ("control", "flip-form", "flip-busy", "flip-other", "duplicate-idle",
+                     "flip-get", "flip-lookup", "flip-info", "flip-archive", "flip-archive-form",
+                     "flip-archive-restore", "flip-archive-other",
                      "already-sent", "deleted-during", "disposed-during",
                      "busy-then-idle", "concurrent-serial"):
             with self.subTest(case=case), ExitStack() as stack:
@@ -1542,7 +1581,8 @@ try {
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                     result = json.loads(run.stdout.strip().splitlines()[-1])
                     row = peer._read_pending(ref)
-                    if case in ("flip-form", "flip-busy",
+                    if case in ("flip-form", "flip-busy", "flip-get", "flip-lookup", "flip-info",
+                                "flip-archive", "flip-archive-form",
                                 "deleted-during", "disposed-during"):
                         self.assertEqual(result["prompts"], [], json.dumps(result))
                         self.assertEqual(row["state"], "pending", case)
