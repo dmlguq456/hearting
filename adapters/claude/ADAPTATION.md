@@ -623,8 +623,10 @@ repeated `--add-dir` on both the direct CLI and session-supervisor builders.
 That is current tool visibility, graded `tool-permission`; it is not an OS
 filesystem boundary. Current network enforcement is `none`, so `any` network
 requests are recorded `granted-unenforced` and `os-sandbox` requests are typed
-refusals. The adapter does not auto-select `bypassPermissions`, disable a
-sandbox, or edit user settings to satisfy access. Claude `sandbox.*` wiring,
+refusals. Depth-1 Claude owners and units use the network available in their
+launch environment under the existing tool permissions. The adapter does not
+auto-select `bypassPermissions`, disable a sandbox, or edit user settings to
+satisfy access. Claude `sandbox.*` wiring,
 dependency fail-closed policy, and owner-to-worker propagation remain
 unimplemented follow-up work.
 

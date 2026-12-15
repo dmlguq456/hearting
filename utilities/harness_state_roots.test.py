@@ -100,7 +100,7 @@ class HarnessStateRootsTest(unittest.TestCase):
         with mock.patch.dict("os.environ", {"FLEET_ROUTE_CHAIN_DIR": str(ledger)}), \
                 mock.patch.object(codex, "summary_writable_dirs", return_value=(titles,)):
             self.assertFalse(ledger.exists())
-            codex.ensure_owner_writable_dirs(self.args(nested_headless_network=True))
+            codex.ensure_owner_writable_dirs(self.args(worker_type="owner", nested_headless_network=True))
             self.assertTrue(ledger.is_dir())
             self.assertTrue(titles.is_dir())
 
