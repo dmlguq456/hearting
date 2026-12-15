@@ -288,34 +288,6 @@ def load(request_id):
     return record if _valid_record(record, request_id) else None
 
 
-def confirmed_final_for_transfer(ref):
-    """The applied final report answering this exact revision original, or None.
-
-    Read-only like :func:`load` (safe under a pending lock): the transfer
-    seal names the request and revision, and only a report already applied
-    by :func:`confirm` counts — a reservation still in ``sending`` is not
-    confirmed yet, and a followup transfer is not the revision original."""
-    if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref):
-        return None
-    try:
-        transfer = _read_json(requests_dir().parent / "transfers" / (ref + ".json"))
-    except (OSError, ValueError):
-        return None
-    seal = transfer.get("request") if isinstance(transfer, dict) else None
-    if not valid_seal(seal) or transfer.get("message_id") != ref:
-        return None
-    record = load(seal["id"])
-    if record is None:
-        return None
-    revision = revision_of(record, seal["revision"])
-    if revision is None or revision.get("transfer_ref") != ref:
-        return None
-    for report in record.get("reports") or []:
-        if report.get("kind") == "final" and report.get("revision") == seal["revision"]:
-            return report
-    return None
-
-
 def reserved_route(record, *, include_assigned=False):
     """A waiting route, or an assigned one whose send and notices are still due."""
     route = record.get("route") if record else None
@@ -1225,6 +1197,36 @@ def _revision_withdrawn(record, parsed, *, require_parent=False):
     if any(r["n"] > parsed["revision"] for r in record["revisions"]):
         return True
     return False
+
+
+def answered_opencode_original(row):
+    """Skip a new sender warning only for an accepted, answered original.
+
+    The caller re-read the row and its transfer under the pending lock. Read
+    the request without settling it here. A report can explicitly name an
+    undelivered revision, so the report alone is never delivery evidence.
+    """
+    if (not row or row.get("state") != "queued" or row.get("receipt") != "context-api-accepted"
+            or (row.get("to") or {}).get("harness") != "opencode"
+            or not isinstance(row.get("actual_message_id"), str) or not row["actual_message_id"].strip()):
+        return False
+    seal = row.get("request")
+    if not valid_seal(seal) or seal["role"] != "request":
+        return False
+    number = seal["revision"]
+    if ref_for(seal["id"], number, "request") not in row.get("refs", ()):
+        return False
+    try:
+        record = load(seal["id"])
+        if not record or record["state"] != "final":
+            return False
+        revision = revision_of(record, number)
+        return bool(revision and revision.get("state") == "current"
+                    and revision.get("transfer_ref") == row["ref"]
+                    and any(report.get("kind") == "final" and report.get("late") is False
+                            and report.get("revision") == number for report in record["reports"]))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False  # An unreadable request cannot suppress a warning.
 
 
 def current_transfer(row):

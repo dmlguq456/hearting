@@ -214,81 +214,68 @@ class RecordAndFlowTest(Fixture):
         self.assertIn("거절", line)
         self.assertIn("out of scope", line)
 
-    def test_delay_notice_skips_only_a_confirmed_final_of_the_same_original(self):
-        # A queued/context-api-accepted original whose formal final report is
-        # already confirmed gets no one-hour warning; delivery receipt state
-        # itself is untouched. Everything short of that exact match warns.
-        def queued_context_api(ref):
-            with peer_message.pending_lock(ref):
-                row = peer_message._read_pending(ref)
-                peer_message._save_pending(dict(
-                    row, state="queued", receipt="context-api-accepted",
-                    actual_message_id="msg-final-notice"))
+    def test_delay_notice_checks_the_original_on_both_sender_paths(self):
+        self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
+        sender = {"harness": A[0], "session_id": A[1]}
 
-        def delay_at(ref, age):
+        def check(ref, age, hook):
             row = peer_message._read_pending(ref)
-            with mock.patch.object(peer_steward.time, "time", return_value=row["created"] + age), \
-                    mock.patch.object(peer_obligations, "ensure_normal_runner", lambda *a, **k: None):
-                return peer_steward._ensure_sender_delay_notice_if_due(row)
+            with mock.patch.object(time, "time", return_value=row["created"] + age):
+                if hook:
+                    stream = io.StringIO()
+                    with mock.patch.object(peer_message, "_pending_rows", return_value=[row]):
+                        peer_message.emit_peer_context(sender, stream=stream)
+                    return ref[:8] in stream.getvalue()
+                return peer_steward._ensure_sender_delay_notice_if_due(row) is not None
 
-        def delay_duty(ref):
-            return peer_obligations.ObligationStore().get("delay-" + ref)
-
-        request_id, _ = self.new_request()
-        ref = pr.load(request_id)["revisions"][0]["transfer_ref"]
-        queued_context_api(ref)
-        rc, out = self.report(B, request_id, received=False, result="all done")
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(pr.load(request_id)["state"], "final")
-        before = peer_message._read_pending(ref)
-        self.assertIsNone(delay_at(ref, 3599))
-        self.assertIsNone(delay_at(ref, 3600))
-        self.assertIsNone(delay_duty(ref))
-        after = peer_message._read_pending(ref)
-        self.assertEqual((after["state"], after["receipt"]),
-                         (before["state"], before["receipt"]))
-        self.assertNotIn("sender_notice_at", after)
-
-        # Same queued form without a final report: the warning still comes,
-        # and reprocessing returns the same already-created notice duty.
-        other_id, _ = self.new_request("second")
-        other_ref = pr.load(other_id)["revisions"][0]["transfer_ref"]
-        queued_context_api(other_ref)
-        created = delay_at(other_ref, 3600)
-        self.assertIsNotNone(created)
-        self.assertEqual(delay_duty(other_ref)["id"], created["id"])
-        self.assertEqual(delay_at(other_ref, 3600)["id"], created["id"])
-
-        # A partial report is not a final answer: the warning still comes.
-        partial_id, _ = self.new_request("third")
-        partial_ref = pr.load(partial_id)["revisions"][0]["transfer_ref"]
-        queued_context_api(partial_ref)
-        rc, out = self.report(B, partial_id, received=False, partial=True, result="half done")
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(pr.load(partial_id)["state"], "partial")
-        self.assertIsNotNone(delay_at(partial_ref, 3600))
-
-        # A reserved but unconfirmed final does not hide the warning either.
-        reserved_id, _ = self.new_request("fourth")
-        reserved_ref = pr.load(reserved_id)["revisions"][0]["transfer_ref"]
-        queued_context_api(reserved_ref)
-        pr.reserve_report(reserved_id, kind="final", revision=1, result="pending seal",
-                          reporter={"harness": B[0], "session_id": B[1]})
-        self.assertEqual(pr.load(reserved_id)["reports"], [])
-        self.assertIsNotNone(delay_at(reserved_ref, 3600))
-
-        # An ordinary (non-formal) message warns as before.
-        _text, plain_ref = peer_message.prepare_peer_message(
-            "plain synthetic", {"harness": A[0], "session_id": A[1]},
-            {"harness": B[0], "session_id": B[1]}, defer=True)
-        self.assertIsNotNone(delay_at(plain_ref, 3600))
-
-        # An exact receipt keeps the pre-existing suppression.
-        recv_id, _ = self.new_request("fifth")
-        recv_ref = pr.load(recv_id)["revisions"][0]["transfer_ref"]
-        self.assertTrue(self.ack(recv_ref))
-        self.assertIsNone(delay_at(recv_ref, 3600))
-        self.assertIsNone(delay_duty(recv_ref))
+        for hook in (False, True):
+            for case in ("final", "unreported", "pending", "partial", "reserved",
+                         "late", "followup", "unreadable", "codex", "received"):
+                with self.subTest(hook=hook, case=case):
+                    who = B if case == "codex" else D
+                    dest = "bee" if who == B else "dee"
+                    rc, out = self.request(A, dest, f"check {case} {hook}", rev="one")
+                    self.assertEqual(rc, 0, out)
+                    rid = out.split()[0].split("=")[1]
+                    ref = pr.load(rid)["revisions"][0]["transfer_ref"]
+                    if case == "followup":
+                        rc, out = self.request(A, rid, "one more thing")
+                        self.assertEqual(rc, 0, out)
+                        ref = pr.load(rid)["revisions"][0]["followups"][0]
+                    if case == "received":
+                        self.assertTrue(self.ack(ref, D))
+                    elif who == D and case != "pending":
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            rc = peer_message.main(["pending", "--to-harness", D[0],
+                                "--to-session-id", D[1], "--queued", ref, "--message-id", "msg_" + ref])
+                        self.assertEqual(rc, 0)
+                    if case == "late":
+                        self.assertEqual(self.request(A, rid, "new head", rev="two")[0], 0)
+                    if case == "reserved":
+                        pr.reserve_report(rid, kind="final", revision=1, result="pending seal",
+                                          reporter={"harness": D[0], "session_id": D[1]})
+                    elif case not in ("unreported", "received"):
+                        rc, out = self.report(who, rid, rev=1, received=False,
+                                              result="review", partial=case == "partial")
+                        self.assertEqual(rc, 0, out)
+                        self.assertEqual(pr.load(rid)["reports"][0]["late"], case == "late")
+                    if case == "unreadable":
+                        pr._record_path(rid).write_bytes(b"{")
+                    before = peer_message._read_pending(ref)
+                    expected = case not in ("final", "received")
+                    self.assertFalse(check(ref, 3599, hook))
+                    self.assertEqual(check(ref, 3600, hook), expected)
+                    after = peer_message._read_pending(ref)
+                    for key in ("state", "receipt", "actual_message_id"):
+                        self.assertEqual(after.get(key), before.get(key))
+                    if not expected:
+                        self.assertEqual(after, before)
+                        self.assertFalse(check(ref, 3600, not hook))
+                    duty = peer_obligations.ObligationStore().get("delay-" + ref)
+                    self.assertEqual(bool(duty), expected and not hook)
+                    if duty:
+                        self.assertTrue(check(ref, 3601, False))
+                        self.assertFalse(check(ref, 3601, True))
 
     def test_report_reaches_the_requester_as_one_line_and_names_the_report(self):
         request_id, _ = self.new_request()
