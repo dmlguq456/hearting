@@ -4,8 +4,8 @@
    acknowledgement alone is unknown, the task notification ends it (``exit code 0`` done, ``exit code 3`` its code).
 2. Codex 0.171: an ``exec`` cell that answers ``Script running with cell ID N`` is a running job named by its cell; the
    ``item_completed``/``CommandExecution`` that spanned its yield gives it its command and exit code; a ``wait`` on the
-   cell that says ``Script completed``/``Script failed`` ends it. A synchronous cell is no job, and a command that two
-   open cells could own names neither.
+   cell that says ``Script completed``/``Script failed`` ends it. An unpolled cell with a single awaited shell call
+   can also end when its matched command and its own turn both complete. A synchronous cell is no job.
 3. OpenCode v2: a background ``shell`` row, running then exited with its code, with its output's last line.
 4. The output's last lines: read only when the file's size changed (one read of its last 4 KiB), after ``\\n`` or
    ``\\r``, with terminal escapes and control characters cleaned and secrets redacted as a command's are.
@@ -91,8 +91,8 @@ class ShellBoxRowsTests(unittest.TestCase):
 
     # 2 ---------------------------------------------------------------------------------------------
     @staticmethod
-    def codex_call(name, call_id, at, arguments=None):
-        payload = ({"type": "custom_tool_call", "name": name, "call_id": call_id, "input": "await tools.exec_command({cmd: 'x'})"}
+    def codex_call(name, call_id, at, arguments=None, *, script="await tools.exec_command({cmd: 'x'})"):
+        payload = ({"type": "custom_tool_call", "name": name, "call_id": call_id, "input": script}
                    if arguments is None else {"type": "function_call", "name": name, "call_id": call_id, "arguments": json.dumps(arguments)})
         return {"timestamp": iso(at), "type": "response_item", "payload": payload}
 
@@ -104,11 +104,17 @@ class ShellBoxRowsTests(unittest.TestCase):
                 "payload": {"type": kind, "call_id": call_id, "output": [{"type": "input_text", "text": text}] if listed else text}}
 
     @staticmethod
-    def codex_command(started, completed, command, code, status="completed"):
+    def codex_command(started, completed, command, code, status="completed", *, turn_id=None, process_id="4242"):
         return {"timestamp": iso(completed), "type": "event_msg", "payload": {
-            "type": "item_completed", "thread_id": "thr-a", "started_at_ms": int(started * 1000), "completed_at_ms": int(completed * 1000),
+            "type": "item_completed", "thread_id": "thr-a", "turn_id": turn_id,
+            "started_at_ms": int(started * 1000), "completed_at_ms": int(completed * 1000),
             "item": {"type": "CommandExecution", "id": "exec-1", "command": ["/bin/zsh", "-lc", command], "exit_code": code,
-                     "status": status, "source": "unified_exec_startup", "process_id": "4242", "aggregated_output": "API_KEY=zzz"}}}
+                     "status": status, "source": "unified_exec_startup", "process_id": process_id, "aggregated_output": "API_KEY=zzz"}}}
+
+    @staticmethod
+    def codex_turn(kind, turn_id, at, *, thread_id="thr-a"):
+        return {"timestamp": iso(at), "type": "event_msg",
+                "payload": {"type": kind, "thread_id": thread_id, "turn_id": turn_id}}
 
     def test_cold_catchup_first_tick_codex_running(self):
         # 12-10 cold read: a cell started near byte 0 must still surface on the
@@ -195,6 +201,93 @@ class ShellBoxRowsTests(unittest.TestCase):
         self.write(other, [self.codex_call("exec", "c-1", t0), self.codex_output("c-1", t0 + 5, "Script running with cell ID 1"),
                            self.codex_command(t0, NOW - 10, "make all", 0)])
         self.assertIsNone(shell_jobs.read_codex_jobs(str(other), session_id="thr-b", now=NOW)[0]["command"])
+
+    def test_codex_unpolled_single_shell_cells_end_on_their_own_turn_completion(self):
+        start = int(NOW) - 60
+        command = "printf 'ready\\n'\ntrue"
+        cases = (
+            ("g2:7", 'const r = await tools.exec_command({cmd:' + json.dumps(command)
+             + ',"workdir":"/tmp","max_output_tokens":80}); text(r.output);', start + 1),
+            ("8", 'const r=await tools.write_stdin({session_id:4242,chars:"",yield_time_ms:10});'
+             'text(JSON.stringify(r))', start - 2),
+        )
+        for cell, script, command_start in cases:
+            with self.subTest(cell=cell):
+                path = self.root / f"unpolled-{cell}.jsonl"
+                self.write(path, [
+                    self.codex_turn("task_started", "turn", start - 5),
+                    self.codex_call("exec", "call", start, script=script),
+                    self.codex_output("call", start + 3, f"Script running with cell ID {cell}"),
+                    self.codex_command(command_start, start + 6, command, 0, turn_id="turn"),
+                    self.codex_turn("task_complete", "another-turn", start + 7),
+                    self.codex_turn("task_complete", "turn", start + 8, thread_id="other-thread"),
+                ])
+                jobs = shell_jobs.read_codex_jobs(path, session_id="thr-a", now=NOW)
+                self.assertEqual([(j["lifecycle_state"], j.get("exit_code")) for j in jobs],
+                                 [("running", None)])
+
+                self.write(path, [self.codex_turn("task_complete", "turn", start + 10)])
+                jobs = shell_jobs.read_codex_jobs(path, session_id="thr-a", now=NOW)
+                rows = shell_jobs.panel_shell_rows(jobs, now=NOW)
+                self.assertEqual([(r["cell"], r["state"], r["exit"], r["completed_at"]) for r in rows],
+                                 [(cell, "done", 0, start + 10)])
+                self.assertEqual(shell_jobs.panel_shell_rows(jobs, now=start + 911), [])
+
+                self.write(path, [
+                    self.codex_call("wait", "later-wait", start + 11, {"cell_id": cell}),
+                    self.codex_output("later-wait", start + 12, "Script failed", listed=False),
+                ])
+                jobs = shell_jobs.read_codex_jobs(path, session_id="thr-a", now=NOW)
+                self.assertEqual([(j["native_status"], j["completed_at"]) for j in jobs],
+                                 [("failed", start + 12)])
+
+    def test_codex_turn_completion_preserves_cells_with_more_work_or_unmatched_shell_exit(self):
+        start = int(NOW) - 60
+        cases = (
+            ('const a = await tools.exec_command({cmd:"first"}); text(a.output);'
+             'await tools.exec_command({cmd:"second"});', "first", "4242"),
+            ('const r = await tools.exec_command({cmd:"first"}); text(r.output);', "other", "4242"),
+            ('const r = await tools.write_stdin({session_id:4242,chars:""}); text(r.output);',
+             "first", "9999"),
+        )
+        for index, (script, command, process_id) in enumerate(cases):
+            with self.subTest(index=index):
+                path = self.root / f"still-running-{index}.jsonl"
+                self.write(path, [
+                    self.codex_turn("task_started", "turn", start - 1),
+                    self.codex_call("exec", "call", start, script=script),
+                    self.codex_output("call", start + 2, "Script running with cell ID 3"),
+                    self.codex_command(start + 1, start + 3, command, 0,
+                                       turn_id="turn", process_id=process_id),
+                    self.codex_turn("task_complete", "turn", start + 4),
+                    self.codex_turn("task_started", "next", start + 5),
+                ])
+                jobs = shell_jobs.read_codex_jobs(path, session_id="thr-a", now=NOW)
+                rows = shell_jobs.panel_shell_rows(jobs, now=NOW)
+                self.assertEqual([(r["cell"], r["state"], r["exit"]) for r in rows],
+                                 [("3", "running", None)])
+
+    def test_codex_newer_native_running_response_takes_precedence_over_turn_inference(self):
+        start = int(NOW) - 60
+        script = 'const r = await tools.exec_command({cmd:"first"}); text(r.output);'
+        for wait_at in (start + 5, start + 9):
+            with self.subTest(wait_at=wait_at):
+                path = self.root / f"newer-wait-{wait_at}.jsonl"
+                self.write(path, [
+                    self.codex_turn("task_started", "turn", start - 1),
+                    self.codex_call("exec", "call", start, script=script),
+                    self.codex_output("call", start + 2, "Script running with cell ID 4"),
+                    self.codex_command(start + 1, start + 4, "first", 0, turn_id="turn"),
+                ])
+                end = self.codex_turn("task_complete", "turn", start + 7)
+                wait = [
+                    self.codex_call("wait", "poll", wait_at, {"cell_id": "4"}),
+                    self.codex_output("poll", wait_at + 1, "Script running with cell ID 4", listed=False),
+                ]
+                self.write(path, [*wait, end] if wait_at < start + 7 else [end, *wait])
+                jobs = shell_jobs.read_codex_jobs(path, session_id="thr-a", now=NOW)
+                self.assertEqual([(job["lifecycle_state"], job.get("exit_code")) for job in jobs],
+                                 [("running", None)])
 
     def test_claude_queued_attachment_notifications_end_their_tasks_first_one_counts(self):
         # (review of #2211: a third of real ends come only as this attachment, several blocks at times; `killed` too)

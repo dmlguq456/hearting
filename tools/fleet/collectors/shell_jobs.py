@@ -1247,6 +1247,47 @@ def _codex_output_objects(value):
 # Codex 0.171 runs commands inside ``exec`` cells. Codex itself writes the status line
 # before ``Wall time``/``Output:``; command output never stands on that first line.
 _CODEX_CELL_STATUS = re.compile(r"^Script (?:running with cell ID (\S{1,32})|(completed|failed))\s*$")
+_CODEX_CELL_TURN_END = "codex.task_complete.single-shell-cell"
+_CODEX_SINGLE_SHELL = re.compile(
+    r"\s*const\s+(?P<result>[A-Za-z_]\w*)\s*=\s*await\s+"
+    r"tools\.(?P<tool>exec_command|write_stdin)\s*\(\s*\{(?P<args>.*)\}\s*\)\s*;\s*"
+    r"text\s*\(\s*(?:(?P=result)\.output|JSON\.stringify\(\s*(?P=result)\s*\))\s*\)\s*;?\s*",
+    re.ASCII | re.DOTALL,
+)
+_CODEX_JSON_STRING = r'"(?:[^"\\\x00-\x1f]|\\.)*"'
+_CODEX_LITERAL_ARG = re.compile(
+    rf'\s*(?P<key>[A-Za-z_]\w*|{_CODEX_JSON_STRING})\s*:\s*'
+    rf'(?P<value>{_CODEX_JSON_STRING}|-?(?:0|[1-9][0-9]*)|true|false|null)\s*(?:,|$)',
+    re.ASCII,
+)
+
+
+def _codex_single_shell_target(script):
+    """Recognize one awaited shell call with literal arguments and a synchronous print."""
+    if not isinstance(script, str) or len(script) > 8192:
+        return None
+    match = _CODEX_SINGLE_SHELL.fullmatch(script)
+    if not match:
+        return None
+    literals = match["args"].strip()
+    args = {}
+    offset = 0
+    try:
+        while offset < len(literals):
+            arg = _CODEX_LITERAL_ARG.match(literals, offset)
+            if arg is None:
+                return None
+            key = arg["key"]
+            args[json.loads(key) if key.startswith('"') else key] = json.loads(arg["value"])
+            offset = arg.end()
+    except ValueError:
+        return None
+    tool = match["tool"]
+    if tool == "exec_command" and isinstance(args.get("cmd"), str) and args["cmd"]:
+        return tool, args["cmd"]
+    if tool == "write_stdin" and type(args.get("session_id")) is int:
+        return tool, str(args["session_id"])
+    return None
 
 
 def _codex_cell_status(output):
@@ -1258,7 +1299,7 @@ def _codex_cell_status(output):
 
 
 def _codex_cell_result(state, call, payload, row, stamp, common):
-    """A cell that answered ``running`` is a background job until a ``wait`` on its id says it ended."""
+    """Apply the cell's own status, which can supersede an inferred turn-end completion."""
     cell, ended = _codex_cell_status(payload.get("output"))
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
     if call.get("name") == "exec":
@@ -1267,9 +1308,16 @@ def _codex_cell_result(state, call, payload, row, stamp, common):
         cell = cell or (args.get("cell_id") if ended and isinstance(args.get("cell_id"), str) else None)
         job_key = state["handles"].get("cell:" + cell) if cell else None
     prior = state["jobs"].get(job_key, {}) if job_key else {}
-    if not job_key or _terminal_job(prior):
+    inferred = prior.get("native_status_source") == _CODEX_CELL_TURN_END
+    if not job_key or (_terminal_job(prior) and not inferred):
         return
     job = dict(prior, **common)
+    if inferred:
+        job.pop("exit_code", None)
+    if "single_shell" in call:
+        job["_cell_shell"] = call["single_shell"]
+    if call.get("name") == "wait":
+        job.pop("_cell_shell_completion", None)
     job.update({
         "native_id": job_key, "cell_id": cell, "native_record_kind": "codex.exec-cell",
         "native_call_id": prior.get("native_call_id") or call.get("call_id"),
@@ -1293,7 +1341,7 @@ def _codex_cell_result(state, call, payload, row, stamp, common):
     state["handles"]["cell:" + cell] = job_key
 
 
-def _codex_cell_command(state, event):
+def _codex_cell_command(state, event, *, native_event):
     """Name the one cell whose yield this completed command spanned (the record carries no cell id)."""
     item = event.get("item")
     argv = item.get("command") if isinstance(item, dict) else None
@@ -1305,6 +1353,7 @@ def _codex_cell_command(state, event):
         return
     cells = [(key, job) for key, job in state["jobs"].items()
              if job.get("native_record_kind") == "codex.exec-cell"
+             and job.get("native_status_source") != _CODEX_CELL_TURN_END
              and valid_epoch(job.get("cell_yield_at")) is not None
              and started <= job["cell_yield_at"] + 0.5 <= completed + 1
              and (valid_epoch(job.get("completed_at")) is None or completed <= job["completed_at"] + 1)]
@@ -1316,10 +1365,39 @@ def _codex_cell_command(state, event):
     job.update(command=command_summary(script), command_source="codex.CommandExecution.command",
                command_display=_codex_shell_command_display(shlex.join(argv)), command_reason=None)
     if isinstance(code, int) and not isinstance(code, bool):
-        # A name never ends a cell: before its ``wait`` says it ended the code waits in its own field.
+        # A shell exit stays separate from the cell's execution state.
         job.update({"exit_code" if valid_epoch(job.get("completed_at")) is not None else "cell_exit_code": code,
                     "exit_code_source": "codex.CommandExecution.exit_code"})
+        if (native_event and job.get("_cell_shell") and not _terminal_job(job)
+                and item.get("source") == "unified_exec_startup" and item.get("status") == "completed"):
+            turn_id, tool, target = job["_cell_shell"]
+            call_at = valid_epoch(job.get("started_at"))
+            same_shell = (script == target and call_at is not None and call_at <= started
+                          if tool == "exec_command" else str(item.get("process_id")) == target)
+            if same_shell and event.get("turn_id") == turn_id and started <= completed:
+                job["_cell_shell_completion"] = (turn_id, completed, code)
     _store_task(state, key, job)
+
+
+def _codex_complete_turn_cells(state, row, turn_id):
+    """Use turn completion only for cells with no work after their one shell call."""
+    stamp = _row_time(row)
+    if stamp is None:
+        return
+    for key, prior in list(state["jobs"].items()):
+        evidence = prior.get("_cell_shell_completion")
+        if evidence is None or evidence[0] != turn_id or _terminal_job(prior):
+            continue
+        _, completed, code = evidence
+        last_cell_status_at = valid_epoch(prior.get("native_event_at"))
+        if last_cell_status_at is None or not last_cell_status_at <= completed <= stamp:
+            continue
+        job = dict(prior, native_status="completed", native_status_source=_CODEX_CELL_TURN_END,
+                   completed_at=stamp, exit_code=code)
+        job.pop("_cell_shell_completion")
+        job.pop("_cell_shell", None)
+        _set_current_event(job, row=row, source=_CODEX_CELL_TURN_END, terminal=True)
+        _store_task(state, key, job)
 
 
 def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
@@ -1346,6 +1424,7 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
         state["coverage_reasons"].clear()
         state["jobs"].clear()
         state["handles"].clear()
+        state.pop("codex_turn_id", None)
     for row in delta.get("lines", ()):
         event = _codex_payload(row)
         event_type = event.get("type") if isinstance(event, dict) else None
@@ -1432,7 +1511,7 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
         if (event_type == "item_completed" and isinstance(item, dict)
                 and item.get("type") == "CommandExecution"):
             if event.get("thread_id") in (None, session_id):
-                _codex_cell_command(state, event)
+                _codex_cell_command(state, event, native_event=row.get("type") == "event_msg")
             continue
         payload = _codex_payload(row)
         if not isinstance(payload, dict):
@@ -1442,6 +1521,15 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
         if isinstance(declared_sid, str) and declared_sid != session_id:
             continue
         kind = payload.get("type")
+        if row.get("type") == "event_msg" and kind in {"task_started", "task_complete", "turn_aborted"}:
+            turn_id = payload.get("turn_id")
+            if kind == "task_started":
+                state["codex_turn_id"] = turn_id if isinstance(turn_id, str) and turn_id else None
+            elif turn_id and turn_id == state.get("codex_turn_id"):
+                if kind == "task_complete":
+                    _codex_complete_turn_cells(state, row, turn_id)
+                state.pop("codex_turn_id", None)
+            continue
         call_id = payload.get("call_id") or payload.get("id")
         name = payload.get("name")
         stamp = _row_time(row) or _row_time(payload)
@@ -1451,12 +1539,17 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
                         "functions.exec", "functions.write_stdin", "exec", "wait"}:
                 handle = args.get("session_id") if isinstance(args, dict) else None
                 target = state["handles"].get(str(handle)) if handle is not None else None
-                _remember_call(state, call_id, {
+                call = {
                     "call_id": call_id, "name": name, "args": args,
                     "started_at": stamp,
                     "handle": str(handle) if handle is not None else None,
                     "job_key": target,
-                })
+                }
+                if name == "exec" and kind == "custom_tool_call" and state.get("codex_turn_id"):
+                    shell_target = _codex_single_shell_target(payload.get("input"))
+                    if shell_target is not None:
+                        call["single_shell"] = (state["codex_turn_id"], *shell_target)
+                _remember_call(state, call_id, call)
                 if name in {"functions.exec", "functions.write_stdin"}:
                     _mark_partial(state, "outer-functions-exec-output-untrusted" if
                                   name == "functions.exec" else
@@ -1610,6 +1703,8 @@ def read_codex_jobs(path, *, session_id, attempt_id=None, now=None):
     collection_at = time.time() if collection_at is None else collection_at
     for item in list(state.get("retired_jobs", ())) + list(state["jobs"].values()):
         current = dict(item)
+        current.pop("_cell_shell", None)
+        current.pop("_cell_shell_completion", None)
         current["observed_at"] = collection_at
         if state.get("overflow"):
             current["observation_state"] = "partial"
