@@ -207,18 +207,14 @@ def _matches_journal_write(mem, con, op: dict, chain=()) -> bool:
     """Compare the live row with the evidence saved by this journal's writer."""
     rid = op["id"]
     after = op.get("after") or {}
-    if str(op.get("source") or "").startswith("pref:") and not _preference_head_matches(mem, con, op, chain):
+    preference = str(op.get("source") or "").startswith("pref:")
+    if preference and not _preference_head_matches(mem, con, op, chain):
         return False
     if "write_op" in op:
+        if not preference:
+            return "applied_sha" in op and _matches_action(mem, con, op, rid, after, chain)
         state = mem._record_state(con, rid)
-        if state is None or op.get("applied_sha", {}).get(rid) != _undo_state_sha(state):
-            return False
-        if str(op.get("source") or "").startswith("pref:"):
-            return True  # the head chain above already traced this batch's writes
-        # A later writer can recreate the same state in place; only this
-        # batch's own operation still heading the record proves the undo.
-        head = _expected_head(chain, op, rid)
-        return head is None or _heads(con, rid) == [head]
+        return state is not None and op.get("applied_sha", {}).get(rid) == _undo_state_sha(state)
     if "written" in op:
         written = op["written"]
         if not written:
@@ -570,28 +566,26 @@ class Batch:
         mem = self.mem
         body = action["body"]
         op = None
-        blocked = {}
+        reason = "quality"
 
         def guard(con):
-            # Another worker may have saved this source or body first: decide
-            # inside the write transaction, and skip without reinforcing or
-            # replacing the row that worker owns.
+            nonlocal reason
+            # A competing write may already own this source or body. Decide
+            # under the writer lock before an upsert or reinforcement can run.
             if mem.find_by_source(tier, "project", rtype, source, self.pkey, con):
-                blocked["reason"] = "source-exists"
+                reason = "source-exists"
                 return True
             if mem.find_dup(tier, "project", mem.sanitize(body)[0], self.pkey, con=con):
-                blocked["reason"] = "duplicate"
+                reason = "duplicate"
                 return True
             return False
 
         def journal_write(con, operation_id):
-            # Like _reinforce, the intent is first recorded here, inside the
-            # committing transaction: a crash before the write leaves no op
-            # to adopt, and a skip records no add at all.
+            nonlocal op
+            # Only an actual insertion has an operation for recovery to adopt.
             rid = mem.find_by_source(tier, "project", rtype, source, self.pkey, con)
             if not rid:
                 raise ApplyError("tidy add address missing during write")
-            nonlocal op
             op = self.journal.intent(op="add", source=source, tier=tier, type=rtype, via=label,
                                      id=rid, after=_digest(con, rid), write_op=operation_id,
                                      applied_sha={rid: _undo_state_sha(mem._record_state(con, rid))})
@@ -602,7 +596,7 @@ class Batch:
                                dedup_body=False,
                                headline=action.get("headline") if isinstance(action.get("headline"), str) else None)
         if not rid:
-            return None, blocked.get("reason", "quality")
+            return None, reason
         self.journal.done(op)
         return (rid, op), ""
 
@@ -678,7 +672,9 @@ class Batch:
             if pref is None and remaining <= 0:
                 self.result["discarded_over_budget"] += 1
                 continue
-            source = action.get("source_key") or "tidy-add:" + _sha(" ".join(action["body"].split()).lower())[:24]
+            # Old keys folded case. Reusing their prefix would still collide
+            # when a lowercase variant follows an older mixed-case record.
+            source = action.get("source_key") or "tidy-add:v2:" + _sha(" ".join(action["body"].split()))[:24]
             made, why = (self._write_preference(action, pref, kind, target, remaining) if pref
                          else self._new_record(action, tier, rtype, source, kind))
             if made is None and why == "over-budget":
@@ -945,8 +941,8 @@ def _adopt(mem, con, op: dict, pkey: str, batch_id: str) -> bool:
     if "write_op" in op:
         try:
             committed = con.execute("SELECT 1 FROM sync_objects WHERE op_id=?", (op["write_op"],)).fetchone()
-            if committed and op["op"] in ("add", "update") and op.get("planned") is not None:
-                op["written"] = op["planned"]
+            if committed and op["op"] in ("add", "update") and "planned" in op:
+                op["written"] = op.get("planned")
             return committed is not None
         except sqlite3.Error:
             op["unsettled"] = "unknown"

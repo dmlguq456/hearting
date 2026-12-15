@@ -22,6 +22,7 @@ import re
 import sqlite3
 import sys
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -112,6 +113,111 @@ class TidyApplyCase(unittest.TestCase):
         return {"harness": "claude", "call_id": f"toolu_{n}", "question": f"질문 {n}번을 어떻게 할까요?",
                 "options": [{"label": "예", "description": "그렇게 한다"}, {"label": "아니오", "description": "안 한다"}],
                 "answers": ["예"], "note": "", "asked_at": "2026-09-30T01:00:00Z"}
+
+
+class TidyAddOwnershipTest(TidyApplyCase):
+    """Interleave a real second writer at reproducible transaction boundaries."""
+
+    def apply_with_writer(self, batch, body, *, before=None, interrupt=None):
+        doc = {"schema_version": 1, "batch_id": batch,
+               "actions": [self.add_action(1, body=body, source_key="fixture-source")]}
+        with self.iso.patched_environ(), contextlib.ExitStack() as stack:
+            mem = load_fresh_mem("mem_tidy_ownership")
+            import tidy_apply
+            import tidy_decisions
+            original = mem.write_record
+
+            def write(*args, **kwargs):
+                if before:
+                    before()
+                if interrupt == "before":
+                    raise OSError("interrupted before the transaction")
+                if interrupt == "rollback":
+                    journal = kwargs.get("before_commit")
+
+                    def rollback(con, operation_id):
+                        if journal:
+                            journal(con, operation_id)
+                        con.rollback()
+                        raise OSError("interrupted before commit")
+
+                    kwargs["before_commit"] = rollback
+                return original(*args, **kwargs)
+
+            stack.enter_context(mock.patch.object(mem, "write_record", write))
+            if interrupt == "committed":
+                stack.enter_context(mock.patch.object(tidy_apply.Journal, "done", side_effect=OSError("after commit")))
+            with tidy_decisions.apply_lock(timeout=30):
+                return tidy_apply.apply_batch(mem, doc, None, str(self.proj))
+
+    def assert_competing_write_survives(self, source, text, reason):
+        saved = {}
+
+        def write_first():
+            rid = self.seed("durable", "lesson", text, "--source", source)
+            saved[rid] = self.rows()[rid]
+
+        result = self.apply_with_writer("competing", "Store this exact lesson from tidy.", before=write_first)
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["added"], [])
+        self.assertEqual([item["reason"] for item in result["skipped"]], [reason])
+        self.assertEqual(self.rows(), saved)
+        undo = self.mem("tidy-undo", "competing")
+        self.assertEqual(undo.returncode, 0, undo.stdout + undo.stderr)
+        self.assertEqual(self.rows(), saved)
+
+    def test_earlier_matching_body_is_not_reinforced_or_undone(self):
+        self.assert_competing_write_survives("other-source", "Store this exact lesson from tidy.", "duplicate")
+
+    def test_earlier_matching_source_is_not_overwritten_or_undone(self):
+        self.assert_competing_write_survives("fixture-source", "Preserve this independent lesson.", "source-exists")
+
+    def assert_no_adoption(self, point):
+        result = self.apply_with_writer("stopped", "An addition that never commits.", interrupt=point)
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(self.rows())
+        self.seed("durable", "lesson", "Saved by a different writer.", "--source", "fixture-source")
+        saved = self.rows()
+        undo = self.mem("tidy-undo", "stopped")
+        self.assertEqual(undo.returncode, 0, undo.stdout + undo.stderr)
+        self.assertEqual(self.rows(), saved)
+
+    def test_interruption_before_write_leaves_no_claim_on_a_later_insert(self):
+        self.assert_no_adoption("before")
+
+    def test_rolled_back_insert_leaves_no_claim_on_a_later_insert(self):
+        self.assert_no_adoption("rollback")
+
+    def test_same_body_refresh_after_commit_is_a_different_write(self):
+        text = "Keep this lesson if a second writer saves the same text."
+        result = self.apply_with_writer("interrupted", text, interrupt="committed")
+        self.assertEqual(result["status"], "partial")
+        rid, = self.rows()
+        self.assertEqual(self.seed("durable", "lesson", text, "--source", "fixture-source"), rid)
+        saved = self.rows()
+        undo = self.mem("tidy-undo", "interrupted")
+        self.assertEqual(undo.returncode, 1, undo.stdout + undo.stderr)
+        self.assertEqual(self.rows(), saved)
+
+    def test_implicit_source_distinguishes_case_across_an_upgrade(self):
+        import hashlib
+        upper = "Keep the exact field name BuildFlag."
+        lower = upper.lower()
+        old_source = "tidy-add:" + hashlib.sha256(lower.encode()).hexdigest()[:24]
+        old = self.seed("durable", "lesson", upper, "--source", old_source)
+        before = self.rows()[old]
+        result, batch = self.apply([self.add_action(1, body=lower), self.add_action(2, body=upper),
+                                    self.add_action(3, body=lower.replace(" ", "  "))])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        doc = self.result_json(batch)
+        self.assertEqual(len(doc["added"]), 1, doc["skipped"])
+        added = doc["added"][0]
+        self.assertEqual(self.rows()[added][5], lower)
+        self.assertEqual(len(doc["skipped"]), 2)
+        self.assertEqual(self.rows()[old], before)
+        self.assertEqual(self.mem("tidy-undo", batch).returncode, 0)
+        self.assertEqual(self.rows()[old], before)
+        self.assertNotEqual(self.rows()[added][0], "active")
 
 
 class ClosedSetTest(TidyApplyCase):
