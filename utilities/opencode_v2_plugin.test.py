@@ -1170,6 +1170,87 @@ print(json.dumps([row]))
                     else:
                         self.assertEqual(row["state"], "unverified")
 
+    def test_v2_peer_delivery_holds_new_send_after_status_change(self):
+        # Drive the actual delivery loop at its await boundaries. Keep an existing
+        # receipt in the same batch so a held send cannot hide it in either order.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for the native plugin harness")
+        script = r'''
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+const source = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
+const start = source.indexOf('async function pendingPeerDeliveryV2(')
+const end = source.indexOf('// What the prompt hook may know', start)
+assert.ok(start >= 0 && end > start)
+const deliver = source.slice(start, end) + '\npendingPeerDeliveryV2'
+
+async function run(stage, state, freshFirst, target = 'A') {
+  const calls = [], status = new Map([['A', 'idle']])
+  const old = {ref: 'old', state: 'queued', text: 'old body', actual_message_id: 'old-id'}
+  const fresh = {ref: 'new', state: 'pending', text: 'new body'}
+  const rows = freshFirst ? [fresh, old] : [old, fresh]
+  const saved = row => ({info: {sessionID: 'A', role: 'user', id: row.ref + '-id'}, text: row.text})
+  const history = [saved(old)]
+  const observed = where => { if (where === stage) status.set(target, state) }
+  const session = {
+    get: async () => ({id: 'A'}),
+    wait: async () => observed('wait'),
+    messages: async () => { observed('history'); return history },
+    promptAsync: async ({path, body}) => {
+      calls.push(['prompt', path.id, body.parts[0].text])
+      history.push(saved(fresh))
+      return {response: {ok: true}}
+    },
+  }
+  const send = vm.runInNewContext(deliver, {
+    setTimeout, clearTimeout, pendingPeerStatus: status, pendingPeerBusy: new Set(),
+    pendingPeerTrace: () => {}, carrierOrigin: () => '/fixture', pendingPeerSdkData: r => r,
+    pendingPeerIsNativeRoot: () => true, pendingPeerRoot: () => true,
+    pendingPeerCommandAsync: async () => rows, pendingPeerProcessIdentity: () => ({pid: 1, start: '1'}),
+    promptText: m => m.text, peerSendText: row => row.text,
+    pendingPeerCommand: (sid, [op, ref]) => {
+      calls.push([op, sid, ref])
+      return {...fresh, state: op === '--reserve' ? 'pending' : 'unverified', rpc_claim: {token: 't'}}
+    },
+    pendingPeerTransitionAsync: async (sid, [op, ref, , id]) => {
+      calls.push([op, sid, ref, id])
+      if (op === '--received') observed('receipt')
+      return true
+    },
+  })
+  const ctx = {client: {session}}
+  const received = ['--received', 'A', 'old', 'old-id']
+  const sent = [['--reserve', 'A', 'new'], ['--begin-write', 'A', 'new'],
+                ['prompt', 'A', fresh.text], ['--queued', 'A', 'new', 'new-id']]
+  const label = JSON.stringify({stage, state, freshFirst, target})
+  await send(ctx, 'A')
+  if (target !== 'A' || state === 'idle') {
+    assert.deepEqual(calls, freshFirst ? [...sent, received] : [received, ...sent], label)
+    return
+  }
+  assert.deepEqual(calls, [received], label)
+  // The next idle pass can still send the original message exactly once.
+  stage = null
+  status.set('A', 'idle')
+  rows.splice(0, rows.length, fresh)
+  calls.length = 0
+  await send(ctx, 'A')
+  assert.deepEqual(calls, sent, label)
+}
+for (const state of ['blocked', 'working', 'busy', 'retry']) {
+  for (const stage of ['wait', 'history', 'receipt']) await run(stage, state, false)
+  await run('history', state, true)
+}
+await run('history', 'blocked', false, 'B')
+await run('history', 'idle', true)
+'''
+        env = dict(BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+        result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_peer_prompt_write_boundary_orders_reserve_recheck_begin_and_no_reply(self):
         source = (ROOT / "adapters/opencode/plugins/hearting-guards.js").read_text()
         start = source.index('const reserveStarted = performance.now()',
