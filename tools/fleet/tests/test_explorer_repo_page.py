@@ -200,6 +200,40 @@ class RepoPageTest(unittest.TestCase):
                 self.assertEqual(actual.cells, frame.cells)
                 self.assertTrue(all(len(row) == cols for row in actual.cells))
 
+    def test_tidy_stage_uses_the_space_left_by_a_short_or_absent_summary(self):
+        from tools.fleet.explorer.tables import _clip, _now_display, _seg_width
+        for language in ("Korean", "English"):
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+                for name in ("reserved", "compacting", "compacted"):
+                    stage = ui_text("tidy.stage_" + name)
+                    for width in (12, 34, 50, 100):
+                        with self.subTest(language=language, stage=name, width=width):
+                            for summary in ("", "A"):
+                                row = {"now": summary, "tidy_stage": stage}
+                                full = (summary + " · " if summary else "") + stage
+                                self.assertEqual(_now_display(row, width), _clip(full, width))
+                            row = {"now": "long summary " * 12, "tidy_stage": stage}
+                            shown = _now_display(row, width)
+                            self.assertLessEqual(_seg_width(shown), width)
+                            self.assertIn(stage[:2], shown)
+                            self.assertTrue(shown.startswith("lo"))
+        self.assertEqual(_now_display({"now": "a", "tidy_stage": "b"}, 0), "")
+
+    def test_tidy_stage_survives_long_summary_at_all_widths(self):
+        stage = "STAGEHEAD reserved step "
+        long_now = "TASKSUMMARY " + "long activity description " * 6
+        session = dict(self.vm.sessions[0], now=long_now, tidy_stage=stage)
+        vm = replace(self.vm, sessions=(session,))
+        for width in (80, 100, 140, 168, 210):
+            with self.subTest(width=width):
+                text = pane(draw(vm, self.state, width, 90, beat=1))
+                self.assertIn("TASKSUM", text)
+                self.assertIn("STAGEHEAD"[:3], text)
+        short = dict(self.vm.sessions[0], now="now-line", tidy_stage="")
+        text = pane(draw(replace(self.vm, sessions=(short,)), self.state, 168, 90, beat=1))
+        self.assertIn("now-line", text)
+        self.assertNotIn("STAGEHEAD", text)
+
 
 if __name__ == "__main__":
     unittest.main()

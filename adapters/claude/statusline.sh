@@ -538,12 +538,8 @@ if [ -n "$S_SID" ] && command -v python3 >/dev/null 2>&1; then
     tidy_notice=$(python3 - "$(dirname "$wait_helper")" "$S_SID" <<'PY' 2>/dev/null || true
 import sys
 sys.path.insert(0, sys.argv[1])
-import session_tidy
-_seat = session_tidy.resolve_seat("claude", env={}, sid=sys.argv[2])
-text, _paths = session_tidy.waiting_notice_display(_seat, "claude", sys.argv[2])
-if not text:
-    text, _paths = session_tidy.stage_notice_display(_seat, "claude", sys.argv[2])
-print(" ".join(text.split())[:300])
+from human_wait_state import statusline_tidy_notice
+print(statusline_tidy_notice("claude", sys.argv[2]))
 PY
     )
   fi

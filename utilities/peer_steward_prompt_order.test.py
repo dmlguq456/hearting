@@ -258,11 +258,11 @@ class ShellPeerOrderTest(fixture._TmpRootMixin, unittest.TestCase):
         self.busy = False
         save = self.peer._save_pending
 
-        def pause_before_save(row):
+        def pause_before_save(row, **kwargs):
             if row["text"].startswith("first unpublished"):
                 ready.set()
                 self.assertTrue(publish.wait(15))
-            return save(row)
+            return save(row, **kwargs)
 
         def slow_sender():
             with mock.patch.object(self.peer, "_save_pending", side_effect=pause_before_save):

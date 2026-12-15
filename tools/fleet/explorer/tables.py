@@ -457,7 +457,7 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 # Spec rule 28: the folded row's cell is what the session is on now, in
                 # the NOW cell's own colors (bright while it works or waits); the last
                 # input moves to the unfolded lines.
-                now = session.get("now")
+                now = _now_display(session, max(0, now_end - now_start))
                 now_text = _clip(str(now or "·"), max(0, now_end - now_start))
                 grid.put(now_start, y, now_text, _now_key(session) if now else "dim",
                          limit=now_end)
@@ -468,7 +468,7 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
             if session_table and c["now"] is None:
                 # The repo page keeps the same table columns; a narrow pane puts
                 # the session's NOW directly below its session.
-                now = session.get("now")
+                now = _now_display(session, max(0, right - x - IND - 4))
                 grid.put(x + IND + 3, y, _clip(str(now or "·"), max(0, right - x - IND - 4)),
                          _now_key(session) if now else "dim", limit=right)
                 y += 1
@@ -829,7 +829,7 @@ def _session_unfold(grid, vm, x, use, y, session, c, now_shown=False, title_whol
         y += 1
     if c["now"] is None and not now_shown:
         grid.put(x_lab, y, "NOW", "label")
-        now = session.get("now")
+        now = _now_display(session)
         for line in (_wrap_cells(now, x + use - x_val) if now else ["·"]):
             grid.put(x_val, y, line, "now_sub" if now else "dim")
             y += 1
@@ -1703,6 +1703,26 @@ def _overview_harness_end(use, c):
         return None
     end = use - AGE_W - c.get("gap", GAP)
     return end if end - c["h"] >= 5 else None
+
+
+def _now_display(session, width=None):
+    """Share a folded NOW cell, keeping any space the other part does not need."""
+    now = str(session.get("now") or "")
+    stage = str(session.get("tidy_stage") or "")
+    if not stage:
+        return now
+    sep = " · "
+    joined = now + sep + stage if now else stage
+    if width is None or _seg_width(joined) <= width:
+        return joined
+    if width <= 0:
+        return ""
+    room = width - _seg_width(sep)
+    # Allow at least one wide character and an ellipsis on either side.
+    if not now or room < 6:
+        return _clip(now or stage, width)
+    head = _clip(now, max(room // 2, room - _seg_width(stage)))
+    return head + sep + _clip(stage, room - _seg_width(head))
 
 
 def _clip(text, width):
