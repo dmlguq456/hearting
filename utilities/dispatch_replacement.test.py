@@ -3407,6 +3407,69 @@ class ReplacementTest(unittest.TestCase):
         with mock.patch.object(R, '_blocked_handoff', return_value=report):
             return self._launch()
 
+    def test_blocked_owner_reply_before_claim_is_rendered_once(self):
+        self._check_blocked_owner_replacement_reply(claim_first=False)
+
+    def test_blocked_owner_reply_after_observed_claim_is_rendered_once(self):
+        self._check_blocked_owner_replacement_reply(claim_first=True)
+
+    def _check_blocked_owner_replacement_reply(self, *, claim_first):
+        import capability_route_worktree as C
+        import dispatch_owner_input as I
+        from unit_continue import SessionPlan, owner_turn_prompt
+
+        source = 'att-source'
+        request_id = 'scope-answer'
+        answer = 'Approved for this route: defer the specification update.\nContinue within the current scope.'
+        self.bind_fixture_route()
+        self.bind_source_parent()
+        parent = self._observed_owner()
+        observed_claim = self.claim() if claim_first else None
+        target = C._current_owner_attempt(self.jobs, source)
+        self.assertEqual(target, source)
+        with mock.patch.object(R.route_authority, 'owns', return_value=True):
+            self.assertTrue(I.submit(self.jobs, target, answer, request_id)['retained'])
+            self.assertTrue(I.submit(self.jobs, target, answer, request_id)['duplicate'])
+        digest = I._digest(answer)
+        self.assertEqual(I.retained(self.jobs, source), [{'id': request_id, 'text': answer, 'digest': digest}])
+        self.assertEqual(R.death_kind(*R.registry_rows(self.jobs)[source], jobs=self.jobs), R.CORRECTED)
+
+        result, commands = self._launch(source)
+        self.assertEqual(result['reason'], 'replacement-launch-pending')
+        self.assertEqual(len(commands), 1)
+        record = result['record']
+        self.assertEqual(record['proof']['death_kind'], R.OBSERVED if claim_first else R.CORRECTED)
+        if observed_claim is not None:
+            self.assertEqual(record, observed_claim)
+        attempt = record['replacement_attempt_id']
+        command = commands[0]
+        task = Path(command[command.index('--prompt-file') + 1]).read_text()
+        args = SimpleNamespace(automatic_retry_of=source, worker_type='owner', dispatch_depth=1,
+                               attempt_id=attempt, jobs_path=self.jobs)
+        recovery = R.recovery_instructions(args)
+        resumed = owner_turn_prompt(args, SessionPlan('resumed', '', 'fixture-thread', ''),
+                                    'fixture dispatch facts\n', task, recovery, self.jobs)
+        fresh = owner_turn_prompt(args, SessionPlan('fresh', 'session-missing', '', ''),
+                                   'fixture dispatch facts\n', task, recovery, self.jobs)
+        self._successor(record, parent, status='open')
+        self.assertEqual(C._current_owner_attempt(self.jobs, source), attempt)
+        control = I.OwnerInput(self.jobs, attempt, 'fixture-thread', 'codex-active-turn', lambda _: None)
+        first_turn = control.prepare(resumed)
+
+        reply = [{'id': request_id, 'text': answer}]
+        for surface, prompt, expected in (('raw task', task, []),
+                                          ('resumed', resumed, reply),
+                                          ('fresh', fresh, reply),
+                                          ('first native input', first_turn, reply)):
+            with self.subTest(surface=surface):
+                self.assertEqual([json.loads(line) for line in prompt.splitlines() if line.startswith('{"id":')],
+                                 expected)
+        self.assertEqual(getattr(args, 'child_correction_refs', []),
+                         [[str(I._path(self.jobs, source)), request_id, digest]])
+        self.assertIn('a person has answered it', recovery)
+        self.assertNotIn('no person has answered', recovery)
+        self.assertEqual(R._read(R._record_path(self.jobs, record['family_id'])), record)
+
     def test_blocked_owner_from_hearting_refusal_continues_without_person(self):
         for refusal in ('target-identity-unverified', 'resource-route-body-conflict',
                         'reviewed-evidence-revision-not-admitted', 'subsession-batch-refused',

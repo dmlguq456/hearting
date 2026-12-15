@@ -109,7 +109,7 @@ from peer_steward_watch import (  # noqa: F401
     _prepare_watch_notice, _preserve_watch_native_result_unknown, _publish_observation,
     _read_json, _receipt_line,
     _record_own_watch_identity, _record_watch_native_result, _seat_claim_path,
-    _steward_check_module, _steward_seat, _stop_watch_wait, _terminal_watch_request,
+    _steward_check_module, _steward_seat, _stop_watch_wait, _TARGET_RELEASED, _terminal_watch_request,
     _until_field, _utc_now, _wake_current_watch_observer, _wake_watch_observer,
     _watch_alias_lock_key, _watch_arm_matches, _watch_arm_scope_matches,
     _watch_claim_path_for_arm, _watch_close_reason, _watch_deadline, _watch_entries,
@@ -454,7 +454,7 @@ def _prompt_current_candidate(pane, *, expected_harness=None, expected_sid=None,
             "_native_session_id": process_sid}, None
 
 
-def _prompt_candidate_snapshot(target, *, wanted_tag=None):
+def _prompt_candidate_snapshot(target, *, wanted_tag=None, allow_unselected=False):
     """Discover address candidates before proving their exact native identities."""
     # A tmux pane address (`%N` or `%N@/socket`) is answered by its own tmux
     # server alone; only a Herdr window address or a name/tag asks Herdr.
@@ -599,7 +599,8 @@ def _prompt_candidate_snapshot(target, *, wanted_tag=None):
             continue
         candidate, reason = _prompt_current_candidate(
             pane, expected_harness=harness, expected_sid=expected_sid,
-            require_process_session=True, target_observation=observed,
+            require_process_session=not (allow_unselected and name_match and wanted_tag is None),
+            target_observation=observed,
             native_address=(harness, expected_sid, pane)
             if census_sid and census_sid == row.get("session_id") else None)
         if candidate is None:
@@ -651,7 +652,7 @@ def _prompt_candidate_snapshot(target, *, wanted_tag=None):
     return list(rows_by_pane.values()), unknown_reason, sorted(unknown_panes)
 
 
-def _resolve_prompt_target(target):
+def _resolve_prompt_target(target, *, allow_unselected=False):
     """Resolve a prompt address once to a pane and exact current session identity.
 
     Names are matched against the complete selected-endpoint inventory, Fleet tags use
@@ -660,14 +661,14 @@ def _resolve_prompt_target(target):
     A bare two-hex Fleet number (``e8``) is a name first; only when the name stage
     settles on no match does it resolve as the bracketed tag ``[e8]``.
     """
-    result = _resolve_prompt_address(target)
+    result = _resolve_prompt_address(target, allow_unselected=allow_unselected)
     if (result[1] == "target-name-not-found" and isinstance(target, str)
             and _PROMPT_BARE_TAG_ADDRESS.fullmatch(target)):
         return _resolve_prompt_address("[" + target + "]")
     return result
 
 
-def _resolve_prompt_address(target):
+def _resolve_prompt_address(target, *, allow_unselected=False):
     if not isinstance(target, str) or not target:
         return None, "target-not-found", []
     tag_match = _PROMPT_TAG_ADDRESS.fullmatch(target)
@@ -684,7 +685,7 @@ def _resolve_prompt_address(target):
 
     wanted_tag = tag_match.group(1).lower() if is_tag else None
     rows, snapshot_error, unknown_panes = _prompt_candidate_snapshot(
-        target, wanted_tag=wanted_tag)
+        target, wanted_tag=wanted_tag, allow_unselected=allow_unselected)
     if rows is None:
         return None, snapshot_error or "target-observation-unavailable", unknown_panes
     matches = {}
@@ -716,7 +717,7 @@ def _resolve_prompt_address(target):
     # tags select a pane but never stand in for its current native identity.
     candidate, reason = _prompt_current_candidate(
         row["pane"], expected_harness=row["harness"], expected_sid=row["session_id"],
-        require_process_session=True,
+        require_process_session=not (allow_unselected and row["session_id"] is None),
         native_address=(row["harness"], row["session_id"], row["pane"])
         if not row.get("_native_session_id") else None)
     if not candidate:
@@ -977,11 +978,11 @@ def _observe_target(payload, target, *, server=None):
     return native_state, current, 0, None
 
 
-def _aims_at(harness, sid, screens=None):
+def _aims_at(harness, sid, screens=None, *, release=False):
     """Fleet's one rule naming an entry or a watch's agent this target, the row it shows (`target_aim`: after a person's
     /clear, an old ID with no row of its own is the target's), on the screen's rows read at most once per harness
     (``screens`` shares that read: a panel SAVE's releases; a wait as it begins and under the grant lock), their lineage
-    asked against this target alone (no lineage graph)."""
+    asked against this target alone. A release also follows confirmed cross-harness handovers."""
     fleet = peer_message._fleet_steward()
     if fleet is None:  # no Fleet: the target's own ID alone
         aimed = lambda e: isinstance(e, dict) and e.get("harness") == harness and bool(sid) and e.get("session_id") == sid  # noqa: E731
@@ -989,7 +990,7 @@ def _aims_at(harness, sid, screens=None):
         return aimed
     screens = {} if screens is None else screens
     return fleet.target_aim(harness, sid, lambda: screens[harness] if harness in screens else screens.setdefault(
-        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), drawn=True)
+        harness, fleet.row_keys(harness, fleet._projection_sessions())), fleet.Lineage(), drawn=True, release=release)
 
 
 def _watch_agent(record):
@@ -1303,6 +1304,7 @@ def _retire_first_key_via_host(seat, duty_id, operation, value, epoch):
     word = answer.get("refused") or reason
     stop = {"epoch": "target-changed", "attachment": "foreground-changed",
             "relay": "foreground-unverified", "ended": "target-changed",
+            "retire-deadline": "target-changed",
             "succeeding": "target-changed",
             "not-running": "foreground-unverified",
             "attachment-changed": "foreground-changed", "state": "target-changed",
@@ -2540,7 +2542,7 @@ def _retire_pane_info(pane, timeout=5, *, server=None):
         return None
 
 
-def _wrapped_foreground(pane, harness, info):
+def _wrapped_foreground(pane, harness, info, *, allow_unselected=False):
     """The native lifetime behind a proved carrier; never reinterpret the owner as native.
 
     The pane's shell seat (``session_shell.pane_seat``) already proves that this
@@ -2552,7 +2554,8 @@ def _wrapped_foreground(pane, harness, info):
         return None, False
     observed = False
     try:
-        binding, reason = _pane_shell_binding_result(pane, harness, info=info)
+        binding, reason = _pane_shell_binding_result(pane, harness, info=info,
+            **({"allow_unselected": True} if allow_unselected else {}))
         if binding is None:
             return None, bool(reason)
         observed = True
@@ -2707,6 +2710,10 @@ def _retire_input_arrived(pane, harness, ident, identity, booked, screen_epoch=N
         return "target-changed"
     if answer.get("empty") is not True and not _unselected_seat(current, booked):
         return "draft-unknown"
+    # The bound host itself must enforce the deadline. A running older host
+    # may know retire-keys but send long after our RPC and card lock have ended.
+    if answer.get("retire_deadline") is not True:
+        return "retire-host-outdated"
     return ""
 
 
@@ -2939,26 +2946,71 @@ def _settle_closed_unbound_retire(store, duty, requester):
     return True
 
 
-def reserve_handoff_retire(target, exact, requester):
-    """Reserve in the existing store; never execute exit from acceptance."""
+def _retire_source_lock(identity, *, wait=None):
+    """The logical lock already held by this session's card and prompt writers."""
+    import session_tidy as st
+    key = st._native_session_key(identity["harness"], identity["session_id"])
+    return st.seat_lock(key, wait=wait) if key else contextlib.nullcontext()
+
+
+def _same_retire_source(left, right):
+    return all(left.get(k) == right.get(k) for k in ("server", "pane", "harness", "session_id"))
+
+
+def _handoff_retire_deferral(duty):
+    """Recheck the accepted source card at the existing first-exit boundary."""
+    intent = duty["intent"]
+    ref = intent.get("handoff_ref")
+    if not ref:
+        return ""
+    import session_tidy_runner as runner
+    try:
+        row = peer_message._read_pending(ref)
+        context, predecessor, _successor, requester, _target = runner._handoff_context(row, peer=peer_message)
+        if ((row.get("acceptance") or {}).get("read_and_accepted") is not True
+                or not _same_retire_source(predecessor, intent["identity"])
+                or predecessor.get("foreground") != intent["identity"].get("foreground")
+                or not _retire_requester_matches(duty, requester)):
+            return "handoff-context-unreadable"
+        return (runner._handoff_context_deferral(row, context)
+                or ("" if row["acceptance"].get("retire_id") == duty["id"] else "handoff-acceptance-unsettled"))
+    except (OSError, ValueError, TypeError, KeyError):
+        return "handoff-context-unreadable"
+
+
+def _matching_handoff_retire(store, exact, requester):
+    matches = [d for d in store.list(states=peer_obligations._PENDING_STATES | {"complete"}, kinds={"retire"})
+               if _same_retire_source(d["intent"].get("identity") or {}, exact)]
+    if matches and (len(matches) != 1 or not _retire_requester_matches(matches[0], requester)):
+        raise ValueError("handoff-retire-requester-conflict")
+    return matches[0] if matches else None
+
+
+def _bind_existing_handoff_retire(store, exact, requester, ref, *, replace=False):
+    """Use the existing request, even if an observer has claimed its exit phase."""
+    duty = _matching_handoff_retire(store, exact, requester)
+    if not duty or not ref or duty.get("state") == "complete":
+        return duty
+    previous_ref = duty["intent"].get("handoff_ref")
+    if previous_ref and (previous_ref == ref or not replace or not _handoff_retire_deferral(duty)):
+        return duty
+    return store.bind_retire_handoff(duty["id"], ref)
+
+
+def reserve_handoff_retire(target, exact, requester, *, handoff_ref=None):
+    """Reserve or bind the existing duty before it can submit another key."""
     store = peer_obligations.ObligationStore()
-    matches = [d for d in store.list(states=peer_obligations._PENDING_STATES | {"complete"},
-                                    kinds={"retire"})
-        if all((d["intent"].get("identity") or {}).get(k) == exact.get(k)
-                for k in ("server", "pane", "harness", "session_id"))]
-    if matches:
-        if len(matches) != 1 or not _retire_requester_matches(matches[0], requester):
-            raise ValueError("handoff-retire-requester-conflict")
-        duty = matches[0]
-    else:
-        if not _handoff_lifetime_valid(exact.get("foreground")):
-            raise ValueError("handoff-predecessor-lifetime-unverified")
-        store, duty = _retire_request(target, exact, requester=requester)
+    with _retire_source_lock(exact):
+        duty = _bind_existing_handoff_retire(store, exact, requester, handoff_ref, replace=True)
+        if duty is None:
+            if not _handoff_lifetime_valid(exact.get("foreground")):
+                raise ValueError("handoff-predecessor-lifetime-unverified")
+            store, duty = _retire_request(target, exact, requester=requester, handoff_ref=handoff_ref)
     peer_obligations.ensure_normal_runner()
     return duty["id"]
 
 
-def _retire_request(target, exact, *, requester=None):
+def _retire_request(target, exact, *, requester=None, handoff_ref=None):
     duty_id = peer_obligations.stable_duty_id("retire", exact, target)
     store = peer_obligations.ObligationStore()
     duty = store.get(duty_id)
@@ -2974,7 +3026,20 @@ def _retire_request(target, exact, *, requester=None):
             own_sid, own_harness = _current_session_identity()
             requester = {"session_id": own_sid, "harness": own_harness,
                          "pane": _caller_pane(), "server": _HERDR_SESSION or "default"}
+            # The same accepted handoff may have been booked using a pane
+            # address while this ordinary retry used its display name.
+            handoffs = [row for row in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"})
+                        if row["intent"].get("handoff_ref")
+                        and _same_retire_source(row["intent"]["identity"], exact)
+                        and row["intent"]["identity"].get("foreground") == exact.get("foreground")
+                        and _retire_requester_matches(row, requester)]
+            if handoffs:
+                if len(handoffs) != 1:
+                    raise ValueError("handoff-retire-requester-conflict")
+                return store, handoffs[0]
         intent = {"target": target, "requester": requester}
+        if handoff_ref:
+            intent["handoff_ref"] = handoff_ref
         if retry_of:
             intent["retry_of"] = retry_of
         duty = store.create(duty_id, "retire", exact, intent)
@@ -3149,7 +3214,7 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
                 # A late dialog needs its answer, never another /exit.
                 _retire_claude_background_confirm(
                     ident["pane"], ident["pane"], "claude", ident, foreground, finish,
-                    requester.get("session_id"), requester.get("harness"), duty=duty)
+                    requester.get("session_id"), requester.get("harness"), duty=duty, store=store)
             else:
                 store.update(duty["id"], state="pending",
                              expected_phases={"exit-requested"},
@@ -3367,7 +3432,8 @@ def cmd_retire(args):
             return finish("retire-obligation-missing", pending=True)
         foreground = _retire_foreground(pane, harness, strict=False)
         exact = _retire_request_identity(ident, foreground)
-        store, duty = _retire_request(target, exact)
+        with _retire_source_lock(exact):
+            store, duty = _retire_request(target, exact)
         duty_id = duty["id"]
     else:
         duty_id = duty["id"]
@@ -3408,6 +3474,8 @@ def cmd_retire(args):
     readiness = retire_readiness()
     if readiness.state != "ready":
         return finish(readiness.reason, pending=True, blockers=readiness.blockers)
+    if wait := _handoff_retire_deferral(duty):
+        return finish(wait, pending=True)
     identity = _retire_foreground(pane, harness)
     if identity is None:
         return finish("foreground-unverified", pending=True)
@@ -3438,48 +3506,21 @@ def cmd_retire(args):
         if readiness.state != "ready":
             _retire_send_stopped(store, duty_id, readiness.reason, sent)
             return finish(readiness.reason, pending=True, blockers=readiness.blockers)
-        for index, (operation, value) in enumerate(_RETIRE_ACTIONS[harness]):
-            stop = (_retire_input_arrived(pane, harness, ident, identity, booked_foreground,
-                                          seen.get("epoch"))
-                    if index == 0 else
-                    "foreground-changed" if _retire_foreground(pane, harness) != identity else "")
-            if stop:
-                return finish(_retire_send_stopped(store, duty_id, stop, sent), pending=True)
-            if index == 0:
-                # One last bound-work look immediately before the first exit
-                # key: work bound between the last readiness and this send
-                # must still hold the retire (the gap the pre-loop recheck
-                # narrowed but did not close).
-                readiness = retire_readiness()
-                if readiness.state != "ready":
-                    return finish(_retire_send_stopped(store, duty_id, readiness.reason, sent),
-                                  pending=True, blockers=readiness.blockers)
-            if index == 0 and seat is not None:
-                # The first key goes through the host's atomic check-and-send
-                # when the seat has a host: its empty/idle check and the send
-                # share one write boundary, so input landing after the last
-                # readiness look above still holds the retire. An older host
-                # without the op falls back to the pane send below.
-                via, stop = _retire_first_key_via_host(
-                    seat, duty_id, operation, value, seen.get("epoch"))
-                if via == "sent":
-                    sent = 1
-                    continue
-                if via == "stop":
-                    if stop == "exit-send-unknown":
-                        _retire_send_stopped(store, duty_id, stop, sent, unknown=True)
-                        return finish(stop, pending=True)
-                    return finish(_retire_send_stopped(store, duty_id, stop, sent), pending=True)
-            if not _pane_send(pane, operation, value):
-                # tmux refused the first keystroke itself: nothing reached the pane,
-                # so the exit was not requested after all. Anything later stays unknown.
-                refusal = _tmux_input_refusal(pane) if index == 0 else None
-                if refusal:
-                    return finish(_retire_send_stopped(store, duty_id, refusal + "-wait", sent),
-                                  pending=True)
-                _retire_send_stopped(store, duty_id, "exit-send-unknown", sent, unknown=True)
-                return finish("exit-send-unknown", pending=True)
-            sent = index + 1
+        stop = _retire_input_arrived(pane, harness, ident, identity, booked_foreground, seen.get("epoch"))
+        if stop:
+            return finish(_retire_send_stopped(store, duty_id, stop, sent), pending=True)
+        # A job bound after the pre-loop observation must still hold the retire.
+        readiness = retire_readiness()
+        if readiness.state != "ready":
+            return finish(_retire_send_stopped(store, duty_id, readiness.reason, sent),
+                          pending=True, blockers=readiness.blockers)
+        if wait := _handoff_retire_deferral(duty):
+            return finish(_retire_send_stopped(store, duty_id, wait, sent), pending=True)
+        sent, stop, unknown = _send_retire_keys(store, duty, pane, harness, identity, seat, seen.get("epoch"))
+        if stop == "retire-duty-changed":
+            return finish(stop, pending=True)
+        if stop:
+            return finish(_retire_send_stopped(store, duty_id, stop, sent, unknown=unknown), pending=True)
     except (OSError, subprocess.SubprocessError):
         _retire_send_stopped(store, duty_id, "exit-send-unknown", sent, unknown=True)
         return finish("exit-send-unknown", pending=True)
@@ -3591,13 +3632,52 @@ def cmd_retire(args):
                 # Its screen is read on the booked pane, as the runner reads it.
                 return _retire_claude_background_confirm(
                     pane, pane, harness, ident, identity, finish,
-                    own_sid, own_harness, duty=duty)
+                    own_sid, own_harness, duty=duty, store=store)
         return finish("retire-already-pending", pending=True)
     return finish("agent-still-running", pending=True)
 
 
+def _send_retire_keys(store, duty, pane, harness, identity, seat, epoch):
+    """Commit the exit under the source card writer's existing lock."""
+    duty_id = duty["id"]
+    sent = 0
+    try:
+        with _retire_source_lock(duty["intent"]["identity"], wait=0):
+            # The phase claim predates this boundary. An acceptance can bind
+            # that same request while the runner is still checking the pane.
+            current = store.get(duty_id)
+            if (not current or current.get("state") not in peer_obligations._PENDING_STATES
+                    or (current.get("observation") or {}).get("phase") != "exit-requested"):
+                return sent, "retire-duty-changed", False
+            if wait := _handoff_retire_deferral(current):
+                return sent, wait, False
+            for index, (operation, value) in enumerate(_RETIRE_ACTIONS[harness]):
+                if index and _retire_foreground(pane, harness) != identity:
+                    return sent, "foreground-changed", False
+                if index == 0 and seat is not None:
+                    # This host advertised deadline enforcement during the input
+                    # check. Its explicit pre-write refusal allows pane fallback.
+                    via, stop = _retire_first_key_via_host(seat, duty_id, operation, value, epoch)
+                    if via == "sent":
+                        sent = 1
+                        continue
+                    if via == "stop":
+                        return sent, stop, stop == "exit-send-unknown"
+                if not _pane_send(pane, operation, value):
+                    refusal = _tmux_input_refusal(pane) if index == 0 else None
+                    if refusal:
+                        return sent, refusal + "-wait", False
+                    return sent, "exit-send-unknown", True
+                sent = index + 1
+    except BlockingIOError:
+        return sent, "handoff-context-busy", False
+    except (OSError, subprocess.SubprocessError):
+        return sent, "exit-send-unknown", True
+    return sent, "", False
+
+
 def _retire_claude_background_confirm(target, pane, harness, ident, identity, finish,
-                                      own_sid, own_harness, *, duty=None):
+                                      own_sid, own_harness, *, duty=None, store=None):
     """Finish one normal retire path through Claude's background-work confirm.
 
     The default picks 1 (exit and stop tasks): retire closes a handed-over
@@ -3631,11 +3711,21 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
     if current_tasks is None:
         return finish(screen_block or "agent-still-running", pending=True)
     try:
-        _dialog_send(pane, "send-text", "1")
-        current_tasks, screen_block = observed_dialog()
-        if current_tasks is None:
-            return finish(screen_block or "agent-still-running", pending=True)
-        _dialog_send(pane, "send-keys", "enter")
+        lock = _retire_source_lock(duty["intent"]["identity"], wait=0) if duty else contextlib.nullcontext()
+        with lock:
+            if duty:
+                current = store.get(duty["id"]) if store is not None else duty
+                if not current or current.get("state") not in peer_obligations._PENDING_STATES:
+                    return finish("retire-duty-changed", pending=True)
+                if wait := _handoff_retire_deferral(current):
+                    return finish(wait, pending=True)
+            _dialog_send(pane, "send-text", "1")
+            current_tasks, screen_block = observed_dialog()
+            if current_tasks is None:
+                return finish(screen_block or "agent-still-running", pending=True)
+            _dialog_send(pane, "send-keys", "enter")
+    except BlockingIOError:
+        return finish("handoff-context-busy", pending=True)
     except (OSError, subprocess.SubprocessError):
         return finish("exit-send-failed", pending=True)
     deadline = time.monotonic() + _RETIRE_SECONDS
@@ -3668,7 +3758,6 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
         return finish("agent-still-running", pending=True)
     return finish("retire-declined-background-work" + (stopped or ""), pending=True)
 _WATCH_WAKE_FD = None
-_TARGET_RELEASED = "target-released"  # `unwatch`: the steward let go of one target
 
 
 def _watch_ending(paths, reason=None):
@@ -3703,6 +3792,24 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
                 peer_obligations.ObligationStore().root, watch_id)
         return _read_json(paths.receipt)
     agent = dict((arm or {}).get("agent") or {})
+    server = (arm or {}).get("server") or "default"
+    successor = {}
+    if reason in {"session-replaced", "session-ended", "pane-exited", "normal-exit", "completed-retire"}:
+        import dispatch_seat_handover as handover
+
+        if reason == "session-replaced":
+            observation = _read_json(paths.observation) or {}
+            native = observation.get("native_wait") or {}
+            if native.get("successor_session_id"):
+                successor = {key: native[key] for key in ("successor_session_id", "successor_harness")
+                             if native.get(key)}
+        if not successor:
+            current = handover.resolve_recipient(
+                "watch-target" if reason in {"session-replaced", "session-ended"} else "cross-harness-successor",
+                harness=agent.get("harness"), session=agent.get("session_id"))
+            if current.state == "confirmed":
+                successor = {"successor_session_id": current.session_id, "successor_harness": current.harness}
+                reason = "session-replaced"
     terminal_state = {
         "watch-deadline": "timeout", "wait-timeout": "timeout",
         "steward-exited": "steward-exited", "steward-replaced": "superseded",
@@ -3712,7 +3819,7 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
     receipt = {
         "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
         "target": (arm or {}).get("target", "-"),
-        "server": (arm or {}).get("server") or "default",
+        "server": server,
         "steward": (arm or {}).get("steward") or {},
         "armed_ts": (arm or {}).get("armed_ts", ""), "done_ts": _utc_now(),
         "state": terminal_state, "agent": agent,
@@ -3720,23 +3827,8 @@ def _write_terminal_watch_receipt(watch_id, arm, reason, *, watcher=None):
         "rearmed_from": (arm or {}).get("rearmed_from"),
         "refs": list((arm or {}).get("refs") or []),
         "observer_generation": (arm or {}).get("observer_generation", 1),
-        "reason": reason,
+        "reason": reason, **successor,
     }
-    if reason == "session-replaced":
-        observation = _read_json(paths.observation) or {}
-        native = observation.get("native_wait") or {}
-        successor_sid = native.get("successor_session_id")
-        if not isinstance(successor_sid, str) or not successor_sid:
-            try:
-                import dispatch_seat_handover as handover
-                graph = handover.lineage_graph()
-                end, disposition = handover._chain_end(
-                    graph, (agent or {}).get("harness"), (agent or {}).get("session_id"))
-                successor_sid = end if disposition == "successor" else None
-            except Exception:
-                successor_sid = None
-        if successor_sid:
-            receipt["successor_session_id"] = successor_sid
     _write_json_atomic(paths.receipt, receipt)
     with contextlib.suppress(OSError, ValueError):
         shared_readiness.clear_watch_transition(
@@ -3784,7 +3876,7 @@ def _live_keys(harness, lineage=None):
 
 
 def _follow_successor(watch_id, arm, receipt, again=None, told=None):
-    """Scene 5 (a target's /clear): a watch ended by a confirmed successor goes on at the end of
+    """A watch ended by a confirmed successor goes on at the end of
     its lineage, armed for the living steward holding it now (after the steward's own /clear, its
     successor) with the same until, wake and seat, while that steward still names its new ID or an
     old one with no row of its own (Fleet's `own_row`); that entry moves to the new ID. Asked again
@@ -3793,31 +3885,71 @@ def _follow_successor(watch_id, arm, receipt, again=None, told=None):
     takes the same way, its "successor" the target it watched, armed as its first notice ``told``
     it. 0 when a watch stands."""
     import dispatch_seat_handover as handover
-    agent, steward, named = arm.get("agent") or {}, arm.get("steward") or {}, receipt["successor_session_id"]
-    harness, seat, successor = agent.get("harness"), arm.get("steward_seat"), handover.chain_end(agent.get("harness"), named)[0]
+    from peer_read_context import PeerReadContext
+    agent, steward = arm.get("agent") or {}, arm.get("steward") or {}
+    origin = (agent.get("harness"), agent.get("session_id"))
+    named = (receipt.get("successor_harness") or origin[0], receipt["successor_session_id"])
+    seat = arm.get("steward_seat")
+
+    def current_target():
+        context = PeerReadContext()
+        with context.pinned_lineage():
+            current = handover.resolve_recipient("watch-target", harness=origin[0], session=origin[1],
+                                                 read_context=context)
+            if current.state == "unreadable":
+                return None
+            source = origin
+            if current.state == "no-handover" and named != origin:
+                # A native in-place observation can name a same-harness
+                # session without a booked succession row.
+                if named[0] != origin[0]:
+                    return None
+                source = named
+                current = handover.resolve_recipient("watch-target", harness=named[0], session=named[1],
+                                                     read_context=context)
+            if current.state == "unreadable":
+                return None
+            crossed = current.state == "confirmed" and handover.resolve_recipient(
+                "cross-harness-successor", harness=source[0], session=source[1], read_context=context).state == "confirmed"
+            return (current.harness, current.session_id), crossed
+
+    target = current_target()
+    if target is None:
+        return
+    successor_key, crossed = target
+    harness, successor = successor_key
     holder = (_confirmed_watch_successor(watch_id, arm, include_acked=True) or {}).get("holder") or {
         "harness": steward.get("harness"), "sid": steward.get("session_id")}
-    ids, rows = {agent.get("session_id"), named, successor} - {None}, functools.cache(lambda: _live_keys(harness))
-    lineage = functools.cache(lambda sid: named if (end := handover.chain_end(harness, sid)[0]) == sid == agent.get(
-        "session_id") and named in rows().get(sid, ((),))[0] else end)  # a successor seen in place, on its window's row
+    endpoints = {origin, named, successor_key}
+    rows = functools.cache(lambda: _live_keys(harness))
+    lineage = functools.cache(lambda sid: named[1] if (end := handover.chain_end(harness, sid)[0]) == sid == origin[1]
+                              and named[1] in rows().get(sid, ((),))[0] else end)
 
     own_row = getattr(peer_message._fleet_steward(), "own_row", None) or (lambda *_: False)  # no Fleet: no row drawn
 
-    def holds():  # the holder's marker keys naming the target, else the entries a role it holds has on it (their times)
-        mine = lambda e: e.get("harness") == harness and e.get("session_id") in ids and (  # noqa: E731
-            e["session_id"] == successor or not own_row(rows(), harness, lineage, e["session_id"]))
+    def holds(*, recheck=True):  # the holder's marker keys or inherited role entries with their original times
+        if recheck and current_target() != target:
+            return []
+
+        def mine(entry):
+            key = (entry.get("harness"), entry.get("session_id"))
+            return key in endpoints and (crossed or key == successor_key
+                                        or not own_row(rows(), harness, lineage, key[1]))
+
         marker = _read_json(peer_message.steward_marker_path(holder["harness"], holder["sid"])) or {}
         evidence = {id(entry) for entry in peer_message.steward_evidence_targets(marker)}
         keys = [key for key, entry in (marker.get("targets") or {}).items() if id(entry) in evidence and mine(entry)]
         return keys or [entry for row in peer_message.open_roles_of(holder["harness"], holder["sid"])
                         if row.get("holder") == holder for entry in row.get("targets") or () if mine(entry)]
-    root, wanted = _watch_root(), (successor, holder["sid"], sorted(arm.get("until") or []))
+    root = _watch_root()
+    wanted = (harness, successor, holder["harness"], holder["sid"], sorted(arm.get("until") or []))
     if (native_lifetime(holder["harness"], holder["sid"]) == "ended"
             or (seat and _seat_claim_path(root, arm.get("server") or "default", seat) in _ARMING) or any((
-                (other.get("agent") or {}).get("session_id"), (other.get("steward") or {}).get("session_id"),
+                (other.get("agent") or {}).get("harness"), (other.get("agent") or {}).get("session_id"),
+                (other.get("steward") or {}).get("harness"), (other.get("steward") or {}).get("session_id"),
                 sorted(other.get("until") or [])) == wanted and not _watch_ending(_watch_paths(other_id, root))
                 for other_id, other in _watch_entries(root) if isinstance(other, dict))  # or watched so already
-            or rows() is None or not holds()):  # the screen is read here: after the early outs, before the grant
+            or rows() is None or not holds(recheck=False)):  # the screen is read before the grant lock
         return
     wake = ("none", "auto") if arm.get("wake") == "hook" else (arm.get("wake") or "none", arm.get("wake_requested"))
     with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
@@ -4997,19 +5129,10 @@ def cmd_watch_run(args):
                     terminal_reason = "steward-exited"
                     break
                 if target_pidfd is not None and target_pidfd in ready:
-                    try:
-                        import dispatch_seat_handover as handover
-                        graph = handover.lineage_graph()
-                        successor, disposition = handover._chain_end(
-                            graph, expected_agent.get("harness"), expected_agent.get("session_id"))
-                    except Exception:
-                        successor, disposition = expected_agent.get("session_id"), "unresolved"
-                    if disposition == "successor" and successor != expected_agent.get("session_id"):
-                        terminal_reason = "session-replaced"
-                        state, agent = "session-replaced", expected_agent
-                    else:
-                        terminal_reason = "session-ended"
-                        state, agent = "session-ended", expected_agent
+                    # The receipt writer resolves the current target before
+                    # committing this exact process exit as the watch's end.
+                    terminal_reason = "session-ended"
+                    state, agent = terminal_reason, expected_agent
                     break
 
 
@@ -5950,7 +6073,8 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
     harness = recipient.get("harness")
     identity = {"server": _HERDR_SESSION or "default", "pane": pane or "",
                 "harness": harness or "", "session_id": sid or ""}
-    if harness == "codex" or peer_message._unresolved_target(recipient):
+    pane_bound = peer_message._valid_pane_bound_endpoint(row.get("to"))
+    if harness == "codex" or pane_bound or peer_message._unresolved_target(recipient):
         import peer_address
         address = row.get("original_target") or recipient.get("name")
         # An explicit pane the caller proved for this recipient wins over the
@@ -5965,7 +6089,8 @@ def _schedule_message_obligation(row, target, pane=None, *, delay_notice_for=Non
               "target": target, "from": sender,
               # A row that went on to a background session still names the old id: the duty
               # keeps the row's own target, and its receipt names who took it.
-              "to": row.get("to") if (binding or {}).get("parked_from") else recipient,
+              "to": (row.get("to") if ((binding or {}).get("parked_from") or pane_bound and not handoff_acceptance)
+                     else recipient),
               "refs": list(row.get("refs") or []),
               "delay_notice_for": delay_notice_for or ""}
     if row.get("producer_binding") is not None:
@@ -6272,13 +6397,25 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
             "ref": ref, "reason": "received-binding-unverified"})
         return
     native_recipient = peer_message.pending_delivery_recipient(row)
-    if (not native_recipient and (row.get("to") or {}).get("harness") == "opencode"
-            and peer_message.pending_first_input_process(row) is not None):
-        # An OpenCode window with no session yet (its home route), sealed with the native that
-        # held it: that native's host takes its first input, or binds it once the session the
-        # first input made exists. A Codex or Claude window row keeps the rule below.
+    first_input = peer_message.pending_first_input_process(row)
+    window_handoff = first_input is not None and isinstance(row.get("handoff"), dict)
+    window_error = None
+    if window_handoff and not native_recipient:
+        current, window_error = _handoff_window_candidate(row, first_input)
+        if (current and current.get("session_id") and first_input["harness"] != "opencode"
+                and row.get("state") == "pending" and not row.get("rpc_claim")):
+            # Claude and Codex can publish their SID before the host submits the
+            # first input. Bind this unsent row under the same birth to use the
+            # ordinary native carrier. An in-flight input binds by its receipt.
+            bound = peer_message.bind_pending_recipient(ref, {
+                "harness": current["harness"], "session_id": current["session_id"],
+                "pane_id": current["pane"]}, process_proof=first_input, unsubmitted=True)
+            if bound is not None:
+                row, native_recipient = bound, peer_message.pending_delivery_recipient(bound)
+    if not native_recipient and first_input is not None and (first_input["harness"] == "opencode" or window_handoff):
         import session_shell
-        result = session_shell.deliver_pending(ref, row["to"]["harness"], None) or {}
+        result = ({"reason": window_error} if window_error else
+                  session_shell.deliver_pending(ref, first_input["harness"], None) or {})
         if result.get("reason") == session_shell.FIRST_INPUT_CLOSED:
             # Its home round ended without it: closed, never delivered. Its duty ends once its sender
             # was told; a notice that did not go is tried again here, and meanwhile the row's own
@@ -6339,7 +6476,14 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         return
     import session_shell
     harness, sid = native_recipient["harness"], native_recipient["session_id"]
+    if window_handoff and not peer_message._first_input_process_is_current(first_input, sid):
+        _ensure_sender_delay_notice_if_due(row, store)
+        checkpoint(state="unknown", observation={"ref": ref, "reason": "target-process-changed"})
+        return
     attachment, attachment_reason = _current_shell_binding(harness, sid)
+    if (window_handoff and attachment is not None
+            and (attachment["native_pid"], attachment["native_start"]) != (first_input["pid"], first_input["start"])):
+        attachment_reason = "target-identity-changed"
     if attachment_reason == "target-identity-changed":
         # Identity protection refuses delivery; the sender's one-hour notice still applies.
         _ensure_sender_delay_notice_if_due(row, store)
@@ -7237,9 +7381,17 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
             jobs_path, registry_view, selected=True)
     except (OSError, ValueError, RuntimeError, AttributeError):
         registry_generation = None
+    import dispatch_seat_handover as handover
     import peer_address
     changed, readiness_cache = False, {}
     census, markers = functools.cache(peer_address.native_sessions), functools.cache(_steward_marker_names)  # once a pass
+
+    @functools.cache
+    def current_target(harness, sid, exact):
+        return handover.resolve_recipient(
+            "cross-harness-successor" if exact else "watch-target",
+            harness=harness, session=sid, read_context=read_context)
+
     for (server, harness, sid, pane), watches in groups.items():
         try:
             payload = native_agent(harness, sid, pane=pane, server=server, census=census)
@@ -7249,80 +7401,51 @@ def _publish_watch_readiness(store, snapshot, *, read_context, incarnation):
         for watch_id, arm, paths in watches:
             expected = dict(arm.get("agent") or {})
             previous = _read_json(paths.observation) or {}
-            previous_wait = previous.get("native_wait") or {}
-            terminal_reason = None
-            successor_sid = None
-            if not isinstance(observed, dict):
-                lifetime = native_lifetime(
-                    harness, sid, pid=expected.get("pid"),
-                    pid_start=expected.get("pid_start"),
-                    pid_namespace=expected.get("pid_namespace"))
-                moved = why = None
-                if lifetime == "ended":
-                    terminal_reason = "session-ended"
-                else:
-                    try:
-                        import dispatch_seat_handover as handover
-                        graph = handover.lineage_graph()
-                        successor, disposition = handover._chain_end(graph, harness, sid)
-                        if disposition == "successor" and successor != sid:
-                            terminal_reason = "session-replaced"
-                            successor_sid = successor
-                    except Exception:
-                        pass
-                    # Read every pass until settled: the window's ledger may name the new session a pass late.
-                    if not terminal_reason and previous.get("state") != "terminal_pending":
-                        moved, why = _session_changed_in_place(harness, sid, expected, pane, census=census,
-                                                               steward=arm.get("steward"), markers=markers)
-                        if moved:
-                            terminal_reason, successor_sid = "session-replaced", moved
-                if terminal_reason:
-                    current = {**previous, "schema_version": _WATCH_SCHEMA,
-                               "watch_id": watch_id, "state": "terminal_pending",
-                               "reason": terminal_reason, "server": server,
-                               "native_wait": {"state": "result", "terminal_reason": terminal_reason,
-                                               "successor_session_id": successor_sid,
-                                               "agent": expected, "done_ts": _utc_now()},
-                               "observed_ts": _utc_now()}
-                    _publish_observation(paths, current)
-                    _wake_watch_observer(_read_json(paths.arm) or arm)
-                    changed = True
-                elif why and (previous.get("reason"), previous.get("unconfirmed")) != ("target-session-changed-unconfirmed", why):
-                    # The armed process now runs another session no lineage nor window joins to this one: say so,
-                    # why in one word (no receipt, no wake, no new deadline); `status` shows the reason.
-                    _publish_observation(paths, {
-                        **previous, "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
-                        "reason": "target-session-changed-unconfirmed", "unconfirmed": why, "server": server,
-                        "observed_ts": _utc_now()})
-                    changed = True
+            if previous.get("state") == "terminal_pending":
                 continue
-            current_pid, current_start = observed.get("pid"), observed.get("pid_start")
-            if (observed.get("agent") != harness
-                    or (observed.get("agent_session") or {}).get("value") != sid
-                    or observed.get("pane_id") not in {pane, "-"}
-                    or current_pid != expected.get("pid")
-                    or str(current_start or "") != str(expected.get("pid_start") or "")
-                    or observed.get("pid_namespace") != expected.get("pid_namespace")):
-                try:
-                    import dispatch_seat_handover as handover
-                    graph = handover.lineage_graph()
-                    successor, disposition = handover._chain_end(graph, harness, sid)
-                    if disposition == "successor" and successor != sid:
+            previous_wait = previous.get("native_wait") or {}
+            current_pid, current_start = (observed.get("pid"), observed.get("pid_start")) if isinstance(observed, dict) else (None, None)
+            exact = (isinstance(observed, dict) and observed.get("agent") == harness
+                     and (observed.get("agent_session") or {}).get("value") == sid
+                     and observed.get("pane_id") in {pane, "-"}
+                     and current_pid == expected.get("pid")
+                     and str(current_start or "") == str(expected.get("pid_start") or "")
+                     and observed.get("pid_namespace") == expected.get("pid_namespace"))
+            current = current_target(harness, sid, exact)
+            terminal_reason = None
+            successor = {}
+            if current.state == "confirmed":
+                terminal_reason = "session-replaced"
+                successor = {"successor_harness": current.harness, "successor_session_id": current.session_id}
+            elif not isinstance(observed, dict):
+                if native_lifetime(harness, sid, pid=expected.get("pid"), pid_start=expected.get("pid_start"),
+                                   pid_namespace=expected.get("pid_namespace")) == "ended":
+                    terminal_reason = "session-ended"
+                elif current.state == "no-handover":
+                    # The window's ledger may name an in-place successor a pass late.
+                    moved, why = _session_changed_in_place(harness, sid, expected, pane, census=census,
+                                                           steward=arm.get("steward"), markers=markers)
+                    if moved:
                         terminal_reason = "session-replaced"
-                        successor_sid = successor
-                except Exception:
-                    pass
-                if terminal_reason:
-                    current = {**previous, "schema_version": _WATCH_SCHEMA,
-                               "watch_id": watch_id, "state": "terminal_pending",
-                               "reason": terminal_reason, "server": server,
-                               "native_wait": {"state": "result", "terminal_reason": terminal_reason,
-                                               "successor_session_id": successor_sid,
-                                               "agent": expected, "done_ts": _utc_now()},
-                               "observed_ts": _utc_now()}
-                    _publish_observation(paths, current)
-                    _wake_watch_observer(_read_json(paths.arm) or arm)
-                    changed = True
+                        successor = {"successor_harness": harness, "successor_session_id": moved}
+                    elif why and (previous.get("reason"), previous.get("unconfirmed")) != (
+                            "target-session-changed-unconfirmed", why):
+                        _publish_observation(paths, {
+                            **previous, "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
+                            "reason": "target-session-changed-unconfirmed", "unconfirmed": why, "server": server,
+                            "observed_ts": _utc_now()})
+                        changed = True
+            if terminal_reason:
+                _publish_observation(paths, {
+                    **previous, "schema_version": _WATCH_SCHEMA, "watch_id": watch_id,
+                    "state": "terminal_pending", "reason": terminal_reason, "server": server, "agent": expected,
+                    "native_wait": {"state": "result", "terminal_reason": terminal_reason,
+                                    **successor, "agent": expected, "done_ts": _utc_now()},
+                    "observed_ts": _utc_now()})
+                _wake_watch_observer(_read_json(paths.arm) or arm)
+                changed = True
+                continue
+            if not exact:
                 continue
             state = observed.get("agent_status") or "unknown"
             if state not in {"idle", "done", "blocked", "working", "unknown"}:
@@ -7482,7 +7605,6 @@ def _runner_duties(store, duties=None):
                         retired_identity.get("harness"), retired_identity.get("session_id"))
                        != (predecessor.get("server"), predecessor.get("pane"),
                            predecessor.get("harness"), predecessor.get("session_id"))
-                    or (retire.get("intent") or {}).get("target") != target
                     or context.get("target") != target):
                 continue
         except (OSError, ValueError, KeyError, TypeError):
@@ -7593,7 +7715,9 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
                     store.update(duty["id"], observer_error=cause)
                 except Exception:
                     pass
-    for duty in duties:
+    # Recover an accepted card onto a legacy retire before that duty can send
+    # keys. This uses the handoff replays already selected for this pass.
+    for duty in sorted(duties, key=lambda row: not (row.get("intent") or {}).get("handoff_acceptance")):
         duty_id = duty.get("id", "")
         kind = (duty.get("intent") or {}).get("kind")
         if kind in notice_kinds:
@@ -9127,7 +9251,8 @@ def receiver_idle(recipient, pane, *, peer=True):
         clear._continue(seat.key, req["nonce"], clear._run_continue)
 
 
-def _pane_shell_binding_result(pane, harness, sid=None, *, expected=None, info=None, server=None):
+def _pane_shell_binding_result(pane, harness, sid=None, *, expected=None, info=None, server=None,
+                               allow_unselected=False):
     """Join a native attachment to this pane's exact current foreground owner."""
     import session_shell
     # The outer foreground is the retained PTY owner, not the native TUI on its
@@ -9176,7 +9301,8 @@ def _pane_shell_binding_result(pane, harness, sid=None, *, expected=None, info=N
             if _seat_claims_no_session(binding):
                 # The host has not been told the session its native already proves: the
                 # native's own record names it, as with no seat (peer_address.native_sessions).
-                return None, None
+                # A first-input handoff needs the born process, even while the SID is unsettled.
+                return (binding if allow_unselected else None), None
             return None, "target-identity-changed"
     return binding, None
 
@@ -9411,10 +9537,10 @@ def _own_start_entries(harness, sid):
 def _window_first_input(identity):
     """The admission proof (``peer-first-input-process-v1``) of a window-bound identity, else None.
 
-    ``peer_address`` gives a window whose one seat is OpenCode's home route as
+    ``peer_address`` gives an OpenCode home window as
     ``{harness, session_id: None, pane, seat: [native_pid, native_start][, round]}``. The row sealed
-    for it carries that native's birth and home round: only the same process, in the same round, may
-    take its first input (``session_shell.deliver_pending``) and bind the session it makes (receive)."""
+    for it carries that native's birth and home round. A typed handoff derives the same address
+    from the pane's native foreground. Both use the same first input and exact receive binding."""
     seat, pane = identity.get("seat"), identity.get("pane")
     if identity.get("session_id") is not None or not isinstance(seat, list) or len(seat) != 2:
         return None
@@ -9427,6 +9553,36 @@ def _window_first_input(identity):
     if type(identity.get("round")) is int:
         proof["home_round"] = identity["round"]  # the home round it was sealed in: its only first input
     return proof if peer_message._valid_first_input_process(proof) else None
+
+
+def _handoff_successor_foreground(candidate):
+    """Find the native lifetime even if the host has yet to publish its first SID."""
+    pane, harness, info = candidate["pane"], candidate["harness"], candidate["_pane_info"]
+    if not peer_message.usable_session_id(candidate.get("session_id")):
+        wrapped, observed = _wrapped_foreground(pane, harness, info, allow_unselected=True)
+        if observed:
+            return wrapped
+    return _retire_foreground(pane, harness, strict=False, info=info)
+
+
+def _handoff_window_candidate(row, proof):
+    """Observe the booked window again without resolving a replacement by name."""
+    pane, harness = proof["pane_id"], proof["harness"]
+    successor = row["handoff"].get("successor")
+    booked = successor.get("foreground") if isinstance(successor, dict) else None
+    if not _handoff_lifetime_valid(booked) or (booked["pid"], booked["start"]) != (proof["pid"], proof["start"]):
+        return None, "target-identity-unverified"
+    current, reason = _prompt_current_candidate(pane, expected_harness=harness)
+    if current is None:
+        return None, "target-process-changed" if reason in {"target-not-found", "target-identity-changed"} else reason
+    foreground = _handoff_successor_foreground(current)
+    if foreground is None:
+        return None, "target-identity-unverified"
+    if (foreground["pid"], foreground["start"]) != (proof["pid"], proof["start"]):
+        return None, "target-process-changed"
+    if any(foreground.get(key) != booked.get(key) for key in ("shell_pid", "shell_start")):
+        return None, "target-process-changed"
+    return current, None
 
 
 def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
@@ -9464,7 +9620,8 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             defer=True, refs=args.ref, receipt="native-pending", with_trailer=not args.no_trailer,
             reference_evidence=reference_evidence,
             producer_binding=producer_binding, handoff=handoff,
-            original_target=args.target, server=_HERDR_SESSION or "default",
+            original_target=first_input["pane_id"] if first_input and handoff else args.target,
+            server=_HERDR_SESSION or "default",
             prepared=prepared,
             namespace=_PEER_NAMESPACE, request=request, display_line=display_line,
             private_body=private_body, first_input_process=first_input)
@@ -9485,7 +9642,9 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
         return _prompt_sealed_unread(args, prepared[-1] if prepared else None,
                                      producer_binding, duty_target, ref=ref)
     pinned = peer_message.pending_delivery_recipient(row)
-    if pinned is not None and not peer_message._same_transfer_session(pinned, recipient):
+    if (pinned is not None and not peer_message._same_transfer_session(pinned, recipient)
+            and not (first_input is not None and peer_message.first_input_process_matches(
+                first_input, peer_message.pending_first_input_process(row)))):
         # The same retained request may outlive its original name association. Keep
         # its exact recipient and controller; a current namesake is no send authority.
         if producer_binding is None:
@@ -9507,7 +9666,8 @@ def _cmd_prompt_native(args, body, harness, sid, *, from_identity, from_name,
             result = {"ok": False, "reason": "target-process-changed"}
         elif first_input is not None:
             # A window with no session yet: its host's first input makes one (same native only).
-            result = session_shell.deliver_pending(ref, harness, None)
+            error = _handoff_window_candidate(row, first_input)[1] if handoff is not None else None
+            result = {"reason": error} if error else session_shell.deliver_pending(ref, harness, None)
             if not result.get("ok") and result.get("hold"):
                 try:
                     peer_message.note_pending_hold(ref, str(result["hold"]), result.get("held"))
@@ -9703,9 +9863,21 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
     if resolved_recipient is not None:
         identity = {"harness": resolved_recipient.get("harness"),
                     "session_id": peer_message.usable_session_id(resolved_recipient.get("session_id"))}
-        if (first_input_send and not identity["session_id"]
-                and (first_input := _window_first_input(resolved_recipient))):
-            identity.update(pane=resolved_recipient.get("pane"), seat=resolved_recipient.get("seat"))
+        if not identity["session_id"] and handoff is not None:
+            successor = handoff["successor"]
+            pane, harness = successor["pane"], successor["harness"]
+            foreground = successor.get("foreground")
+            if (expected_recipient == (harness, None) and pane == resolved_recipient.get("pane")
+                    and harness == identity["harness"] and _handoff_lifetime_valid(foreground)):
+                attachment = session_shell.pane_seat(resolved_recipient.get("_pane_info"), harness)
+                first_input = _window_first_input({**identity, "pane": pane,
+                    "seat": [foreground["pid"], foreground["start"]],
+                    "round": (attachment or {}).get("round")})
+            if first_input is None:
+                print("prompted=false reason=target-identity-unverified")
+                return 5
+        elif first_input_send and not identity["session_id"]:
+            first_input = _window_first_input(resolved_recipient)
         reason = None if identity["harness"] in _PROMPT_HARNESSES and (identity["session_id"] or first_input) else (
             "target-session-unresolved")
     else:
@@ -9723,7 +9895,8 @@ def cmd_prompt(args, *, expected_recipient=None, on_prepared=None, producer_bind
     if first_input is not None:
         return _cmd_prompt_native(args, body, t_harness, None, pane=first_input["pane_id"],
             first_input=first_input, from_identity=from_identity, from_name=from_name,
-            on_prepared=on_prepared, handoff=handoff, sender_row=sender_row, request=request,
+            expected_recipient=expected_recipient, on_prepared=on_prepared, handoff=handoff,
+            sender_row=sender_row, request=request,
             display_line=display_line, private_body=private_body)
     if expected_recipient is not None and (t_harness, t_sid) != expected_recipient:
         _prompt_failure_ledger(args.target, "target-identity-changed", [],
@@ -10565,7 +10738,7 @@ def release_steward_target(steward_harness, steward_sid, target_harness, target_
     me, keys, followed, ending = {"harness": steward_harness, "sid": steward_sid}, [], [], []
     root = _watch_root()
     path = peer_message.steward_marker_path(steward_harness, steward_sid)
-    aimed = _aims_at(target_harness, target_sid, screens)  # an ID live on its own row is never another row's (as in Fleet)
+    aimed = _aims_at(target_harness, target_sid, screens, release=True)
     newer = lambda ts: before is not None and str(ts or "") > before  # noqa: E731 -- both `%Y-%m-%dT%H:%M:%SZ`
 
     def booked_open(key):

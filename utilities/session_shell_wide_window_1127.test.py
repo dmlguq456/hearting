@@ -218,7 +218,7 @@ const piece=(from,to)=>src.slice(src.indexOf(from),src.indexOf(to,src.indexOf(fr
 const code=piece('function nativeSelectionFrame()','let checkingNativeSelection=')+piece('function displayModelKey(','let paintedCursor=');
 const uuid='01a1c650-6f32-7880-bb70-815b30d8bd06';
 const run=rows=>{const asked=[];const terminal={rows:rows.length,buffer:{active:{viewportY:0,getLine:y=>({translateToString:()=>rows[y]})}}};
-  new Function('terminal','asked',`let harness='codex',modelReading=false,native={start:'1'},nativeSelected={},modelReadKey='',selection=0,
+  new Function('terminal','asked',`let harness='codex',modelReading=false,native={start:'1'},displayValues={},modelReadKey='',selection=0,
     screenRevision=0,epoch=0,relay=false;function source(op,x){asked.push(JSON.stringify(x).length);return {then:()=>({finally:()=>{}})};}
     ${code};observeSelectedModel(Array.from({length:terminal.rows},(_,i)=>terminal.buffer.active.getLine(i).translateToString(true)));`)(terminal,asked);
   return asked;};

@@ -35,6 +35,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from tools import fixture_processes
@@ -677,6 +678,89 @@ class ContextHookIndexTest(IndexTestCase):
             self.dispatch_root, "codex", "index-sender", sent=True).complete)
         rows = list(peer_message._pending_rows(recipient=self.sender, sender=self.sender))
         self.assertEqual(sorted(row["ref"] for row in rows), sorted([first, second]))
+
+
+class BusyClaudeHookTest(IndexTestCase):
+    target = {"harness": "claude", "session_id": "busy-claude-target"}
+
+    def test_busy_hook_uses_oldest_indexed_peers_during_unrelated_writes(self):
+        refs = sorted((self.pending(f"indexed peer {i}", recipient=self.target)[1] for i in range(3)),
+                      reverse=True)
+        now = time.time()
+        for i, ref in enumerate(refs):
+            peer_message._save_pending(dict(peer_message._read_pending(ref), created=now - 120 + i))
+        self.received_history(2300)
+        self.assertTrue(peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=30)["complete"])
+        raw_read = peer_message._raw_pending_row
+        read = peer_message._read_pending
+        elapsed = 0.0
+
+        def slow_history(path):
+            nonlocal elapsed
+            elapsed += 0.20
+            return raw_read(path)
+
+        def read_candidate(*args, **kwargs):
+            nonlocal elapsed
+            elapsed += 0.02
+            return read(*args, **kwargs)
+
+        clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: elapsed})
+        timings = []
+        for i, ref in enumerate(refs):
+            self.received_history(20, start=3000 + 20 * i)
+            self.pending(f"unrelated pending {i}", sender=self.other,
+                         recipient={"harness": "codex", "session_id": f"unrelated-{i}"})
+            # This receiver's next write must preserve its known refs too.
+            newer = self.pending(f"new arrival {i}", recipient=self.target)[1]
+            start = time.perf_counter()
+            elapsed = 0.0
+            with mock.patch.object(peer_message, "_raw_pending_row", side_effect=slow_history) as scan, \
+                    mock.patch.object(peer_message, "_read_pending", side_effect=read_candidate), \
+                    mock.patch.object(peer_message, "time", clock):
+                shown = peer_message.emit_peer_context(
+                    self.target, "PostToolUse", native_delivery=True, stream=io.StringIO(), deadline=0.9)
+            timings.append(round(time.perf_counter() - start, 3))
+            self.assertEqual([row["ref"] for row in shown or ()], [ref])
+            self.assertEqual(read(ref)["state"], "received")
+            self.assertEqual(read(newer)["state"], "pending")
+            self.assertEqual(scan.call_count, 0)
+            self.assertLess(elapsed, 0.9)
+        print(f"busy Claude hook: 2300+ retained rows, 3 receipts, seconds per hook {timings}")
+
+    def test_discovery_leaves_time_to_claim_and_flush_its_candidate(self):
+        _, ref = self.pending("known just as discovery ends", recipient=self.target)
+        row = peer_message._read_pending(ref)
+        elapsed = 0.0
+
+        def scan(*, deadline, **_):
+            nonlocal elapsed
+            yield row
+            elapsed = deadline
+
+        clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: elapsed})
+        out = io.StringIO()
+        with mock.patch.object(peer_message, "_pending_rows", scan), mock.patch.object(peer_message, "time", clock):
+            shown = peer_message.emit_peer_context(self.target, "PostToolUse", native_delivery=True,
+                                                   stream=out, deadline=2.5)
+        self.assertEqual([entry["ref"] for entry in shown or ()], [ref])
+        self.assertIn("known just as discovery ends", out.getvalue())
+        self.assertEqual(peer_message._read_pending(ref)["state"], "received")
+
+    def test_hook_finds_rebound_rows_and_falls_back_if_index_update_was_interrupted(self):
+        _, first = self.pending("already indexed", recipient=self.target)
+        self.assertTrue(peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=5)["complete"])
+        _, rebound = peer_message.prepare_peer_message(
+            "addressed by name", self.sender, {"name": "busy-claude"}, defer=True)
+        self.assertIsNotNone(peer_message.bind_unresolved_pending_recipient(rebound, self.target))
+
+        shown = peer_message.emit_peer_context(self.target, "PostToolUse", native_delivery=True, stream=io.StringIO())
+        self.assertEqual([entry["ref"] for entry in shown], [first, rebound])
+        with mock.patch.object(peer_message, "_update_recipient_index"):
+            _, unindexed = self.pending("saved before the index could update", recipient=self.target)
+        shown = peer_message.emit_peer_context(self.target, "PostToolUse", native_delivery=True, stream=io.StringIO())
+        self.assertEqual([entry["ref"] for entry in shown], [unindexed])
+        self.assertEqual(peer_message._read_pending(unindexed)["state"], "received")
 
 
 class BoundedScanTest(IndexTestCase):

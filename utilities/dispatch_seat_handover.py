@@ -247,7 +247,7 @@ def _replace_pass_graph(read_context, signature, graph):
         read_context.lineage_graph(signature, lambda: graph)
 
 
-def _build_lineage_graph(read_context=None, *, reuse_compact=False) -> LineageGraph:
+def _build_lineage_graph(read_context=None, *, reuse_compact=False, observed=None) -> LineageGraph:
     directory = _st().state_root() / "sessions"
     try:
         if getattr(read_context, "compact_lineage", False):
@@ -260,7 +260,7 @@ def _build_lineage_graph(read_context=None, *, reuse_compact=False) -> LineageGr
         # Snapshots are not a second lineage reader; their unreadable schema
         # still prevents a current authority judgment.
         _all_snapshots()
-        signature, contents = _readable_lineage_signature(directory)
+        signature, contents = observed if observed is not None else _readable_lineage_signature(directory)
         metadata = (signature[0], tuple(item[:-1] for item in signature[1]), signature[2])
         cached = _LINEAGE_GRAPH_CACHE.get("full")
 
@@ -713,9 +713,13 @@ def _binding_conflicts(graph):
     return frozenset(conflicts)
 
 
-def _seat_end(graph, harness, session):
+def _seat_end(graph, harness, session, *, cross_harness_only=False):
     vertices = {vertex for pair in graph.seat_edges for vertex in pair}
     start = (harness, session)
+    if cross_harness_only and start not in vertices:
+        # A target's transfer needs a qualified source. An unqualified
+        # legacy origin cannot move supervision between harnesses.
+        return session, harness, "self"
     if not harness:
         candidates = {vertex for vertex in vertices if vertex[1] == session}
         if len(candidates) > 1:
@@ -726,9 +730,13 @@ def _seat_end(graph, harness, session):
     if start in graph.seat_unresolved:
         raise ValueError("notice-lineage-unresolved")
     outgoing = dict(graph.seat_edges)
-    current = start
+    current, crossed = start, False
     while current in outgoing:
-        current = outgoing[current]
+        following = outgoing[current]
+        crossed |= following[0] != current[0]
+        current = following
+    if cross_harness_only and not crossed:
+        return session, harness, "self"
     return (current[1], current[0] or harness,
             "successor" if current != start else "self")
 
@@ -736,6 +744,16 @@ def _seat_end(graph, harness, session):
 def lineage_graph(*, read_context=None) -> LineageGraph:
     """Observe current readable lineage and seed this read-only pass's graph."""
     return _build_lineage_graph(read_context)
+
+
+def cross_harness_lineage_graph() -> LineageGraph | None:
+    """Avoid building a full graph for a projection when no retire row is possible."""
+    observed = _readable_lineage_signature(_st().state_root() / "sessions")
+    # The writer stores the "retire" source literally. Treat escaped historical
+    # JSON as a candidate too and leave validation entirely to the graph.
+    if not any(b'"retire"' in raw or b'\\u' in raw for raw in observed[1].values()):
+        return None
+    return _build_lineage_graph(observed=observed)
 
 
 def chain_end(harness: str, sid: str, *, read_context=None) -> tuple[str, str]:
@@ -2109,8 +2127,14 @@ def resolve_recipient(question, *, metadata=None, jobs=None, session="", harness
             return resolve_recipient("job-holder", metadata=row.metadata, jobs=jobs,
                 session=registered, harness=original_harness, read_context=read_context)
         graph = _pass_lineage_graph(read_context)
-        if question in {"seat-successor", "provenance"}:
-            current, current_harness, disposition = _seat_end(graph, original_harness, registered)
+        if question in {"seat-successor", "provenance", "cross-harness-successor", "watch-target"}:
+            current, current_harness, disposition = _seat_end(
+                graph, original_harness, registered,
+                cross_harness_only=question in {"cross-harness-successor", "watch-target"})
+            if question == "watch-target" and disposition == "self":
+                # Ordinary watch replacement is still a native conversation
+                # successor. A confirmed cross-harness handover moves the work.
+                current, disposition = _chain_end(graph, original_harness, registered)
         elif question == "job-holder":
             if not registered or jobs is None or not eligible_row(metadata):
                 current, current_harness, disposition = registered, original_harness, "self"

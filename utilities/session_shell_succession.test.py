@@ -37,6 +37,7 @@ NATIVE = r"""
 import json,os,select,subprocess,socket,sys,time,tty
 from pathlib import Path
 harness=os.environ['SUCC_HARNESS'];sid=sys.argv[1]
+codex_model=os.environ.get('SUCC_CODEX_MODEL','')
 Path(os.environ['SUCC_PID']).write_text(json.dumps({'pid':os.getpid()}))
 def event(kind):
     raw=open('/proc/self/stat').read(); start=raw.rsplit(') ',1)[1].split()[19]
@@ -53,6 +54,9 @@ def event(kind):
             return
         except OSError:time.sleep(.05)
 def composer():
+    if codex_model:
+        row=os.get_terminal_size(0).lines-3
+        return f'\x1b[{row};1H› \x1b[2mAsk Codex to do anything\x1b[22m\r\n\r\n  {sid} · Context 19% used · {codex_model}\r\n  ? for shortcuts'
     if harness=='codex':return '\x1b[2m›\x1b[0m \r\n\r\n'
     if harness=='opencode':return '┃\r\n┃  \r\n┃\r\n'
     return '❯ \r\n'+'─'*18+'\r\n'
@@ -88,6 +92,10 @@ while True:
     while '\r' in pending:
         line,pending=pending.split('\r',1)
         line=line.replace('\x1b[200~','').replace('\x1b[201~','')
+        if codex_model and line=='/model':
+            codex_model='gpt-b high'
+            print('\x1b[2J\x1b[HDONE_/model\r\n'+composer(),end='',flush=True)
+            continue
         if line=='bind' and not bound:
             bound=True;event('select')    # the prompt typed on the home route opened a session
         if bound:event('submit' if harness=='opencode' else 'prompt')
@@ -470,8 +478,8 @@ class SessionShellSuccessionTest(unittest.TestCase):
         for window in self.windows:
             window.close()
 
-    def window(self, harness='claude', **kwargs):  # noqa: D102
-        window = Window(self, harness, sid='succession-'+harness+'-'+str(len(self.windows)), **kwargs)
+    def window(self, harness='claude', *, sid=None, **kwargs):  # noqa: D102
+        window = Window(self, harness, sid=sid or 'succession-'+harness+'-'+str(len(self.windows)), **kwargs)
         self.windows.append(window)
         return window
 
@@ -558,6 +566,63 @@ class SessionShellSuccessionTest(unittest.TestCase):
                 self.assertNotIn(b'\x1b[?1049h', bytes(window.raw[before_raw:]))
                 self.assert_keeps_native(window, native)
                 self.assertEqual(len(window.spawns()), 1)
+
+    def test_codex_choice_time_survives_successive_hosts_and_an_untimed_rollout(self):
+        from datetime import datetime, timezone
+        sid = '00000000-0000-4000-8000-000000000052'
+        home = self.root/'codex-model-home'
+        rollout = home/'sessions'/f'rollout-fixture-{sid}.jsonl'
+        rollout.parent.mkdir(parents=True)
+        turn = {'type': 'turn_context', 'timestamp': datetime.now(timezone.utc).isoformat(),
+                'payload': {'model': 'gpt-a', 'effort': 'low'}}
+        rollout.write_text(json.dumps(turn)+'\n')
+        window = self.window('codex', sid=sid, extra={'SUCC_CODEX_MODEL': 'gpt-a low', 'CODEX_HOME': str(home)})
+
+        def expect_model(binding, model, effort):
+            feed = Path(binding['socket']).with_name('native-display.json')
+            end = time.monotonic()+8
+            sample = {}
+            while time.monotonic() < end:
+                window.pump(.05)
+                try:
+                    sample = json.loads(feed.read_bytes())
+                except (OSError, ValueError):
+                    continue
+                values = sample['values']
+                if (sample['host_pid'], values.get('model'), values.get('effort')) == (binding['host_pid'], model, effort):
+                    return
+            self.fail(f'expected host {binding["host_pid"]} to publish {model} {effort}, got {sample}')
+
+        first = window.wait_binding()
+        self.settle(window)
+        expect_model(first, 'gpt-a', 'low')
+        window.type('/model\r'); window.until('DONE_/model')
+        expect_model(first, 'gpt-b', 'high')
+        window.wait_empty()
+        window.point('rel-b'); second = self.switched(window, first['host_pid'])
+        expect_model(second, 'gpt-b', 'high')
+        turn.pop('timestamp')
+        with rollout.open('a') as stream:
+            stream.write(json.dumps(turn)+'\n')
+            stream.write(json.dumps({'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
+                'last_token_usage': {'total_tokens': 82000}, 'model_context_window': 112000}}})+'\n')
+        window.until('70%')
+        expect_model(second, 'gpt-b', 'high')
+        window.wait_empty(); window.pump(.5)
+        window.point('rel-c'); third = self.switched(window, second['host_pid'])
+        expect_model(third, 'gpt-b', 'high')
+        one, two = (json.loads(seed.read_bytes()) for seed in window.seeds())
+        self.assertEqual(third['native_pid'], first['native_pid'])
+        self.assertGreater(one['codexChoiceAt'], 0)
+        self.assertEqual(two['codexChoiceAt'], one['codexChoiceAt'])
+        self.assertEqual((two['displayValues']['model'], two['displayValues']['effort']), ('gpt-b', 'high'))
+        window.wait_empty()
+        turn['timestamp'] = datetime.now(timezone.utc).isoformat()
+        turn['payload'] = {'model': 'gpt-c', 'effort': 'xhigh'}
+        with rollout.open('a') as stream:
+            stream.write(json.dumps(turn)+'\n')
+        self.settle(window, 'next')
+        expect_model(third, 'gpt-c', 'xhigh')
 
     def test_a_wide_window_full_of_text_moves_to_the_new_release(self):
         # 11-27: a wide window's whole screen did not fit one readiness request, so its composer never

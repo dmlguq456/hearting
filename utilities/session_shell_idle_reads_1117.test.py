@@ -345,13 +345,17 @@ class CompactPredecessors(Isolated):
                                  lineage_graph=context.lineage_graph,
                                  invalidate_lineage_graph=context.invalidate_lineage_graph)
         found = peer_request._predecessors("claude", "claude-c", read_context=legacy)
-        self.assertEqual(sorted(found), ["claude-a", "claude-b"])
+        self.assertEqual(sorted(found), [("claude", "claude-a"), ("claude", "claude-b")])
 
     def test_predecessors_use_published_rows_and_match_the_full_read(self):
         self.lineage_fixture()
+        self.append("seat-chain", {"ts": 10, "event": "handover", "source": "retire",
+                                   "from": {"harness": "opencode", "sid": "ses_earlier"},
+                                   "harness": "claude", "sid": "claude-a", "bindings": []})
         handover.lineage_graph()  # warm: the comparison below is of results, not of cost
         full = {sid: self.predecessors("claude", sid) for sid in ("claude-a", "claude-b", "claude-c")}
-        self.assertEqual(full["claude-c"], ["claude-a", "claude-b"])
+        self.assertEqual(full["claude-c"], [("claude", "claude-a"), ("claude", "claude-b"),
+                                            ("opencode", "ses_earlier")])
         # Only the chain's end answers for the earlier sessions (verified forward).
         self.assertEqual(full["claude-b"], [])
         self.assertEqual(full["claude-a"], [])
@@ -369,12 +373,13 @@ class CompactPredecessors(Isolated):
 
     def test_without_published_rows_the_full_read_gives_the_same_list(self):
         self.lineage_fixture()
-        self.assertEqual(self.predecessors("claude", "claude-c"), ["claude-a", "claude-b"])
+        expected = [("claude", "claude-a"), ("claude", "claude-b")]
+        self.assertEqual(self.predecessors("claude", "claude-c"), expected)
         context = PeerReadContext()
         with context.pinned_lineage(), mock.patch.object(handover, "_readable_lineage_signature",
                 wraps=handover._readable_lineage_signature) as full_read:
             predecessors = peer_request._predecessors("claude", "claude-c", read_context=context)
-        self.assertEqual(sorted(predecessors), ["claude-a", "claude-b"])
+        self.assertEqual(sorted(predecessors), expected)
         full_read.assert_called_once_with(self.sessions)
 
     def test_a_ledger_changed_after_publishing_is_read_fresh(self):
@@ -382,13 +387,14 @@ class CompactPredecessors(Isolated):
         handover.publish_lineage_rows(self.dispatch_root)
         self.append("seat-chain", {"ts": 13, "harness": "claude", "sid": "claude-d", "event": "succession",
                                    "source": "tidy-clear", "from": "claude-c"})
-        self.assertEqual(self.predecessors("claude", "claude-d"), ["claude-a", "claude-b", "claude-c"])
+        expected = [("claude", "claude-a"), ("claude", "claude-b"), ("claude", "claude-c")]
+        self.assertEqual(self.predecessors("claude", "claude-d"), expected)
         self.assertEqual(self.predecessors("claude", "claude-c"), [])
         context = PeerReadContext()
         with context.pinned_lineage(), mock.patch.object(handover, "_observed_ledger_bytes",
                 wraps=handover._observed_ledger_bytes) as ledger_read:
             predecessors = peer_request._predecessors("claude", "claude-d", read_context=context)
-        self.assertEqual(sorted(predecessors), ["claude-a", "claude-b", "claude-c"])
+        self.assertEqual(sorted(predecessors), expected)
         ledger_read.assert_called_once()
         self.assertEqual(ledger_read.call_args.args[0], self.sessions / "seat-chain.jsonl")
 

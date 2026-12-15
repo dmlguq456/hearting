@@ -47,6 +47,8 @@ FRAME_CAPACITY = 'frame-capacity'
 # closed before spawning, or an owner that ended BLOCKED and has since been answered. Each pause
 # opens its own family (`after_capacity` keeps the digests of existing capacity families unchanged).
 CORRECTED = 'corrected'
+# The parent supplied a pending request for an interrupted recorded unit turn.
+UNIT_CORRECTED = 'unit-corrected'
 # An owner that ended BLOCKED (or with a handoff-format error) while no person has answered and no
 # declared gate holds it: the runtime carries its original result and report to a replacement owner
 # as observations, never as an answer. It is a pause of its own family, taken once per owner.
@@ -54,7 +56,7 @@ OBSERVED = 'observed'
 # A frame leg the person stopped alone: relaunched only by the person's next explicit `start`
 # of its route, never by a carrier or tick, in a family of its own like the other pauses.
 STOPPED = 'stopped'
-PAUSE_KINDS = frozenset({'capacity', 'unlaunched', CORRECTED, OBSERVED, STOPPED})
+PAUSE_KINDS = frozenset({'capacity', 'unlaunched', CORRECTED, UNIT_CORRECTED, OBSERVED, STOPPED})
 FRAME_TRANSITION = {'from': 'top', 'to': 'deep', 'reason': 'capacity', 'ordinal': 1, 'origin': 'frame-rule'}
 CONTINUATION_WAIT_NOTE = (
     'This route has already used its one automatic continuation. If you raise a human gate later, '
@@ -685,6 +687,15 @@ def death_proof(fields, meta, *, jobs=None, lines=None):
             result['source_result'] = 'EXITED'
         elif route_authority.owner_result_format_only_end(fields[1], meta):
             result['source_result'] = 'CONTRACT'
+    elif kind == UNIT_CORRECTED:
+        marker = _read(DC._route_module().completion_dir(meta['route_id'], jobs=Path(jobs)) / 'unit.json')
+        if (marker and marker.get('route_hash') == meta['route_hash']
+                and marker.get('attempt_id') == meta['attempt_id']):
+            raise DC.DispatchContractError('replacement-result-settlement-required')
+        request = pending_unit_correction(jobs, meta, lines=lines)
+        if request is None:
+            raise DC.DispatchContractError('replacement-task-mismatch')
+        result['unit_correction'] = {key: request[key] for key in ('id', 'digest')}
     elif kind == OBSERVED:
         # Observations only: the original result and where its report or log is. No person answered,
         # so nothing is written to the owner input store and no correction is carried.
@@ -814,6 +825,37 @@ def _route(jobs, aid, meta):
     if path.with_suffix('.outcome.json').exists():
         raise DC.DispatchContractError('replacement-route-closed')
     return path, route
+
+
+def reopen_unit_recovery(jobs, route, path, aid, closed):
+    """Set aside the exact unproven closure of a corrected open turn."""
+    from unit_continue import reopen
+    if (closed.get('terminal_gate_proven') is not False or closed.get('autoclose') is not None
+            or closed.get('inline_finish_id') or closed.get('finish_pending') or closed.get('terminal_commit_id')
+            or closed.get('disposition') in {'abandoned', 'operator-decision', 'cancelled'}
+            or closed.get('terminal_owner_attempt_id') not in {None, aid}):
+        return None
+    with _locked(jobs) as lines:
+        rows = _rows(lines)
+        fields, source = rows[aid]
+        if (source.get('route_hash') != route['route_hash'] or source.get('route_id') != route['route_id']
+                or Path(source.get('route_file') or '').resolve() != path
+                or death_kind(fields, source, jobs=jobs, lines=lines) != UNIT_CORRECTED):
+            return None
+        _authorized(jobs, rows, source)
+        proof = death_proof(fields, source, jobs=jobs, lines=lines)
+        _source_fences(jobs, source, route['route_id'], aid)
+        _reuse_snapshot(jobs, route, lines, proof=proof)
+        return reopen(path, expected=closed)
+
+
+def restore_unit_recovery(jobs, path, aid, set_aside):
+    from unit_continue import restore_closure
+    with _locked(jobs) as lines:
+        rows = _rows(lines)
+        binding = source_binding(jobs, rows[aid][1])
+        if not binding or binding[1] not in rows:
+            restore_closure(path, set_aside)
 
 
 def _instant(value):
@@ -1244,6 +1286,59 @@ def _check_record(record, family, source=None):
     if source and source.get('replacement_claim_digest') not in {None, _digest(record)}:
         raise DC.DispatchContractError('replacement-claim-drift')
     return record
+
+
+def unit_correction_claim(jobs, target):
+    """The correction pinned to this exact replacement row, if any."""
+    family = target.get('replacement_family_id')
+    prior = target.get('replacement_original_attempt_id')
+    if not family or not prior:
+        return None
+    record = _check_record(_read(_record_path(jobs, family)), family, target)
+    if record['proof'].get('death_kind') != UNIT_CORRECTED:
+        return None
+    if (record['original_attempt_id'] != prior or target.get('automatic_retry_of') != prior
+            or target.get('continues_attempt_id') != prior
+            or target.get('attempt_id') != record['replacement_attempt_id']
+            or target.get('replacement_claim_digest') != _digest(record)
+            or any(target.get(key) != record[key] for key in ('route_id', 'route_hash'))):
+        raise DC.DispatchContractError('replacement-lineage-unproven', target.get('attempt_id', ''))
+    return record
+
+
+def unit_correction_attempts(jobs, turns):
+    """Which kept requests reached the launch fence in a same-turn successor."""
+    consumed = {}
+    for aid, _, meta in turns:
+        if meta.get('launch_started') == '1' and (claim := unit_correction_claim(jobs, meta)):
+            ref = claim['proof']['unit_correction']
+            consumed[ref['id'], ref['digest']] = aid
+    return consumed
+
+
+def pending_unit_correction(jobs, source, *, lines=None):
+    from unit_continue import entries, pending_requests, route_rows
+    route_id, node = source['route_id'], source['route_node']
+    requests = entries(jobs, route_id)
+    if not requests:
+        return None
+    turns = (route_rows(jobs, route_id) if lines is None else
+             {aid: (fields[1], meta) for aid, (fields, meta) in _rows(lines).items()
+              if meta.get('route_id') == route_id})
+    return next(iter(pending_requests(jobs, route_id, node, turns, requests=requests)), None)
+
+
+def _unit_turn_options(jobs, record, source, replay):
+    from unit_continue import entries, interrupted_turn_options, _digest as text_digest
+    correction = None
+    ref = record['proof'].get('unit_correction')
+    if record['proof'].get('death_kind') == UNIT_CORRECTED:
+        correction = next((item['text'] for item in entries(jobs, record['route_id'])
+                           if ref == {'id': item['id'], 'digest': item['digest']}
+                           and text_digest(item['text']) == item['digest']), None)
+        if correction is None:
+            raise DC.DispatchContractError('replacement-task-mismatch')
+    return interrupted_turn_options(source, replay['argv'], correction=correction)
 
 
 def legacy_budget_exhausted(jobs, lines, source, *, route=None):
@@ -2329,9 +2424,13 @@ def _reuse_snapshot(jobs, route, lines, *, proof=None, pinned=None):
                           **({'restored_from': restored_from} if restored_from else {})})
     pending = [str(node.get('id')) for node in route.get('nodes', [])
                if str(node.get('id')) not in {row['node'] for row in completed}]
-    if (not cycle or (unit or continued) and cycle.get('state') != 'open'
+    if (not cycle or (unit or continued) and (cycle.get('state') != 'open' or cycle.get('deleted_at'))
             or not cycle_route_admission(root, cycle, route).allow):
         raise DC.DispatchContractError('replacement-producer-not-open')
+    if (proof or {}).get('death_kind') == UNIT_CORRECTED:
+        from unit_continue import request_bound
+        if request_bound(route, cycle):
+            raise DC.DispatchContractError('unit-continue-request-bound-route')
     # A previous, finished turn left its workflow ledger complete. A new request
     # already opened its own cycle, so recovery addresses that cycle only.
     return {'completed': completed, 'cycle_id': cycle['cycle_id'],
@@ -2520,7 +2619,10 @@ def validate_claim_source(jobs, lines, record, *, owned_launch=None):
     route_authority.require_continuation(route_authority.decide_continuation(action='replacement-budget',
         status=fields[1], metadata=source, facts={'death_kind': record['proof']['death_kind'],
             'budget_exhausted': _budget_exhausted(jobs, source, lines=lines, capacity=_is_capacity_record(record))}))
-    death_proof(fields, source, jobs=jobs, lines=lines)
+    current_proof = death_proof(fields, source, jobs=jobs, lines=lines)
+    if record['proof']['death_kind'] == UNIT_CORRECTED and (
+            current_proof.get('unit_correction') != record['proof'].get('unit_correction')):
+        raise DC.DispatchContractError('replacement-task-mismatch')
     _source_fences(jobs, source, record['route_id'], prior)
     if source.get('worker_type') == 'owner':
         _children_quiescent(rows, prior)
@@ -2709,8 +2811,7 @@ def _validate_launch(jobs, lines, metadata, *, owned_launch=None):
     expected_task = route_authority.recovery_task(record, source, replay)
     _, current_route = _route(jobs, prior, source)
     if current_route.get('capability') == 'unit':
-        from unit_continue import capacity_turn_options
-        expected = capacity_turn_options(source, replay['argv'])
+        expected = _unit_turn_options(jobs, record, source, replay)
         if any(_argv_value(candidate['argv'], flag) != value for flag, value in expected.items()):
             raise DC.DispatchContractError('replacement-task-mismatch')
     route_authority.require_recovery_work(
@@ -2780,7 +2881,8 @@ def _canonical_argv(argv):
         if not arg.startswith('--'):
             raise DC.DispatchContractError('replacement-argv-invalid')
         if '=' in arg:
-            key,value=arg.split('=',1); group=[key,value]
+            key,value=arg.split('=',1)
+            group = [arg] if key == '--continuation-text' and value.startswith('--') else [key, value]
         else:
             group=[arg]
             if i+1<len(argv) and not argv[i+1].startswith('--'):
@@ -2854,10 +2956,11 @@ def _command(jobs, record, source, replay):
         raise DC.DispatchContractError('replacement-task-conflict')
     unit = source.get('capability') == 'unit'
     kind = (record.get('proof') or {}).get('death_kind')
-    if (source.get('worker_type') == 'frame' or unit) and kind == 'capacity' or unit and kind == 'runtime':
+    if (source.get('worker_type') == 'frame' and kind == 'capacity'
+            or unit and kind in {'capacity', 'runtime', UNIT_CORRECTED}):
         # Use the route's ordinary selector and the node's sealed profile, scope and role.
         # A unit also uses the normal continuation session decision and the unfinished cycle;
-        # after a provider refusal (its only `runtime` end) the selector leaves the refused pair out.
+        # After a provider refusal the selector leaves the refused pair out.
         command = [sys.executable, str(root/'utilities/dispatch-owner.py'), '--start',
                    '--route-evidence', record['route_file'], '--route-node', source['route_node'],
                    '--jobs', str(Path(jobs).resolve()), '--worktree', replay['worktree'],
@@ -2876,9 +2979,8 @@ def _command(jobs, record, source, replay):
                 if value:
                     command += [flag, value]
         if unit:
-            from unit_continue import capacity_turn_options
-            for flag, value in capacity_turn_options(source, replay['argv']).items():
-                command += [flag, value]
+            for flag, value in _unit_turn_options(jobs, record, source, replay).items():
+                command += [f'{flag}={value}'] if value.startswith('-') else [flag, value]
         return command
     options = {'--start': None, '--attempt-id': record['replacement_attempt_id'],
                '--automatic-retry-of': record['original_attempt_id'], '--prompt-file': prompt,
@@ -3441,6 +3543,27 @@ def advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capac
     return result
 
 
+def _claim_for_binding(jobs, source, binding):
+    family, replacement, digest = binding
+    record = _check_record(_read(_record_path(jobs, family)), family,
+                           {'replacement_claim_digest': digest or None})
+    if (record['original_attempt_id'] != source['attempt_id']
+            or record['replacement_attempt_id'] != replacement):
+        raise DC.DispatchContractError('replacement-lineage-unproven', source['attempt_id'])
+    return record
+
+
+def _require_replacement_target(jobs, source, target, record):
+    prior = source['attempt_id']
+    if (target.get('replacement_claim_digest') != _digest(record)
+            or target.get('replacement_family_id') != record['family_id']
+            or target.get('automatic_retry_of') != prior
+            or target.get('replacement_original_attempt_id') != prior
+            or not route_authority.replacement_parent_matches(source, target, jobs, lineage=True)
+            or any(target.get(key) != source.get(key) for key in ('worker_type', 'dispatch_depth'))):
+        raise DC.DispatchContractError('replacement-lineage-unproven', target['attempt_id'])
+
+
 def _replacement_projection(jobs, attempts):
     """One checked walk supplies both current projection and launched history."""
     rows = _rows(registry_text(jobs))
@@ -3463,23 +3586,12 @@ def _replacement_projection(jobs, attempts):
             if not binding or not binding[0] or not binding[1]:
                 break
             family, replacement, claim_digest = binding
-            record = _check_record(_read(_record_path(jobs, family)), family,
-                                   {'replacement_claim_digest': claim_digest or None})
-            if (not record or record.get('original_attempt_id') != current
-                    or record.get('replacement_attempt_id') != replacement
-                    or record.get('family_id') != family):
-                raise DC.DispatchContractError('replacement-lineage-unproven', current)
+            record = _claim_for_binding(jobs, source, binding)
             _no_competing_successor(rows, current, replacement)
             if replacement not in rows:
                 break  # A durable claim alone is not a launch receipt.
             _, target = rows[replacement]
-            if (target.get('replacement_claim_digest') != _digest(record)
-                    or target.get('replacement_family_id') != family
-                    or target.get('automatic_retry_of') != current
-                    or target.get('replacement_original_attempt_id') != current
-                    or not route_authority.replacement_parent_matches(source, target, jobs, lineage=True)
-                    or any(target.get(k) != source.get(k) for k in ('worker_type', 'dispatch_depth'))):
-                raise DC.DispatchContractError('replacement-lineage-unproven', replacement)
+            _require_replacement_target(jobs, source, target, record)
             if replacement in seen:
                 raise DC.DispatchContractError('replacement-lineage-cycle', replacement)
             if root_edge is None:
@@ -3528,6 +3640,34 @@ def verified_replacement_history(jobs, source_attempt_id):
     """
     _effective, _mapping, history = _replacement_projection(jobs, {source_attempt_id})
     return frozenset(history.get(source_attempt_id, ()))
+
+
+def verified_unit_turn_claims(jobs, attempt_id):
+    """The unit turn's original row and launched claims up to this attempt, oldest first."""
+    from unit_continue import turn_of
+    rows = registry_rows(jobs)
+    target = rows[attempt_id][1]
+    claims, seen = [], {attempt_id}
+    while (prior := target.get('replacement_original_attempt_id')):
+        aid = target['attempt_id']
+        if prior in seen:
+            raise DC.DispatchContractError('replacement-lineage-cycle', aid)
+        source = rows[prior][1]
+        scope = ('capability', 'route_id', 'route_hash', 'route_node')
+        binding = source_binding(jobs, source)
+        if (not binding or binding[1] != aid or target.get('continues_attempt_id') != prior
+                or any(source.get(key) != target.get(key) for key in scope)
+                or turn_of(source) != turn_of(target) or target.get('launch_started') != '1'):
+            raise DC.DispatchContractError('replacement-lineage-unproven', aid)
+        record = _claim_for_binding(jobs, source, binding)
+        _require_replacement_target(jobs, source, target, record)
+        if (any(record[key] != target.get(key) for key in ('route_id', 'route_hash'))
+                or record['logical_node'].get('node') != target.get('route_node')):
+            raise DC.DispatchContractError('replacement-lineage-unproven', aid)
+        claims.append(record)
+        seen.add(prior)
+        target = source
+    return target, list(reversed(claims))
 
 
 def advance_batch(jobs, attempts, *, authority_check=None, run=subprocess.run, resume_capacity=False):
@@ -3689,8 +3829,11 @@ def recovery_instructions(args):
     pending = ', '.join(str(node) for node in current_reuse.get('pending', [])) or '(none)'
     source_fields, source = _rows(lines)[prior]
     kind = death_kind(source_fields, source, jobs=jobs, lines=lines)
-    if (record.get('proof') or {}).get('death_kind') == OBSERVED:
-        kind = OBSERVED   # the claim names how this owner was created; the source may have moved on since
+    # A reply can arrive after an observed claim was saved and before this prompt is rendered.
+    observed_claim = (record.get('proof') or {}).get('death_kind') == OBSERVED
+    late_correction = observed_claim and kind == CORRECTED
+    if observed_claim and not late_correction:
+        kind = OBSERVED
     fix = kind == CORRECTED and (record.get('proof') or {}).get('source_result') == 'FAIL'
     if fix:
         opening = (f'The previous owner {prior} ended FAIL and a person approved a fix for it; this continues '
@@ -3826,7 +3969,7 @@ def recovery_instructions(args):
         proof = carried_proof if claim is carried and pinned_continuation else (claim or {}).get('proof') or {}
         if proof.get('parked_gate'):
             text += _gate_context(jobs, claim)
-        if proof.get('death_kind') == CORRECTED:
+        if proof.get('death_kind') == CORRECTED or (claim is record and late_correction):
             if claim is carried:
                 ended = ('ended with a handoff-format error and received an answer'
                          if proof.get('source_result') == 'CONTRACT' else

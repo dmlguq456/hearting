@@ -434,9 +434,14 @@ function selected(file){return new Promise((resolve,reject)=>{
    const assert=require('node:assert/strict');
    const pin=JSON.parse(fs.readFileSync(file,'utf8'));
    const status=async()=>(await rpc(pin.socket,{...pin,op:'status'}));
-   const sendKeys=async(epoch,ref)=>(await rpc(pin.socket,{...pin,op:'retire-keys',ref,epoch,keys:[{op:'send-keys',value:'ctrl+d'}]}));
+   const sendKeys=async(epoch,ref,deadline_ms)=>(await rpc(pin.socket,{...pin,op:'retire-keys',ref,epoch,deadline_ms,keys:[{op:'send-keys',value:'ctrl+d'}]}));
    const first=await status();
    assert.equal(first.empty,true);
+   assert.equal(first.retire_deadline,true);
+   const expired=await sendKeys(first.epoch,'retire-test-expired',Number(process.hrtime.bigint()/1000000n)-1);
+   assert.equal(expired.refused,'retire-deadline');
+   assert.equal(expired.not_started,true);
+   assert.equal((await status()).epoch,first.epoch);
    assert.equal((await sendKeys(first.epoch,'retire-test-1')).ok,true);
    assert.equal((await sendKeys(first.epoch,'retire-test-1')).duplicate,true);
    child.write('\r');
@@ -570,7 +575,9 @@ function selected(file){return new Promise((resolve,reject)=>{
    await rpc(cfg.inlet,{batch:Buffer.from('unpainted draft').toString('base64')});
  }else if(cfg.scenario==='missing-callback'||cfg.scenario==='missing-callback-enter'){
    const cp=require('node:child_process');
-   const body="import json,sys;sys.path.insert(0,"+JSON.stringify(cfg.utilities)+");import session_shell as s;s.registry_root();p=s._peer_message();text,ref=p.prepare_peer_message('PEER_NO_CALLBACK '+sys.argv[2],{'harness':'codex','session_id':'synthetic-sender'},{'harness':'claude','session_id':sys.argv[1]},defer=True);print(json.dumps(s.deliver_pending(ref,'claude',sys.argv[1])))";
+   // Each case leaves its delivery unreceipted on purpose. Give the independent
+   // cases distinct senders so they do not share an unresolved delivery.
+   const body="import json,sys;sys.path.insert(0,"+JSON.stringify(cfg.utilities)+");import session_shell as s;s.registry_root();p=s._peer_message();text,ref=p.prepare_peer_message('PEER_NO_CALLBACK '+sys.argv[2],{'harness':'codex','session_id':'synthetic-sender-'+sys.argv[2]},{'harness':'claude','session_id':sys.argv[1]},defer=True);print(json.dumps(s.deliver_pending(ref,'claude',sys.argv[1])))";
    const sent=JSON.parse(cp.execFileSync(cfg.python,['-c',body,cfg.sid,path.basename(cfg.directory)],{env:{...process.env},encoding:'utf8'}));
    if(!sent.ok)throw Error('synthetic admission failed '+JSON.stringify(sent));
    await rpc(cfg.inlet,{batch:Buffer.from(cfg.scenario==='missing-callback-enter'?'held human\r':'held human').toString('base64')});

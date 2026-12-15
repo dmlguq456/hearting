@@ -489,7 +489,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
   // The session's own model: the native selection when it is shown, else Fleet's.
   function selectedParts(){
     const list=v=>Array.isArray(v)?v:[];
-    const nativeModel=native.model&&(native.model!==model.model_value||!list(model.selected).length);
+    const nativeModel=native.model&&(native.model!==model.model_value||!list(model.selected).length||
+      harness==='codex'&&(native.effort||'')!==(model.effort_value||''));
     // The native's own model name takes the color the backend gave it (its family's, else the
     // harness's, as route rows); until that arrives for a new name, the harness's color.
     const nativePart=model.native_model_part&&model.native_model_part.text===native.model?{...model.native_model_part,text:native.model}:

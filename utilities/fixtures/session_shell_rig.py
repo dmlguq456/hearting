@@ -58,6 +58,8 @@ def event(kind):
     record('busy' if kind=='prompt' else 'idle')
     request={'op':'event','event':kind,'harness':harness,'sid':sid,'pid':os.getpid(),'start':start_of(os.getpid()),
              'token':os.environ['HEARTING_SHELL_TOKEN'],'seq':time.monotonic_ns()//1000}
+    if kind=='start' and os.environ.get('ARI_CODEX_MODEL'):
+        request['native_model']=os.environ['ARI_CODEX_MODEL']
     with socket.socket(socket.AF_UNIX) as channel:
         channel.settimeout(5);channel.connect(os.environ['HEARTING_SHELL_SOCKET'])
         channel.sendall((json.dumps(request)+'\n').encode());channel.recv(8192)
@@ -96,19 +98,30 @@ def paint(draft=''):
         print('\x1b[2J\x1b[H'+dialog_screen(),end='',flush=True);return
     if menu:
         # A local command's menu (`/model`): a form, never a composer.
-        box='Select model\r\n  1. Default\r\n  2. Synthetic\r\nEnter to select \u00b7 Esc to cancel\r\n'
+        if os.environ.get('ARI_CODEX_MODEL'):
+            title='Select Model and Effort' if last=='/model' else 'Session Status'
+            box=f'  \x1b[1m{title}\x1b[22m\r\n\r\n› 1. Synthetic\r\n\r\n  enter default · s session · esc back\r\n'
+        else:box='Select model\r\n  1. Default\r\n  2. Synthetic\r\nEnter to select \u00b7 Esc to cancel\r\n'
     elif harness=='claude':
         # `ARI_NATIVE_SUGGEST`: Claude's dim suggestion in an empty composer (not a draft).
         hint=os.environ.get('ARI_NATIVE_SUGGEST','') if not draft else ''
         box='\u276f '+draft+('\x1b[2m'+hint+'\x1b[22m' if hint else '')+'\r\n'+'\u2500'*18+'\r\n'
     elif harness=='codex':
         box='\u203a '+draft+'\r\n\r\n'
-        if os.environ.get('ARI_CODEX_AGENTS'):
+        if os.environ.get('ARI_CODEX_MODEL'):
+            hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
+            box=f'\x1b[{os.get_terminal_size().lines-2};1H› {draft}{hint}\r\n\r\n  {sid}'
+        elif os.environ.get('ARI_CODEX_AGENTS'):
             hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
             help_row='  ← for agents · ? for shortcuts' if not draft else ''
             box=f'\x1b[{os.get_terminal_size().lines-3};1H› {draft}{hint}\r\n\r\n  {sid}\r\n{help_row}'
     else:box='\u2503  '+draft+'\r\n\u2503  Build  synthetic-model\r\n'
-    print('\x1b[2J\x1b[H'+fill()+last+'\r\n'+box,end='',flush=True)
+    prefix='\x1b[2J\x1b[H'+fill()
+    if os.environ.get('ARI_CODEX_MODEL') and last.startswith('• '):
+        at=os.get_terminal_size().lines-4-last.count('\n')
+        prefix+=f'\x1b[{at};1H\x1b[2m• \x1b[22m'+last[2:].replace('\n','\r\n')+'\r\n'
+    else:prefix+=last+'\r\n'
+    print(prefix+box,end='',flush=True)
 def run(argv,line,payload=None):
     done=subprocess.run([sys.executable,*argv],input=payload if payload is not None else line,
         capture_output=True,text=True,timeout=30,env=dict(os.environ,AGENT_HOME=root))
@@ -132,6 +145,7 @@ def take(line):
         payload=json.dumps({'session_id':sid,'cwd':os.getcwd(),'prompt':line,'hook_event_name':'UserPromptSubmit'})
         return (run([os.path.join(root,'hooks','dispatch-session-sweep.py')],line,payload)
                 +run([os.path.join(root,'hooks','peer-message-record.py'),'prompt'],line,payload))
+    if harness=='codex':return '' # tests supply the exact Codex receive callback after selection
     # The OpenCode plugin's chat.message callback (`spawnPeerNotice`): the same helper and arguments.
     if 'peer-from:' in line or 'runtime-from:' in line or re.search(r'(?m)^— (?:\[[0-9a-f?]{1,2}\]|claude|codex|opencode)( .*)?$',line) or line.lstrip().startswith('↳ '):
         service([os.path.join(root,'utilities','peer-message.py'),'receive','--from-project',os.path.basename(os.getcwd()),
@@ -142,7 +156,12 @@ def close_menu(word):
     # The menu closes and the composer is empty again; a local command starts no turn, so no
     # prompt or stop callback is sent (Claude's UserPromptSubmit does not run for it either).
     global menu,last
-    menu=False;last=word;record('idle');note(local=word);paint()
+    menu=False;last=word;record('idle');note(local=word)
+    if word=='MODEL_CHOSEN' and os.environ.get('ARI_CODEX_MODEL'):
+        last=os.environ.get('ARI_CODEX_CHOICE_NOTICE','• Model changed to gpt-b high')
+    elif word=='MENU_DISMISSED' and os.environ.get('ARI_CODEX_CANCEL_NOTICE'):
+        last='• Model changed to gpt-b high for Plan mode.'
+    paint()
 tty.setraw(0)
 # `ARI_NATIVE_UNSELECTED`: as OpenCode on its home route, no session is selected until the first
 # prompt's start hook (sent with the prompt, after an `ARI_NATIVE_GATE` a `slow` prompt waits on).
@@ -168,7 +187,7 @@ while True:
             continue
         if menu:
             char,buffer=buffer[0],buffer[1:]
-            if char=='\r':close_menu('MODEL_CHOSEN')
+            if char=='\r' or char=='s' and os.environ.get('ARI_CODEX_MODEL'):close_menu('MODEL_CHOSEN')
             continue
         if buffer.startswith('\x1b') and len(buffer)<6 and '\x1b[200~'.startswith(buffer):break
         # The terminal's own replies (OSC, DCS strings) are read whole, never as typed text.
@@ -177,6 +196,8 @@ while True:
         if re.match(r'\x1b[\]P_][^\x07]*$',buffer) and len(buffer)<512:break
         key=re.match(r'\x1b\[[0-9;?<>=$]*[A-Za-z~]',buffer)
         if key:
+            if os.environ.get('ARI_CODEX_CLICK_REPLY') and re.match(r'\x1b\[<\d+;\d+;\d+M',key.group()):
+                last='• Model changed to gpt-b high';paint()
             # `ARI_NATIVE_CLICK_DIALOG`: a mouse press opens the model dialog (the real OpenCode
             # pane/dialog focus a click can take), painted from its fixture screen.
             if os.environ.get('ARI_NATIVE_CLICK_DIALOG') and re.match(r'\x1b\[<\d+;\d+;\d+M',key.group()):
@@ -202,6 +223,7 @@ while True:
             note(taken=line);paint()
             while not os.path.exists(os.environ['ARI_NATIVE_GATE']):time.sleep(0.05)
         if line.startswith('/') and harness!='opencode' or line.startswith('/models'):
+            if os.environ.get('ARI_CODEX_MODEL'):last=line
             menu=True;record('waiting','dialog open');note(local=line);paint();continue
         if harness=='opencode' and line=='/new' and not unselected:
             # OpenCode's `/new`: back to its home route, no session selected (its TUI plugin's deselect).
@@ -211,7 +233,8 @@ while True:
         if unselected:unselected=False;event('start')
         event('prompt')
         note(number=prompts,prompt=line,context=context)
-        last='DONE_PROMPT_%d'%prompts;paint();event('stop')
+        last='• Model changed to gpt-b high' if os.environ.get('ARI_CODEX_BODY_REPLY') else 'DONE_PROMPT_%d'%prompts
+        paint();event('stop')
         # The turn ended with a background shell still running: Claude writes `shell`, not `idle`.
         if line=='bgshell':record('shell')
 """

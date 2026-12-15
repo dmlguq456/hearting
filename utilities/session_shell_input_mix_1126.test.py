@@ -91,7 +91,7 @@ const code=text.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(text.match(/^const CURS
 function make(){
   const written=[],opened=[];
   const s={Buffer,String,epoch:0,nativeEpoch:0,lastEnter:-1,typed:0,edited:0,moused:0,empty:true,keyTail:'',paste:false,relay:false,
-    harness:'codex',submitted:0,eraseStreak:false,nativeDisplay:require(process.argv[1]+'/native-display.cjs'),
+    harness:'codex',sid:'',submitted:0,eraseStreak:false,nativeDisplay:require(process.argv[1]+'/native-display.cjs'),
     currentDelivery:null,screenRevision:0,keyRevision:-1,keyAt:0,performance:{now:()=>0},settings:undefined,table:null,
     fleetView:undefined,heldBytes:0,activated:true,ended:false,succeeding:false,
     block:{focused:false,question:null,answeredEscape:()=>false},popupShown:()=>false,sections:()=>['FLEET'],

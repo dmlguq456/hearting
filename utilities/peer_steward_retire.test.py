@@ -1880,7 +1880,8 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
         def control(binding, operation, **fields):
             calls.append((operation, fields))
             if operation == "status":
-                return {"ok": True, "state": "idle", "empty": True, "focused": False, "epoch": 7}
+                return {"ok": True, "state": "idle", "empty": True, "focused": False, "epoch": 7,
+                        "retire_deadline": True}
             if operation == "retire-keys":
                 if answer.get("ok"):
                     world.sent = True
@@ -1929,11 +1930,20 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
         self.assertIn("reason=exit-send-unknown", line)
         self.assertIn("pending=true", line)
         self.assertEqual(world.actions(), [])
+        self.assertEqual(self.retire_duty()["observation"]["phase"], "exit-requested")
 
     def test_retire_first_key_falls_back_when_the_host_has_no_such_op(self):
-        # An older host answers unsupported-operation: the pane send carries the key.
+        # An explicit pre-write refusal still allows the synchronous pane send.
         world = _RetireWorld()
         answer = {"ok": False, "reason": "unsupported-operation", "not_started": True}
+        rc, line, _calls = self.host_retire(world, answer)
+        self.assertEqual(rc, 0, line)
+        self.assertIn("reason=normal-exit", line)
+        self.assertEqual(world.actions()[0], ["herdr", "pane", "send-keys", "w1:pOld", "ctrl+d"])
+
+    def test_retire_first_key_can_fall_back_when_the_socket_request_never_started(self):
+        world = _RetireWorld()
+        answer = {"ok": False, "reason": "control-unavailable", "not_started": True}
         rc, line, _calls = self.host_retire(world, answer)
         self.assertEqual(rc, 0, line)
         self.assertIn("reason=normal-exit", line)
@@ -3258,7 +3268,7 @@ class AcceptedHandoffRunnerSelectionTest(_TmpRootMixin, unittest.TestCase):
         root = self.tmp_root
         predecessor = {"server": "default", "pane": "old-pane", "harness": "codex",
                        "session_id": "old-session"}
-        retire = {"intent": {"kind": "retire", "identity": predecessor, "target": "old-target"},
+        retire = {"intent": {"kind": "retire", "identity": predecessor, "target": "old-display-name"},
                   "state": "pending"}
         accepted = {"id": "accepted-message", "state": "complete",
                     "intent": {"kind": "message", "ref": "accepted-ref", "handoff_acceptance": True}}

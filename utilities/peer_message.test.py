@@ -4072,9 +4072,9 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
     def test_crash_after_reply_and_after_reservation_reuses_both(self):
         reserve = self.steward.reserve_handoff_retire
         for after in (False, True):
-            def crash(*args):
+            def crash(*args, **kwargs):
                 if after:
-                    reserve(*args)
+                    reserve(*args, **kwargs)
                 raise RuntimeError("crash")
             with mock.patch.object(self.steward, "reserve_handoff_retire", side_effect=crash):
                 with self.assertRaises(RuntimeError):
@@ -4784,7 +4784,7 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(
             self.bodies[0].splitlines()[0],
             "앞 세션 작업 중: claude predeces는 아직 하던 일을 진행 중입니다. "
-            "옛 창은 그 일이 끝난 뒤 닫힙니다.")
+            "인계가 수락되면 앞 세션이 유휴 상태가 된 뒤 종료를 시도합니다.")
         row = self._pending_handoffs()[0]
         accepted, code = self.runner.accept_handoff(
             row["ref"], (self.tidy._pane_seat_of("w1:p2"), "codex", "successor"))
@@ -4817,9 +4817,143 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(code, 0, accepted)
         self.assertEqual(len(self._lineage_rows("w1:p2")), 1)
 
+    def test_started_codex_handoff_keeps_the_first_native_lifetime_until_receipt(self):
+        import session_shell
+        from dispatch_contract import process_start_ticks
+
+        self._write_source_card("진행 중: 첫 인계", prompt_seq=0)
+        self.successor_sid = None
+        self.identities[self.successor_pane]["foreground"] = {
+            "pid": os.getpid(), "start": process_start_ticks(os.getpid())}
+
+        def submit(ref, harness, sid):
+            row = peer_message._read_pending(ref)
+            self.assertEqual((harness, sid), ("codex", None))
+            proof = row["first_input_process"]
+            claim = peer_message.claim_pending_first_input(ref, row["to"], proof)
+            self.assertIsNotNone(claim)
+            peer_message.mark_pending_prompt_queued(ref, claim["rpc_claim"],
+                                                  receipt="native-first-input-submitted")
+            return {"ok": True}
+
+        with mock.patch.object(session_shell, "deliver_pending", side_effect=submit), \
+             mock.patch.object(self.tidy, "_lineage_transcript", return_value={"status": "missing"}):
+            code, lines, stderr = self._run(["handoff", "--from", "w1:p1", "--kind", "codex"])
+        self.assertEqual(code, 0, (lines, stderr))
+        self.assertIn("lineage=at-accept", lines[-1])
+        self.assertIn("prompted=queued", lines[-1])
+        self.assertEqual(self._lineage_rows("w1:p2"), [])
+        row, = self._pending_handoffs()
+        self.assertIsNone(row["handoff"]["successor"]["session_id"])
+        self.assertEqual(row["to"]["pane_id"], self.successor_pane)
+        recipient = {"harness": "codex", "session_id": "first-session"}
+        caller = (self.tidy._pane_seat_of(self.successor_pane), "codex", "first-session")
+        self.successor_sid = self.identities[self.successor_pane]["session_id"] = "first-session"
+        with mock.patch.object(peer_message, "_first_input_process_is_current", return_value=False):
+            peer_message.receive_peer_message(row["text"], recipient)
+        self.assertIsNone(peer_message.pending_delivery_recipient(peer_message._read_pending(row["ref"])))
+        with mock.patch.object(peer_message, "_first_input_process_is_current", return_value=True):
+            peer_message.receive_peer_message(row["text"], recipient)
+        received = peer_message._read_pending(row["ref"])
+        self.assertEqual(received["state"], "received")
+        self.assertEqual(received["handoff"]["requester"]["session_id"], "first-session")
+        with mock.patch.object(self.tidy, "resolve_caller", return_value=caller), \
+             mock.patch.object(self.runner, "_handoff_steward", return_value=self.steward):
+            guidance = peer_message.receiver_guidance(row["text"], recipient, cwd=str(self.tmp_root))
+        self.assertIn("handoff accept " + row["ref"], guidance)
+
+        accepted, code = self.runner.accept_handoff(row["ref"], caller)
+        self.assertEqual(code, 0, accepted)
+        self.assertIn("retire=reserved", accepted)
+        self.assertNotIn("retired=true", accepted)
+        self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+        self.assertEqual(len(self._lineage_rows("w1:p2")), 1)
+        retire, = self.store.list(kinds={"retire"})
+        self.assertEqual(retire["intent"]["requester"]["session_id"], "first-session")
+        self.assertEqual(retire["state"], "pending")
+
+    def test_acceptance_replay_ignores_its_own_peer_reply_but_keeps_new_work(self):
+        from session_tidy import record_prompt_display, record_prompt_origin, mark_prompt_source
+
+        self._write_source_card("진행 중: 최신 카드", prompt_seq=0)
+        with mock.patch.object(self.steward, "cmd_prompt", side_effect=self._fake_prompt):
+            code, lines, stderr = self._run(["handoff", "--from", "w1:p1", "w1:p2"])
+        self.assertEqual(code, 0, (lines, stderr))
+        row, = self._pending_handoffs()
+        caller = (self.tidy._pane_seat_of("w1:p2"), "codex", "successor")
+        with mock.patch.object(self.steward, "reserve_handoff_retire", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.runner.accept_handoff(row["ref"], caller)
+        row = peer_message._read_pending(row["ref"])
+        reply = peer_message._read_pending(row["acceptance"]["reply_ref"])
+
+        def receive(text):
+            harness, sid = "claude", "predecessor"
+            now = self.tidy.now_epoch()
+            peer_message.receive_peer_message(text, row["from"])
+            sequence = self.tidy.bump_prompt_seq(self.p_seat, harness, sid, now)
+            origin = peer_message.prompt_origin(text, harness, sid)
+            self.assertTrue(record_prompt_origin(self.p_seat, harness, sid, sequence, origin))
+            mark_prompt_source(self.p_seat, harness, sid, sequence, "peer")
+            record_prompt_display(self.p_seat, harness, sid, sequence, text, now)
+
+        receive(reply["text"])
+        acceptance = self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+        self.assertTrue(acceptance["settled"], acceptance)
+        text, _ = peer_message.prepare_peer_message(
+            "[handoff] a separate instruction from the successor", reply["from"], row["from"], defer=True)
+        receive(text)
+        self.assertEqual(self.runner._handoff_context_deferral(row, row["handoff"]),
+                         "handoff-context-new-input")
+
+    def test_courier_uses_the_late_codex_sid_and_refuses_a_reused_pane(self):
+        import session_shell
+        from dispatch_contract import process_start_ticks
+
+        self._write_source_card("진행 중: 후임의 첫 카드", prompt_seq=0)
+        self.successor_sid = None
+        successor = self.identities[self.successor_pane]
+        foreground = {"pid": os.getpid(), "start": process_start_ticks(os.getpid())}
+        successor["foreground"] = foreground
+        with mock.patch.object(session_shell, "deliver_pending", return_value={"ok": False, "hold": "busy"}), \
+             mock.patch.object(self.tidy, "resolve_caller", return_value=(self.p_seat, "claude", "predecessor")), \
+             mock.patch.object(self.steward, "_current_session_identity", return_value=("predecessor", "claude")):
+            code, lines, stderr = self._run(["handoff", "w1:p2"])
+        self.assertEqual(code, 0, (lines, stderr))
+        self.assertIn("prompted=queued", lines[-1])
+        row, = self._pending_handoffs()
+        duty = self.store.get("message-" + row["ref"])
+        recipient = {"harness": "codex", "session_id": "first-session"}
+        self.successor_sid = successor["session_id"] = recipient["session_id"]
+        successor["foreground"] = dict(foreground, start="999")
+        with mock.patch.object(peer_message, "deliver_pending_codex") as queue:
+            self.steward._resume_message_obligation(duty, self.store)
+            queue.assert_not_called()
+        self.assertIsNone(peer_message.pending_delivery_recipient(peer_message._read_pending(row["ref"])))
+        self.assertEqual(self.store.get(duty["id"])["observation"]["reason"], "target-process-changed")
+
+        def deliver(ref, **_options):
+            current = peer_message._read_pending(ref)
+            self.assertEqual(current["handoff"]["successor"]["session_id"], recipient["session_id"])
+            peer_message.receive_peer_message(current["text"], recipient)
+            return {"status": "received"}
+
+        successor["foreground"] = foreground
+        binding = {"native_pid": foreground["pid"], "native_start": foreground["start"]}
+        with mock.patch.object(peer_message, "_first_input_process_is_current", return_value=True), \
+             mock.patch.object(self.steward, "_current_shell_binding", return_value=(binding, "")), \
+             mock.patch.object(self.steward, "_codex_shell_start_gate", return_value=False), \
+             mock.patch.object(peer_message, "deliver_pending_codex", side_effect=deliver) as queue:
+            self.steward._resume_message_obligation(self.store.get(duty["id"]), self.store)
+            self.steward._resume_message_obligation(self.store.get(duty["id"]), self.store)
+            self.assertEqual(queue.call_count, 1)
+        self.assertEqual(self.store.get(duty["id"])["state"], "complete")
+        self.assertEqual(len(self._pending_handoffs()), 1)
+
     def test_other_harness_pairs_record_the_same_source_retire_row(self):
         cases = (("codex", "claude", "w2:p1", "w2:p2", "cx-old", "cl-new"),
-                 ("opencode", "codex", "w3:p1", "w3:p2", "oc-old", "cx-new"))
+                 ("opencode", "codex", "w3:p1", "w3:p2", "oc-old", "cx-new"),
+                 ("claude", "opencode", "w4:p1", "w4:p2", "cl-old", "oc-new"))
         for index, (p_harness, s_harness, p_pane, s_pane, p_sid, s_sid) in enumerate(cases):
             with self.subTest(predecessor=p_harness, successor=s_harness):
                 self.identities[p_pane] = {"harness": p_harness, "session_id": p_sid,

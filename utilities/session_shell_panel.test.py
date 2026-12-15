@@ -351,6 +351,8 @@ assert.equal(r.find(p=>p.text==='claude-opus-5-5').foreground,116);
 // A new name before its key arrives: the harness's color, never the plain white of before.
 r=row('opencode',{model:'kimi-k3'},{native_model_part:{text:'glm-5.2',foreground:110}});
 assert.equal(r.find(p=>p.text==='kimi-k3').foreground,110);assert.notEqual(r.find(p=>p.text==='kimi-k3').foreground,253);
+r=row('codex',{model:'gpt-6.2-sol',effort:'xhigh'},{model_value:'gpt-6.2-sol',effort_value:'high',selected:[{text:'gpt-6.2-sol high'}]});
+assert(r.some(p=>p.text==='xhigh'),'a new Codex effort is visible even when the model ID stays the same');
 """
         self.node(script, "panel-view.cjs")
 

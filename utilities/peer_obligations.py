@@ -2564,6 +2564,18 @@ class ObligationStore:
     def get(self, duty_id: str) -> dict | None:
         return _read_record(self._record_path(duty_id))
 
+    def message_delivery_terminal(self, message: dict) -> bool:
+        """Read the exact message duty, which may have settled without a receipt."""
+        duty_id = "message-" + message["ref"]
+        try:
+            record = self.get(duty_id)
+        except (OSError, ValueError):
+            return False
+        return (record is not None and record.get("id") == duty_id
+                and record.get("state") in {"complete", "cancelled"}
+                and record["intent"].get("kind") == "message"
+                and _message_intent_matches_transfer(record, message))
+
     @staticmethod
     def _list_signature(path: Path):
         info = path.lstat()
@@ -3840,6 +3852,9 @@ class ObligationStore:
                 record["revision"] = int(record.get("revision", 0)) + 1
                 record["updated_at"] = time.time()
                 self._write_record(path, record)
+                if effective.get("harness") == "claude":
+                    from shared_readiness import wake_runner
+                    wake_runner(self.root)
                 return record
             finally:
                 os.close(fd)
@@ -3870,6 +3885,25 @@ class ObligationStore:
             record["revision"] = int(record.get("revision", 0)) + 1
             record["updated_at"] = time.time()
             self._write_record(path, record)
+            return record
+        finally:
+            os.close(fd)
+            self._invalidate_list_record(duty_id)
+
+    def bind_retire_handoff(self, duty_id: str, ref: str) -> dict | None:
+        """Attach an accepted card without changing a retire's identity or phase."""
+        path = self._record_path(duty_id)
+        fd = self._lock(duty_id)
+        try:
+            record = _read_record(path)
+            if (record is None or record["intent"].get("kind") != "retire"
+                    or record.get("state") == "cancelled"):
+                return None
+            if record.get("state") != "complete" and record["intent"].get("handoff_ref") != ref:
+                record["intent"]["handoff_ref"] = ref
+                record["revision"] = int(record.get("revision", 0)) + 1
+                record["updated_at"] = time.time()
+                self._write_record(path, record)
             return record
         finally:
             os.close(fd)
