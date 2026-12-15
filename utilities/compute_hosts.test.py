@@ -1281,6 +1281,35 @@ class ComputeHostsTest(unittest.TestCase):
             module.cmd_runs(SimpleNamespace(limit=1, host=None, json=True))
         self.assertEqual([call.args[1] for call in probe.call_args_list], [ids[0]])
 
+    def test_runs_reads_metadata_only_when_needed(self):
+        module = load_module()
+        for name, host, started in [
+            *((f"xavier-20261201-{i:06d}-old", "xavier", None) for i in range(25)),
+            ("moving4-20261215-090414-new", "moving4", None),
+            ("legacy", "xavier", "2026-12-02T00:00:00"),
+            ("host-20250101-000000-20251201-000000-label-20270101-000000", "host-20250101-000000", None),
+        ]:
+            path = self.run_root / name
+            path.mkdir(parents=True)
+            (path / "meta.json").write_text(json.dumps({"host": host, "started_at": started}))
+            (path / "exit_code").write_text("0")
+        original = Path.read_text
+        reads = []
+        def read(path, *args, **kwargs):
+            if path.name == "meta.json":
+                reads.append(path.parent.name)
+            return original(path, *args, **kwargs)
+        config = {"run_root": self.run_root}
+        for host in (None, "moving4"):
+            reads.clear()
+            with mock.patch.object(module, "load_config", return_value=config), \
+                    mock.patch.object(Path, "read_text", read), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                module.cmd_runs(SimpleNamespace(limit=1, host=host, json=True))
+            self.assertEqual(json.loads(output.getvalue())[0]["run_id"], "moving4-20261215-090414-new")
+            self.assertIn("legacy", reads)
+            self.assertFalse(any(name.startswith("xavier-") for name in reads), reads)
+
     def test_unknown_host_is_rejected(self):
         result = self.run_tool("list", "--static", "nope")
         self.assertEqual(result.returncode, 2)

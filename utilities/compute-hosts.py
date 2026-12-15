@@ -4917,21 +4917,31 @@ def cmd_runs(args):
         print(f"no runs yet: {root}")
         return 0
     candidates = []
-    for entry in root.iterdir():
-        if entry.name.startswith(".") or not entry.is_dir():
-            continue
-        try:
-            meta = json.loads((entry / "meta.json").read_text(encoding="utf-8"))
-            if not isinstance(meta, dict):
+    stamp_pattern = re.compile(r"-(\d{8}-\d{6})(?=-|$)")
+    with os.scandir(root) as entries:
+        names = [entry.name for entry in entries
+                 if not entry.name.startswith(".") and entry.is_dir()]
+    for name in names:
+        matches = list(stamp_pattern.finditer(name))
+        # Multiple timestamps could be part of a host or a label. Metadata
+        # resolves that ambiguity; ordinary generated names need no NAS read.
+        meta = {}
+        if len(matches) != 1:
+            try:
+                meta = json.loads((root / name / "meta.json").read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    meta = {}
+            except (OSError, ValueError):
                 meta = {}
-        except (OSError, ValueError):
-            meta = {}
-        host = meta.get("host")
-        if args.host and host != args.host:
-            continue
-        # The host can contain hyphens or even a date; labels can too.
-        prefix = re.escape(host) if isinstance(host, str) and host else r".+?"
-        match = re.match(r"^" + prefix + r"-(\d{8}-\d{6})(?:-|$)", entry.name)
+            host = meta.get("host")
+            prefix = re.escape(host) if isinstance(host, str) and host else r".+?"
+            match = re.match(r"^" + prefix + r"-(\d{8}-\d{6})(?:-|$)", name)
+            if args.host and host != args.host:
+                continue
+        else:
+            match = matches[0]
+            if args.host and name[:match.start()] != args.host:
+                continue
         stamp = None
         if match:
             try:
@@ -4943,11 +4953,15 @@ def cmd_runs(args):
                 stamp = datetime.datetime.fromisoformat(str(meta.get("started_at"))).timestamp()
             except (ValueError, OverflowError, OSError):
                 pass
-        candidates.append((stamp is None, -stamp if stamp is not None else 0, entry.name))
+        candidates.append((stamp is None, -stamp if stamp is not None else 0, name))
     rows = []
-    for _, _, name in sorted(candidates)[:args.limit]:
+    for _, _, name in sorted(candidates):
         state = _run_state(config, name)
+        if args.host and state["meta"].get("host") != args.host:
+            continue
         rows.append(state)
+        if len(rows) >= args.limit:
+            break
     catalogs = {}
     for row in rows:
         row["experiment"] = _catalog_identity(row.get("artifact_root"), row["run_id"],
