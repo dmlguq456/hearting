@@ -1043,7 +1043,8 @@ def deliver_pending(ref: str, harness: str, sid: str | None) -> dict:
         return {"ok": False, "reason": "not-idle-empty", "hold": _hold(binding, before), "not_started": True,
                 "held": _held_detail("status", before)}
     recipient = {"harness": harness, "session_id": sid}
-    prior = peer.prior_peer_delivery(row, recipient)
+    # The exact Claude shell and receive hook use the same ordering policy.
+    prior = peer.prior_peer_delivery(row, recipient) if row and row["state"] == "pending" else None
     delivery_ref = ref
     waiting = None
     if prior is not None:

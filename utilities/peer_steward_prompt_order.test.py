@@ -3,9 +3,11 @@
 import contextlib
 import importlib.util
 import io
+import json
 import multiprocessing
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -101,6 +103,141 @@ class ShellPeerOrderTest(fixture._TmpRootMixin, unittest.TestCase):
 
     def injected(self):
         return self.wire.read_text().splitlines()
+
+    def pending(self, body, *, sender=None):
+        return self.peer.prepare_peer_message(
+            body, sender or self.sender, self.recipient, defer=True)[1]
+
+    def hook_refs(self):
+        shown = self.peer.emit_peer_context(
+            self.recipient, "PostToolUse", native_delivery=True, stream=io.StringIO())
+        return [entry["ref"] for entry in shown or ()]
+
+    def reversed_refs(self):
+        second, first = sorted([self.pending("first fixture"), self.pending("second fixture")])
+        with self.peer.pending_lock(first):
+            self.peer._save_pending(dict(self.row(first), created=self.row(second)["created"] - 1))
+        return first, second
+
+    def test_old_unconfirmed_rows_are_neither_replayed_nor_in_the_way(self):
+        for state in ("unverified", "queued"):
+            with self.subTest(state=state):
+                first = self.pending("legacy " + state)
+                with self.peer.pending_lock(first):
+                    self.peer._pending_path(first).write_text(json.dumps(
+                        dict(self.row(first), state=state, created=time.time() - 3600)))
+                self.busy = False
+                before = self.injected()
+                second = self.send("live recipient after " + state)
+                self.assertEqual(self.injected(), [*before, second])
+                self.receive(second)
+                self.assertEqual(self.row(first)["state"], state)
+                self.assertEqual(self.hook_refs(), [])
+
+    def test_unconfirmed_handover_stops_holding_after_its_receipt_window(self):
+        self.busy = False
+        first = self.send("submitted but never acknowledged")
+        with self.peer.pending_lock(first):
+            self.peer._save_pending(dict(self.row(first), handed_over_at=time.time() - 120))
+        second = self.send("after expired handover")
+        self.assertEqual(self.injected(), [first, second])
+        self.receive(second)
+        self.assertEqual(self.row(first)["state"], "queued")
+
+    def test_one_hook_delivers_by_creation_even_in_reverse_ref_order(self):
+        first, second = self.reversed_refs()
+        self.assertEqual(self.hook_refs(), [first, second])
+        self.assertEqual([self.row(ref)["state"] for ref in (first, second)], ["received"] * 2)
+
+    def test_hook_waits_for_a_live_claim_in_another_process(self):
+        ctx = multiprocessing.get_context("fork")
+        ready, release = ctx.Event(), ctx.Event()
+        first, second = self.reversed_refs()
+
+        def reserve():
+            self.assertIsNotNone(self.peer.reserve_pending_herdr(
+                first, self.recipient, receipt="session-shell-inflight"))
+            ready.set()
+            self.assertTrue(release.wait(15))
+
+        child = ctx.Process(target=reserve)
+        child.start()
+        try:
+            self.assertTrue(ready.wait(10))
+            other = self.pending("independent hook sender", sender=dict(self.sender, harness="codex"))
+            self.assertEqual(self.hook_refs(), [other])
+            self.assertEqual(self.row(second)["state"], "pending")
+        finally:
+            release.set()
+            child.join(15)
+            if child.is_alive():
+                child.terminate()
+                child.join(5)
+        self.assertEqual(child.exitcode, 0)
+        self.assertEqual(self.hook_refs(), [first, second])
+
+    def test_order_is_assigned_when_the_pending_row_is_published(self):
+        ctx = multiprocessing.get_context("fork")
+        ready, publish = ctx.Event(), ctx.Event()
+        self.busy = False
+        save = self.peer._save_pending
+
+        def pause_before_save(row):
+            if row["text"].startswith("first unpublished"):
+                ready.set()
+                self.assertTrue(publish.wait(15))
+            return save(row)
+
+        def slow_sender():
+            with mock.patch.object(self.peer, "_save_pending", side_effect=pause_before_save):
+                self.send("first unpublished")
+
+        child = ctx.Process(target=slow_sender)
+        child.start()
+        try:
+            self.assertTrue(ready.wait(10))
+            second = self.send("published before the first sender unblocks")
+            self.assertEqual(self.injected(), [second])
+            self.receive(second)
+        finally:
+            publish.set()
+            child.join(15)
+            if child.is_alive():
+                child.terminate()
+                child.join(5)
+        self.assertEqual(child.exitcode, 0)
+        (_, first) = self.injected()
+        self.assertLess(self.row(second)["created"], self.row(first)["created"])
+        self.receive(first)
+
+    def test_a_dead_publisher_leaves_no_ordering_barrier(self):
+        ctx = multiprocessing.get_context("fork")
+        ready, never_publish = ctx.Event(), ctx.Event()
+        replace = os.replace
+
+        def pause_at_publish(source, target, *args, **kwargs):
+            if Path(target).parent.name == "pending" and Path(source).name.startswith(".pending-"):
+                ready.set()
+                self.assertTrue(never_publish.wait(15))
+            return replace(source, target, *args, **kwargs)
+
+        def send_without_finishing():
+            with mock.patch.object(os, "replace", side_effect=pause_at_publish):
+                self.pending("publisher stopped during the atomic save")
+
+        child = ctx.Process(target=send_without_finishing)
+        child.start()
+        try:
+            self.assertTrue(ready.wait(10))
+        finally:
+            child.terminate()
+            child.join(10)
+        self.assertFalse(child.is_alive())
+        self.assertEqual(self.peer.pending_messages(self.recipient), [])
+        self.busy = False
+        second = self.send("after the dead publisher")
+        self.assertEqual(self.injected(), [second])
+        self.receive(second)
 
     def test_idle_second_send_uses_the_older_busy_ref_before_the_runner_retries(self):
         import shared_readiness

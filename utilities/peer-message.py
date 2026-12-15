@@ -1379,7 +1379,7 @@ def _pending_dir():
 
 
 @contextlib.contextmanager
-def pending_lock(key="prepare"):
+def pending_lock(key="prepare", *, wait=False):
     if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9-]{1,80}", key):
         raise ValueError("peer-pending-lock-key-invalid")
     pending = _pending_dir()
@@ -1388,9 +1388,9 @@ def pending_lock(key="prepare"):
         with _pending_directory_lock(path):
             yield
         return
-    fd = _locked_pending_file(path)
+    fd = _locked_pending_file(path, wait=wait)
     try:
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -1398,18 +1398,18 @@ def pending_lock(key="prepare"):
 _PENDING_LOCK_ATTEMPTS = 3
 
 
-def _flock_current(fd, path, info):
-    """Flock ``fd`` (exclusive, non-blocking) and confirm ``path`` still names it.
+def _flock_current(fd, path, info, *, wait=False):
+    """Take the exclusive flock and confirm ``path`` still names its inode.
 
     A flock belongs to the inode, not the name. A lock file unlinked after this
     process opened it (the history prune removes rowless ref locks while holding
     them) would otherwise leave this process holding a lock that the next
     opener, locking a new file at the same path, never sees. False means the
-    name moved; the caller closes ``fd`` and retries or reports busy. A held
-    lock raises BlockingIOError: a hook never waits behind an RPC writer, and
-    the next normal callback retries.
+    name moved; the caller closes ``fd`` and retries or reports busy. Only the
+    short publication lock waits. A hook gets BlockingIOError behind an RPC
+    writer, and the next normal callback retries.
     """
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
     try:
         current = os.lstat(path)
     except FileNotFoundError:
@@ -1417,7 +1417,7 @@ def _flock_current(fd, path, info):
     return (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino)
 
 
-def _locked_pending_file(path):
+def _locked_pending_file(path, *, wait=False):
     """Open or create the regular lock file ``path``; return its fd, flocked."""
     for _attempt in range(_PENDING_LOCK_ATTEMPTS):
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -1425,7 +1425,7 @@ def _locked_pending_file(path):
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
                 raise ValueError("peer-pending-lock-unsafe")
-            if _flock_current(fd, path, info):
+            if _flock_current(fd, path, info, wait=wait):
                 return fd
         except BaseException:
             os.close(fd)
@@ -2671,24 +2671,39 @@ def _stamp_handover(row):
 def _save_pending(row):
     row = _stamp_handover(row)
     path = _pending_path(row["ref"])
-    if len(json.dumps(row, ensure_ascii=False).encode("utf-8")) > 65536:
-        raise ValueError("peer-pending-oversized")
     created = not os.path.lexists(path)
-    fd, tmp = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(row, fh, ensure_ascii=False)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
+    target = row["to"]
+    publication = contextlib.nullcontext()
+    if (created and row["state"] == "pending" and target.get("harness") == "claude"
+            and _valid_transfer_endpoint(target) and _ordered_peer_row(row)):
+        pair = (_index_key(row["from"]), _index_key(target))
+        key = "order-" + hashlib.sha256(json.dumps(pair).encode()).hexdigest()
+        publication = pending_lock(key, wait=True)
+    with publication as pair_fd:
+        if pair_fd is not None:
+            # Stamp the visible order at publication. This pair's lock keeps
+            # the last stamp even across a clock rollback or a writer's death.
+            # No carrier RPC, ref claim or index lock is held across this save.
+            stamp = max(time.time_ns(), os.fstat(pair_fd).st_mtime_ns + 1_000)
+            os.utime(pair_fd, ns=(stamp, stamp))
+            row["created"] = stamp / 1e9
+        if len(json.dumps(row, ensure_ascii=False).encode("utf-8")) > 65536:
+            raise ValueError("peer-pending-oversized")
+        fd, tmp = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
         try:
-            os.fsync(directory_fd)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(row, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
         finally:
-            os.close(directory_fd)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)  # Own temporary payload only.
+            if os.path.exists(tmp):
+                os.unlink(tmp)  # Own temporary payload only.
     _update_recipient_index(row, created=created)
 
 
@@ -3080,28 +3095,66 @@ def _ordered_peer_row(row):
             and not (row.get("dispatch_notice") or row.get("dispatch_notices")))
 
 
-def prior_peer_delivery(row, recipient):
-    """Oldest unsettled message ahead of this shell delivery for the same pair.
+# The Claude shell and receive hook share this order. A native write normally
+# gets its exact receipt at prompt submission or hook flush, within this window.
+_CLAUDE_PEER_RECEIPT_WINDOW = 30.0
+_CLAUDE_PEER_WRITE_RECEIPTS = frozenset({
+    "session-shell-inflight", "claude-pty-prompt-submitted",
+    "hook-context-inflight", "hook-context-emitted",
+})
 
-    A queued row or uncertain write still owns its place. The carrier may try a
-    pending head using its existing ref claim, which also handles dead claimants.
-    """
-    if (not row or row["state"] != "pending" or not _ordered_peer_row(row)
+
+def _recent_claude_peer_write(row, now):
+    stamp = row.get("handed_over_at")
+    return (row.get("receipt") in _CLAUDE_PEER_WRITE_RECEIPTS
+            and type(stamp) in (int, float) and 0 <= now - stamp < _CLAUDE_PEER_RECEIPT_WINDOW)
+
+
+def _peer_order_key(row):
+    return row["created"], row["ref"]
+
+
+def _holds_claude_peer_order(row, recipient, now):
+    if row["state"] != "pending":
+        return _recent_claude_peer_write(row, now)
+    claim = row.get("rpc_claim")
+    if not claim:
+        return True
+    from dispatch_contract import process_identity_disposition
+
+    # A dead pending claimant can be replaced by the normal ref reservation.
+    # An unprovable claim supplies neither live ordering evidence nor retry authority.
+    return (isinstance(claim, dict) and _same_transfer_session(claim.get("recipient"), recipient)
+            and type(claim.get("pid")) is int and claim["pid"] > 0
+            and isinstance(claim.get("start"), str)
+            and process_identity_disposition(claim["pid"], claim["start"]) in {"live", "dead"})
+
+
+def prior_peer_delivery(row, recipient, *, rows=None, batch_refs=(), deadline=None):
+    """Find the same Claude pair's first eligible or in-flight predecessor."""
+    if (not row or recipient["harness"] != "claude" or not _ordered_peer_row(row)
             or not _pending_target_matches(row, recipient)):
         return None
     from peer_obligations import ObligationStore
 
-    order = (row["created"], row["ref"])
+    order = _peer_order_key(row)
     earlier = sorted(
-        (other for other in pending_messages(recipient)
-         if (other["created"], other["ref"]) < order
+        (other for other in (pending_messages(recipient) if rows is None else rows)
+         if _peer_order_key(other) < order and other["ref"] not in batch_refs
          and _same_transfer_session(other["from"], row["from"])
          and _ordered_peer_row(other)),
-        key=lambda other: (other["created"], other["ref"]),
+        key=_peer_order_key,
     )
+    if not earlier:
+        return None
     store = ObligationStore()
+    now = time.time()
     for other in earlier:
-        if not _request_withdrawn(other) and not store.message_delivery_terminal(other):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if (_holds_claude_peer_order(other, recipient, now)
+                and (rows is None or _pending_target_matches(other, recipient))
+                and not _request_withdrawn(other) and not store.message_delivery_terminal(other)):
             return other
     return None
 
@@ -3468,6 +3521,7 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
             and row.get("state") == "queued"
             and row.get("receipt") == "hook-context-emitted"
             and not row.get("no_trailer")
+            and (not _ordered_peer_row(row) or _recent_claude_peer_write(row, time.time()))
         )
         old_claim = (row or {}).get("rpc_claim") or {}
         if old_claim:
@@ -3487,7 +3541,8 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
             return None
         if _registered_delivery_settled(row):
             return None
-        if receipt == "session-shell-inflight" and _ordered_peer_row(row):
+        if (recipient["harness"] == "claude" and receipt in {"session-shell-inflight", "hook-context-inflight"}
+                and _ordered_peer_row(row)):
             # Recheck under the ref lock shared with delivery cancellation.
             from peer_obligations import ObligationStore
             if ObligationStore().message_delivery_terminal(row):
@@ -5726,10 +5781,18 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
     if recipient["harness"] == "codex":
         retry_pending_codex(recipient, deadline=deadline)
     rows = list(_pending_rows(recipient=recipient, sender=recipient, deadline=deadline))
-    body_boundary = recipient["harness"] == "claude" or (
+    claude = recipient["harness"] == "claude"
+    body_boundary = claude or (
         recipient["harness"] == "opencode" and native_delivery and event == "PostToolUse")
     if body_boundary:
-        for row in rows:
+        candidates = rows
+        if claude:
+            # Keep the slots of non-peer context while ordering the peer bodies.
+            ordered = iter(sorted((row for row in rows if _ordered_peer_row(row)), key=_peer_order_key))
+            candidates = [next(ordered) if _ordered_peer_row(row) else row for row in rows]
+        batch_refs = set()
+        waiting_senders = set()
+        for row in candidates:
             if len(claims) >= claim_limit() or expired():
                 break
             if not _same_transfer_session(pending_delivery_recipient(row), recipient):
@@ -5750,6 +5813,15 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 # OpenCode appends this context to the finished tool result, which its TUI may draw
                 # for the person, and a one-line form row's text is the whole old text.
                 continue
+            if claude and _ordered_peer_row(row):
+                sender = _index_key(row["from"])
+                if sender in waiting_senders:
+                    continue
+                if prior_peer_delivery(row, recipient, rows=rows, batch_refs=batch_refs, deadline=deadline):
+                    waiting_senders.add(sender)
+                    continue
+                if expired():
+                    break
             native_boundary = bool(native_delivery and event in _NATIVE_BOUNDARY_EVENTS)
             try:
                 claimed = reserve_pending_herdr(
@@ -5780,6 +5852,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                     shown = prefix + shown
                     claimed["shown_text"] = shown
                 claims.append(claimed)
+                batch_refs.add(claimed["ref"])
                 context.append(shown)
     now = time.time()
     for row in rows:
@@ -5829,15 +5902,19 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
         context.append(extra_context)
     if not context:
         return
-    if recipient["harness"] == "claude" and claims:
+    if claude and claims:
         _fit_claude_context(claims, context)
     begun = []
+    failed_senders = set()
     for row in claims:
-        writing = begin_pending_write(row, recipient=recipient,
-                                      receipt="hook-context-inflight")
+        sender = _index_key(row["from"]) if claude and _ordered_peer_row(row) else None
+        writing = (None if sender in failed_senders else
+                   begin_pending_write(row, recipient=recipient, receipt="hook-context-inflight"))
         if writing:
             begun.append(writing)
         else:
+            if sender is not None:
+                failed_senders.add(sender)
             release_pending_herdr_claim(row)
             if native_delivery and event in _NATIVE_BOUNDARY_EVENTS:
                 note_prompt_miss(row["ref"], "not-current")

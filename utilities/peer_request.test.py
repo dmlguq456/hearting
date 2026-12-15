@@ -879,11 +879,11 @@ class LockOrderTest(Fixture):
             return original_lock(key)
 
         @contextlib.contextmanager
-        def counting_pending(key="prepare"):
+        def counting_pending(key="prepare", **kwargs):
             self._pending_depth = getattr(self, "_pending_depth", 0) + 1
             try:
-                with original_pending(key):
-                    yield
+                with original_pending(key, **kwargs) as lock:
+                    yield lock
             finally:
                 self._pending_depth -= 1
 
