@@ -1831,21 +1831,36 @@ def _dispatchable_stage(node) -> bool:
             and not dispatch_contract._owner_executed_node(node))
 
 
-def _owner_spec_transaction(node) -> bool:
-    """A node the owner runs itself that writes the PRD (a staged route's prd-transaction or a quick route's
-    one-shot owner); every prd.md change goes through the atomic transaction."""
+def _owner_spec_transaction(route, node) -> bool:
+    """Find owner-run PRD nodes and code one-shots that may author a component PRD."""
     import dispatch_contract
-    return (isinstance(node, dict) and dispatch_contract._owner_executed_node(node)
-            and any(isinstance(scope, str) and scope.startswith("spec/") and scope.endswith("/prd.md")
-                    for scope in node.get("write_scope") or ()))
+    if not dispatch_contract._owner_executed_node(node):
+        return False
+    code_one_shot = route.get("capability") == "autopilot-code" and node["id"] == "one-shot"
+    return any(isinstance(scope, str) and (
+        (scope.startswith("spec/") and scope.endswith("/prd.md")) or
+        (code_one_shot and scope in {"spec", "spec/**"})
+    ) for scope in node.get("write_scope") or ())
 
 
 def spec_transaction_command(route, route_file, node_id: str, worktree) -> str:
     """The exact `spec-transaction.py run` command for a sealed owner node; only `<apply command>` is left."""
     script = entrypoint(_REPO_ROOT, "utilities/spec-transaction.py")
     return (shlex.join(["python3", str(script), "run", "--artifact-root", str(route["artifact_root"]),
-                        "--worktree", str(worktree), "--route", str(route_file), "--node", str(node_id)])
+                        "--worktree", str(worktree), "--route", str(Path(route_file).absolute()), "--node", str(node_id)])
             + " -- <apply command>")
+
+
+def _owner_spec_transaction_prompt(route, route_file, node_id, worktree, *, after=False) -> str:
+    command = spec_transaction_command(route, route_file, node_id, worktree)
+    if route.get("capability") == "autopilot-code" and node_id == "one-shot":
+        return ("Skip the transaction for within-spec work or an explicit user deferral. For a spec-significant "
+                f"change, run `{command}` before implementation. Replace `<apply command>` with the command "
+                "that edits the affected PRD under $AGENT_SPEC_ROOT.")
+    return (f"Run: `{command}`" + (" once every node it runs after is finished" if after else "") + ". "
+            "Replace only `<apply command>` with the command that writes prd.md, pipeline_state.yaml "
+            "and pipeline_summary.md under $AGENT_SPEC_ROOT (the transaction sets AGENT_SPEC_ROOT and "
+            "AGENT_SPEC_NEXT_VERSION for it).")
 
 
 def owner_route_steps_prompt(args, environ) -> str:
@@ -1861,11 +1876,16 @@ def owner_route_steps_prompt(args, environ) -> str:
         import dispatch_stage_advance
         nodes = [n for n in route.get("nodes") or [] if isinstance(n, dict) and n.get("id")]
         stages = [n for n in nodes if _dispatchable_stage(n)]
-        transactions = [n for n in nodes if _owner_spec_transaction(n)]
+        worktree = getattr(args, "worktree", None) or route.get("cwd")
+        transactions = {n["id"] for n in nodes if route.get("artifact_root") and worktree
+                        and _owner_spec_transaction(route, n)}
         if not stages and not transactions:
             return ""
         if one_shot_review_route(route):
-            return one_shot_review_prompt(route, route_file)
+            review = one_shot_review_prompt(route, route_file)
+            if "one-shot" in transactions:
+                return _owner_spec_transaction_prompt(route, route_file, "one-shot", worktree) + "\n\n" + review
+            return review
         ready = [n["id"] for n in dispatch_stage_advance.runnable_successors(route, frozenset(), frozenset())]
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
         return ""
@@ -1911,7 +1931,6 @@ def owner_route_steps_prompt(args, environ) -> str:
                      "outputs, then publish its marker with "
                      f"`{inline_complete_command(inline_node, evidence)}`. "
                      "Other stages have their own printed completion command below.")
-    worktree = getattr(args, "worktree", None) or route.get("cwd")
     lines.append(f"Outputs under {str(output_dir).rstrip('/')}/:" if output_dir else
                  "Outputs (cycle unbound; names are relative to the cycle output directory the runtime binds):")
     for number, node in enumerate(order, 1):
@@ -1924,12 +1943,8 @@ def owner_route_steps_prompt(args, environ) -> str:
         step = human_run_step(route, route_file, node, getattr(args, "jobs_path", None), owner=True)
         if step:
             lines.append(f"   {step}")
-        if _owner_spec_transaction(node) and route.get("artifact_root") and worktree:
-            lines.append(f"   Run: `{spec_transaction_command(route, route_file, node['id'], worktree)}`"
-                         + (" once every node it runs after is finished" if after else "") + ". "
-                         "Replace only `<apply command>` with the command that writes prd.md, pipeline_state.yaml "
-                         "and pipeline_summary.md under $AGENT_SPEC_ROOT (the transaction sets AGENT_SPEC_ROOT and "
-                         "AGENT_SPEC_NEXT_VERSION for it).")
+        if node["id"] in transactions:
+            lines.append("   " + _owner_spec_transaction_prompt(route, route_file, node["id"], worktree, after=bool(after)))
         if _dispatchable_stage(node):
             if node["id"] != first:
                 lines.append(f"   Start: `{route_start_command(route_file, node['id'])}`")
@@ -3052,6 +3067,13 @@ def contract_read_prompt(args, harness: str) -> str:
     return promotion + _contract_read_prompt(args, harness)
 
 
+def owner_runtime_commands_prompt(assigned_contract: str) -> str:
+    parent_command = (" or a complete spec-transaction command from the parent's `correct` input for the same "
+                      "route, node, and worktree" if assigned_contract == "autopilot-code" else "")
+    return (f"Run only the commands your Route steps and the latest receipt print{parent_command}. "
+            "You must never assemble a runtime command yourself.")
+
+
 def _contract_read_prompt(args, harness: str) -> str:
     """One contract-loading instruction; frame units are already injected."""
     if args.worker_type == "frame":
@@ -3060,8 +3082,7 @@ def _contract_read_prompt(args, harness: str) -> str:
     if args.worker_type == "owner":
         # Absolute: an owner usually runs in another project, where a relative path misses.
         return (f"- Read only `{_REPO_ROOT}/capabilities/{args.assigned_contract}/references/owner-execution.md`. "
-                "Run only the commands your Route steps and the latest receipt print; "
-                "never assemble a runtime command yourself. Read another reference or `core/` "
+                f"{owner_runtime_commands_prompt(args.assigned_contract)} Read another reference or `core/` "
                 "only when a receipt names that section.\n")
     if harness == "codex":
         line = (f"- Read only $AGENT_HOME/adapters/codex/skills/{args.assigned_contract}/SKILL.md; "

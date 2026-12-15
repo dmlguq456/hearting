@@ -7,6 +7,8 @@ import hashlib
 import json
 import importlib.util
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -446,6 +448,75 @@ class WorkerDispatchPromptTest(unittest.TestCase):
                     blocks[harness] = prompt[prompt.index("Route steps (sealed route"):].split("\n\n")[0]
             self.assertEqual(len(set(blocks.values())), 1)
 
+    def test_solo_code_owner_gets_one_spec_command_before_any_review_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worktree = Path(tmp) / "linked worktree"
+            worktree.mkdir()
+            artifact = Path(tmp) / "artifact root"
+            artifact.mkdir()
+            for intensity in ("quick", "standard", "strong"):
+                for verdict in (None, "spec-significant: player behavior"):
+                    with self.subTest(intensity=intensity, verdict=verdict):
+                        route = FORM.R.compose_route(
+                            capability="autopilot-code", capability_mode="dev", shape="solo", graph=None,
+                            intensity=intensity, slug="spec-command", cwd=worktree, artifact_root=artifact,
+                            spec_read="fixture", drift_verdict=verdict, unassigned=True,
+                            registered_headless_evidence=FORM.T.registered_headless(),
+                            dispatch_evidence={"tuples": [dict(FORM.T.nested("claude", "codex"),
+                                                              checked_worktree=str(worktree))]},
+                            work_request={"text": "Change one player behavior", "owner_harness": None})
+                        node = next(row for row in route["nodes"] if row["id"] == "one-shot")
+                        self.assertIn("spec/**", node["write_scope"])
+                        route_file = artifact / ".runtime" / "routes" / (route["route_id"] + ".json")
+                        route_file.parent.mkdir(parents=True, exist_ok=True)
+                        route_file.write_text(json.dumps(route), encoding="utf-8")
+                        commands = set()
+                        for harness, (wrapper, model, _) in ADAPTERS.items():
+                            with self.subTest(harness=harness):
+                                spec = importlib.util.spec_from_file_location(f"code_spec_steps_{harness}", wrapper)
+                                module = importlib.util.module_from_spec(spec)
+                                spec.loader.exec_module(module)
+                                args = module.parser().parse_args([
+                                    "--worktree", str(worktree), "--slug", "spec-command", "--capability", "autopilot-code",
+                                    "--capability-mode", "dev", "--intensity", intensity, "--dispatch-depth", "1",
+                                    "--worker-type", "owner", "--unit", "_kernel/owner", "--prompt-text", "TASK",
+                                    "--jobs", str(Path(tmp) / "jobs.log"), *model])
+                                args.artifact_root = str(artifact)
+                                args.owner_route_binding = SimpleNamespace(route_file=str(route_file),
+                                                                            route_id=route["route_id"],
+                                                                            route_hash=route["route_hash"])
+                                renderer = module.prompt if harness == "opencode" else module.dispatch_prompt
+                                with mock.patch.dict(os.environ, {"AGENT_ARTIFACT_OUTPUT_DIR": str(artifact / "artifacts")}):
+                                    prompt, _ = renderer(args)
+                                printed = re.findall(r"`(python3 [^`]*spec-transaction\.py run [^`]+)`", prompt)
+                                self.assertEqual(len(printed), 1, "expected one transaction command in the owner prompt")
+                                command = printed[0]
+                                commands.add(command)
+                                self.assertEqual(shlex.split(command.removesuffix(" <apply command>"))[3:],
+                                                 ["--artifact-root", str(artifact), "--worktree", str(worktree),
+                                                  "--route", str(route_file), "--node", "one-shot", "--"])
+                                self.assertTrue(command.endswith("-- <apply command>"))
+                                instruction = next(line for line in prompt.splitlines() if command in line)
+                                self.assertIn("within-spec work or an explicit user deferral", instruction)
+                                self.assertIn("before implementation", instruction)
+                                if intensity != "quick":
+                                    start = WB.route_start_command(route_file, "impl-review")
+                                    self.assertEqual(prompt.count(start), 1)
+                                    self.assertLess(prompt.index(command), prompt.index(start))
+                        self.assertEqual(len(commands), 1)
+
+    def test_compose_leaves_an_unsupplied_drift_judgment_to_owner_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for verdict in (None, "within-spec", "spec-significant: reviewer judgment"):
+                with self.subTest(verdict=verdict):
+                    route = FORM.R.compose_route(
+                        capability="autopilot-code", capability_mode="dev", shape="solo", graph=None,
+                        slug="drift-default", cwd=tmp, artifact_root=Path(tmp) / "reports",
+                        spec_read="fixture", drift_verdict=verdict, unassigned=True,
+                        registered_headless_evidence=FORM.T.registered_headless())
+                    self.assertEqual(route["tracked_gate_evidence"]["drift_verdict"],
+                                     verdict or "pending: owner preflight determines spec significance")
+
 
 class FrameAssignmentPromptTest(unittest.TestCase):
     def test_real_adapter_prompts_distinguish_goal_report_from_current_frame_output(self):
@@ -778,6 +849,47 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
                 self.assertEqual([row["id"] for row in rows], ids)
                 self.assertNotIn("supersedes conflicting earlier", text)
         return rows
+
+    def test_replacement_code_owner_can_run_a_bound_spec_command_from_parent_correction(self):
+        import unit_continue
+        from dispatch_headless_main import launch_policy_prompt
+        from dispatch_owner_input import initialize_owner_input
+        from dispatch_replacement import _correction_context
+
+        route, path = self.admitted(shape="solo", intensity="quick", slug="spec-command-correction")
+        env = FORM.T.P.prepare_route_artifact_env(path, start=True, jobs=self.jobs)
+        edit = Path(env["AGENT_ARTIFACT_OUTPUT_DIR"]) / "spec-edit.py"
+        command = shlex.join(["hearting", "run", "spec-transaction", "run", "--artifact-root", str(self.root),
+                              "--worktree", route["cwd"], "--route", str(path), "--node", "one-shot",
+                              "--reference", "ref_" + "a" * 32, "--", "python3", str(edit)])
+        original = unique_attempt_id("att-spec-command-original")
+        self.seed_correction_owner(route, path, original, note="dead-worker-blocked",
+                                   failure_class="blocked")
+        initialize_owner_input(self.jobs, original, "codex-active-turn")
+        self.jobs.write_text(self.jobs.read_text().replace("\topen\t", "\tdone\t", 1))
+        self.assertTrue(self.submit_correction(original, "spec-command", command)["retained"])
+        recovery = _correction_context(self.jobs, original, {"source_result": "BLOCKED"})
+        row = json.dumps({"id": "spec-command", "text": command})
+        rule = ("a complete spec-transaction command from the parent's `correct` input for the same "
+                "route, node, and worktree")
+        prompts = self.adapter_prompts(route, path, node="owner")
+        args = SimpleNamespace(worker_type="owner", assigned_contract="autopilot-code", worktree=route["cwd"],
+                               automatic_retry_of=original, route_node="one-shot", route_file=str(path))
+        resumed = unit_continue.owner_turn_prompt(
+            args, unit_continue.SessionPlan("resumed", "", "ses", ""), launch_policy_prompt(args), "old prompt",
+            recovery, self.jobs)
+        self.assertIn(row, resumed)
+        for harness in ADAPTERS:
+            with self.subTest(harness=harness):
+                fresh = unit_continue.owner_turn_prompt(
+                    args, unit_continue.SessionPlan("fresh", "session-missing", "", ""), "", prompts[harness],
+                    recovery, self.jobs)
+                self.assertIn(row, fresh)
+                self.assertEqual(fresh.count(rule), 1)
+                self.assertEqual(resumed.count(rule), 1)
+                self.assertIn("never assemble a runtime command yourself", resumed)
+        contract = ROOT / "capabilities/autopilot-code/references/owner-execution.md"
+        self.assertIn(rule, contract.read_text(encoding="utf-8"))
 
     def test_replacement_children_get_the_owner_list_including_the_answer_after_the_claim(self):
         from dispatch_owner_input import _digest, _path, initialize_owner_input

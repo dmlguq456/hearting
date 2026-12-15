@@ -370,7 +370,7 @@ class CellTexts(Cell):
         self.assertNotIn("Start now", text)
         self.assertNotIn("conductor", text)
 
-    def test_the_other_owners_hear_what_they_always_heard(self):
+    def test_quick_code_and_staged_owners_get_their_own_route_steps(self):
         team = self.preset("autopilot-code", "dev", "standard")
         args = self.owner_args(team)
         steps = W.owner_route_steps_prompt(args, {})
@@ -378,7 +378,10 @@ class CellTexts(Cell):
         self.assertNotIn("independent review (", steps)
         quick = self.compose(shape="solo", slug="texts-quick")
         quick_args = self.owner_args(quick)
-        self.assertEqual(W.owner_route_steps_prompt(quick_args, {}), "")
+        quick_steps = W.owner_route_steps_prompt(quick_args, {})
+        transaction = W.spec_transaction_command(quick, quick_args.route_file, "one-shot", quick["cwd"])
+        self.assertEqual(quick_steps.count(f"`{transaction}`"), 1)
+        self.assertNotIn("stage-dispatch-fallback.py", quick_steps)
         self.assertEqual(W.owner_inline_marker_prompt(quick_args), "")
         # a route with a depth-2 stage run by an owner that is no maker keeps the inline-completion advice
         refine = self.preset("autopilot-refine", "default", "standard")

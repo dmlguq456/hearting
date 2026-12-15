@@ -944,6 +944,33 @@ class NodeScopeTest(unittest.TestCase):
             prompt = W.declared_scope_prompt(args, {"AGENT_ARTIFACT_OUTPUT_DIR": tmp + "/artifacts"})
             self.assertNotIn("project_output_root=", prompt)
 
+    def test_owner_keeps_out_of_scope_research_and_design_results_in_the_cycle(self):
+        for capability, scope, filename in (
+            ("autopilot-research", "research/<topic>/**", "PC9-RESULT.md"),
+            ("autopilot-design", "designs/**", "NEWREC-DESIGN-RESULT.md"),
+        ):
+            with self.subTest(capability=capability), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                output = root / "campaigns/demo/cycle/artifacts"
+                requested = root / "campaigns/demo/APP-PC/PAR-1215" / filename
+                route = {"capability": capability, "cwd": str(root / "project"), "delivers": "deliverable",
+                         "nodes": [{"id": "one-shot", "kind": "capability-owner", "unit": "_kernel/owner",
+                                    "dispatch_depth": 1, "terminal": True, "write_scope": [scope, "render-output"]}]}
+                route_file = root / "route.json"
+                route_file.write_text(json.dumps(route), encoding="utf-8")
+                args = SimpleNamespace(worker_type="owner", route_file=str(route_file), route_node=None)
+                env = {"AGENT_ARTIFACT_OUTPUT_DIR": str(output)}
+                task = W.assignment_prompt(args, f"Write the result to {requested}", env)
+                self.assertIn(str(requested), task)
+                declared = W.declared_scope_prompt(args, env)
+                self.assertIn(str(output / scope), declared)
+                self.assertNotIn(str(requested), declared)
+                self.assertIn("target.json", declared)
+                contract = " ".join(W.render_worker_bootstrap(ROOT, "owner").split())
+                for clause in ("result path outside your declared write scope", "finish the result in the cycle",
+                               "record both paths in your report", "complete normally", "parent handles any shared copy"):
+                    self.assertTrue(clause in contract, f"missing owner instruction: {clause}")
+
     def test_result_scope_uses_sealed_purpose_and_only_approved_applies(self):
         recipes = json.loads((ROOT / "capabilities" / "topologies.json").read_text())["recipes"]
         for name, node_id in (("autopilot-design", "handoff"), ("autopilot-research", "report")):
