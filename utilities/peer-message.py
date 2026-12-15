@@ -3169,6 +3169,23 @@ def _request_withdrawn(row):
         return False
 
 
+def _request_send_held(row, recipient, *, first_input=False):
+    """Only a new OpenCode request send requires positive proof of its seal.
+
+    Keep the runner's cancellation decision separate: an unreadable record
+    means try again, never cancel the delivery duty.
+    """
+    seal = row.get("request")
+    if (first_input or recipient.get("harness") != "opencode" or row.get("state") != "pending"
+            or not isinstance(seal, dict) or seal.get("role") not in ("request", "followup")):
+        return _request_withdrawn(row)
+    try:
+        import peer_request
+        return not peer_request.current_transfer(row)
+    except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return True
+
+
 def _registered_delivery_settled(row, *, read_context=None):
     try:
         from peer_obligations import registered_delivery_settled
@@ -3215,6 +3232,9 @@ def pending_messages(recipient, *, deadline=None):
                     except (OSError, ValueError):
                         continue
                     if terminal:
+                        continue
+                    # A held request must not consume a slot in the first five.
+                    if row.get("request") and _request_send_held(row, recipient):
                         continue
                 rows.append(row)
     return rows
@@ -3741,7 +3761,7 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
         if (not row or (row["state"] != "pending" and not recover_hook_context)
                 or not _pending_target_matches(row, recipient)):
             return None
-        if _request_withdrawn(row):
+        if _request_send_held(row, recipient):
             return None
         if _registered_delivery_settled(row):
             return None
@@ -3818,7 +3838,7 @@ def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None):
                 or (not claim.get("first_input")
                     and not _pending_target_matches(current, recipient))
                 or _registered_delivery_settled(current)
-                or _request_withdrawn(current)
+                or _request_send_held(current, recipient, first_input=claim.get("first_input"))
                 or opencode_terminal):
             # A request revision cancelled or superseded after its reservation is
             # not written; this is the same pending lock a cancel reads it under.
