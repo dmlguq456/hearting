@@ -495,6 +495,9 @@ def _session_records(snapshot, now, resolver):
             "tokens": _context_tokens(session),
             "rest_since": _num(_get(session, "mtime")) if state == "idle" else None,
         }
+        stage = _text(_get(session, "tidy_stage"))
+        if stage and state not in ("dead", "stale"):
+            record["tidy_stage"] = stage
         if (_get(session, "_resume_attention") == "stopped"
                 and state not in ("working", "dead", "stale") and not record["ask"]):
             record["restart"] = "stopped"

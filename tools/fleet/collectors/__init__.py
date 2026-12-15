@@ -461,6 +461,7 @@ def shell_upgrade_view(sessions):
         by_key.setdefault((row.get("harness"), row.get("sid")), []).append(row)
     for session in sessions:
         session.shell_upgrade_reason = None
+        session.tidy_stage = ""
         sids = [sid for sid in (session.session_id,
                                 *(getattr(session, "session_aliases", None) or ())) if sid]
         rows = [row for sid in sids for row in by_key.get((session.harness, sid), ())]
@@ -469,20 +470,43 @@ def shell_upgrade_view(sessions):
         binding = rows[0]
         try:
             session.old_shell = session_shell.release_behind(binding) is True
-            # A merged background row describes the viewer's window. For all
-            # other rows the row's own native birth must match the binding.
-            viewer = getattr(session, "_parked_viewer_process", None)
-            if viewer is not None or getattr(session, "_parked_viewer", None):
-                if not isinstance(viewer, (tuple, list)) or len(viewer) != 2:
-                    continue
-                pid, start = viewer
-            else:
-                pid, start = getattr(session, "pid", None), getattr(session, "proc_start", None)
-            if (session.old_shell and type(pid) is int and pid > 1 and isinstance(start, str) and start
-                    and binding.get("native_pid") == pid and binding.get("native_start") == start):
-                session.shell_upgrade_reason = session_shell.upgrade_wait_reason(binding)
         except Exception:
-            pass
+            session.old_shell = False
+        # A merged background row describes the viewer's window. For all
+        # other rows the row's own native birth must match the binding.
+        viewer = getattr(session, "_parked_viewer_process", None)
+        if viewer is not None or getattr(session, "_parked_viewer", None):
+            if not isinstance(viewer, (tuple, list)) or len(viewer) != 2:
+                continue
+            pid, start = viewer
+        else:
+            pid, start = getattr(session, "pid", None), getattr(session, "proc_start", None)
+        birth_ok = (type(pid) is int and pid > 1 and isinstance(start, str) and bool(start)
+                    and binding.get("native_pid") == pid and binding.get("native_start") == start)
+        expected_sid = (getattr(session, "_parked_viewer", None)
+                        if viewer is not None or getattr(session, "_parked_viewer", None)
+                        else session.session_id)
+        if birth_ok and binding.get("sid") == expected_sid:
+            # Only a window with an active stage needs the more expensive
+            # result lookup. As in the panel, a waiting result takes priority.
+            try:
+                from .steward import _shell_seat
+                import session_tidy
+
+                pane = _shell_seat(session.harness, expected_sid, pid, binding=binding)
+                if pane is not None:
+                    seat = session_tidy.session_seat(pane, session.harness, expected_sid)
+                    stage, _ = session_tidy.stage_notice_display(seat, session.harness, expected_sid)
+                    if stage and not session_tidy.waiting_notice_display(
+                            seat, session.harness, expected_sid, with_level=True)[0]:
+                        session.tidy_stage = stage
+            except Exception:
+                session.tidy_stage = ""
+        if session.old_shell and birth_ok:
+            try:
+                session.shell_upgrade_reason = session_shell.upgrade_wait_reason(binding)
+            except Exception:
+                pass
 
 
 # Where a row's window is, display only: what a viewer hands to the session it holds.

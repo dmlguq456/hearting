@@ -6085,7 +6085,13 @@ def statusline_tidy_notice(harness, session_id):
     while no result waits, the in-progress stage line stands in the same place."""
     try:
         import session_tidy
-        seat = session_tidy.resolve_seat(harness, env={}, sid=session_id)
+        try:
+            from session_shell import reservation_pane_seat
+            seat = reservation_pane_seat(harness, session_id, pid=os.getpid())
+        except Exception:
+            seat = None
+        if seat is None:
+            seat = session_tidy.resolve_seat(harness, env={}, sid=session_id)
         text, _paths = session_tidy.waiting_notice_display(seat, harness, session_id)
         if not text:
             text, _paths = session_tidy.stage_notice_display(seat, harness, session_id)
