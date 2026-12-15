@@ -642,12 +642,12 @@ class Batch:
                 self.result["rejected"].append({"index": index, "kind": kind, "reason": "preference-keyed"})
                 continue
             if kind == "supersede" and action.get("new_ref"):
-                addition = refs.get(action["new_ref"])
-                if not addition:
+                target_write = refs.get(action["new_ref"])
+                if not target_write:
                     self.result["rejected"].append({"index": index, "kind": kind,
                                                     "reason": "new-ref-not-created"})
                     continue
-                self._supersede(index, action["old_id"], addition)
+                self._supersede(index, action["old_id"], target_write)
                 old_used.add(action["old_id"])
                 continue
             if kind == "add":
@@ -683,22 +683,26 @@ class Batch:
             if made is None:
                 self.result["skipped"].append({"kind": kind, "reason": why, "index": index})
                 continue
-            rid, addition = made[:2]
+            rid, target_write = made[:2]
             if made[2:] == ("updated",):  # the same rule said later: no new record
                 self.result["preference_updated"].append(rid)
+                # A reference follows this batch's own update of the same rule.
+                for name, prior in refs.items():
+                    if prior["id"] == rid:
+                        refs[name] = target_write
                 continue
             remaining -= 1
             if kind == "add" or (pref and keyed and target is None):
                 self.result["added"].append(rid)
                 if action.get("new_ref"):
-                    refs[str(action["new_ref"])] = addition
+                    refs[str(action["new_ref"])] = target_write
             else:
-                self._supersede(index, action["old_id"], addition, created=True)
+                self._supersede(index, action["old_id"], target_write, created=True)
                 old_used.add(action["old_id"])
 
-    def _supersede(self, index: int, old_id: str, addition: dict, created: bool = False) -> None:
+    def _supersede(self, index: int, old_id: str, target_write: dict, created: bool = False) -> None:
         mem = self.mem
-        new_id = addition["id"]
+        new_id = target_write["id"]
         op = None
         changed = False
 
@@ -706,7 +710,7 @@ class Batch:
             # Linking advances the target's head. Check the original write
             # before the link can obscure another writer's intervening update.
             nonlocal changed
-            changed = not _matches_journal_write(mem, con, addition, self.journal.doc["ops"])
+            changed = not _matches_journal_write(mem, con, target_write, self.journal.doc["ops"])
             return changed
 
         def journal_write(con, operation_id):
@@ -728,7 +732,7 @@ class Batch:
                 # Cleanup also checks ownership under its own write lock.
                 marker = _marker(mem, self.batch_id, self.pkey, self.cwd)
                 if marker:
-                    _takedown(mem, new_id, marker, addition, self.journal.doc["ops"])
+                    _takedown(mem, new_id, marker, target_write, self.journal.doc["ops"])
             return
         self.journal.done(op)
         if created and new_id in self.result["added"]:
