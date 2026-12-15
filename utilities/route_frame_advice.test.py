@@ -41,6 +41,54 @@ ADAPTERS = "Align adapters/claude/a.py with adapters/codex/b.py"
 
 
 class FrameAdviceTest(F.FramedBase):
+    def test_research_delivers_is_optional_and_sealed(self):
+        for purpose in ("deliverable", "reference", None):
+            route = self.route("Research topic", capability="autopilot-research",
+                               capability_mode="market", delivers=purpose)
+            self.assertEqual(route.get("delivers"), purpose)
+            self.assertEqual(route["route_hash"], R.route_hash(route))
+
+    def test_existing_result_path_advice_outside_hearting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "assets").mkdir()
+            (root / "assets/logo.svg").write_text("logo")
+            route = {**self.route("assets/logo.svg를 교체", capability="autopilot-design"), "cwd": str(root)}
+            self.assertEqual(SCOPE.frame_advice(route), [("result-path", "assets/logo.svg")])
+            self.assertIn("--replace assets/logo.svg", SCOPE.frame_advice_reason(SCOPE.frame_advice(route),
+                          SCOPE.UI_TEXT.translator()))
+            self.assertEqual(SCOPE.frame_advice({**route, "capability": "autopilot-code"}), [])
+            (root / "assets/logo.svg").unlink()
+            (root / "assets/logo.svg").symlink_to(root / "absent")
+            self.assertEqual(SCOPE.frame_advice(route), [])
+
+    def test_replace_is_sealed_only_for_existing_non_symlink_project_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "assets").mkdir()
+            (root / "assets/logo.svg").write_text("logo")
+            route = self.route("Replace logo", capability="autopilot-design", cwd=str(root),
+                               replaces=["assets/logo.svg"])
+            self.assertEqual(route["replaces"], ["assets/logo.svg"])
+            self.assertEqual(route["route_hash"], R.route_hash(route))
+            with self.assertRaises(ValueError):
+                self.route("Replace logo", capability="autopilot-design", cwd=str(root),
+                           replaces=["assets/../assets/logo.svg"])
+            with self.assertRaises(ValueError):
+                self.route("Replace logo", capability="autopilot-code", cwd=str(root),
+                           replaces=["assets/logo.svg"])
+
+    def test_chosen_is_bound_in_the_route_and_appears_in_the_worker_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "option.html"
+            target.write_text("selected")
+            route = self.route("Build the chosen screen", capability="autopilot-code", cwd=str(root),
+                               chosen=[str(target)])
+            self.assertEqual(route["chosen"][0]["match"], "outside-cycle")
+            self.assertEqual(route["chosen"][0]["path"], str(target))
+            self.assertEqual(route["route_hash"], R.route_hash(route))
+
     def route(self, text, **kw):
         arguments = dict(capability="autopilot-code", shape="solo", slug="advice-fixture",
                          registered_headless_evidence=T.registered_headless(),

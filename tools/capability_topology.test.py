@@ -65,7 +65,7 @@ PRESERVED_FULL_FIELD_DIGESTS = {
         "c04f23733b6f6ad650d53b8997143b735c771631b5eaa8fb8679bb2f38555cbc",
     ),
     ("autopilot-design", ('default', 'media')): (
-        "ada624f2f8ce6303a9be8e064525353a7a3099037494118552b16868af067389",
+        "eb8e6027831b9e5120d7c5cdf2b644e78df0cc0434372ce70cb06cd100f1da31",
         "535ac7afb655d7d8040841733ed2b46bb7cb7d467279b7ed83cf34496659fca5",
     ),
     # Routing piece 11 (writing half): draft-production runs editorial/write (was research/research-survey).
@@ -88,7 +88,7 @@ PRESERVED_FULL_FIELD_DIGESTS = {
         "e3ccd3e7ac35fe27b3fa77ae5a9744d8dbee11c8ccf223a1c258aaaf905d889d",
     ),
     ("autopilot-research", ('academic', 'market', 'technology')): (
-        "8b9ddb8934f860c3ecd1cc53cbd25435e4516b82b2b2f5a0de5c40f45032a0b2",
+        "b0f70e0248dd5edde33c7522a34ba81dd0845b8d33882111f278f46d5148d11b",
         "200eacddabdd14d82ffc0da1233434eb9d78ed3a64a0f9ee3f925523559543e9",
     ),
     ("autopilot-ship", ('default',)): (

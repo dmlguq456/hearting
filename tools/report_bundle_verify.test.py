@@ -485,6 +485,40 @@ class BundleV2Tests(unittest.TestCase):
             with self.assertRaisesRegex(B.BundleError, "collision"): B._rename_noreplace(source, target)
             self.assertTrue(source.is_dir()); self.assertTrue(target.is_dir())
 
+    def test_deliverable_open_checks_the_published_payload_before_using_it(self):
+        import deliverables
+        with tempfile.TemporaryDirectory(prefix="bound-bundle-") as temporary:
+            base = Path(temporary)
+            root = base / ".agent_reports"
+            source = root / "campaigns/fixture/report"
+            source.mkdir(parents=True)
+            manifest, _ = self.prose(source)
+            store = base / "store"
+            store.mkdir()
+            publication = B.publish(source, "proj", "exp", "v1", store)
+            publication["manifest_sha256"] = digest(manifest)
+            identifier = "art_" + "a" * 32
+            group = root / deliverables.LIST_DIR / "groups" / ("a" * 32) / "summary.json"
+            item = {"id": identifier, "role": "deliverable", "unit": "folder", "path": str(source),
+                    "note": "published-unverified", "version": {"kind": "unknown"}, "publication": publication}
+            deliverables._write_projection(group, {"keys": ["id:" + identifier], "items": [item]})
+            digest_before = digest(store / "proj/exp/v1/report/report_manifest.json")
+            import artifact_entrance
+            with (mock.patch.dict(os.environ, {"REPORT_BUNDLE_ROOT": str(store)}),
+                  mock.patch.object(artifact_entrance, "request_refresh")):
+                result = deliverables.open_target(root, identifier)
+                self.assertEqual((result["location_class"], Path(result["path"])),
+                                 ("bundle", store / "proj/exp/v1/report/index.html"))
+                (store / "proj/exp/v1/report/index.html").write_text("<h1>Different bytes</h1>")
+                self.assertEqual(digest(store / "proj/exp/v1/report/report_manifest.json"), digest_before)
+                result = deliverables.open_target(root, identifier)
+                self.assertEqual((result["path"], result["note"]), (str(source), "published-unverified"))
+            missing = base / "another-store"
+            missing.mkdir()
+            with (mock.patch.dict(os.environ, {"REPORT_BUNDLE_ROOT": str(missing)}),
+                  mock.patch.object(artifact_entrance, "request_refresh")):
+                self.assertEqual(deliverables.open_target(root, identifier)["path"], str(source))
+
     def test_publish_uses_unsupported_filesystem_fallback_and_preserves_bytes(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td); source = base / "source"; source.mkdir(); self.prose(source)

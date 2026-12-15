@@ -929,6 +929,46 @@ class WorkerBootstrapTest(unittest.TestCase):
 
 
 class NodeScopeTest(unittest.TestCase):
+    def test_quick_owner_without_node_argument_gets_its_result_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            route_file = Path(tmp) / "route.json"
+            route = {"capability": "autopilot-design", "cwd": tmp, "nodes": [{"id": "one-shot",
+                     "kind": "capability-owner", "unit": "_kernel/owner", "dispatch_depth": 1,
+                     "write_scope": ["designs/**", "render-output"], "outputs": ["designs/**"]}]}
+            route_file.write_text(json.dumps(route))
+            args = SimpleNamespace(worker_type="owner", route_file=str(route_file), route_node=None)
+            prompt = W.declared_scope_prompt(args, {"AGENT_ARTIFACT_OUTPUT_DIR": tmp + "/artifacts"})
+            self.assertIn("project_output_root=", prompt)
+            route["capability"] = "autopilot-research"
+            route_file.write_text(json.dumps(route))
+            prompt = W.declared_scope_prompt(args, {"AGENT_ARTIFACT_OUTPUT_DIR": tmp + "/artifacts"})
+            self.assertNotIn("project_output_root=", prompt)
+
+    def test_result_scope_uses_sealed_purpose_and_only_approved_applies(self):
+        recipes = json.loads((ROOT / "capabilities" / "topologies.json").read_text())["recipes"]
+        for name, node_id in (("autopilot-design", "handoff"), ("autopilot-research", "report")):
+            recipe = next(row for row in recipes if row["capability"] == name)
+            node = next(row for row in recipe["standard_plus"]["nodes"] if row["id"] == node_id)
+            for scopes in (node["write_scope"], recipe["quick"]["write_scope"]):
+                self.assertIn("render-output", scopes)
+                scope = W.NodeScope("/artifacts", "/project", ("report/**",), tuple(scopes), "env")
+                route = {"capability": name, "delivers": "deliverable"}
+                prompt = W.node_scope_prompt(scope, route)
+                self.assertIn("project_output_root=/project", prompt)
+                self.assertIn('"applied": false', prompt)
+                if name == "autopilot-research":
+                    for purpose in (None, "reference"):
+                        self.assertNotIn("project_output_root", W.node_scope_prompt(scope, {**route, "delivers": purpose}))
+        code = W.NodeScope("/artifacts", "/worktree", (), ("source-scoped",), "env")
+        route = {"capability": "autopilot-code", "applies": [
+            {"path": "assets/logo.svg", "copy": "copy/logo.svg", "sha256": "a" * 64}],
+            "chosen": [{"path": "option.html", "sha256": "b" * 64, "match": "changed-after-completion", "completed_sha256": "c" * 64}]}
+        prompt = W.node_scope_prompt(code, route, "/route.json")
+        self.assertIn("deliverables apply-check --route /route.json", prompt)
+        self.assertIn("normal edit", prompt)
+        self.assertIn("now differs from the finished design result", prompt)
+        self.assertNotIn("Approved to replace", W.node_scope_prompt(code, {"capability": "autopilot-code", "hands_over": ["assets/logo.svg"]}))
+
     """Item 7: a stage worker's prompt must carry the route node's resolved
     (absolute) scope -- env binding first, the owner's producer binding
     second, and an explicit unbound statement when neither is available."""

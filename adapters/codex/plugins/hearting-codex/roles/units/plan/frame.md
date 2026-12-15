@@ -157,6 +157,8 @@ created: {YYYY-MM-DD}
          graph: [eval-run, metrics, report]   # team only; stage ids or capability:stage[:unit] from the catalogue; never a frame stage
          intensity: standard     # optional; direct fixes direct, solo allows quick, or standard and higher where its kind declares a one-shot review, and team allows standard and higher
          cwd: /path/to/task-repository  # optional: existing checkout or requested new repository; relative to the frame's cwd
+         # delivers: deliverable  # optional on a research/design leg: deliverable | reference
+         # applies: [assets/logo.svg]  # optional on a code leg: approved tracked replacements
          why: "one sentence"
          done_when:              # optional, 1-5: what shows this leg is finished (a sentence or {text, check})
            - "the abort tests pass"
@@ -167,6 +169,10 @@ created: {YYYY-MM-DD}
          extra_stages: [{id, unit, after, verify}]          # optional: compiled as node plan-<id> after `after`, shaped on a catalogue check/measurement stage of that unit (never one that edits source)
      execution_scope: complete   # optional: complete (default: the legs run through to the end) | report (stop after each leg; the next leg starts only on the person's word)
    ```
+
+   When a tracked file needs replacing, follow the design or research leg with
+   a code leg and put that path in its `applies`; `hands_over` names material
+   to read.
 
    When a later leg must wait for the person's approval of an earlier leg's
    result, write `execution_scope: report`. The `summary` sentence does not make

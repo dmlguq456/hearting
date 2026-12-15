@@ -148,6 +148,9 @@ campaign or parent does not prevent the next work from starting. Generated
 locator and producer records are bookkeeping, not locks on the files. Recorded
 completion remains a past result, distinct from new completion or execution
 authority. Cleanup leaves running work and deleted payloads alone.
+Deleting `.runtime/deliverables/` only rebuilds the deliverables list. Deleting
+the `deliverable-decisions*.jsonl` pieces drops a person's deliverable decisions
+(confirm, retire, move, add); deleting both rebuilds the list from surviving sources.
 
 Route-child and cycle-route lookups may keep a disposable on-disk index bound
 to the current directory listing digest. Writers maintain it as part of their
@@ -221,7 +224,7 @@ never orders a move or a delete.
 | `notes/`, `proposals/`, `spec-research-alternative/`, `research-alternative/` | present containers whose owner is not declared — recognized, not adopted | `C-LEG(undeclared-container)` |
 | `.git/`, `.agents/`, `.codex/`, `.probe-*/` | runtime residue that lives beside artifacts without being one | `C-LEG(runtime-residue)` |
 | `_scratch/` | the sole exact census exclusion | `C-SCR` |
-| `README.md`, `index.html`, `all-campaigns.md`, `all-campaigns.html`, `all-spec.md`, `all-spec.html`, `recent-route-reports.md`, `recent-route-reports.html` (files) | derived read entrance that Hearting rewrites (not canonical; not an admission, census or residue input; a same-named file without the generator's `<!-- hearting:artifact-entrance v1 -->` marker stays with its owner: the generator leaves it unchanged and in place) | `C-RT` |
+| `README.md`, `index.html`, `all-deliverables.md`, `all-deliverables.html`, `all-campaigns.md`, `all-campaigns.html`, `all-spec.md`, `all-spec.html`, `recent-route-reports.md`, `recent-route-reports.html` (files) | derived read entrance that Hearting rewrites (not canonical; not an admission, census or residue input; a same-named file without the generator's `<!-- hearting:artifact-entrance v1 -->` marker stays with its owner: the generator leaves it unchanged and in place) | `C-RT` |
 | `backlog.md`, `backlog-closed.md` (files) | root documents that a person or a session writes (what was put off, `core/ARTIFACT_META.md` `backlog.md`, and the record of the jobs that are done beside it, with the day and the evidence they closed); Hearting's readers only read them, and `hearting run backlog add` writes a job into `backlog.md`. Not canonical; not an admission, census or residue input, and not entrance files (Hearting does not rewrite them). The older `backlog-closed-*.md` files are read-only history and stay where they are | `C-RT` |
 | `board.md` (file) | the project's memo board (12-08): a board to skim (12-09) the person and the agents keep together, one line per item under `## ` parts, 60 cells a line, five shown a part, the detail in a file linked at the line's end (`[›](path)`); its first line is that rule as a comment. `hearting run board` prints it as the person sees it, and its `add` and `done` write one line (a line past 60 cells is refused) through the line edits that keep every other byte; the panel's records tab shows its first items, its popup lists it under the summary lines (cut, folded and counted; the file stays as written) and writes the person's edit made with `e` (their copies wait in `.runtime/board-copies/` until saved, and the popup names one not saved). Every write holds `.runtime/board.lock` and keeps the bytes it replaced in `.runtime/board.md.bak`. The same standing as the backlog documents: not canonical, not an admission, census or residue input, not an entrance file | `C-RT` |
 
@@ -380,6 +383,8 @@ remaining file; an explicit `--primary` is kept as given. A non-support row for 
 report, summary, status document or top or component PRD (`USER_DOCUMENT_NAMES`)
 outside work-record and copy folders carries the optional `audience: "user"`;
 other rows carry none, and readers keep their own rule for them.
+`audience` marks a document a person may open; it does not make the file a
+deliverable — a completion report stays a record.
 Exact cycle-root `_internal/**` rows have support role and no authority as an automatic or explicit primary or
 terminal evidence. Without another primary candidate, the outcome has no required
 primary role.
@@ -414,6 +419,36 @@ and republishes the declaration against the current interim manifest, without
 rescanning or moving outputs. A worker `begin --node`, an omitted title, or an
 unchanged title does not rewrite title metadata. Existing identities, locators,
 other cycles, and sealed records stay unchanged.
+
+**Deliverables, work material and records.** A deliverable is the finished
+result of the work the person requested, owned by the project. Work material
+helps make it; records describe what happened. Purpose follows the route's
+result nodes, sealed `delivers`, parent relation and approved plan. A named
+path comes first, then the project's existing place for that kind of result,
+then the kind's default. A tracked file is replaced only by a code task approved
+to do so through route `applies`; a design or research request may seal its
+requested replacements as `replaces`. `chosen` carries the person's choice.
+
+Journal result rows, sealed cycles with the cycle record's `completion`, route
+fields and the person’s decision ledger are the sources. `.runtime/deliverables/`
+is a rebuildable read copy. Versions and change decisions come only from
+evidence bound when work finished; a later checkout is current state only.
+IDs come from the first source's artifact IDs. A new version replaces the current
+one only on matching prior-version evidence; otherwise it waits for confirmation.
+Optional route fields carry existing handovers; a list failure leaves work running
+without another gate, input or flag. Hearting's runtime is read-only with respect
+to project files and deliverable moves or copies. Approved code work replaces a
+file in its own work tree after the read-only `deliverables apply-check`. See
+`ARTIFACT_META.md` for the row format.
+
+| Work | Deliverable | Work material | Record |
+|---|---|---|---|
+| document | the project document named by its target record; without one, changed files are candidates | strategy, analysis, pre-change copies | `pipeline_summary.md`, reviews, `target.json` |
+| code | the repository, one per repository; each work adds a commit | `plan.md`, `checklist.md` | `dev_logs/`, `test_logs/`, `final_report.md` |
+| design | components and requested exports; each option is a candidate until handed over with `--chosen`; approved code work applies tracked files | refs, tokens, unchosen options | handoff, reviews, receipts |
+| research | the report when requested as research (`delivers: deliverable`); an unstated standalone or mixed-plan purpose is a candidate | search shards, research started under non-research work, `delivers: reference` | claim verdicts, summaries |
+| experiment | the report bundle; for a run without a report, its outputs | configs, smoke runs, raw data | run records, summaries |
+| spec | the PRD, shown in the spec section | research shards | reviews, version history |
 
 **Campaign and cycle metadata.** `campaigns/<campaign-locator>/meta.json`
 (`artifact-meta/v1`) and `.runtime/artifact-producer/v1/project-meta.json`

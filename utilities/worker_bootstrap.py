@@ -860,7 +860,8 @@ def input_sources_prompt(route, node_id) -> str:
             + ", ".join(rows) + "\n") if rows else ""
 
 
-def node_scope_prompt(scope: "NodeScope") -> str:
+def node_scope_prompt(scope: "NodeScope", route=None, route_file=None) -> str:
+    import artifact_context
     artifact_scope, source_scope = _resolved_write_scopes(scope)
     if scope.output_dir:
         outputs = _resolved_paths(scope.output_dir, scope.outputs)
@@ -873,10 +874,47 @@ def node_scope_prompt(scope: "NodeScope") -> str:
         lines.append("Cycle-wide artifact scope covers only the approved task's deliverables, not other work or cycles.")
     if source_scope:
         lines.append(f"worktree_source_scope={json.dumps(source_scope, ensure_ascii=False)}")
+    route = route or {}
     if "render-output" in scope.write_scope:
-        lines.append(f"render_root={scope.worktree_dir or 'unresolved'}. Render into the project's own output folder "
-                     "(out/ or build/ as the task names it) and reuse its cache; do not copy the folder. "
-                     "Tracked source stays read-only; keep notes and stills in the cycle records.")
+        render_node = not route or any("render/" in output for output in scope.outputs)
+        if render_node:
+            lines.append(f"render_root={scope.worktree_dir or 'unresolved'}. Render into the project's own output folder "
+                         "(out/ or build/ as the task names it) and reuse its cache; do not copy the folder. "
+                         "Tracked source stays read-only; keep notes and stills in the cycle records.")
+        elif route.get("capability") != "autopilot-research" or route.get("delivers") == "deliverable":
+            lines.append(f"project_output_root={scope.worktree_dir or 'unresolved'}. When the request names a "
+                         "project path for this result, or the project already keeps this kind of result in a folder, "
+                         "write the result there as well unless that path is tracked source (tracked source stays "
+                         "read-only; record it with \"applied\": false and a code task approved to replace it applies it), "
+                         "and name it in `target.json` in your output folder ({\"path\": …, \"from\": <cycle copy>}); "
+                         "otherwise keep it only in the cycle outputs. Keep records and drafts in the cycle.")
+    if route.get("capability") == "autopilot-code" and any(
+            artifact_context.classify_scope(value) == "source" for value in scope.write_scope):
+        for item in route.get("applies") or []:
+            if not isinstance(item, dict):
+                continue
+            path, copy, digest = item.get("path"), item.get("copy"), item.get("sha256")
+            if copy is None:
+                lines.append(f"Approved to replace `{path}`, but the previous cycle has no completed copy for it: report instead of guessing.")
+            else:
+                lines.append(f"Approved to replace `{path}` with the bytes of the cycle copy `{copy}` (sha256 `{digest}`): "
+                             f"first run `hearting run deliverables apply-check --route {shlex.quote(str(route_file)) if route_file else '<route file>'}`; "
+                             "if it reports a mismatch, do not replace — report instead of guessing. Make the replacement "
+                             "in this work tree as a normal edit. If Git changes the stored bytes of this path "
+                             "(text/eol normalization, clean filters), the results list will ask a person to confirm.")
+    for item in route.get("chosen") or []:
+        if not isinstance(item, dict):
+            continue
+        line = (f"The person chose this design: `{item.get('path')}` (sha256 `{item.get('sha256')}`). "
+                "Build from it; do not decide the look again.")
+        if item.get("match") == "changed-after-completion":
+            finished = str(item.get("completed_sha256") or "unknown")[:12]
+            current = str(item.get("sha256") or "unknown")[:12]
+            line += (f" It now differs from the finished design result (finished `{finished}`, now `{current}`); "
+                     "build from it as it is now and say so in your report — the results list keeps it waiting for confirmation.")
+        elif item.get("match") == "unverified":
+            line += " It could not be checked against the finished design result; the results list keeps it waiting for confirmation."
+        lines.append(line)
     if "target-artifact" in scope.write_scope:
         lines.append(f"project_document_root={scope.worktree_dir or 'unresolved'}. "
                      "Keep the document at the user's stated project path from the first draft; "
@@ -2643,6 +2681,14 @@ def _child_scope_environment(args, route, environ, source_worktree=None):
     return child
 
 
+def _scope_node_id(args, route):
+    node_id = getattr(args, "route_node", None)
+    if (not node_id and getattr(args, "worker_type", None) == "owner" and one_shot_owner(route)
+            and any(node.get("id") == "one-shot" for node in route.get("nodes") or [])):
+        return "one-shot"
+    return node_id
+
+
 def declared_scope_prompt(args, environ) -> str:
     """This node's declared scope (`node_scope_prompt`), resolved as `assignment_prompt` resolves it; '' without
     a route file."""
@@ -2652,10 +2698,10 @@ def declared_scope_prompt(args, environ) -> str:
     route = json.loads(Path(route_file).read_text(encoding="utf-8"))
     source_worktree = _linked_slice_source_worktree(args, route)
     scope = resolve_node_scope(
-        route, getattr(args, "route_node", None), _child_scope_environment(args, route, environ, source_worktree),
+        route, _scope_node_id(args, route), _child_scope_environment(args, route, environ, source_worktree),
         parent_attempt_id=getattr(args, "parent_attempt_id", None), route_file=route_file,
         source_worktree=source_worktree, source_worktree_verified=source_worktree is not None)
-    return node_scope_prompt(scope)
+    return node_scope_prompt(scope, route, route_file)
 
 
 def assignment_prompt(args, task: str, environ) -> str:
@@ -2669,23 +2715,30 @@ def assignment_prompt(args, task: str, environ) -> str:
         route_file = getattr(args, "route_file", None)
         if not route_file:
             plan_prompt = ""
+            owner_scope = ""
             binding = getattr(args, "owner_route_binding", None)
             bound_route_file = getattr(binding, "route_file", None)
             if getattr(args, "worker_type", None) == "owner" and bound_route_file:
                 try:
                     route = json.loads(Path(bound_route_file).read_text(encoding="utf-8"))
                     plan_prompt = plan_leg_prompt(route)
+                    if one_shot_owner(route):
+                        scope_env = _child_scope_environment(args, route, environ)
+                        scope_env["AGENT_ROUTE_FILE"] = str(bound_route_file)
+                        scope = resolve_node_scope(route, "one-shot", scope_env, route_file=bound_route_file,
+                                                   parent_attempt_id=getattr(args, "parent_attempt_id", None))
+                        owner_scope = node_scope_prompt(scope, route, bound_route_file)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     pass
             steps = owner_route_steps_prompt(args, environ)
             return (f"Assignment:\n{task.rstrip()}\n\n{completion_scope_prompt()}"
-                    f"{plan_prompt}{steps}{owner_gate_prompt(args)}"
+                    f"{plan_prompt}{owner_scope}{steps}{owner_gate_prompt(args)}"
                     f"{'' if steps else owner_inline_marker_prompt(args)}{owner_close_prompt(args)}")
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
         source_worktree = _linked_slice_source_worktree(args, route)
         scope_environment = _child_scope_environment(args, route, environ, source_worktree)
         scope = resolve_node_scope(
-            route, getattr(args, "route_node", None), scope_environment,
+            route, _scope_node_id(args, route), scope_environment,
             parent_attempt_id=getattr(args, "parent_attempt_id", None),
             route_file=route_file,
             source_worktree=source_worktree,
@@ -2698,7 +2751,7 @@ def assignment_prompt(args, task: str, environ) -> str:
         return (f"Assignment:\n{task.rstrip()}\n\n{completion_scope_prompt()}"
                 f"{assignment_hint(route, getattr(args, 'route_node', None))}"
                 f"{plan_leg}"
-                f"{node_scope_prompt(scope)}{reopened_output_prompt(args, route, scope)}"
+                f"{node_scope_prompt(scope, route, route_file)}{reopened_output_prompt(args, route, scope)}"
                 f"{node_inputs_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
                 f"{handed_over_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
                 f"{input_sources_prompt(route, getattr(args, 'route_node', None))}\n"

@@ -757,7 +757,7 @@ def build_continuation_route(
         # live inside `selection`, inherited above.)
         "composed","composed_recipe",
         # An approved route plan's leg keeps pointing at its plan when it resumes.
-        "route_plan", "framed_worktree",
+        "route_plan", "framed_worktree", "delivers", "replaces", "applies", "chosen", "repository_paths",
     )
     inheritance=ROUTE_AUTHORITY.route_in_force(source_route)
     route={key:json.loads(json.dumps(inheritance[key]))
@@ -1058,7 +1058,8 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
                   campaign_key=None, parent_cycle_id=None, profile=None, work_request=None, unassigned=False,
                   selection_pins=None, route_plan=None, frameless=False, execution_scope=None,
                   extra_stages=None, selection_only=False, capability_source=None, field=None, unit=None,
-                  campaign_default=None, shape_word=None):
+                  campaign_default=None, shape_word=None, delivers=None, preparation_key=None, replaces=None, applies=None,
+                  chosen=None):
     """Resolve every default, then compile through the ordinary sealer.
 
     `route_plan` (a binding read by `route_plan.read_route_plan`) seals `{decision, digest, index}`
@@ -1374,6 +1375,72 @@ def compose_route(*, capability, capability_mode, shape, graph, slug, cwd, artif
             request = dict(route.get("work_request") or {})
             request["text"] = request.get("text", "").rstrip() + f"\n\nExecution scope: {execution_scope}\n"
             route["work_request"] = request
+    if delivers is not None and delivers not in ("deliverable", "reference"):
+        raise ValueError("compose-delivers-invalid")
+    if route_plan is not None:
+        approved = (route_plan.get("leg") or {}).get("delivers")
+        if delivers is not None and delivers != approved:
+            print(f"approved leg value kept: delivers={approved or 'none'}", file=sys.stderr)
+        requested_purpose = approved
+    else:
+        requested_purpose = delivers
+    if route.get("capability") == "autopilot-research":
+        import deliverables
+        requested_purpose = deliverables.derive_research_delivers(
+            artifact_root, {**route, **({"delivers": requested_purpose} if requested_purpose else {})}, route_plan)
+    if requested_purpose is not None:
+        route["delivers"] = requested_purpose
+    if replaces:
+        if route.get("capability") not in ("autopilot-design", "autopilot-research"):
+            raise ValueError("compose-replace-capability-invalid")
+        import deliverables
+        route["replaces"] = deliverables.check_replaces(replaces, cwd=route["cwd"])
+    scopes = [value for node in route.get("nodes") or [] for value in node.get("write_scope") or []]
+    import artifact_context
+    if route.get("source_repository") and any(artifact_context.classify_scope(value) in ("source", "target")
+                                              for value in scopes):
+        import deliverables
+        paths = deliverables.repository_paths(route["cwd"], route["source_repository"], artifact_root=artifact_root,
+                                               preparation_key=preparation_key,
+                                               source_commit=route.get("source_commit"),
+                                               parent_cycle_id=parent_cycle_id)
+        if paths is not None:
+            route["repository_paths"] = paths
+    leg_applies = (route_plan.get("leg") or {}).get("applies") if route_plan is not None else None
+    if route_plan is not None and applies is not None and applies != leg_applies:
+        print(f"approved leg value kept: applies={leg_applies or []}", file=sys.stderr)
+    requested_applies = leg_applies if route_plan is not None else applies
+    if requested_applies:
+        if route.get("capability") != "autopilot-code":
+            raise ValueError("compose-apply-capability-invalid")
+        import deliverables
+        if not parent_cycle_id and route_plan is None:
+            raise ValueError("compose-apply-parent-required")
+        if parent_cycle_id:
+            try:
+                resolved, missing = deliverables.resolve_applies(artifact_root, parent_cycle_id, requested_applies, cwd=route["cwd"])
+            except ValueError:
+                if route_plan is None:
+                    raise
+                resolved, missing = [], requested_applies
+        else:
+            resolved, missing = [], requested_applies
+        if route_plan is None and (missing or any(not item.get("copy") or not item.get("sha256") for item in resolved)):
+            raise ValueError("compose-apply-target-missing: no matching completed unapplied copy in parent cycle")
+        by_path = {item["path"]: item for item in resolved}
+        prefix = (route.get("repository_paths") or {}).get("prefix")
+        route["applies"] = []
+        for path in requested_applies:
+            item = by_path.get(path, {"path": path, "copy": None, "sha256": None, "cycle_id": parent_cycle_id})
+            item["repo_path"] = prefix + path if prefix is not None else None
+            route["applies"].append(item)
+    if chosen:
+        import deliverables
+        try:
+            route["chosen"] = deliverables.read_chosen(artifact_root, chosen, cwd=route["cwd"],
+                                                        parent_cycle_id=parent_cycle_id)
+        except (OSError, ValueError) as exc:
+            raise ValueError("compose-chosen-path-invalid") from exc
     # The compose input provenance also participates in the route seal.
     route["route_hash"] = route_hash(route)
     route["route_id"] = ROUTE_IDENTITY.route_id_from_hash(route["route_hash"])
@@ -1437,6 +1504,8 @@ def _compile_first_leg(leg, *, frame_route, frame_cycle_id, context, binding, wo
         raise ValueError(UI_TEXT.translator()("route.error.not_git_worker"))
     frame_preparation = frame_route.get("framed_worktree") or {}
     inherit_frame_allocation = _inherits_frame_worktree(frame_route, leg, index, kwargs["cwd"])
+    if inherit_frame_allocation:
+        kwargs["preparation_key"] = frame_preparation.get("preparation_key")
     use_new_repository = repository.active
     if _isolates_worktree(selection) and not inherit_frame_allocation and not use_new_repository:
         worktree = prepare_isolated_worktree(
@@ -1447,6 +1516,7 @@ def _compile_first_leg(leg, *, frame_route, frame_cycle_id, context, binding, wo
                              + (":" + worktree["detail"] if worktree.get("detail") else ""))
         if worktree.get("cwd"):
             kwargs["cwd"] = worktree["cwd"]
+        kwargs["preparation_key"] = worktree.get("preparation_key")
     # The probe is collected only after preparation, against the exact cwd that will be sealed.
     route = compose_route(**kwargs, **_leg_evidence(leg, lambda: readiness(kwargs["cwd"])),
                           work_request=work_request, route_plan=binding, parent_harness=owner or "claude")
@@ -1937,6 +2007,10 @@ def main():
                     "Give the stream a one-sentence closing condition.")
     cp.add_argument("--unassigned",action="store_true",help="explicit opt-out: keep this work in the root's degraded _unassigned container, proposing no stream")
     cp.add_argument("--parent-cycle",help="open or sealed predecessor cycle; causal link, not input approval")
+    cp.add_argument("--delivers", choices=("deliverable", "reference"), help="optional purpose of research or design")
+    cp.add_argument("--replace", action="append", default=None, metavar="PATH", help="existing project path requested for replacement")
+    cp.add_argument("--apply", action="append", default=None, metavar="PATH", help="parent result approved for replacement")
+    cp.add_argument("--chosen", action="append", default=None, metavar="PATH", help="the design chosen for this work")
     cp.add_argument("--plan",default=None,help="optional declared capability sequence for this session's route chain, e.g. research,draft,apply; shown in Fleet, not sealed into the route")
     cp.add_argument("--route-plan",default=None,metavar="RECORD#INDEX",help="runtime-generated: leg INDEX of an approved route decision record; compiles without frame nodes and seals its reference")
     cp.add_argument("--profile-demands", help="JSON file mapping node ids and __owner__ to full SD-88 demands")
@@ -2261,7 +2335,7 @@ def main():
             profile=a.profile,
             work_request={"text":compose_task,"owner_harness":owner_pin} if a.prompt_file or compose_task else None,
             selection_pins=pins or None,route_plan=route_plan_binding,
-            execution_scope=a.execution_scope,
+            execution_scope=a.execution_scope, delivers=a.delivers, replaces=a.replace, applies=a.apply, chosen=a.chosen,
             capability_source=capability_source,
         )
         if capability_unresolved and a._non_git_mode_hint:
@@ -2312,6 +2386,8 @@ def main():
                     # Candidate evidence has no checked-worktree binding. Recollect it after a move.
                     compose_args["registered_headless_evidence"] = None
                     DISPATCH_DEFAULTS_WARNINGS.clear()
+        if worktree is not None:
+            compose_args["preparation_key"] = worktree.get("preparation_key")
         route=compose_route(**compose_args)
         if worktree is not None and selection.get("shape") == "framed":
             route = _seal_framed_worktree(route, worktree)
@@ -2380,6 +2456,12 @@ def main():
         # Bookkeeping runs after the work has started: the start does not depend on it (the sweep
         # never closes this route, and a cycle it seals is never the one this route begins or continues).
         _route_autoclose(artifact_root,"compose",route)
+        if route.get("chosen"):
+            try:
+                import artifact_entrance
+                artifact_entrance.request_refresh(Path(artifact_root))
+            except Exception:  # a sealed choice is read on the next refresh
+                pass
         _advice = frame_advice(route)
         if _advice:  # one machine-readable line beside the card's own; the route is already open
             print("frame_advice=" + frame_advice_reason(_advice), file=sys.stderr)
