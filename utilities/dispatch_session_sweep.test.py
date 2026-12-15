@@ -3194,6 +3194,60 @@ try {
         self.assertIsNotNone(PM.reserve_pending_herdr(
             ref2, recipient, receipt="opencode-prompt-inflight"))
 
+    def test_newer_sealed_revision_holds_an_older_send_before_confirm(self):
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        rid, old = self._sealed_request_row(sender, recipient, "first")
+        _, entry = pr.reserve_message(rid, label="replacement")
+        # Reserving a number alone has not displaced the opening.
+        self.assertIn(old, [row["ref"] for row in PM.pending_messages(recipient)])
+        claim = PM.reserve_pending_herdr(old, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(claim)
+        _, new = PM.prepare_peer_message(
+            "replacement body", sender, recipient, defer=True, refs=[pr.ref_for(rid, 2, "request")],
+            request={"seal": pr.request_seal(rid, 2, "request"), "line": "replacement", "ref": entry["ref"]})
+        self.assertEqual(pr._latest_revision(pr.load(rid))[0], 2)
+        # The sender may stop between sealing and confirming the new revision.
+        # Suppress the old write without letting the runner cancel it on uncertainty.
+        self.assertFalse(PM._request_withdrawn(PM._read_pending(old)))
+        begun = PM.begin_pending_write(claim, recipient=recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNone(begun)
+        self.assertTrue(PM.release_pending_herdr_claim(claim))
+        self.assertEqual([row["ref"] for row in PM.pending_messages(recipient)], [new])
+        self.assertIsNone(PM.reserve_pending_herdr(old, recipient, receipt="opencode-prompt-inflight"))
+        transfer = pr.requests_dir().parent / "transfers" / (new + ".json")
+        saved = transfer.read_bytes()
+        transfer.write_bytes(b"{")
+        self.assertIsNone(PM.reserve_pending_herdr(old, recipient, receipt="opencode-prompt-inflight"))
+        transfer.write_bytes(saved)
+        self.assertIsNotNone(PM.reserve_pending_herdr(new, recipient, receipt="opencode-prompt-inflight"))
+        pr.confirm(rid, new, new)
+        self.assertTrue(PM._request_withdrawn(PM._read_pending(old)))
+
+    def test_deeply_nested_request_holds_only_its_own_row(self):
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        rid, damaged = self._sealed_request_row(sender, recipient, "damaged")
+        _, healthy = self._sealed_request_row(sender, recipient, "healthy")
+        path = pr._record_path(rid)
+        saved = path.read_bytes()
+        nested = b"[" * 10000 + b"]" * 10000
+        path.write_bytes(nested)
+        self.assertEqual([row["ref"] for row in PM.pending_messages(recipient)], [healthy])
+        self.assertIsNone(PM.reserve_pending_herdr(damaged, recipient, receipt="opencode-prompt-inflight"))
+        path.write_bytes(saved)
+        claim = PM.reserve_pending_herdr(damaged, recipient, receipt="opencode-prompt-inflight")
+        self.assertIsNotNone(claim)
+        path.write_bytes(nested)
+        self.assertIsNone(PM.begin_pending_write(claim, recipient=recipient, receipt="opencode-prompt-inflight"))
+        self.assertEqual(PM._read_pending(damaged)["state"], "pending")
+        path.write_bytes(saved)
+        self.assertIsNotNone(PM.begin_pending_write(claim, recipient=recipient, receipt="opencode-prompt-inflight"))
+
     def test_cancelled_request_record_never_lists_or_reserves(self):
         # A readable cancelled record is confirmed-withdrawn: excluded from
         # the listing entirely, and reserve refuses through withdrawn().

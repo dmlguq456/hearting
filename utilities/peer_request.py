@@ -184,7 +184,11 @@ def _read_json(path, *, limit=_MAX_RECORD_BYTES):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or info.st_mode & 0o077 or info.st_size > limit):
             raise ValueError("peer-request-file-unsafe")
-        return json.loads(handle.read(limit + 1))
+        try:
+            return json.loads(handle.read(limit + 1))
+        except RecursionError as exc:
+            # Treat a decoder depth failure like other malformed JSON.
+            raise ValueError("peer-request-json-too-deep") from exc
 
 
 def _atomic_write(path, payload):
@@ -1182,7 +1186,7 @@ def _revision_withdrawn(record, parsed, *, require_parent=False):
     if discussion_revision(record, parsed["revision"]) and _discussion_due(record, time.time()):
         return True
     if parsed["role"] == "followup" and parsed["revision"] == 1 and (anchor := discussion_parent(record)):
-        root = load(anchor)
+        root = record if anchor == record["id"] else load(anchor)
         if require_parent and root is None:
             return True
         if root and "summary" in root.get("discussion_pair", {}):
@@ -1209,6 +1213,12 @@ def current_transfer(row):
     record = load(seal["id"])
     if record is None or _revision_withdrawn(record, seal, require_parent=True):
         return False
+    # The sender may have sealed a replacement but not confirmed it yet.
+    # Only a definitely unsealed reservation leaves the older send eligible.
+    # This temporary hold must not make withdrawn() cancel the old duty.
+    for entry in _sending(record, "revision"):
+        if entry["n"] > number and _sealed(record["id"], entry) is not False:
+            return False
     revision = revision_of(record, number)
     if revision is not None:
         if revision.get("state") != "current":

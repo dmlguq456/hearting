@@ -103,6 +103,22 @@ class ThreeSessionDiscussion(requests.Fixture):
         rc, out = self.report(recipient, rq, rev=1, result=result, remaining="Timeout")
         self.assertEqual(rc, 0, out)
 
+    def test_opencode_anchor_followup_reads_one_snapshot_per_transition(self):
+        first, second = self.open_pair(first="dee", second="bee")
+        self.partial(first, C)
+        self.partial(second, B)
+        ref = self.cross(first, C, "other evidence", received=False)
+        self.assertEqual(pr.discussion_parent(pr.load(first)), first)
+        recipient = {"harness": C[0], "session_id": C[1]}
+        with mock.patch.object(pr, "load", wraps=pr.load) as reads:
+            claim = pm.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+            self.assertIsNotNone(claim)
+            reads.assert_called_once_with(first)
+            reads.reset_mock()
+            self.assertIsNotNone(pm.begin_pending_write(
+                claim, recipient=recipient, receipt="opencode-prompt-inflight"))
+            reads.assert_called_once_with(first)
+
     def test_eight_transfers_and_one_shared_synthesis(self):
         left, right = self.open_pair()
         for rq, recipient in ((left, B), (right, C)):
