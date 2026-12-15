@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import time
+from multiprocessing import get_context
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -3963,6 +3964,62 @@ class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):
         self.assertEqual(answer, (0, ['steward-target=released harness=claude session_id=x watches=1 marker=removed']))
         self.assertEqual(self.receipt(watch_id)['reason'], 'target-released')
         self.assertEqual((self.open_watches(), self.winners()), ([], {}))
+
+    def test_simultaneous_retire_followers_arm_and_notify_once(self):
+        self.retire_to_codex()
+        with mock.patch.object(self.ps, '_follow_successor'):
+            self.runner_pass()
+        arm = self.ps._read_json(self.ps._watch_paths(self.first, self.root).arm)
+        receipt = self.receipt(self.first)
+        self.assertEqual(self.open_watches(), [])
+        context = get_context('fork')
+        checked = context.Barrier(2, timeout=20)
+        cmd_watch, popen = self.ps.cmd_watch, self.ps.subprocess.Popen
+
+        def observe(index):
+            def watch_after_both_checked(args):
+                # Both followers already passed their check for an active arm.
+                checked.wait()
+                return cmd_watch(args)
+
+            def count_spawn(argv, *args, **kwargs):
+                if '__watch-run' in argv:
+                    (self.base / f'spawned-{index}').write_text(argv[argv.index('--watch-id') + 1])
+                return popen(argv, *args, **kwargs)
+
+            with mock.patch.object(self.ps, 'cmd_watch', side_effect=watch_after_both_checked), \
+                    mock.patch.object(self.ps.subprocess, 'Popen', side_effect=count_spawn), \
+                    mock.patch.object(self.ps, '_watcher_present', side_effect=lambda arm: bool(arm.get('watcher'))):
+                self.assertEqual(self.ps._follow_successor(self.first, arm, receipt), 0)
+
+        observers = [context.Process(target=observe, args=(index,)) for index in range(2)]
+        try:
+            for observer in observers:
+                observer.start()
+            for observer in observers:
+                observer.join(timeout=25)
+                self.assertEqual(observer.exitcode, 0)
+        finally:
+            checked.abort()
+            for observer in observers:
+                if observer.pid is None:
+                    continue
+                if observer.is_alive():
+                    observer.kill()
+                    observer.join(timeout=5)
+                observer.close()
+
+        (watch_id, steward, target, until, *_rest), = self.open_watches()
+        self.assertEqual((steward, target, until, _rest[-1]), ('a1', 'x2', ['idle'], self.first))
+        self.assertEqual([path.read_text() for path in self.base.glob('spawned-*')], [watch_id])
+        self.assertEqual(self.winners(), {'x2': 'a1'})
+        paths = self.ps._watch_paths(watch_id, self.root)
+        arm = self.ps._read_json(paths.arm)
+        with mock.patch('peer_steward_watch._queue_watch_notice') as queue:
+            for _ in observers:
+                self.assertTrue(self.ps._settle_terminal_watch_if_unobserved(
+                    watch_id, arm, self.root, reason_override='watch-deadline'))
+            queue.assert_called_once_with(self.ps._read_json(paths.arm)['notice_transfer_ref'], arm)
 
     def test_release_of_codex_during_retire_follow_does_not_restore_the_target(self):
         self.retire_to_codex()

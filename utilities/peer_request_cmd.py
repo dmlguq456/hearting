@@ -921,6 +921,9 @@ def report(args, steward):
             remaining=args.remaining or "", artifact=args.artifact or "",
             reporter=_endpoint(steward, me), digest=digest,
             received=_receipts(steward, me) if discussion else None)
+    except pr.ReportRecipientChanged as exc:
+        recipient = exc.recipient
+        return _refuse(head, str(exc), recipient=f"{recipient['harness']}:{recipient['session_id']}")
     except ValueError as exc:
         return _refuse(head, str(exc))
     if reserved.get("reused"):

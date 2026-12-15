@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from multiprocessing import get_context
 from pathlib import Path
 from unittest import mock
 
@@ -1059,6 +1060,109 @@ class RealLineageTest(Fixture):
         self.assertEqual(received["exact_receiver_receipt"]["effective_recipient"]["harness"], who[0])
         self.assertEqual(received["exact_receiver_receipt"]["effective_recipient"]["session_id"], who[1])
         return received
+
+    def assert_report_cutover(self, *, successor_seals_first):
+        import peer_request_cmd as report_cmd
+
+        rc, out = self.request(A, "cee", title="handover during report")
+        self.assertEqual(rc, 0, out)
+        request_id = out.split()[0].split("=")[1]
+        original = pr.load(request_id)
+        self.receive_revision(pr.current_revision(original)["transfer_ref"], C)
+        context = get_context("fork")
+        ready, resume = (context.Barrier(2, timeout=20) for _ in range(2))
+        answer = self.root / "former-reporter.json"
+        reserve = pr.reserve_report
+
+        def former_reporter():
+            def pause_before_reservation(*args, **kwargs):
+                ready.wait()
+                resume.wait()
+                return reserve(*args, **kwargs)
+
+            with mock.patch.object(pr, "reserve_report", side_effect=pause_before_reservation):
+                address = request_id if successor_seals_first else None
+                rc, out = self.report(C, address, received=False, result="former receiver", rev=1)
+                answer.write_text(json.dumps([rc, out]))
+
+        former = context.Process(target=former_reporter)
+        former.start()
+
+        def finish_former():
+            resume.wait()
+            former.join(timeout=20)
+            self.assertEqual(former.exitcode, 0)
+
+        send = report_cmd._send
+
+        def before_successor_seal(*args, **kwargs):
+            # The new recipient's number is reserved, but the result is still open.
+            record = pr.load(request_id)
+            self.assertEqual(record["state"], "open")
+            self.assertEqual([item["n"] for item in record["sending"]], [1])
+            finish_former()
+            return send(*args, **kwargs)
+
+        try:
+            ready.wait()
+            self.handover_to_codex()
+            with mock.patch.object(report_cmd, "_send", side_effect=(
+                    send if successor_seals_first else before_successor_seal)):
+                rc, out = self.report(B, request_id, received=False, result="current receiver", rev=1)
+            self.assertEqual(rc, 0, out)
+            if successor_seals_first:
+                finish_former()
+        finally:
+            if former.is_alive():
+                resume.abort()
+                former.join(timeout=3)
+            if former.is_alive():
+                former.kill()
+                former.join(timeout=5)
+            former.close()
+
+        record = pr.load(request_id)
+        self.assertEqual([(item["n"], item["revision"], item["reporter"]["harness"],
+                           item["reporter"]["session_id"]) for item in record["reports"]],
+                         [(1, 1, *B)])
+        self.assertEqual((record["seq"], record["state"], record["sending"]),
+                         (original["seq"] + 1, "final", []))
+        reports = [row for path in peer_message._pending_dir().glob("*.json")
+                   if (row := peer_message._read_pending(path.stem))
+                   and (row.get("request") or {}).get("id") == request_id
+                   and (row.get("request") or {}).get("role") in ("report", "late-report")]
+        self.assertEqual([row["ref"] for row in reports], [record["reports"][0]["transfer_ref"]])
+        self.assertEqual(json.loads(answer.read_text()), [
+            1, f"report={request_id} delivery=refused reason=recipient-handed-over recipient={B[0]}:{B[1]}\n"])
+
+    def test_stale_explicit_report_cannot_reserve_after_successor_seals(self):
+        self.assert_report_cutover(successor_seals_first=True)
+
+    def test_stale_automatic_report_cannot_reserve_while_successor_seals(self):
+        self.assert_report_cutover(successor_seals_first=False)
+
+    def test_report_reserved_before_handover_can_still_seal(self):
+        import peer_request_cmd as report_cmd
+
+        rc, out = self.request(A, "cee", title="report already reserved")
+        self.assertEqual(rc, 0, out)
+        request_id = out.split()[0].split("=")[1]
+        send = report_cmd._send
+        reservations = []
+
+        def handover_after_reservation(*args, **kwargs):
+            (reservation,) = pr.load(request_id)["sending"]
+            reservations.append(reservation["ref"])
+            self.handover_to_codex()
+            return send(*args, **kwargs)
+
+        with mock.patch.object(report_cmd, "_send", side_effect=handover_after_reservation):
+            rc, out = self.report(C, request_id, received=False, result="already reserved", rev=1)
+        self.assertEqual(rc, 0, out)
+        record = pr.load(request_id)
+        self.assertEqual(record["state"], "final")
+        self.assertEqual([(row["n"], row["revision"], row["transfer_ref"]) for row in record["reports"]],
+                         [(1, 1, reservations[0])])
 
     def test_cross_harness_handover_keeps_rev_one_and_its_partial_and_receipt(self):
         requests = []

@@ -975,6 +975,14 @@ def reserve_message(request_id, *, label=None, digest=None, received=None):
         return record, entry
 
 
+class ReportRecipientChanged(ValueError):
+    """The reporting session lost the request before a new report was reserved."""
+
+    def __init__(self, recipient):
+        super().__init__("recipient-handed-over")
+        self.recipient = recipient
+
+
 def reserve_report(request_id, *, kind, revision, result="", remaining="", artifact="",
                    reporter=None, digest=None, received=None):
     """Reserve one report: ``(record, reservation)``; its number is fixed here.
@@ -1010,10 +1018,18 @@ def reserve_report(request_id, *, kind, revision, result="", remaining="", artif
         late = target.get("state") != "current" or record["state"] in _CLOSED_STATES
         number = max([r["n"] for r in record["reports"]] + [e["n"] for e in _sending(record, "report")]
                      + [0]) + 1
+        if reporter is not None:
+            if not _endpoint(reporter):
+                raise ValueError("reporter-not-recipient")
+            # This is the admission boundary for a new report. The caller may
+            # have observed a different recipient before entering the lock.
+            recipient = current_recipient(record)
+            if not _same(recipient, reporter):
+                raise ReportRecipientChanged(recipient)
         entry = _reservation(record, "report", "late-report" if late else "report", revision, number,
                              kind=kind, result=clean(result, _RESULT_LIMIT),
                              remaining=clean(remaining, 400), artifact=clean(artifact, 300),
-                             reporter=_identity(reporter) if _endpoint(reporter) else None,
+                             reporter=_identity(reporter) if reporter is not None else None,
                              late=late)
         if discussion:
             entry["discussion_digest"] = digest
