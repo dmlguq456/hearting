@@ -372,9 +372,9 @@ class TurnPromptTest(unittest.TestCase):
                                       str(jobs))
         self.assertIn("The earlier attempt ended without a result", text)
         self.assertNotIn("usage limit", text)
-        refused = UC.capacity_turn_options({"attempt_id": FIRST, "provider_failure_kind": "cyberPolicy"}, [])
+        refused = UC.interrupted_turn_options({"attempt_id": FIRST, "provider_failure_kind": "cyberPolicy"}, [])
         self.assertNotIn("usage limit", refused["--continuation-text"])
-        self.assertIn("usage limit", UC.capacity_turn_options({"attempt_id": FIRST}, [])["--continuation-text"])
+        self.assertIn("usage limit", UC.interrupted_turn_options({"attempt_id": FIRST}, [])["--continuation-text"])
 
 
 class MemoryChangesPromptTest(unittest.TestCase):
@@ -1354,8 +1354,12 @@ class NoticeLinesTest(unittest.TestCase):
         _head, note = UC.notice_lines(str(self.jobs), meta(route_file="/x/rt.json"))
         self.assertIn("capability-route.py start --route /x/rt.json", note)
         UC.submit(self.jobs, "rt-abc", "second")
-        with mock.patch("dispatch_completion_join.exact_attempt_row"):     # every kept request has its turn
-            self.assertEqual(UC.notice_lines(str(self.jobs), meta(route_file="/x/rt.json"))[1], "")
+        with self.jobs.open("a") as stream:
+            for request in UC.entries(self.jobs, "rt-abc"):
+                aid = UC.attempt_id_for("rt-abc", NODE, request["id"])
+                stream.write(f"now\tdone\t/w\t/w\tu\tattempt_schema_version=2,attempt_id={aid},"
+                             "route_id=rt-abc,route_node=unit,capability=unit,worker_type=support\n")
+        self.assertEqual(UC.notice_lines(str(self.jobs), meta(route_file="/x/rt.json"))[1], "")
 
     def test_a_continued_turn_that_ended_as_an_error_carries_the_recorded_reason(self):
         import dispatch_completion_join as JOIN
