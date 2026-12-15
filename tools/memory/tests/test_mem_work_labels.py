@@ -285,6 +285,24 @@ class WorkLabelsTest(unittest.TestCase):
             self.assertNotEqual(again, first, (one, two))
             self.assertEqual(self.strength(first), 1, (one, two))
 
+    def test_a_source_update_keeps_a_pending_record_without_expiry(self):
+        # A same-source ordinary rewrite replaces the body in place and keeps
+        # the record id, but a still-pending delivery keeps an empty expiry.
+        src = ("--source", "fixture:subject")
+        first, _topics = self.add(*src, "--requires-consume", rtype="thread", tier="working",
+                                  body="Sourced threshold A>=5 applies here always.")
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            row = con.execute("SELECT delivery_state, expires FROM records WHERE id=?",
+                              (first,)).fetchone()
+        self.assertEqual(row, ("pending", None))
+        again, _topics = self.add(*src, rtype="thread", tier="working",
+                                  body="Sourced threshold A<=5 applies here always.")
+        self.assertEqual(again, first)
+        with sqlite3.connect(self.root / "store" / "memory.db") as con:
+            row = con.execute("SELECT body, delivery_state, expires FROM records WHERE id=?",
+                              (first,)).fetchone()
+        self.assertEqual(row, ("Sourced threshold A<=5 applies here always.", "pending", None))
+
     def test_the_same_record_again_only_adds_a_missing_kind_once(self):
         text = f"{BODY} Unit only."
         self.add("--topic", "unit:editorial/write", body=text)

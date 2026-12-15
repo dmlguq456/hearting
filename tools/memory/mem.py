@@ -1481,11 +1481,13 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     "actor": journal_actor if journal_actor in WRITE_ACTORS else _write_actor(),
                 }
             con.execute(
-                "UPDATE records SET body=?, updated=?, expires=?, tags=?, links=?,"
+                "UPDATE records SET body=?, updated=?,"
+                " expires=CASE WHEN delivery_state='pending' OR ?='pending' THEN NULL ELSE ? END,"
+                " tags=?, links=?,"
                 " injection_flag=?, delivery_state=CASE "
                 "WHEN delivery_state='pending' OR ?='pending' THEN 'pending' "
                 "ELSE delivery_state END WHERE id=?",
-                (body, today(), new_expires,
+                (body, today(), requested_delivery, new_expires,
                  json.dumps(tags or [], ensure_ascii=False),
                  json.dumps(links or [], ensure_ascii=False),
                  new_inj_flag, requested_delivery, existing))
