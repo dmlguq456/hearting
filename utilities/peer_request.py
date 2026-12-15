@@ -1170,20 +1170,61 @@ def withdrawn(row):
         record = load(parsed["id"])
         if record is None:
             continue
-        if record["state"] == "cancelled":
-            return True
-        if discussion_revision(record, parsed["revision"]) and _discussion_due(record, time.time()):
-            return True
-        if parsed["role"] == "followup" and parsed["revision"] == 1 and (anchor := discussion_parent(record)):
-            root = load(anchor)
-            if root and "summary" in root.get("discussion_pair", {}):
-                return True
-        revision = revision_of(record, parsed["revision"])
-        if revision is not None and revision.get("state") in ("superseded", "cancelled"):
-            return True
-        if any(r["n"] > parsed["revision"] for r in record["revisions"]):
+        if _revision_withdrawn(record, parsed):
             return True
     return False
+
+
+def _revision_withdrawn(record, parsed, *, require_parent=False):
+    """Check withdrawal against the same snapshot used to verify the seal."""
+    if record["state"] == "cancelled":
+        return True
+    if discussion_revision(record, parsed["revision"]) and _discussion_due(record, time.time()):
+        return True
+    if parsed["role"] == "followup" and parsed["revision"] == 1 and (anchor := discussion_parent(record)):
+        root = load(anchor)
+        if require_parent and root is None:
+            return True
+        if root and "summary" in root.get("discussion_pair", {}):
+            return True
+    revision = revision_of(record, parsed["revision"])
+    if revision is not None and revision.get("state") in ("superseded", "cancelled"):
+        return True
+    if any(r["n"] > parsed["revision"] for r in record["revisions"]):
+        return True
+    return False
+
+
+def current_transfer(row):
+    """Read-only proof for opening a new request or follow-up delivery.
+
+    The transfer can be visible before confirm applies its reservation. In
+    particular a follow-up can still be in sending on an existing revision.
+    A missing proof holds the row and is never evidence of cancellation.
+    """
+    seal, ref = row["request"], row["ref"]
+    number, role = seal["revision"], seal["role"]
+    if ref_for(seal["id"], number, role) not in row.get("refs", ()):
+        return False
+    record = load(seal["id"])
+    if record is None or _revision_withdrawn(record, seal, require_parent=True):
+        return False
+    revision = revision_of(record, number)
+    if revision is not None:
+        if revision.get("state") != "current":
+            return False
+        if role == "request":
+            return revision.get("transfer_ref") == ref
+        followups = revision.get("followups")
+        if not isinstance(followups, list):
+            return False
+        if ref in followups:
+            return True
+    elif role == "followup":
+        return False
+    kind = "revision" if role == "request" else "followup"
+    return any(entry.get("role") == role and entry.get("revision") == number
+               and entry.get("ref") == ref for entry in _sending(record, kind))
 
 
 def ref_for(request_id, revision, role):

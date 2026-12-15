@@ -3194,9 +3194,9 @@ try {
         self.assertIsNotNone(PM.reserve_pending_herdr(
             ref2, recipient, receipt="opencode-prompt-inflight"))
 
-    def test_cancelled_request_record_lists_but_never_reserves(self):
-        # A readable cancelled record stays listable (the listing does not
-        # judge it); reserve and begin-write refuse through withdrawn().
+    def test_cancelled_request_record_never_lists_or_reserves(self):
+        # A readable cancelled record is confirmed-withdrawn: excluded from
+        # the listing entirely, and reserve refuses through withdrawn().
         import peer_request as pr
         recipient = {"harness": "opencode", "session_id": self.SID}
         sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
@@ -3206,7 +3206,7 @@ try {
         record = pr.load(rid)
         record["state"] = "cancelled"
         pr._store(record)
-        self.assertIn(ref, [row["ref"] for row in PM.pending_messages(recipient)])
+        self.assertNotIn(ref, [row["ref"] for row in PM.pending_messages(recipient)])
         self.assertIsNone(PM.reserve_pending_herdr(
             ref, recipient, receipt="opencode-prompt-inflight"))
         # Cancel landing after the reservation blocks begin-write.
@@ -3260,6 +3260,110 @@ try {
         self.assertIn(ref, [r["ref"] for r in PM.pending_messages(recipient)])
         self.assertIsNotNone(PM.reserve_pending_herdr(
             ref, recipient, receipt="opencode-prompt-inflight"))
+
+    def test_unconfirmed_revision_holds_until_record_restored(self):
+        # Readable record, but this row is not the revision's confirmed
+        # original (revision absent, or its transfer_ref points elsewhere):
+        # held at listing/reserve, and the restored record flows again.
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        for kind in ("revision-missing", "different-ref", "mode"):
+            with self.subTest(kind=kind):
+                rid, ref = self._sealed_request_row(sender, recipient, f"{kind} body")
+                path = pr._record_path(rid)
+                saved = path.read_bytes()
+                if kind == "mode":
+                    os.chmod(path, 0o644)
+                else:
+                    data = json.loads(saved)
+                    if kind == "revision-missing":
+                        data["revisions"] = []
+                    else:
+                        data["revisions"][0]["transfer_ref"] = "a" * 32
+                    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    os.chmod(path, 0o600)
+                self.assertNotIn(ref, [row["ref"] for row in PM.pending_messages(recipient)])
+                self.assertIsNone(PM.reserve_pending_herdr(
+                    ref, recipient, receipt="opencode-prompt-inflight"))
+                path.write_bytes(saved)
+                os.chmod(path, 0o600)
+                self.assertIn(ref, [row["ref"] for row in PM.pending_messages(recipient)])
+                reserved = PM.reserve_pending_herdr(
+                    ref, recipient, receipt="opencode-prompt-inflight")
+                self.assertIsNotNone(reserved)
+                self.assertIsNotNone(PM.begin_pending_write(
+                    reserved, recipient=recipient, receipt="opencode-prompt-inflight"))
+
+    def test_followup_row_flows_and_membership_mismatch_holds(self):
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        rid, _first_ref = self._sealed_request_row(sender, recipient, "first body")
+        _record, entry = pr.reserve_message(rid)
+        seal = pr.request_seal(rid, entry["revision"], "followup")
+        line = pr.render_line(pr.load(rid), "followup", revision=entry["revision"],
+                              label="", body_lines=1)
+        refs = [pr.ref_for(rid, entry["revision"], "followup")]
+        _text, ref = PM.prepare_peer_message(
+            "followup body\n" + line, sender, recipient, defer=True, refs=refs,
+            request={"seal": seal, "line": line, "retry": None, "ref": entry["ref"]})
+        # The follow-up has a seal but its revision already exists. It is
+        # still an exact match while confirmation moves it out of sending.
+        self.assertIn(ref, [row["ref"] for row in PM.pending_messages(recipient)])
+        with mock.patch.object(pr, "load", wraps=pr.load) as reads:
+            reserved = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+            reads.assert_called_once_with(rid)
+        self.assertIsNotNone(reserved)
+        pr.confirm(rid, ref, ref)
+        with mock.patch.object(pr, "load", wraps=pr.load) as reads:
+            begun = PM.begin_pending_write(reserved, recipient=recipient, receipt="opencode-prompt-inflight")
+            reads.assert_called_once_with(rid)
+        self.assertIsNotNone(begun)
+        # Break the followups membership: same record, row no longer confirmed.
+        rid2, ref2 = self._sealed_request_row(sender, recipient, "second first body")
+        _record2, entry2 = pr.reserve_message(rid2)
+        seal2 = pr.request_seal(rid2, entry2["revision"], "followup")
+        line2 = pr.render_line(pr.load(rid2), "followup", revision=entry2["revision"],
+                               label="", body_lines=1)
+        refs2 = [pr.ref_for(rid2, entry2["revision"], "followup")]
+        _text2, ref2 = PM.prepare_peer_message(
+            "followup body two\n" + line2, sender, recipient, defer=True, refs=refs2,
+            request={"seal": seal2, "line": line2, "retry": None, "ref": entry2["ref"]})
+        pr.confirm(rid2, ref2, ref2)
+        record2 = pr.load(rid2)
+        for invalid in ([], "other-" + ref2, {ref2: True}):
+            record2["revisions"][0]["followups"] = invalid
+            pr._store(record2)
+            self.assertNotIn(ref2, [r["ref"] for r in PM.pending_messages(recipient)])
+            self.assertIsNone(PM.reserve_pending_herdr(
+                ref2, recipient, receipt="opencode-prompt-inflight"))
+
+    def test_report_and_cancel_seals_do_not_require_a_readable_request(self):
+        # Seal each notice as its actual role. Rewriting the pending row's
+        # role later would invalidate its link to the original transfer.
+        import peer_request as pr
+        recipient = {"harness": "opencode", "session_id": self.SID}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        self.root.mkdir(parents=True, exist_ok=True)
+        rid = "rq-b20001"
+        self.assertIsNone(pr.load(rid))
+        for n, role in enumerate(("report", "late-report", "cancel"), 1):
+            with self.subTest(role=role):
+                seal = pr.request_seal(rid, 1, role)
+                _, ref = PM.prepare_peer_message(
+                    f"notice body {role}", sender, recipient, defer=True, refs=[pr.ref_for(rid, 1, role)],
+                    request={"seal": seal, "line": f"notice {role}", "ref": f"{n:032x}"})
+                self.assertIn(ref, [r["ref"] for r in PM.pending_messages(recipient)])
+                claim = PM.reserve_pending_herdr(ref, recipient, receipt="opencode-prompt-inflight")
+                self.assertIsNotNone(claim)
+                self.assertIsNotNone(PM.begin_pending_write(
+                    claim, recipient=recipient, receipt="opencode-prompt-inflight"))
 
     def test_v2_service_rearm_never_prompts_a_session_whose_duty_ended(self):
         self.v2_service_rearm_case("peer-terminal")
