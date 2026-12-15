@@ -483,7 +483,10 @@ def shell_upgrade_view(sessions):
             pid, start = getattr(session, "pid", None), getattr(session, "proc_start", None)
         birth_ok = (type(pid) is int and pid > 1 and isinstance(start, str) and bool(start)
                     and binding.get("native_pid") == pid and binding.get("native_start") == start)
-        if birth_ok:
+        expected_sid = (getattr(session, "_parked_viewer", None)
+                        if viewer is not None or getattr(session, "_parked_viewer", None)
+                        else session.session_id)
+        if birth_ok and binding.get("sid") == expected_sid:
             # Tidy stage for this exact, birth-verified window, booked under
             # its physical pane seat key. Read the stage first; only a
             # stage-positive window pays for the result-line precedence

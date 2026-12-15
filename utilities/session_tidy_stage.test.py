@@ -234,6 +234,27 @@ class ReservationSeatTests(unittest.TestCase):
                 self.assertEqual(text, word("tidy.stage_reserved"))
                 self.assertTrue(paths and paths[0].endswith(seat.key + ".json"))
 
+    def test_tmux_seat_uses_the_socket_included_address(self):
+        env = {"TMUX_PANE": "%3", "TMUX": "/tmp/tmux-1000/default,1,0"}
+        with mock.patch.object(self.procscan, "_comm_of",
+                               lambda pid: "tmux: server" if pid == 1000 else "bash"), \
+             mock.patch.object(self.procscan, "read_environ",
+                               lambda pid: dict(env) if pid == 3000 else {}):
+            seat = self.shell.reservation_pane_seat("claude", "S1", pid=5000, native_pid=5000)
+        self.assertIsNotNone(seat)
+        full = session_tidy.terminal_tmux_pane(env)
+        self.assertTrue(full.startswith("%3@"), full)
+        self.assertEqual(seat.key, session_tidy._pane_seat_of(full, endpoint="").key)
+        self.assertNotEqual(seat.key, session_tidy._pane_seat_of("%3", endpoint="").key)
+
+    def test_tmux_seat_refuses_an_ambiguous_socket(self):
+        env = {"TMUX_PANE": "%3"}  # no TMUX socket: short id alone proves nothing
+        with mock.patch.object(self.procscan, "_comm_of",
+                               lambda pid: "tmux: server" if pid == 1000 else "bash"), \
+             mock.patch.object(self.procscan, "read_environ",
+                               lambda pid: dict(env) if pid == 3000 else {}):
+            self.assertIsNone(self.shell.reservation_pane_seat("claude", "S1", pid=5000, native_pid=5000))
+
     def test_statusline_stage_uses_the_reservation_seat(self):
         import human_wait_state
         pane_seat = SimpleNamespace(kind="pane", key="pane-key")

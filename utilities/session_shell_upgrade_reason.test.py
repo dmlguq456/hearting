@@ -245,6 +245,9 @@ for(const language of ['en','ko'])for(const [key,words] of Object.entries(catalo
             "alias-only-wrong-pid": (
                 self._tidy_row(session_id="held-sid", session_aliases=["test-sid"], pid=999),
                 [self._tidy_binding()]),
+            "alias-only-same-pid": (
+                self._tidy_row(session_id="held-sid", session_aliases=["test-sid"]),
+                [self._tidy_binding()]),
         }
         for name, (session, rows) in cases.items():
             with self.subTest(case=name):
@@ -255,6 +258,20 @@ for(const language of ['en','ko'])for(const [key,words] of Object.entries(catalo
                     shell_upgrade_view([session])
                 self.assertEqual(session.tidy_stage, "")
                 seat.assert_not_called()
+
+    def test_fleet_tidy_stage_accepts_only_the_parked_viewer_sid(self):
+        from fleet.collectors import shell_upgrade_view, steward as fleet_steward
+        session = self._tidy_row(session_id="held-sid", session_aliases=["test-sid"],
+                                 pid=999, proc_start="held",
+                                 _parked_viewer="test-sid", _parked_viewer_process=(101, "start-1"))
+        with mock.patch.object(session_shell, "bindings", return_value=[self._tidy_binding()]), \
+             mock.patch.object(session_shell, "release_behind", return_value=False), \
+             mock.patch.object(fleet_steward, "_shell_seat", return_value=SimpleNamespace(key="pane-key")), \
+             mock.patch.object(session_tidy, "session_seat", return_value=SimpleNamespace(key="pane-key")), \
+             mock.patch.object(session_tidy, "waiting_notice_display", return_value=("", [], "")), \
+             mock.patch.object(session_tidy, "stage_notice_display", return_value=("단계 문구", [])):
+            shell_upgrade_view([session])
+        self.assertEqual(session.tidy_stage, "단계 문구")
 
     def test_fleet_tidy_stage_read_failure_keeps_the_row(self):
         from fleet.collectors import shell_upgrade_view, steward as fleet_steward

@@ -633,6 +633,10 @@ def reservation_pane_seat(harness, sid, pid=None, *, binding=None, native_pid=No
             start_pid = pid
         else:
             return None
+        entry_start = None
+        if binding is None and native_start is None and native_pid is not None and pid == native_pid:
+            _entry = process_row.row(int(pid))
+            entry_start = _entry.get("start") if _entry else None
         current = process_row.row(int(start_pid)) if start_pid else None
         server = ""
         for _ in range(32):
@@ -657,12 +661,20 @@ def reservation_pane_seat(harness, sid, pid=None, *, binding=None, native_pid=No
                 return None
             if native_start is not None and str(binding.get("native_start")) != str(native_start):
                 return None
+            if entry_start is not None and str(binding.get("native_start")) != str(entry_start):
+                return None
         env = _procscan.read_environ(current["pid"])
-        pane = str(env.get("TMUX_PANE" if "tmux" in server else "HERDR_PANE_ID") or "").strip()
+        if "tmux" in server:
+            # Same socket-included address the booking side keys by
+            # (terminal_tmux_pane); a bare %N would hash to a different seat.
+            pane = _tidy.terminal_tmux_pane(env)
+            if not pane:
+                return None
+            return _tidy._pane_seat_of(pane, endpoint="")
+        pane = str(env.get("HERDR_PANE_ID") or "").strip()
         if not pane:
             return None
-        return _tidy._pane_seat_of(pane, endpoint="" if "tmux" in server
-                                   else _tidy._env_endpoint_scope(env))
+        return _tidy._pane_seat_of(pane, endpoint=_tidy._env_endpoint_scope(env))
     except (OSError, ValueError, TypeError, KeyError):
         return None
 
