@@ -2800,7 +2800,7 @@ def main():
         for row in rows:
             if not row["closed"] and not row.get("read_only"):
                 row["resume_command"]=resume_command(row["route_file"],agent_home=ROOT)
-        print(json.dumps(rows,sort_keys=True,indent=2))
+        print(json.dumps(rows,sort_keys=True,indent=2,ensure_ascii=False))
     elif a.command=="finish":
         a.route=Path(_close_route_argument(a))
         raw=json.loads(a.route.read_text(encoding="utf-8"))
@@ -2935,7 +2935,8 @@ def main():
                                             summary=a.summary, commit=a.commit)
             if outcome is None:
                 outcome,created=close_route(route,a.route,a.commit,a.summary,allow_unproven=True,
-                                            registry_current=route["_registry_current"])
+                                            registry_current=route["_registry_current"],
+                                            record_parent_acceptance=True)
                 if outcome.get("terminal_gate_proven") is not True:
                     # No running owner to stop: the owner had ended without a PASS. The unproven closure
                     # ends the ledger and the cycle as stopping a running owner does; the same close run

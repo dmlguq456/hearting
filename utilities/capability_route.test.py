@@ -1812,10 +1812,12 @@ class TestRoute(unittest.TestCase):
    path=artifact_root/"demo-route.json"; path.write_text(json.dumps(route),encoding="utf-8")
    evidence=Path(tmp)/"evidence.txt"; evidence.write_text("terminal evidence",encoding="utf-8")
    R.write_completion_marker(route,node,node["id"],evidence)
-   outcome,created=R.close_route(route,path,commit="6"*40)
+   outcome,created=R.close_route(route,path,commit="6"*40,summary="Verified result",
+                                record_parent_acceptance=True)
    self.assertTrue(created)
    self.assertEqual(outcome["schema_version"],3)
    self.assertTrue(outcome["terminal_gate_proven"])
+   self.assertNotIn("reason",outcome)
    self.assertTrue(outcome["terminal_gates"][node["id"]]["passed"])
    self.assertEqual(outcome["terminal_gates"][node["id"]]["reason"],"completion-marker-verified")
  def test_historical_false_close_consumes_exact_later_marker_and_retains_raw_bytes(self):
