@@ -140,6 +140,7 @@ class WorkLabelsTest(unittest.TestCase):
             row = con.execute("SELECT id FROM records ORDER BY rowid DESC LIMIT 1").fetchone()
             if body:
                 row = con.execute("SELECT id FROM records WHERE body=?", (body,)).fetchone()
+                self.assertIsNotNone(row, f"Expected a stored record for {body!r}")
             topics = sorted(t for (t,) in con.execute("SELECT topic FROM record_topics WHERE record_id=?", row))
         return row[0], topics
 
@@ -268,6 +269,20 @@ class WorkLabelsTest(unittest.TestCase):
         self.assertEqual(topics, ["field:docs", "unit:editorial/write"])
         self.add(body=text)
         self.assertEqual(self.add(body=text)[1], ["field:docs", "unit:editorial/write"])
+
+    def test_symbol_or_case_only_difference_is_a_new_record_not_a_reinforcement(self):
+        spaced, _topics = self.add(body="Margin x>=5 applies here always.")
+        self.assertEqual(self.strength(spaced), 1)
+        self.mem("add", "durable", "preference", "Margin x>=5   applies  here always.",
+                 "--scope", "global")
+        self.assertEqual(self.strength(spaced), 2)  # whitespace-only difference still reinforces
+        for one, two in [("x>=5", "x<=5"), ("+5", "-5"), ("1.5", "1-5"),
+                         ("BuildFlag", "buildflag"), ("file/one", "file.one")]:
+            with self.subTest(first=one, second=two):
+                first, _ = self.add(body=f"Threshold {one} applies here always.")
+                second, _ = self.add(body=f"Threshold {two} applies here always.")
+                self.assertNotEqual(first, second)
+                self.assertEqual((self.strength(first), self.strength(second)), (1, 1))
 
     def test_the_same_record_again_only_adds_a_missing_kind_once(self):
         text = f"{BODY} Unit only."

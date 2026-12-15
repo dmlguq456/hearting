@@ -1245,16 +1245,15 @@ def db_iter_records(con=None, where=None, params=()):
 
 
 def find_dup(tier, scope, body, cwd_origin, con=None):
-    """Check duplicates while reusing an optional write transaction."""
-    nb = norm_body(body)
-    h = hashlib.sha256(nb.encode()).hexdigest()[:16]
+    """Match full bodies within the write scope, ignoring whitespace variation."""
+    words = body.split()
     where = "tier=? AND scope=? AND status='active'"
     params = [tier, scope]
     if scope == "project":
         where += " AND cwd_origin=?"
         params.append(cwd_origin)
     for meta, b in db_iter_records(con, where, params):
-        if hashlib.sha256(norm_body(b).encode()).hexdigest()[:16] == h:
+        if b.split() == words:
             return meta["id"]
     return None
 
@@ -1477,7 +1476,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     "actor": journal_actor if journal_actor in WRITE_ACTORS else _write_actor(),
                 }
             con.execute(
-                "UPDATE records SET body=?, updated=?, expires=?, tags=?, links=?,"
+                "UPDATE records SET body=?, updated=?,"
+                " expires=CASE WHEN delivery_state='pending' THEN NULL ELSE ? END, tags=?, links=?,"
                 " injection_flag=?, delivery_state=CASE "
                 "WHEN delivery_state='pending' OR ?='pending' THEN 'pending' "
                 "ELSE delivery_state END WHERE id=?",

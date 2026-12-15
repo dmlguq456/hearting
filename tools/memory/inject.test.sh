@@ -36,15 +36,15 @@ trap 'rm -rf "$STORE" "$PROJ"' EXIT
 export MEM_STORE="$STORE" MEM_PROJECTS="$PROJ"
 
 # ── Near-dup body design (plan fixture-design fact A) ───────────────────────────────────────────
-# write-dedup keys on sha256(norm_body(FULL body)); near_dup_groups keys on norm_body(body)[:80].
-# For a surviving near-dup: bodies must share the same first-80 normalized chars BUT differ after.
-# norm_body = re.sub(r"[\s\W_]+", " ", body.lower()).strip()
+# Writes compare the full whitespace-split body. Candidate groups use
+# the first 80 characters after lowercasing and folding punctuation.
+# These fixtures share that prefix and have different tails.
 #
 # Shared prefix (normalized ≥80 chars):
 # "this is a sufficiently long durable memory body that shares the same first eighty chars "
 # → normalized: "this is a sufficiently long durable memory body that shares the same first eighty chars "
 # len = 89 chars normalized — well over 80.
-# Distinct tails: "AAAA tail one" vs "BBBB tail two" → different sha256 → both survive write-dedup.
+# Both tails survive write deduplication.
 NDP_PREFIX="this is a sufficiently long durable memory body that shares the same first eighty chars "
 NDP_BODY1="${NDP_PREFIX}AAAA tail one"
 NDP_BODY2="${NDP_PREFIX}BBBB tail two"
