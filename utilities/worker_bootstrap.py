@@ -3067,6 +3067,13 @@ def contract_read_prompt(args, harness: str) -> str:
     return promotion + _contract_read_prompt(args, harness)
 
 
+def owner_runtime_commands_prompt(assigned_contract: str) -> str:
+    parent_command = (" or a complete spec-transaction command from the parent's `correct` input for the same "
+                      "route, node, and worktree" if assigned_contract == "autopilot-code" else "")
+    return (f"Run only the commands your Route steps and the latest receipt print{parent_command}. "
+            "You must never assemble a runtime command yourself.")
+
+
 def _contract_read_prompt(args, harness: str) -> str:
     """One contract-loading instruction; frame units are already injected."""
     if args.worker_type == "frame":
@@ -3075,8 +3082,7 @@ def _contract_read_prompt(args, harness: str) -> str:
     if args.worker_type == "owner":
         # Absolute: an owner usually runs in another project, where a relative path misses.
         return (f"- Read only `{_REPO_ROOT}/capabilities/{args.assigned_contract}/references/owner-execution.md`. "
-                "Run only the commands your Route steps and the latest receipt print; "
-                "never assemble a runtime command yourself. Read another reference or `core/` "
+                f"{owner_runtime_commands_prompt(args.assigned_contract)} Read another reference or `core/` "
                 "only when a receipt names that section.\n")
     if harness == "codex":
         line = (f"- Read only $AGENT_HOME/adapters/codex/skills/{args.assigned_contract}/SKILL.md; "

@@ -850,6 +850,47 @@ class StageGetsTheWholeRequestTest(FORM.FormFixtures):
                 self.assertNotIn("supersedes conflicting earlier", text)
         return rows
 
+    def test_replacement_code_owner_can_run_a_bound_spec_command_from_parent_correction(self):
+        import unit_continue
+        from dispatch_headless_main import launch_policy_prompt
+        from dispatch_owner_input import initialize_owner_input
+        from dispatch_replacement import _correction_context
+
+        route, path = self.admitted(shape="solo", intensity="quick", slug="spec-command-correction")
+        env = FORM.T.P.prepare_route_artifact_env(path, start=True, jobs=self.jobs)
+        edit = Path(env["AGENT_ARTIFACT_OUTPUT_DIR"]) / "spec-edit.py"
+        command = shlex.join(["hearting", "run", "spec-transaction", "run", "--artifact-root", str(self.root),
+                              "--worktree", route["cwd"], "--route", str(path), "--node", "one-shot",
+                              "--reference", "ref_" + "a" * 32, "--", "python3", str(edit)])
+        original = unique_attempt_id("att-spec-command-original")
+        self.seed_correction_owner(route, path, original, note="dead-worker-blocked",
+                                   failure_class="blocked")
+        initialize_owner_input(self.jobs, original, "codex-active-turn")
+        self.jobs.write_text(self.jobs.read_text().replace("\topen\t", "\tdone\t", 1))
+        self.assertTrue(self.submit_correction(original, "spec-command", command)["retained"])
+        recovery = _correction_context(self.jobs, original, {"source_result": "BLOCKED"})
+        row = json.dumps({"id": "spec-command", "text": command})
+        rule = ("a complete spec-transaction command from the parent's `correct` input for the same "
+                "route, node, and worktree")
+        prompts = self.adapter_prompts(route, path, node="owner")
+        args = SimpleNamespace(worker_type="owner", assigned_contract="autopilot-code", worktree=route["cwd"],
+                               automatic_retry_of=original, route_node="one-shot", route_file=str(path))
+        resumed = unit_continue.owner_turn_prompt(
+            args, unit_continue.SessionPlan("resumed", "", "ses", ""), launch_policy_prompt(args), "old prompt",
+            recovery, self.jobs)
+        self.assertIn(row, resumed)
+        for harness in ADAPTERS:
+            with self.subTest(harness=harness):
+                fresh = unit_continue.owner_turn_prompt(
+                    args, unit_continue.SessionPlan("fresh", "session-missing", "", ""), "", prompts[harness],
+                    recovery, self.jobs)
+                self.assertIn(row, fresh)
+                self.assertEqual(fresh.count(rule), 1)
+                self.assertEqual(resumed.count(rule), 1)
+                self.assertIn("never assemble a runtime command yourself", resumed)
+        contract = ROOT / "capabilities/autopilot-code/references/owner-execution.md"
+        self.assertIn(rule, contract.read_text(encoding="utf-8"))
+
     def test_replacement_children_get_the_owner_list_including_the_answer_after_the_claim(self):
         from dispatch_owner_input import _digest, _path, initialize_owner_input
         from dispatch_replacement import _correction_context

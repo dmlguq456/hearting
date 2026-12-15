@@ -207,12 +207,14 @@ def owner_continuation_prompt(h, args, prompt: str, recovery: str) -> str:
 
 
 def launch_policy_prompt(args) -> str:
-    """This launch's commit policy and this node's declared scope, which a woken owner session is told again:
-    the launch decides them, not the earlier attempt whose instructions the session holds."""
+    """Give a woken owner this launch's policies even if its session holds older instructions."""
     import commit_policy
     import worker_bootstrap as wb
     commit = commit_policy.prompt_clause(args) or "This launch's commit policy: commit as the owner contract says.\n"
-    return commit + wb.declared_scope_prompt(args, os.environ)
+    policy = commit + wb.declared_scope_prompt(args, os.environ)
+    if getattr(args, "assigned_contract", None) == "autopilot-code":
+        policy += "\n" + wb.owner_runtime_commands_prompt(args.assigned_contract) + "\n"
+    return policy
 
 
 def owner_session_arguments(args) -> list:
