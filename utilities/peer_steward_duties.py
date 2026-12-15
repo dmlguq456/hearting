@@ -756,8 +756,7 @@ def _publish_peer_indexes(root, *, deadline_ns=None, expected_root_identity=None
 
     The Stop header retry is bounded by its own 3 s budget and may skip, so the
     runner is the intended steady-state publisher. A pass cut off by its budget
-    publishes nothing (the builder refuses partial indexes) and retries next
-    pass instead of waiting for the 15-minute due window.
+    keeps its scan for the next pass and stays due until the scan finishes.
     """
     state = peer_obligations.read_runner_duty_state(root, "peer-index")
     if not peer_obligations.runner_duty_due(state, PEER_INDEX_DUE_SECONDS):
@@ -778,15 +777,16 @@ def _publish_peer_indexes(root, *, deadline_ns=None, expected_root_identity=None
         remaining = min(remaining, max(
             0.0, (deadline_ns - time.monotonic_ns()) / 1_000_000_000))
     counts = peer_message.rebuild_recipient_index(
-        peer_root, time_budget_s=remaining)
+        peer_root, time_budget_s=remaining, resume=state.get("scan"))
     complete = bool(counts.get("complete"))
+    progress = {"scan": counts["resume"]} if "resume" in counts else {}
     peer_obligations.write_runner_duty_state(
         root, "peer-index", {
             "last_pass_ns": time.time_ns() if complete else 0,
             "scanned": counts.get("scanned", 0),
             "recipients": counts.get("recipients", 0),
             "rows": counts.get("rows", 0),
-            "complete": complete},
+            "complete": complete, **progress},
         expected_root_identity=expected_root_identity)
     return {"published": complete, "due": True, "complete": complete,
             "scanned": counts.get("scanned", 0),

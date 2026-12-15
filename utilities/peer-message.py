@@ -2565,15 +2565,36 @@ def _pending_index_entry(row, mtime_ns):
     return {"ref": row["ref"], "state": row["state"], "mtime_ns": mtime_ns, "created": row["created"]}
 
 
-def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
-    """Publish every session's pending-row index in one bounded pass.
+def _valid_recipient_index_scan(scan, source):
+    if not isinstance(scan, dict) or scan.get("schema") != 1 or scan.get("source") != source:
+        return False
+    names = scan.get("names")
+    offset = scan.get("offset")
+    groups = scan.get("groups")
+    generations = scan.get("generations")
+    withheld = scan.get("withheld")
+    return (isinstance(names, list) and type(offset) is int and 0 <= offset < len(names)
+            and all(isinstance(name, str) and name.endswith(".json") and "/" not in name
+                    and "\x00" not in name for name in names)
+            and isinstance(generations, dict)
+            and all(type(value) is int for value in generations.values())
+            and isinstance(groups, dict)
+            and all("/" in key and isinstance(lists, dict)
+                    and _valid_index_entries(lists.get("rows"))
+                    and _valid_index_entries(lists.get("sent"))
+                    for key, lists in groups.items())
+            and isinstance(withheld, list) and all(isinstance(key, str) for key in withheld)
+            and type(scan.get("verified_all")) is bool)
 
-    Each session's file lists the rows it receives and the rows it sent. The
-    runner calls this on its periodic cleanup duty; hook fallbacks call the
-    receipt-only variants. An over-budget pass publishes nothing (a partial
-    index is never current) and reports ``complete: false`` so the next pass
-    retries. Malformed rows are left for the existing full scan to quarantine;
-    this publisher only observes.
+
+def rebuild_recipient_index(dispatch_root, time_budget_s=1.0, *, resume=None):
+    """Observe a fixed pending-row file set, then publish each session's index.
+
+    The runner persists the observation on budget expiry: the next slice reads
+    the remaining names and keeps the initial session write generations. Each
+    published index still describes the file set observed at the start, so
+    additions and removals during the walk cannot make a partial view current.
+    Malformed rows are left for the existing full scan to quarantine.
     """
     started = time.monotonic()
     try:
@@ -2582,28 +2603,43 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
         budget = 1.0
     deadline = started + max(0.0, budget)
     pending = _pending_dir()
-    # Read before any row: a session written to during the pass is not certified.
-    generations = _index_generations(dispatch_root)
-    names = _pending_names(pending)
     result = {"schema": _RECIPIENT_INDEX_SCHEMA, "complete": False, "scanned": 0,
               "recipients": 0, "rows": 0, "senders": 0, "sent": 0,
               "generated_at": time.time()}
+    info = pending.lstat()
+    source = [str(Path(dispatch_root).expanduser().resolve()), str(pending.resolve()),
+              info.st_dev, info.st_ino]
+    if _valid_recipient_index_scan(resume, source):
+        names = resume["names"]
+        offset = resume["offset"]
+        generations = resume["generations"]
+        groups = {key: {"rows": lists["rows"][:], "sent": lists["sent"][:]}
+                  for key, lists in resume["groups"].items()}
+        withheld = set(resume["withheld"])
+        verified_all = resume["verified_all"]
+    else:
+        # Read before any row: a session written to during the walk is not certified.
+        generations = {"/".join(key): value
+                       for key, value in _index_generations(dispatch_root).items()}
+        names = _pending_names(pending)
+        offset = 0
+        groups = {}
+        withheld = set()
+        verified_all = True
     if names is None:
         return result
     try:
         roots, _source = steward_marker_roots()
     except (OSError, ValueError):
         roots = None
-    groups = {}
-    withheld = set()
-    scanned = 0
-    verified_all = True
-    for name in names:
-        if time.monotonic() > deadline:
-            result.update(scanned=scanned, complete=False)
+    for offset in range(offset, len(names)):
+        if time.monotonic() >= deadline:
+            result.update(scanned=offset, resume={
+                "schema": 1, "source": source, "names": names, "offset": offset,
+                "groups": groups, "generations": generations, "withheld": sorted(withheld),
+                "verified_all": verified_all})
             return result
-        scanned += 1
-        path = pending / name
+        path = pending / names[offset]
         if _received_on_disk(path):
             continue
         try:
@@ -2626,7 +2662,9 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
         if (binding or {}).get("parked_from"):
             # The row names the window's old id but a background session took it: the old id's
             # index would omit it and look current once the link ends, so it is not published.
-            withheld.add(_index_key(binding["parked_from"]))
+            parked_key = _index_key(binding["parked_from"])
+            if parked_key is not None:
+                withheld.add("/".join(parked_key))
         sender_key = _index_key(row.get("from"))
         if recipient_key is None and sender_key is None:
             continue
@@ -2637,21 +2675,29 @@ def rebuild_recipient_index(dispatch_root, time_budget_s=1.0):
         entry = _pending_index_entry(row, mtime_ns)
         for key, field in ((recipient_key, "rows"), (sender_key, "sent")):
             if key is not None:
-                groups.setdefault(key, {"rows": [], "sent": []})[field].append(entry)
-    if not verified_all:
-        result.update(scanned=scanned, complete=False)
+                groups.setdefault("/".join(key), {"rows": [], "sent": []})[field].append(entry)
+    result["scanned"] = len(names)
+    try:
+        current = pending.lstat()
+    except OSError:
         return result
+    if not verified_all or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+        return result
+    # A finished snapshot can recover Claude's hints during unrelated writes;
+    # the ordinary index reader still requires the exact live name set.
+    complete = names == _pending_names(pending)
     recipients = senders = 0
-    for (harness, session_id), lists in groups.items():
-        if (harness, session_id) in withheld:
+    for key, lists in groups.items():
+        if key in withheld:
             continue
+        harness, session_id = key.split("/", 1)
         if _publish_recipient_index(
                 pending, {"harness": harness, "session_id": session_id}, lists["rows"], names,
                 sent=lists["sent"], dispatch_root=dispatch_root,
-                generation=generations.get((harness, session_id), 0)) is not None:
+                generation=generations.get(key, 0)) is not None:
             recipients += bool(lists["rows"])
             senders += bool(lists["sent"])
-    result.update(complete=True, scanned=scanned, recipients=recipients,
+    result.update(complete=complete, recipients=recipients,
                   rows=sum(len(lists["rows"]) for lists in groups.values()),
                   senders=senders, sent=sum(len(lists["sent"]) for lists in groups.values()))
     return result
