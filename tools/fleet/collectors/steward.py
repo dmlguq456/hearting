@@ -313,40 +313,18 @@ def _seat_keys(pid, start=None):
 
 
 def _shell_seat(harness, sid, pid):
-    """The pane seat of the session-shell window ``sid`` sits in on its native process ``pid``, by what the pane
-    proof joins (`pane_ownership._shell_seat_pane`), read from the process table with no Herdr read: the shell a Herdr
-    (or tmux) server started for a pane is that pane's (its environment names it); the foreground group of that shell's
-    terminal is the pane's; and the one shell binding whose PTY owner leads it (`session_shell.pane_seat`) is this
-    session's on this process. None for any other: a session outside a session shell writes its window ledger as it
-    starts (no gap to fill), and one in a tmux or an editor's terminal inside a pane is not that pane's session."""
-    from . import procscan
-    rows, tidy, shell = _utility("process_row"), _utility("session_tidy"), _utility("session_shell")
+    """The pane seat of the session-shell window ``sid`` sits in on its native process ``pid``.
+
+    The judgment itself lives in ``session_shell.reservation_pane_seat`` so
+    the Fleet collector, the panel producer and the statusline read a
+    reservation through one physical-pane proof. ``_shell_window`` below
+    keeps its existing users.
+    """
     try:
-        current, server = rows.row(int(pid)), ""
-        for _ in range(32):
-            parent = rows.row(current["parent"]) if current and current["parent"] > 1 else None
-            if parent is None:
-                return None
-            server = str(procscan._comm_of(parent["pid"]) or "").lower()
-            if "herdr" in server or "tmux" in server:
-                break
-            current = parent
-        else:
-            return None
-        group = current["tpgid"]
-        if not current["tty"] or group <= 1:
-            return None
-        binding = shell.pane_seat({"foreground_process_group_id": group, "foreground_processes": [{"pid": group}]},
-                                  harness, rows=shell.bindings(harness=harness, sid=sid))
-        if not binding or binding.get("sid") != sid or binding.get("native_pid") != int(pid):
-            return None
-        env = procscan.read_environ(current["pid"])
-        pane = str(env.get("TMUX_PANE" if "tmux" in server else "HERDR_PANE_ID") or "").strip()
-        return tidy._pane_seat_of(pane, endpoint="" if "tmux" in server else tidy._env_endpoint_scope(env)) if (
-            pane) else None
+        shell = _utility("session_shell")
+        return shell.reservation_pane_seat(harness, sid, pid, native_pid=int(pid))
     except (OSError, ValueError, TypeError, KeyError):
         return None
-
 
 def _shell_window(harness, sid, pid):
     """The window ledger key of ``_shell_seat`` (see its docstring), or None."""

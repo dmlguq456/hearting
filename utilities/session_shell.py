@@ -598,6 +598,75 @@ def pane_seat(info, harness: str | None = None, *, rows=None, birth=None) -> dic
     return joined[0] if len(joined) == 1 else None
 
 
+def reservation_pane_seat(harness, sid, pid=None, *, binding=None, native_pid=None, native_start=None):
+    """The physical pane seat whose reservation file a reader should open, or None.
+
+    One judgment shared by the Fleet collector, the panel producer and the
+    statusline (the Fleet `_shell_seat` logic): walk ``pid``'s ancestry in
+    the process table to the herdr/tmux server (no Herdr read), take the
+    server's shell child, and require the one valid attachment whose PTY
+    owner leads that shell's foreground group to be this session's. With
+    ``binding`` (already validated by the caller, e.g. panel_projection's
+    pane_binding) the attachments are not rescanned: sid/harness/native
+    identity is rechecked instead, and the pane is read from the host's
+    shell process environment. Any mismatch - other sid, stale native
+    pid/birth, no provable pane - returns None rather than guessing.
+    """
+    try:
+        from fleet.collectors import procscan as _procscan
+        import session_tidy as _tidy
+    except Exception:
+        return None
+    try:
+        if binding is not None:
+            if (not isinstance(binding, dict) or binding.get("sid") != sid
+                    or binding.get("harness") != harness):
+                return None
+            if native_pid is not None and binding.get("native_pid") != native_pid:
+                return None
+            if native_start is not None and str(binding.get("native_start")) != str(native_start):
+                return None
+            if not valid_binding(binding, harness=harness, sid=sid):
+                return None
+            start_pid = binding.get("host_pid")
+        elif pid:
+            start_pid = pid
+        else:
+            return None
+        current = process_row.row(int(start_pid)) if start_pid else None
+        server = ""
+        for _ in range(32):
+            parent = process_row.row(current["parent"]) if current and current["parent"] > 1 else None
+            if parent is None:
+                return None
+            server = str(_procscan._comm_of(parent["pid"]) or "").lower()
+            if "herdr" in server or "tmux" in server:
+                break
+            current = parent
+        else:
+            return None
+        if not current or not current.get("tty") or (current.get("tpgid") or 0) <= 1:
+            return None
+        if binding is None:
+            binding = pane_seat({"foreground_process_group_id": current["tpgid"],
+                                 "foreground_processes": [{"pid": current["tpgid"]}]},
+                                harness, rows=bindings(harness=harness, sid=sid))
+            if not binding or binding.get("sid") != sid:
+                return None
+            if native_pid is not None and binding.get("native_pid") != native_pid:
+                return None
+            if native_start is not None and str(binding.get("native_start")) != str(native_start):
+                return None
+        env = _procscan.read_environ(current["pid"])
+        pane = str(env.get("TMUX_PANE" if "tmux" in server else "HERDR_PANE_ID") or "").strip()
+        if not pane:
+            return None
+        return _tidy._pane_seat_of(pane, endpoint="" if "tmux" in server
+                                   else _tidy._env_endpoint_scope(env))
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
 PASSTHROUGH = "passthrough"
 
 
@@ -1846,6 +1915,14 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
         seat = session_tidy.resolve_seat(harness, env={}, sid=sid)
     except session_tidy.FolderUnnamed:
         seat = None  # 12-11: no folder to name, no project seat; its received and tidy lines are none
+    reservation_seat = None
+    if pane_binding is not None:
+        try:
+            reservation_seat = reservation_pane_seat(
+                harness, sid, binding=pane_binding,
+                native_pid=native_pid, native_start=native_start)
+        except Exception:
+            reservation_seat = None
     display = session_tidy.prompt_display(seat, harness, sid) if seat is not None else {}
     received = display.get("received") or []
     peers = ["⇄ " + _plain(row.get("sender") or row.get("sender_harness") or "peer")
@@ -1968,9 +2045,10 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     # (카드 저장됨 — /compact 예약 … → 압축 확인됨 — 이어서해 전송 대기), read from the
     # existing reservation record; the finished result line above still wins.
     stage = ""
-    if not notice and seat is not None:
+    stage_seat = reservation_seat or seat
+    if not notice and stage_seat is not None:
         try:
-            stage, stage_paths = session_tidy.stage_notice_display(seat, harness, sid)
+            stage, stage_paths = session_tidy.stage_notice_display(stage_seat, harness, sid)
         except Exception:
             stage, stage_paths = "", []
         # The reservation file is watched even before any stage shows, so the

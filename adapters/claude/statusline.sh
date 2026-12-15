@@ -542,7 +542,14 @@ import session_tidy
 _seat = session_tidy.resolve_seat("claude", env={}, sid=sys.argv[2])
 text, _paths = session_tidy.waiting_notice_display(_seat, "claude", sys.argv[2])
 if not text:
-    text, _paths = session_tidy.stage_notice_display(_seat, "claude", sys.argv[2])
+    _rseat = None
+    try:
+        import os as _os
+        from session_shell import reservation_pane_seat as _rps
+        _rseat = _rps("claude", sys.argv[2], pid=_os.getpid())
+    except Exception:
+        _rseat = None
+    text, _paths = session_tidy.stage_notice_display(_rseat or _seat, "claude", sys.argv[2])
 print(" ".join(text.split())[:300])
 PY
     )
