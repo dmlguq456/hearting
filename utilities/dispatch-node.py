@@ -548,15 +548,19 @@ def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None, pr
   # The PASS artifact is bound to the immutable numbered completion, not
   # the blocking-review registry field. Validate identity and bytes first.
   try:
-   from dispatch_contract import evidence_digest
+   from dispatch_contract import agent_home_equivalent, evidence_digest
    from capability_route_base import _attempt_completion_path, completion_dir
    history = Path(prior["completion_marker_history"])
    link_path = _attempt_completion_path({"route_id": prior["route_id"]}, prior["route_node"], prior["attempt_id"], jobs=jobs)
    link = json.loads(link_path.read_text(encoding="utf-8"))
-   if (link.get("schema_version") != 2 or link.get("attempt_id") != prior["attempt_id"] or link.get("route_id") != prior["route_id"]
-       or link.get("node_id") != prior["route_node"] or Path(link["completion_marker_history"]) != history):
+   if (not isinstance(link, dict) or link.get("schema_version") != 2
+       or link.get("attempt_id") != prior["attempt_id"] or link.get("route_id") != prior["route_id"]
+       or link.get("node_id") != prior["route_node"] or not isinstance(link.get("completion_marker_history"), str)
+       or not agent_home_equivalent(link["completion_marker_history"], history)):
     raise ValueError("completion link mismatch")
    marker = json.loads(history.read_text(encoding="utf-8"))
+   if not isinstance(marker, dict) or not isinstance(marker.get("evidence"), dict):
+    raise ValueError("invalid completion history")
    if history.resolve() != (completion_dir(prior["route_id"], jobs=jobs) / f"{prior['route_node']}.{marker['sequence']}.json").resolve():
     raise ValueError("completion history path mismatch")
    if (marker.get("attempt_id") != prior.get("attempt_id") or marker.get("route_id") != prior.get("route_id")
@@ -568,7 +572,7 @@ def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None, pr
        or link.get("evidence_sha256") != marker["evidence"]["sha256"]):
     raise ValueError("completion evidence changed")
    artifact = candidate
-  except (OSError, ValueError, TypeError, KeyError):
+  except (OSError, ValueError, TypeError, KeyError, RuntimeError):
    lines.append("- Prior passing review: unavailable; locate its exact completion evidence before judging the delta")
  if artifact is not None and artifact.is_file():
   lines.append(f"- Prior {'passing' if prior_pass else 'blocking'} review ({prior.get('attempt_id', 'unknown')}): `{artifact}`")

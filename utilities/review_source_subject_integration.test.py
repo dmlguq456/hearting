@@ -1355,6 +1355,24 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.assertIn("`engine.py`", block)
         self.assertNotIn("no reviewed path changed", block)
 
+        def prompt():
+            return DISPATCH_NODE.round_protocol_block(admission.budget, rows, "review", self.review_node["id"],
+                jobs=self.jobs, current_manifest=admission.source_subject_manifest)
+
+        from capability_route_base import _attempt_completion_path
+        link = _attempt_completion_path(self.route, "impl-review", "att-pass-mode", jobs=self.jobs)
+        data = json.loads(link.read_text())
+        alias = history.with_name("fixture-history-alias")
+        alias.symlink_to(history.name)
+        data["completion_marker_history"] = str(alias)
+        link.write_text(json.dumps(data))
+        self.assertIn(str(self.artifact_root / "att-pass-mode.md"), prompt())
+        link.write_text("[]")
+        self.assertIn("Prior passing review: unavailable", prompt())
+        link.write_text(json.dumps(data))
+        history.write_text("[]")
+        self.assertIn("Prior passing review: unavailable", prompt())
+
     def test_deploy_manifest_delta_compares_path_hash_pairs(self):
         rows = [(["", "done", "", "", "prior"], {"attempt_id": "att-prior", "note": "completed-review-blocking"})]
         with mock.patch("review_source_subject.read_binding", return_value={"manifest": [["config/deploy.py", "a"]]}):

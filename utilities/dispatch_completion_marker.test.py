@@ -2226,6 +2226,77 @@ class CompletionMarkerTest(unittest.TestCase):
         self.assertEqual(marker["review_independence"], "owner-overridden")
         self.assertEqual({r["attempt_id"] for r in marker["owner_closure_proof"]["reviews"]}, set(attempts))
 
+    def test_deploy_closure_unbound_legacy_failure_depends_on_request_inputs(self):
+        import artifact_producer as P
+        import review_round_cap as cap
+        self.jobs = self.stable_dispatch / "jobs.log"
+        self.jobs.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.jobs.touch(mode=0o600)
+        route = self.compile_route("standard", "autopilot-ship", "default")
+        node = next(n for n in route["nodes"] if n["id"] == "release-review")
+        path = ROUTE.canonical_route_path(self.artifact, route["route_id"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(route))
+        self.current_route_file = path
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            issued = P.begin(self.artifact, route_file=path, capability=route["capability"],
+                             intensity=route["effective_intensity"], require_cycle=True)
+            output = Path(issued["cycle_dir"]) / "artifacts"
+            attempts = ("att-deploy-old-1", "att-deploy-old-2")
+            reviews = [self.review_blocking_row(a, i, node_id=node["id"], directory=output)
+                       for i, a in enumerate(attempts, 1)]
+            memo = self.owner_closure(route, attempts=attempts, node=node["id"], directory=output,
+                                      artifacts=[p.name for p in reviews])
+            request = self.jobs.parent / "ship-parent-deploy" / (route["route_id"] + ".json")
+            request.parent.mkdir(exist_ok=True)
+            script = output / "release-config" / "deploy.py"
+            script.parent.mkdir(exist_ok=True)
+            script.write_text("print('changed')\n")
+            data = {"route_id": route["route_id"], "route_hash": route["route_hash"],
+                    "deploy_record": str(script.with_name("deploy-record.json")), "command": {"inputs": {}}}
+            request.write_text(json.dumps(data))
+            self.assertFalse(SUBJECT.has_review_subject(route, node, self.jobs))
+            self.assertTrue(ROUTE.owner_closure_plan(route, node, memo, self.jobs, attempts[-1]))
+            data["command"]["inputs"][str(script)] = hashlib.sha256(script.read_bytes()).hexdigest()
+            request.write_text(json.dumps(data))
+            self.assertTrue(SUBJECT.has_review_subject(route, node, self.jobs))
+            fields = cap.recovery_fields("review-worker", "exhausted", route=route, node=node,
+                                         jobs=self.jobs, route_file=path)
+            self.assertNotIn("recovery_check_command", fields)
+            before = self.jobs.read_bytes()
+            for action in ("check", "writer"):
+                result = self._scope89_complete(path, node, memo, attempts[-1], action=action, jobs_mode="explicit")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("owner-closure-source-subject-unverifiable", result.stderr)
+            self.assertEqual(before, self.jobs.read_bytes())
+
+    def test_review_notice_keeps_reports_when_current_source_cannot_be_read(self):
+        import dispatch_completion_join as join
+        import worker_bootstrap as bootstrap
+        _, _, _, _, source_path, _, attempts, reviews = self._scope89_impl_review_closure_fixture(
+            "notice-unmerged", change_between=True)
+        self.jobs.write_text("".join(
+            line.rstrip("\n") + f",route_file={source_path}\n" if f"attempt_id={attempts[-1]}," in line else line
+            for line in self.jobs.read_text().splitlines(keepends=True)))
+        receipt = {"children": [{"attempt_id": attempts[-1], "required_action": "inspect-done-failure"}]}
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            self.assertIn("owner-closure", join.completion_followup_text(receipt, jobs=str(self.jobs)))
+            blob = subprocess.check_output(["git", "hash-object", "-w", "source/api.py"],
+                                           cwd=self.repo, text=True).strip()
+            entries = f"0 {'0' * len(blob)}\tsource/api.py\n" + "".join(
+                f"100644 {blob} {i}\tsource/api.py\n" for i in (1, 2, 3))
+            subprocess.run(["git", "update-index", "--index-info"], input=entries, text=True,
+                           cwd=self.repo, check=True)
+            notice = join.completion_followup_text(receipt, jobs=str(self.jobs))
+            fields = bootstrap.continuation_followup_for_row(
+                self.read_row(attempts[-1])[1], self.jobs, return_fields=True)
+            group = bootstrap.continuation_followup_text([fields, {**fields, "attempt": "peer", "artifact": "peer.md"}])
+            for text in (notice, group):
+                self.assertIn("review-source-index-unmerged", text)
+                self.assertIn(str(reviews[-1]), text)
+                self.assertNotIn("owner-closure", text)
+            self.assertIn("peer.md", group)
+
     def test_impl_review_unbound_legacy_failure_cannot_close_changed_source(self):
         import re
         _source, route, node, route_path, _source_path, memo, attempts, _reviews = \
@@ -3021,6 +3092,51 @@ class CompletionMarkerTest(unittest.TestCase):
             path.write_text("plan revision 3\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "owner-closure-source-subject-stale"):
                 ROUTE.owner_closure_plan(route, node, memo, self.jobs, attempts[-1])
+
+    def test_review_notice_follows_current_producer_after_plan_moves(self):
+        import review_input
+        import review_round_cap as cap
+        import worker_bootstrap as bootstrap
+        route, node, output, owner = self.sd161_input_fixture(
+            graph="plan,plan-check,execute,impl-review,test,report")
+        producer = next(n for n in route["nodes"] if n["id"] == "plan")
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            for i, name in enumerate("ABC", 1):
+                path = output / name / "plan.md"
+                path.parent.mkdir()
+                path.write_text(f"plan {name}\n")
+                if i == 1:
+                    ROUTE._publish_completion_locked(
+                        route, producer, "plan", path, jobs=self.jobs, attempt_id="att-inline-plan",
+                        attempt_metadata={"attempt_schema_version": 2, "dispatch_depth": producer["dispatch_depth"],
+                                          "transport": "interactive", "execution_surface": "inline",
+                                          "registered_worker": False, "fallback_hop": "inline"})
+                else:
+                    ROUTE.publish_revision_locked(route, "plan", path, jobs=self.jobs, basis="user-direction",
+                                                  direction=f"move-{name}", author_attempt_id=owner)
+                if i < 3:
+                    attempt = f"att-move-{name}"
+                    review = self.review_blocking_row(attempt, i, directory=output)
+                    self.sd161_bind_row(route, attempt, path)
+                    binding = SUBJECT.seal_attempt(self.jobs, route, node, attempt,
+                        worktree=self.repo, attempt_metadata=self.read_row(attempt)[1])
+                    self.jobs.write_text("\n".join(line + ("," + ",".join(f"{k}={v}" for k, v in binding.items())
+                        if f"attempt_id={attempt}," in line else "") for line in self.jobs.read_text().splitlines()) + "\n")
+                if i == 1:
+                    continue
+                meta = {**self.read_row("att-move-B")[1], "route_file": str(self.current_route_file)}
+                notice = bootstrap.continuation_followup_for_row(meta, self.jobs)
+                direct = cap.recovery_fields("review-worker", "exhausted", route=route, node=node,
+                                             jobs=self.jobs, route_file=self.current_route_file)
+                self.assertIn(str(review), notice)
+                if i == 2:
+                    self.assertIn("owner-closure", notice)
+                    self.assertIn("recovery_check_command", direct)
+                else:
+                    self.assertEqual(review_input.resolve_input(route, node, self.jobs)["path"], str(path))
+                    self.assertNotIn("recovery_check_command", direct)
+                    self.assertNotIn("owner-closure", notice)
+                    self.assertIn(direct["current_subject_digest"], notice)
 
     def test_recovery_uses_the_explicit_candidate_instead_of_prior_path(self):
         import review_round_cap

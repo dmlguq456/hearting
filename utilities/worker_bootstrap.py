@@ -1323,17 +1323,10 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
             if subject is None and reviewed is None:
                 return {}
             from review_input import has_plan_producer
-            explicit_input = reviewed["path"] if reviewed else None
-            if reviewed and has_plan_producer(route, node):
-                from dispatch_contract import resolve_dispatch_state_root
-                marker_path = (resolve_dispatch_state_root(Path(__file__).resolve().parents[1], Path(jobs))
-                               / "completion" / route["route_id"] / "plan.json")
-                try:
-                    marker = json.loads(marker_path.read_text(encoding="utf-8"))
-                    if marker.get("evidence", {}).get("path") == reviewed["path"]:
-                        explicit_input = None
-                except (OSError, ValueError, TypeError):
-                    pass  # Keep the bound explicit path when the producer cannot be identified.
+            # The path in a prior verdict belongs to that revision. Let the
+            # normal admission reader select a producer's current evidence.
+            producer_input = reviewed and (reviewed.get("producer") or has_plan_producer(route, node))
+            explicit_input = reviewed["path"] if reviewed and not producer_input else None
             start_node = node.get("parallel_anchor") or node["id"]
             command = route_start_command(route_file, start_node, jobs=jobs, reviewed_evidence=explicit_input)
             dialogue = {}
@@ -1358,12 +1351,14 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
             # Terminal notices and fresh start use the same admission. Once a
             # review is spent, judge the last reviewed revision before editing.
             from review_input import _dispatch_node_module
+            dispatch = _dispatch_node_module()
             try:
-                admission = _dispatch_node_module().admit_round(
+                admission = dispatch.admit_round(
                     route, node, jobs, reviewed_evidence=explicit_input, record_auto_revisions=False)
-            except (OSError, ValueError, KeyError, TypeError):
+            except (dispatch.DispatchNodeError, OSError, ValueError, KeyError, TypeError) as exc:
+                reason = getattr(exc, "reason", type(exc).__name__)
                 return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
-                        "exhausted_recovery": {"recovery_hint": "The review budget or current input could not be read; report the open finding without assuming another round or a current PASS."}}
+                        "exhausted_recovery": {"recovery_hint": f"The review budget or current input could not be read ({reason}); report the open finding without assuming another round or a current PASS."}}
             if admission.budget.state in {"blocked-live", "blocked-unsettled"}:
                 return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
                         "exhausted_recovery": {"recovery_hint": "A review attempt is still live or unsettled. Wait for its exact result before deciding whether a correction round remains."}}
@@ -1374,6 +1369,8 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
                 return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
                         "exhausted_recovery": recovery, "source": source_review, "target": "",
                         "command": command, "producer_command": ""}
+            if producer_input:
+                reviewed = admission.reviewed_input
             targets = [reviewed["path"]] if reviewed else []
             if (reviewed and subject and any(item.get("path") == "checklist.md"
                     for item in subject.get("manifest", ()) if isinstance(item, dict))):

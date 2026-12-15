@@ -645,7 +645,7 @@ def _owner_closure_eligibility(route, node, node_id, evidence, row_metadata, lin
                 if row_metadata.get("review_input_digest"):
                     raise
     from review_source_subject import (SourceSubjectError, annotate_rows, has_review_subject,
-                                       is_implementation_review, observe, read_binding, source_epoch)
+                                       is_deploy_review, is_implementation_review, observe, read_binding, source_epoch)
     if has_review_subject(route, node, jobs, reviewed_input):
         try:
             binding = read_binding(jobs, row_metadata, required=False) if jobs else None
@@ -657,7 +657,7 @@ def _owner_closure_eligibility(route, node, node_id, evidence, row_metadata, lin
         except (SourceSubjectError, OSError, ValueError) as exc:
             refuse("source-subject-unverifiable", getattr(exc, "reason", str(exc)))
         if (not historical and binding is None and
-                (is_implementation_review(route, node)
+                (is_implementation_review(route, node) or is_deploy_review(route, node)
                  or any(meta.get("review_subject_digest") or meta.get("review_subject_binding_digest")
                         for _status, meta in rounds))):
             refuse("source-subject-unverifiable", "review binding missing")
