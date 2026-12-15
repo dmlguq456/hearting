@@ -3543,6 +3543,27 @@ def advance(jobs, aid, *, run=subprocess.run, authority_check=None, resume_capac
     return result
 
 
+def _claim_for_binding(jobs, source, binding):
+    family, replacement, digest = binding
+    record = _check_record(_read(_record_path(jobs, family)), family,
+                           {'replacement_claim_digest': digest or None})
+    if (record['original_attempt_id'] != source['attempt_id']
+            or record['replacement_attempt_id'] != replacement):
+        raise DC.DispatchContractError('replacement-lineage-unproven', source['attempt_id'])
+    return record
+
+
+def _require_replacement_target(jobs, source, target, record):
+    prior = source['attempt_id']
+    if (target.get('replacement_claim_digest') != _digest(record)
+            or target.get('replacement_family_id') != record['family_id']
+            or target.get('automatic_retry_of') != prior
+            or target.get('replacement_original_attempt_id') != prior
+            or not route_authority.replacement_parent_matches(source, target, jobs, lineage=True)
+            or any(target.get(key) != source.get(key) for key in ('worker_type', 'dispatch_depth'))):
+        raise DC.DispatchContractError('replacement-lineage-unproven', target['attempt_id'])
+
+
 def _replacement_projection(jobs, attempts):
     """One checked walk supplies both current projection and launched history."""
     rows = _rows(registry_text(jobs))
@@ -3565,23 +3586,12 @@ def _replacement_projection(jobs, attempts):
             if not binding or not binding[0] or not binding[1]:
                 break
             family, replacement, claim_digest = binding
-            record = _check_record(_read(_record_path(jobs, family)), family,
-                                   {'replacement_claim_digest': claim_digest or None})
-            if (not record or record.get('original_attempt_id') != current
-                    or record.get('replacement_attempt_id') != replacement
-                    or record.get('family_id') != family):
-                raise DC.DispatchContractError('replacement-lineage-unproven', current)
+            record = _claim_for_binding(jobs, source, binding)
             _no_competing_successor(rows, current, replacement)
             if replacement not in rows:
                 break  # A durable claim alone is not a launch receipt.
             _, target = rows[replacement]
-            if (target.get('replacement_claim_digest') != _digest(record)
-                    or target.get('replacement_family_id') != family
-                    or target.get('automatic_retry_of') != current
-                    or target.get('replacement_original_attempt_id') != current
-                    or not route_authority.replacement_parent_matches(source, target, jobs, lineage=True)
-                    or any(target.get(k) != source.get(k) for k in ('worker_type', 'dispatch_depth'))):
-                raise DC.DispatchContractError('replacement-lineage-unproven', replacement)
+            _require_replacement_target(jobs, source, target, record)
             if replacement in seen:
                 raise DC.DispatchContractError('replacement-lineage-cycle', replacement)
             if root_edge is None:
@@ -3630,6 +3640,34 @@ def verified_replacement_history(jobs, source_attempt_id):
     """
     _effective, _mapping, history = _replacement_projection(jobs, {source_attempt_id})
     return frozenset(history.get(source_attempt_id, ()))
+
+
+def verified_unit_turn_claims(jobs, attempt_id):
+    """The unit turn's original row and launched claims up to this attempt, oldest first."""
+    from unit_continue import turn_of
+    rows = registry_rows(jobs)
+    target = rows[attempt_id][1]
+    claims, seen = [], {attempt_id}
+    while (prior := target.get('replacement_original_attempt_id')):
+        aid = target['attempt_id']
+        if prior in seen:
+            raise DC.DispatchContractError('replacement-lineage-cycle', aid)
+        source = rows[prior][1]
+        scope = ('capability', 'route_id', 'route_hash', 'route_node')
+        binding = source_binding(jobs, source)
+        if (not binding or binding[1] != aid or target.get('continues_attempt_id') != prior
+                or any(source.get(key) != target.get(key) for key in scope)
+                or turn_of(source) != turn_of(target) or target.get('launch_started') != '1'):
+            raise DC.DispatchContractError('replacement-lineage-unproven', aid)
+        record = _claim_for_binding(jobs, source, binding)
+        _require_replacement_target(jobs, source, target, record)
+        if (any(record[key] != target.get(key) for key in ('route_id', 'route_hash'))
+                or record['logical_node'].get('node') != target.get('route_node')):
+            raise DC.DispatchContractError('replacement-lineage-unproven', aid)
+        claims.append(record)
+        seen.add(prior)
+        target = source
+    return target, list(reversed(claims))
 
 
 def advance_batch(jobs, attempts, *, authority_check=None, run=subprocess.run, resume_capacity=False):

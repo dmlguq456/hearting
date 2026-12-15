@@ -376,7 +376,7 @@ class UnitInterruptedCorrectionTest(UnitLegBase):
                         {"type": "turn.completed"}]
         self.log.write_text("".join(json.dumps(message) + "\n" for message in messages))
         sealed = REPLACEMENT.seal_launch_input(SimpleNamespace(**self.source), "codex", BRIEF)
-        metadata = {**DC.parse_registry_metadata(sealed), **disposition, "harness": "codex",
+        metadata = {**DC.parse_registry_metadata(sealed), **disposition, "attempt_id": self.aid, "harness": "codex",
                     "launch_started": "1", "launch_outcome": "spawned", "parent_harness": "codex",
                     "log_file": str(self.log), "artifact_root": self.route["artifact_root"], **extra}
         self.jobs.write_text(self.leg_row(self.route, self.path, status="done", **metadata))
@@ -392,9 +392,12 @@ class UnitInterruptedCorrectionTest(UnitLegBase):
             return REPLACEMENT._argv_value(command, flag)
         self.assertEqual(Path(option("--route-evidence")), self.path)
         self.assertEqual(option("--route-node"), "unit")
-        self.assertEqual(option("--automatic-retry-of"), self.aid)
-        self.assertEqual(option("--continues-attempt-id"), self.aid)
-        self.assertEqual(option("--turn"), "1")
+        prior = option("--automatic-retry-of")
+        status, predecessor = W._rows(self.jobs)[prior]
+        self.assertEqual((status, predecessor["route_id"]), ("done", self.route["route_id"]))
+        self.assertEqual(option("--continues-attempt-id"), prior)
+        turn = str(UC.turn_of(predecessor))
+        self.assertEqual(option("--turn"), turn)
         self.assertEqual(Path(option("--prompt-file")).read_text(), BRIEF)
         env = self.producer.prepare_route_artifact_env(self.path, start=True, jobs=self.jobs)
         self.assertEqual(env["AGENT_ARTIFACT_CYCLE_ID"], self.artifacts["AGENT_ARTIFACT_CYCLE_ID"])
@@ -402,9 +405,9 @@ class UnitInterruptedCorrectionTest(UnitLegBase):
         options = [f"{flag}={option(flag)}" for flag in ("--continues-attempt-id", "--turn", "--continuation-text")]
         candidate = {**self.source, "attempt_id": aid, "replacement_input_argv": options}
         sealed = REPLACEMENT.seal_launch_input(SimpleNamespace(**candidate), self.target_harness, BRIEF)
-        session = UC.session_plan(self.jobs, self.aid, self.target_harness)
+        session = UC.session_plan(self.jobs, prior, self.target_harness)
         row = self.leg_row(self.route, self.path, status="open", attempt_id=aid, harness=self.target_harness,
-                           automatic_retry_of=self.aid, continues_attempt_id=self.aid, turn="1",
+                           automatic_retry_of=prior, continues_attempt_id=prior, turn=turn,
                            parent_harness="codex", artifact_root=self.route["artifact_root"],
                            session=session.row_value, **DC.parse_registry_metadata(sealed))
         if DC.claim_attempt_row(self.jobs, aid, row, launch=start) and start:
@@ -456,6 +459,78 @@ class UnitInterruptedCorrectionTest(UnitLegBase):
         self.assertIn(self.correction, prompt)
         self.assertIn("If that file already exists, continue from what is there.", prompt)
         self.assertNotIn("usage limit", prompt)
+
+    def run_correction(self, text):
+        self.correction = text
+        code, result = self.correct()
+        self.assertEqual((code, result["state"], result["retained"]), (0, "running", False), result)
+        return result["unit_attempt_id"]
+
+    def replacement_prompt(self, plan=None):
+        command = self.commands[-1]
+        prior = REPLACEMENT._argv_value(command, "--automatic-retry-of")
+        if plan is None:
+            plan = UC.session_plan(self.jobs, prior, self.target_harness)
+        args = SimpleNamespace(automatic_retry_of=prior, continues_attempt_id=prior,
+                               turn=REPLACEMENT._argv_value(command, "--turn"),
+                               continuation_text=REPLACEMENT._argv_value(command, "--continuation-text"))
+        return plan, UC.turn_prompt(args, plan, "", BRIEF, self.jobs)
+
+    def assert_request_order(self, prompt, *texts):
+        for text in texts:
+            self.assertEqual(prompt.count(text), 1, prompt)
+        positions = [prompt.index(text) for text in texts]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_two_corrections_in_the_first_turn_survive_a_harness_change(self):
+        answer_a, answer_b = "Fixture A requires the original region.", "Fixture B adds the alternate region."
+        self.interrupted(blocked=True)
+        corrected = self.run_correction(answer_a)
+        self.assertTrue(DC.close_attempt_row(self.jobs, corrected, "dead-worker-blocked",
+                                             evidence={"failure_class": "blocked"}))
+        self.target_harness = "claude"
+        self.run_correction(answer_b)
+        plan, prompt = self.replacement_prompt()
+        self.assertEqual(plan.row_value, "fresh:harness-changed")
+        self.assert_request_order(prompt, answer_a, answer_b)
+
+    def test_a_later_turn_carries_only_its_requests_after_a_missing_session_and_capacity_retry(self):
+        earlier, original = "Fixture from the completed first turn.", "Original request of turn two."
+        answer_a, answer_b = "Fixture A requires the original region.", "Fixture B adds the alternate region."
+        self.interrupted()
+        previous = self.run_correction(earlier)
+        self.assertTrue(DC.close_attempt_row(self.jobs, previous, "completed-marker",
+                                             evidence={"failure_class": "pass"}))
+        before = self.jobs.read_text()
+        entry = UC.submit(self.jobs, self.route["route_id"], original)["entry"]
+        self.aid = UC.attempt_id_for(self.route["route_id"], "unit", entry["id"])
+        self.source["attempt_id"] = self.aid
+        self.source["replacement_input_argv"] += ["--continues-attempt-id", previous, "--turn", "2",
+                                                  "--continuation-text", original]
+        self.interrupted(turn="2", continues_attempt_id=previous)
+        self.jobs.write_text(before + self.jobs.read_text())
+
+        corrected = self.run_correction(answer_a)
+        self.assertTrue(DC.close_attempt_row(self.jobs, corrected, "dead-worker-blocked",
+                                             evidence={"failure_class": "blocked"}))
+        latest = self.run_correction(answer_b)
+        plan, _ = self.replacement_prompt()
+        self.assertEqual(plan.row_value, "fresh:session-missing")
+        resumed = UC.SessionPlan("resumed", "", "fixture", "", "")
+        for plan in (plan, resumed):
+            with self.subTest(session=plan.row_value):
+                _, prompt = self.replacement_prompt(plan)
+                self.assert_request_order(prompt, original, answer_a, answer_b)
+                self.assertNotIn(earlier, prompt)
+
+        self.assertTrue(DC.close_attempt_row(self.jobs, latest, "dead-capacity",
+                                             evidence={"failure_class": "capacity"}))
+        result = W.start_work(self.route, self.path, self.jobs, run=self.launch)
+        self.assertEqual(result["state"], "running", result)
+        _, retry = self.replacement_prompt()
+        with self.subTest(session="capacity retry"):
+            self.assert_request_order(retry, original, answer_a, answer_b)
+            self.assertNotIn(earlier, retry)
 
     def test_an_unproven_outcome_is_preserved_when_the_corrected_turn_starts(self):
         source = self.interrupted(blocked=True)

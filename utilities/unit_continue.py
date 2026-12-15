@@ -542,30 +542,41 @@ def previous_result(jobs, prev_attempt_id, *, after_capacity=False) -> str:
     return ""
 
 
-def _interruption_context(jobs, prev_attempt_id, number, *, fresh):
-    """Use the observed stop and, for a fresh later turn, its original request."""
+def _interruption_context(jobs, args, number):
+    """Use the observed stop and the requests of this logical turn in launch order."""
     from dispatch_completion_join import JoinContractError, exact_attempt_row
     from dispatch_attempt_policy import content_refusal
-    from dispatch_replacement import death_kind
-    original = ""
+    from dispatch_replacement import UNIT_CORRECTED, death_kind, verified_unit_turn_claims
+    requests = []
     opening = "The earlier attempt ended before completing the turn."
     try:
-        row = exact_attempt_row(Path(jobs), prev_attempt_id)
+        row = exact_attempt_row(Path(jobs), args.continues_attempt_id)
         meta = row.metadata
         if content_refusal(meta.get("provider_failure_kind")):
             opening = "The earlier attempt ended without a result."
         elif death_kind(row.raw.split("\t"), meta, jobs=jobs) == "capacity":
             opening = "The worker stopped at a usage limit."
-        if fresh and number > 1:
-            route_id, node = meta["route_id"], meta["route_node"]
-            attempts = {aid for aid, (_, row_meta) in route_rows(jobs, route_id).items()
-                        if row_meta.get("route_node") == node and row_meta.get("route_hash") == meta["route_hash"]
-                        and turn_of(row_meta) == number}
-            original = next((item["text"] for item in entries(jobs, route_id)
-                             if attempt_id_for(route_id, node, item["id"]) in attempts), "")
+        scope = ("route_id", "route_hash", "route_node")
+        if (meta.get("capability") != "unit" or turn_of(meta) != number
+                or args.automatic_retry_of != row.attempt_id
+                or any(getattr(args, key, meta[key]) != meta[key] for key in scope)):
+            return opening, requests
+        route_id, node = meta["route_id"], meta["route_node"]
+        kept = {(item["id"], item["digest"]): item["text"] for item in entries(jobs, route_id)
+                if _digest(item["text"]) == item["digest"]}
+        if kept:
+            origin, claims = verified_unit_turn_claims(jobs, row.attempt_id)
+            refs = [ref for ref in kept if origin.get("launch_started") == "1"
+                    and attempt_id_for(route_id, node, ref[0]) == origin["attempt_id"]]
+            for claim in claims:
+                proof = claim["proof"]
+                if proof.get("death_kind") == UNIT_CORRECTED:
+                    ref = proof["unit_correction"]
+                    refs.append((ref["id"], ref["digest"]))
+            requests = [kept[ref] for ref in dict.fromkeys(refs) if ref in kept]
     except (OSError, ValueError, KeyError, JoinContractError):
-        pass  # A fresh session still has the brief, current request and report path.
-    return opening, original
+        pass  # Unverifiable history does not become instructions for this attempt.
+    return opening, requests
 
 
 def _resume_memory_metadata(args, jobs, predecessor, metadata_block):
@@ -593,12 +604,15 @@ def turn_prompt(args, plan, metadata_block, brief, jobs) -> str:
     previous = previous_result(jobs, args.continues_attempt_id, after_capacity=interrupted)
     carried = f"Previous turn's result (turn {number - 1}):\n{previous}\n\n" if previous else ""
     if interrupted:
-        stop, original = _interruption_context(jobs, args.continues_attempt_id, number, fresh=not resumed)
+        stop, earlier = _interruption_context(jobs, args, number)
         opening = f"{stop} Resume the interrupted turn"
         report = ("Finish the interrupted turn's report under artifact_output_dir. "
                   "If that file already exists, continue from what is there. Keep earlier findings.")
-        if original and original != text:
-            carried += f"Original request for this turn:\n{original.rstrip()}\n\n"
+        if earlier and earlier[-1] == text:  # a capacity retry carries the last request again
+            earlier.pop()
+        if earlier:
+            history = "\n\n".join(request.rstrip() for request in earlier)
+            carried += f"Earlier requests for this turn, in order:\n{history}\n\n"
         request = f"{carried}Request for the interrupted turn:\n{text.rstrip()}\n"
         if resumed:
             return (f"{opening} in this session within the same scope. {report} End as before.\n\n"
