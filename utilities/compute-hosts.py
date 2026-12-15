@@ -4916,11 +4916,47 @@ def cmd_runs(args):
     if not root.is_dir():
         print(f"no runs yet: {root}")
         return 0
+    candidates = []
+    stamp_pattern = re.compile(r"-(\d{8}-\d{6})(?=-|$)")
+    with os.scandir(root) as entries:
+        names = [entry.name for entry in entries
+                 if not entry.name.startswith(".") and entry.is_dir()]
+    for name in names:
+        matches = list(stamp_pattern.finditer(name))
+        # Multiple timestamps could be part of a host or a label. Metadata
+        # resolves that ambiguity; ordinary generated names need no NAS read.
+        meta = {}
+        if len(matches) != 1:
+            try:
+                meta = json.loads((root / name / "meta.json").read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    meta = {}
+            except (OSError, ValueError):
+                meta = {}
+            host = meta.get("host")
+            prefix = re.escape(host) if isinstance(host, str) and host else r".+?"
+            match = re.match(r"^" + prefix + r"-(\d{8}-\d{6})(?:-|$)", name)
+            if args.host and host != args.host:
+                continue
+        else:
+            match = matches[0]
+            if args.host and name[:match.start()] != args.host:
+                continue
+        stamp = None
+        if match:
+            try:
+                stamp = datetime.datetime.strptime(match.group(1), "%Y%m%d-%H%M%S").timestamp()
+            except ValueError:
+                pass
+        else:
+            try:
+                stamp = datetime.datetime.fromisoformat(str(meta.get("started_at"))).timestamp()
+            except (ValueError, OverflowError, OSError):
+                pass
+        candidates.append((stamp is None, -stamp if stamp is not None else 0, name))
     rows = []
-    for entry in sorted(root.iterdir(), reverse=True):
-        if entry.name.startswith(".") or not entry.is_dir():
-            continue
-        state = _run_state(config, entry.name)
+    for _, _, name in sorted(candidates):
+        state = _run_state(config, name)
         if args.host and state["meta"].get("host") != args.host:
             continue
         rows.append(state)
