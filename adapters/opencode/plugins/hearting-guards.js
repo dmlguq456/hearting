@@ -3592,18 +3592,13 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     pendingPeerTrace(ctx, sid, "guard", "native-api-unavailable", { host: "v2" })
     return "native-api-unavailable"
   }
-  // One criterion for this session's locally observed state, reused at entry and
-  // again immediately before each new send's reservation: a status observed after
-  // the wait/history reads (a form opened, work started) holds the send for a
-  // later pass instead of prompting into it. History receipt recovery above the
-  // reservation is untouched, and only this session's own status counts.
-  const locallyBlocked = () =>
-    ["blocked", "working", "busy", "retry"].includes(pendingPeerStatus.get(sid))
-  if (locallyBlocked()) {
-    pendingPeerTrace(ctx, sid, "guard", "locally-blocked",
-      { local_status: pendingPeerStatus.get(sid), host: "v2" })
-    return "root-or-status-blocked"
+  const locallyBlocked = () => {
+    const local = pendingPeerStatus.get(sid)
+    if (!["blocked", "working", "busy", "retry"].includes(local)) return false
+    pendingPeerTrace(ctx, sid, "guard", "locally-blocked", { local_status: local, host: "v2" })
+    return true
   }
+  if (locallyBlocked()) return "root-or-status-blocked"
   const origin = carrierOrigin(ctx)
   if (!origin) return "root-or-status-blocked"
   pendingPeerBusy.add(sid)
@@ -3667,11 +3662,9 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       }
       // One send per pass: the prompt starts a native turn, so the session is busy afterwards.
       if (sent || row.state !== "pending") continue
-      if (locallyBlocked()) {
-        pendingPeerTrace(ctx, sid, "guard", "locally-blocked",
-          { local_status: pendingPeerStatus.get(sid), host: "v2" })
-        return "root-or-status-blocked"
-      }
+      // The wait, history read or an earlier receipt may have yielded to a
+      // status change. Hold new sends but still reconcile later history matches.
+      if (locallyBlocked()) continue
       const identity = pendingPeerProcessIdentity()
       if (!identity) return "claim-unavailable"
       const reserved = pendingPeerCommand(sid, ["--reserve", row.ref,
