@@ -1097,6 +1097,8 @@ class ReconcileDutyTest(IsolatedCase):
         recipient = {"harness": "claude", "session_id": "A"}
         refs = sorted(pm.prepare_peer_message(f"report {i}", sender, recipient, defer=True)[1]
                       for i in range(2))
+        recipient_index = pm.recipient_index_path(self.root, "claude", "A")
+        send_hints = recipient_index.read_bytes()
         raw_read = pm._raw_pending_row
         elapsed = 0.0
         opened = []
@@ -1114,7 +1116,8 @@ class ReconcileDutyTest(IsolatedCase):
             self.assertFalse(first["complete"])
             self.assertEqual(record["last_pass_ns"], 0)
             self.assertEqual(record["scan"]["offset"], 1)
-            self.assertFalse(pm.recipient_index_path(self.root, "claude", "A").exists())
+            self.assertEqual(recipient_index.read_bytes(), send_hints)
+            self.assertFalse(pm.read_recipient_index(self.root, "claude", "A").complete)
             second = peer_steward._publish_peer_indexes(self.root)
 
         self.assertEqual(opened, refs)
