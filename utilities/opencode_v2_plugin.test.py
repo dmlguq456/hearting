@@ -1171,177 +1171,89 @@ print(json.dumps([row]))
                         self.assertEqual(row["state"], "unverified")
 
     def test_v2_peer_delivery_holds_new_send_while_permission_pending(self):
-        # A permission the event stream missed (plugin reload with a form already
-        # open) must hold a new peer send: session.wait resolves with a permission
-        # open and the steer is accepted, so the local status alone cannot prove
-        # the session is clear. The gate consults ctx.permission.list({sessionID})
-        # once per pass, only for a new-send candidate; receipt recovery for an
-        # already-sent row never reaches it.
+        # Native OpenCode 2 returns an array directly from permission.list.
+        # Exercise both orders of a held message and an already persisted receipt.
         node = shutil.which("node")
         if not node:
             self.skipTest("node is required for the native plugin harness")
-        spec = importlib.util.spec_from_file_location("opencode_perm_peer", ROOT / "utilities/peer-message.py")
-        peer = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(peer)
-        plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
         script = r'''
-import fs from "node:fs";
-import { pathToFileURL } from "node:url";
-const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH))).default;
-const SID = process.env.TARGET_SID, OTHER = process.env.OTHER_SID, PERM = process.env.PERM_MODE;
-const here = process.cwd();
-const prompts = [], contextRows = [], appLogs = [];
-const hooks = new Map();
-let permissionCalls = 0;
-let gateUsed = false;
-let gateResolve = null, gateEnteredResolve = null;
-const gatePromise = new Promise(r => { gateResolve = r; });
-const gateEntered = new Promise(r => { gateEnteredResolve = r; });
-const eventQueue = [];
-let eventResolve = null;
-const pushEvent = (e) => {
-  if (eventResolve) { const r = eventResolve; eventResolve = null; r(e); }
-  else eventQueue.push(e);
-};
-const ok = (data) => ({ data, response: { ok: true, status: 200 } });
-const permission = PERM === "unsupported" ? {} : {
-  list: async ({ sessionID } = {}) => {
-    permissionCalls++;
-    if (PERM === "throw") throw new Error("fixture permission list unavailable");
-    if (PERM === "badshape") return ok({ unexpected: true });
-    const held = PERM === "one" || PERM === "already-sent" || (PERM === "resolves" && permissionCalls === 1);
-    const rows = held && sessionID === SID ? [{ id: "perm-fixture", sessionID: SID }] : [];
-    return ok(OTHER && PERM === "other" && sessionID === OTHER
-      ? [{ id: "perm-other", sessionID: OTHER }] : rows);
-  },
-  hook: async (name, fn) => hooks.set("permission." + name, fn),
-};
-const ctx = {
-  location: { directory: here, project: { id: "fixture" } },
-  app: { log: async (entry) => { appLogs.push(entry?.body?.extra ?? {}); } },
-  permission,
-  session: {
-    get: async ({ sessionID: sid }) => ({
-      id: sid, projectID: "fixture", agent: "build", title: "Main work", parentID: null,
-      time: { created: 1, updated: 1 }, location: { directory: here }}),
-    wait: async () => {},
-    prompt: async (request) => {
-      prompts.push(request);
-      contextRows.push({ id: "msg_" + prompts.length, time: { created: Date.now() },
-                         type: "user", text: request.text, sessionID: request.sessionID });
-      return {};
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import vm from 'node:vm'
+const source = fs.readFileSync(process.env.PLUGIN_PATH, 'utf8')
+const extract = (begin, end) => {
+  const a = source.indexOf(begin), b = source.indexOf(end, a)
+  assert.ok(a >= 0 && b > a)
+  return source.slice(a, b)
+}
+const code = extract('function pendingPeerSdkData(', 'function pendingPeerSdkNoContent(') +
+  extract('async function pendingPeerDeliveryV2(', '// What the prompt hook may know') +
+  '\npendingPeerDeliveryV2'
+const ok = data => ({data, response: {ok: true, status: 200}})
+async function run(mode, held) {
+  const events = [], queried = [], states = new Map()
+  let aborted = false
+  const row = {ref: 'new', state: 'pending', text: 'new'}
+  const old = {ref: 'old', state: 'queued', text: 'old', actual_message_id: 'seen'}
+  const history = [{info: {id: 'seen', sessionID: 'A', role: 'user'}, text: old.text}]
+  const rows = mode === 'receipt-only' ? [old] : [row, old, {...row, ref: 'second', text: 'another message'}]
+  const session = {
+    get: async () => ok({id: 'A'}), wait: async () => {}, messages: async () => ok(history),
+    promptAsync: async ({path, body}) => {
+      events.push('prompt:' + path.id)
+      history.push({info: {id: 'sent', sessionID: path.id, role: 'user'}, text: body.parts[0].text})
+      return {response: {ok: true}}
     },
-    context: async ({ sessionID }) => {
-      if (PERM === "flip-busy" && !gateUsed) {
-        gateUsed = true;
-        gateEnteredResolve();
-        await gatePromise;
-      }
-      if (PERM === "already-sent") {
-        return { data: [{ id: "msg_hist", sessionID: SID, type: "user",
-                          text: process.env.EXPECTED_TEXT, time: { created: 1 } }] };
-      }
-      return { data: contextRows.filter(r => r.sessionID === sessionID) };
+  }
+  const ctx = {client: {session}}
+  if (mode !== 'unsupported') ctx.permission = {async list({sessionID}, {signal}) {
+    queried.push(sessionID)
+    if (mode === 'error') throw Error('unavailable')
+    if (mode === 'timeout') return new Promise(() => {
+      signal.addEventListener('abort', () => { aborted = true }, {once: true})
+    })
+    if (mode === 'malformed') return {}
+    if (mode === 'pending') return [{id: 'request', sessionID}]
+    if (mode === 'busy') states.set('A', 'busy')
+    if (mode === 'other') states.set('B', 'blocked')
+    return []
+  }}
+  const send = vm.runInNewContext(code, {
+    setTimeout, clearTimeout, AbortController, pendingPeerStatus: states, pendingPeerBusy: new Set(),
+    pendingPeerTrace: () => {}, carrierOrigin: () => '/fixture', pendingPeerIsNativeRoot: () => true,
+    pendingPeerRoot: () => true, pendingPeerCommandAsync: async () => rows,
+    pendingPeerProcessIdentity: () => ({pid: 1, start: '1'}),
+    promptText: m => m.text, peerSendText: r => r.text,
+    pendingPeerCommand: (_, [op, ref]) => {
+      events.push(op + ':' + ref)
+      return {...row, state: op === '--reserve' ? 'pending' : 'unverified', rpc_claim: {token: 't'}}
     },
-    hook: async (name, fn) => hooks.set("session." + name, fn),
-  },
-  tool: { hook: async (name, fn) => hooks.set("tool." + name, fn) },
-  shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
-  event: { subscribe: async function* ({ signal }) {
-    while (!signal.aborted) {
-      let e = null;
-      if (eventQueue.length) e = eventQueue.shift();
-      else {
-        e = await new Promise(res => {
-          eventResolve = res;
-          signal.addEventListener("abort", () => res(null), { once: true });
-        });
-        if (!e) break;
-      }
-      yield e;
-    }
-  } },
-};
-const idle = (sid) => pushEvent({ type: "session.execution.succeeded", data: { sessionID: sid } });
-const started = (sid) => pushEvent({ type: "session.execution.started", data: { sessionID: sid } });
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-const registrationDir = (process.env.XDG_STATE_HOME || ((process.env.HOME || "") + "/.local/state")) + "/opencode";
-fs.mkdirSync(registrationDir, { recursive: true });
-fs.writeFileSync(registrationDir + "/service.json", JSON.stringify({ pid: process.pid }));
-const cleanup = await plugin.setup(ctx);
-try {
-  const guard = setTimeout(() => { console.error("no callback"); process.exit(3); }, 40000);
-  idle(SID);
-  if (PERM === "flip-busy") {
-    await Promise.race([gateEntered, sleep(10000)]);
-    started(SID);
-    for (let i = 0; i < 240 && !appLogs.some(e => e.reason === "session-busy"); i++) await sleep(50);
-    gateResolve();
+    pendingPeerTransitionAsync: async (_, [op, ref]) => { events.push(op + ':' + ref); return true },
+  })
+  const sent = ['--reserve:new', '--begin-write:new', 'prompt:A', '--queued:new']
+  await send(ctx, 'A')
+  if (mode === 'timeout') assert.ok(aborted)
+  const skip = mode === 'unsupported' || mode === 'receipt-only'
+  assert.deepEqual(queried, skip ? [] : ['A'], mode)
+  assert.deepEqual(events, held || mode === 'receipt-only'
+    ? ['--received:old'] : [...sent, '--received:old'], mode)
+  if (held) {
+    mode = 'clear'
+    states.set('A', 'idle')
+    rows.splice(0, rows.length, row)
+    events.length = 0
+    await send(ctx, 'A')
+    assert.deepEqual(queried, ['A', 'A'])
+    assert.deepEqual(events, sent)
   }
-  if (PERM === "resolves") {
-    await sleep(4000);
-    idle(SID);
-  }
-  for (let i = 0; i < 300 && !prompts.length; i++) await sleep(50);
-  await sleep(1200);
-  clearTimeout(guard);
-  console.log(JSON.stringify({ prompts: prompts.map(p => p.sessionID ?? "?"), permissionCalls,
-    logs: appLogs.map(e => `${e.stage ?? ""}:${e.reason ?? ""}`).slice(-25) }));
-} finally { await cleanup(); }
+}
+for (const mode of ['clear', 'unsupported', 'other', 'receipt-only']) await run(mode, false)
+for (const mode of ['pending', 'error', 'malformed', 'busy', 'timeout']) await run(mode, true)
 '''
-        cases = ("one", "zero", "other", "unsupported", "throw", "badshape", "resolves", "already-sent", "flip-busy")
-        for case in cases:
-            with self.subTest(case=case), ExitStack() as stack:
-                tmp = fixture_tempdir(stack)
-                root = Path(tmp)
-                peer_root = root / "peer"
-                dispatch_root = root / "harness" / "dispatch"
-                dispatch_root.mkdir(parents=True, exist_ok=True)
-                (dispatch_root / "jobs.log").touch()
-                sid = "ses_deliveryfixture"
-                recipient = {"harness": "opencode", "session_id": sid}
-                with mock.patch.dict(os.environ, {
-                        "HOME": str(root / "home"), "XDG_STATE_HOME": str(root / "state"),
-                        "AGENT_PEER_LEDGER_ROOT": str(peer_root),
-                        "HARNESS_STATE_ROOT": str(root / "harness"),
-                        "AGENT_DISPATCH_JOBS": str(root / "harness" / "dispatch" / "jobs.log"),
-                        "AGENT_RUNTIME_ROOT": str(root / "runtime")}):
-                    _text, ref = peer.prepare_peer_message("permission body", {
-                        "harness": "codex", "session_id": "sender"}, recipient, defer=True)
-                    expected_text = peer._read_pending(ref)["text"]
-                    driver = root / "perm-driver.mjs"
-                    driver.write_text(script, encoding="utf-8")
-                    env = {**BASE_ENV, "HOME": str(root / "home"),
-                           "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"),
-                           "XDG_DATA_HOME": str(root / "data"), "XDG_CACHE_HOME": str(root / "cache"),
-                           "AGENT_HOME": str(ROOT), "AGENT_PEER_LEDGER_ROOT": str(peer_root),
-                           "HARNESS_STATE_ROOT": str(root / "harness"),
-                           "AGENT_DISPATCH_JOBS": str(root / "harness" / "dispatch" / "jobs.log"),
-                           "AGENT_RUNTIME_ROOT": str(root / "runtime"),
-                           "PLUGIN_PATH": str(plugin), "TARGET_SID": sid,
-                           "OTHER_SID": "ses_oc_other", "EXPECTED_TEXT": expected_text,
-                           "PERM_MODE": case, "PYTHONDONTWRITEBYTECODE": "1",
-                           "OPENCODE_VERSION": "1.19.0"}
-                    run = subprocess.run([node, str(driver)], cwd=dispatch_root, env=env,
-                                         text=True, capture_output=True, timeout=90)
-                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-                    result = json.loads(run.stdout.strip().splitlines()[-1])
-                    row = peer._read_pending(ref)
-                    if case in ("one", "throw", "badshape", "flip-busy"):
-                        self.assertEqual(result["prompts"], [], json.dumps(result))
-                        self.assertEqual(row["state"], "pending", case)
-                        self.assertIsNone(row.get("rpc_claim"), case)
-                    elif case == "already-sent":
-                        self.assertEqual(result["prompts"], [], json.dumps(result))
-                        self.assertEqual(result["permissionCalls"], 0, case)
-                        self.assertIn(row["state"], {"queued", "received"}, case)
-                    elif case == "resolves":
-                        self.assertEqual(result["prompts"], [sid], json.dumps(result))
-                        self.assertGreaterEqual(result["permissionCalls"], 2, case)
-                        self.assertEqual(row["state"], "queued", case)
-                    else:
-                        self.assertEqual(result["prompts"], [sid], json.dumps(result))
-                        self.assertEqual(row["state"], "queued", case)
+        env = dict(BASE_ENV, PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+        result = subprocess.run([node, "--input-type=module", "-e", script], cwd=ROOT,
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_v2_peer_delivery_holds_new_send_after_status_change(self):
         # Drive the actual delivery loop at its await boundaries. Keep an existing

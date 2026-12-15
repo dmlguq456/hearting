@@ -3620,30 +3620,6 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     && m.info.role === "user" && promptText(m) === peerSendText(row)
     && (!row.no_trailer || (nativeMessageTime(m.info) > 0
       && nativeMessageTime(m.info) >= Number(row.created) * 1000 - 2000)))
-  // An open permission this process never saw (opened before setup, or its event
-  // was missed) still blocks a new send: session.wait resolves with a permission
-  // open. Checked lazily once per pass, only for a new-send candidate, so receipt
-  // recovery above never reaches it. A runtime without permission.list keeps the
-  // existing path; a supported-but-unreadable list holds the pass instead of
-  // sending on a guess. Request contents are never logged.
-  let permissionGate = null
-  const permissionHold = async () => {
-    if (permissionGate !== null) return permissionGate
-    permissionGate = false
-    if (typeof ctx.permission?.list !== "function") return permissionGate
-    let rows = null
-    try {
-      rows = pendingPeerSdkData(await bounded(ctx.permission.list({ sessionID: sid }), 1500))
-    } catch { rows = null }
-    if (!Array.isArray(rows)) {
-      pendingPeerTrace(ctx, sid, "guard", "permission-unreadable", { host: "v2" })
-      permissionGate = true
-    } else if (rows.length) {
-      pendingPeerTrace(ctx, sid, "guard", "permission-pending", { host: "v2" })
-      permissionGate = true
-    }
-    return permissionGate
-  }
   try {
     // The in-process native read comes first: only this directory's root session
     // reaches the helper. A definite other-directory or child answer is kept.
@@ -3668,6 +3644,7 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     let messages = await history()
     if (!messages) { pendingPeerTrace(ctx, sid, "native-history", "unavailable", { host: "v2" }); return "history-unavailable" }
     let sent = false
+    let permissionHeld
     for (const row of rows.slice(0, 5)) {
       if (!row || typeof row.ref !== "string" || !row.ref || typeof row.text !== "string") continue
       const matches = exact(messages, row)
@@ -3689,7 +3666,23 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       // The wait, history read or an earlier receipt may have yielded to a
       // status change. Hold new sends but still reconcile later history matches.
       if (locallyBlocked()) continue
-      if (await permissionHold()) continue
+      // V2 session.wait can finish with a permission still open. Query only
+      // for new sends, once per pass. The native API returns an array directly.
+      if (permissionHeld === undefined && typeof ctx.permission?.list === "function") {
+        const controller = new AbortController()
+        let requests
+        try {
+          requests = await bounded(ctx.permission.list({ sessionID: sid }, { signal: controller.signal }), 1500)
+        } catch { controller.abort() }
+        permissionHeld = !Array.isArray(requests) || requests.length > 0
+        if (permissionHeld) {
+          pendingPeerTrace(ctx, sid, "guard",
+            Array.isArray(requests) ? "permission-pending" : "permission-unreadable", { host: "v2" })
+        }
+        // A same-session event may have arrived during the permission read.
+        if (locallyBlocked()) continue
+      }
+      if (permissionHeld) continue
       const identity = pendingPeerProcessIdentity()
       if (!identity) return "claim-unavailable"
       const reserved = pendingPeerCommand(sid, ["--reserve", row.ref,
