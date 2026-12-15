@@ -3710,7 +3710,9 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       pendingPeerTrace(ctx, sid, "guard", "archived-held", { host: "v2" })
       return true
     }
-    const rows = await pendingPeerCommandAsync(sid)
+    // V1 still resumes existing native prompts in its original order.
+    // Only V2 rotates history checks, scoped to this registration.
+    const rows = await pendingPeerCommandAsync(sid, ["--v2-receipt-after", registration?.receiptAfter || ""])
     if (!Array.isArray(rows)) { pendingPeerTrace(ctx, sid, "pending", "pending-read-unavailable"); return "pending-read-unavailable" }
     if (!rows.length) return "no-pending-rows"
     pendingPeerTrace(ctx, sid, "pending", "rows-found", { row_count: rows.length, host: "v2" })
@@ -3724,6 +3726,9 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     let permissionHeld
     for (const row of rows.slice(0, 5)) {
       if (!row || typeof row.ref !== "string" || !row.ref || typeof row.text !== "string") continue
+      if (registration && (row.state === "queued" || row.state === "unverified")) {
+        registration.receiptAfter = row.ref
+      }
       const matches = exact(messages, row)
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {

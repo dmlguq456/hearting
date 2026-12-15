@@ -1501,6 +1501,13 @@ try {
     assert.deepEqual(prompts, [], "a restore cannot validate an earlier read");
     await tick();
   }
+  if (CASE === "receipt-backlog") {
+    assert.equal(prompts.length, 1, "the first pass must make room for new work");
+    contextRows.push({id:"msg_last", sessionID: SID, type:"user", time:{created: Date.now()},
+                      text:process.env.LAST_TEXT});
+    await idle(SID);
+    await tick();
+  }
   if (CASE === "duplicate-idle") {
     await idle(SID);
     await tick();
@@ -1514,7 +1521,7 @@ try {
         for case in ("control", "flip-form", "flip-busy", "flip-other", "duplicate-idle",
                      "flip-get", "flip-lookup", "flip-info", "flip-archive", "flip-archive-form",
                      "flip-archive-restore", "flip-archive-other",
-                     "already-sent", "deleted-during", "disposed-during",
+                     "already-sent", "receipt-backlog", "deleted-during", "disposed-during",
                      "busy-then-idle", "concurrent-serial"):
             with self.subTest(case=case), ExitStack() as stack:
                 tmp = fixture_tempdir(stack)
@@ -1534,6 +1541,18 @@ try {
                     _text, ref = peer.prepare_peer_message("idle-order body", {
                         "harness": "codex", "session_id": "sender"}, recipient, defer=True)
                     expected_text = peer._read_pending(ref)["text"]
+                    last_text = ""
+                    if case == "receipt-backlog":
+                        # Only the last receipt will return to the native history.
+                        backlog = sorted(peer.prepare_peer_message(
+                            f"previous {n}", {"harness": "codex", "session_id": "sender"},
+                            recipient, defer=True)[1] for n in range(7))
+                        for old_ref in backlog:
+                            mid = "msg_last" if old_ref == backlog[-1] else "msg_" + old_ref
+                            self.assertEqual(peer.main(["pending", "--to-harness", "opencode",
+                                                        "--to-session-id", sid, "--queued", old_ref,
+                                                        "--message-id", mid]), 0)
+                        last_text = peer._read_pending(backlog[-1])["text"]
                     extra_refs = {}
                     completion_id = None
                     if case == "concurrent-serial":
@@ -1573,7 +1592,7 @@ try {
                            "AGENT_RUNTIME_ROOT": str(root / "runtime"),
                            "PLUGIN_PATH": str(plugin), "TARGET_SID": sid,
                            "OTHER_SID": "ses_oc_other", "THIRD_SID": "ses_oc_third",
-                           "EXPECTED_TEXT": expected_text,
+                           "EXPECTED_TEXT": expected_text, "LAST_TEXT": last_text,
                            "CASE": case, "PYTHONDONTWRITEBYTECODE": "1",
                            "OPENCODE_VERSION": "1.19.0"}
                     run = subprocess.run([node, str(driver)], cwd=dispatch_root, env=env,
@@ -1587,6 +1606,10 @@ try {
                         self.assertEqual(result["prompts"], [], json.dumps(result))
                         self.assertEqual(row["state"], "pending", case)
                         self.assertIsNone(row.get("rpc_claim"), case)
+                    elif case == "receipt-backlog":
+                        self.assertEqual(result["promptTexts"], [expected_text], json.dumps(result))
+                        self.assertEqual(peer._read_pending(backlog[-1])["state"], "received")
+                        self.assertEqual([peer._read_pending(r)["state"] for r in backlog[:-1]], ["queued"] * 6)
                     elif case == "already-sent":
                         self.assertEqual(result["prompts"], [], json.dumps(result))
                         self.assertIn(row["state"], {"queued", "received"}, case)

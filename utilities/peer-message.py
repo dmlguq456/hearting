@@ -6267,6 +6267,20 @@ def cmd_context(args):
     return 0
 
 
+def _v2_pending_window(rows, after):
+    """Share the five V2 slots between exact receipts and new work.
+
+    Check started rows in a ring by immutable ref. The cursor need not
+    still exist (the last checked row may already have settled). Keep at
+    least one slot for the oldest pending send whenever one is present.
+    """
+    pending = sorted((row for row in rows if row["state"] == "pending"), key=_peer_order_key)
+    started = [row for row in rows if row["state"] in ("queued", "unverified")]
+    started.sort(key=lambda row: (row["ref"] <= after, row["ref"]))
+    receipts = started[:4 if pending else 5]
+    return receipts + pending[:5 - len(receipts)]
+
+
 def cmd_pending(args):
     recipient = {"harness": args.to_harness, "session_id": args.to_session_id}
     if _valid_transfer_endpoint(recipient):
@@ -6323,7 +6337,11 @@ def cmd_pending(args):
     if not claim_ref and not queued_ref and not resuming_ref and not received_ref:
         # The OpenCode idle callback itself owns delivery. Listing is side-effect
         # free so it does not recursively start another continuation decision.
-        print(json.dumps(pending_messages(recipient)[:5], ensure_ascii=False))
+        rows = pending_messages(recipient)
+        after = getattr(args, "v2_receipt_after", None)
+        if recipient["harness"] == "opencode" and after is not None:
+            rows = _v2_pending_window(rows, after)
+        print(json.dumps(rows[:5], ensure_ascii=False))
         return 0
     ref = claim_ref or queued_ref or resuming_ref or received_ref
     with pending_lock(ref):
@@ -7662,6 +7680,7 @@ def main(argv=None):
     p_pending.add_argument("--to-harness", required=True)
     p_pending.add_argument("--to-session-id", required=True)
     intent = p_pending.add_mutually_exclusive_group()
+    intent.add_argument("--v2-receipt-after", help=argparse.SUPPRESS)
     intent.add_argument("--claim")
     intent.add_argument("--queued")
     intent.add_argument("--resuming")
