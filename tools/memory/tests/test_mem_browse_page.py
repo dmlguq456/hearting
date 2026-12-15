@@ -419,7 +419,8 @@ class BrowseCoocTest(unittest.TestCase):
                          {k: cli_counts[k] for k in cli_counts if k in {t["name"] for t in cooc["topics"]}})
         self.assertEqual(cooc["topics"][0]["name"], "speech")
         self.assertEqual(cooc["topics"][0]["count"], 4)  # g1,g2,flag,old; other-project and superseded out
-        self.assertEqual(cooc["total"], 5 + 35)  # g1,g2,p-here,flag,old + the 35 topic rows
+        self.assertEqual(cooc["total"], 5 + 35)  # population includes the 35 topic rows
+        self.assertEqual(cooc["withTopic"], 5 + 35)
         self.assertNotIn("SECRET-G1", page)
         # per-topic records match `mem topics speech`; entity duplicates count once
         cli_topic = self.run_mem("topics", "speech")
@@ -432,9 +433,27 @@ class BrowseCoocTest(unittest.TestCase):
         self.assertEqual(len(names), 30)
         self.assertIn("t00", names); self.assertNotIn("t30", names)
         self.assertEqual(cooc["byTopic"]["t00"]["entities"], [])  # topic with records but no entities
+        self.assertIn("주입 플래그가 표시된 기록도 포함됩니다", page)  # expired/flagged inclusion disclosed
+        self.assertIn("100 * tp.count / COOC.total", page)  # topic bars: denominator = whole population
+        self.assertIn("100 * n / (info.total", page)  # entity bars: denominator = selected topic records
         for needle in ("주제별로 함께 나온 개체 보기", "집계 범위: 현재 프로젝트와 전역 기록 중 활성·표시 대상",
                        "상위 주제별 수", "연결 따라가기", 'id="cooc-back"', 'id="list-view"'):
             self.assertIn(needle, page)
+
+    def test_cooc_index_table_is_exclusive_when_present(self):
+        # A record whose topics exist only in JSON (no record_topics row) is
+        # not counted while the index table exists: no per-row JSON mixing.
+        # (The read-write CLI backfills the index on open, so this state is
+        # only reachable in a read-only browse of a not-yet-migrated store.)
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "INSERT INTO records VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            row("jsononly", "durable", "global", "note", "active", "Json only", "SECRET-JO",
+                cwd_origin="global", topics='["jsononly"]', entities='["E1"]'))
+        con.commit(); con.close()
+        _page, data = self.browse_page()
+        self.assertNotIn("jsononly", {t["name"] for t in data["cooc"]["topics"]})
+        self.assertEqual(data["cooc"]["total"], 6 + 35)  # row counts in population, topic does not
 
     def test_cooc_recall_differs_on_flagged_and_expired(self):
         _page, data = self.browse_page()

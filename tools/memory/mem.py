@@ -6004,6 +6004,7 @@ code{background:#eee;padding:.1em .3em}
 <span id="cooc-scope" class="gnote"></span>
 </div>
 <div id="cooc-coverage" class="gnote"></div>
+<div id="cooc-note" class="gnote"></div>
 <div class="cooc-grid">
 <div class="cooc-side"><h2>상위 주제별 수</h2><div id="cooc-topics"></div></div>
 <div id="cooc-detail" class="cooc-detail"></div>
@@ -6312,7 +6313,7 @@ function renderCoocDetail(topic) {
     const row = document.createElement("div"); row.className = "ent-row";
     const nm = document.createElement("span"); nm.className = "ename"; nm.textContent = name;
     const bar = document.createElement("span"); bar.className = "cbar amber";
-    const fill = document.createElement("i"); fill.style.width = Math.max(4, Math.round(100 * n / maxEnt)) + "%";
+    const fill = document.createElement("i"); fill.style.width = Math.max(4, Math.round(100 * n / (info.total || maxEnt))) + "%";
     bar.appendChild(fill);
     const times = document.createElement("span"); times.className = "times"; times.textContent = n + "회 함께 등장";
     row.append(nm, bar, times);
@@ -6344,6 +6345,7 @@ function renderCoocDetail(topic) {
 function renderCooc() {
   const pct = n => COOC.total ? Math.round(100 * n / COOC.total) : 0;
   $("cooc-scope").textContent = "집계 범위: 현재 프로젝트와 전역 기록 중 활성·표시 대상 " + COOC.total + "건 (mem topics와 같은 모집단)";
+  $("cooc-note").textContent = "이 집계에는 만료일이 지난 활성 기록과 주입 플래그가 표시된 기록도 포함됩니다 (mem topics와 같은 기준이며, recall --topic은 둘 다 제외합니다).";
   $("cooc-coverage").textContent = "주제를 가진 기록 " + COOC.withTopic + "/" + COOC.total + " (" + pct(COOC.withTopic) + "%) · 개체를 가진 기록 " + COOC.withEntity + "/" + COOC.total + " (" + pct(COOC.withEntity) + "%)";
   const list = $("cooc-topics"); list.replaceChildren();
   const counts = COOC.topics || [];
@@ -6360,7 +6362,7 @@ function renderCooc() {
     const ct = document.createElement("span"); ct.className = "count";
     ct.textContent = tp.count + "건 · " + pct(tp.count) + "%";
     const bar = document.createElement("span"); bar.className = "cbar";
-    const fill = document.createElement("i"); fill.style.width = Math.max(4, Math.round(100 * tp.count / maxCount)) + "%";
+    const fill = document.createElement("i"); fill.style.width = Math.max(4, COOC.total ? Math.round(100 * tp.count / COOC.total) : 0) + "%";
     bar.appendChild(fill);
     b.append(nm, ct, bar);
     b.addEventListener("click", () => renderCoocDetail(tp.name));
@@ -6468,21 +6470,26 @@ def _browse_cooc(con, db_rows):
             f"SELECT id FROM records WHERE status='active' "
             f"AND (scope='global' OR cwd_origin=?) AND {settled}", (pkey,))]
     except Exception:
+        # The settled fence could not be evaluated (legacy schema): keep an
+        # exclusion rather than dropping it - preferences stay out entirely
+        # instead of risking a disputed one presenting as current.
         pop_ids = [r["id"] for r in db_rows
-                   if r.get("id") and r.get("status") == "active"
+                   if r.get("id") and r.get("status") == "active" and r.get("type") != "preference"
                    and (r.get("scope") == "global" or r.get("cwd_origin") == pkey)]
     pop = [by_id[i] for i in pop_ids if i in by_id]
-    topics_of = {}
+    topics_of = None
     try:
+        topics_of = {}
         for rid, topic in con.execute("SELECT record_id, topic FROM record_topics"):
             topics_of.setdefault(rid, []).append(topic)
     except Exception:
-        topics_of = {}
+        topics_of = None
     counts, per_topic_entities, per_topic_records = {}, {}, {}
     with_topic = with_entity = 0
     for row in pop:
         rid = row["id"]
-        topics = sorted(set(topics_of.get(rid) or parse_list(row.get("topics"))))
+        topics = sorted(set(topics_of.get(rid, []) if topics_of is not None
+                            else parse_list(row.get("topics"))))
         entities = sorted(set(parse_list(row.get("entities"))))
         if topics:
             with_topic += 1
