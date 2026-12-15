@@ -813,6 +813,32 @@ class BusyClaudeHookTest(IndexTestCase):
         self.assertEqual([entry["ref"] for entry in shown], [unindexed])
         self.assertEqual(peer_message._read_pending(unindexed)["state"], "received")
 
+    def test_a_new_send_indexes_a_predecessor_whose_index_write_was_interrupted(self):
+        _, known = self.pending("already indexed", recipient=self.target)
+        with mock.patch.object(peer_message, "_update_recipient_index"):
+            _, earlier = self.pending("not yet indexed", recipient=self.target)
+        _, fresh = self.pending("new report", recipient=self.target)
+        indexed = peer_message.read_recipient_index(
+            self.dispatch_root, "claude", self.target["session_id"], candidates=True)
+        self.assertEqual({entry["ref"] for entry in indexed}, {known, earlier, fresh})
+        shown = peer_message.emit_peer_context(
+            self.target, "PostToolUse", native_delivery=True, stream=io.StringIO())
+        self.assertEqual([row["ref"] for row in shown], [known, earlier, fresh])
+
+    def test_an_expired_write_hint_cannot_hide_a_released_predecessor(self):
+        _, first = self.pending("retryable predecessor", recipient=self.target)
+        _, second = self.pending("new report", recipient=self.target)
+        row = peer_message._read_pending(first)
+        peer_message._save_pending(dict(row, state="unverified", receipt="session-shell-inflight",
+                                        handed_over_at=time.time() - 120, rpc_claim={
+                                            "pid": 999_999_999, "start": "1", "recipient": self.target}))
+        with mock.patch.object(peer_message, "_update_recipient_index"):
+            # The write was released, then its index update was interrupted.
+            peer_message._save_pending(row)
+        shown = peer_message.emit_peer_context(
+            self.target, "PostToolUse", native_delivery=True, stream=io.StringIO())
+        self.assertEqual([entry["ref"] for entry in shown], [first, second])
+
 
 class BoundedScanTest(IndexTestCase):
     """What a hook boundary may read: rows naming its endpoints, until its deadline."""
