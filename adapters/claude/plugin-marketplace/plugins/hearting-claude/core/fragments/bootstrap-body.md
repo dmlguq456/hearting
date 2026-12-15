@@ -59,6 +59,8 @@ Use the receipt's `runtime` command prefixes. `hearting run <utility>` uses
 `AGENT_HOME`, else the installed release. Flags are hints; honor a shape the
 person or a frame already chose, using `--shape team --capability
 <kind> --graph <stage,…>` for person-named stages (§0.2.1).
+Leave the harness out: the runtime leans by kind of work. Name one (`--owner`,
+`--pin`) only if the person named it or independent review needs another harness.
 Before unapproved material work, present the §0.4 intent card (진행 / 수정 /
 중단). Peer requests need only compose's `[경로]` line and scope, except for
 destructive or external-facing work. Delegate a read-only job with `--unit <unit>`
