@@ -2044,8 +2044,9 @@ def _capture_inventory(cwd, artifact_root, *, git, deadline):
         if remaining <= 0:
             raise TimeoutError("start-inventory-timeout")
         env = dict(os.environ)
-        env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
-        result = subprocess.run(["git", "-C", str(cwd), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        env.update(GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+        result = subprocess.run(["git", "--no-optional-locks", "-C", str(cwd), "status",
+                                 "--porcelain=v1", "-z", "--untracked-files=all"],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=remaining, env=env, check=False)
         if result.returncode:
             raise ValueError("start-inventory-git-failed")
