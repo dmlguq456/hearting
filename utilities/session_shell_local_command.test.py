@@ -13,8 +13,10 @@ is used.
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import json
 import time
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
 from fixtures.session_shell_rig import (  # noqa: E402
@@ -27,6 +29,64 @@ QUIET = 2.0
 
 
 class LocalCommandDeliveryTest(AnswerReachesIdleShellTest):
+    def codex_model_window(self, startup, turn):
+        home = self.case / "native-codex"
+        home.mkdir()
+        rollout = home / "sessions" / f"rollout-fixture-{SID}.jsonl"
+        rollout.parent.mkdir()
+        self.append_codex_turn(rollout, turn, "low")
+        rig = ShellRig(self, ENTRY, "codex-model", "codex", env={
+            "ARI_CODEX_MODEL": startup, "CODEX_HOME": str(home),
+        }).start(idle=False)
+        return rig, rollout
+
+    @staticmethod
+    def append_codex_turn(rollout, model, effort):
+        from datetime import datetime, timezone
+        row = {"type": "turn_context", "timestamp": datetime.now(timezone.utc).isoformat(),
+               "payload": {"model": model, "effort": effort}}
+        with rollout.open("a") as stream:
+            stream.write(json.dumps(row) + "\n")
+
+    def expect_codex_model(self, rig, model, effort, context=None):
+        feed = Path(rig.current_binding()["socket"]).with_name("native-display.json")
+
+        def painted():
+            try:
+                values = json.loads(feed.read_bytes())["values"]
+            except (OSError, ValueError):
+                return False
+            if (values.get("model"), values.get("effort")) != (model, effort):
+                return False
+            if context is not None and values.get("context_percent") != context:
+                return False
+            return any("MODEL" in row and model in row and effort in row for row in rig.screen().splitlines())
+
+        rig.wait(painted, f"MODEL and the native display feed did not show {model} {effort}", timeout=6)
+
+    def test_codex_turn_context_beats_a_model_from_session_start(self):
+        rig, _rollout = self.codex_model_window("gpt-start", "gpt-a")
+        self.expect_codex_model(rig, "gpt-a", "low")
+
+    def test_codex_selection_paints_before_the_next_turn_with_an_id_only_footer(self):
+        rig, rollout = self.codex_model_window("gpt-a", "gpt-a")
+        self.expect_codex_model(rig, "gpt-a", "low")
+        before = rollout.read_bytes()
+        rig.type("/model\r")
+        rig.wait(lambda: "/model" in rig.local_commands(), "the model picker never opened")
+        rig.type("\r")
+        rig.wait(lambda: "MODEL_CHOSEN" in rig.local_commands(), "the picker never took the choice")
+        self.expect_codex_model(rig, "gpt-b", "high")
+        self.assertEqual(rollout.read_bytes(), before)
+        self.assertEqual(rig.prompts(), [])
+        # A newer file mtime and refreshed context still carry the old turn's model.
+        with rollout.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"total_tokens": 82000}, "model_context_window": 112000}}}) + "\n")
+        self.expect_codex_model(rig, "gpt-b", "high", context=70)
+        self.append_codex_turn(rollout, "gpt-a", "xhigh")
+        self.expect_codex_model(rig, "gpt-a", "xhigh")
+
     def after_local_command(self, harness, close, *, name):
         rig = ShellRig(self, ENTRY, name, harness).start()
         command = "/models" if harness == "opencode" else "/model"

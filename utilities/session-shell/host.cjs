@@ -300,7 +300,8 @@ let actionWorker;
 let nativeContext;
 let displayValues={};
 let nativeSelected={};
-let modelReadKey='',modelReading=false,bootstrapModel=false;
+let modelReadKey='',modelReading=false;
+let codexChoiceAt=0,codexFooterKey='',codexNoticeKey='';
 let nativeFooter=null,paintedCommon=[],panelSections;
 let panelModel={},panelHits=[],settings,dragging=false;
 // The route box's place in its routes (spec rule 23: rows short, it scrolls in place under the wheel)
@@ -1838,7 +1839,7 @@ function height(){
 function schedule() { if(!frameTimer&&!succeeding)frameTimer=setTimeout(render,8); }
 function displayModelKey(lines){return lines.slice(-4).join('\n');}
 function observeSelectedModel(lines){
-  if(harness!=='codex'||modelReading||!native||nativeSelected.model)return;
+  if(harness!=='codex'||modelReading||!native||displayValues.model)return;
   const key=displayModelKey(lines);
   if(key===modelReadKey||!/\? for shortcuts/.test(key)||!/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/.test(key))return;
   modelReadKey=key;modelReading=true;const selected=selection,start=native.start;
@@ -1848,10 +1849,29 @@ function observeSelectedModel(lines){
   if(frame.invalid||!frame.lines.length){modelReading=false;return;}
   source('display-model',{lines:frame.lines}).then(data=>{
     const now=Array.from({length:terminal.rows},(_,i)=>terminal.buffer.active.getLine(terminal.buffer.active.viewportY+i)?.translateToString(true)||'');
-    if(data.ok&&!relay&&live()&&native.start===start&&selection===selected&&displayModelKey(now)===key){
-      nativeSelected={...data.display};bootstrapModel=true;displayValues={...displayValues,...nativeSelected};publishNativeDisplay();queueDisplay();
+    if(data.ok&&!displayValues.model&&!relay&&live()&&native.start===start&&selection===selected&&displayModelKey(now)===key){
+      nativeSelected={...data.display};displayValues={...displayValues,...nativeSelected};publishNativeDisplay();queueDisplay();
     }
   }).finally(()=>{modelReading=false;});
+}
+function observeCodexModel(lines, observed){
+  // A context repaint or a carried screen repeats old model evidence. A new
+  // model line or Codex's confirmation can follow a local choice without a turn.
+  const key=value=>value?.model?JSON.stringify([value.model,value.effort||'']):'';
+  const footerKey=key(observed),footerChanged=footerKey&&codexFooterKey&&footerKey!==codexFooterKey;
+  const localInput=keyRevision>=0&&Math.max(lastEnter,moused)>Math.max(0,submitted);
+  const notice=nativeDisplay.codexModelNotice(terminal,lines,sid);
+  const noticeKey=key(notice);
+  const chosen=localInput&&(noticeKey&&noticeKey!==codexNoticeKey?notice:footerChanged?observed:null);
+  if(footerKey)codexFooterKey=footerKey;
+  if(noticeKey||!localInput)codexNoticeKey=noticeKey;
+  const next=chosen||(!displayValues.model&&footerKey?observed:null);
+  if(!next)return false;
+  nativeSelected={model:next.model,effort:next.effort||''};
+  if(chosen)codexChoiceAt=Date.now()/1000;
+  const changed=key(displayValues)!==key(nativeSelected);
+  displayValues={...displayValues,...nativeSelected};
+  return changed;
 }
 let paintedCursor='',paintedModes=new Map();
 // A whole repaint also repairs terminal state lost outside the host.
@@ -1864,7 +1884,8 @@ function render() {
       terminal.buffer.active.getLine(terminal.buffer.active.viewportY+i)?.translateToString(true)||'');
     const observed=nativeDisplay.observe(harness,nativeLines,sid);
     observeSelectedModel(nativeLines);
-    const selectedChanged=!!observed?.model&&(observed.model!==displayValues.model||(observed.effort||'')!==(displayValues.effort||''));
+    const selectedChanged=harness==='codex'?observeCodexModel(nativeLines,observed):
+      !!observed?.model&&(observed.model!==displayValues.model||(observed.effort||'')!==(displayValues.effort||''));
     const footerMask=fleetView?{rows:new Set(),cells:new Map()}:nativeDisplay.footerConcealment(harness,nativeLines,sid,nativeFooter,paintedCommon,(panelModel.status||[]).map(row=>row.map(p=>p.text).join('')));
     const concealed=footerMask.rows;
     if(!fleetView&&harness==='codex'){
@@ -1879,10 +1900,13 @@ function render() {
       // any further concealed row stays blank.
       if(claudePanelPainted())for(const y of nativeDisplay.claudeStatusRows(nativeLines,sid,claudeStatusRecord())){concealed.add(y);if(notice<0||y<notice)notice=y;}
     }
-    if((observed||harness==='claude')&&JSON.stringify(observed)!==JSON.stringify(nativeContext)){
+    const contextChanged=(observed||harness==='claude')&&JSON.stringify(observed)!==JSON.stringify(nativeContext);
+    if(contextChanged){
       nativeContext=observed;
-      if(observed?.model){bootstrapModel=false;nativeSelected={model:observed.model,effort:observed.effort||''};displayValues={...displayValues,...nativeSelected};}
+      if(harness!=='codex'&&observed?.model){nativeSelected={model:observed.model,effort:observed.effort||''};displayValues={...displayValues,...nativeSelected};}
       if(typeof observed?.percent==='number')displayValues.context_percent=observed.percent;
+    }
+    if(contextChanged||harness==='codex'&&selectedChanged){
       publishNativeDisplay();queueDisplay();if(harness!=='codex')queueProjection();}
     // Paint the observed selected model with the same native frame, rather
     // than first emitting a known model beside an obsolete Checking row.
@@ -2231,10 +2255,20 @@ async function projection() {
     if(observeFiles([...lastWatch,...statusTargets]))projectionPending=true;
     refreshPopups(data.panel||{});
     observeStatus(data.panel||{});
-    const key=JSON.stringify([harness==='claude'?null:[data.footer,data.segments],data.lines,data.block,data.questions,data.help,data.native_footer,data.panel,cols,expanded,currentDelivery,heldBytes,state,shownState(),upgradeNoteNow()]);
     const freshDisplay=Object.fromEntries(Object.entries(data.native_display||{}).filter(([,value])=>value!=null));
-    if(bootstrapModel&&freshDisplay.model){nativeSelected={};bootstrapModel=false;}
-    displayValues={...displayValues,...freshDisplay,...nativeSelected};publishNativeDisplay();
+    if(harness==='codex'){
+      const {model,effort,codex_turn_model_at:turnAt,...other}=freshDisplay;
+      // Compare the turn's own time. Appended prompts, tokens and repaints do
+      // not make the model from that turn newer than a local selection.
+      if(model&&(!displayValues.model||Number.isFinite(turnAt)&&(!turnAt||turnAt>=codexChoiceAt))){
+        codexChoiceAt=0;
+        displayValues={...displayValues,model,effort:effort??''};
+      }
+      displayValues={...displayValues,...other};
+    }else displayValues={...displayValues,...freshDisplay,...nativeSelected};
+    publishNativeDisplay();
+    const key=JSON.stringify([harness==='claude'?null:[data.footer,data.segments],data.lines,data.block,data.questions,data.help,data.native_footer,data.panel,
+      harness==='codex'?[displayValues.model,displayValues.effort]:null,cols,expanded,currentDelivery,heldBytes,state,shownState(),upgradeNoteNow()]);
     if(key===projectionKey)return;const oldHeight=height();projectionKey=key;nativeFooter=data.native_footer||null;footer=data.footer;footerSegments=data.segments||[];panelLines=data.lines;panelSections=data.block;panelModel={...data.panel,status_doc:statusDoc(),backlog_doc:backlogDoc(),board_doc:boardDoc(),answerable:data.questions?.some(item=>item.answerable===true&&(item.request_state||'open')==='open')};block.update(data.questions,data.help,data.block);if(height()!==oldHeight)applyLayout();else rebuildDisplay();
   }finally{projecting=false;if(projectionPending)queueProjection();}
 }
@@ -2898,7 +2932,12 @@ async function lifecycle(req) {
     // Preserve a current TUI-selected model across its first SID binding only.
     // Context and session data are never carried from the previous selection.
     if(sid&&harness!=='opencode'&&!cleared)nativeSelected={};
-    if(typeof req.native_model==='string'&&req.native_model.length>0&&req.native_model.length<=128&&!/[\x00-\x1f\x7f]/.test(req.native_model)){
+    if(harness==='codex'){
+      codexChoiceAt=0;codexFooterKey='';codexNoticeKey='';modelReadKey='';
+    }
+    if(harness==='codex'&&cleared&&displayValues.model){
+      nativeSelected={model:displayValues.model,effort:displayValues.effort};
+    }else if(typeof req.native_model==='string'&&req.native_model.length>0&&req.native_model.length<=128&&!/[\x00-\x1f\x7f]/.test(req.native_model)){
       nativeSelected={model:req.native_model,...(nativeSelected.model===req.native_model?{effort:nativeSelected.effort}:{})};
     }
     displayValues={...nativeSelected};
@@ -3321,6 +3360,7 @@ function buildSeed() {
     sequence,selection,state,epoch,nativeEpoch,submitted,lastEnter,typed,edited,moused,cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
     deliveries:[...deliveries].filter(([,value])=>value==='submitted'||value==='transport-submitted').slice(-128),
     displayValues,nativeSelected,nativeContext:nativeContext??null,nativeMcp:nativeMcp??null,
+    ...(harness==='codex'?{codexChoiceAt,codexFooterKey,codexNoticeKey}:{}),
     // The host's own turn observation (what the panel shows as the state), so the successor shows the same
     // state at its first paint and goes on reading the native's turn record; its marks keep their order.
     turn:{nativeTurn,turnMark,eventMark,clock,seenTurn,turnRecord,formSeen},
@@ -3444,6 +3484,9 @@ async function commitSuccessor(file) {
     for(const [ref,value] of seed.deliveries)deliveries.set(ref,value);
     const object=value=>value&&typeof value==='object'&&!Array.isArray(value)?value:{};
     displayValues=object(seed.displayValues);nativeSelected=object(seed.nativeSelected);
+    codexChoiceAt=Number.isFinite(seed.codexChoiceAt)?seed.codexChoiceAt:0;
+    codexFooterKey=typeof seed.codexFooterKey==='string'?seed.codexFooterKey:'';
+    codexNoticeKey=typeof seed.codexNoticeKey==='string'?seed.codexNoticeKey:'';
     nativeContext=seed.nativeContext&&typeof seed.nativeContext==='object'?seed.nativeContext:undefined;
     nativeMcp=seed.nativeMcp&&typeof seed.nativeMcp==='object'?seed.nativeMcp:undefined;
     {

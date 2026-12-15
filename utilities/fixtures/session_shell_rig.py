@@ -58,6 +58,8 @@ def event(kind):
     record('busy' if kind=='prompt' else 'idle')
     request={'op':'event','event':kind,'harness':harness,'sid':sid,'pid':os.getpid(),'start':start_of(os.getpid()),
              'token':os.environ['HEARTING_SHELL_TOKEN'],'seq':time.monotonic_ns()//1000}
+    if kind=='start' and os.environ.get('ARI_CODEX_MODEL'):
+        request['native_model']=os.environ['ARI_CODEX_MODEL']
     with socket.socket(socket.AF_UNIX) as channel:
         channel.settimeout(5);channel.connect(os.environ['HEARTING_SHELL_SOCKET'])
         channel.sendall((json.dumps(request)+'\n').encode());channel.recv(8192)
@@ -103,12 +105,19 @@ def paint(draft=''):
         box='\u276f '+draft+('\x1b[2m'+hint+'\x1b[22m' if hint else '')+'\r\n'+'\u2500'*18+'\r\n'
     elif harness=='codex':
         box='\u203a '+draft+'\r\n\r\n'
-        if os.environ.get('ARI_CODEX_AGENTS'):
+        if os.environ.get('ARI_CODEX_MODEL'):
+            hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
+            box=f'\x1b[{os.get_terminal_size().lines-2};1H› {draft}{hint}\r\n\r\n  {sid}'
+        elif os.environ.get('ARI_CODEX_AGENTS'):
             hint='' if draft else '\x1b[2mAsk Codex to do anything\x1b[22m'
             help_row='  ← for agents · ? for shortcuts' if not draft else ''
             box=f'\x1b[{os.get_terminal_size().lines-3};1H› {draft}{hint}\r\n\r\n  {sid}\r\n{help_row}'
     else:box='\u2503  '+draft+'\r\n\u2503  Build  synthetic-model\r\n'
-    print('\x1b[2J\x1b[H'+fill()+last+'\r\n'+box,end='',flush=True)
+    prefix='\x1b[2J\x1b[H'+fill()
+    if os.environ.get('ARI_CODEX_MODEL') and last.startswith('• '):
+        prefix+=f'\x1b[{os.get_terminal_size().lines-4};1H\x1b[2m• \x1b[22m'+last[2:]+'\r\n'
+    else:prefix+=last+'\r\n'
+    print(prefix+box,end='',flush=True)
 def run(argv,line,payload=None):
     done=subprocess.run([sys.executable,*argv],input=payload if payload is not None else line,
         capture_output=True,text=True,timeout=30,env=dict(os.environ,AGENT_HOME=root))
@@ -142,7 +151,10 @@ def close_menu(word):
     # The menu closes and the composer is empty again; a local command starts no turn, so no
     # prompt or stop callback is sent (Claude's UserPromptSubmit does not run for it either).
     global menu,last
-    menu=False;last=word;record('idle');note(local=word);paint()
+    menu=False;last=word;record('idle');note(local=word)
+    if word=='MODEL_CHOSEN' and os.environ.get('ARI_CODEX_MODEL'):
+        last='• Model changed to gpt-b high'
+    paint()
 tty.setraw(0)
 # `ARI_NATIVE_UNSELECTED`: as OpenCode on its home route, no session is selected until the first
 # prompt's start hook (sent with the prompt, after an `ARI_NATIVE_GATE` a `slow` prompt waits on).
