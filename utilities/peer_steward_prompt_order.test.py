@@ -176,6 +176,82 @@ class ShellPeerOrderTest(fixture._TmpRootMixin, unittest.TestCase):
         self.assertEqual(child.exitcode, 0)
         self.assertEqual(self.hook_refs(), [first, second])
 
+    def test_live_write_outlasts_handover_window_for_shell_and_hook(self):
+        first = self.pending("slow native write")
+        reserved = self.peer.reserve_pending_herdr(first, self.recipient, receipt="session-shell-inflight")
+        self.assertIsNotNone(self.peer.begin_pending_write(reserved, recipient=self.recipient))
+        with self.peer.pending_lock(first):
+            self.peer._save_pending(dict(self.row(first), handed_over_at=time.time() - 120))
+        self.busy = False
+        second = self.send("must wait for the writing process")
+        self.assertEqual(self.injected(), [])
+        self.assertEqual(self.hook_refs(), [])
+        with self.peer.pending_lock(first):
+            old_claim = self.row(first)["rpc_claim"]
+            self.peer._save_pending(dict(self.row(first), rpc_claim=dict(old_claim, pid=999_999_999)))
+        self.retry(second)
+        self.assertEqual(self.injected(), [second])
+        self.assertEqual(self.row(first)["state"], "unverified")
+
+    def test_context_fit_releases_the_same_senders_suffix(self):
+        third = self.pending("independent", sender=dict(self.sender, harness="codex"))
+        first, second = self.pending("first"), self.pending("secret successor")
+        claims = [self.peer.reserve_pending_herdr(ref, self.recipient) for ref in (third, first, second)]
+        self.assertTrue(all(claims))
+        context = ["other sender", "a" * 6100, "b" * 5100]
+        for claim, shown in zip(claims, context):
+            claim["shown_text"] = shown
+        claims[2]["secret_answer"] = True
+        self.peer._fit_claude_context(claims, context)
+        self.assertEqual([row["ref"] for row in claims], [third])
+        self.assertEqual(context, ["other sender"])
+        for ref in (first, second):
+            self.assertIsNone(self.row(ref).get("rpc_claim"))
+        self.assertTrue(self.row(third).get("rpc_claim"))
+
+    def test_publishing_needs_no_lock_file_timestamp(self):
+        with mock.patch.object(os, "utime", side_effect=AssertionError("timestamp unavailable")):
+            self.pending("published without a timestamp sidecar")
+
+    def test_same_pair_publishes_while_an_earlier_publisher_is_stopped(self):
+        ctx = multiprocessing.get_context("fork")
+        stopped, hold, sent = ctx.Event(), ctx.Event(), ctx.Event()
+        replace = os.replace
+
+        def pause_at_publish(source, target, *args, **kwargs):
+            if Path(target).parent.name == "pending" and Path(source).name.startswith(".pending-"):
+                stopped.set()
+                self.assertTrue(hold.wait(15))
+            return replace(source, target, *args, **kwargs)
+
+        def publish_first():
+            with mock.patch.object(os, "replace", side_effect=pause_at_publish):
+                self.pending("stopped before rename")
+
+        def publish_second():
+            self.send("another active publisher on the same pair")
+            sent.set()
+
+        first = ctx.Process(target=publish_first)
+        self.busy = False
+        first.start()
+        second = None
+        try:
+            self.assertTrue(stopped.wait(10))
+            second = ctx.Process(target=publish_second)
+            second.start()
+            self.assertTrue(sent.wait(4), "the stopped publisher blocked a different ref")
+            self.assertTrue(first.is_alive())
+            self.assertEqual(len(self.injected()), 1)
+        finally:
+            hold.set()
+            for child in (first, second):
+                if child is not None:
+                    child.join(10)
+                    if child.is_alive():
+                        child.terminate()
+                        child.join(5)
+
     def test_order_is_assigned_when_the_pending_row_is_published(self):
         ctx = multiprocessing.get_context("fork")
         ready, publish = ctx.Event(), ctx.Event()
