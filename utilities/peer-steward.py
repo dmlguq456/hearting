@@ -2710,6 +2710,10 @@ def _retire_input_arrived(pane, harness, ident, identity, booked, screen_epoch=N
         return "target-changed"
     if answer.get("empty") is not True and not _unselected_seat(current, booked):
         return "draft-unknown"
+    # The bound host itself must enforce the deadline. A running older host
+    # may know retire-keys but send long after our RPC and card lock have ended.
+    if answer.get("retire_deadline") is not True:
+        return "retire-host-outdated"
     return ""
 
 
@@ -3651,8 +3655,8 @@ def _send_retire_keys(store, duty, pane, harness, identity, seat, epoch):
                 if index and _retire_foreground(pane, harness) != identity:
                     return sent, "foreground-changed", False
                 if index == 0 and seat is not None:
-                    # The host still checks the live input epoch. Legacy hosts
-                    # that refuse the operation use the same locked pane path.
+                    # This host advertised deadline enforcement during the input
+                    # check. Its explicit pre-write refusal allows pane fallback.
                     via, stop = _retire_first_key_via_host(seat, duty_id, operation, value, epoch)
                     if via == "sent":
                         sent = 1

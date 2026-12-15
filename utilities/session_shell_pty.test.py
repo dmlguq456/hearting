@@ -437,6 +437,7 @@ function selected(file){return new Promise((resolve,reject)=>{
    const sendKeys=async(epoch,ref,deadline_ms)=>(await rpc(pin.socket,{...pin,op:'retire-keys',ref,epoch,deadline_ms,keys:[{op:'send-keys',value:'ctrl+d'}]}));
    const first=await status();
    assert.equal(first.empty,true);
+   assert.equal(first.retire_deadline,true);
    const expired=await sendKeys(first.epoch,'retire-test-expired',Number(process.hrtime.bigint()/1000000n)-1);
    assert.equal(expired.refused,'retire-deadline');
    assert.equal(expired.not_started,true);

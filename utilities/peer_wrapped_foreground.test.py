@@ -6,9 +6,13 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
+import socket
 import sys
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -27,6 +31,7 @@ fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 peer = fixture.fixture.f.peer
 REAL_LISTDIR = os.listdir
+REAL_CONTROL = session_shell.control
 
 
 class WrappedForegroundTest(unittest.TestCase):
@@ -113,7 +118,7 @@ class WrappedForegroundTest(unittest.TestCase):
                 return {"ok": False, "reason": "attachment-changed", "not_started": True}
             if operation == "screen":
                 return {**self.host_screen, **{key: held[key] for key in keys}}
-            return {"ok": True, "state": self.host_state, "epoch": self.host_epoch,
+            return {"ok": True, "state": self.host_state, "epoch": self.host_epoch, "retire_deadline": True,
                     "empty": self.host_empty and held["sid"] != "-", "focused": self.host_focused,
                     **{key: held[key] for key in keys}}
         mock.patch.object(session_shell, "control", side_effect=host_control).start()
@@ -436,6 +441,61 @@ class WrappedForegroundTest(unittest.TestCase):
                 self.assertEqual(host_send.call_count, int(wrapped))
                 self.assertEqual(calls, ["send-text", "send-keys"])
                 self.assertIn("retired=true reason=normal-exit", output)
+
+    def test_legacy_host_cannot_deliver_retire_keys_after_its_caller_times_out(self):
+        row, source = self.accept_card("accepted before attempting the exit")
+        duty_id = row["acceptance"]["retire_id"]
+        status_control = session_shell.control
+        readiness = threading.Event()
+        requests, late_keys, workers = [], [], []
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(self.binding["socket"])
+            os.chmod(self.binding["socket"], 0o600)
+            listener.listen()
+            listener.settimeout(4)
+
+            def legacy_host():
+                with listener.accept()[0] as connection, connection.makefile("rb") as stream:
+                    connection.settimeout(4)
+                    request = json.loads(stream.readline())
+                    requests.append(request["op"])
+                    start = time.monotonic()
+                    # This old process ignores deadline_ms. It is allowed to
+                    # finish readiness only after the client returned and the
+                    # card writer acquired the lock and published a new card.
+                    if readiness.wait(6):
+                        late_keys.extend((key["op"], key["value"], time.monotonic() - start)
+                                         for key in request["keys"])
+
+            def control(binding, operation, **fields):
+                if operation == "status":
+                    answer = status_control(binding, operation, **fields)
+                    answer.pop("retire_deadline", None)
+                    return answer
+                if operation == "retire-keys":
+                    worker = threading.Thread(target=legacy_host)
+                    worker.start()
+                    workers.append(worker)
+                    return REAL_CONTROL(binding, operation, **fields)
+                return status_control(binding, operation, **fields)
+
+            try:
+                with mock.patch.object(session_shell, "control", side_effect=control), \
+                     mock.patch.object(session_shell, "_peer", return_value=(self.host["pid"], os.getuid())):
+                    _rc, output = self.retire(duty_id)
+                tidy.write_session_card(source, "claude", self.sid, "updated card awaiting acceptance")
+            finally:
+                readiness.set()
+                for worker in workers:
+                    worker.join(7)
+                    self.assertFalse(worker.is_alive())
+
+        self.assertEqual(late_keys, [], output)
+        self.assertEqual(requests, [])
+        self.assertEqual(self.actions, [])
+        self.assertIn("retired=false reason=retire-host-outdated", output)
+        self.assertEqual(self.store.get(duty_id)["observation"]["phase"], "waiting")
 
     def unbound_request(self):
         self.select("claude")

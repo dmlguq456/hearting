@@ -2976,7 +2976,7 @@ async function request(req) {
     const now=status();
     // A courier's own reading (`courier`): a hold now owes it a wake when the window frees.
     if(req.courier===true&&now.hold)owe();
-    return {ok:true,...now};
+    return {ok:true,...now,retire_deadline:true};
   }
   // The native cells under the panel and frame: the seat's own screen for draft/form judgments.
   if(req.op==='screen'){
