@@ -288,6 +288,34 @@ def load(request_id):
     return record if _valid_record(record, request_id) else None
 
 
+def confirmed_final_for_transfer(ref):
+    """The applied final report answering this exact revision original, or None.
+
+    Read-only like :func:`load` (safe under a pending lock): the transfer
+    seal names the request and revision, and only a report already applied
+    by :func:`confirm` counts — a reservation still in ``sending`` is not
+    confirmed yet, and a followup transfer is not the revision original."""
+    if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref):
+        return None
+    try:
+        transfer = _read_json(requests_dir().parent / "transfers" / (ref + ".json"))
+    except (OSError, ValueError):
+        return None
+    seal = transfer.get("request") if isinstance(transfer, dict) else None
+    if not valid_seal(seal) or transfer.get("message_id") != ref:
+        return None
+    record = load(seal["id"])
+    if record is None:
+        return None
+    revision = revision_of(record, seal["revision"])
+    if revision is None or revision.get("transfer_ref") != ref:
+        return None
+    for report in record.get("reports") or []:
+        if report.get("kind") == "final" and report.get("revision") == seal["revision"]:
+            return report
+    return None
+
+
 def reserved_route(record, *, include_assigned=False):
     """A waiting route, or an assigned one whose send and notices are still due."""
     route = record.get("route") if record else None

@@ -6160,12 +6160,19 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
                     row = current or row
                     if row.get("sender_notice_at") or (due_only and not _sender_delay_notice_due(row)):
                         return None
+                    # A confirmed formal final report already answered this
+                    # exact original: the work is done even though the
+                    # delivery row stayed queued. Delivery receipt state is
+                    # untouched; only the warning is skipped. This read runs
+                    # only on the creation path, never per ordinary call.
+                    import peer_request
+                    if peer_request.confirmed_final_for_transfer(original_ref) is not None:
+                        return None
                     created = float(row.get("created") or time.time())
                     sent_at = datetime.datetime.fromtimestamp(
                         created, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                     body = (f"[notice] Your peer message ref {original_ref} is still pending "
                             f"delivery; it was sent at {sent_at}.")
-                    import peer_request
                     held = peer_request.hold_words(row)
                     if held:
                         body += f" {held}."
