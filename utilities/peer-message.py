@@ -6267,7 +6267,7 @@ def cmd_context(args):
     return 0
 
 
-def _v2_pending_window(rows, after):
+def _v2_pending_window(rows, receipt_after, pending_after):
     """Share the five V2 slots between exact receipts and new work.
 
     Check started rows in a ring by immutable ref. The cursor need not
@@ -6276,8 +6276,18 @@ def _v2_pending_window(rows, after):
     """
     pending = sorted((row for row in rows if row["state"] == "pending"), key=_peer_order_key)
     started = [row for row in rows if row["state"] in ("queued", "unverified")]
-    started.sort(key=lambda row: (row["ref"] <= after, row["ref"]))
-    receipts = started[:4 if pending else 5]
+    started.sort(key=lambda row: (row["ref"] <= receipt_after, row["ref"]))
+    send_slots = 1 if pending else 0
+    if pending_after:
+        # The last pass saw matching history for a prefix of pending rows.
+        # Recheck the oldest, but let the next unexamined row make progress
+        # even when an ambiguous match cannot be settled.
+        for index, row in enumerate(pending):
+            if row["ref"] == pending_after and index + 1 < len(pending):
+                pending = pending[:1] + pending[index + 1:]
+                send_slots = 2
+                break
+    receipts = started[:5 - send_slots]
     return receipts + pending[:5 - len(receipts)]
 
 
@@ -6338,9 +6348,9 @@ def cmd_pending(args):
         # The OpenCode idle callback itself owns delivery. Listing is side-effect
         # free so it does not recursively start another continuation decision.
         rows = pending_messages(recipient)
-        after = getattr(args, "v2_receipt_after", None)
-        if recipient["harness"] == "opencode" and after is not None:
-            rows = _v2_pending_window(rows, after)
+        cursors = getattr(args, "v2_window", None)
+        if recipient["harness"] == "opencode" and cursors is not None:
+            rows = _v2_pending_window(rows, *cursors)
         print(json.dumps(rows[:5], ensure_ascii=False))
         return 0
     ref = claim_ref or queued_ref or resuming_ref or received_ref
@@ -7680,7 +7690,7 @@ def main(argv=None):
     p_pending.add_argument("--to-harness", required=True)
     p_pending.add_argument("--to-session-id", required=True)
     intent = p_pending.add_mutually_exclusive_group()
-    intent.add_argument("--v2-receipt-after", help=argparse.SUPPRESS)
+    intent.add_argument("--v2-window", nargs=2, help=argparse.SUPPRESS)
     intent.add_argument("--claim")
     intent.add_argument("--queued")
     intent.add_argument("--resuming")

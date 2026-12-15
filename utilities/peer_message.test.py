@@ -3124,16 +3124,24 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         rows = started + new
         after, seen = "", set()
         for _ in range(4):
-            window = peer_message._v2_pending_window(rows, after)
+            window = peer_message._v2_pending_window(rows, after, "")
             self.assertEqual(len(window), 5)
             self.assertEqual(window[-1], new[-1])
             self.assertEqual(len({r["ref"] for r in window}), 5)
             seen.update(r["ref"] for r in window[:-1])
             after = window[-2]["ref"]
         self.assertEqual(seen, {r["ref"] for r in started})
+        # Recheck the first pending row and reach each later one even
+        # when an entire prefix has ambiguous history.
+        after = new[-1]["ref"]
+        for candidate in reversed(new[:-1]):
+            window = peer_message._v2_pending_window(rows, "", after)
+            self.assertEqual(window, started[:3] + [new[-1], candidate])
+            after = candidate["ref"]
+        self.assertEqual(peer_message._v2_pending_window(rows, "", after)[-1], new[-1])
         # A settled cursor row, a receipt-only pass and a pending-only pass.
-        self.assertEqual(peer_message._v2_pending_window(started[1:], started[0]["ref"]), started[1:6])
-        self.assertEqual(peer_message._v2_pending_window(new, ""), list(reversed(new))[:5])
+        self.assertEqual(peer_message._v2_pending_window(started[1:], started[0]["ref"], ""), started[1:6])
+        self.assertEqual(peer_message._v2_pending_window(new, "", ""), list(reversed(new))[:5])
 
     def test_v2_window_is_opt_in_and_keeps_a_send_behind_five_receipts(self):
         target = {"harness": "opencode", "session_id": "ses_window"}
@@ -3159,7 +3167,7 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual([r["ref"] for r in command()], original)  # V1
         before = peer_message.pending_messages(target)
         for after in ("", original[3]):
-            window = command("--v2-receipt-after", after)
+            window = command("--v2-window", after, "")
             self.assertEqual([r["state"] for r in window], ["queued"] * 4 + ["pending"])
             self.assertNotIn(window[-1]["ref"], original)
             if after:

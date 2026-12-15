@@ -3712,7 +3712,9 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     }
     // V1 still resumes existing native prompts in its original order.
     // Only V2 rotates history checks, scoped to this registration.
-    const rows = await pendingPeerCommandAsync(sid, ["--v2-receipt-after", registration?.receiptAfter || ""])
+    const rows = await pendingPeerCommandAsync(sid, [
+      "--v2-window", registration?.receiptAfter || "", registration?.pendingAfter || "",
+    ])
     if (!Array.isArray(rows)) { pendingPeerTrace(ctx, sid, "pending", "pending-read-unavailable"); return "pending-read-unavailable" }
     if (!rows.length) return "no-pending-rows"
     pendingPeerTrace(ctx, sid, "pending", "rows-found", { row_count: rows.length, host: "v2" })
@@ -3724,12 +3726,19 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     if (!messages) { pendingPeerTrace(ctx, sid, "native-history", "unavailable", { host: "v2" }); return "history-unavailable" }
     let sent = false
     let permissionHeld
+    let foundUnmatched = false
     for (const row of rows.slice(0, 5)) {
       if (!row || typeof row.ref !== "string" || !row.ref || typeof row.text !== "string") continue
       if (registration && (row.state === "queued" || row.state === "unverified")) {
         registration.receiptAfter = row.ref
       }
       const matches = exact(messages, row)
+      // Advance only over pending rows with history. A session-wide hold
+      // or a failed reservation must not move past a sendable predecessor.
+      if (registration && row.state === "pending" && !foundUnmatched) {
+        foundUnmatched = matches.length === 0
+        registration.pendingAfter = foundUnmatched ? "" : row.ref
+      }
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {
         const mid = matches[0].info.id
