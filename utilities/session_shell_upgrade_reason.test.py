@@ -190,7 +190,7 @@ for(const language of ['en','ko'])for(const [key,words] of Object.entries(catalo
         return binding
 
     def test_fleet_tidy_stage_shows_each_stage_and_keeps_summary(self):
-        from fleet.collectors import shell_upgrade_view
+        from fleet.collectors import shell_upgrade_view, steward as fleet_steward
         stages = ["카드 저장됨 — /compact 예약, 입력창 비면 입력",
                   "/compact 입력됨 — 압축 확인 중",
                   "압축 확인됨 — 이어서해 전송 대기"]
@@ -199,7 +199,8 @@ for(const language of ['en','ko'])for(const [key,words] of Object.entries(catalo
                 session = self._tidy_row()
                 with mock.patch.object(session_shell, "bindings", return_value=[self._tidy_binding()]), \
                      mock.patch.object(session_shell, "release_behind", return_value=False), \
-                     mock.patch.object(session_tidy, "resolve_seat", return_value=object()), \
+                     mock.patch.object(fleet_steward, "_shell_seat", return_value=SimpleNamespace(key="pane-key")), \
+                     mock.patch.object(session_tidy, "session_seat", return_value=SimpleNamespace(key="pane-key")), \
                      mock.patch.object(session_tidy, "waiting_notice_display", return_value=("", [], "")), \
                      mock.patch.object(session_tidy, "stage_notice_display", return_value=(text, [])):
                     shell_upgrade_view([session])
@@ -207,77 +208,137 @@ for(const language of ['en','ko'])for(const [key,words] of Object.entries(catalo
                 self.assertEqual(session.summary, "활동 요약")
 
     def test_fleet_tidy_stage_yields_to_a_waiting_result(self):
-        from fleet.collectors import shell_upgrade_view
+        from fleet.collectors import shell_upgrade_view, steward as fleet_steward
         session = self._tidy_row()
         stage = mock.Mock(return_value=("단계 문구", []))
         with mock.patch.object(session_shell, "bindings", return_value=[self._tidy_binding()]), \
              mock.patch.object(session_shell, "release_behind", return_value=False), \
-             mock.patch.object(session_tidy, "resolve_seat", return_value=object()), \
+             mock.patch.object(fleet_steward, "_shell_seat", return_value=SimpleNamespace(key="pane-key")), \
+             mock.patch.object(session_tidy, "session_seat", return_value=SimpleNamespace(key="pane-key")), \
              mock.patch.object(session_tidy, "waiting_notice_display", return_value=("완료 결과 줄", [], "done")), \
              mock.patch.object(session_tidy, "stage_notice_display", stage):
             shell_upgrade_view([session])
         self.assertEqual(session.tidy_stage, "")
-        stage.assert_not_called()
+        stage.assert_called_once()
 
-    def test_fleet_tidy_stage_empty_after_expiry(self):
-        from fleet.collectors import shell_upgrade_view
+    def test_fleet_tidy_stage_empty_after_expiry_skips_result_read(self):
+        from fleet.collectors import shell_upgrade_view, steward as fleet_steward
         session = self._tidy_row()
+        waiting = mock.Mock(return_value=("", [], ""))
         with mock.patch.object(session_shell, "bindings", return_value=[self._tidy_binding()]), \
              mock.patch.object(session_shell, "release_behind", return_value=False), \
-             mock.patch.object(session_tidy, "resolve_seat", return_value=object()), \
-             mock.patch.object(session_tidy, "waiting_notice_display", return_value=("", [], "")), \
+             mock.patch.object(fleet_steward, "_shell_seat", return_value=SimpleNamespace(key="pane-key")), \
+             mock.patch.object(session_tidy, "session_seat", return_value=SimpleNamespace(key="pane-key")), \
+             mock.patch.object(session_tidy, "waiting_notice_display", waiting), \
              mock.patch.object(session_tidy, "stage_notice_display", return_value=("", [])):
             shell_upgrade_view([session])
         self.assertEqual(session.tidy_stage, "")
+        waiting.assert_not_called()
 
-    def test_fleet_tidy_stage_needs_one_exact_binding(self):
-        from fleet.collectors import shell_upgrade_view
+    def test_fleet_tidy_stage_needs_one_exact_birth_matched_binding(self):
+        from fleet.collectors import shell_upgrade_view, steward as fleet_steward
         cases = {
-            "ended": [],
-            "other-sid": [self._tidy_binding(sid="someone-else")],
-            "duplicate": [self._tidy_binding(), self._tidy_binding()],
+            "ended": (self._tidy_row(), []),
+            "other-sid": (self._tidy_row(), [self._tidy_binding(sid="someone-else")]),
+            "duplicate": (self._tidy_row(), [self._tidy_binding(), self._tidy_binding()]),
+            "stale-start": (self._tidy_row(), [self._tidy_binding(native_start="stale")]),
+            "alias-only-wrong-pid": (
+                self._tidy_row(session_id="held-sid", session_aliases=["test-sid"], pid=999),
+                [self._tidy_binding()]),
         }
-        for name, rows in cases.items():
+        for name, (session, rows) in cases.items():
             with self.subTest(case=name):
-                session = self._tidy_row()
-                stage = mock.Mock(return_value=("단계 문구", []))
+                seat = mock.Mock()
                 with mock.patch.object(session_shell, "bindings", return_value=rows), \
                      mock.patch.object(session_shell, "release_behind", return_value=False), \
-                     mock.patch.object(session_tidy, "stage_notice_display", stage):
+                     mock.patch.object(fleet_steward, "_shell_seat", seat):
                     shell_upgrade_view([session])
                 self.assertEqual(session.tidy_stage, "")
-                stage.assert_not_called()
+                seat.assert_not_called()
 
     def test_fleet_tidy_stage_read_failure_keeps_the_row(self):
-        from fleet.collectors import shell_upgrade_view
+        from fleet.collectors import shell_upgrade_view, steward as fleet_steward
         session = self._tidy_row()
         with mock.patch.object(session_shell, "bindings", return_value=[self._tidy_binding()]), \
              mock.patch.object(session_shell, "release_behind", return_value=True), \
              mock.patch.object(session_shell, "upgrade_wait_reason", return_value="popup-open"), \
-             mock.patch.object(session_tidy, "resolve_seat", return_value=object()), \
-             mock.patch.object(session_tidy, "waiting_notice_display", return_value=("", [], "")), \
-             mock.patch.object(session_tidy, "stage_notice_display", side_effect=RuntimeError("unreadable")):
+             mock.patch.object(fleet_steward, "_shell_seat", side_effect=RuntimeError("unreadable")):
             shell_upgrade_view([session])
         self.assertEqual(session.tidy_stage, "")
         self.assertTrue(session.old_shell)
         self.assertEqual(session.shell_upgrade_reason, "popup-open")
         self.assertEqual(session.summary, "활동 요약")
 
-    def test_fleet_tidy_stage_resolve_failure_keeps_the_row(self):
-        from fleet.collectors import shell_upgrade_view
+    def test_fleet_tidy_stage_no_window_keeps_the_row(self):
+        from fleet.collectors import shell_upgrade_view, steward as fleet_steward
         session = self._tidy_row()
         with mock.patch.object(session_shell, "bindings", return_value=[self._tidy_binding()]), \
              mock.patch.object(session_shell, "release_behind", return_value=False), \
-             mock.patch.object(session_tidy, "resolve_seat", side_effect=OSError("no folder")):
+             mock.patch.object(fleet_steward, "_shell_seat", return_value=None):
             shell_upgrade_view([session])
         self.assertEqual(session.tidy_stage, "")
 
+    def test_fleet_tidy_stage_reads_a_real_pane_reservation(self):
+        import tempfile
+        import time
+
+        import session_tidy_clear as clear
+        from fleet.collectors import shell_upgrade_view, steward as fleet_steward
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp, "FLEET_NOW_LANG": "Korean"}):
+            sid = "00000000-0000-4000-8000-000000000222"
+            hid = "codex"
+            home = Path(tmp) / "project"
+            home.mkdir()
+            window = session_tidy._pane_seat_of("wT:pXY", endpoint="fake-local", socket_path="")
+            seat = session_tidy.session_seat(window, hid, sid)
+            clear._write_reservation({
+                "schema": clear.SCHEMA, "nonce": "fixture", "status": "reserved",
+                "harness": hid, "sid": sid,
+                "seat": clear._booking_seat_fields(seat, hid, sid),
+                "deadline": int(time.time()) + 300})
+            expected = session_tidy.stage_notice_display(seat, hid, sid)[0]
+            self.assertTrue(expected)
+            session = self._tidy_row(harness=hid, session_id=sid, cwd=str(home),
+                                     pid=124, proc_start="215")
+            binding = {"harness": hid, "sid": sid, "native_pid": 124, "native_start": "215"}
+            with mock.patch.object(session_shell, "bindings", return_value=[binding]), \
+                 mock.patch.object(session_shell, "release_behind", return_value=False), \
+                 mock.patch.object(fleet_steward, "_shell_seat", return_value=window):
+                shell_upgrade_view([session])
+            self.assertEqual(session.tidy_stage, expected)
+            self.assertEqual(session.summary, "활동 요약")
+            # The pane-seat path must not mint a project key (state-file write).
+            self.assertEqual(list(Path(tmp).rglob("project-keys.json")), [])
+            # Same reservation, stale birth: nothing is attached.
+            stale = self._tidy_row(harness=hid, session_id=sid, cwd=str(home),
+                                   pid=124, proc_start="215")
+            with mock.patch.object(session_shell, "bindings",
+                                   return_value=[{**binding, "native_start": "stale"}]), \
+                 mock.patch.object(session_shell, "release_behind", return_value=False), \
+                 mock.patch.object(fleet_steward, "_shell_seat", return_value=window):
+                shell_upgrade_view([stale])
+            self.assertEqual(stale.tidy_stage, "")
+
     def test_now_display_appends_stage_without_touching_now(self):
-        from fleet.explorer.tables import _now_display
+        from fleet.explorer.tables import _now_display, _seg_width
         self.assertEqual(_now_display({"now": "활동 요약", "tidy_stage": "단계 문구"}), "활동 요약 · 단계 문구")
         self.assertEqual(_now_display({"now": "", "tidy_stage": "단계 문구"}), "단계 문구")
         self.assertEqual(_now_display({"now": "활동 요약"}), "활동 요약")
         self.assertEqual(_now_display({}), "")
+        long_now = "활동 요약 본문입니다 계속 이어지는 긴 요약 텍스트입니다"
+        stage = "카드 저장됨 — /compact 예약, 입력창 비면 입력"
+        for width in (34, 20):
+            shown = _now_display({"now": long_now, "tidy_stage": stage}, width)
+            self.assertLessEqual(_seg_width(shown), width)
+            self.assertIn("활동", shown)
+            self.assertIn("카드", shown)
+        shown = _now_display({"now": long_now, "tidy_stage": stage}, 12)
+        self.assertLessEqual(_seg_width(shown), 12)
+        self.assertTrue(shown.startswith("활"))
+        self.assertIn("카드", shown)
+        # No stage: the summary text is returned untouched at any width.
+        self.assertEqual(_now_display({"now": long_now}, 10), long_now)
 
 
 if __name__ == "__main__":

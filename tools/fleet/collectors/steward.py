@@ -312,8 +312,8 @@ def _seat_keys(pid, start=None):
     return keys
 
 
-def _shell_window(harness, sid, pid):
-    """The window ledger key of the session-shell window ``sid`` sits in on its native process ``pid``, by what the pane
+def _shell_seat(harness, sid, pid):
+    """The pane seat of the session-shell window ``sid`` sits in on its native process ``pid``, by what the pane
     proof joins (`pane_ownership._shell_seat_pane`), read from the process table with no Herdr read: the shell a Herdr
     (or tmux) server started for a pane is that pane's (its environment names it); the foreground group of that shell's
     terminal is the pane's; and the one shell binding whose PTY owner leads it (`session_shell.pane_seat`) is this
@@ -342,10 +342,16 @@ def _shell_window(harness, sid, pid):
             return None
         env = procscan.read_environ(current["pid"])
         pane = str(env.get("TMUX_PANE" if "tmux" in server else "HERDR_PANE_ID") or "").strip()
-        return tidy._pane_seat_of(pane, endpoint="" if "tmux" in server else tidy._env_endpoint_scope(env)).key if (
+        return tidy._pane_seat_of(pane, endpoint="" if "tmux" in server else tidy._env_endpoint_scope(env)) if (
             pane) else None
     except (OSError, ValueError, TypeError, KeyError):
         return None
+
+
+def _shell_window(harness, sid, pid):
+    """The window ledger key of ``_shell_seat`` (see its docstring), or None."""
+    seat = _shell_seat(harness, sid, pid)
+    return seat.key if seat is not None else None
 
 
 def row_keys(harness, rows, lineage=None):

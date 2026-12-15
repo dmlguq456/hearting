@@ -468,40 +468,49 @@ def shell_upgrade_view(sessions):
         if len(rows) != 1:
             continue
         binding = rows[0]
-        # Tidy stage for this exact window, on the panel's own terms: the
-        # finished result line wins (waiting_notice_display), otherwise the
-        # in-progress stage from the reservation record. Any failure leaves
-        # the row exactly as it was (tidy_stage stays "").
-        try:
-            import session_tidy
-
-            _harness = binding.get("harness") or session.harness or ""
-            _sid = binding.get("sid") or session.session_id or ""
-            _seat = session_tidy.resolve_seat(
-                _harness, cwd=getattr(session, "cwd", None), env={}, sid=_sid)
-            _notice = session_tidy.waiting_notice_display(
-                _seat, _harness, _sid, with_level=True)[0]
-            if not _notice:
-                _stage, _paths = session_tidy.stage_notice_display(_seat, _harness, _sid)
-                session.tidy_stage = _stage or ""
-        except Exception:
-            session.tidy_stage = ""
         try:
             session.old_shell = session_shell.release_behind(binding) is True
-            # A merged background row describes the viewer's window. For all
-            # other rows the row's own native birth must match the binding.
-            viewer = getattr(session, "_parked_viewer_process", None)
-            if viewer is not None or getattr(session, "_parked_viewer", None):
-                if not isinstance(viewer, (tuple, list)) or len(viewer) != 2:
-                    continue
-                pid, start = viewer
-            else:
-                pid, start = getattr(session, "pid", None), getattr(session, "proc_start", None)
-            if (session.old_shell and type(pid) is int and pid > 1 and isinstance(start, str) and start
-                    and binding.get("native_pid") == pid and binding.get("native_start") == start):
-                session.shell_upgrade_reason = session_shell.upgrade_wait_reason(binding)
         except Exception:
-            pass
+            session.old_shell = False
+        # A merged background row describes the viewer's window. For all
+        # other rows the row's own native birth must match the binding.
+        viewer = getattr(session, "_parked_viewer_process", None)
+        if viewer is not None or getattr(session, "_parked_viewer", None):
+            if not isinstance(viewer, (tuple, list)) or len(viewer) != 2:
+                continue
+            pid, start = viewer
+        else:
+            pid, start = getattr(session, "pid", None), getattr(session, "proc_start", None)
+        birth_ok = (type(pid) is int and pid > 1 and isinstance(start, str) and bool(start)
+                    and binding.get("native_pid") == pid and binding.get("native_start") == start)
+        if birth_ok:
+            # Tidy stage for this exact, birth-verified window, booked under
+            # its physical pane seat key. Read the stage first; only a
+            # stage-positive window pays for the result-line precedence
+            # check, on the panel's terms: a waiting finished result wins,
+            # and any failure leaves "" (the row exactly as before).
+            try:
+                from .steward import _shell_seat
+                import session_tidy
+
+                _harness = binding.get("harness") or session.harness or ""
+                _sid = binding.get("sid") or session.session_id or ""
+                _seat0 = _shell_seat(_harness, _sid, pid)
+                if _seat0 is not None:
+                    _seat = session_tidy.session_seat(_seat0, _harness, _sid)
+                    _stage, _paths = session_tidy.stage_notice_display(_seat, _harness, _sid)
+                    if _stage:
+                        _notice = session_tidy.waiting_notice_display(
+                            _seat, _harness, _sid, with_level=True)[0]
+                        if not _notice:
+                            session.tidy_stage = _stage
+            except Exception:
+                session.tidy_stage = ""
+        if session.old_shell and birth_ok:
+            try:
+                session.shell_upgrade_reason = session_shell.upgrade_wait_reason(binding)
+            except Exception:
+                pass
 
 
 # Where a row's window is, display only: what a viewer hands to the session it holds.

@@ -200,6 +200,21 @@ class RepoPageTest(unittest.TestCase):
                 self.assertEqual(actual.cells, frame.cells)
                 self.assertTrue(all(len(row) == cols for row in actual.cells))
 
+    def test_tidy_stage_survives_long_summary_at_all_widths(self):
+        stage = "STAGEHEAD reserved step "
+        long_now = "TASKSUMMARY " + "long activity description " * 6
+        session = dict(self.vm.sessions[0], now=long_now, tidy_stage=stage)
+        vm = replace(self.vm, sessions=(session,))
+        for width in (80, 100, 140, 168, 210):
+            with self.subTest(width=width):
+                text = pane(draw(vm, self.state, width, 90, beat=1))
+                self.assertIn("TASKSUM", text)
+                self.assertIn("STAGEHEAD"[:3], text)
+        short = dict(self.vm.sessions[0], now="now-line", tidy_stage="")
+        text = pane(draw(replace(self.vm, sessions=(short,)), self.state, 168, 90, beat=1))
+        self.assertIn("now-line", text)
+        self.assertNotIn("STAGEHEAD", text)
+
 
 if __name__ == "__main__":
     unittest.main()

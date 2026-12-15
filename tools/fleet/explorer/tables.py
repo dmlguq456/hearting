@@ -457,7 +457,7 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
                 # Spec rule 28: the folded row's cell is what the session is on now, in
                 # the NOW cell's own colors (bright while it works or waits); the last
                 # input moves to the unfolded lines.
-                now = _now_display(session)
+                now = _now_display(session, max(0, now_end - now_start))
                 now_text = _clip(str(now or "·"), max(0, now_end - now_start))
                 grid.put(now_start, y, now_text, _now_key(session) if now else "dim",
                          limit=now_end)
@@ -468,7 +468,7 @@ def draw_overview(grid: CellGrid, vm, state, x=34, y=3, *, session_table=False):
             if session_table and c["now"] is None:
                 # The repo page keeps the same table columns; a narrow pane puts
                 # the session's NOW directly below its session.
-                now = _now_display(session)
+                now = _now_display(session, max(0, right - x - IND - 4))
                 grid.put(x + IND + 3, y, _clip(str(now or "·"), max(0, right - x - IND - 4)),
                          _now_key(session) if now else "dim", limit=right)
                 y += 1
@@ -1705,16 +1705,30 @@ def _overview_harness_end(use, c):
     return end if end - c["h"] >= 5 else None
 
 
-def _now_display(session):
+def _now_display(session, width=None):
     """The NOW line with the in-progress tidy stage appended when present.
 
     The activity summary itself is never rewritten; the stage rides the same
-    line after it (or alone when there is no summary)."""
+    line after it (or alone when there is no summary). With a cell width, a
+    long summary is clipped to leave the stage's head a share of the cell
+    (at least 8 cells, up to a third) so a stage stays distinguishable even
+    in a narrow NOW; without a stage the line is returned untouched."""
     now = str(session.get("now") or "")
     stage = str(session.get("tidy_stage") or "")
-    if stage and now:
-        return f"{now} · {stage}"
-    return stage or now
+    if not stage:
+        return now
+    stage_part = f" · {stage}" if now else stage
+    joined = f"{now}{stage_part}"
+    if width is None:
+        return joined
+    width = int(width)
+    if width <= 0:
+        return ""
+    if _seg_width(joined) <= width:
+        return joined
+    keep = min(_seg_width(stage_part), max(8, width // 3), width)
+    head = _clip(now, width - keep) if now else ""
+    return head + _clip(stage_part, keep)
 
 
 def _clip(text, width):
