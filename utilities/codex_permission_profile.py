@@ -187,8 +187,8 @@ def code_stage_profile_config(worktree: str, writable_roots: list[str], sandbox:
     The profile is the stage's current approved write profile. For an approved
     code stage or standalone verification unit, only
     the network table changes: filesystem and `extends` stay as approved. Lab
-    review keeps its own read-only profile, and a stage that already has
-    general network (owner, GPU) is left exactly as it was.
+    review keeps its own read-only profile. A launch with general network
+    uses its existing profile.
     """
     profile = base_profile if base_profile is not None else commit_profile_config(
         worktree, writable_roots, sandbox, network, primary_commit=primary_commit)

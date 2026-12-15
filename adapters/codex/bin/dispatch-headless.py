@@ -60,8 +60,8 @@ from dispatch_contract import (
     PRELAUNCH_PROCESS_BLOCK_REASONS,
     ROUTE_STATE_REFUSAL_REASONS,
     route_state_next_action,
-    codex_owner_network_posture,
     codex_standard_owner_network_enabled,
+    codex_worker_network_posture,
     dispatch_state_root,
     dispatch_state_roots,
     resolve_dispatch_state_root,
@@ -653,10 +653,12 @@ registry_writable_launch = HARNESS_STATE.registry_writable_launch
 
 
 def nested_owner_writable_dirs(args: argparse.Namespace) -> tuple[Path, ...]:
-    """Expose only the runtime scratch roots an owner-network-widened Codex owner
+    """Expose only the runtime scratch roots a network-enabled Codex owner
     may need downstream. A pure query -- see `ensure_owner_writable_dirs` for the
     one place these directories are created before launch."""
 
+    if getattr(args, "worker_type", None) != "owner":
+        return ()
     network_eligible = getattr(
         args, "nested_headless_network_eligible",
         getattr(args, "nested_headless_network", False),
@@ -749,7 +751,7 @@ def assert_register_mkdir_containment(args: argparse.Namespace, *paths: Path) ->
 def validate_nested_owner_registry_projection(args: argparse.Namespace) -> None:
     """Fail before model launch if the canonical registry is absent from the sandbox."""
 
-    if not getattr(args, "nested_headless_network", False):
+    if args.worker_type != "owner" or not getattr(args, "nested_headless_network", False):
         return
     registry_root = dispatch_state_root(args.jobs_path)
     if registry_root not in nested_owner_writable_dirs(args):
@@ -969,9 +971,8 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
     if registry_writable_launch(args):
         # A dispatch-depth-1 conductor must update the canonical attempt registry and
         # materialize child prompt/transcript files under the canonical dispatch
-        # state root. A route-bound worker (depth-1 quick owner or depth-2 stage)
-        # needs the same root for its own `complete`/close (SD-OPEN-64). Network
-        # remains owner-only below.
+        # state root. A route-bound worker needs the same root for its own
+        # completion records (SD-OPEN-64).
         cmd += [
             "--add-dir",
             str(dispatch_state_root(args.jobs_path)),
@@ -1745,9 +1746,9 @@ def append_job(jobs: Path, args: argparse.Namespace) -> bool:
 
 
 def nested_headless_network_enabled(args: argparse.Namespace) -> bool:
-    """This launch's network grant: the shared owner rule under the current Git-state fence."""
+    """Apply the shared network grant under the current Git-state fence."""
     projection = commit_policy.launch_permission_projection(args)
-    return codex_owner_network_posture(
+    return codex_worker_network_posture(
         dispatch_depth=args.dispatch_depth,
         worker_type=args.worker_type,
         sandbox=args.sandbox,
@@ -1757,7 +1758,7 @@ def nested_headless_network_enabled(args: argparse.Namespace) -> bool:
 
 
 def nested_headless_network_eligible(args: argparse.Namespace) -> bool:
-    """Resolve the route's stable network capacity, before Git-state projection."""
+    """Resolve the owner's stable network capacity before Git-state projection."""
     return codex_standard_owner_network_enabled(
         dispatch_depth=args.dispatch_depth,
         worker_type=args.worker_type,
@@ -2180,6 +2181,7 @@ def main(argv: list[str]) -> int:
     args.task_publish_scope = permission_projection["task_publish_scope"]
     args.nested_headless_network_eligible = nested_headless_network_eligible(args)
     args.nested_headless_network = nested_headless_network_enabled(args)
+    nested_owner_runtime = args.worker_type == "owner" and args.nested_headless_network
     try:
         default_roots = adapter_default_roots(
             args,
@@ -2229,9 +2231,9 @@ def main(argv: list[str]) -> int:
         # the child runs: a later pointer change moves neither of them.
         args.nested_codex_home_path = (
             nested_codex_home_path(worktree, args.jobs_path, args.agent_home)
-            if args.nested_headless_network else None
+            if nested_owner_runtime else None
         )
-        if action == "start" and args.nested_headless_network:
+        if action == "start" and nested_owner_runtime:
             args.nested_codex_home = prepare_nested_codex_home(
                 worktree, jobs=args.jobs_path, projection_root=args.agent_home)
     except DispatchContractError as e:
@@ -2290,7 +2292,7 @@ def main(argv: list[str]) -> int:
             supervised=args.resolved_completion_delivery == "app-server-supervised",
         )
         DISPATCH_MAIN.apply_worker_fields(dispatch_env, args)
-        if args.nested_headless_network:
+        if nested_owner_runtime:
             dispatch_env["AGENT_NESTED_HEADLESS_NETWORK"] = "1"
         else:
             dispatch_env.pop("AGENT_NESTED_HEADLESS_NETWORK", None)

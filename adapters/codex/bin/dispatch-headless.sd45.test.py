@@ -317,6 +317,7 @@ class CodexOwnerRegistryProjection(unittest.TestCase):
     def test_missing_registry_writable_root_fails_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = argparse.Namespace(
+                worker_type="owner",
                 nested_headless_network=True,
                 jobs_path=Path(tmp) / "registry" / "jobs.log",
             )

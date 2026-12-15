@@ -238,9 +238,9 @@ class UnitVerificationStartTest(UnitLegBase):
                                                        requested="claude", available=lambda _: True),
                          ("codex", "claude"))
 
-    def test_registered_verification_units_keep_general_network_off(self):
+    def test_verification_units_keep_the_loopback_projection_when_general_network_is_off(self):
         from codex_permission_profile import code_stage_profile_config
-        from dispatch_contract_base import codex_owner_network_posture
+        from dispatch_contract_base import codex_worker_network_posture
 
         for unit in ("qa/test", "qa/code-review", "qa/security-review"):
             with self.subTest(unit=unit):
@@ -251,14 +251,18 @@ class UnitVerificationStartTest(UnitLegBase):
                 def launch(command, **kwargs):
                     sealed = json.loads(path.read_text())
                     node = sealed["nodes"][0]
-                    network = codex_owner_network_posture(
+                    network = codex_worker_network_posture(
                         dispatch_depth=node["dispatch_depth"], worker_type=node["worker_type"],
                         sandbox="workspace-write")
-                    self.assertFalse(network)
+                    self.assertTrue(network)
                     with mock.patch("verification_runtime.sys.platform", "linux"), \
                          mock.patch("codex_permission_profile.local_verification_available", return_value=True):
-                        profile, status = code_stage_profile_config(
+                        _, status = code_stage_profile_config(
                             sealed["cwd"], [str(self.root)], "workspace-write", network,
+                            route=sealed, node_id=node["id"])
+                        self.assertEqual(status, "not-applicable")
+                        profile, status = code_stage_profile_config(
+                            sealed["cwd"], [str(self.root)], "workspace-write", False,
                             route=sealed, node_id=node["id"])
                     if unit == "qa/security-review":
                         self.assertEqual(status, "not-applicable")

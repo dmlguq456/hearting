@@ -706,7 +706,7 @@ class DispatchContractTest(unittest.TestCase):
    dispatch_depth=1, worker_type="owner", intensity="standard",
    sandbox="workspace-write"))
   for changed in (
-   {"dispatch_depth":2}, {"worker_type":"stage"},
+   {"dispatch_depth":2}, {"worker_type":"support"}, {"worker_type":"review"},
    {"sandbox":"danger-full-access"},
   ):
    values={"dispatch_depth":1, "worker_type":"owner", "intensity":"standard",
@@ -719,20 +719,19 @@ class DispatchContractTest(unittest.TestCase):
     dispatch_depth=1, worker_type="owner", intensity=intensity,
     sandbox="workspace-write"), intensity)
 
- def test_codex_owner_network_posture_is_exactly_the_declared_set(self):
-  # PG-51 / RV-PR1474 P2-1: on for a depth-1 owner (any capability, intensity or
-  # entry scope; those are not inputs), off for depth-2 and other workers, a
-  # read-only sandbox and the observation-only Git fence. No other path widens it.
+ def test_codex_worker_network_posture_is_exactly_the_declared_set(self):
   import itertools
   granted=set()
   for depth, worker, sandbox, gpu, fence in itertools.product(
    (0,1,2), ("owner","stage","review","support","frame"),
    ("read-only","workspace-write","danger-full-access"), (False,True), (False,True)):
-   if D.codex_owner_network_posture(dispatch_depth=depth, worker_type=worker,
+   if D.codex_worker_network_posture(dispatch_depth=depth, worker_type=worker,
      sandbox=sandbox, gpu_resource_owner=gpu, observation_only=fence):
     granted.add((depth, worker, sandbox, gpu, fence))
   self.assertEqual(granted, {
    (1,"owner","workspace-write",False,False), (1,"owner","workspace-write",True,False),
+   (1,"support","workspace-write",False,False), (1,"support","workspace-write",True,False),
+   (1,"review","workspace-write",False,False), (1,"review","workspace-write",True,False),
    (1,"owner","danger-full-access",True,False)})
 
  def test_recovery_metadata_round_trips_through_annotate_and_close(self):
