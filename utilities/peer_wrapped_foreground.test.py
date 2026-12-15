@@ -26,6 +26,7 @@ spec = importlib.util.spec_from_file_location("foreground_fixture",
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 peer = fixture.fixture.f.peer
+REAL_LISTDIR = os.listdir
 
 
 class WrappedForegroundTest(unittest.TestCase):
@@ -34,6 +35,10 @@ class WrappedForegroundTest(unittest.TestCase):
 
     def setUp(self):
         fixture.WrappedClaudeSeatTest.setUp(self)
+        # The native census is synthetic; the lineage reader must still see
+        # the private ledger written by the first acceptance.
+        mock.patch.object(os, "listdir", side_effect=lambda path=".":
+                          [str(self.native["pid"])] if path == "/proc" else REAL_LISTDIR(path)).start()
         self.harness, self.gone, self.actions = "claude", False, []
         self.current_sid, self.screen_reason = self.sid, None
         self.before_ready = lambda: None
@@ -137,9 +142,9 @@ class WrappedForegroundTest(unittest.TestCase):
             self.gone = True
         return True
 
-    def retire(self, request=None):
+    def retire(self, request=None, *, target=None):
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            rc = peer.cmd_retire(SimpleNamespace(target=self.pane, _resume_request_id=request))
+            rc = peer.cmd_retire(SimpleNamespace(target=target or self.pane, _resume_request_id=request))
         return rc, output.getvalue()
 
     def test_public_retire_exits_the_native_and_closes_only_its_returned_shell(self):
@@ -317,11 +322,120 @@ class WrappedForegroundTest(unittest.TestCase):
 
         updated, _source = self.accept_card("updated card includes the new instruction")
         next_duty = updated["acceptance"]["retire_id"]
-        self.assertEqual(self.store.get(duty_id)["state"], "cancelled")
-        self.assertEqual(self.store.get(next_duty)["intent"]["retry_of"], duty_id)
+        self.assertEqual(next_duty, duty_id)
+        self.assertEqual(self.store.get(duty_id)["intent"]["handoff_ref"], updated["ref"])
         _rc, output = self.retire(next_duty)
         self.assertIn("retired=true reason=normal-exit", output)
         self.assertEqual(self.actions.count(("close", self.pane)), 1)
+
+    def book_ordinary_retire(self, *, target=None):
+        self.screen_reason = "draft"
+        with mock.patch.object(peer, "_current_session_identity", return_value=("next-session", "codex")), \
+             mock.patch.object(peer, "_caller_pane", return_value="w2:pNext"):
+            _rc, output = self.retire(target=target)
+        self.assertIn("retired=false reason=draft", output)
+        self.screen_reason = None
+        duty, = self.store.list(kinds={"retire"})
+        self.assertNotIn("handoff_ref", duty["intent"])
+        return duty["id"]
+
+    def record_new_source_input(self, source):
+        with tidy.session_state_lock(source):
+            now = tidy.now_epoch()
+            seq = tidy.bump_prompt_seq(source, "claude", self.sid, now)
+            tidy.mark_prompt_source(source, "claude", self.sid, seq, "real")
+            tidy.record_prompt_display(source, "claude", self.sid, seq, "new instruction", now)
+
+    def test_ordinary_retire_then_acceptance_then_new_input_preserves_the_window(self):
+        duty_id = self.book_ordinary_retire(target="private-target-alias")
+        row, source = self.accept_card("first handoff after a normal retire")
+        replayed = tidy_runner.resume_handoff_acceptance(row["ref"], steward=peer)
+        self.assertEqual(row["acceptance"]["retire_id"], duty_id)
+        self.assertEqual(replayed["retire_id"], duty_id)
+        self.record_new_source_input(source)
+        _rc, output = self.retire(duty_id)
+        self.assertEqual(self.actions, [])
+        self.assertIn("retired=false reason=handoff-context-new-input", output)
+        retry, = self.store.list(kinds={"retire"}, states={"pending", "complete"})
+        self.assertEqual(retry["id"], duty_id)
+        env = peer._herdr_env_for_server("default")
+        successor = tidy._pane_seat_of("w2:pNext", endpoint=tidy._endpoint_scope(env))
+        edges = [entry for entry in tidy._read_ledger_lines(successor)
+                 if entry.get("event") == "handover" and entry.get("source") == "retire"]
+        self.assertEqual(len(edges), 1)
+
+    def test_acceptance_after_exit_phase_claim_blocks_the_stale_ordinary_runner(self):
+        duty_id = self.book_ordinary_retire()
+        accepted = []
+
+        def after_claim():
+            duty = self.store.get(duty_id)
+            if (duty.get("observation") or {}).get("phase") != "exit-requested":
+                return
+            self.before_ready = lambda: None
+            row, source = self.accept_card("handoff racing a claimed exit")
+            accepted.append(row["acceptance"]["retire_id"])
+            self.record_new_source_input(source)
+
+        self.before_ready = after_claim
+        _rc, output = self.retire(duty_id)
+        self.assertEqual(accepted, [duty_id])
+        self.assertEqual(self.actions, [])
+        self.assertIn("retired=false reason=handoff-context-new-input", output)
+        self.assertEqual(self.store.get(duty_id)["observation"]["phase"], "waiting")
+
+    def test_card_change_after_the_last_readiness_check_holds_host_and_bare_exit(self):
+        for wrapped in (True, False):
+            with self.subTest(wrapped=wrapped):
+                self.select("claude")
+                row, source = self.accept_card("card tested at the input boundary")
+                seen = []
+                original = peer._handoff_retire_deferral
+
+                def replace_after_check(duty):
+                    reason = original(duty)
+                    seen.append(reason)
+                    if len(seen) == 2:
+                        tidy.write_session_card(source, "claude", self.sid, "new source card")
+                    return reason
+
+                original_seat = peer._retire_seat
+                with mock.patch.object(peer, "_handoff_retire_deferral", side_effect=replace_after_check), \
+                     mock.patch.object(peer, "_retire_seat", side_effect=lambda identity:
+                                       original_seat(identity) if wrapped else None), \
+                     mock.patch.object(peer, "_retire_first_key_via_host", return_value=("fallback", None)) as host:
+                    _rc, output = self.retire(row["acceptance"]["retire_id"])
+                self.assertEqual(seen[:2], ["", ""])
+                host.assert_not_called()
+                self.assertEqual(self.actions, [])
+                self.assertIn("retired=false reason=handoff-context-new-card", output)
+
+    def test_both_exit_transports_hold_the_existing_card_writer_lock(self):
+        for wrapped in (True, False):
+            with self.subTest(wrapped=wrapped):
+                self.select("claude")
+                row, source = self.accept_card("card held through the exit write")
+                calls = []
+
+                def guarded_send(operation, value):
+                    with self.assertRaises(BlockingIOError), tidy.session_state_lock(source, wait=0):
+                        self.fail("the competing card writer acquired the source lock during a key send")
+                    calls.append(operation)
+                    return self.send(self.pane, operation, value)
+
+                def host(_seat, _duty_id, operation, value, _epoch):
+                    guarded_send(operation, value)
+                    return "sent", None
+
+                original_seat = peer._retire_seat
+                with mock.patch.object(peer, "_retire_seat", side_effect=lambda identity:
+                                       original_seat(identity) if wrapped else None), \
+                     mock.patch.object(peer, "_retire_first_key_via_host", side_effect=host) as host_send, \
+                     mock.patch.object(peer, "_pane_send", side_effect=lambda _pane, op, value: guarded_send(op, value)):
+                    _rc, output = self.retire(row["acceptance"]["retire_id"])
+                self.assertEqual(host_send.call_count, int(wrapped))
+                self.assertEqual(calls, ["send-text", "send-keys"])
+                self.assertIn("retired=true reason=normal-exit", output)
 
     def unbound_request(self):
         self.select("claude")

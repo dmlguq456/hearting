@@ -3258,7 +3258,7 @@ class AcceptedHandoffRunnerSelectionTest(_TmpRootMixin, unittest.TestCase):
         root = self.tmp_root
         predecessor = {"server": "default", "pane": "old-pane", "harness": "codex",
                        "session_id": "old-session"}
-        retire = {"intent": {"kind": "retire", "identity": predecessor, "target": "old-target"},
+        retire = {"intent": {"kind": "retire", "identity": predecessor, "target": "old-display-name"},
                   "state": "pending"}
         accepted = {"id": "accepted-message", "state": "complete",
                     "intent": {"kind": "message", "ref": "accepted-ref", "handoff_acceptance": True}}

@@ -1304,6 +1304,7 @@ def _retire_first_key_via_host(seat, duty_id, operation, value, epoch):
     word = answer.get("refused") or reason
     stop = {"epoch": "target-changed", "attachment": "foreground-changed",
             "relay": "foreground-unverified", "ended": "target-changed",
+            "retire-deadline": "target-changed",
             "succeeding": "target-changed",
             "not-running": "foreground-unverified",
             "attachment-changed": "foreground-changed", "state": "target-changed",
@@ -2941,6 +2942,17 @@ def _settle_closed_unbound_retire(store, duty, requester):
     return True
 
 
+def _retire_source_lock(identity, *, wait=None):
+    """The logical lock already held by this session's card and prompt writers."""
+    import session_tidy as st
+    key = st._native_session_key(identity["harness"], identity["session_id"])
+    return st.seat_lock(key, wait=wait) if key else contextlib.nullcontext()
+
+
+def _same_retire_source(left, right):
+    return all(left.get(k) == right.get(k) for k in ("server", "pane", "harness", "session_id"))
+
+
 def _handoff_retire_deferral(duty):
     """Recheck the accepted source card at the existing first-exit boundary."""
     intent = duty["intent"]
@@ -2950,40 +2962,46 @@ def _handoff_retire_deferral(duty):
     import session_tidy_runner as runner
     try:
         row = peer_message._read_pending(ref)
-        context, predecessor, _successor, requester, target = runner._handoff_context(row, peer=peer_message)
+        context, predecessor, _successor, requester, _target = runner._handoff_context(row, peer=peer_message)
         if ((row.get("acceptance") or {}).get("read_and_accepted") is not True
-                or predecessor != intent["identity"] or requester != intent["requester"]
-                or target != intent["target"]):
+                or not _same_retire_source(predecessor, intent["identity"])
+                or predecessor.get("foreground") != intent["identity"].get("foreground")
+                or not _retire_requester_matches(duty, requester)):
             return "handoff-context-unreadable"
-        return runner._handoff_context_deferral(row, context)
+        return (runner._handoff_context_deferral(row, context)
+                or ("" if row["acceptance"].get("retire_id") == duty["id"] else "handoff-acceptance-unsettled"))
     except (OSError, ValueError, TypeError, KeyError):
         return "handoff-context-unreadable"
 
 
-def reserve_handoff_retire(target, exact, requester, *, handoff_ref=None):
-    """Reserve in the existing store; never execute exit from acceptance."""
-    store = peer_obligations.ObligationStore()
-    matches = [d for d in store.list(states=peer_obligations._PENDING_STATES | {"complete"},
-                                    kinds={"retire"})
-        if all((d["intent"].get("identity") or {}).get(k) == exact.get(k)
-                for k in ("server", "pane", "harness", "session_id"))]
+def _matching_handoff_retire(store, exact, requester):
+    matches = [d for d in store.list(states=peer_obligations._PENDING_STATES | {"complete"}, kinds={"retire"})
+               if _same_retire_source(d["intent"].get("identity") or {}, exact)]
     if matches and (len(matches) != 1 or not _retire_requester_matches(matches[0], requester)):
         raise ValueError("handoff-retire-requester-conflict")
-    duty = matches[0] if matches else None
-    previous_ref = duty["intent"].get("handoff_ref") if duty else None
-    if (handoff_ref and previous_ref and handoff_ref != previous_ref
-            and duty.get("state") in peer_obligations._PENDING_STATES
-            and (duty.get("observation") or {}).get("phase", "waiting") == "waiting"
-            and _handoff_retire_deferral(duty) in {"handoff-context-new-input", "handoff-context-new-card"}):
-        # A fresh card accepted by the same successor can replace a stale
-        # waiting exit. The existing cancelled-duty lineage owns the new claim.
-        settled = store.update(duty["id"], state="cancelled", cleanup="complete", expected_phases={"waiting"},
-                               observation={"phase": "cancelled", "reason": "handoff-card-superseded"})
-        duty = None if settled.get("state") == "cancelled" else settled
-    if duty is None:
-        if not _handoff_lifetime_valid(exact.get("foreground")):
-            raise ValueError("handoff-predecessor-lifetime-unverified")
-        store, duty = _retire_request(target, exact, requester=requester, handoff_ref=handoff_ref)
+    return matches[0] if matches else None
+
+
+def _bind_existing_handoff_retire(store, exact, requester, ref, *, replace=False):
+    """Use the existing request, even if an observer has claimed its exit phase."""
+    duty = _matching_handoff_retire(store, exact, requester)
+    if not duty or not ref or duty.get("state") == "complete":
+        return duty
+    previous_ref = duty["intent"].get("handoff_ref")
+    if previous_ref and (previous_ref == ref or not replace or not _handoff_retire_deferral(duty)):
+        return duty
+    return store.bind_retire_handoff(duty["id"], ref)
+
+
+def reserve_handoff_retire(target, exact, requester, *, handoff_ref=None):
+    """Reserve or bind the existing duty before it can submit another key."""
+    store = peer_obligations.ObligationStore()
+    with _retire_source_lock(exact):
+        duty = _bind_existing_handoff_retire(store, exact, requester, handoff_ref, replace=True)
+        if duty is None:
+            if not _handoff_lifetime_valid(exact.get("foreground")):
+                raise ValueError("handoff-predecessor-lifetime-unverified")
+            store, duty = _retire_request(target, exact, requester=requester, handoff_ref=handoff_ref)
     peer_obligations.ensure_normal_runner()
     return duty["id"]
 
@@ -3004,6 +3022,17 @@ def _retire_request(target, exact, *, requester=None, handoff_ref=None):
             own_sid, own_harness = _current_session_identity()
             requester = {"session_id": own_sid, "harness": own_harness,
                          "pane": _caller_pane(), "server": _HERDR_SESSION or "default"}
+            # The same accepted handoff may have been booked using a pane
+            # address while this ordinary retry used its display name.
+            handoffs = [row for row in store.list(states=peer_obligations._PENDING_STATES, kinds={"retire"})
+                        if row["intent"].get("handoff_ref")
+                        and _same_retire_source(row["intent"]["identity"], exact)
+                        and row["intent"]["identity"].get("foreground") == exact.get("foreground")
+                        and _retire_requester_matches(row, requester)]
+            if handoffs:
+                if len(handoffs) != 1:
+                    raise ValueError("handoff-retire-requester-conflict")
+                return store, handoffs[0]
         intent = {"target": target, "requester": requester}
         if handoff_ref:
             intent["handoff_ref"] = handoff_ref
@@ -3181,7 +3210,7 @@ def _resume_retire_obligation(duty, store, *, read_context=None,
                 # A late dialog needs its answer, never another /exit.
                 _retire_claude_background_confirm(
                     ident["pane"], ident["pane"], "claude", ident, foreground, finish,
-                    requester.get("session_id"), requester.get("harness"), duty=duty)
+                    requester.get("session_id"), requester.get("harness"), duty=duty, store=store)
             else:
                 store.update(duty["id"], state="pending",
                              expected_phases={"exit-requested"},
@@ -3399,7 +3428,8 @@ def cmd_retire(args):
             return finish("retire-obligation-missing", pending=True)
         foreground = _retire_foreground(pane, harness, strict=False)
         exact = _retire_request_identity(ident, foreground)
-        store, duty = _retire_request(target, exact)
+        with _retire_source_lock(exact):
+            store, duty = _retire_request(target, exact)
         duty_id = duty["id"]
     else:
         duty_id = duty["id"]
@@ -3472,50 +3502,21 @@ def cmd_retire(args):
         if readiness.state != "ready":
             _retire_send_stopped(store, duty_id, readiness.reason, sent)
             return finish(readiness.reason, pending=True, blockers=readiness.blockers)
-        for index, (operation, value) in enumerate(_RETIRE_ACTIONS[harness]):
-            stop = (_retire_input_arrived(pane, harness, ident, identity, booked_foreground,
-                                          seen.get("epoch"))
-                    if index == 0 else
-                    "foreground-changed" if _retire_foreground(pane, harness) != identity else "")
-            if stop:
-                return finish(_retire_send_stopped(store, duty_id, stop, sent), pending=True)
-            if index == 0:
-                # One last bound-work look immediately before the first exit
-                # key: work bound between the last readiness and this send
-                # must still hold the retire (the gap the pre-loop recheck
-                # narrowed but did not close).
-                readiness = retire_readiness()
-                if readiness.state != "ready":
-                    return finish(_retire_send_stopped(store, duty_id, readiness.reason, sent),
-                                  pending=True, blockers=readiness.blockers)
-                if wait := _handoff_retire_deferral(duty):
-                    return finish(_retire_send_stopped(store, duty_id, wait, sent), pending=True)
-            if index == 0 and seat is not None:
-                # The first key goes through the host's atomic check-and-send
-                # when the seat has a host: its empty/idle check and the send
-                # share one write boundary, so input landing after the last
-                # readiness look above still holds the retire. An older host
-                # without the op falls back to the pane send below.
-                via, stop = _retire_first_key_via_host(
-                    seat, duty_id, operation, value, seen.get("epoch"))
-                if via == "sent":
-                    sent = 1
-                    continue
-                if via == "stop":
-                    if stop == "exit-send-unknown":
-                        _retire_send_stopped(store, duty_id, stop, sent, unknown=True)
-                        return finish(stop, pending=True)
-                    return finish(_retire_send_stopped(store, duty_id, stop, sent), pending=True)
-            if not _pane_send(pane, operation, value):
-                # tmux refused the first keystroke itself: nothing reached the pane,
-                # so the exit was not requested after all. Anything later stays unknown.
-                refusal = _tmux_input_refusal(pane) if index == 0 else None
-                if refusal:
-                    return finish(_retire_send_stopped(store, duty_id, refusal + "-wait", sent),
-                                  pending=True)
-                _retire_send_stopped(store, duty_id, "exit-send-unknown", sent, unknown=True)
-                return finish("exit-send-unknown", pending=True)
-            sent = index + 1
+        stop = _retire_input_arrived(pane, harness, ident, identity, booked_foreground, seen.get("epoch"))
+        if stop:
+            return finish(_retire_send_stopped(store, duty_id, stop, sent), pending=True)
+        # A job bound after the pre-loop observation must still hold the retire.
+        readiness = retire_readiness()
+        if readiness.state != "ready":
+            return finish(_retire_send_stopped(store, duty_id, readiness.reason, sent),
+                          pending=True, blockers=readiness.blockers)
+        if wait := _handoff_retire_deferral(duty):
+            return finish(_retire_send_stopped(store, duty_id, wait, sent), pending=True)
+        sent, stop, unknown = _send_retire_keys(store, duty, pane, harness, identity, seat, seen.get("epoch"))
+        if stop == "retire-duty-changed":
+            return finish(stop, pending=True)
+        if stop:
+            return finish(_retire_send_stopped(store, duty_id, stop, sent, unknown=unknown), pending=True)
     except (OSError, subprocess.SubprocessError):
         _retire_send_stopped(store, duty_id, "exit-send-unknown", sent, unknown=True)
         return finish("exit-send-unknown", pending=True)
@@ -3627,13 +3628,52 @@ def cmd_retire(args):
                 # Its screen is read on the booked pane, as the runner reads it.
                 return _retire_claude_background_confirm(
                     pane, pane, harness, ident, identity, finish,
-                    own_sid, own_harness, duty=duty)
+                    own_sid, own_harness, duty=duty, store=store)
         return finish("retire-already-pending", pending=True)
     return finish("agent-still-running", pending=True)
 
 
+def _send_retire_keys(store, duty, pane, harness, identity, seat, epoch):
+    """Commit the exit under the source card writer's existing lock."""
+    duty_id = duty["id"]
+    sent = 0
+    try:
+        with _retire_source_lock(duty["intent"]["identity"], wait=0):
+            # The phase claim predates this boundary. An acceptance can bind
+            # that same request while the runner is still checking the pane.
+            current = store.get(duty_id)
+            if (not current or current.get("state") not in peer_obligations._PENDING_STATES
+                    or (current.get("observation") or {}).get("phase") != "exit-requested"):
+                return sent, "retire-duty-changed", False
+            if wait := _handoff_retire_deferral(current):
+                return sent, wait, False
+            for index, (operation, value) in enumerate(_RETIRE_ACTIONS[harness]):
+                if index and _retire_foreground(pane, harness) != identity:
+                    return sent, "foreground-changed", False
+                if index == 0 and seat is not None:
+                    # The host still checks the live input epoch. Legacy hosts
+                    # that refuse the operation use the same locked pane path.
+                    via, stop = _retire_first_key_via_host(seat, duty_id, operation, value, epoch)
+                    if via == "sent":
+                        sent = 1
+                        continue
+                    if via == "stop":
+                        return sent, stop, stop == "exit-send-unknown"
+                if not _pane_send(pane, operation, value):
+                    refusal = _tmux_input_refusal(pane) if index == 0 else None
+                    if refusal:
+                        return sent, refusal + "-wait", False
+                    return sent, "exit-send-unknown", True
+                sent = index + 1
+    except BlockingIOError:
+        return sent, "handoff-context-busy", False
+    except (OSError, subprocess.SubprocessError):
+        return sent, "exit-send-unknown", True
+    return sent, "", False
+
+
 def _retire_claude_background_confirm(target, pane, harness, ident, identity, finish,
-                                      own_sid, own_harness, *, duty=None):
+                                      own_sid, own_harness, *, duty=None, store=None):
     """Finish one normal retire path through Claude's background-work confirm.
 
     The default picks 1 (exit and stop tasks): retire closes a handed-over
@@ -3667,11 +3707,21 @@ def _retire_claude_background_confirm(target, pane, harness, ident, identity, fi
     if current_tasks is None:
         return finish(screen_block or "agent-still-running", pending=True)
     try:
-        _dialog_send(pane, "send-text", "1")
-        current_tasks, screen_block = observed_dialog()
-        if current_tasks is None:
-            return finish(screen_block or "agent-still-running", pending=True)
-        _dialog_send(pane, "send-keys", "enter")
+        lock = _retire_source_lock(duty["intent"]["identity"], wait=0) if duty else contextlib.nullcontext()
+        with lock:
+            if duty:
+                current = store.get(duty["id"]) if store is not None else duty
+                if not current or current.get("state") not in peer_obligations._PENDING_STATES:
+                    return finish("retire-duty-changed", pending=True)
+                if wait := _handoff_retire_deferral(current):
+                    return finish(wait, pending=True)
+            _dialog_send(pane, "send-text", "1")
+            current_tasks, screen_block = observed_dialog()
+            if current_tasks is None:
+                return finish(screen_block or "agent-still-running", pending=True)
+            _dialog_send(pane, "send-keys", "enter")
+    except BlockingIOError:
+        return finish("handoff-context-busy", pending=True)
     except (OSError, subprocess.SubprocessError):
         return finish("exit-send-failed", pending=True)
     deadline = time.monotonic() + _RETIRE_SECONDS
@@ -7539,7 +7589,6 @@ def _runner_duties(store, duties=None):
                         retired_identity.get("harness"), retired_identity.get("session_id"))
                        != (predecessor.get("server"), predecessor.get("pane"),
                            predecessor.get("harness"), predecessor.get("session_id"))
-                    or (retire.get("intent") or {}).get("target") != target
                     or context.get("target") != target):
                 continue
         except (OSError, ValueError, KeyError, TypeError):
@@ -7650,7 +7699,9 @@ def _reconcile_obligations(store, duties=None, *, read_context=None, retry_state
                     store.update(duty["id"], observer_error=cause)
                 except Exception:
                     pass
-    for duty in duties:
+    # Recover an accepted card onto a legacy retire before that duty can send
+    # keys. This uses the handoff replays already selected for this pass.
+    for duty in sorted(duties, key=lambda row: not (row.get("intent") or {}).get("handoff_acceptance")):
         duty_id = duty.get("id", "")
         kind = (duty.get("intent") or {}).get("kind")
         if kind in notice_kinds:

@@ -434,9 +434,13 @@ function selected(file){return new Promise((resolve,reject)=>{
    const assert=require('node:assert/strict');
    const pin=JSON.parse(fs.readFileSync(file,'utf8'));
    const status=async()=>(await rpc(pin.socket,{...pin,op:'status'}));
-   const sendKeys=async(epoch,ref)=>(await rpc(pin.socket,{...pin,op:'retire-keys',ref,epoch,keys:[{op:'send-keys',value:'ctrl+d'}]}));
+   const sendKeys=async(epoch,ref,deadline_ms)=>(await rpc(pin.socket,{...pin,op:'retire-keys',ref,epoch,deadline_ms,keys:[{op:'send-keys',value:'ctrl+d'}]}));
    const first=await status();
    assert.equal(first.empty,true);
+   const expired=await sendKeys(first.epoch,'retire-test-expired',Number(process.hrtime.bigint()/1000000n)-1);
+   assert.equal(expired.refused,'retire-deadline');
+   assert.equal(expired.not_started,true);
+   assert.equal((await status()).epoch,first.epoch);
    assert.equal((await sendKeys(first.epoch,'retire-test-1')).ok,true);
    assert.equal((await sendKeys(first.epoch,'retire-test-1')).duplicate,true);
    child.write('\r');

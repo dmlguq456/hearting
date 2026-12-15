@@ -1421,6 +1421,9 @@ def _handoff_context_deferral(row, context):
         return ""
     try:
         seat = st.seat_from_dict(context["source_seat"])
+        predecessor = context["predecessor"]
+        if st.session_identity(seat) != (predecessor["harness"], predecessor["session_id"]):
+            raise ValueError("source-card-identity-mismatch")
         if st._native_address_status(seat) == "conflict":
             raise ValueError("source-card-conflict")
         try:
@@ -1551,10 +1554,15 @@ def resume_handoff_acceptance(ref, *, steward=None):
     peer = steward.peer_message
     with peer.pending_lock(ref):
         row = peer._read_pending(ref)
-        context, _predecessor, successor, _requester, _target = _handoff_context(row, peer=peer)
+        context, predecessor, successor, requester, _target = _handoff_context(row, peer=peer)
         acceptance = row.get("acceptance") or {}
         if acceptance.get("read_and_accepted") is not True:
             raise ValueError("handoff-acceptance-not-recorded")
+        if predecessor.get("pane") and successor.get("pane"):
+            # Older accepted records can point at an ordinary duty, too.
+            with steward._retire_source_lock(predecessor):
+                steward._bind_existing_handoff_retire(steward.peer_obligations.ObligationStore(),
+                                                      predecessor, requester, ref)
         return _settle_accepted_handoff(ref, row, context, successor, steward=steward)
 
 
@@ -1589,8 +1597,15 @@ def accept_handoff(ref, caller, *, steward=None):
                                                 handoff_acceptance=True) is None:
             raise ValueError("handoff-acceptance-continuation-unavailable")
         acceptance = dict(row.get("acceptance") or {}, read_and_accepted=True)
-        row["acceptance"] = acceptance
-        peer._save_pending(row)
+        predecessor = context["predecessor"]
+        with steward._retire_source_lock(predecessor):
+            # Publish the card guard before acceptance can become visible to a
+            # normal retire already waiting or between a phase claim and input.
+            if predecessor.get("pane") and successor.get("pane"):
+                steward._bind_existing_handoff_retire(steward.peer_obligations.ObligationStore(),
+                                                      predecessor, context["requester"], ref)
+            row["acceptance"] = acceptance
+            peer._save_pending(row)
         acceptance = _settle_accepted_handoff(ref, row, context, successor, steward=steward)
     # Courier/retire runner owns delivery and safe idle execution, separately.
     if acceptance.get("settled") and acceptance.get("retire_id"):

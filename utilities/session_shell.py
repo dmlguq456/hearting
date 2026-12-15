@@ -18,6 +18,7 @@ import socket
 import stat
 import struct
 import sys
+import time
 from typing import Mapping
 
 # The process reader beside this file, also when it is run or loaded by its path alone
@@ -707,6 +708,10 @@ def control(binding: dict, operation: str, **fields) -> dict:
     if "broker_pid" in binding:
         identity.update(broker_pid=binding["broker_pid"], broker_start=binding["broker_start"])
     request = {**fields, "op": operation, **identity}
+    if operation == "retire-keys":
+        # The caller can hold the source card lock while waiting for this RPC.
+        # A host delayed beyond the transport budget must leave the keys alone.
+        request["deadline_ms"] = time.monotonic_ns() // 1_000_000 + 2000
     raw = (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
     if len(raw) > MAX_CONTROL_BYTES:
         return {"ok": False, "reason": "control-too-large", "not_started": True}

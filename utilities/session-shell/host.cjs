@@ -2996,6 +2996,8 @@ async function request(req) {
     if(retireKeys.has(req.ref))return {ok:true,duplicate:true,sent:0};
     await refreshReadiness();
     if(retireKeys.has(req.ref))return {ok:true,duplicate:true,sent:0};
+    if(Number.isSafeInteger(req.deadline_ms)&&process.hrtime.bigint()/1000000n>=BigInt(req.deadline_ms))
+      return refused(req,'retire-deadline');
     const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery;
     if(!safe())return refused(req);
     const keys=Array.isArray(req.keys)?req.keys:[];
