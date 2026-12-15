@@ -3169,25 +3169,41 @@ def _request_withdrawn(row):
         return False
 
 
-def _formal_request_unreadable(row):
-    """True only for a sealed formal request/followup row whose request
-    record cannot be read back right now (missing, corrupt, or invalid).
+def _formal_request_hold(row):
+    """True when a sealed formal request/followup row must not open a new
+    send right now, judged on ONE load of its record: the record cannot be
+    read back (missing, corrupt, or invalid), the loaded record confirms
+    this revision withdrew it, or this exact row is not the revision's
+    confirmed original (request: transfer_ref; followup: followups
+    membership; before confirm: only a same role/revision/ref sending
+    entry). Holding never cancels: the duty keeps the original and a
+    restored or confirmed record resumes the ordinary flow.
 
-    The caller holds such a row for a later pass; nothing is cancelled and
-    the delivery duty keeps the original, so a restored record resumes the
-    ordinary flow. Rows without a request seal (ordinary texts and
-    refs-only lineage rows) are never unreadable by this check, and neither
-    are rows past pending (in-flight receipt recovery is untouched). A
-    readable record is never unreadable here, whatever its state: a
-    confirmed cancellation keeps flowing through _request_withdrawn."""
+    Roles other than request/followup (reports, cancel notices), rows
+    without a request seal (ordinary texts, refs-only lineage rows), and
+    rows past pending (in-flight receipt recovery) are untouched."""
     if not isinstance(row, dict) or row.get("state") != "pending":
         return False
     seal = row.get("request")
-    if not isinstance(seal, dict) or not isinstance(seal.get("id"), str) or not seal.get("id"):
+    if not isinstance(seal, dict) or seal.get("role") not in ("request", "followup"):
         return False
     try:
         import peer_request
-        return peer_request.load(seal["id"]) is None
+        record = peer_request.load(seal.get("id"))
+        if record is None:
+            return True
+        parsed = {"id": seal.get("id"), "revision": seal.get("revision"), "role": seal.get("role")}
+        if peer_request.withdrawn_record(record, row, parsed):
+            return True
+        revision = peer_request.revision_of(record, seal.get("revision"))
+        if revision is not None:
+            if seal["role"] == "request":
+                return revision.get("transfer_ref") != row.get("ref")
+            return row.get("ref") not in (revision.get("followups") or ())
+        return not any(
+            isinstance(e, dict) and e.get("role") == seal["role"]
+            and e.get("revision") == seal.get("revision") and e.get("ref") == row.get("ref")
+            for e in record.get("sending") or ())
     except Exception:
         return True
 
@@ -3239,11 +3255,11 @@ def pending_messages(recipient, *, deadline=None):
                         continue
                     if terminal:
                         continue
-                    # A sealed formal request whose record cannot be read
-                    # back now is held out of the list (it consumes no
-                    # delivery-window slot); a readable record, cancelled
-                    # or not, stays listed and reserve decides.
-                    if _formal_request_unreadable(row):
+                    # A sealed formal request held by _formal_request_hold
+                    # (unreadable record, confirmed withdrawal, or this row
+                    # not confirmed as the revision's original) stays out
+                    # of the list and consumes no delivery-window slot.
+                    if _formal_request_hold(row):
                         continue
                 rows.append(row)
     return rows
@@ -3789,7 +3805,7 @@ def _reserve_pending_herdr(ref, recipient, *, receipt,
                     return None
             except (OSError, ValueError):
                 return None
-            if _formal_request_unreadable(row):
+            if _formal_request_hold(row):
                 return None
         claim = {"token": secrets.token_hex(16), "pid": claimant.get("pid"),
                  "start": claimant.get("start"), "receipt": receipt,
@@ -3844,8 +3860,9 @@ def begin_pending_write(row, *, recipient=None, receipt=None, claimant=None):
             except (OSError, ValueError):
                 opencode_terminal = True
             # Same hold for a sealed formal request whose record went
-            # unreadable after the reservation: refuse under this lock.
-            if _formal_request_unreadable(current):
+            # unreadable (or stopped confirming this row) after the
+            # reservation: refuse under this lock.
+            if _formal_request_hold(current):
                 opencode_terminal = True
         if (not current or (current.get("state") != "pending" and not recover_hook_context)
                 or current.get("rpc_claim") != claim

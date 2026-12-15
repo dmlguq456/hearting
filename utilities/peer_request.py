@@ -1170,19 +1170,30 @@ def withdrawn(row):
         record = load(parsed["id"])
         if record is None:
             continue
-        if record["state"] == "cancelled":
+        if withdrawn_record(record, row, parsed):
             return True
-        if discussion_revision(record, parsed["revision"]) and _discussion_due(record, time.time()):
+    return False
+
+
+def withdrawn_record(record, row, parsed):
+    """The withdrawn judgment against one already-loaded record.
+
+    ``parsed`` is the row's peer-request ref (or the parsed seal): the
+    revision it names is judged against this record only, so a caller that
+    already holds the record never re-reads it at a second moment."""
+    if record["state"] == "cancelled":
+        return True
+    if discussion_revision(record, parsed["revision"]) and _discussion_due(record, time.time()):
+        return True
+    if parsed["role"] == "followup" and parsed["revision"] == 1 and (anchor := discussion_parent(record)):
+        root = load(anchor)
+        if root and "summary" in root.get("discussion_pair", {}):
             return True
-        if parsed["role"] == "followup" and parsed["revision"] == 1 and (anchor := discussion_parent(record)):
-            root = load(anchor)
-            if root and "summary" in root.get("discussion_pair", {}):
-                return True
-        revision = revision_of(record, parsed["revision"])
-        if revision is not None and revision.get("state") in ("superseded", "cancelled"):
-            return True
-        if any(r["n"] > parsed["revision"] for r in record["revisions"]):
-            return True
+    revision = revision_of(record, parsed["revision"])
+    if revision is not None and revision.get("state") in ("superseded", "cancelled"):
+        return True
+    if any(r["n"] > parsed["revision"] for r in record["revisions"]):
+        return True
     return False
 
 
