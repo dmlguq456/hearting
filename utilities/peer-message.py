@@ -6264,6 +6264,29 @@ def cmd_context(args):
     return 0
 
 
+_OPENCODE_LIST_WINDOW = 5
+
+
+def _pending_window(rows):
+    """The OpenCode plugin's per-pass window: at most five rows, FIFO by created.
+
+    Started rows (queued/unverified) need only a history receipt check, so
+    five of them must not fill every slot and hide the oldest pending row
+    forever. When started rows would fill the whole window, the last slot
+    goes to the oldest pending row instead; front started rows keep their
+    receipt checks, and each later started row slides in as one ahead of it
+    settles. Nothing changes state here, and a receipt still requires the
+    plugin's exact history proof.
+    """
+    ordered = sorted(rows, key=_peer_order_key)
+    started = [row for row in ordered if row.get("state") != "pending"]
+    pending = [row for row in ordered if row.get("state") == "pending"]
+    if len(started) >= _OPENCODE_LIST_WINDOW and pending:
+        chosen = started[:_OPENCODE_LIST_WINDOW - 1] + pending[:1]
+        return sorted(chosen, key=_peer_order_key)
+    return ordered[:_OPENCODE_LIST_WINDOW]
+
+
 def cmd_pending(args):
     recipient = {"harness": args.to_harness, "session_id": args.to_session_id}
     if _valid_transfer_endpoint(recipient):
@@ -6320,7 +6343,7 @@ def cmd_pending(args):
     if not claim_ref and not queued_ref and not resuming_ref and not received_ref:
         # The OpenCode idle callback itself owns delivery. Listing is side-effect
         # free so it does not recursively start another continuation decision.
-        print(json.dumps(pending_messages(recipient)[:5], ensure_ascii=False))
+        print(json.dumps(_pending_window(pending_messages(recipient)), ensure_ascii=False))
         return 0
     ref = claim_ref or queued_ref or resuming_ref or received_ref
     with pending_lock(ref):

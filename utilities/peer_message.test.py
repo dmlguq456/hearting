@@ -3115,6 +3115,54 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(row["text"], text)
 
 
+    def test_pending_window_keeps_oldest_pending_visible_behind_five_queued(self):
+        # Five queued rows awaiting a history receipt must not fill the whole
+        # plugin window and hide the sixth (pending) row forever: the window
+        # keeps the four oldest started rows for receipt checks plus the
+        # oldest pending row for the next send, still at most five rows.
+        target = {"harness": "opencode", "session_id": "ses-window"}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012",
+                  "name": "sender"}
+        refs = []
+        for k in range(6):
+            _text, ref = peer_message.prepare_peer_message(
+                "window body %d" % k, sender, target, defer=True)
+            refs.append(ref)
+            time.sleep(0.01)  # distinct created order
+
+        def listing():
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = peer_message.main(["pending", "--to-harness", "opencode",
+                                        "--to-session-id", "ses-window"])
+            self.assertEqual(rc, 0)
+            return json.loads(out.getvalue())
+
+        def queued_cli(*extra):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = peer_message.main(["pending", "--to-harness", "opencode",
+                                        "--to-session-id", "ses-window", *extra])
+            self.assertEqual(rc, 0)
+
+        self.assertEqual([r["ref"] for r in listing()], refs[:5])
+        for n, ref in enumerate(refs[:5]):
+            saved = peer_message.reserve_pending_herdr(
+                ref, target, receipt="opencode-prompt-inflight")
+            self.assertTrue(saved)
+            self.assertTrue(peer_message.begin_pending_write(
+                saved, recipient=target, receipt="opencode-prompt-inflight"))
+            queued_cli("--queued", ref, "--message-id", "msg-window-%d" % n)
+            self.assertEqual(peer_message._read_pending(ref)["state"], "queued")
+        window = listing()
+        self.assertEqual([r["ref"] for r in window], refs[:4] + [refs[5]])
+        self.assertEqual([r["state"] for r in window], ["queued"] * 4 + ["pending"])
+        # Listing changes nothing: the fifth queued row and the pending row
+        # keep their states until a real transition settles them.
+        self.assertEqual(peer_message._read_pending(refs[4])["state"], "queued")
+        self.assertEqual(peer_message._read_pending(refs[5])["state"], "pending")
+        queued_cli("--received", refs[0], "--message-id", "msg-window-0")
+        self.assertEqual([r["ref"] for r in listing()], refs[1:5] + [refs[5]])
+
+
 class CodexPeerReceiptTest(_TmpRootMixin, unittest.TestCase):
     sender = PendingPeerTest.sender
     recipient = PendingPeerTest.recipient
