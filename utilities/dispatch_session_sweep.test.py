@@ -2782,12 +2782,25 @@ for (let i = 0; i < 100 && !prompts.length; i++) await new Promise(r => setTimeo
         plugin = ROOT / "adapters/opencode/plugins/hearting-guards.js"
         js = r'''
 import assert from "node:assert/strict";
+import { AsyncResource } from "node:async_hooks";
 import { pathToFileURL } from "node:url";
 const plugin = (await import(pathToFileURL(PLUGIN))).default;
 const prompts = [], logs = [], contextRows = [];
-let releaseIdle, releaseSecond, secondProcessed = false;
-const idleGate = new Promise((resolve) => { releaseIdle = resolve });
-const secondGate = new Promise((resolve) => { releaseSecond = resolve });
+// Drive the real carrier only after the subscriber consumed each event.
+// The interleaving needs two passes, not a race with a 10 s wall clock.
+let tick, next;
+const interval = globalThis.setInterval;
+globalThis.setInterval = (fn, ms, ...args) => {
+  if (ms !== 5000) return interval(fn, ms, ...args);
+  tick = AsyncResource.bind(fn);
+  return {unref() {}};
+};
+const emit = (type, data) => new Promise(resolve => {
+  assert(next, "event consumer is not listening");
+  const push = next;
+  next = null;
+  push({event: {type, data}, resolve});
+});
 const sessionID = "ses-oc-parent";
 const scenario = SCENARIO;
 const interleaveEvents = INTERLEAVE_EVENTS;
@@ -2836,44 +2849,15 @@ const ctx = {
   tool: { hook: async (name, fn) => hooks.set("tool." + name, fn) },
   shell: { hook: async (name, fn) => hooks.set("shell." + name, fn) },
   event: { subscribe: async function* ({ signal }) {
-    await idleGate;
-    yield { type: "session.execution.succeeded", data: { sessionID } };
-    if (interleaveEvents) {
-      // A new execution arrives while the retained delivery is awaiting native idle.
-      await firstWait;
-      yield { type: "session.execution.started", data: { sessionID } };
-      releaseExecution();
-      for (let i = 0; i < 200 && !carrierLog("skip", "native-admission-withheld"); i++) {
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-      assert.ok(carrierLog("skip", "native-admission-withheld"), JSON.stringify(logs));
-      assert.equal(prompts.length, 0, "execution start must stop the in-flight delivery");
-      const sidecar = `${process.env.XDG_STATE_HOME}/agent-fleet/interactions/opencode/${sessionID}.json`;
-      for (const close of ["form.replied", "form.cancelled"]) {
-        const id = "form-" + close;
-        yield { type: "form.created", data: { form: { sessionID, id,
-          questions: [{ question: "PRIVATE-PROMPT", options: ["PRIVATE-CHOICE"] }] } } };
-        for (let i = 0; i < 200 && !carrierFs.existsSync(sidecar); i++) {
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-        const observation = JSON.parse(carrierFs.readFileSync(sidecar, "utf8"));
-        assert.equal(observation.session_id, sessionID);
-        assert.equal(observation.request_id, id);
-        assert.equal(observation.source, "opencode-form");
-        assert.doesNotMatch(JSON.stringify(observation), /PRIVATE-|questions|options/);
-        assert.equal(prompts.length, 0, "an open form cannot admit the retained delivery");
-        yield { type: close, data: { sessionID, id, answers: ["PRIVATE-ANSWER"] } };
-        for (let i = 0; i < 200 && carrierFs.existsSync(sidecar); i++) {
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-        assert.equal(carrierFs.existsSync(sidecar), false, "the exact form must close its wait");
-      }
-      yield { type: "session.execution.failed", data: { sessionID } };
+    while (!signal.aborted) {
+      const item = await new Promise(resolve => {
+        next = resolve;
+        signal.addEventListener("abort", () => resolve(null), {once: true});
+      });
+      if (!item) break;
+      yield item.event;
+      item.resolve();
     }
-    await secondGate;
-    yield { type: "session.execution.succeeded", data: { sessionID } };
-    secondProcessed = true;
-    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
   } },
   permission: { hook: async (name, fn) => hooks.set("permission." + name, fn) },
 };
@@ -2890,42 +2874,66 @@ try {
   // only, so its launch is not told that this carrier will wake it.
   assert.equal(env.AGENT_PARENT_COMPLETION_CARRIER,
     scenario === "child" ? "" : "opencode-turn:" + sessionID);
-  releaseIdle();
+  await emit("session.execution.succeeded", { sessionID });
+  if (scenario !== "child") {
+    const firstPass = tick();
+    if (interleaveEvents) {
+      await firstWait;
+      await emit("session.execution.started", { sessionID });
+      releaseExecution();
+      await firstPass;
+      assert.ok(carrierLog("skip", "native-admission-withheld"), JSON.stringify(logs));
+      assert.equal(prompts.length, 0, "execution start must stop the in-flight delivery");
+      const sidecar = `${process.env.XDG_STATE_HOME}/agent-fleet/interactions/opencode/${sessionID}.json`;
+      for (const close of ["form.replied", "form.cancelled"]) {
+        const id = "form-" + close;
+        await emit("form.created", { form: { sessionID, id,
+          questions: [{ question: "PRIVATE-PROMPT", options: ["PRIVATE-CHOICE"] }] } });
+        for (let i = 0; i < 200 && !carrierFs.existsSync(sidecar); i++) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        const observation = JSON.parse(carrierFs.readFileSync(sidecar, "utf8"));
+        assert.equal(observation.session_id, sessionID);
+        assert.equal(observation.request_id, id);
+        assert.equal(observation.source, "opencode-form");
+        assert.doesNotMatch(JSON.stringify(observation), /PRIVATE-|questions|options/);
+        await tick();
+        assert.equal(prompts.length, 0, "an open form cannot admit the retained delivery");
+        await emit(close, { sessionID, id, answers: ["PRIVATE-ANSWER"] });
+        for (let i = 0; i < 200 && carrierFs.existsSync(sidecar); i++) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        assert.equal(carrierFs.existsSync(sidecar), false, "the exact form must close its wait");
+      }
+      await emit("session.execution.failed", { sessionID });
+      await tick();
+    } else {
+      await firstPass;
+    }
+  }
   if (scenario === "child") {
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (tick) await tick();
     assert.equal(prompts.length, 0, "a child session is never prompted");
-    console.log(JSON.stringify({ prompts, logs }));
   } else if (scenario !== "success") {
     const reason = scenario === "history-error" ? "native-history-unavailable"
       : scenario === "busy-at-second-wait" ? "final-admission-withheld-released"
       : "native-admission-withheld";
-    for (let i = 0; i < 200 && !carrierLog("skip", reason); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
     assert.ok(carrierLog("skip", reason), JSON.stringify(logs));
     assert.equal(prompts.length, 0, "unknown native evidence or another selection cannot admit a prompt");
     if (scenario === "busy-at-second-wait") assert.equal(waits, 2);
-    console.log(JSON.stringify({ prompts, logs }));
   } else {
-  for (let i = 0; i < 200 && !carrierLog("settle", "native-receipt"); i++) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(carrierLog("settle", "native-receipt"),
+              "the V2 carrier did not settle from session.context evidence: " + JSON.stringify(logs));
+    assert.equal(prompts.length, 1, "one record must produce exactly one prompt");
+    assert.equal(prompts[0].sessionID, sessionID);
+    assert.equal(prompts[0].delivery, "steer");
+    assert.equal(typeof prompts[0].text, "string");
+    assert.ok(prompts[0].text.includes("att-0000000000000000000000000000bbbb"));
+    await emit("session.execution.succeeded", { sessionID });
+    await tick();
+    assert.equal(prompts.length, 1, "a settled turn was delivered again on the next idle");
   }
-  assert.ok(carrierLog("settle", "native-receipt"),
-            "the V2 carrier did not settle from session.context evidence: " + JSON.stringify(logs));
-  assert.equal(prompts.length, 1, "one record must produce exactly one prompt");
-  assert.equal(prompts[0].sessionID, sessionID);
-  assert.equal(prompts[0].delivery, "steer");
-  assert.equal(typeof prompts[0].text, "string");
-  assert.ok(prompts[0].text.includes("att-0000000000000000000000000000bbbb"));
-  releaseSecond();
-  for (let i = 0; i < 100 && !secondProcessed; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  assert.equal(secondProcessed, true, "the second idle was not processed");
-  await new Promise((resolve) => setTimeout(resolve, 1000));
-  assert.equal(prompts.length, 1, "a settled turn was delivered again on the next idle");
   console.log(JSON.stringify({ prompts, logs }));
-  }
 } finally { await cleanup(); }
 '''.replace("PLUGIN", json.dumps(str(plugin))).replace("SCENARIO", json.dumps(scenario)).replace(
             "INTERLEAVE_EVENTS", json.dumps(interleave_events))
