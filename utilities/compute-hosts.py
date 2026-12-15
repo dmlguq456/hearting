@@ -4916,16 +4916,38 @@ def cmd_runs(args):
     if not root.is_dir():
         print(f"no runs yet: {root}")
         return 0
-    rows = []
-    for entry in sorted(root.iterdir(), reverse=True):
+    candidates = []
+    for entry in root.iterdir():
         if entry.name.startswith(".") or not entry.is_dir():
             continue
-        state = _run_state(config, entry.name)
-        if args.host and state["meta"].get("host") != args.host:
+        try:
+            meta = json.loads((entry / "meta.json").read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                meta = {}
+        except (OSError, ValueError):
+            meta = {}
+        host = meta.get("host")
+        if args.host and host != args.host:
             continue
+        # The host can contain hyphens or even a date; labels can too.
+        prefix = re.escape(host) if isinstance(host, str) and host else r".+?"
+        match = re.match(r"^" + prefix + r"-(\d{8}-\d{6})(?:-|$)", entry.name)
+        stamp = None
+        if match:
+            try:
+                stamp = datetime.datetime.strptime(match.group(1), "%Y%m%d-%H%M%S").timestamp()
+            except ValueError:
+                pass
+        else:
+            try:
+                stamp = datetime.datetime.fromisoformat(str(meta.get("started_at"))).timestamp()
+            except (ValueError, OverflowError, OSError):
+                pass
+        candidates.append((stamp is None, -stamp if stamp is not None else 0, entry.name))
+    rows = []
+    for _, _, name in sorted(candidates)[:args.limit]:
+        state = _run_state(config, name)
         rows.append(state)
-        if len(rows) >= args.limit:
-            break
     catalogs = {}
     for row in rows:
         row["experiment"] = _catalog_identity(row.get("artifact_root"), row["run_id"],
