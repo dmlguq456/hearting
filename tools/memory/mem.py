@@ -5933,6 +5933,20 @@ tr.selected{background:#dde}
 .detail{border:1px solid #888;padding:.5em;margin-top:.5em;white-space:pre-wrap;word-break:break-word}
 .detail dt{font-weight:bold}
 .detail dd{margin:0 0 .25em 0}
+.cooc-grid{display:flex;gap:16px;align-items:flex-start;margin-top:.5em}
+.cooc-side{flex:0 0 300px}
+.cooc-detail{flex:1 1 auto;min-width:0;border:1px solid #ccc;border-radius:8px;padding:.6em .8em}
+.topic-row{display:block;width:100%;text-align:left;background:#f8fafc;border:1px solid #ccd6e0;border-radius:8px;padding:8px 10px;margin:0 0 8px;cursor:pointer;font:inherit;color:inherit}
+.topic-row.on{border-color:#0369a1;background:#e0f2fe}
+.topic-row .count{float:right;color:#52657a}
+.cbar{height:8px;background:#e2e8f0;border-radius:4px;margin-top:6px;overflow:hidden}
+.cbar>i{display:block;height:100%;background:#0369a1}
+.cbar.amber>i{background:#b45309}
+.ent-row{display:flex;align-items:center;gap:10px;margin:6px 0;font-size:13px}
+.ent-row .ename{flex:0 0 170px;overflow-wrap:anywhere}
+.ent-row .cbar{flex:1 1 auto;margin-top:0}
+.ent-row .times{flex:0 0 96px;text-align:right;color:#52657a}
+.rec-line{font-size:13px;margin:5px 0;cursor:pointer}
 code{background:#eee;padding:.1em .3em}
 .graph-sec{margin-top:1em;border-top:1px solid #ccc;padding-top:.5em}
 .graph-sec svg{display:block;width:100%;height:auto;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px}
@@ -5974,13 +5988,27 @@ code{background:#eee;padding:.1em .3em}
 </select>
 <label><input id="show-superseded" type="checkbox"> include superseded</label>
 <label><input id="show-graveyard" type="checkbox"> include graveyard</label>
+<button id="open-cooc" type="button">주제별로 함께 나온 개체 보기</button>
 </div>
+<div id="list-view">
 <div id="count"></div>
 <table><thead><tr>
 <th>id</th><th>headline</th><th>tier</th><th>scope</th><th>type</th><th>status</th>
 <th>delivery</th><th>cwd_origin</th><th>created</th><th>updated</th><th>strength</th><th>last_accessed</th>
 </tr></thead><tbody id="rows"></tbody></table>
 <div id="detail" class="detail" hidden></div>
+</div>
+<div id="cooc-view" hidden>
+<div class="gcontrols">
+<button id="cooc-back" type="button">\u2190 \uBAA9\uB85D\uC73C\uB85C</button>
+<span id="cooc-scope" class="gnote"></span>
+</div>
+<div id="cooc-coverage" class="gnote"></div>
+<div class="cooc-grid">
+<div class="cooc-side"><h2>상위 주제별 수</h2><div id="cooc-topics"></div></div>
+<div id="cooc-detail" class="cooc-detail"></div>
+</div>
+</div>
 <div id="gtip"></div>
 <script type="application/json" id="data">__ROWS_JSON__</script>
 <script>
@@ -6257,6 +6285,94 @@ function showGraph(row, detail) {
   renderGraph(row.id, svg, note);
 }
 
+const COOC = DATA.cooc || {total: 0, withTopic: 0, withEntity: 0, topics: [], byTopic: {}};
+let coocTopic = null;
+function renderCoocDetail(topic) {
+  coocTopic = topic;
+  document.querySelectorAll(".topic-row").forEach(b => b.classList.toggle("on", b.dataset.topic === topic));
+  const d = $("cooc-detail"); d.replaceChildren();
+  const info = (COOC.byTopic || {})[topic];
+  const h = document.createElement("h2");
+  h.textContent = "주제 " + topic + " — 함께 등장한 개체와 원기록";
+  d.appendChild(h);
+  if (!info) {
+    const p = document.createElement("p");
+    p.textContent = "이 주제의 집계가 없습니다.";
+    d.appendChild(p);
+    return;
+  }
+  const ents = info.entities || [];
+  if (!ents.length) {
+    const p = document.createElement("p");
+    p.textContent = "이 주제의 기록에는 개체가 없습니다.";
+    d.appendChild(p);
+  }
+  const maxEnt = ents.length ? ents[0][1] : 1;
+  for (const [name, n] of ents) {
+    const row = document.createElement("div"); row.className = "ent-row";
+    const nm = document.createElement("span"); nm.className = "ename"; nm.textContent = name;
+    const bar = document.createElement("span"); bar.className = "cbar amber";
+    const fill = document.createElement("i"); fill.style.width = Math.max(4, Math.round(100 * n / maxEnt)) + "%";
+    bar.appendChild(fill);
+    const times = document.createElement("span"); times.className = "times"; times.textContent = n + "회 함께 등장";
+    row.append(nm, bar, times);
+    d.appendChild(row);
+  }
+  const rh = document.createElement("h2");
+  rh.style.marginTop = "16px";
+  rh.textContent = "원기록 " + info.total + "건" +
+    (info.records.length < info.total ? " (앞 " + info.records.length + "건만 표시)" : "");
+  d.appendChild(rh);
+  for (const rid of info.records) {
+    const r = GN.get(rid);
+    if (!r) continue;
+    const line = document.createElement("p");
+    line.className = "rec-line";
+    line.title = rid;
+    const code = document.createElement("code");
+    code.textContent = r.type + " · " + r.tier;
+    const head = (r.headline || "").slice(0, 40) + ((r.headline || "").length > 40 ? "\u2026" : "");
+    line.append(code, " " + head + "  (함께 든 개체: " + ((r.entities || []).join(", ") || "없음") + ")");
+    line.addEventListener("click", () => { closeCooc(); show(r); });
+    d.appendChild(line);
+  }
+  const note = document.createElement("div");
+  note.className = "gnote";
+  note.textContent = "횟수는 같은 기록에 주제와 개체가 함께 든 경우만 셉니다(같은 기록의 중복은 한 번).";
+  d.appendChild(note);
+}
+function renderCooc() {
+  const pct = n => COOC.total ? Math.round(100 * n / COOC.total) : 0;
+  $("cooc-scope").textContent = "집계 범위: 현재 프로젝트와 전역 기록 중 활성·표시 대상 " + COOC.total + "건 (mem topics와 같은 모집단)";
+  $("cooc-coverage").textContent = "주제를 가진 기록 " + COOC.withTopic + "/" + COOC.total + " (" + pct(COOC.withTopic) + "%) · 개체를 가진 기록 " + COOC.withEntity + "/" + COOC.total + " (" + pct(COOC.withEntity) + "%)";
+  const list = $("cooc-topics"); list.replaceChildren();
+  const counts = COOC.topics || [];
+  if (!counts.length) {
+    list.textContent = "주제 정보가 없습니다.";
+    $("cooc-detail").replaceChildren();
+    return;
+  }
+  const maxCount = counts[0].count || 1;
+  for (const tp of counts) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "topic-row"; b.dataset.topic = tp.name;
+    const nm = document.createElement("span"); nm.className = "name"; nm.textContent = tp.name;
+    const ct = document.createElement("span"); ct.className = "count";
+    ct.textContent = tp.count + "건 · " + pct(tp.count) + "%";
+    const bar = document.createElement("span"); bar.className = "cbar";
+    const fill = document.createElement("i"); fill.style.width = Math.max(4, Math.round(100 * tp.count / maxCount)) + "%";
+    bar.appendChild(fill);
+    b.append(nm, ct, bar);
+    b.addEventListener("click", () => renderCoocDetail(tp.name));
+    list.appendChild(b);
+  }
+  renderCoocDetail(coocTopic && COOC.byTopic[coocTopic] ? coocTopic : counts[0].name);
+}
+function openCooc() { $("list-view").hidden = true; $("cooc-view").hidden = false; renderCooc(); }
+function closeCooc() { $("cooc-view").hidden = true; $("list-view").hidden = false; }
+$("open-cooc").addEventListener("click", openCooc);
+$("cooc-back").addEventListener("click", closeCooc);
+
 render();
 </script>
 </body>
@@ -6322,6 +6438,77 @@ def _browse_graph(all_rows):
     return {"edges": edges, "missing": missing}
 
 
+def _browse_cooc(con, db_rows):
+    """Topic/entity co-occurrence aggregates over the `mem topics` population.
+
+    Population mirrors `topics()`: active records in the current project or
+    global scope that pass the settled-preference fence. (Expiry and the
+    injection flag are not filtered here, matching `topics()`; `recall
+    --topic` differs on both.) Topics come from the normalized
+    `record_topics` table when present, else the records' topics JSON.
+    Same-record duplicates count once; bodies never enter the payload.
+    """
+    by_id = {r.get("id"): r for r in db_rows if r.get("id")}
+
+    def parse_list(value):
+        if isinstance(value, list):
+            return [str(x) for x in value]
+        if isinstance(value, str) and value:
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                return []
+            return [str(x) for x in parsed] if isinstance(parsed, list) else []
+        return []
+
+    pkey = project_key(Path.cwd())
+    try:
+        settled = settled_preference_sql(con, "records.id")
+        pop_ids = [r[0] for r in con.execute(
+            f"SELECT id FROM records WHERE status='active' "
+            f"AND (scope='global' OR cwd_origin=?) AND {settled}", (pkey,))]
+    except Exception:
+        pop_ids = [r["id"] for r in db_rows
+                   if r.get("id") and r.get("status") == "active"
+                   and (r.get("scope") == "global" or r.get("cwd_origin") == pkey)]
+    pop = [by_id[i] for i in pop_ids if i in by_id]
+    topics_of = {}
+    try:
+        for rid, topic in con.execute("SELECT record_id, topic FROM record_topics"):
+            topics_of.setdefault(rid, []).append(topic)
+    except Exception:
+        topics_of = {}
+    counts, per_topic_entities, per_topic_records = {}, {}, {}
+    with_topic = with_entity = 0
+    for row in pop:
+        rid = row["id"]
+        topics = sorted(set(topics_of.get(rid) or parse_list(row.get("topics"))))
+        entities = sorted(set(parse_list(row.get("entities"))))
+        if topics:
+            with_topic += 1
+        if entities:
+            with_entity += 1
+        for topic in topics:
+            counts[topic] = counts.get(topic, 0) + 1
+            bag = per_topic_entities.setdefault(topic, {})
+            for ent in entities:
+                bag[ent] = bag.get(ent, 0) + 1
+            per_topic_records.setdefault(topic, []).append(rid)
+    top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:30]
+    by_topic = {}
+    for name, _count in top:
+        recs = sorted(per_topic_records.get(name, []),
+                      key=lambda rid: str(by_id[rid].get("updated") or ""), reverse=True)
+        by_topic[name] = {
+            "entities": [[e, n] for e, n in sorted(
+                per_topic_entities.get(name, {}).items(), key=lambda kv: (-kv[1], kv[0]))],
+            "records": recs[:100],
+            "total": len(recs),
+        }
+    return {"total": len(pop), "withTopic": with_topic, "withEntity": with_entity,
+            "topics": [{"name": n, "count": c} for n, c in top], "byTopic": by_topic}
+
+
 def browse(out=None):
     """Write an offline HTML page to browse every record's metadata (read-only).
 
@@ -6347,6 +6534,10 @@ def browse(out=None):
             rows = [{**{c: (None if c not in fields else row[fields.index(c)]) for c in _BROWSE_META_COLUMNS},
                      "source": "db"}
                     for row in con.execute(f"SELECT {select} FROM records")]
+            try:
+                cooc = _browse_cooc(con, rows)
+            except Exception:
+                cooc = {"total": 0, "withTopic": 0, "withEntity": 0, "topics": [], "byTopic": {}}
         finally:
             con.close()
     except (OSError, sqlite3.Error) as exc:
@@ -6374,7 +6565,7 @@ def browse(out=None):
                                    "_canonical": entry.get("_canonical")})
         except OSError:
             grave_rows = []
-    payload = json.dumps({"rows": [*rows, *grave_rows], "graph": _browse_graph([*rows, *grave_rows])},
+    payload = json.dumps({"rows": [*rows, *grave_rows], "graph": _browse_graph([*rows, *grave_rows]), "cooc": cooc},
                          ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     page = _BROWSE_PAGE.replace("__ROWS_JSON__", payload)
     out.parent.mkdir(parents=True, exist_ok=True)
