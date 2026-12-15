@@ -92,9 +92,34 @@ def _without_git_base(value):
     return json.dumps(cache, sort_keys=True)
 
 
+def _without_stat_times_and_inodes(value, *, state):
+    """The fixture restores files by copying; producer writes also get a new mtime.
+
+    Only normalize the known five-field deliverables._stat_signature values.
+    Compare keys, paths, size, device, missing dependencies and all result data.
+    """
+    cache = json.loads(bytes.fromhex(value))
+
+    def normalize(signature):
+        if (isinstance(signature, list) and len(signature) == 5
+                and all(type(n) is int for n in signature)):
+            signature[0] = signature[2] = signature[3] = None
+
+    if not state:
+        normalize(cache.get("signature"))
+    for field in (("seen", "decision_signatures") if state else ("dependencies",)):
+        for signature in cache.get(field, {}).values():
+            normalize(signature)
+    return json.dumps(cache, sort_keys=True)
+
+
 def comparable(snapshot, root_name):
     def value(key, raw):
         relative = key[len(root_name) + 1:]
+        if relative == ".runtime/deliverables/state.json":
+            return _without_stat_times_and_inodes(raw, state=True)
+        if re.fullmatch(r"\.runtime/deliverables/sources/[0-9a-f]{64}\.json", relative):
+            return _without_stat_times_and_inodes(raw, state=False)
         return _without_git_base(raw) if relative.startswith(WORKER_CACHE) else _without_pass_time(raw)
     kept = {k: value(k, v) for k, v in snapshot.items()
             if not k.startswith(root_name + "/" + HISTORY) and k[len(root_name) + 1:] not in RUN_SPECIFIC
