@@ -874,7 +874,7 @@ def _compose_readiness(cwd, jobs, parent_harness, children, *, gpu_route=None,
 
 SPEC_READ_SHARED_PREFIX = "compose-auto: shared spec present, read "
 # compose and compile record the same tracked-gate defaults when the caller states none.
-DEFAULT_DRIFT_VERDICT = "no-spec-impact: compose default (caller asserted no spec-significant change)"
+DEFAULT_DRIFT_VERDICT = "pending: owner preflight determines spec significance"
 DEFAULT_ARTIFACT_GUARD = "compose-prechecked"
 
 

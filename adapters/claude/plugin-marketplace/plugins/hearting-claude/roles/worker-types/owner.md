@@ -14,6 +14,8 @@ present output does not settle the stage. When the approved node scope is finish
 successor `start`, which records the stage completion; no separate close or proof step
 is needed.
 
+If the assignment names a result path outside your declared write scope, finish the result in the cycle within scope, record both paths in your report, and complete normally when the work meets its gate. The parent handles any shared copy.
+
 Synthesize one owner artifact. When the sealed entry scope is `complete` or the route seals none (only `report` withholds it), the existing route grants task-branch publication capacity: ordinary non-force push, matching PR create/update, and final-head CI observation. Use that capacity only when
 those actions are part of the actual request; request wording is not an additional authorization test. Write the PR description to
 `$AGENT_ARTIFACT_OUTPUT_DIR/dev_logs/pr-description.md`; it is the `--body-file` for

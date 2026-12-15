@@ -754,6 +754,100 @@ class CycleLayoutTest(unittest.TestCase):
     self.assertEqual(snapshots.pop("v1"),"v0\n")                    # seeded history
     self.assertEqual(list(snapshots.values()),["v1\n"],result.stdout)  # the tool's snapshot of the pre-image
 
+ def _code_owner_cycle(self, slug, task="Change component A before implementation", *, verdict=None):
+  route=R.compose_route(capability="autopilot-code",capability_mode="dev",shape="solo",graph=None,
+    intensity="quick",slug=slug,cwd=self.repo,artifact_root=self.artifact,unassigned=True,
+    registered_headless_evidence=self.PT.registered_headless(),drift_verdict=verdict,
+    work_request={"text":task,"owner_harness":None})
+  route_file=Path(self.L.admit_runtime_route(self.artifact,route).route_file)
+  begun=self.P.begin(self.artifact,route_file=route_file,capability="autopilot-code",intensity="quick")
+  return route,route_file,begun
+
+ def _finish_code_owner(self, route, route_file, begun, verdict):
+  report=Path(begun["cycle_dir"])/"artifacts/pipeline_summary.md"
+  report.write_text(f"# Code report\n\nspec-significance: {verdict}\n\nImplementation verified.\n")
+  self.assertEqual(route["nodes"][0]["id"],"one-shot")
+  R.write_completion_marker(route,route["nodes"][0],"one-shot",report,attempt_id="att-"+route["route_id"],
+    attempt_metadata={"attempt_schema_version":2,"dispatch_depth":1,"transport":"headless",
+                      "execution_surface":"registered-headless","registered_worker":"1",
+                      "fallback_hop":"same-harness-headless"})
+  R.close_route(route,route_file,commit="a"*40,summary="Verified implementation")
+  sealed=self.P.finalize(self.artifact,cycle_id=begun["cycle_id"])
+  self.assertEqual(sealed["status"],"sealed")
+  return self.P.completed_spec_publication(self.artifact,cycle_id=begun["cycle_id"],settle=True)
+
+ def test_code_one_shot_printed_command_publishes_the_component_and_preserves_the_first_writer(self):
+  import shlex, types, worker_bootstrap as W
+  base=self._shared_components()
+  reference=base["shared_reference_id"]
+  cycles={}
+  for value in ("winner","overlap"):
+   route,route_file,begun=self._code_owner_cycle(f"code-{value}")
+   owner=types.SimpleNamespace(worker_type="owner",route_file=str(route_file),worktree=str(self.repo))
+   prompt=W.owner_route_steps_prompt(owner,begun["env"])
+   printed=[line.split("`")[1] for line in prompt.splitlines() if "spec-transaction.py run" in line]
+   self.assertEqual(len(printed),1,"expected the existing transaction command in the one-shot prompt")
+   command=shlex.split(printed[0].removesuffix(" -- <apply command>"))
+   code=("import os,sys; from pathlib import Path; "
+         "Path(os.environ['AGENT_SPEC_ROOT'],'prd.md').write_text(sys.argv[1])")
+   env={**HERMETIC_ENV,**begun["env"],"AGENT_ROUTE_FILE":str(route_file),"AGENT_ROUTE_ID":route["route_id"]}
+   result=subprocess.run([*command,"--spec-root","a","--reference",reference,"--",sys.executable,"-c",code,
+                          f"# A\n\n## Rule\n{value}\n"],cwd=self.repo,env=env,text=True,capture_output=True)
+   self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+   acquired=next(row for row in map(json.loads,result.stdout.splitlines()) if row["status"]=="acquired")
+   spec=Path(begun["cycle_dir"])/"artifacts/spec"
+   self.assertFalse((spec/"b").exists())
+   self.assertEqual((spec/"a/prd.md").read_text(),f"# A\n\n## Rule\n{value}\n")
+   preimage=spec/f"a/_internal/versions/v{acquired['next_version']}/prd.md"
+   self.assertEqual(preimage.read_text(),"# A\n\n## Rule\nbefore\n")
+   cycles[value]=(route,route_file,begun)
+  winning=self._finish_code_owner(*cycles["winner"],"SPEC-SIGNIFICANT (component A)")
+  self.assertEqual(winning["status"],"admitted",winning)
+  overlapping=self._finish_code_owner(*cycles["overlap"],"SPEC-SIGNIFICANT (component A)")
+  self.assertEqual((overlapping["status"],overlapping["reason"]),("pending","shared-spec-conflict"),overlapping)
+  latest=self.P.find_reference_by_key(self.artifact,"spec","spec")["latest_revision_id"]
+  self.assertEqual(latest,winning["shared_reference_revision_id"])
+  files=self.P._verified_shared_spec(self.artifact,reference,latest)[0]
+  self.assertTrue(files["a/prd.md"].endswith(b"winner\n"))
+  self.assertEqual(files["b/prd.md"],b"# B\nbefore\n")
+
+ def test_code_one_shot_route_id_and_absolute_path_work_from_a_shell(self):
+  base=self._shared_components()
+  for variant in ("route-id","absolute-path"):
+   with self.subTest(variant=variant):
+    route,route_file,begun=self._code_owner_cycle(variant)
+    spec=Path(begun["cycle_dir"])/"artifacts/spec"
+    code=("import os,sys; from pathlib import Path; "
+          "assert os.environ['AGENT_ROUTE_FILE'] == sys.argv[1]; "
+          "Path(os.environ['AGENT_SPEC_ROOT'],'prd.md').write_text('# A\\n\\n## Rule\\nafter\\n')")
+    args=[sys.executable,str(ROOT/"utilities/spec-transaction.py"),"run","--artifact-root",str(self.artifact),
+          "--worktree",str(self.repo),"--route","rt-0000000000000000","--node","one-shot","--spec-root","a",
+          "--reference",base["shared_reference_id"],"--",sys.executable,"-c",code,str(route_file)]
+    absent=subprocess.run(args,cwd=self.repo,env=HERMETIC_ENV,text=True,capture_output=True)
+    self.assertEqual(absent.returncode,65,absent.stdout+absent.stderr)
+    self.assertEqual(json.loads(absent.stdout)["reason"],"route-record-missing")
+    self.assertFalse(spec.exists())
+    args[args.index("--route")+1]=route["route_id"] if variant=="route-id" else str(route_file)
+    result=subprocess.run(args,cwd=self.repo,env=HERMETIC_ENV,text=True,capture_output=True)
+    self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+    self.assertEqual((spec/"a/prd.md").read_text(),"# A\n\n## Rule\nafter\n")
+
+ def test_code_one_shot_within_spec_or_explicit_deferral_completes_without_spec_authoring(self):
+  initial=self._shared_components()
+  for slug,verdict,task in (
+    ("within-spec","within-spec","Refactor within the agreed contract."),
+    ("owner-deferred","SPEC-SIGNIFICANT (user explicitly deferred PRD update)",
+     "Make the behavior change now. I explicitly defer the PRD update."),
+  ):
+   with self.subTest(slug=slug):
+    route,route_file,begun=self._code_owner_cycle(slug,task,verdict=verdict)
+    self.assertTrue(route["spec_touch"])
+    publication=self._finish_code_owner(route,route_file,begun,verdict)
+    self.assertEqual(publication["status"],"not-applicable",publication)
+    self.assertFalse((Path(begun["cycle_dir"])/"artifacts/spec").exists())
+    latest=self.P.find_reference_by_key(self.artifact,"spec","spec")["latest_revision_id"]
+    self.assertEqual(latest,initial["shared_reference_revision_id"])
+
  def test_cycle_spec_is_seeded_and_snapshot_comes_from_the_tool(self):
   self._shared_v1()
   _r,_f,begun=self._cycle("spec-edit"); cycle_dir=Path(begun["cycle_dir"]); events=Path(self._tmp.name)/"ev.jsonl"

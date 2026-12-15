@@ -632,7 +632,8 @@ def discard_unused_snapshot(spec_root: Path, version: int, snapshot: Path) -> No
 def main():
     parser=argparse.ArgumentParser(); sub=parser.add_subparsers(dest="command",required=True); run=sub.add_parser("run")
     run.add_argument("--artifact-root",required=True); run.add_argument("--worktree",required=True)
-    run.add_argument("--route",required=True); run.add_argument("--node",required=True)
+    run.add_argument("--route",required=True,help="absolute route file or route ID in the artifact root")
+    run.add_argument("--node",required=True)
     run.add_argument("--spec-root",help="component spec root under <artifact-root>/spec")
     run.add_argument("--reference",help="existing shared spec reference ID")
     run.add_argument("--key",help="existing shared spec reference key")
@@ -669,6 +670,7 @@ def main():
     command=args.transaction[1:] if args.transaction[:1]==["--"] else args.transaction
     if not command: parser.error("transaction command required after --")
     artifact=Path(args.artifact_root).resolve(); worktree=Path(args.worktree)
+    args.route=str(PRODUCER.resolve_route_argument(artifact,args.route))
     promoted_env = {}
     # Direct has no cycle until it actually authors a shared contract. Keep
     # this promotion inside the existing spec command, with its normal route
@@ -686,7 +688,10 @@ def main():
         promoted_env = prepared.get("env") or {}
     import artifact_context
     context=None
-    if promoted_env or os.environ.get("AGENT_ROUTE_FILE") or os.environ.get("AGENT_ROUTE_ID"):
+    # A caller outside a worker can use the sealed route's producer cycle.
+    # Preserve the existing compatibility path for callers with only a cycle hint.
+    if (promoted_env or os.environ.get("AGENT_ROUTE_FILE") or os.environ.get("AGENT_ROUTE_ID")
+            or (not os.environ.get("AGENT_ARTIFACT_CYCLE_DIR") and PRODUCER.is_active(artifact))):
         try:
             context=artifact_context.resolve_context(environ={**os.environ, **promoted_env},route=args.route,node_id=args.node,
                 explicit={"artifact_root":artifact,"source_worktree":worktree})

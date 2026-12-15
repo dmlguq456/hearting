@@ -7,6 +7,8 @@ import hashlib
 import json
 import importlib.util
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -445,6 +447,75 @@ class WorkerDispatchPromptTest(unittest.TestCase):
                     self.assertIn("spec-transaction.py run --artifact-root", prompt)
                     blocks[harness] = prompt[prompt.index("Route steps (sealed route"):].split("\n\n")[0]
             self.assertEqual(len(set(blocks.values())), 1)
+
+    def test_solo_code_owner_gets_one_spec_command_before_any_review_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worktree = Path(tmp) / "linked worktree"
+            worktree.mkdir()
+            artifact = Path(tmp) / "artifact root"
+            artifact.mkdir()
+            for intensity in ("quick", "standard", "strong"):
+                for verdict in (None, "spec-significant: player behavior"):
+                    with self.subTest(intensity=intensity, verdict=verdict):
+                        route = FORM.R.compose_route(
+                            capability="autopilot-code", capability_mode="dev", shape="solo", graph=None,
+                            intensity=intensity, slug="spec-command", cwd=worktree, artifact_root=artifact,
+                            spec_read="fixture", drift_verdict=verdict, unassigned=True,
+                            registered_headless_evidence=FORM.T.registered_headless(),
+                            dispatch_evidence={"tuples": [dict(FORM.T.nested("claude", "codex"),
+                                                              checked_worktree=str(worktree))]},
+                            work_request={"text": "Change one player behavior", "owner_harness": None})
+                        node = next(row for row in route["nodes"] if row["id"] == "one-shot")
+                        self.assertIn("spec/**", node["write_scope"])
+                        route_file = artifact / ".runtime" / "routes" / (route["route_id"] + ".json")
+                        route_file.parent.mkdir(parents=True, exist_ok=True)
+                        route_file.write_text(json.dumps(route), encoding="utf-8")
+                        commands = set()
+                        for harness, (wrapper, model, _) in ADAPTERS.items():
+                            with self.subTest(harness=harness):
+                                spec = importlib.util.spec_from_file_location(f"code_spec_steps_{harness}", wrapper)
+                                module = importlib.util.module_from_spec(spec)
+                                spec.loader.exec_module(module)
+                                args = module.parser().parse_args([
+                                    "--worktree", str(worktree), "--slug", "spec-command", "--capability", "autopilot-code",
+                                    "--capability-mode", "dev", "--intensity", intensity, "--dispatch-depth", "1",
+                                    "--worker-type", "owner", "--unit", "_kernel/owner", "--prompt-text", "TASK",
+                                    "--jobs", str(Path(tmp) / "jobs.log"), *model])
+                                args.artifact_root = str(artifact)
+                                args.owner_route_binding = SimpleNamespace(route_file=str(route_file),
+                                                                            route_id=route["route_id"],
+                                                                            route_hash=route["route_hash"])
+                                renderer = module.prompt if harness == "opencode" else module.dispatch_prompt
+                                with mock.patch.dict(os.environ, {"AGENT_ARTIFACT_OUTPUT_DIR": str(artifact / "artifacts")}):
+                                    prompt, _ = renderer(args)
+                                printed = re.findall(r"`(python3 [^`]*spec-transaction\.py run [^`]+)`", prompt)
+                                self.assertEqual(len(printed), 1, "expected one transaction command in the owner prompt")
+                                command = printed[0]
+                                commands.add(command)
+                                self.assertEqual(shlex.split(command.removesuffix(" <apply command>"))[3:],
+                                                 ["--artifact-root", str(artifact), "--worktree", str(worktree),
+                                                  "--route", str(route_file), "--node", "one-shot", "--"])
+                                self.assertTrue(command.endswith("-- <apply command>"))
+                                instruction = next(line for line in prompt.splitlines() if command in line)
+                                self.assertIn("within-spec work or an explicit user deferral", instruction)
+                                self.assertIn("before implementation", instruction)
+                                if intensity != "quick":
+                                    start = WB.route_start_command(route_file, "impl-review")
+                                    self.assertEqual(prompt.count(start), 1)
+                                    self.assertLess(prompt.index(command), prompt.index(start))
+                        self.assertEqual(len(commands), 1)
+
+    def test_compose_leaves_an_unsupplied_drift_judgment_to_owner_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for verdict in (None, "within-spec", "spec-significant: reviewer judgment"):
+                with self.subTest(verdict=verdict):
+                    route = FORM.R.compose_route(
+                        capability="autopilot-code", capability_mode="dev", shape="solo", graph=None,
+                        slug="drift-default", cwd=tmp, artifact_root=Path(tmp) / "reports",
+                        spec_read="fixture", drift_verdict=verdict, unassigned=True,
+                        registered_headless_evidence=FORM.T.registered_headless())
+                    self.assertEqual(route["tracked_gate_evidence"]["drift_verdict"],
+                                     verdict or "pending: owner preflight determines spec significance")
 
 
 class FrameAssignmentPromptTest(unittest.TestCase):
