@@ -170,6 +170,214 @@ def peer_request_withdrawn(row):
     return peer_message._request_withdrawn(row)
 
 
+class ReportReadSettlementTest(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.patch(peer_steward, "_schedule_message_obligation", self._orig_schedule)
+        self.patch(peer_obligations, "ensure_normal_runner", lambda: None)
+        self.store = peer_obligations.ObligationStore()
+
+    def create_report(self, request_id, **options):
+        rc, out = self.report(B, request_id, **options)
+        self.assertEqual(rc, 0, out)
+        ref = pr.load(request_id)["reports"][-1]["transfer_ref"]
+        self.assert_pending(ref)
+        return ref
+
+    def duty(self, ref):
+        return self.store.get("message-" + ref)
+
+    def assert_pending(self, ref):
+        self.assertEqual(peer_message._read_pending(ref)["state"], "pending")
+        self.assertEqual(self.duty(ref)["state"], "pending")
+
+    def assert_read(self, ref):
+        row = peer_message._read_pending(ref)
+        self.assertEqual(row["state"], "received")
+        self.assertEqual(row["receipt"], "request-report-read")
+        self.assertIsNone(row.get("rpc_claim"))
+        self.assertNotIn("exact_receiver_receipt", row)
+        self.assertFalse(peer_message._received_notice_exists(ref, row["to"]))
+        duty = self.duty(ref)
+        self.assertEqual((duty["state"], duty["delivery"]), ("complete", "not-required"))
+        self.assertEqual(duty["observation"]["reason"], "request-report-read")
+        self.assertNotIn("receiver_receipt", duty["observation"])
+
+    def shell_retry(self, ref):
+        import session_shell
+
+        inserted = []
+
+        def control(_binding, operation, **fields):
+            if operation == "status":
+                return {"ok": True, "state": "idle", "empty": True}
+            self.assertEqual(operation, "inject")
+            self.assertEqual(fields["ref"], ref)
+            row = peer_message._read_pending(ref)
+            self.assertEqual(row["rpc_claim"], fields["claim"])
+            begun = peer_message.begin_pending_write(row, receipt="session-shell-inflight")
+            self.assertIsNotNone(begun)
+            inserted.append(peer_message.pasted_text(begun))
+            return {"ok": True}
+
+        with mock.patch.object(session_shell, "_peer_message", return_value=peer_message), \
+             mock.patch.object(session_shell, "exact_binding", return_value=({}, None)), \
+             mock.patch.object(session_shell, "control", side_effect=control):
+            result = session_shell.deliver_pending(ref, *A)
+        return result, inserted
+
+    def test_exact_body_read_stops_the_shell_retry_and_closes_its_duty(self):
+        request_id, _ = self.new_request()
+        body = "Sealed report\nLast line of report"
+        ref = self.create_report(request_id, result=body)
+        rc, shown = self.show(A, request_id, report=1)
+        self.assertEqual(rc, 0, shown)
+        self.assertIn(f"--- report 1 (sealed body) ---\n{body}\n--- end ---\n", shown)
+        result, inserted = self.shell_retry(ref)
+        self.assertEqual(inserted, [])
+        self.assertTrue(result.get("not_started"), result)
+        self.assert_read(ref)
+        before = self.duty(ref)
+        self.assertEqual(self.show(A, request_id, report=1)[0], 0)
+        self.assertEqual(self.duty(ref), before)
+
+    def test_write_or_flush_failure_preserves_pending_delivery(self):
+        request_id, _ = self.new_request()
+        body = "Sealed report\nLast line of report"
+        ref = self.create_report(request_id, result=body)
+
+        class Output(io.StringIO):
+            def write(self, text):
+                if body in text:
+                    if failure == "write":
+                        raise BrokenPipeError("body output failed")
+                    if failure == "short write":
+                        return super().write(text[:-1])
+                return super().write(text)
+
+            def flush(self):
+                if failure == "flush":
+                    raise BrokenPipeError("output flush failed")
+                return super().flush()
+
+        for failure in ("write", "short write", "flush"):
+            with self.subTest(failure=failure):
+                self.caller = A
+                args = argparse.Namespace(rq=request_id, report=1, rev=None)
+                with contextlib.redirect_stdout(Output()), self.assertRaises(OSError):
+                    peer_steward.cmd_show(args)
+                self.assert_pending(ref)
+
+    def test_only_selected_report_is_settled_across_revisions(self):
+        request_id, _ = self.new_request(rev="one")
+        current = self.create_report(request_id, partial=True, result="Report for revision one")
+        self.request(A, request_id, "New request", rev="two")
+        same_revision = self.create_report(request_id, rev=1, result="Late report for revision one")
+        other_revision = self.create_report(request_id, rev=2, result="Final report for revision two")
+        self.assertEqual(self.show(A, request_id, report=2)[0], 0)
+        self.assert_read(same_revision)
+        self.assert_pending(current)
+        self.assert_pending(other_revision)
+
+    def test_list_summary_and_sender_reads_preserve_the_delivery(self):
+        request_id, _ = self.new_request()
+        body = "Sealed report\nLast line of report"
+        ref = self.create_report(request_id, result=body)
+        self.assertIn(request_id, self.show(A, all=True)[1])
+        self.assertIn("report=1 kind=final", self.show(A, request_id)[1])
+        self.assertIn(body, self.show(B, request_id, report=1)[1])
+        self.assert_pending(ref)
+
+    def test_only_the_confirmed_successor_can_settle_the_read(self):
+        request_id, _ = self.new_request()
+        ref = self.create_report(request_id, result="Result passed to successor")
+        self.assertEqual(self.show(C, request_id, report=1)[0], 1)
+        self.successors[A] = (C[1], C[0])
+        self.assertEqual(self.show(A, request_id, report=1)[0], 0)
+        self.assert_pending(ref)
+        self.assertEqual(self.show(C, request_id, report=1)[0], 0)
+        self.assert_read(ref)
+
+    def test_read_wins_against_a_reservation_that_has_not_written(self):
+        request_id, _ = self.new_request()
+        ref = self.create_report(request_id, result="Reserved report")
+        recipient = {"harness": A[0], "session_id": A[1]}
+        reserved = peer_message.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
+        self.assertIsNotNone(reserved)
+        self.assertEqual(self.show(A, request_id, report=1)[0], 0)
+        self.assertIsNone(peer_message.begin_pending_write(reserved, recipient=recipient))
+        self.assert_read(ref)
+
+    def test_started_write_and_exact_receipt_keep_their_evidence(self):
+        request_id, _ = self.new_request()
+        ref = self.create_report(request_id, result="Report already being written")
+        recipient = {"harness": A[0], "session_id": A[1]}
+        reserved = peer_message.reserve_pending_herdr(ref, recipient, receipt="session-shell-inflight")
+        begun = peer_message.begin_pending_write(reserved, recipient=recipient)
+        self.assertIsNotNone(begun)
+        inflight = peer_message._read_pending(ref)
+        self.assertEqual(self.show(A, request_id, report=1)[0], 0)
+        self.assertEqual(peer_message._read_pending(ref), inflight)
+        self.assertEqual(self.duty(ref)["state"], "pending")
+        self.assertTrue(peer_message.mark_pending_prompt_queued(ref, begun["rpc_claim"]))
+        queued = peer_message._read_pending(ref)
+        self.assertEqual(self.show(A, request_id, report=1)[0], 0)
+        self.assertEqual(peer_message._read_pending(ref), queued)
+        self.assertEqual(peer_message.receive_peer_message(peer_message.pasted_text(queued), recipient), 0)
+        received = peer_message._read_pending(ref)
+        self.assertEqual(received["receipt"], "exact-peer-ref")
+        self.assertEqual(self.duty(ref)["delivery"], "acknowledged")
+        self.assertEqual(self.show(A, request_id, report=1)[0], 0)
+        self.assertEqual(peer_message._read_pending(ref), received)
+        self.assertEqual(self.duty(ref)["delivery"], "acknowledged")
+
+    def test_courier_completes_the_duty_after_a_failed_checkpoint(self):
+        request_id, _ = self.new_request()
+        ref = self.create_report(request_id, result="Report read before duty checkpoint")
+        with mock.patch.object(peer_obligations.ObligationStore, "update_message_checkpoint",
+                               side_effect=OSError("checkpoint unavailable")):
+            self.assertEqual(self.show(A, request_id, report=1)[0], 0)
+        self.assertEqual(self.duty(ref)["state"], "pending")
+        result, inserted = self.shell_retry(ref)
+        self.assertEqual(inserted, [])
+        self.assertTrue(result.get("not_started"), result)
+        peer_steward._resume_message_obligation_scoped(self.duty(ref), self.store)
+        self.assert_read(ref)
+
+    def test_exact_notice_already_committed_before_a_pending_row_update(self):
+        request_id, _ = self.new_request()
+        ref = self.create_report(request_id, result="Native receipt interrupted after notice")
+        recipient = {"harness": A[0], "session_id": A[1]}
+        pending = peer_message._read_pending(ref)
+        with mock.patch.object(peer_message, "_save_pending", side_effect=OSError("row update unavailable")):
+            with self.assertRaises(OSError):
+                peer_message.receive_peer_message(peer_message.pasted_text(pending), recipient)
+        self.assertTrue(peer_message._received_notice_exists(ref, recipient))
+        self.assertEqual(self.show(A, request_id, report=1)[0], 0)
+        self.assertEqual(peer_message._read_pending(ref), pending)
+        self.assert_pending(ref)
+
+    def test_unread_final_report_still_reaches_the_shell(self):
+        request_id, _ = self.new_request()
+        ref = self.create_report(request_id, result="First delivery of final report")
+        peer_message._save_pending(dict(peer_message._read_pending(ref), created=time.time() - 61 * 60))
+        result, inserted = self.shell_retry(ref)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(inserted), 1)
+        self.assertIn("지연", inserted[0])
+        self.assertIn("First delivery of final report", inserted[0])
+        self.assertEqual(peer_message._read_pending(ref)["state"], "queued")
+        self.assertEqual(self.duty(ref)["state"], "pending")
+
+    def test_opencode_native_report_read_leaves_its_delivery_pending(self):
+        rc, out = self.request(D, "bee", "OpenCode request")
+        self.assertEqual(rc, 0, out)
+        request_id = out.split()[0].split("=")[1]
+        ref = self.create_report(request_id, result="OpenCode report")
+        self.assertIn("OpenCode report", self.show(D, request_id, report=1)[1])
+        self.assert_pending(ref)
+
+
 class RecordAndFlowTest(Fixture):
     def test_a_delivery_complete_leaves_the_request_open_for_both_sides(self):
         request_id, out = self.new_request()
