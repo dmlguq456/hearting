@@ -908,6 +908,25 @@ mem.write_preference = interleave
         self.assertEqual(self.record(rid)[:2], ("superseded", RULE))
         self.assertEqual([self.record(old)[0] for old in (first, second)], ["active", "active"])
 
+    def test_an_in_batch_reinforcement_preserves_the_link_through_an_update(self):
+        rid, = self.tidy([self.pref_action(source_key="s1")], "seed", convo(("user", SAID, T1)))["added"]
+        self.mem("tidy-undo", "seed")
+        text = "Give every table a heading row."
+        self.mem("add", "durable", "decision", text, "--scope", "project")
+        old = self.id_of(text)
+        actions = [self.pref_action(source_key="s1", new_ref="p"),
+                   {"kind": "reinforce", "target_id": rid},
+                   self.pref_action(body=LAST, quote=SAID_LAST, source_key="s1"),
+                   {"kind": "supersede", "old_id": old, "new_ref": "p"}]
+        result = self.tidy(actions, "linked", convo(("user", SAID, T2), ("user", SAID_LAST, T3)))
+        self.assertEqual(result["added"], [rid])
+        self.assertEqual(result["reinforced"], [rid])
+        self.assertEqual(result["preference_updated"], [rid])
+        self.assertEqual(result["superseded"], [{"old": old, "new": rid}])
+        self.mem("tidy-undo", "linked")
+        self.assertEqual(self.record(old)[0], "active")
+        self.assertEqual(self.record(rid)[:3], ("superseded", RULE, 1))
+
     def test_undo_of_linked_actions_in_one_batch_brings_everything_back(self):
         self.mem("add", "durable", "decision", "Tables always start with a heading row.", "--scope", "project")
         lesson = self.id_of("Tables always start with a heading row.")

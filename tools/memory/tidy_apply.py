@@ -207,12 +207,10 @@ def _matches_journal_write(mem, con, op: dict, chain=()) -> bool:
     """Compare the live row with the evidence saved by this journal's writer."""
     rid = op["id"]
     after = op.get("after") or {}
-    preference = str(op.get("source") or "").startswith("pref:")
-    if preference and not _preference_head_matches(mem, con, op, chain):
-        return False
+    if "write_op" in op or str(op.get("source") or "").startswith("pref:"):
+        if not _journal_head_matches(mem, con, op, chain):
+            return False
     if "write_op" in op:
-        if not preference:
-            return "applied_sha" in op and _matches_action(mem, con, op, rid, after, chain)
         state = mem._record_state(con, rid)
         return state is not None and op.get("applied_sha", {}).get(rid) == _undo_state_sha(state)
     if "written" in op:
@@ -642,12 +640,12 @@ class Batch:
                 self.result["rejected"].append({"index": index, "kind": kind, "reason": "preference-keyed"})
                 continue
             if kind == "supersede" and action.get("new_ref"):
-                target_write = refs.get(action["new_ref"])
-                if not target_write:
+                new_id = refs.get(action["new_ref"])
+                if not new_id:
                     self.result["rejected"].append({"index": index, "kind": kind,
                                                     "reason": "new-ref-not-created"})
                     continue
-                self._supersede(index, action["old_id"], target_write)
+                self._supersede(index, action["old_id"], new_id)
                 old_used.add(action["old_id"])
                 continue
             if kind == "add":
@@ -683,26 +681,24 @@ class Batch:
             if made is None:
                 self.result["skipped"].append({"kind": kind, "reason": why, "index": index})
                 continue
-            rid, target_write = made[:2]
+            rid = made[0]
             if made[2:] == ("updated",):  # the same rule said later: no new record
                 self.result["preference_updated"].append(rid)
-                # A reference follows this batch's own update of the same rule.
-                for name, prior in refs.items():
-                    if prior["id"] == rid:
-                        refs[name] = target_write
                 continue
             remaining -= 1
             if kind == "add" or (pref and keyed and target is None):
                 self.result["added"].append(rid)
                 if action.get("new_ref"):
-                    refs[str(action["new_ref"])] = target_write
+                    refs[str(action["new_ref"])] = rid
             else:
-                self._supersede(index, action["old_id"], target_write, created=True)
+                self._supersede(index, action["old_id"], rid, created=True)
                 old_used.add(action["old_id"])
 
-    def _supersede(self, index: int, old_id: str, target_write: dict, created: bool = False) -> None:
+    def _supersede(self, index: int, old_id: str, new_id: str, created: bool = False) -> None:
         mem = self.mem
-        new_id = target_write["id"]
+        chain = self.journal.doc["ops"]
+        target_write = next((step for step in reversed(chain)
+                             if step.get("id") == new_id and step["state"] == "done"), None)
         op = None
         changed = False
 
@@ -710,7 +706,7 @@ class Batch:
             # Linking advances the target's head. Check the original write
             # before the link can obscure another writer's intervening update.
             nonlocal changed
-            changed = not _matches_journal_write(mem, con, target_write, self.journal.doc["ops"])
+            changed = target_write is None or not _matches_journal_write(mem, con, target_write, chain)
             return changed
 
         def journal_write(con, operation_id):
@@ -728,11 +724,11 @@ class Batch:
         if not ok:
             self.result["skipped"].append({"kind": "supersede", "reason": "supersede-refused: " + text[:120],
                                            "index": index})
-            if created and not changed:
+            if created and target_write and not changed:
                 # Cleanup also checks ownership under its own write lock.
                 marker = _marker(mem, self.batch_id, self.pkey, self.cwd)
                 if marker:
-                    _takedown(mem, new_id, marker, target_write, self.journal.doc["ops"])
+                    _takedown(mem, new_id, marker, target_write, chain)
             return
         self.journal.done(op)
         if created and new_id in self.result["added"]:
@@ -1157,24 +1153,23 @@ def _expected_head(chain, op: dict, rid: str) -> Optional[str]:
     return head
 
 
-def _preference_head_matches(mem, con, op, chain):
+def _journal_head_matches(mem, con, op, chain):
     """Trace through this batch's references and fully reversed changes to the original write."""
     rid, expected = op["id"], op.get("write_op")
     heads = _heads(con, rid)
     if not heads or len(heads) != 1:
         return False
-    # A later update in this batch can be the current version of a
-    # reference. Trace its parents all the way to the original addition.
+    # A reference names a record. Its intervening writes must be this
+    # batch's own operations, in order, all the way back to its insertion.
+    writes = [step for step in chain if step.get("id") == rid
+              and step["seq"] <= op["seq"] and step.get("state") == "done"]
     first, updates = op, []
-    if expected and op["op"] == "update":
-        prior = [step for step in chain if step.get("id") == rid and step["seq"] < op["seq"]
-                 and step["op"] in ("add", "update") and step.get("state") == "done"]
-        if prior and prior[0]["op"] == "add":
-            first = prior[0]
-            expected = first.get("write_op")
-            if not expected:
-                return False
-            updates = [step.get("write_op") for step in prior[1:]] + [op["write_op"]]
+    if expected and writes and writes[0]["op"] == "add":
+        first = writes[0]
+        expected = first.get("write_op")
+        if not expected:
+            return False
+        updates = [step.get("write_op") for step in writes[1:]]
     linked = {step["old_id"]: step.get("write_op") for step in chain if step.get("op") == "supersede"
               and step.get("new_id") == rid and step.get("state") in ("done", "undone")
               and step["seq"] > first["seq"]}
@@ -1212,7 +1207,7 @@ def _preference_head_matches(mem, con, op, chain):
                 return False
         elif kind != "put":
             return False
-        elif updates and current == updates[-1] and reason == "source-upsert" and not pending:
+        elif updates and current == updates[-1] and not pending:
             updates.pop()
         elif reason in reversed_writes:
             pending.append(reversed_writes[reason])
