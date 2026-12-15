@@ -1199,6 +1199,36 @@ def _revision_withdrawn(record, parsed, *, require_parent=False):
     return False
 
 
+def answered_opencode_original(row):
+    """Skip a new sender warning only for an accepted, answered original.
+
+    The caller re-read the row and its transfer under the pending lock. Read
+    the request without settling it here. A report can explicitly name an
+    undelivered revision, so the report alone is never delivery evidence.
+    """
+    if (not row or row.get("state") != "queued" or row.get("receipt") != "context-api-accepted"
+            or (row.get("to") or {}).get("harness") != "opencode"
+            or not isinstance(row.get("actual_message_id"), str) or not row["actual_message_id"].strip()):
+        return False
+    seal = row.get("request")
+    if not valid_seal(seal) or seal["role"] != "request":
+        return False
+    number = seal["revision"]
+    if ref_for(seal["id"], number, "request") not in row.get("refs", ()):
+        return False
+    try:
+        record = load(seal["id"])
+        if not record or record["state"] != "final":
+            return False
+        revision = revision_of(record, number)
+        return bool(revision and revision.get("state") == "current"
+                    and revision.get("transfer_ref") == row["ref"]
+                    and any(report.get("kind") == "final" and report.get("late") is False
+                            and report.get("revision") == number for report in record["reports"]))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False  # An unreadable request cannot suppress a warning.
+
+
 def current_transfer(row):
     """Read-only proof for opening a new request or follow-up delivery.
 

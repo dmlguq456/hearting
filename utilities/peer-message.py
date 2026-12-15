@@ -6139,6 +6139,9 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 from peer_obligations import ObligationStore
                 if ObligationStore().get("delay-" + row["ref"]):
                     continue
+                from peer_request import answered_opencode_original
+                if answered_opencode_original(current):
+                    continue
                 _save_pending(dict(current, sender_notice_at=now, sender_notice_receipt="context-unverified"))
         except BlockingIOError:
             continue
@@ -6264,6 +6267,44 @@ def cmd_context(args):
     return 0
 
 
+def _v2_pending_window(rows, receipt_after, pending_after):
+    """Share the five V2 slots between exact receipts and new work.
+
+    Check started rows in a ring by immutable ref. The cursor need not
+    still exist (the last checked row may already have settled). Keep at
+    least one slot for the oldest pending send whenever one is present.
+    """
+    pending = sorted((row for row in rows if row["state"] == "pending"), key=_peer_order_key)
+    started = [row for row in rows if row["state"] in ("queued", "unverified")]
+    started.sort(key=lambda row: (row["ref"] <= receipt_after, row["ref"]))
+    window = started[:4 if pending else 5]
+    if not pending:
+        return window
+    # Resume only after the same ordered send texts. A reservation can
+    # fix a delay header even if it is then released with the same ref.
+    # The returned hints are private to this listing and never persisted.
+    prefix = hashlib.sha256()
+
+    def advance(row):
+        fields = (row["ref"], row.get("delay_header"), row.get("text"),
+                  row.get("no_trailer"), row.get("created"))
+        prefix.update(json.dumps(fields).encode("ascii"))
+        return prefix.hexdigest()
+
+    continued = False
+    if pending_after:
+        for index, row in enumerate(pending[:-1]):
+            if advance(row) == pending_after:
+                pending = pending[index + 1:]
+                continued = True
+                break
+        else:
+            prefix = hashlib.sha256()
+    for row in pending[:5 - len(window)]:
+        window.append(dict(row, v2_prefix=advance(row), v2_continued=continued))
+    return window
+
+
 def cmd_pending(args):
     recipient = {"harness": args.to_harness, "session_id": args.to_session_id}
     if _valid_transfer_endpoint(recipient):
@@ -6320,7 +6361,11 @@ def cmd_pending(args):
     if not claim_ref and not queued_ref and not resuming_ref and not received_ref:
         # The OpenCode idle callback itself owns delivery. Listing is side-effect
         # free so it does not recursively start another continuation decision.
-        print(json.dumps(pending_messages(recipient)[:5], ensure_ascii=False))
+        rows = pending_messages(recipient)
+        cursors = getattr(args, "v2_window", None)
+        if recipient["harness"] == "opencode" and cursors is not None:
+            rows = _v2_pending_window(rows, *cursors)
+        print(json.dumps(rows[:5], ensure_ascii=False))
         return 0
     ref = claim_ref or queued_ref or resuming_ref or received_ref
     with pending_lock(ref):
@@ -7659,6 +7704,7 @@ def main(argv=None):
     p_pending.add_argument("--to-harness", required=True)
     p_pending.add_argument("--to-session-id", required=True)
     intent = p_pending.add_mutually_exclusive_group()
+    intent.add_argument("--v2-window", nargs=2, help=argparse.SUPPRESS)
     intent.add_argument("--claim")
     intent.add_argument("--queued")
     intent.add_argument("--resuming")

@@ -1462,6 +1462,18 @@ try {
     await idle(OTHER);
     await idle(process.env.THIRD_SID);
   }
+  if (CASE === "ambiguous-backlog" || CASE === "changed-history") {
+    for (const id of ["msg_left", "msg_right"]) {
+      contextRows.push({id, sessionID: SID, type: "user", time: {created: Date.now()},
+                        text: process.env.AMBIGUOUS_TEXT});
+    }
+  }
+  if (CASE === "changed-history") {
+    for (const id of ["msg_x", "msg_y"]) {
+      contextRows.push({id, sessionID: SID, type: "user", time: {created: Date.now()},
+                        text: process.env.EXPECTED_TEXT});
+    }
+  }
   inPass = true;
   const pass = tick();
   if (CASE.startsWith("flip-") || CASE.endsWith("-during") || CASE === "concurrent-serial") {
@@ -1501,6 +1513,34 @@ try {
     assert.deepEqual(prompts, [], "a restore cannot validate an earlier read");
     await tick();
   }
+  if (CASE === "changed-history") {
+    await idle(SID);
+    await tick();
+    assert.deepEqual(prompts, []);
+    // Only the second pending message loses its earlier matches. It must
+    // precede the third message when the next native context arrives.
+    contextRows.splice(2, 2);
+    for (let n = 0; n < 5; n++) {
+      await idle(SID);
+      await tick();
+    }
+  }
+  if (CASE === "ambiguous-backlog") {
+    for (let n = 0; n < 3; n++) {
+      // Unrelated activity must not force a restart at the ambiguous row.
+      contextRows.push({id:"msg_other_" + n, sessionID: SID, type:"user",
+                        time:{created: Date.now()}, text:"other user input " + n});
+      await idle(SID);
+      await tick();
+    }
+  }
+  if (CASE === "receipt-backlog") {
+    assert.equal(prompts.length, 1, "the first pass must make room for new work");
+    contextRows.push({id:"msg_last", sessionID: SID, type:"user", time:{created: Date.now()},
+                      text:process.env.LAST_TEXT});
+    await idle(SID);
+    await tick();
+  }
   if (CASE === "duplicate-idle") {
     await idle(SID);
     await tick();
@@ -1514,7 +1554,8 @@ try {
         for case in ("control", "flip-form", "flip-busy", "flip-other", "duplicate-idle",
                      "flip-get", "flip-lookup", "flip-info", "flip-archive", "flip-archive-form",
                      "flip-archive-restore", "flip-archive-other",
-                     "already-sent", "deleted-during", "disposed-during",
+                     "already-sent", "receipt-backlog", "ambiguous-backlog", "changed-history",
+                     "deleted-during", "disposed-during",
                      "busy-then-idle", "concurrent-serial"):
             with self.subTest(case=case), ExitStack() as stack:
                 tmp = fixture_tempdir(stack)
@@ -1531,9 +1572,29 @@ try {
                         "HARNESS_STATE_ROOT": str(root / "harness"),
                         "AGENT_DISPATCH_JOBS": str(root / "harness" / "dispatch" / "jobs.log"),
                         "AGENT_RUNTIME_ROOT": str(root / "runtime")}):
+                    ambiguous_text = ""
+                    if case in ("ambiguous-backlog", "changed-history"):
+                        sender = {"harness": "codex", "session_id": "sender"}
+                        _, ambiguous = peer.prepare_peer_message("ambiguous", sender, recipient, defer=True)
+                        ambiguous_text = peer._read_pending(ambiguous)["text"]
                     _text, ref = peer.prepare_peer_message("idle-order body", {
                         "harness": "codex", "session_id": "sender"}, recipient, defer=True)
                     expected_text = peer._read_pending(ref)["text"]
+                    last_text = ""
+                    if case in ("ambiguous-backlog", "changed-history"):
+                        _, later = peer.prepare_peer_message("later", sender, recipient, defer=True)
+                        later_text = peer._read_pending(later)["text"]
+                    if case in ("receipt-backlog", "ambiguous-backlog", "changed-history"):
+                        # Only the last receipt will return to the native history.
+                        backlog = sorted(peer.prepare_peer_message(
+                            f"previous {n}", {"harness": "codex", "session_id": "sender"},
+                            recipient, defer=True)[1] for n in range(7))
+                        for old_ref in backlog:
+                            mid = "msg_last" if old_ref == backlog[-1] else "msg_" + old_ref
+                            self.assertEqual(peer.main(["pending", "--to-harness", "opencode",
+                                                        "--to-session-id", sid, "--queued", old_ref,
+                                                        "--message-id", mid]), 0)
+                        last_text = peer._read_pending(backlog[-1])["text"]
                     extra_refs = {}
                     completion_id = None
                     if case == "concurrent-serial":
@@ -1573,7 +1634,8 @@ try {
                            "AGENT_RUNTIME_ROOT": str(root / "runtime"),
                            "PLUGIN_PATH": str(plugin), "TARGET_SID": sid,
                            "OTHER_SID": "ses_oc_other", "THIRD_SID": "ses_oc_third",
-                           "EXPECTED_TEXT": expected_text,
+                           "EXPECTED_TEXT": expected_text, "LAST_TEXT": last_text,
+                           "AMBIGUOUS_TEXT": ambiguous_text,
                            "CASE": case, "PYTHONDONTWRITEBYTECODE": "1",
                            "OPENCODE_VERSION": "1.19.0"}
                     run = subprocess.run([node, str(driver)], cwd=dispatch_root, env=env,
@@ -1587,6 +1649,15 @@ try {
                         self.assertEqual(result["prompts"], [], json.dumps(result))
                         self.assertEqual(row["state"], "pending", case)
                         self.assertIsNone(row.get("rpc_claim"), case)
+                    elif case in ("ambiguous-backlog", "changed-history"):
+                        self.assertEqual(result["promptTexts"], [expected_text, later_text])
+                        held = peer._read_pending(ambiguous)
+                        self.assertEqual(held["state"], "pending")
+                        self.assertIsNone(held.get("rpc_claim"))
+                    elif case == "receipt-backlog":
+                        self.assertEqual(result["promptTexts"], [expected_text], json.dumps(result))
+                        self.assertEqual(peer._read_pending(backlog[-1])["state"], "received")
+                        self.assertEqual([peer._read_pending(r)["state"] for r in backlog[:-1]], ["queued"] * 6)
                     elif case == "already-sent":
                         self.assertEqual(result["prompts"], [], json.dumps(result))
                         self.assertIn(row["state"], {"queued", "received"}, case)

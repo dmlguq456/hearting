@@ -3115,6 +3115,86 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(row["text"], text)
 
 
+    def test_v2_pending_rotates_receipts_without_hiding_new_sends(self):
+        # A busy history can leave any number of accepted messages outside
+        # the returned context. All started rows still need a turn.
+        started = [dict(ref=f"{i:032x}", created=i, state="queued" if i % 2 else "unverified")
+                   for i in range(13)]
+        new = [dict(ref=f"{i:032x}", created=100 - i, state="pending") for i in range(20, 27)]
+        rows = started + new
+        after, seen = "", set()
+        for _ in range(4):
+            window = peer_message._v2_pending_window(rows, after, "")
+            self.assertEqual(len(window), 5)
+            self.assertEqual(window[-1]["ref"], new[-1]["ref"])
+            self.assertEqual(len({r["ref"] for r in window}), 5)
+            seen.update(r["ref"] for r in window[:-1])
+            after = window[-2]["ref"]
+        self.assertEqual(seen, {r["ref"] for r in started})
+        # Each pending row can be reached behind a stable ambiguous prefix.
+        after = ""
+        for candidate in reversed(new):
+            window = peer_message._v2_pending_window(rows, "", after)
+            self.assertEqual(window[-1]["ref"], candidate["ref"])
+            after = window[-1]["v2_prefix"]
+        self.assertEqual(peer_message._v2_pending_window(rows, "", after)[-1]["ref"], new[-1]["ref"])
+        self.assertEqual(peer_message._v2_pending_window(started[1:], started[0]["ref"], ""), started[1:6])
+        first = peer_message._v2_pending_window(new, "", "")
+        self.assertEqual([r["ref"] for r in first], [r["ref"] for r in reversed(new)][:5])
+        self.assertTrue(all("v2_prefix" not in row for row in rows))
+
+    def test_v2_pending_restarts_if_an_earlier_held_row_returns(self):
+        a, b, c, d = [dict(state="pending", created=n, ref=f"{n:032x}") for n in range(4)]
+        window = peer_message._v2_pending_window
+        through_c = window([a, c, d], "", "")[1]["v2_prefix"]
+        self.assertEqual(window([a, c, d], "", through_c)[0]["ref"], d["ref"])
+        restored = window([a, b, c, d], "", through_c)
+        self.assertEqual([r["ref"] for r in restored], [r["ref"] for r in (a, b, c, d)])
+
+    def test_v2_pending_rechecks_a_header_fixed_after_listing(self):
+        a, b, c = [dict(state="pending", created=n, text=f"message {n}", ref=f"{n:032x}")
+                   for n in range(3)]
+        rows = [a, b, c]
+        window = peer_message._v2_pending_window
+        through_b = window(rows, "", "")[1]["v2_prefix"]
+        self.assertEqual(window(rows, "", through_b)[0]["ref"], c["ref"])
+        # The first reservation fixes the delay header. Releasing it can
+        # leave a pending row with the same ref and different send text.
+        b["delay_header"] = "delayed message\n"
+        self.assertEqual([r["ref"] for r in window(rows, "", through_b)], [r["ref"] for r in rows])
+
+    def test_v2_window_is_opt_in_and_keeps_a_send_behind_five_receipts(self):
+        target = {"harness": "opencode", "session_id": "ses_window"}
+        sender = {"harness": "codex", "session_id": "0100000a-0000-7000-8000-000000000012"}
+
+        def command(*extra):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = peer_message.main(["pending", "--to-harness", "opencode",
+                                        "--to-session-id", target["session_id"], *extra])
+            self.assertEqual(rc, 0)
+            return json.loads(out.getvalue()) if out.getvalue() else None
+
+        for n in range(6):
+            peer_message.prepare_peer_message(f"window body {n}", sender, target, defer=True)
+        original = [row["ref"] for row in command()]
+        self.assertEqual(len(original), 5)
+        for ref in original:
+            saved = peer_message.reserve_pending_herdr(ref, target, receipt="opencode-prompt-inflight")
+            self.assertTrue(saved)
+            self.assertTrue(peer_message.begin_pending_write(
+                saved, recipient=target, receipt="opencode-prompt-inflight"))
+            command("--queued", ref, "--message-id", "msg_" + ref)
+        self.assertEqual([r["ref"] for r in command()], original)  # V1
+        before = peer_message.pending_messages(target)
+        for after in ("", original[3]):
+            window = command("--v2-window", after, "")
+            self.assertEqual([r["state"] for r in window], ["queued"] * 4 + ["pending"])
+            self.assertNotIn(window[-1]["ref"], original)
+            if after:
+                self.assertEqual(window[0]["ref"], original[4])
+        self.assertEqual(peer_message.pending_messages(target), before)
+
+
 class CodexPeerReceiptTest(_TmpRootMixin, unittest.TestCase):
     sender = PendingPeerTest.sender
     recipient = PendingPeerTest.recipient

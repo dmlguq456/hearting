@@ -214,6 +214,69 @@ class RecordAndFlowTest(Fixture):
         self.assertIn("거절", line)
         self.assertIn("out of scope", line)
 
+    def test_delay_notice_checks_the_original_on_both_sender_paths(self):
+        self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
+        sender = {"harness": A[0], "session_id": A[1]}
+
+        def check(ref, age, hook):
+            row = peer_message._read_pending(ref)
+            with mock.patch.object(time, "time", return_value=row["created"] + age):
+                if hook:
+                    stream = io.StringIO()
+                    with mock.patch.object(peer_message, "_pending_rows", return_value=[row]):
+                        peer_message.emit_peer_context(sender, stream=stream)
+                    return ref[:8] in stream.getvalue()
+                return peer_steward._ensure_sender_delay_notice_if_due(row) is not None
+
+        for hook in (False, True):
+            for case in ("final", "unreported", "pending", "partial", "reserved",
+                         "late", "followup", "unreadable", "codex", "received"):
+                with self.subTest(hook=hook, case=case):
+                    who = B if case == "codex" else D
+                    dest = "bee" if who == B else "dee"
+                    rc, out = self.request(A, dest, f"check {case} {hook}", rev="one")
+                    self.assertEqual(rc, 0, out)
+                    rid = out.split()[0].split("=")[1]
+                    ref = pr.load(rid)["revisions"][0]["transfer_ref"]
+                    if case == "followup":
+                        rc, out = self.request(A, rid, "one more thing")
+                        self.assertEqual(rc, 0, out)
+                        ref = pr.load(rid)["revisions"][0]["followups"][0]
+                    if case == "received":
+                        self.assertTrue(self.ack(ref, D))
+                    elif who == D and case != "pending":
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            rc = peer_message.main(["pending", "--to-harness", D[0],
+                                "--to-session-id", D[1], "--queued", ref, "--message-id", "msg_" + ref])
+                        self.assertEqual(rc, 0)
+                    if case == "late":
+                        self.assertEqual(self.request(A, rid, "new head", rev="two")[0], 0)
+                    if case == "reserved":
+                        pr.reserve_report(rid, kind="final", revision=1, result="pending seal",
+                                          reporter={"harness": D[0], "session_id": D[1]})
+                    elif case not in ("unreported", "received"):
+                        rc, out = self.report(who, rid, rev=1, received=False,
+                                              result="review", partial=case == "partial")
+                        self.assertEqual(rc, 0, out)
+                        self.assertEqual(pr.load(rid)["reports"][0]["late"], case == "late")
+                    if case == "unreadable":
+                        pr._record_path(rid).write_bytes(b"{")
+                    before = peer_message._read_pending(ref)
+                    expected = case not in ("final", "received")
+                    self.assertFalse(check(ref, 3599, hook))
+                    self.assertEqual(check(ref, 3600, hook), expected)
+                    after = peer_message._read_pending(ref)
+                    for key in ("state", "receipt", "actual_message_id"):
+                        self.assertEqual(after.get(key), before.get(key))
+                    if not expected:
+                        self.assertEqual(after, before)
+                        self.assertFalse(check(ref, 3600, not hook))
+                    duty = peer_obligations.ObligationStore().get("delay-" + ref)
+                    self.assertEqual(bool(duty), expected and not hook)
+                    if duty:
+                        self.assertTrue(check(ref, 3601, False))
+                        self.assertFalse(check(ref, 3601, True))
+
     def test_report_reaches_the_requester_as_one_line_and_names_the_report(self):
         request_id, _ = self.new_request()
         self.report(B, request_id, result="수정 후 병합 - head 7403b0a")

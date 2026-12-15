@@ -3710,9 +3710,17 @@ async function pendingPeerDeliveryV2(ctx, sid) {
       pendingPeerTrace(ctx, sid, "guard", "archived-held", { host: "v2" })
       return true
     }
-    const rows = await pendingPeerCommandAsync(sid)
+    // V1 still resumes existing native prompts in its original order.
+    // Only V2 rotates history checks, scoped to this registration.
+    const previous = registration?.pendingAfter
+    const rows = await pendingPeerCommandAsync(sid, [
+      "--v2-window", registration?.receiptAfter || "", previous?.prefix || "",
+    ])
     if (!Array.isArray(rows)) { pendingPeerTrace(ctx, sid, "pending", "pending-read-unavailable"); return "pending-read-unavailable" }
-    if (!rows.length) return "no-pending-rows"
+    if (!rows.length) {
+      if (registration) delete registration.pendingAfter
+      return "no-pending-rows"
+    }
     pendingPeerTrace(ctx, sid, "pending", "rows-found", { row_count: rows.length, host: "v2" })
     try { await bounded(client.wait({ sessionID: sid }), 1500) } catch {
       pendingPeerTrace(ctx, sid, "native-status", "not-idle", { host: "v2" })
@@ -3722,9 +3730,43 @@ async function pendingPeerDeliveryV2(ctx, sid) {
     if (!messages) { pendingPeerTrace(ctx, sid, "native-history", "unavailable", { host: "v2" }); return "history-unavailable" }
     let sent = false
     let permissionHeld
+    // Keep only the matching text digests from the skipped prefix. A
+    // different user message cannot invalidate them. If any match is gone,
+    // recheck from the beginning next pass before starting a new send.
+    const textKey = text => createHash("sha256").update(JSON.stringify(text)).digest("hex")
+    let skipped = rows.some(row => row?.v2_continued) ? previous?.skipped : null
+    let restart = false
+    if (skipped) {
+      const missing = new Map(skipped)
+      for (const message of messages) {
+        if (message?.info?.sessionID !== sid || message.info.role !== "user") continue
+        const key = textKey(promptText(message))
+        const since = missing.get(key)
+        if (since === 0 || (since !== undefined && nativeMessageTime(message.info) >= since)) missing.delete(key)
+        if (!missing.size) break
+      }
+      restart = missing.size > 0
+    }
+    if (registration) delete registration.pendingAfter
+    let foundUnmatched = false
     for (const row of rows.slice(0, 5)) {
       if (!row || typeof row.ref !== "string" || !row.ref || typeof row.text !== "string") continue
+      if (registration && (row.state === "queued" || row.state === "unverified")) {
+        registration.receiptAfter = row.ref
+      }
       const matches = exact(messages, row)
+      if (row.state === "pending" && restart && !matches.length) continue
+      if (registration && row.state === "pending" && !foundUnmatched && !restart) {
+        foundUnmatched = matches.length === 0
+        if (foundUnmatched) delete registration.pendingAfter
+        else if (row.v2_prefix) {
+          skipped ??= new Map()
+          const key = textKey(peerSendText(row))
+          const since = row.no_trailer ? Math.max(1, Number(row.created) * 1000 - 2000) : 0
+          skipped.set(key, Math.max(since, skipped.get(key) || 0))
+          registration.pendingAfter = { prefix: row.v2_prefix, skipped }
+        }
+      }
       if (matches.length > 1) continue // Ambiguous history is never an exact receipt.
       if (matches.length === 1) {
         const mid = matches[0].info.id
