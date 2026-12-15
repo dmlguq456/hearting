@@ -327,6 +327,8 @@ def _verification(record, stages, outcome):
         gates.append({"node": nid, "gate": stage.get("gate"), "passed": passed,
                       "reason": _text(tg.get("reason"), 48) or None})
     closed = (outcome or {}).get("closed_at") if isinstance((outcome or {}).get("closed_at"), str) else None
+    accepted = (closed and outcome.get("terminal_gate_proven") is False
+                and outcome.get("reason") == "accepted-by-parent")
     tests_found = _evidence(sentences, _TEST, (_CI,))
     review_notes = _evidence(sentences, _REVIEW, (_CI, _RECORD))
     shown = {row["text"] for row in tests_found + review_notes + ci}
@@ -352,6 +354,7 @@ def _verification(record, stages, outcome):
         "completion_gates": gates,
         "terminal_gate_proven": (outcome or {}).get("terminal_gate_proven") is True,
         "closed_at": closed,
+        **({"close_reason": "accepted-by-parent"} if accepted else {}),
         "finish_id": bool((outcome or {}).get("inline_finish_id")),
         # The first report sentence, unless it already shows as test, review or CI evidence.
         "result": result if result not in shown else None,
@@ -439,6 +442,14 @@ def _next_action(record, stages, verification, outcome, owner=None, inline=None,
 
 
 def _next_step(record, stages, verification, outcome, owner, inline, view):
+    if verification.get("close_reason") == "accepted-by-parent":
+        if __package__:
+            from .config import ui_text
+        elif __name__ == "__main__":
+            from fleet.config import ui_text
+        else:  # Callers can also load this reader by file path.
+            from tools.fleet.config import ui_text
+        return {"kind": "closed", "text": ui_text("route.close.accepted_by_parent")}
     if verification["closed_at"] and verification["terminal_gate_proven"]:
         return {"kind": "closed", "text": "closed · nothing pending"}
     if outcome is not None and verification["closed_at"] and not verification["terminal_gate_proven"]:
@@ -645,6 +656,8 @@ def summary_text(desc, current=True):
     if not desc:
         return ""
     verification = desc.get("verification") or {}
+    if verification.get("close_reason") == "accepted-by-parent":
+        return desc["next"]["text"]
     unit = _is_unit_route(desc)
     parts = [] if unit else ["%s·%s" % (_form_word(desc) or "unknown",
                                         _BASIS_WORD.get((desc.get("basis") or {}).get("kind"), "basis unrecorded"))]
@@ -764,7 +777,7 @@ def detail_lines(desc):
             lines.append(("path", "%s %s" % (link["label"], link["path"]), "dim"))
     nxt = desc.get("next") or {}
     lines.append(("next", nxt.get("text") or "·",
-                  "good" if nxt.get("kind") == "closed" else
+                  "good" if nxt.get("kind") == "closed" and not verification.get("close_reason") else
                   "bad" if nxt.get("kind") in ("resume", "attention", "no-response") else "info"))
     return lines
 
@@ -815,7 +828,7 @@ def codes(desc):
       ci none|recorded|same-head, ci_text (as written), ci_text_short (40-hex heads cut to 7),
       gate none|proven|unproven|failed, gate_reasons, gates ``[[node, gate, passed, reason]]``
       with passed "1" recorded pass, "0" recorded fail, "" no record; head (7), head_full,
-      closed_at (ISO);
+      closed_at (ISO), optional close_reason;
     * ``owner``: liveness, started_at (epoch seconds), elapsed_min, harness, attempt_id;
     * ``quoted``: ``[[label, text], ...]`` report sentences as written (never translate).
     Absent values are ``""``."""
@@ -859,6 +872,7 @@ def codes(desc):
                       for g in verification.get("completion_gates") or ()],
             "head": head[:7], "head_full": head,
             "closed_at": _s(verification.get("closed_at"), 40),
+            **({"close_reason": verification["close_reason"]} if verification.get("close_reason") else {}),
         },
         "owner": {"liveness": _s(owner.get("liveness"), 16), "started_at": _s(owner.get("started_at"), 24),
                   "elapsed_min": _s(owner.get("elapsed_min"), 12), "harness": _s(owner.get("harness"), 16),
