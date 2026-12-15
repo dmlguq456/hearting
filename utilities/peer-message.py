@@ -2495,11 +2495,11 @@ def _update_recipient_index(row, *, created, claude_seed=None):
             lists.setdefault(key, set()).add(field)
     for (harness, session_id), fields in lists.items():
         seed = (claude_seed[1] if claude_seed is not None and "rows" in fields
-                and (harness, session_id) == claude_seed[0] else ())
+                and (harness, session_id) == claude_seed[0] else None)
         _update_session_index(dispatch_root, harness, session_id, row, fields, created=created, seed=seed)
 
 
-def _update_session_index(dispatch_root, harness, session_id, row, fields, *, created, seed=()):
+def _update_session_index(dispatch_root, harness, session_id, row, fields, *, created, seed=None):
     """Apply one row write, retaining stale refs as hints for Claude.
 
     Every write first bumps the session's generation, so a publisher whose
@@ -2516,30 +2516,32 @@ def _update_session_index(dispatch_root, harness, session_id, row, fields, *, cr
             hints = harness == "claude"
             if (not _valid_index_payload(payload, harness, session_id, candidates=hints)
                     or hints and payload.get("source_roots") != [str(_pending_dir())]):
-                if not (hints and created and "rows" in fields and row["state"] == "pending"):
+                if not (hints and created and seed is not None and row["state"] == "pending"):
                     return
                 # This write and the intent lookup know individual refs, while
                 # the full recipient scan owns completeness.
-                payload = dict(_index_payload(harness, session_id, [], []), complete=False)
+                payload = dict(_index_payload(harness, session_id, [], [], sent=[]), complete=False)
             names = _pending_names(_pending_dir()) if payload["complete"] else None
             sent = payload.get("sent")
             if sent is not None and not _valid_index_entries(sent):
                 sent = None  # Unpublished or foreign: it stays unclaimed.
             current = {"rows": payload["rows"], "sent": sent}
             restored = False
-            if seed:
-                rows = {entry["ref"]: entry for entry in current["rows"]}
+            if seed is not None:
                 pending = _pending_dir()
-                for entry in seed:
-                    ref = entry["ref"]
-                    prior = rows.get(ref)
-                    if prior is not None and "claude_hook" in prior:
-                        continue  # Keep an intervening writer's observation.
-                    with contextlib.suppress(OSError):
-                        if (pending / (ref + ".json")).lstat().st_mtime_ns == entry["mtime_ns"]:
-                            restored |= prior is None
-                            rows[ref] = entry
-                current["rows"] = list(rows.values())
+                for field, entries in seed.items():
+                    indexed = {entry["ref"]: entry for entry in current[field] or ()}
+                    for entry in entries:
+                        ref = entry["ref"]
+                        prior = indexed.get(ref)
+                        if prior is not None and (field == "sent" or "claude_hook" in prior):
+                            continue  # Keep an intervening writer's observation.
+                        with contextlib.suppress(OSError):
+                            if (pending / (ref + ".json")).lstat().st_mtime_ns == entry["mtime_ns"]:
+                                restored |= prior is None
+                                indexed[ref] = entry
+                    if indexed:
+                        current[field] = list(indexed.values())
             own = row["ref"] + ".json"
             proven = [name for name in names or () if not (created and name == own)]
             # A non-received row this write adds to a list it was missing from
@@ -3081,9 +3083,11 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
         current_recipient = pending_delivery_recipient(row, read_context=read_context)
         receiver_match = recipient is not None and _same_transfer_session(current_recipient, recipient)
         sender_match = sender is not None and _same_transfer_session(row.get("from"), sender)
-        if (claude_seed is not None and expected is not None and row["state"] != "received"
-                and _index_key(current_recipient) == claude_seed[0]):
-            claude_seed[1].append(_pending_index_entry(row, expected.st_mtime_ns))
+        if claude_seed is not None and expected is not None and row["state"] != "received":
+            seed_key, entries = claude_seed
+            for field, endpoint in (("rows", current_recipient), ("sent", row["from"])):
+                if _index_key(endpoint) == seed_key:
+                    entries[field].append(_pending_index_entry(row, expected.st_mtime_ns))
         if observed is not None and expected is not None:
             entry = _pending_index_entry(row, expected.st_mtime_ns)
             if receiver_match:
@@ -3509,9 +3513,9 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
 
     claude_seed = None
     if defer and recipient.get("harness") == "claude" and _valid_transfer_endpoint(recipient):
-        # The intent lookup already walks these rows. Include a predecessor
-        # even if the last writer could not add it to the recipient's index.
-        claude_seed = (_index_key(recipient), [])
+        # Reuse the intent walk to find predecessors and outstanding sends,
+        # including refs that a previous writer could not index.
+        claude_seed = (_index_key(recipient), {"rows": [], "sent": []})
 
     def existing():
         for row in _pending_rows(strict=True, received_match=first_input_candidate,
@@ -3625,7 +3629,7 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
             pending["body_ref"] = transfer["body_ref"]
         if transfer and isinstance(transfer.get("display"), dict):
             pending["display"] = {key: transfer["display"][key] for key in ("form", "kind", "sha256")}
-        if claude_seed is not None and claude_seed[1]:
+        if claude_seed is not None:
             _save_pending(pending, claude_seed=claude_seed)
         else:
             _save_pending(pending)

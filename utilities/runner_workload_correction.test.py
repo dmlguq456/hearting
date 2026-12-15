@@ -996,11 +996,11 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
                 write_targets.add(str(target))
             return real_os_unlink(path, *args, **kwargs)
 
-        def checked_save_pending(row):
+        def checked_save_pending(row, **kwargs):
             assert_fixture_path(peer_message._pending_path(row["ref"]), "pending-row write")
             if monitoring[0] and phase[0] == "input":
                 counts["input_pending_writes"] += 1
-            return original_save_pending(row)
+            return original_save_pending(row, **kwargs)
 
         def checked_prepare_message(*args, **kwargs):
             result = original_prepare_message(*args, **kwargs)
