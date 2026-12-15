@@ -254,7 +254,7 @@ class ShellJob(TypedDict, total=False):
     description: Optional[str]          # Claude Bash ``description``, redacted as the command is
     cell_id: Optional[str]              # Codex 0.171 ``exec`` cell, and when it answered running
     cell_yield_at: Optional[float]
-    cell_exit_code: Optional[int]       # its named command's code, kept until a ``wait`` says the cell ended
+    cell_exit_code: Optional[int]       # its named command's code, separate from the cell's lifecycle
     started_at: Optional[float]
     start_source: Optional[str]
     native_event_at: Optional[float]
