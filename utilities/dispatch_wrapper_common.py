@@ -1556,6 +1556,7 @@ def _review_model_turn(args, context, *, route, route_path, current, harness, hi
         candidate = entry["candidate"]
         if hint and (candidate is None or hint != candidate["profile"]):
             context["detail"] = f"hint-differs-from-plan:{hint}"
+            context["hint_differs"] = True
         if entry["status"] == "same-model-selected":
             context.update({"status": "same-model-selected", "selected": True})
             return
