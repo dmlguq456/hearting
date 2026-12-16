@@ -3898,8 +3898,12 @@ one carrier.
   timed-out write is not typed again.
 - A row whose endpoint was not proven (`receipt=peer-endpoint-unverified`) is
   outside this class: no carrier can deliver it, so it keeps none and remains the
-  sender's one-hour notice target. After one hour the sender is notified for any
-  still-pending row.
+  sender's one-hour notice target. After one hour the sender is notified for
+  pending messages. Skip a new warning for the original or a follow-up of a
+  cancelled request revision when the requester cancelled it or automatic
+  closure recorded its notice to the requester. If the closure notice failed
+  or the cancellation is unclear, keep the warning. Delivery receipts and
+  warnings already issued stay unchanged.
 
 `peer-steward.py prompt` prints `prompted=queued` while the ref is pending or
 accepted by a native queue, and `prompted=true` only with the exact native

@@ -618,31 +618,6 @@ class UnreceivedWindowRequestTest(_Home):
         with mock.patch.object(steward_check, "_session_liveness", return_value="unknown"):
             self.assertEqual(steward_check._sent_open_requests([request_id], "codex", "sender"), set())
 
-    def test_no_delay_warning_after_the_window_close_notice(self):
-        # The expiry close already told the requester once (notice_ref set):
-        # at the one-hour boundary neither sender path warns again about the
-        # still-pending original.
-        pr, request_id = self.held_request()
-        since = pr.load(request_id)["updated"]
-        pr.maintain(now=since + pr.REASK_AFTER_SECONDS + 1)
-        pr.maintain(now=since + pr.REASK_AFTER_SECONDS + pr.EXPIRE_AFTER_REASK_SECONDS + 2)
-        record = pr.load(request_id)
-        self.assertEqual(record["state"], "cancelled")
-        self.assertTrue(record["cancel"]["notice_ref"])
-        (row,) = [item for item in self.rows()
-                  if item["ref"] == record["revisions"][0]["transfer_ref"]]
-        sender = {"harness": "codex", "session_id": "sender"}
-        for age in (3599, 3600):
-            with mock.patch.object(time, "time", return_value=row["created"] + age):
-                self.assertIsNone(peer._ensure_sender_delay_notice_if_due(
-                    pm._read_pending(row["ref"])))
-                stream = io.StringIO()
-                with mock.patch.object(pm, "_pending_rows", return_value=[pm._read_pending(row["ref"])]):
-                    pm.emit_peer_context(sender, stream=stream)
-                self.assertNotIn(row["ref"][:8], stream.getvalue())
-        after = pm._read_pending(row["ref"])
-        self.assertEqual((after["state"], after.get("sender_notice_at")), ("pending", None))
-
     def test_a_window_whose_native_ended_closes_its_duty_and_its_request(self):
         pr, request_id = self.held_request()
         (row,) = self.rows()
@@ -659,6 +634,31 @@ class UnreceivedWindowRequestTest(_Home):
         self.assertEqual((record["state"], record["cancel"]["reason"]), ("cancelled", pr.WINDOW_ENDED))
         self.assertTrue(record["cancel"]["notice_ref"])
         self.assertFalse(self.injects())
+
+        # Both paths see the pending original after the requester was told.
+        ref = row["ref"]
+        original = pm._read_pending(ref)
+        self.assertEqual(original["state"], "pending")
+        with mock.patch.object(time, "time", return_value=original["created"] + 3600):
+            self.assertIsNone(peer._ensure_sender_delay_notice_if_due(original))
+            stream = io.StringIO()
+            with mock.patch.object(pm, "_pending_rows", return_value=[original]):
+                pm.emit_peer_context({"harness": "codex", "session_id": "sender"}, stream=stream)
+            self.assertNotIn(ref[:8], stream.getvalue())
+        self.assertEqual(pm._read_pending(ref), original)
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_failed_close_notice_keeps_the_original_warning(self):
+        pr, request_id = self.held_request()
+        (row,) = self.rows()
+        with mock.patch.object(pr, "_age_send", side_effect=OSError("synthetic failure")):
+            pr.close_unreceived(request_id)
+        record = pr.load(request_id)
+        self.assertEqual(record["state"], "cancelled")
+        self.assertIsNone(record["cancel"]["notice_ref"])
+        with mock.patch.object(time, "time", return_value=row["created"] + 3600):
+            self.assertIsNotNone(peer._ensure_sender_delay_notice_if_due(row))
+        self.assertEqual(len(self.notices()), 1)
 
 
 class FirstInputGuardsTest(_Home):
