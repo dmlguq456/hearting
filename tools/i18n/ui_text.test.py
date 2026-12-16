@@ -89,6 +89,12 @@ class Resolution(unittest.TestCase):
     def test_reply_line_takes_only_a_plain_language_name(self):
         self.assertEqual(UI.reply_line("reply.summary_line", "ko-KR"),
                          "요약을 한국어로 써 주세요. 코드와 식별자는 그대로 둡니다.")
+        # A locale the screens read as Korean still gets the line: its own spelling is not written into it.
+        for name in ("ko_KR.UTF-8", "ko-KR.utf8"):
+            with self.subTest(name=name):
+                self.assertEqual(UI.normalize(name), "ko")
+                self.assertEqual(UI.reply_line("reply.summary_line", name),
+                                 "요약을 한국어로 써 주세요. 코드와 식별자는 그대로 둡니다.")
         for name in ("japanese", "Brazilian_Portuguese", "a" * 40):
             with self.subTest(name=name):
                 self.assertIn(name, UI.reply_line("reply.summary_line", name))
