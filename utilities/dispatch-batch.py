@@ -2719,9 +2719,14 @@ def batch_receipt(
 ) -> tuple[dict[str, object], bool]:
     order = {str(leg["attempt_id"]): index for index, leg in enumerate(legs)}
     results.sort(key=lambda leg: order[str(leg["attempt_id"])])
-    observed_models = [str(result.get("model", "")) for result in results]
-    if (len(results) == 2 and all(observed_models)
-            and observed_models[0] != observed_models[1] and "model" not in realized_axes):
+    from model_profile import model_identity
+    observed_identities = []
+    for result in results:
+        raw = result.get("model")
+        identity = model_identity(raw) if isinstance(raw, str) else ""
+        observed_identities.append(identity if identity != "-" else "")
+    if (len(results) == 2 and all(observed_identities)
+            and observed_identities[0] != observed_identities[1] and "model" not in realized_axes):
         realized_axes.append("model")
     if selection_diagnostics is not None:
         realized = {}
