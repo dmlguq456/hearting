@@ -2354,7 +2354,7 @@ for(const [tab,names,heights] of cases)for(const [height,questionRows,boxed] of 
  assert(rows.length<=height&&rows.at(-2).includes('7d 64%'),label);
  assert(!/\bLAB\b|SESSIONS|긴 문맥|분리 모델/.test(rows.join('\n')),label);
  // The tab row names the three tabs, the shown one's press target among them; a press on a name shows that tab.
- assert(rows.some(s=>/작업( \d+)? │ 요청 │ 기록/.test(s))&&['work','requests','records'].every(t=>v.hits.some(h=>h.action==='tab:'+t)),label);
+ assert(rows.some(s=>/작업( \d+)? │ 소통 │ 기록/.test(s))&&['work','requests','records'].every(t=>v.hits.some(h=>h.action==='tab:'+t)),label);
  // QUESTIONS: the summary's rows (the guide line stands under them while there is room), the others: their rows.
  // (With room, in the box: its content rows `│ │ … │ │`, its bottom line the section's last row.)
  const summary=sec.QUESTIONS.rows.filter(s=>!/입력창에 답/.test(s)&&!s.startsWith('│ ╰'));
@@ -3384,14 +3384,14 @@ for(const width of [32,38]){
  const head=v.rows.find(r=>r.some(p=>p.text==='DISPATCH')),count=head.find(p=>p.text==='1'),name=head.find(p=>p.text==='DISPATCH');
  assert(count&&count.fg===186&&name&&name.fg===117&&parts.find(p=>p.text==='╭').fg===60,JSON.stringify([count,name]));
  // The work tab has no request row to press: nothing under the tab row opens MESSAGES or shows the requests tab (the tab row's own press stays).
- const rows=text(v),tabs=rows.findIndex(s=>/작업( \d+)? │ 요청 1 │ 기록/.test(s));
+ const rows=text(v),tabs=rows.findIndex(s=>/작업( \d+)? │ 소통 1 │ 기록/.test(s));
  // (12-02: the rule under the tab row presses as the tab row does)
  assert(tabs>0&&!rows.some(s=>s.includes('←'))&&!v.hits.some(h=>h.row>tabs+1&&(h.action==='popup:MESSAGES'||h.action==='tab:requests')),JSON.stringify(v.hits));
 }
 // The requests tab: the box's top line and each request's rows press the MESSAGES popup; the tab names press their tab.
 {const v=render(38,30,{tab:'requests'}),rows=text(v),top=rows.findIndex(s=>s.includes('3 REQUESTS'));
  assert(top>0&&v.hits.some(h=>h.row===top&&h.action==='popup:MESSAGES')&&v.hits.some(h=>h.row===top+1&&h.action==='popup:MESSAGES'),JSON.stringify(v.hits));
- const tabs=rows.findIndex(s=>/작업( \d+)? │ 요청 1 │ 기록/.test(s));
+ const tabs=rows.findIndex(s=>/작업( \d+)? │ 소통 1 │ 기록/.test(s));
  assert(tabs>0&&['work','requests','records'].every(t=>v.hits.some(h=>h.row===tabs&&h.action==='tab:'+t)),JSON.stringify(v.hits));}
 """)
 

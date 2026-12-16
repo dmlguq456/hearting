@@ -1583,6 +1583,10 @@ def render_line(record, role, *, revision=None, label="", report=None, body_line
     requester, recipient = _name(record["requester"]), _name(record["recipient"])
     if role in ("request", "followup"):
         parts = ["[요청 %s] [%s] → [%s]" % (request_id, requester, recipient), title]
+        # 12-16: a discussion says so, with its deadline (the head stays `[요청 `: the kind is read from it).
+        if discussion_revision(record, revision or 1):
+            with contextlib.suppress(OverflowError, OSError, ValueError):
+                parts.append("토론 · 마감 %s" % time.strftime("%H:%M", time.localtime(record["discussion_deadline"])))
         if revision and (label or revision > 1):
             parts.append(("판 %d %s" % (revision, clean(label, 80))).strip())
         if role == "followup":

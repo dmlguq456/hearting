@@ -421,7 +421,7 @@ class _RequestScenario(WatchWakeScenario):
     @staticmethod
     def requests_tab(tui, layout):
         """The screen with the panel's requests tab shown: beside the native area the requests stand there alone (12-02), so a press on
-        the requests tab's name in the tab row (`작업 │ 요청 │ 기록`, `Work │ Requests │ Records`: the screen language's, from the
+        the requests tab's name in the tab row (`작업 │ 소통 │ 기록`, `Work │ Talk │ Records`: the screen language's, from the
         catalog), as a terminal sends it, comes first. The tab row is looked for in the panel's cells alone, where its host placed them
         (``layout``): a conversation row with the same words is never pressed. Where the panel shows no tab row (under the native area,
         folded) the screen as it is."""

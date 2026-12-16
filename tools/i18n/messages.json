@@ -2418,6 +2418,54 @@
    "en": "waiting for direction",
    "ko": "방향 확인 대기"
   },
+  "fleet.session_panel.discussion_deadline": {
+   "en": "deadline",
+   "ko": "마감"
+  },
+  "fleet.session_panel.discussion_done": {
+   "en": "done",
+   "ko": "끝"
+  },
+  "fleet.session_panel.discussion_evidence": {
+   "en": "basis:",
+   "ko": "근거:"
+  },
+  "fleet.session_panel.discussion_followup": {
+   "en": "follow-up",
+   "ko": "추가 확인"
+  },
+  "fleet.session_panel.discussion_head": {
+   "en": "discussion {id} · deadline {deadline}",
+   "ko": "토론 {id} · 마감 {deadline}"
+  },
+  "fleet.session_panel.discussion_left": {
+   "en": "{n}m",
+   "ko": "{n}분"
+  },
+  "fleet.session_panel.discussion_next": {
+   "en": "next:",
+   "ko": "다음:"
+  },
+  "fleet.session_panel.discussion_opening": {
+   "en": "opening",
+   "ko": "여는 글"
+  },
+  "fleet.session_panel.discussion_remaining": {
+   "en": "dissent:",
+   "ko": "남은 이견:"
+  },
+  "fleet.session_panel.discussion_result": {
+   "en": "conclusion:",
+   "ko": "결론:"
+  },
+  "fleet.session_panel.discussion_synthesis": {
+   "en": "synthesis",
+   "ko": "종합"
+  },
+  "fleet.session_panel.discussion_turn_followup": {
+   "en": "check",
+   "ko": "확인"
+  },
   "fleet.session_panel.evidence_brief": {
    "en": "Report",
    "ko": "보고"
@@ -3363,8 +3411,8 @@
    "ko": "기록"
   },
   "fleet.session_panel.tab_requests": {
-   "en": "Requests",
-   "ko": "요청"
+   "en": "Talk",
+   "ko": "소통"
   },
   "fleet.session_panel.tab_work": {
    "en": "Work",

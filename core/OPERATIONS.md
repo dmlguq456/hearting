@@ -3983,6 +3983,12 @@ either ID. Cancelling either opening revision stops both attached opening
 revisions. A deadline, stop or new revision preserves a synthesis of the replies
 already secured.
 
+People see a discussion apart from ordinary requests (display only): the shell
+panel's `소통` (`Talk`) tab draws one `DISCUSSION` box for it (a three-session one's
+two records together) with each session's turns, whose turn is next and, once it
+ended, the conclusion, remaining disagreement and evidence; the receiving window's
+notice line adds `토론 · 마감 HH:MM`; Fleet's LINKS reads `DISCUSSION`.
+
 A lost native response is reconciled from exact persisted history before continuing
 the same ref. Duplicate or ambiguous matches are left pending without resubmitting
 the body. OpenCode additionally requires the exact selected root SID, native idle

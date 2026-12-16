@@ -73,7 +73,7 @@ function model(c){
   ...(c.warn?{warning:'FAILED · check the review'}:{}),
   requests:reqs(c.rin??2,c.rout??0),messages:msgs(c.msgs??0,c.mkind),
   status_doc:{word:'STATUS',has_doc:true,total:5,items:STI.slice(0,c.stItems??0)},
-  ...(c.en?{labels:{tab_work:'Work',tab_requests:'Requests',tab_records:'Records'}}:{}),
+  ...(c.en?{labels:{tab_work:'Work',tab_requests:'Talk',tab_records:'Records'}}:{}),
   backlog_doc:{word:'BACKLOG',has_doc:true,total:128,more:false,counts:{fix:20,task:90,note:10,tbd:8,topics:39,items:128},items:ITEMS.slice(0,c.items??8)},
   memory_items:memOf(c.mem??6,c.memkind),...(c.resources?{resources:RES}:{}),
   usage:['claude','codex','opencode'].map(harness=>({harness,parts:[P('7d 52%')]}))};}
@@ -99,7 +99,9 @@ const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!
 // 12-01 (the person: "request 형식에 모델명은 제외하게끔 하자. 모델은 바뀔수가 있으니까. 하네스까지만 쓰면 될것 같네.."): a request's
 // own row (the mark first) is the one intended difference from the before renderer; the digest compares everything else.
 const REQUEST_ROW=r=>/^│ │ [→←✓✕] /.test(r.map(p=>p.text).join(''));
-const digest=v=>crypto.createHash('sha256').update(JSON.stringify({...v,rows:v.rows.map((r,i)=>i?r:unflag(r)).filter(r=>!REQUEST_ROW(r)),
+// (12-16: the second tab's new name, `소통` for `요청`, is an intended difference too: it is read as the old name.)
+const renamed=r=>r.map(p=>/^소통( |$)/.test(p.text)?{...p,text:p.text.replace(/^소통/,'요청')}:p);
+const digest=v=>crypto.createHash('sha256').update(JSON.stringify({...v,rows:v.rows.map((r,i)=>i?renamed(r):unflag(r)).filter(r=>!REQUEST_ROW(r)),
   hits:v.hits.filter(h=>h.action!=='steward')})).digest('hex');
 const draw=a=>{globalThis.__calls=0;const v=pv.render(a);return {digest:digest(v),calls:globalThis.__calls};};
 // The other tabs' answer, as the tab drawn asks it.
