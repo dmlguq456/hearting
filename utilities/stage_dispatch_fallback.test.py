@@ -3728,6 +3728,18 @@ class FallbackTest(unittest.TestCase):
                                      route=self._pinned_balanced_route(pin="codex",target="review"))
   self.assertEqual((tried,context["review_model"]["harness"],context["review_model"]["status"]),
                    (["codex"],"codex","same-model"))
+ def test_a_capacity_retry_passes_over_the_producers_model_when_the_cascade_holds_another(self):
+  cascade=[("model-a","high"),("model-b","high"),("model-c","medium")]
+  route,node={"route_id":"rt-x"},{"id":"impl-review","kind":"review-worker"}
+  with mock.patch.object(F,"capacity_cascade",return_value=cascade), \
+       mock.patch.object(F,"_adapter_models_conf",return_value={}):
+   with mock.patch("model_profile.review_producer_models",return_value=["model-b"]):
+    self.assertEqual(F._cascade_past_producer(route,node,self.jobs,"claude","model-b","high"),("model-c","medium"))
+   # the last entry is the producer's model: the cascade runs as configured, and the launcher says so
+   with mock.patch("model_profile.review_producer_models",return_value=["model-c"]):
+    self.assertEqual(F._cascade_past_producer(route,node,self.jobs,"claude","model-c","medium"),("model-c","medium"))
+   with mock.patch("model_profile.review_producer_models",return_value=[]):
+    self.assertEqual(F._cascade_past_producer(route,node,self.jobs,"claude","model-b","high"),("model-b","high"))
  def test_a_review_with_no_known_producer_keeps_todays_order(self):
   today=self._closure_rank(leader="codex")
   context,tried=self._review_context([],leader="codex")

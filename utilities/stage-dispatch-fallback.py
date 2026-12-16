@@ -966,6 +966,23 @@ def _review_model_choice(route, node, ranked, jobs, *, movable):
         return None
 
 
+def _cascade_past_producer(route, node, jobs, harness, model, paired):
+    """The first cascade entry from ``model`` on that is not this review leg's producer model, else
+    ``model`` itself; any other node, or an unreadable record, keeps ``model``."""
+    try:
+        from model_profile import review_producer_models, same_model
+        producers = review_producer_models(route, node, jobs)
+        current, steps = (model, paired), len(capacity_cascade(harness))
+        while producers and same_model(current[0], producers) and steps > 0:
+            further = capacity_cascade_next(harness, current[0])
+            if not further:
+                return model, paired  # every later entry is a producer model: the cascade as configured
+            current, steps = further, steps - 1
+        return current
+    except Exception:  # noqa: BLE001 -- the cascade stays as configured
+        return model, paired
+
+
 def review_model_lines(context) -> list[str]:
     """The receipt lines for a review leg's model choice; [] when nothing was compared."""
     choice = (context or {}).get("review_model")
@@ -2252,6 +2269,9 @@ def capacity_retry(
         derived = capacity_cascade_next(harness, failed_model)
         if derived:
             alt_model, alt_paired = derived
+            # A review leg's cascade passes over its producer's model when the cascade holds another
+            # (CONVENTIONS §1.1); without one it runs that model and its receipt says so.
+            alt_model, alt_paired = _cascade_past_producer(route, node, args.jobs, harness, alt_model, alt_paired)
     rejected = ""
     if not alt_model or not alt_paired:
         rejected = "capacity-alternative-unpaired"

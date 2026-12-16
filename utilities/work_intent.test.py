@@ -800,8 +800,8 @@ class HarnessChoiceLineTest(unittest.TestCase):
                           {"id": "one-shot", "kind": "capability-owner", "worker_type": "owner",
                            "dispatch_depth": 1, "depends_on": ["impl-review"]}]}
 
-    def lines(self, route, scores, launches=None):
-        return WI.harness_choice_lines(route, scores=scores, launches=launches)
+    def lines(self, route, scores, launches=None, enabled=("claude", "codex", "opencode")):
+        return WI.harness_choice_lines(route, scores=scores, launches=launches, enabled=enabled)
 
     def test_a_named_harness_shows_a_line_only_when_automatic_allocation_differs(self):
         named = self.route(owner="codex", review_profile="light")
@@ -820,7 +820,35 @@ class HarnessChoiceLineTest(unittest.TestCase):
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("검토: impl-review claude — 만든 쪽(one-shot)과 같은 "), lines[0])
         self.assertIn("(balanced)으로 · 등급 유지면 codex ", lines[0])
+        self.assertIn("(이 route의 검토 모두)", lines[0])  # `--pin review=` places every review node
         self.assertTrue(lines[0].endswith("남은 사용량 claude 94% · codex 30%"), lines[0])
+
+    def test_a_review_line_appears_only_with_a_harness_that_keeps_the_tier(self):
+        # "Keep the tier" needs an enabled harness outside the usage gate on another model; without
+        # one there is nothing to choose, so the line is left out.
+        for case, scores, enabled in (("gated", {"claude": 94.0, "codex": 10.0, "opencode": None}, None),
+                                      ("unknown", {"claude": 94.0, "codex": None, "opencode": None}, None),
+                                      ("disabled", {"claude": 94.0, "codex": 30.0, "opencode": None},
+                                       ("claude", "opencode"))):
+            with self.subTest(case=case):
+                kwargs = {"enabled": enabled} if enabled else {}
+                self.assertEqual(self.lines(self.route(), scores, **kwargs), [])
+
+    def test_a_named_harness_line_needs_a_clear_open_alternative(self):
+        named = self.route(owner="codex", review_profile="light")
+        for case, scores in (("equal", {"claude": 80.0, "codex": 80.0, "opencode": None}),
+                             (f"within {WI.NEAR_EQUAL_USAGE_POINTS} points", {"claude": 80.0, "codex": 71.0, "opencode": None}),
+                             ("automatic pick past the gate", {"claude": 15.0, "codex": 5.0, "opencode": None})):
+            with self.subTest(case=case):
+                self.assertEqual(self.lines(named, scores), [])
+        self.assertEqual(len(self.lines(named, {"claude": 80.0, "codex": 60.0, "opencode": None})), 1)
+        # a harness the user turned off is never the automatic pick the line proposes
+        three = self.route(owner="claude", review_profile="light")
+        three["owner_harness_policy"] = {"primary": ["claude", "codex", "opencode"], "relief": [],
+                                         "last_resort": [], "promote_relief_below": 0}
+        scores = {"claude": 20.0, "codex": 20.0, "opencode": 99.0}
+        self.assertIn("자동 배분이면 opencode", self.lines(three, scores)[0])
+        self.assertEqual(self.lines(three, scores, enabled=("claude", "codex")), [])
 
     def test_a_clear_setup_shows_nothing(self):
         scores = {"claude": 94.0, "codex": 30.0, "opencode": None}
@@ -843,8 +871,10 @@ class HarnessChoiceLineTest(unittest.TestCase):
         route = {"route_id": "rt-6666666666666666", "capability": "autopilot-code", "artifact_root": str(root),
                  "work_request": {"text": "의도: 검토 독립을 본다"}}
         self.assertNotIn("만든 쪽과 같은 모델", WI.completion_summary(route, report))
-        text = WI.completion_summary(route, report, same_model=[("impl-review", "gpt-6-luna")])
-        self.assertIn("만든 쪽과 같은 모델로 한 검토(다른 모델 없음): impl-review (gpt-6-luna)", text)
+        text = WI.completion_summary(route, report, same_model=[
+            ("impl-review", "gpt-6-luna", "same-model"), ("impl-review-alternative", "fable", "same-model-selected")])
+        self.assertIn("만든 쪽과 같은 모델로 한 검토: impl-review (gpt-6-luna · 쓸 수 있는 다른 모델 없음), "
+                      "impl-review-alternative (fable · 고른 등급 그대로)", text)
 
 
 class CompletionSummaryLanguageTest(unittest.TestCase):

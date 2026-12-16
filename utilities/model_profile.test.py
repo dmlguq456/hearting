@@ -997,6 +997,52 @@ class ReviewModelChoiceTest(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertNotIn(result["model"], (sonnet, self.model("claude", "deep")))
 
+    def test_one_model_under_two_provider_routes_is_the_same_model(self):
+        # OpenCode serves one model under `opencode` and `opencode-go` (its catalog gives both the
+        # same family, release and limits); a bare name is that model too.
+        self.assertTrue(PROFILE.same_model("opencode/muse-ember-1.1-free", ["opencode-go/muse-ember-1.1-free"]))
+        self.assertTrue(PROFILE.same_model("openai/gpt-6.2-sol", ["gpt-6.2-sol"]))
+        self.assertFalse(PROFILE.same_model("opencode-go/muse-spark-1.3-contributor", ["opencode-go/muse-ember-1.1-free"]))
+        self.assertFalse(PROFILE.same_model("", [""]))
+        choice = PROFILE.review_model_choice(
+            ["opencode"], "light", ["opencode/" + PROFILE.model_identity(self.model("opencode", "light"))],
+            config_for=lambda adapter: self.CONFIGS[adapter])
+        self.assertNotEqual(choice["status"], "distinct")
+
+    def plan(self, legs):
+        return PROFILE.review_rotation_plan(legs, config_for=lambda adapter: self.CONFIGS[adapter])
+
+    def test_a_selected_top_leg_keeps_its_tier_in_the_plan(self):
+        top = self.model("claude", "top")
+        for legs in ([{"id": "r", "harness": "claude", "profile": "top", "index": 0, "producers": [top]}],
+                     [{"id": "r", "harness": "claude", "profile": "top", "index": 0, "producers": [top]},
+                      {"id": "a", "harness": "codex", "profile": "light", "index": 1, "producers": [top]}]):
+            with self.subTest(width=len(legs)):
+                entry = self.plan(legs)["r"]
+                self.assertEqual((entry["status"], entry["candidate"]), ("same-model-selected", None))
+        self.assertIsNone(self.choose(["claude"], "top", [top]))
+
+    def test_the_plan_turns_both_legs_on_the_producers_model_to_two_other_models(self):
+        opus = self.model("claude", "deep")
+        legs = [{"id": "r", "harness": "claude", "profile": "deep", "index": 0, "producers": [opus]},
+                {"id": "a", "harness": "claude", "profile": "balanced-deep", "index": 1, "producers": [opus]}]
+        plan = self.plan(legs)
+        self.assertEqual((plan["a"]["status"], plan["r"]["status"]), ("pair", "producer"))
+        models = [plan[leg]["candidate"]["model"] for leg in ("r", "a")]
+        self.assertNotIn(opus, models)
+        self.assertEqual(len(set(models)), 2)
+        # the same plan from the other order: every reader agrees
+        self.assertEqual(self.plan(list(reversed(legs))), plan)
+
+    def test_a_pair_without_a_producer_keeps_the_sibling_rule(self):
+        legs = [{"id": "p", "harness": "claude", "profile": "deep", "index": 0, "producers": []},
+                {"id": "q", "harness": "claude", "profile": "balanced-deep", "index": 1, "producers": []}]
+        plan = self.plan(legs)
+        expected = PROFILE.pair_model_rotation("claude", self.CONFIGS["claude"], "balanced-deep",
+                                               self.model("claude", "deep"))
+        self.assertEqual((plan["q"]["status"], plan["q"]["candidate"]), ("pair", expected))
+        self.assertEqual(plan["p"]["status"], "distinct")
+
     def test_the_producer_is_the_predecessor_or_the_one_shot_owner(self):
         team = {"route_id": "rt-team", "nodes": [
             {"id": "execute", "kind": "pipeline-stage"},

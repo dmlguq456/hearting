@@ -218,11 +218,18 @@ class WrapperCommonTest(unittest.TestCase):
             self.assertEqual((settings["profile"], args.model_profile), ("balanced", "balanced-deep"))
             self.assertEqual(receipt["model_diversity"], "rotated")
             self.assertEqual(receipt["model_diversity_from"], f"balanced-deep/{same}")
-            for hint, status in (("light", "unverified-kept-sealed"), (None, "same-model")):
-                with self.subTest(hint=hint):
-                    args = self._review_args(td, producer_model=same, hint=hint)
-                    context = C.prepare_pair_model_rotation(args, harness="claude")
-                    self.assertEqual((context["status"], context["profile"]), (status, "balanced-deep"))
+            args = self._review_args(td, producer_model=same, hint="light")
+            context = C.prepare_pair_model_rotation(args, harness="claude")
+            self.assertEqual((context["status"], context["profile"]), ("unverified-kept-sealed", "balanced-deep"))
+            # Without the selector's hint (a later fallback hop, a direct start) the leg takes the
+            # same turn itself; with that model out of usage it runs its own and says so.
+            args = self._review_args(td, producer_model=same, hint=None)
+            context = C.prepare_pair_model_rotation(args, harness="claude")
+            self.assertEqual((context["status"], context["profile"]), ("rotated", "balanced"))
+            with mock.patch("dispatch_capacity_evidence.usage_states", return_value={"claude": "limited(test)"}):
+                args = self._review_args(td, producer_model=same, hint=None)
+                context = C.prepare_pair_model_rotation(args, harness="claude")
+            self.assertEqual((context["status"], context["profile"]), ("same-model", "balanced-deep"))
             args = self._review_args(td, producer_model=other, hint=None)
             self.assertEqual(C.prepare_pair_model_rotation(args, harness="claude")["status"], "distinct")
 
@@ -245,6 +252,103 @@ class WrapperCommonTest(unittest.TestCase):
         self.assertEqual((context["status"], context["profile"]), ("same-model", "light"))
         self.assertEqual(receipt["model_diversity"], "same-model")
         self.assertEqual(receipt["model_diversity_from"], f"light/{light}")
+
+    def _sealed(self, args, profile):
+        from model_profile import resolve_profile_demand
+        route = json.loads(Path(args.route_file).read_text())
+        route["nodes"][1]["model_profile"] = profile
+        route["nodes"][1]["profile_selection"] = resolve_profile_demand(None, explicit_profile=profile)
+        Path(args.route_file).write_text(json.dumps(route))
+        args.model_profile = profile
+        return route
+
+    def test_a_person_selected_top_review_keeps_its_tier_on_every_path(self):
+        # A `top` review on its producer's top model is not turned, whatever hint arrives (an older
+        # selector's, or none), and the record says the person's tier was kept.
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        config, _ = resolve_config("claude", source_root=ROOT)
+        top = resolve_profile_values("claude", config, "top")["model"]
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch("dispatch_capacity_evidence.usage_states", return_value={"claude": "ok"}):
+            for hint in ("deep", None):
+                with self.subTest(hint=hint):
+                    args = self._review_args(td, producer_model=top, hint=hint)
+                    self._sealed(args, "top")
+                    context = C.prepare_pair_model_rotation(args, harness="claude")
+                    self.assertEqual((context["status"], context["profile"]), ("same-model-selected", "top"))
+
+    def _group_review(self, td, *, producer_model, profiles, harnesses, hint, node):
+        """A review pair on a known producer, launched through the batch reservation mocks."""
+        from model_profile import resolve_profile_demand
+        args = self._review_args(td, producer_model=producer_model, hint=hint)
+        route = json.loads(Path(args.route_file).read_text())
+        route["nodes"] = [route["nodes"][0]] + [
+            {"id": name, "kind": "review-worker", "depends_on": ["execute"], "parallel_group": "impl-review",
+             "parallel_leg_index": index, "model_profile": profile, "profile_demand": None,
+             "profile_selection": resolve_profile_demand(None, explicit_profile=profile)}
+            for index, (name, profile) in enumerate(zip(("impl-review", "impl-review-alternative"), profiles))]
+        Path(args.route_file).write_text(json.dumps(route))
+        args.route_node = node
+        args.model_profile = dict(zip(("impl-review", "impl-review-alternative"), profiles))[node]
+        manifest = {"members": [
+            {"route_node": name, "model_profile": profile, "harness": harness}
+            for name, profile, harness in zip(("impl-review", "impl-review-alternative"), profiles, harnesses)]}
+        stack = [mock.patch.dict(os.environ, {"AGENT_MODEL_GOVERNOR_RESERVATION_TOKEN": "token-fixture"}),
+                 mock.patch("dispatch_contract.replica_batch_expectation", return_value={}),
+                 mock.patch("dispatch_contract.resolve_model_governor_root", return_value=Path(td) / "governor"),
+                 split_patch("dispatch_contract._governor_json",
+                             return_value={"state": "unclaimed", "batch_manifest": manifest}),
+                 mock.patch("route_authority.require_batch_reservation"),
+                 mock.patch("replica_batch_contract.verify_manifest", return_value=(manifest, "digest", {})),
+                 mock.patch("dispatch_capacity_evidence.usage_states",
+                            return_value={harness: "ok" for harness in harnesses})]
+        for patch in stack:
+            patch.start()
+        try:
+            harness = dict(zip(("impl-review", "impl-review-alternative"), harnesses))[node]
+            return C.prepare_pair_model_rotation(args, harness=harness)
+        finally:
+            for patch in reversed(stack):
+                patch.stop()
+
+    def test_review_pair_legs_follow_the_shared_plan(self):
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        config, _ = resolve_config("claude", source_root=ROOT)
+        top = resolve_profile_values("claude", config, "top")["model"]
+        opus = resolve_profile_values("claude", config, "deep")["model"]
+        with tempfile.TemporaryDirectory() as td:
+            # a `top` leg with an older batch's hint keeps top
+            context = self._group_review(td, producer_model=top, profiles=("top", "light"),
+                                         harnesses=("claude", "codex"), hint="deep", node="impl-review")
+            self.assertEqual((context["status"], context["profile"]), ("same-model-selected", "top"))
+            # both legs on the producer's model: each verifies its own turn of the same plan
+            turned = {}
+            # the pair rule turns the lower leg first; the other leg then avoids that model too
+            for node, hint in (("impl-review", "light"), ("impl-review-alternative", "balanced")):
+                context = self._group_review(td, producer_model=opus, profiles=("deep", "balanced-deep"),
+                                             harnesses=("claude", "claude"), hint=hint, node=node)
+                turned[node] = (context["status"], context["profile"])
+            self.assertEqual(turned, {"impl-review": ("rotated", "light"),
+                                      "impl-review-alternative": ("rotated", "balanced")})
+            # a leg whose turn the batch left out runs its own model and says so
+            context = self._group_review(td, producer_model=opus, profiles=("deep", "balanced-deep"),
+                                         harnesses=("claude", "claude"), hint=None, node="impl-review")
+            self.assertEqual((context["status"], context["profile"]), ("same-model", "deep"))
+
+    def test_a_capacity_retry_on_the_producers_model_says_so(self):
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        config, _ = resolve_config("claude", source_root=ROOT)
+        sonnet = resolve_profile_values("claude", config, "balanced")["model"]
+        with tempfile.TemporaryDirectory() as td:
+            for model, retry, status in ((sonnet, 1, "same-model"), ("another-model", 1, "explicit-model"),
+                                         (sonnet, 0, "explicit-model")):
+                with self.subTest(model=model, retry=retry):
+                    args = self._review_args(td, producer_model=sonnet, hint=None)
+                    args.model, args.capacity_retry = model, retry
+                    self.assertEqual(C.prepare_pair_model_rotation(args, harness="claude")["status"], status)
 
     def test_frame_pair_uses_the_first_registry_rows_actual_model(self):
         from model_config import resolve_config

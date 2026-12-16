@@ -477,9 +477,9 @@ def pair_model_rotation(
     config mapping and own the evidence and capacity checks around the result.
     Profile order is a deterministic selection order, not a quality ranking.
     ``avoid_models`` names further models the result must not be (a review's
-    producer models, ``review_producer_models``).
+    producer models, ``review_producer_models``), compared by ``model_identity``.
     """
-    avoid = {str(model) for model in avoid_models or () if model}
+    avoid = [str(model) for model in avoid_models or () if model]
     if own_profile not in KNOWN_PROFILES:
         raise ModelProfileError(f"unknown model profile: {own_profile!r}")
     if not isinstance(sibling_model, str) or not sibling_model:
@@ -504,12 +504,78 @@ def pair_model_rotation(
         except ImportError:
             from utilities.model_config import main_session_only_models
         if (resolved["model"] == sibling_model or resolved["model"] == sealed["model"]
-                or resolved["model"] in avoid):
+                or same_model(resolved["model"], avoid)):
             continue
         if resolved["model"] in main_session_only_models(config):
             continue
         return resolved
     return None
+
+
+def model_identity(model) -> str:
+    """The model a name runs, whichever provider route serves it: `opencode/x`, `opencode-go/x` and
+    `x` are one model (OpenCode's catalog lists a model it serves under both of its providers with
+    the same family, release and limits; only the price differs). Lower-cased; "" for no name."""
+    text = str(model or "").strip().lower()
+    return text.rsplit("/", 1)[-1] if text else ""
+
+
+def same_model(model, models) -> bool:
+    """Whether ``model`` is one of ``models`` by ``model_identity``."""
+    key = model_identity(model)
+    return bool(key) and any(model_identity(other) == key for other in models or ())
+
+
+def review_rotation_plan(legs, *, config_for) -> dict[str, dict]:
+    """What each leg of one launch runs -- a single review leg, or a width-two pair -- so that no
+    review judges with the model its producer ran and a same-harness pair keeps two models.
+
+    ``legs``: one or two mappings with ``id``, ``harness``, ``profile``, ``index`` and
+    ``producers`` (the producer models; empty for a leg that is not a review). The batch that
+    places a pair and the launcher that starts each leg compute the same plan from the same route
+    and registry, so neither trusts the other's word. Returns ``{id: {"status", "own",
+    "candidate"}}``:
+
+    - ``pair``: a same-harness pair on one model turns its lower leg, exactly as before this rule
+      (a review leg's turn also avoids its producer models);
+    - ``producer``: a review leg on its producer's model turns to the next declared profile of its
+      harness whose model differs from its producers and from the other leg;
+    - ``same-model``: on its producer's model with no other model to turn to;
+    - ``same-model-selected``: on its producer's model, but sealed at the person-selected `top`,
+      which keeps its tier (only a pair clash turns a `top` leg, as before);
+    - ``unavailable``: a pair clash with nothing to turn to; ``distinct``: nothing to change.
+
+    Usage limits are the caller's to check. Raises ``ModelProfileError`` for an unresolvable leg."""
+    legs = sorted(legs, key=lambda item: int(item.get("index", 0)))  # the same order for every reader
+    own = {leg["id"]: resolve_profile_values(leg["harness"], config_for(leg["harness"]),
+                                             str(leg["profile"]))["model"] for leg in legs}
+    effective = dict(own)
+    plan = {leg["id"]: {"status": "distinct", "own": own[leg["id"]], "candidate": None} for leg in legs}
+    if len(legs) == 2 and legs[0]["harness"] == legs[1]["harness"] and own[legs[0]["id"]] == own[legs[1]["id"]]:
+        order = {name: index for index, name in enumerate((TOP_PROFILE, "deep", "balanced-deep", "balanced", "light"))}
+        leg = max(legs, key=lambda item: (order.get(str(item["profile"]), -1), int(item.get("index", 0))))
+        other = legs[1] if leg is legs[0] else legs[0]
+        candidate = pair_model_rotation(leg["harness"], config_for(leg["harness"]), str(leg["profile"]),
+                                        own[other["id"]], avoid_models=leg.get("producers") or ())
+        plan[leg["id"]] = {"status": "pair" if candidate else "unavailable", "own": own[leg["id"]],
+                           "candidate": candidate}
+        if candidate:
+            effective[leg["id"]] = candidate["model"]
+    for leg in legs:
+        producers = leg.get("producers") or ()
+        if plan[leg["id"]]["status"] != "distinct" or not same_model(own[leg["id"]], producers):
+            continue
+        if leg["profile"] == TOP_PROFILE:
+            plan[leg["id"]]["status"] = "same-model-selected"
+            continue
+        others = [effective[item["id"]] for item in legs if item is not leg]
+        candidate = pair_model_rotation(leg["harness"], config_for(leg["harness"]), str(leg["profile"]),
+                                        own[leg["id"]], avoid_models=[*producers, *others])
+        plan[leg["id"]] = {"status": "producer" if candidate else "same-model", "own": own[leg["id"]],
+                           "candidate": candidate}
+        if candidate:
+            effective[leg["id"]] = candidate["model"]
+    return plan
 
 
 def review_producer_nodes(route, node) -> list[str]:
@@ -578,7 +644,7 @@ def review_model_choice(order, sealed_profile, producer_models, *, config_for, m
         if not index:
             head_model = own
         base = {"harness": harness, "sealed_profile": str(sealed_profile), "producer_models": avoid}
-        if own not in avoid:
+        if not same_model(own, avoid):
             return {**base, "status": "distinct" if not index else "moved", "profile": None, "model": own}
         try:
             rotated = pair_model_rotation(harness, config, str(sealed_profile), own, avoid_models=avoid)

@@ -204,10 +204,58 @@ class PairModelProposalTest(unittest.TestCase):
                 turned = resolve_profile_values("claude", config, profiles["impl-review"])["model"]
                 self.assertNotEqual(turned, producer)
                 self.assertNotEqual(turned, resolve_profile_values("claude", config, "light")["model"])
-                self.assertEqual(diagnostic["producer_models"], [producer])
+                self.assertEqual(diagnostic["legs"]["impl-review"]["producer_models"], [producer])
         with mock.patch("model_profile.review_producer_models", return_value=["another-model"]):
             profiles, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
-        self.assertEqual((profiles, diagnostic["reason"]), ({}, "distinct-harness"))
+        self.assertEqual((profiles, diagnostic["reason"]), ({}, "review-legs-kept"))
+
+    def test_a_person_selected_top_review_leg_keeps_its_tier(self):
+        # The person sealed `top` for the review: a producer on the same top model leaves it at top,
+        # and the plan says why (the launcher records `same-model-selected`).
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        for harness, other in (("claude", "codex"), ("codex", "claude")):
+            config, _ = resolve_config(harness, source_root=ROOT)
+            top = resolve_profile_values(harness, config, "top")["model"]
+            with self.subTest(harness=harness), \
+                    mock.patch("model_profile.review_producer_models", return_value=[top]), \
+                    mock.patch("dispatch_capacity_evidence.usage_states", return_value={harness: "ok"}):
+                nodes = [
+                    ({"id": "impl-review", "kind": "review-worker", "model_profile": "top",
+                      "parallel_leg_index": 0}, harness, "same", 1),
+                    ({"id": "impl-review-alternative", "kind": "review-worker", "model_profile": "light",
+                      "parallel_leg_index": 1}, other, "same", 1),
+                ]
+                profiles, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+                self.assertEqual(profiles, {})
+                self.assertEqual(diagnostic["legs"]["impl-review"]["status"], "same-model-selected")
+
+    def test_both_review_legs_on_the_producers_model_both_turn_to_two_other_models(self):
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        config, _ = resolve_config("claude", source_root=ROOT)
+        producer = resolve_profile_values("claude", config, "deep")["model"]
+        self.assertEqual(resolve_profile_values("claude", config, "balanced-deep")["model"], producer)
+        nodes = [
+            ({"id": "impl-review", "kind": "review-worker", "model_profile": "deep",
+              "parallel_leg_index": 0}, "claude", "same", 1),
+            ({"id": "impl-review-alternative", "kind": "review-worker", "model_profile": "balanced-deep",
+              "parallel_leg_index": 1}, "claude", "same", 1),
+        ]
+        with mock.patch("model_profile.review_producer_models", return_value=[producer]), \
+                mock.patch("dispatch_capacity_evidence.usage_states", return_value={"claude": "ok"}):
+            profiles, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+        self.assertEqual(sorted(profiles), ["impl-review", "impl-review-alternative"])
+        models = [resolve_profile_values("claude", config, profiles[node])["model"] for node in sorted(profiles)]
+        self.assertNotIn(producer, models)
+        self.assertEqual(len(set(models)), 2, models)
+        # one leg's turn out of usage: that leg stays, the other still turns
+        with mock.patch("model_profile.review_producer_models", return_value=[producer]), \
+                mock.patch("dispatch_capacity_evidence.usage_states",
+                           side_effect=lambda jobs, profile, **_: {"claude": "limited(test)" if profile == profiles["impl-review"] else "ok"}):
+            kept, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+        self.assertEqual(list(kept), ["impl-review-alternative"])
+        self.assertEqual(diagnostic["legs"]["impl-review"]["status"], "target-limited")
 
     def test_concrete_model_pin_is_preserved_but_profile_only_selection_can_rotate(self):
         from model_config import resolve_config
@@ -3012,9 +3060,7 @@ class DispatchBatchTest(unittest.TestCase):
                 route, route["nodes"], allow_degraded=False, jobs=self.jobs
             )
         self.assertEqual(independence, "persona")
-        # The relief family's larger gauge does not pull a leg out of the primary band;
-        # inside it the usage share places both legs before a second harness is weighed.
-        self.assertEqual({row[1] for row in rows}, {"codex"})
+        self.assertEqual({row[1] for row in rows}, {"claude", "codex"})
 
     def _depth_affinity_route(self, strategy, *, weight=1.0, same_band=False,
                               affinity=True):
@@ -3062,15 +3108,22 @@ class DispatchBatchTest(unittest.TestCase):
                 route, route["nodes"], allow_degraded=False, jobs=self.jobs
             )
 
-    def test_usage_share_precedes_a_second_harness_for_a_pair(self):
-        # A second harness only breaks a tie the usage share leaves (CONVENTIONS §1.1): with one
-        # harness clearly ahead on usage both legs go there, and with equal shares the pair splits.
-        route = self._depth_affinity_route("balanced", same_band=True, affinity=False)
-        rows, _independence, diagnostics = self._assign(route, {"claude": 90, "codex": 40, "opencode": 30})
+    def test_usage_share_precedes_a_second_harness_for_a_review_pair_only(self):
+        # A review pair weighs a second harness only after the usage share (CONVENTIONS §1.1): with
+        # one harness clearly ahead on usage both legs go there, and with equal shares the pair
+        # splits. Any other pair keeps the earlier order, a second harness ahead of the share.
+        plain = self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        review = json.loads(json.dumps(plain))
+        for node in review["nodes"]:
+            node["kind"] = "review-worker"
+        rows, _independence, diagnostics = self._assign(review, {"claude": 90, "codex": 40, "opencode": 30})
         self.assertEqual([row[1] for row in rows], ["claude", "claude"])
         self.assertEqual(diagnostics["independence_axes"], ["persona"])
         self.assertEqual(diagnostics["harness_diversity"], {"reason": "existing-policy-ranking"})
-        rows, _independence, diagnostics = self._assign(route, {"claude": 80, "codex": 80, "opencode": 80})
+        rows, _independence, diagnostics = self._assign(review, {"claude": 80, "codex": 80, "opencode": 80})
+        self.assertEqual(len({row[1] for row in rows}), 2)
+        self.assertEqual(diagnostics["harness_diversity"], {"reason": "automatic-distinct"})
+        rows, _independence, diagnostics = self._assign(plain, {"claude": 90, "codex": 40, "opencode": 30})
         self.assertEqual(len({row[1] for row in rows}), 2)
         self.assertEqual(diagnostics["harness_diversity"], {"reason": "automatic-distinct"})
 
@@ -3168,15 +3221,14 @@ class DispatchBatchTest(unittest.TestCase):
         self.assertNotIn("harness_weights", selection[light["id"]]["policy"])
 
     def test_depth_affinity_allows_same_harness_but_never_beats_usage_gate(self):
-        # A healthy preferred family may host both independent personas: a
-        # second harness only breaks a tie the usage share leaves.
+        # A healthy preferred family may host both independent personas.
         # Once it crosses the usage gate, neither leg may be placed there.
         route = self._depth_affinity_route("balanced")
         rows, independence, _diag = self._assign(
             route, {"claude": 70.0, "codex": 80.0, "opencode": 60.0}
         )
         self.assertEqual(independence, "persona")
-        self.assertEqual({row[1] for row in rows}, {"codex"})
+        self.assertEqual({row[1] for row in rows}, {"claude", "codex"})
         # codex is now gated (headroom 10 <= 100-90); an ungated combination exists.
         rows, independence, _diag = self._assign(
             route, {"claude": 70.0, "codex": 10.0, "opencode": 60.0}
@@ -3203,10 +3255,9 @@ class DispatchBatchTest(unittest.TestCase):
                     self._depth_affinity_route(strategy, weight=0.65, same_band=True),
                     scores,
                 )
-                # The usage share decides before a second harness does.
-                self.assertEqual({row[1] for row in without}, {"claude"})
+                self.assertEqual({row[1] for row in without}, {"claude", "opencode"})
                 self.assertEqual({row[1] for row in with_affinity},
-                                 {"codex"} if strategy == "balanced" else {"claude", "codex"})
+                                 {"claude", "codex"})
 
     def test_capacity_aware_depth_affinity_stops_outside_the_margin(self):
         """Weight 0.65 is a 30-point margin. codex trails the best gauge by 15
@@ -3221,13 +3272,13 @@ class DispatchBatchTest(unittest.TestCase):
         outside, _i, _d = self._assign(
             route, {"claude": 95.0, "codex": 55.0, "opencode": 60.0}
         )
-        self.assertEqual({row[1] for row in outside}, {"claude"})
+        self.assertEqual({row[1] for row in outside}, {"claude", "opencode"})
         # An unknown gauge is excluded by capacity-aware and cannot be hoisted
         # by a preference either -- the same rule, one oracle.
         unknown, _i, _d = self._assign(
             route, {"claude": 70.0, "codex": None, "opencode": 60.0}
         )
-        self.assertEqual({row[1] for row in unknown}, {"claude"})
+        self.assertEqual({row[1] for row in unknown}, {"claude", "opencode"})
 
     def test_balanced_batch_avoids_a_usage_gated_harness(self):
         # 2026-08-20 artifact-knowledge-index gen-1/gen-2: under balanced
@@ -3257,8 +3308,7 @@ class DispatchBatchTest(unittest.TestCase):
                 route, route["nodes"], allow_degraded=False, jobs=self.jobs
             )
         self.assertEqual(independence, "persona")
-        # The gated codex takes no leg; the usage share then puts both on claude.
-        self.assertEqual({row[1] for row in rows}, {"claude"})
+        self.assertEqual({row[1] for row in rows}, {"claude", "opencode"})
 
     def test_balanced_batch_gate_outranks_the_quality_band(self):
         # B-1 framing's parallel falsifier: the gate must outrank aggregate
@@ -5770,11 +5820,9 @@ class DispatchBatchTest(unittest.TestCase):
 
 class CompiledStrongGroupPlacementTest(unittest.TestCase):
     def test_compiled_strong_width_two_groups_follow_the_usage_share(self):
-        # A second harness only breaks a tie the usage share leaves (CONVENTIONS §1.1). Under the
-        # shipped allocation (workers lean to codex) and equal gauges every leg outside `light` goes
-        # to codex, so the deep/balanced-deep plan pair shares it; a `light` leg reads its own
-        # unweighted history, its shares tie, and the second harness breaks that tie. With the lean
-        # removed every share ties and each pair splits across two harnesses.
+        # A review group weighs a second harness only after the usage share (CONVENTIONS §1.1);
+        # the plan pair, which is not a review, keeps the earlier order and model exactly. The
+        # expected plan placement is what the base before this rule produced for the same gauges.
         with tempfile.TemporaryDirectory() as temp_dir:
             base = Path(temp_dir)
             repo = base / "repo"
@@ -5827,31 +5875,31 @@ class CompiledStrongGroupPlacementTest(unittest.TestCase):
                 "parent_harness": "codex", "parent_transport": "headless",
                 "parent_sandbox": "workspace-write",
             }
-            neutral = json.loads(json.dumps(route))
-            for key in ("depth_affinity", "harness_weights", "field_weights"):
-                neutral["dispatch_allocation"].pop(key, None)
+            def place(group, scores):
+                nodes = [node for node in route["nodes"]
+                         if (node.get("parallel_group") or node.get("replica_group")) == group]
+                self.assertEqual(len(nodes), 2, group)
+                with mock.patch.object(BATCH.CAPACITY, "capacity_scores", return_value=scores):
+                    assignments, _independence, _diagnostics = BATCH.assign_harnesses(
+                        route, nodes, allow_degraded=False, parent_identity=parent, jobs=jobs,
+                    )
+                proposals, _diagnostic = BATCH._pair_model_proposals(
+                    assignments, route=route, source_root=ROOT, jobs=jobs)
+                return [(str(node["id"]), adapter) for node, adapter, _hop, _ordinal in assignments], proposals
+
+            jobs.write_text("", encoding="utf-8")
+            for scores in ({"claude": 80.0, "codex": 80.0, "opencode": 80.0},
+                           {"claude": 60.0, "codex": 90.0, "opencode": 50.0}):
+                with self.subTest(scores=scores):
+                    self.assertEqual(place("plan", scores),
+                                     ([("plan", "claude"), ("plan-alternative", "codex")], {}))
             equal = {"claude": 80.0, "codex": 80.0, "opencode": 80.0}
-            for group in ("plan", "plan-check", "impl-review"):
-                with self.subTest(group=group), \
-                        mock.patch.object(BATCH.CAPACITY, "capacity_scores", return_value=equal):
-                    nodes = [node for node in route["nodes"]
-                             if (node.get("parallel_group") or node.get("replica_group")) == group]
-                    self.assertEqual(len(nodes), 2, group)
-                    assignments, _independence, diagnostics = BATCH.assign_harnesses(
-                        route, nodes, allow_degraded=False, parent_identity=parent,
-                    )
-                    self.assertEqual({row[1] for node, row in zip(nodes, assignments)
-                                      if node.get("model_profile") != "light"}, {"codex"}, group)
-                    if not any(node.get("model_profile") == "light" for node in nodes):
-                        self.assertEqual([row[1] for row in assignments], ["codex", "codex"], group)
-                        self.assertEqual(diagnostics["harness_diversity"], {"reason": "existing-policy-ranking"})
-                    nodes = [node for node in neutral["nodes"]
-                             if (node.get("parallel_group") or node.get("replica_group")) == group]
-                    assignments, _independence, diagnostics = BATCH.assign_harnesses(
-                        neutral, nodes, allow_degraded=False, parent_identity=parent,
-                    )
-                    self.assertEqual(len({row[1] for row in assignments}), 2, group)
-                    self.assertEqual(diagnostics["harness_diversity"], {"reason": "automatic-distinct"})
+            leaning = {"claude": 60.0, "codex": 90.0, "opencode": 50.0}
+            for group in ("plan-check", "impl-review"):
+                with self.subTest(group=group):
+                    # equal shares: the second harness breaks the tie; a clear share: both legs follow it
+                    self.assertEqual(len({adapter for _node, adapter in place(group, equal)[0]}), 2)
+                    self.assertEqual({adapter for _node, adapter in place(group, leaning)[0]}, {"codex"})
 
 
 class DispatchBatchIntegrationTest(unittest.TestCase):

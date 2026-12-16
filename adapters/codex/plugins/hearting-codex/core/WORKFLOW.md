@@ -912,18 +912,21 @@ approval wait. Existing sealed routes retain their gates and continuation.
 The optional `하네스` (Harness) line appears only when the `[경로]` notice or
 `compose --explain` prints a `하네스:` or `검토:` line, which the runtime does in
 two cases and no other: a harness the person named (`--owner`, `--pin`, a review
-pin included) that automatic allocation would not pick now, shown with both
-harnesses' usage left; or a single review leg whose usage-first harness would
-judge with its producer's model, so that it would run one profile down there
-(`CONVENTIONS.md §1.1`), shown with the harness that keeps the tier. Copy the
+pin included) that automatic allocation would not pick now, where that pick is
+an enabled harness outside the usage gate with at least 10 points more usage
+left (a closer pair is a tie broken by order and prints nothing); or a single
+review leg whose usage-first harness would judge with its producer's model, so
+that it would run one profile down there (`CONVENTIONS.md §1.1`), and another
+enabled harness outside the usage gate keeps the tier on another model. Copy the
 line as printed and add one choice: 「자동 배분으로」 (Automatic allocation,
 recommended) for a named harness, answered by composing again without that
 `--owner` or `--pin`; or 「등급 유지」 (Keep the tier) for a review, answered by
-composing again with `--pin review=<the harness the line names>`, where 진행 keeps
-the usage-first choice and stays recommended. A gauge the cache does not know
-prints no line. The answer applies to this request only. A unit route prints the
-line in `[경로]` and asks nothing. No line, no extra choice: a clear setup is not
-asked about.
+composing again with `--pin review=<the harness the line names>`, which places
+every review node of the route; 진행 keeps the usage-first choice and stays
+recommended. A gauge the cache does not know prints no line. The answer applies
+to this request only. A unit route prints the line in `[경로]` and asks nothing.
+No line, no extra choice: a clear setup is not asked about. A review pair's legs
+are placed together at launch and get no `검토:` line.
 
 **Small-work confirmation (SD-136).** User-authored turns receive the card even
 for `direct` or `solo` (`quick`). A received peer envelope (the existing

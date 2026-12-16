@@ -247,8 +247,16 @@
    "ko": "끝남 — 실패·못 한 것 있음(아래)"
   },
   "completion.review_same_model": {
-   "en": "Reviewed with the producer's own model (no other model available): {items}",
-   "ko": "만든 쪽과 같은 모델로 한 검토(다른 모델 없음): {items}"
+   "en": "Reviewed with the producer's own model: {items}",
+   "ko": "만든 쪽과 같은 모델로 한 검토: {items}"
+  },
+  "completion.review_same_model_none": {
+   "en": "{node} ({model}, no other usable model)",
+   "ko": "{node} ({model} · 쓸 수 있는 다른 모델 없음)"
+  },
+  "completion.review_same_model_selected": {
+   "en": "{node} ({model}, the selected tier kept)",
+   "ko": "{node} ({model} · 고른 등급 그대로)"
   },
   "completion.tier_note": {
    "en": "Ran below the selected tier: {items}",
@@ -4187,8 +4195,8 @@
    "ko": "검토: {node} {harness} — 만든 쪽({producer})과 같은 {model}라 {rotated}({profile})으로{keep} · 남은 사용량 {usage}"
   },
   "route.card.review_model_keep": {
-   "en": " · keeping the tier: {harness} {model}",
-   "ko": " · 등급 유지면 {harness} {model}"
+   "en": " · keeping the tier: {harness} {model} (every review of this route)",
+   "ko": " · 등급 유지면 {harness} {model}(이 route의 검토 모두)"
   },
   "route.card.scope": {
    "en": "Execution scope {scope}",
