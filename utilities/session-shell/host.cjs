@@ -173,6 +173,11 @@ function observeForm(){
 // plugins when an install rewrites its config, which reports deselect then select of the same session;
 // that is no new input, so the frontier and an open read page survive it (keys typed in between end it).
 let nativeEpoch = 0, lastEnter = -1, submitted = -1, unselected = null, currentDelivery, releasing, heldBytes = 0;
+// When the native's last turn ended (its stop callback, wall-clock ms), 0 once anything may have begun
+// another: a prompt or other event, the person's Enter, a delivery, another selection. Claude keeps its
+// session record at `busy` past a turn's end while dynamic workflows it started still run (12-15); the
+// readiness reading weighs that record against this time (`session_shell._input_readiness`).
+let stoppedAt = 0;
 let expanded = !initialFold.folded, relay = false, paste = false, keyTail = '', cursorVisible = true;
 let screenRevision = 0;
 const latencyBounds=[0.125,0.25,0.5,1,2,4,8,16,32,64,128,256,512,1024,2000];
@@ -2429,7 +2434,8 @@ async function refreshReadiness() {
     // draft the layout read cannot tell from empty (a draft row that mimics
     // the closing rule). An Enter that ran a local command (`/model`) starts
     // no turn, yet it emptied the box all the same.
-    composerTouched:edited>Math.max(submitted,lastEnter,0)&&!eraseStreak},home);
+    composerTouched:edited>Math.max(submitted,lastEnter,0)&&!eraseStreak,
+    ...(state==='idle'&&stoppedAt>0?{stoppedAt}:{})},home);
   if(before!==epoch||selected!==selection||revision!==screenRevision||observed!==sequence||currentDelivery){empty=false;return 'moved';}
   empty=result.ok===true&&result.ready===true&&retireKeys.size===0;
   lastHold=empty?'':HOLD_OF[result.reason]||'unobserved';
@@ -2469,7 +2475,7 @@ function observeInput(data, pickerKeys=false) {
     }
     else if(c==='\x1b')keyTail=c;
     else if(c==='\x01'||c==='\x05'||c==='\x02'||c==='\x06')typed=nativeEpoch; // Ctrl-A/E/B/F: caret only, never a draft edit
-    else {typed=edited=nativeEpoch;if(c==='\x7f'||c==='\x08'||c==='\x15'||c==='\x17')eraseStreak=true;else eraseStreak=false;if(!paste&&(c==='\r'||c==='\n'))lastEnter=nativeEpoch;}
+    else {typed=edited=nativeEpoch;if(c==='\x7f'||c==='\x08'||c==='\x15'||c==='\x17')eraseStreak=true;else eraseStreak=false;if(!paste&&(c==='\r'||c==='\n')){lastEnter=nativeEpoch;stoppedAt=0;}}
     if(paste){typed=edited=nativeEpoch;eraseStreak=false;}
   }
   // A focus report alone is no key: it neither restarts the quiet time nor owes a repaint.
@@ -2961,7 +2967,7 @@ async function lifecycle(req) {
     const again=unselected&&unselected.sid===req.sid&&unselected.nativeEpoch===nativeEpoch;
     heldStop();table=again?unselected.table:null;routeScroll=again?unselected.routeScroll:0;unselected=null;if(table)setImmediate(askTable);
     if(routePopup&&routePopup.sid!==req.sid)routePopup=null;
-    sequence=req.seq;selection++;native=reporter;sid=req.sid;state='unknown';nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;block.leave();block.update([]);
+    sequence=req.seq;selection++;native=reporter;sid=req.sid;state='unknown';stoppedAt=0;nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;block.leave();block.update([]);
     publishNativeDisplay();queueDisplay();
     if(currentDelivery)releaseHeld(currentDelivery,true);
     // A start or selection follows the keys that chose it (a resume picker's Enter, /clear):
@@ -2982,10 +2988,12 @@ async function lifecycle(req) {
     // the Enter that chose it were taken, so the reading of the home composer can settle that
     // frontier. Keys or clicks after it still wait for the next submitted turn.
     submitted=Math.max(submitted,lastEnter);
-    selection++;sid='';state=harness==='opencode'?'idle':'unknown';nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;footer='';footerSegments=[];panelLines=[];panelSections=undefined;panelModel={};displayValues={};nativeContext=undefined;table=null;heldStop();block.update([]);
+    selection++;sid='';state=harness==='opencode'?'idle':'unknown';stoppedAt=0;nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;footer='';footerSegments=[];panelLines=[];panelSections=undefined;panelModel={};displayValues={};nativeContext=undefined;table=null;heldStop();block.update([]);
     for(const row of watchers.values())row.watch.close();watchers.clear();
     source('register');rebuildDisplay();return {ok:true};
   }
+  // Only a stop (or idle) callback dates a turn's end; any other event may have begun the next one.
+  stoppedAt=req.event==='stop'||req.event==='idle'?Date.now():0;
   if(req.event==='prompt'||req.event==='submit') {
     if(harness==='codex')codexPickerInput=0;
     submitted=lastEnter;state='working';empty=false;
@@ -3075,13 +3083,13 @@ async function request(req) {
   const safe=()=>!relay&&!ended&&!succeeding&&exact(req)&&req.epoch===epoch&&state==='idle'&&empty&&!paste&&!keyTail&&(!block.focused||block.waitingForReceipt)&&!settings&&!fleetView&&!currentDelivery&&terminal.modes.bracketedPasteMode&&(harness!=='codex'||codexFirst());
   if(!safe())return refused(req);
   const selected=selection,revision=screenRevision;
-  const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state},firstInput());
+  const data=await source('payload',{ref:req.ref,claim:req.claim,screen:screenSnapshot(),state,...(state==='idle'&&stoppedAt>0?{stoppedAt}:{})},firstInput());
   // The window moved while the backend read the payload: owed a wake like any refusal. A payload the
   // backend refused (its authority, not the window) keeps its own reason.
   if(data.ok&&(selected!==selection||revision!==screenRevision||!safe()))return {...refused(req,injectRefusal(req)||'input-changed'),reason:'input-changed'};
   if(!data.ok||selected!==selection||revision!==screenRevision||!safe())return {ok:false,reason:data.reason||'input-changed',not_started:true};
   interruptLatency('overlap');
-  currentDelivery=req.ref;state='submitting';eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;queueDisplay();queueProjection();
+  currentDelivery=req.ref;state='submitting';stoppedAt=0;eventMark=++clock;empty=false;epoch++;nativeEpoch++;lastEnter=typed=edited=nativeEpoch;queueDisplay();queueProjection();
   if(deliveries.size>=128)deliveries.delete(deliveries.keys().next().value);
   deliveries.set(req.ref,'transport-accepted');
   // The retained owner is the sole writer for this admitted paste/50ms Enter
@@ -3370,7 +3378,7 @@ function buildSeed() {
   const limit=Math.min(8*1024*1024,Number(process.env.HEARTING_SHELL_SEED_LIMIT)||8*1024*1024);
   const captured=succession.capture(terminal,{scrollback:true});
   const seed={schema:succession.SCHEMA,harness,sid,native:{pid:native.pid,start:native.start},rootNative:{pid:rootNative.pid,start:rootNative.start},
-    sequence,selection,state,epoch,nativeEpoch,submitted,lastEnter,typed,edited,moused,cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
+    sequence,selection,state,stoppedAt,epoch,nativeEpoch,submitted,lastEnter,typed,edited,moused,cursorVisible,expanded,foldChoice,displayConfiguration,displaySequence,
     deliveries:[...deliveries].filter(([,value])=>value==='submitted'||value==='transport-submitted').slice(-128),
     displayValues,nativeSelected,nativeContext:nativeContext??null,nativeMcp:nativeMcp??null,
     ...(harness==='codex'?{codexChoiceAt,codexFooterKey,codexNoticeKey}:{}),
@@ -3490,7 +3498,7 @@ async function commitSuccessor(file) {
     sid=seed.sid;sequence=seed.sequence;selection=seed.selection;state=seed.state;epoch=seed.epoch;nativeEpoch=seed.nativeEpoch;
     // An older host's seed has no `typed`/`moused`: every byte it took may have typed, and a mouse
     // report may stand past the submitted frontier.
-    submitted=seed.submitted;lastEnter=seed.lastEnter;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
+    submitted=seed.submitted;lastEnter=seed.lastEnter;stoppedAt=Number.isSafeInteger(seed.stoppedAt)?seed.stoppedAt:0;typed=Number.isSafeInteger(seed.typed)?seed.typed:nativeEpoch;edited=Number.isSafeInteger(seed.edited)?seed.edited:typed;moused=Number.isSafeInteger(seed.moused)?seed.moused:nativeEpoch;cursorVisible=seed.cursorVisible;expanded=seed.expanded;empty=false;
     // An earlier release's open-by-hand choice also carried its width (`{folded:false,cols}`).
     const choice=seed.foldChoice;foldChoice=choice&&typeof choice==='object'&&typeof choice.folded==='boolean'?{folded:choice.folded}:null;
     displayConfiguration=seed.displayConfiguration;displaySequence=Number.isSafeInteger(seed.displaySequence)?seed.displaySequence:0;
