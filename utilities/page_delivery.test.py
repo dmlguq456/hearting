@@ -619,6 +619,18 @@ class ShowTests(unittest.TestCase):
         self.assertTrue(page.endswith('</html>\n'))
         self.assertEqual(list((self.laptop_home / 'agent_delivery').rglob('.hearting-index-*')), [])
 
+    def test_a_record_with_a_reason_no_longer_given_still_reads(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
+        self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'down'})
+        registry = self.state / 'hearting' / 'show' / 'bundles.json'
+        data = json.loads(registry.read_text())
+        for record in data['bundles'].values():
+            record['laptop'] = {**record['laptop'], 'reason': 'busy'}     # as a build with a lock once wrote
+        registry.write_text(json.dumps(data))
+        done = self.run_show('--status')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
+
     def test_a_partial_copy_is_reported_as_incomplete(self):
         self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
         done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'partial'})

@@ -1843,7 +1843,11 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
             if laptop.get('extra'):
                 lines.append('  ' + t('show.laptop.extra', count=laptop['extra']))
         else:
-            lines.append('  ' + t('show.laptop.missing', reason=t('show.reason.' + laptop.get('reason', 'unreachable'))))
+            try:
+                because = t('show.reason.' + laptop.get('reason', 'unreachable'))
+            except KeyError:    # a reason this version no longer gives (a record left by another one)
+                because = t('show.reason.copy-failed')
+            lines.append('  ' + t('show.laptop.missing', reason=because))
         if laptop.get('left_out'):
             names = ', '.join(laptop['left_out'][:5]) + (', …' if len(laptop['left_out']) > 5 else '')
             lines.append('  ' + t('show.laptop.left_out', count=len(laptop['left_out']), names=names))
