@@ -3345,6 +3345,17 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
             "records": [{"id": rid, "form": "body", "why": why, "body": None} for rid, why in older_blocks[0]]}
 
 
+def memory_input_whole(text: str, attempt_id: str) -> bool:
+    """Whether a fresh session's stored prompt is readable where its preference block goes, so a record
+    it does not carry was not in the input. A closed block must parse; without one, the heading that
+    follows the bootstrap section must have survived."""
+    lines = text.split("\n")
+    if f"{_MEMORY_CLOSE}{attempt_id}" in lines:
+        return parse_delivered_memory(text, attempt_id)["evidence"] == "current"
+    section = max((n for n, line in enumerate(lines) if line == BOOTSTRAP_SECTION_HEAD), default=0)
+    return any(line in _BOOTSTRAP_NEXT_HEADS for line in lines[section:])
+
+
 def _archived_attempt_prompt(jobs, row) -> str:
     from dispatch_contract_roots import validate_dispatch_log_dir
     from dispatch_log_retention import _prompt_name_for_log_name

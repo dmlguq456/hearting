@@ -1623,14 +1623,16 @@ Work basis (`fleet.work_basis`): press `e` on a route's page, or click the key h
 to return to the same position. The panel reads the evidence on demand and refreshes it when the routes change.
 The evidence view reads the visible records’ history once per request. The age of the route list alone does
 not trigger a second evidence read. For each attempt it compares saved input with the current record and shows earlier versions, sources
-and the `mem show` command. Missing, unreadable, torn or ambiguous copies leave the delivery unknown.
+and the `mem show` command. Missing, unreadable, torn or ambiguous copies leave the delivery unknown; a
+fresh input counts as not carrying a record only when the copy is whole where its preference block goes.
 A resumed owner follows its actual retry before any older continuation link, just as the launcher does.
 When only an earlier input mentions a record, the panel shows that earlier mention and leaves the current turn
 unconfirmed. Only a visible correction notice proves a correction on resume.
 The panel uses `mem.record_evidence` for the window's project and global records. It omits flagged records and
 records outside that scope before ordering, grouping or counting them. A notice with a hidden endpoint leaves
 the same display as no notice. Workers cannot open the evidence. The view writes nothing. When space runs out,
-it keeps changed records first and counts omitted records without splitting them.
+it keeps changed records first and counts omitted records without splitting them. A first record too long by
+itself keeps its state, current text, history and `mem show` line and counts the earlier worker groups left out.
 
 NOW popup (11-17): this session's story, read in its own worker when the popup opens (never per paint, no
 poller, no new file read by the projection): the backend's `popup` reading of kind `now` draws only what

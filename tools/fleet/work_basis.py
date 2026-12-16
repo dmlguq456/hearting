@@ -8,6 +8,7 @@ input, the screen says so and nothing is inferred from what memory holds now.
 """
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -25,6 +26,8 @@ from .explorer.grid import cell_width, clip_cells  # noqa: E402
 MAX_ATTEMPTS = 40
 MAX_RECORDS = 24
 MAX_ROWS = 150          # under the popup's own row limit, so records are left off whole and counted
+MAX_BYTES = 52 * 1024   # the same for what one popup answer may weigh, its frame left aside
+_NOTICE_ROWS, _NOTICE_BYTES = 5, 1024       # kept free for the line that counts the records left off
 BODY_LINES = 6
 _PROMPT_LIMIT = 4 * 1024 * 1024
 _FIELD_NAMES = ("state", "now", "given", "earlier_body", "changed", "ground", "source")
@@ -115,7 +118,7 @@ def attempt_input(item):
         return dict(result, state="unknown-start")
     resumed = meta.get("session") == "resumed"
     head = WB.memory_turn_head(text, resumed)
-    if head is None:
+    if head is None or (not resumed and not WB.memory_input_whole(head, item["attempt"])):
         return dict(result, state="unknown-torn")
     delivered = WB.parse_delivered_memory(head, item["attempt"])
     if delivered["evidence"] == "ambiguous":
@@ -342,7 +345,8 @@ _STATE_TONE = {"active": "done", "conflict": "lvl_r", "expired": "lvl_y", "super
                "merged": "lvl_y", "retired": "lvl_y"}
 
 
-def _record(page, rid, entry, attempts):
+def _record(page, rid, entry, attempts, keep=None):
+    """One record. ``keep``: only its last ``keep`` groups of worker answers, the others counted."""
     page.blank()
     scope = _text("scope_global" if entry["scope"] == "global" else "scope_project")
     page.put(f"◆ {rid}", "branch_s")
@@ -358,7 +362,11 @@ def _record(page, rid, entry, attempts):
     else:
         page.field("now", _text("now_unknown" if state == "conflict" else "now_none"), "dim")
     first = "given"
-    for kind, (text, version), numbers in delivery(rid, entry, attempts):
+    groups = delivery(rid, entry, attempts)
+    if keep is not None and keep < len(groups):
+        page.field(first, _text("given_omitted", count=len(groups) - keep), "dim", BODY_LINES)
+        first, groups = "", groups[len(groups) - keep:]
+    for kind, (text, version), numbers in groups:
         who = _ranges(numbers)
         word = _text("given_" + kind.replace("-", "_"))
         if version:
@@ -380,6 +388,13 @@ def _record(page, rid, entry, attempts):
     page.field("source", command, "dim", 4)
     if entry["history"]:
         page.field("", f"mem history {rid}", "dim", 4)
+
+
+def _fits(rows, counted):
+    """Whether these rows go out whole, with room for the omission line when records remain."""
+    weight = sum(8 + sum(16 + len(json.dumps(text, ensure_ascii=False).encode()) for text, _key in row) for row in rows)
+    return (len(rows) <= MAX_ROWS - (_NOTICE_ROWS if counted else 0)
+            and weight <= MAX_BYTES - (_NOTICE_BYTES if counted else 0))
 
 
 def rows(data, width, title=""):
@@ -405,12 +420,25 @@ def rows(data, width, title=""):
     ordered = sorted(data["records"], key=lambda item: not _moved(*item, attempts))
     for shown, (rid, entry) in enumerate(ordered):
         before = len(page.rows)
-        _record(page, rid, entry, attempts)
-        if shown >= MAX_RECORDS or (shown and len(page.rows) > MAX_ROWS):
-            del page.rows[before:]
-            page.blank()
-            page.put(_text("more_records", count=len(ordered) - shown), "dim", lines=4)
-            break
+        counted = shown + 1 < len(ordered)
+        if shown < MAX_RECORDS:
+            _record(page, rid, entry, attempts)
+            if _fits(page.rows, counted):
+                continue
+            # A first record too long by itself keeps its state and the way to its source.
+            keep = 0 if shown else len(delivery(rid, entry, attempts))
+            while keep:
+                keep -= 1
+                del page.rows[before:]
+                _record(page, rid, entry, attempts, keep)
+                if _fits(page.rows, counted):
+                    break
+            if not shown and _fits(page.rows, counted):
+                continue
+        del page.rows[before:]
+        page.blank()
+        page.put(_text("more_records", count=len(ordered) - shown), "dim", lines=4)
+        break
     return page.rows
 
 

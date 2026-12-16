@@ -3586,6 +3586,10 @@
    "en": "received",
    "ko": "받은 문구"
   },
+  "fleet.work_basis.given_omitted": {
+   "en": "{count} earlier groups of worker answers left out",
+   "ko": "앞선 담당 {count}묶음 생략"
+  },
   "fleet.work_basis.given_same": {
    "en": "same text as now",
    "ko": "지금과 같은 문구"

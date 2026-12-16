@@ -173,6 +173,22 @@ class SameIdAcrossWorkersTest(Fixture):
         self.assertEqual([records[rid]["history"][0]["body"] for rid in ids], [FIRST, THIRD])
         scan.assert_called_once()
 
+    def test_a_correction_saved_during_the_read_never_shows_one_text_as_both_now_and_before(self):
+        rid = self.prefer(FIRST)
+        self.attempt("att-first", self.prompt_text("att-first"), session="fresh")
+        read = mem._source_histories
+        for moment, text in (("before", LAST), ("after", THIRD)):
+            def overlapping(ids, moment=moment, text=text):
+                if moment == "before":
+                    self.prefer(text, turn="turn-" + moment)
+                found = read(ids)
+                if moment == "after":
+                    self.prefer(text, turn="turn-" + moment)
+                return found
+            with mock.patch.object(mem, "_source_histories", side_effect=overlapping):
+                entry = dict(self.collect()["records"])[rid]
+            self.assertNotIn(entry["body"], [kept["body"] for kept in entry["history"]], moment)
+
     def test_owner_retry_uses_the_session_it_woke_and_a_unit_uses_its_continuation(self):
         rid = self.prefer(FIRST)
         owner = dict(worker_type="owner", dispatch_depth="1")
@@ -509,6 +525,23 @@ class NarrowerEvidenceTest(Fixture):
         prompt.write_text("Intro\nAssignment:\nx\n", encoding="utf-8")
         self.assertEqual(self.screen(), shown)
 
+    def test_a_torn_fresh_input_is_unknown_not_a_missing_delivery(self):
+        rid = self.prefer(FIRST)
+        self.attempt("att-full", self.prompt_text("att-full"), session="fresh")
+        cut = self.prompt_text("att-cut").split("# End of saved preferences for attempt att-cut")[0]
+        self.attempt("att-cut", cut, session="fresh")                       # torn inside its own block
+        self.attempt("att-head", "Intro\n", session="fresh")                # torn before the block's place
+        lines = self.prompt_text("att-odd").split("\n")
+        lines.insert(lines.index("# End of saved preferences for attempt att-odd"), "not a line the assembly writes")
+        self.attempt("att-odd", "\n".join(lines), session="fresh")          # closed, but unreadable
+        self.attempt("att-none", "Intro\nAssignment:\nx\n", session="fresh")  # whole, and no block
+        data = self.collect()
+        self.assertEqual([item["input"]["state"] for item in data["attempts"]],
+                         ["confirmed", "unknown-torn", "unknown-torn", "unknown-torn", "confirmed"])
+        self.assertEqual({attempt: kind for attempt, (kind, _text) in self.cells(data, rid).items()},
+                         {"att-full": "same", "att-cut": "unknown", "att-head": "unknown", "att-odd": "unknown",
+                          "att-none": "absent"})
+
     def test_an_older_or_ambiguous_input_is_never_read_as_a_delivery(self):
         rid = self.prefer(FIRST)
         other = self.prefer("표의 각주에도 단위를 빠짐없이 적어 둔다.", subject="footnote-unit")
@@ -596,6 +629,44 @@ class PopupTest(Fixture):
         self.assertIn("건은 생략", self.text(basis))                              # whole records left off, and counted
         self.assertIn("[1-30]", self.text(basis))
         self.assertLessEqual(len(json.dumps({"id": 0, **basis}, ensure_ascii=False).encode()), shell.POPUP_ANSWER_BYTES)
+
+
+    def test_one_record_too_long_for_the_popup_keeps_its_source_and_counts_what_it_left_off(self):
+        for number in range(24):
+            revision = f"Version {number:02d}: " + "List the supporting source next to each row of the table. " * 12
+            rid = self.prefer(revision, subject="summary-format", turn=f"version-{number}")
+            if not number:
+                second = self.prefer("Give the table a clear title.", subject="title-format")
+            self.attempt(f"att-{number:02d}", self.prompt_text(f"att-{number:02d}"), session="fresh")
+        for columns in (40, 96, 200):
+            basis = self.ask(basis=True, cwd=str(self.work), columns=columns)
+            text = self.text(basis)
+            joined = "".join(text.split())                          # a narrow page wraps the ID under its command
+            self.assertLessEqual(len(basis["rows"]), shell.POPUP_ROWS)
+            self.assertIn(f"memshow{rid}", joined, columns)
+            self.assertIn(f"memhistory{rid}", joined, columns)
+            self.assertIn("묶음 생략", text, columns)                 # the worker groups left off, counted
+            self.assertIn("기록 1건은 생략", text, columns)            # the record left off, counted
+            self.assertNotIn(f"◆ {second}", text)
+            self.assertNotEqual(text.splitlines()[-1].strip(), "…")
+
+    def test_wide_text_is_cut_at_a_record_boundary_within_the_answers_bytes(self):
+        heavy = ("€\u0301" * 9 + " ") * 130                # five bytes a cell: the answer's bytes end before its rows do
+        ids = []
+        for number in range(10):
+            for turn in range(3):
+                rid = self.prefer(f"{heavy}{number}.{turn}", subject=f"wide-{number}", scope="global",
+                                  turn=f"turn-{turn}")
+            ids.append(rid)
+        block = "".join(f"## [durable/preference] {rid} (global) · matched: field:code\n  x\n" for rid in ids)
+        self.attempt("att-a", f"{WB.BOOTSTRAP_SECTION_HEAD}\n{WB._MEMORY_HEAD}\n{block}"
+                              "# End of saved preferences for attempt att-a\n\nAssignment:\nx\n", session="fresh")
+        basis = self.ask(basis=True, cwd=str(self.work), columns=200)
+        self.assertLessEqual(len(json.dumps({"id": 0, **basis}, ensure_ascii=False).encode()), shell.POPUP_ANSWER_BYTES)
+        text = self.text(basis)
+        self.assertNotEqual(text.splitlines()[-1].strip(), "…")
+        self.assertIn("건은 생략", text)
+        self.assertEqual(text.count("◆ "), text.count("mem show preference_"))        # every shown record is whole
 
 
 HOST_SCRIPT = r"""

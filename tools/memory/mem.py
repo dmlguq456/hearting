@@ -1937,6 +1937,9 @@ def record_evidence(ids, *, project, history_limit=5):
     today_iso = datetime.date.today().isoformat()
     columns = ("id", "type", "scope", "cwd_origin", "status", "superseded_by", "expires",
                "injection_flag", "body", "tags", "links")
+    # Before the snapshot: a writer keeps a replaced body only after its commit, so nothing read here
+    # can be the text the snapshot still shows as current because of that same write.
+    histories = _source_histories(ids)
     con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
     try:
         con.execute("BEGIN")
@@ -2018,7 +2021,6 @@ def record_evidence(ids, *, project, history_limit=5):
                          said=_said_of(tags),
                          grounds=[l for l in links if isinstance(l, str) and l.startswith(("evidence:", "approval:"))])
             result[rid] = entry
-        histories = _source_histories(result)
         for rid, entry in result.items():
             history = []
             for kept in reversed(histories[rid]):
