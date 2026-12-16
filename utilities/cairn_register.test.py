@@ -855,10 +855,9 @@ class StateTests(CairnRegisterTests):
         self.set_modes('stored')
         status = self.run_show('--status')
         self.assertEqual(status.returncode, 0)
-        self.assertEqual(status.stdout.splitlines()[-2:], [
-            '1 Cairn registration that was waiting from before:',
-            '  1 record or waiting copy could not be read or written; left as it is and tried again at the next '
-            '`hearting show`'])
+        self.assertEqual(status.stdout.splitlines()[-1], '1 Cairn record or waiting copy could not be read or written '
+                         'now; left as it is and read again at the next `hearting show`')     # its own line, no group
+        self.assertNotIn('waiting from before', status.stdout)
         self.assertIn('Cairn registration waiting — the registration record could not be read or written', status.stdout)
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(sorted(p.name for p in path.parent.iterdir() if not p.name.startswith('.')), [path.name])
@@ -1168,9 +1167,8 @@ class BoundaryTests(CairnRegisterTests):
             turn.hand_over(self.bundle(), self.page_dir, {}, {}, D)
             self.assertEqual(turn.info(self.bundle())['reason'], 'deferred-error')
             self.assertEqual(turn.failed, 'ValueError')
-            self.assertEqual(turn.tail_lines(), ['Cairn registrations that were waiting from before:',
-                                                 '  trying them again stopped on an error; tried again at the next '
-                                                 '`hearting show`'])
+            self.assertEqual(turn.tail_lines(), ['Trying earlier Cairn registrations again stopped on an error; tried '
+                                                 'again at the next `hearting show`'])
 
     def test_tidying_keeps_records_and_what_still_waits(self):
         self.set_cairn()
@@ -1395,9 +1393,9 @@ class ThisHandOverTests(CairnRegisterTests):
     @unittest.skipIf(ROOT, 'permissions do not stop root')
     def test_v1_received_then_v2_failing_is_never_answered_by_v1(self):
         self.received_v1_then_changed()
-        pages = self.show_state() / 'cairn' / 'pages'
-        pages.chmod(0o500)          # the page's pointer cannot be written: nothing of v2 is recorded
-        self.addCleanup(pages.chmod, 0o700)
+        records = self.record_file(self.pointer()['registration_id']).parent
+        records.chmod(0o500)        # no record of v2 can be written: nothing of v2 is recorded
+        self.addCleanup(records.chmod, 0o700)
         done = self.show_page()
         data = self.json_show()
         self.assert_not_received(done, data)
@@ -1409,21 +1407,18 @@ class ThisHandOverTests(CairnRegisterTests):
         ko = self.show_page(extra={'FLEET_NOW_LANG': 'ko'})
         self.assertIn('  케언 등록 미룸 — 등록 기록을 읽거나 쓰지 못함. 이 페이지를 다시 건네면 등록', ko.stdout.splitlines())
         self.assertEqual(len(self.calls()), 1)
-        # `--status` shows the version last recorded, with its label, and that a later hand-over left none.
+        # `--status` names the page's last hand-over (v2), which has no record: hand it over again.
         status = self.run_show('--status').stdout
-        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)', status)
-        self.assertIn("The page's last hand-over left no Cairn record, so the line above is an earlier version; "
-                      'hand it over again to register it', status)
-        pages.chmod(0o700)
+        self.assertIn('  Not registered on Cairn — no registration record; hand it over again to register it', status)
+        self.assertNotIn('Received', status)
+        records.chmod(0o700)
         done = self.show_page()
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 2)', done.stdout)
-        self.assertNotIn('left no Cairn record', self.run_show('--status').stdout)
+        self.assertNotIn('not noted here', self.run_show('--status').stdout)
 
     def test_any_fault_before_v2_is_recorded_says_hand_it_over_again(self):
         self.received_v1_then_changed()
         cases = (
-            ('a full disk on the pointer only', "def point(self, *a):\n    raise C.Deferred('record')\nC.Store.point = point",
-             'the registration record could not be read or written'),
             ('any error before the version is worked out',
              "def boom(*a, **k):\n    raise RuntimeError('x')\nC.placement = boom", 'the registration step stopped on an error'),
             ('a record that cannot be written',
@@ -1441,7 +1436,7 @@ class ThisHandOverTests(CairnRegisterTests):
         self.assertEqual(len(self.calls()), 1)
         # The same v1 with another --ask: another request, never answered by the first one's receipt.
         self.make_page(self.page_dir, '실용신안 명세서 v1', 'first')
-        point = "def point(self, *a):\n    raise C.Deferred('record')\nC.Store.point = point"
+        point = "def write(self, record, **kw):\n    raise C.Deferred('record')\nC.Store.write = write"
         done = self.show_page(None, '--ask', 'approve', disk='py:' + point)
         self.assert_not_received(done, self.json_show(None, '--ask', 'approve', disk='py:' + point))
         self.assertIn('Cairn registration deferred — the registration record could not be read or written', done.stdout)
@@ -1945,6 +1940,119 @@ class FirstArtifactIdTests(CairnRegisterTests):
         self.show_page()
         artifact = json.loads(self.calls()[0]['request'])['artifact']
         self.assertEqual((artifact['id'], artifact['producer_artifact_id']), (self.PRODUCER, self.PRODUCER))
+
+
+
+class PointerSideNoteTests(CairnRegisterTests):
+    """A page's pointer is a side note for `--status`: never a condition of registering a version."""
+
+    def pointer_file(self, page=None) -> Path:
+        return self.show_state() / 'cairn' / 'pages' / f"{self.bundle(page)['token']}.json"
+
+    def own_lines(self, out: str) -> list[str]:
+        return [x for x in out.splitlines() if x.startswith('  ') and ('Cairn' in x or 'Hand' in x)]
+
+    def test_an_empty_or_unreadable_pointer_never_stops_a_new_version(self):
+        self.set_cairn()
+        for case in ('empty', 'unreadable'):
+            if case == 'unreadable' and ROOT:
+                continue
+            with self.subTest(case):
+                page = self.make_page(self.reports / 'research' / case, f'Page {case}', 'one')
+                self.assertIn(f'Received by the Cairn server — Page {case} · v1', self.show_page(page).stdout)
+                pointer = self.pointer_file(page)
+                if case == 'empty':
+                    pointer.write_text('')
+                else:
+                    pointer.chmod(0)
+                    self.addCleanup(lambda p=pointer: p.exists() and p.chmod(0o600))
+                status = self.run_show('--status', str(page / 'index.html')).stdout
+                self.assertEqual(self.own_lines(status), [])        # as with no pointer: nothing promised
+                for words in ('Tried again', 'Hand this page over again', 'hand it over again', 'deferred'):
+                    self.assertNotIn(words, status)
+                self.make_page(page, f'Page {case} two', 'two')
+                done = self.show_page(page)
+                self.assertIn(f'Received by the Cairn server — Page {case} two · v2', done.stdout)
+                self.assertEqual(json.loads(pointer.read_text())['registration_id'], self.rec(page)['registration_id'])
+                self.assertEqual(self.rec(page)['label'], 'v2')
+
+    @unittest.skipIf(ROOT, 'permissions do not stop root')
+    def test_a_pointer_lock_that_cannot_be_opened_never_stops_a_hand_over(self):
+        self.set_cairn()
+        self.show_page()
+        lock = self.pointer_file().with_name(f".{self.bundle()['token']}.lock")
+        lock.chmod(0)
+        self.addCleanup(lock.chmod, 0o600)
+        self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 2)', self.show_page().stdout)
+        self.assertEqual(json.loads(self.pointer_file().read_text())['registration_id'], self.rec()['registration_id'])
+
+    @unittest.skipIf(ROOT, 'permissions do not stop root')
+    def test_a_pointer_that_cannot_be_written_never_stops_a_hand_over(self):
+        self.set_cairn()
+        self.show_page()
+        pages = self.pointer_file().parent
+        pages.chmod(0o500)
+        self.addCleanup(pages.chmod, 0o700)
+        self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
+        done = self.show_page()
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 2)', done.stdout)
+        self.assertNotIn('v1 · v1', done.stdout)
+        status = self.run_show('--status').stdout          # the note still names v1, and says it is behind
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)', status)
+        self.assertIn("The page's last hand-over is not noted here, so the line above is an earlier version; hand the "
+                      'page over again to see the current one', status)
+        ko = self.run_show('--status', extra={'FLEET_NOW_LANG': 'ko'}).stdout
+        self.assertIn('이 페이지의 마지막 건넴이 여기 적히지 않아 위 줄은 앞서 기록된 판입니다. 다시 건네면 지금 판으로 확인', ko)
+        pages.chmod(0o700)
+        self.assertIn('Already received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 2)', self.show_page().stdout)
+        status = self.run_show('--status').stdout
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 2)', status)
+        self.assertNotIn('not noted here', status)
+
+
+class EarlierGroupTests(CairnRegisterTests):
+    """The group says only what came of earlier registrations, in their own words; the rest stands apart."""
+
+    def test_an_earlier_pages_refusal_in_json_says_that_page(self):
+        self.set_cairn()
+        other = self.make_page(self.reports / 'research' / 'other', 'Other page', 'o')
+        self.set_modes('error')
+        self.show_page(other)
+        self.set_modes('stored rejected-plain')
+        data = self.json_show()
+        self.assertNotIn('note', data['bundle']['cairn'])
+        [retried] = data['cairn']['retried']
+        self.assertEqual((retried['page'], retried['state'], retried['note']),
+                         (self.page_name(other), 'fix', 'Fix that page, then hand it over again to register it'))
+        mine = json.loads(self.run_show('--status', str(other / 'index.html'), '--json').stdout)['bundles'][0]['cairn']
+        self.assertEqual(mine['note'], 'Fix it, then hand this page over again to register it')    # its own page
+
+    @unittest.skipIf(ROOT, 'permissions do not stop root')
+    def test_unreadable_records_stand_apart_from_the_group(self):
+        self.set_cairn()
+        self.set_modes('error')
+        hidden = self.make_page(self.reports / 'research' / 'hidden', 'Hidden', 'h')
+        waiting = self.make_page(self.reports / 'research' / 'waiting', 'Waiting', 'w')
+        self.show_page(hidden)
+        self.show_page(waiting)
+        path = self.record_file(self.pointer(hidden)['registration_id'])
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        self.set_modes('stored')
+        lines = self.show_page().stdout.splitlines()
+        self.assertEqual(lines[-3:], ['1 Cairn registration that was waiting from before:',
+                                      f'  {self.page_name(waiting)} · v1 — received (sequence 2)',
+                                      '1 Cairn record or waiting copy could not be read or written now; left as it is '
+                                      'and read again at the next `hearting show`'])
+        # This page's own record, unreadable: its own line says so, and it is not counted again apart.
+        own = self.record_file(self.pointer()['registration_id'])
+        own.chmod(0)
+        self.addCleanup(own.chmod, 0o600)
+        path.chmod(0o600)
+        out = self.show_page().stdout
+        self.assertIn('the registration record could not be read or written', out)
+        self.assertNotIn('could not be read or written now', out)
 
 
 if __name__ == '__main__':

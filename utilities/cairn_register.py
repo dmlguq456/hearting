@@ -68,8 +68,11 @@ next `hearting show` tries again; otherwise that handing the page over again
 registers it; when another command holds it, that the result is in `--status`.
 `--status` reads the version the page's last recorded hand-over names
 (`<state>/cairn/pages/<token>.json`, identity only, never replaced by an
-earlier hand-over of the page that ends late) and says so when a later
-hand-over left no record. `--json` names what blocked a deferral. A record, copy, folder or lock that cannot be
+earlier hand-over of the page that ends late) and says so when the page's last
+hand-over is not noted there. The pointer is a side note, never a condition of
+registering: one that cannot be read is none, one that cannot be written is
+skipped. `--json` names what blocked a deferral. Records or copies that could
+not be read are counted on a line of their own, apart from the group. A record, copy, folder or lock that cannot be
 had now is left as it is and the registration waits or is deferred (one line);
 a broken or missing record is rebuilt from its waiting copy's request when one
 is there, never made anew.
@@ -122,6 +125,7 @@ MAX_REPLY = 64 << 10                        # the answer is one line; more is no
 CALL_SECONDS = 30.0                         # one registration, its busy retries included
 SWEEP_SECONDS = 20.0                        # every earlier waiting registration, together
 HOLD_SECONDS = 10.0                         # how long a hand-over waits while another command sends the same one
+POINT_SECONDS = 1.0                         # how long a page's pointer note waits for its lock (a side note)
 BUSY_PAUSES = (0.5, 1.5)                    # `busy` is tried this many more times at once
 REFUSED_COPY_SECONDS = 7 * 86400            # a refused (or no longer matching) copy is kept this long
 HALF_MADE_SECONDS = 86400                   # a copy a killed command left half made
@@ -717,35 +721,36 @@ class Store:
 
     # -- pages ------------------------------------------------------------
 
-    def point(self, token: str, pointer: dict) -> None:
-        """Which version and request the page's last hand-over registers (identity only; never its answer or state).
+    def point(self, token: str, pointer: dict) -> bool:
+        """Note which version and request the page's last hand-over registers; whether the note was written.
 
-        A pointer of a later hand-over of the page (its `order`, which rises
-        strictly with each hand-over) is never replaced by an earlier one that
-        ends later.
+        The pointer is a side note for `--status`, never a condition of
+        registering: nothing here stops a hand-over. A pointer of a later
+        hand-over of the page (its `order`, which rises strictly with each
+        hand-over) is not replaced by an earlier one that ends later; one that
+        cannot be read is none (`pointer`), and when its lock cannot be had the
+        note is written once without that comparison.
         """
-        path = self.pages / f'{token}.json'
-        try:
-            with _flock(self.pages / f'.{token}.lock', HOLD_SECONDS) as held:
-                if not held:
-                    raise Deferred('lock', self.pages / f'.{token}.lock')
-                current = self.pointer(token)
-                if current and _order(current) > _order(pointer):
-                    return
-                _write_private(path, json.dumps(pointer, ensure_ascii=False) + '\n')
-        except OSError:
-            raise Deferred('record', path) from None
+        with contextlib.ExitStack() as stack:
+            try:
+                held = stack.enter_context(_flock(self.pages / f'.{token}.lock', POINT_SECONDS))
+            except OSError:
+                held = False
+            current = self.pointer(token) if held else None
+            if current and _order(current) > _order(pointer):
+                return False
+            try:
+                _write_private(self.pages / f'{token}.json', json.dumps(pointer, ensure_ascii=False) + '\n')
+                return True
+            except OSError:
+                return False
 
     def pointer(self, token: str) -> dict | None:
-        path = self.pages / f'{token}.json'
+        """The page's pointer; one that is missing or cannot be read (gone, unreadable, empty, broken) is none."""
         try:
-            data = json.loads(_read_bytes(path).decode('utf-8'))
-        except FileNotFoundError:
+            data = json.loads(_read_bytes(self.pages / f'{token}.json').decode('utf-8'))
+        except (OSError, UnicodeError, ValueError, RecursionError):
             return None
-        except OSError:
-            raise Deferred('record', path) from None
-        except (UnicodeError, ValueError, RecursionError):
-            raise Deferred('record', path) from None
         return data if isinstance(data, dict) else None
 
 
@@ -972,7 +977,7 @@ class Turn:
         given = {'title': title, **{field: sent[field] for field in ('kind', 'reason') if asked.get(field)}}
         pointer = {**mark, 'registration_id': rid, 'artifact_id': artifact_id, 'version_id': version_id,
                    'skipped': skipped}
-        store.point(token, pointer)      # first: `--status` names what the page's last hand-over registers
+        store.point(token, pointer)      # first, when it can: `--status` names what the page's last hand-over registers
         with _flock(store.records / artifact_key(artifact_id) / '.lock', HOLD_SECONDS) as held:
             if not held:
                 raise Deferred('lock', store.records / artifact_key(artifact_id) / '.lock')
@@ -1093,6 +1098,8 @@ class Turn:
                     continue
                 rid = name[:-5]
                 have.add(rid)
+                if rid in exclude:      # this hand-over's own: its answer says what became of it
+                    continue
                 path = store.records / artifact / store.key / name
                 try:
                     raw = _read_bytes(path)
@@ -1110,7 +1117,7 @@ class Turn:
                     if record is None:
                         self._defer(path)       # broken and not rebuildable: left as it is
                         continue
-                if record['state'] in ('pending', 'fixing') and rid not in exclude:
+                if record['state'] in ('pending', 'fixing'):
                     waiting.append((record.get('last_try_at') or record.get('first_at') or '', record['artifact_id'], rid))
         # A waiting copy whose record is gone or was never written: its request makes the record again.
         for rid in _names(store.pending):
@@ -1197,10 +1204,13 @@ class Turn:
         shown = self.shown[token]
         return dict(shown) if shown is not None else None
 
-    def _noted(self, info: dict | None) -> dict | None:
-        """Hearting's own guidance for a refusal, apart from Cairn's `reason` and `detail`."""
+    def _noted(self, info: dict | None, earlier: bool = False) -> dict | None:
+        """Hearting's own guidance for a refusal, apart from Cairn's `reason` and `detail`.
+
+        "This page" only in the answer for the page handed over now; an earlier registration's says "that page".
+        """
         if info and info.get('state') == 'fix':
-            info = {**info, 'note': self.t('show.cairn.fix_note')}
+            info = {**info, 'note': self.t('show.cairn.earlier.fix_note' if earlier else 'show.cairn.fix_note')}
         return info
 
     def _answer(self, facts: dict) -> dict:
@@ -1250,12 +1260,7 @@ class Turn:
     def _status(self, bundle: dict) -> dict | None:
         """`--status`: the version the page's last recorded hand-over registers, read from its record."""
         store = self.store
-        try:
-            pointer = store.pointer(bundle.get('token'))
-        except Deferred as exc:
-            return {'state': 'pending', 'reason': 'deferred-record', 'blocked': self._where(exc.path)}
-        except Exception:  # noqa: BLE001 -- reading a state never fails the command
-            return {'state': 'pending', 'reason': 'deferred-record'}
+        pointer = store.pointer(bundle.get('token'))     # none when it cannot be read: as when there is none
         if not pointer or pointer.get('root') != store.key:
             return None
         info = {k: pointer[k] for k in ('not_taken', 'skipped') if pointer.get(k)}
@@ -1313,26 +1318,26 @@ class Turn:
         return items
 
     def tail_lines(self) -> list[str]:
-        """Earlier registrations this command tried again: one group apart from the pages' own lines.
+        """After the pages: earlier registrations this command tried again, then what it could not read.
 
-        Each line names its page and version; "this page" is never said here,
-        whatever the result (received, refused, still waiting, not registered).
+        The group's lines each name their page and version, and its count is
+        their number; "this page" is never said here, whatever the result
+        (received, refused, still waiting, not registered). Records or copies
+        that could not be read or written, and a retry stopped on an error, are
+        lines of their own: they are no result of a waiting registration.
         """
         t = self.t
         try:
             items = ['  ' + earlier_line(item, item['page_name'], t) for item in self.earlier()]
         except Exception:  # noqa: BLE001 -- a line that cannot be made is left out
             items = []
-        count = len(items) + self.deferred
-        if not count and not self.failed:
-            return []
-        lines = [t('show.cairn.earlier_one' if count == 1 else 'show.cairn.earlier', count=count) if count
-                 else t('show.cairn.earlier_some')] + items
+        lines = [t('show.cairn.earlier_one' if len(items) == 1 else 'show.cairn.earlier', count=len(items))] + items \
+            if items else []
         if self.deferred:
-            lines.append('  ' + t('show.cairn.deferred_one' if self.deferred == 1 else 'show.cairn.deferred',
-                                  count=self.deferred))
+            lines.append(t('show.cairn.deferred_one' if self.deferred == 1 else 'show.cairn.deferred',
+                           count=self.deferred))
         if self.failed:
-            lines.append('  ' + t('show.cairn.earlier.failed'))
+            lines.append(t('show.cairn.earlier.failed'))
         return lines
 
     def json(self) -> dict:
@@ -1347,8 +1352,8 @@ class Turn:
         if self.store is not None:
             out['server_root_key'] = self.store.key
         try:
-            retried = [self._noted({**{k: v for k, v in item.items() if k != 'page_name'}, 'page': item['page_name']})
-                       for item in self.earlier()]
+            retried = [self._noted({**{k: v for k, v in item.items() if k != 'page_name'}, 'page': item['page_name']},
+                                   earlier=True) for item in self.earlier()]
         except Exception:  # noqa: BLE001
             retried = []
         out.update(retried=retried, deferred=self.deferred, **({'blocked': self.blocked} if self.blocked else {}),

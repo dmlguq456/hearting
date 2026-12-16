@@ -4463,12 +4463,12 @@
    "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않음"
   },
   "show.cairn.deferred": {
-   "en": "{count} records or waiting copies could not be read or written; left as they are and tried again at the next `hearting show`",
-   "ko": "기록 · 대기 사본 {count}개를 읽거나 쓰지 못함 — 옮기거나 지우지 않고 다음 `hearting show` 때 다시 시도"
+   "en": "{count} Cairn records or waiting copies could not be read or written now; left as they are and read again at the next `hearting show`",
+   "ko": "케언 등록 기록 · 대기 사본 {count}개를 지금 읽거나 쓰지 못해 그대로 둠 — 다음 `hearting show` 때 다시 읽음"
   },
   "show.cairn.deferred_one": {
-   "en": "1 record or waiting copy could not be read or written; left as it is and tried again at the next `hearting show`",
-   "ko": "기록 · 대기 사본 1개를 읽거나 쓰지 못함 — 옮기거나 지우지 않고 다음 `hearting show` 때 다시 시도"
+   "en": "1 Cairn record or waiting copy could not be read or written now; left as it is and read again at the next `hearting show`",
+   "ko": "케언 등록 기록 · 대기 사본 1개를 지금 읽거나 쓰지 못해 그대로 둠 — 다음 `hearting show` 때 다시 읽음"
   },
   "show.cairn.earlier": {
    "en": "{count} Cairn registrations that were waiting from before:",
@@ -4479,8 +4479,8 @@
    "ko": "접수됨(순번 {sequence})"
   },
   "show.cairn.earlier.failed": {
-   "en": "trying them again stopped on an error; tried again at the next `hearting show`",
-   "ko": "다시 시도하다 오류로 멈춤 — 다음 `hearting show` 때 다시 시도"
+   "en": "Trying earlier Cairn registrations again stopped on an error; tried again at the next `hearting show`",
+   "ko": "앞서 대기하던 케언 등록을 다시 시도하다 오류로 멈춤 — 다음 `hearting show` 때 다시 시도"
   },
   "show.cairn.earlier.fix_note": {
    "en": "Fix that page, then hand it over again to register it",
@@ -4509,10 +4509,6 @@
   "show.cairn.earlier_one": {
    "en": "1 Cairn registration that was waiting from before:",
    "ko": "앞서 대기하던 케언 등록 1건:"
-  },
-  "show.cairn.earlier_some": {
-   "en": "Cairn registrations that were waiting from before:",
-   "ko": "앞서 대기하던 케언 등록:"
   },
   "show.cairn.field.kind": {
    "en": "kind",
@@ -4599,8 +4595,8 @@
    "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 1개(위 주소에서는 그대로 열림)"
   },
   "show.cairn.stale": {
-   "en": "The page's last hand-over left no Cairn record, so the line above is an earlier version; hand it over again to register it",
-   "ko": "이 페이지의 마지막 건넴은 케언 기록을 남기지 못해 위 줄은 앞서 기록된 판입니다. 다시 건네면 등록"
+   "en": "The page's last hand-over is not noted here, so the line above is an earlier version; hand the page over again to see the current one",
+   "ko": "이 페이지의 마지막 건넴이 여기 적히지 않아 위 줄은 앞서 기록된 판입니다. 다시 건네면 지금 판으로 확인"
   },
   "show.cairn.unsent": {
    "en": "Not registered on Cairn{which} — {reason}",

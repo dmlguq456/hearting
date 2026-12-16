@@ -814,7 +814,11 @@ when its waiting copy is there) or that handing the page over again registers
 it (`deferred`). `--status` shows, with its label, the version the page's last
 recorded hand-over names (`cairn/pages/<token>.json`, identity only; an
 earlier hand-over ending late never replaces a later one's, by the page's
-strictly rising `order`) and says so when a later hand-over left no record.
+strictly rising `order`) and says so when the page's last hand-over is not
+noted there. That pointer is a side note, never a condition of registering:
+one that cannot be read counts as none (overwritten by the next hand-over, and
+`--status` shows nothing for the page meanwhile), and one that cannot be
+written (or whose lock cannot be had) does not stop the registration.
 When another command holds the registration, the line says so and points to
 `--status` for the result, promising no retry. Before the first call the
 request and a real copy of the sent files wait in `cairn/pending/<server root
@@ -843,7 +847,9 @@ again come to (received, refused, still waiting, not registered) is one group
 after everything else, headed "earlier Cairn registrations", each line naming
 its page as its block is headed (`name [id]`, or the title for one recorded
 before) and its version; "this page" is said only in the page's own lines, and
-`--json` (`cairn.retried`) gives each one's `page` and `label`. A record, copy,
+`--json` (`cairn.retried`) gives each one's `page` and `label`. Records or
+copies that could not be read now are counted on a line of their own after
+it, never inside it. A record, copy,
 folder or lock that cannot be had now (permissions, a full disk, an I/O error,
 broken contents, a lock another command holds) is left as it is and the
 registration waits or is deferred, in one line (`--json` names what was
