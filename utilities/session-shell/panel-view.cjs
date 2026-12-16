@@ -393,10 +393,13 @@ let roomed={};
 // 12-16 (the person: "세션간 토론은 꽤나 중요한 기능으로서 활용이 가능할것 같은데 … 패널에서도 독립된 형식으로 띄워여할것 같아", then the
 // picked sketch): the discussions between sessions the backend words (`discussions`, `discussion_rows`), one box each at the top of the
 // requests tab (`소통`, English `Talk`). A request row of a discussion (`discussion`: its box's id) stands in that box alone, never again in
-// REQUESTS; elsewhere (the bottom layout, the folded strip) it stays the request row it was.
+// REQUESTS; elsewhere (the bottom layout, the folded strip) it stays the request row it was. (12-16: a record still open in a box that
+// ended, a three-session discussion its opener ended with a new revision, is an ordinary request again: it stands in REQUESTS, as the
+// tab's count to answer counts it.)
 const discussionsOf=model=>(Array.isArray(model.discussions)?model.discussions:[]).filter(d=>d&&typeof d==='object'&&typeof d.id==='string'&&d.id);
-const withoutDiscussions=(requests,discussions)=>{const boxed=new Set(discussions.map(d=>d.id));
-  return (Array.isArray(requests)?requests:[]).filter(q=>!(q&&typeof q==='object'&&typeof q.discussion==='string'&&boxed.has(q.discussion)));};
+const withoutDiscussions=(requests,discussions)=>{const boxed=new Set(discussions.map(d=>d.id)),ended=new Set(discussions.filter(d=>d.done===true).map(d=>d.id));
+  return (Array.isArray(requests)?requests:[]).filter(q=>!(q&&typeof q==='object'&&typeof q.discussion==='string'&&boxed.has(q.discussion)
+    &&!(ended.has(q.discussion)&&(q.state==='open'||q.state==='partial'))));};
 // 12-16 (the person: "사용자와 직접 토론하는 라우팅도 있잖아? 그건 작업에 떠야할거고"): the direction checks of this session's framed routes
 // the backend words (`directions`, `direction_rows`), one DISCUSSION box each at the top of the work tab. A route whose box is drawn is left
 // out of the route rows (its `frame → ??` line would say the same thing twice); the route counts follow. A box short of rows does not stand,
@@ -2403,10 +2406,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     const discBoxRows=d=>discRowsOf(d).filter(r=>!discOptional[r.kind]||take[discOptional[r.kind]]);
     const discSize=()=>!kept.DISCUSSION?0:discussions.slice(0,discShown()).reduce((n,d)=>n+2+discBoxRows(d).length,0);
     const discBlock=()=>{
-      const key=discKey(),act='popup:MESSAGES',n=discShown(),hidden=discussions.length-n,block=[];
+      const key=discKey(),n=discShown(),hidden=discussions.length-n,block=[];
       discussions.slice(0,n).forEach((d,i)=>{
-        // (A direction check's box opens its own question or route; a discussion between sessions opens MESSAGES.)
-        const direction=d.kind==='direction',boxAct=direction?directionAction(d):act;
+        // (A direction check's box opens its own question or route; a discussion between sessions opens MESSAGES on that discussion,
+        // `popup:MESSAGES:discussion:<id>`, 12-16.)
+        const direction=d.kind==='direction',boxAct=direction?directionAction(d):'popup:MESSAGES:discussion:'+d.id;
         const head=[...(i?[]:[text(String(discussions.length),'loc_repo'),text(' ')]),{...text('DISCUSSION','dim'),role:'title'}];
         const word=direction&&d.done!==true?(directionWaitHere(d)?clean(d.need).trim():''):clean(d.note).trim();
         const note=word?[text(word,d.done===true?'lvl_g':'lvl_y')]:[];
@@ -3647,15 +3651,19 @@ function scheduledBody({model={},columns=72,cellWidth}={}){
 // (their numbers, reports and body) and the recent messages, the newest first, each its head (the
 // direction, the other session, then dim harness, time, kind and a sent one's delivery state) and
 // its whole text under it, two cells in. What the panel's rows cut reads whole here.
+// (12-16: `rows.starts` is the row each discussion starts at (`discussion:<id>`, a press on its box opens the popup on it, as the MEM popup
+// opens on a pressed record) and where the requests after the discussions start (`requests`: the popup opens there otherwise, so a request
+// to answer is never read after the discussions' long texts; with no request it opens at the top, the discussions first).)
 function messagesBody({model={},columns=72,cellWidth}={}){
   const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
   const styles=model.styles||{},text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
   const clean=s=>String(s??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
   const wrapText=makeWrapText(measure,text,clean);
-  const out=[];
+  const out=[];out.starts=Object.create(null);
   // 12-16: the discussions first, each read by time (the panel's box, `discussions`, opened whole; read only): `⇄ 토론 rq-… · 마감 14:35 · 18분`,
   // the number row as the box draws it, then one row a step (`14:09 [c2] 일부 답 · …`, the follow-up `14:12 [74] 추가 확인 → [c2]`), then whose
-  // turn is next, or once it ended its conclusion, dissent and evidence whole, and the opening's body. Its request rows are not repeated below.
+  // turn is next, or once it ended its conclusion, dissent and evidence whole (12-16: a synthesis the opener wrote, whole, under `종합`; the
+  // timeline has its step), and the opening's body. Its request rows are not repeated below.
   const discussions=discussionsOf(model);
   const number=e=>{const h=/^hb_(claude|codex|opencode)$/.exec(e.key||'');
     return {...text('['+clean(e.tag)+']',e.key||'dim'),...(e.me===true?{bold:true,role:'peer'}:h?{role:'harness-name',harness:h[1],peer:true}:{role:'peer'})};};
@@ -3663,6 +3671,7 @@ function messagesBody({model={},columns=72,cellWidth}={}){
   const numbers=list=>list.filter(entry).flatMap((e,i)=>[...(i?[text(' ')]:[]),number(e)]);
   for(const d of discussions){
     if(out.length)out.push([]);
+    if(!(('discussion:'+d.id) in out.starts))out.starts['discussion:'+d.id]=out.length;
     const popup=d.popup&&typeof d.popup==='object'?d.popup:{},mark=clean(d.mark).trim()||(d.done===true?'✓':'⇄');
     const titled=wrapText(clean(d.title).trim()||d.id,'loc_repo',columns,'  ').map(row=>row.map(p=>({...p,bold:true})));
     if(titled.length)titled[0]=[text(mark,mark==='✓'?'lvl_g':mark==='✕'?'lvl_r':'zone_request'),text(' '),...titled[0].slice(1)];
@@ -3690,6 +3699,15 @@ function messagesBody({model={},columns=72,cellWidth}={}){
     if(next)out.push([text(clean(next.label||'').trim()+' ','lvl_y'),...numbers(Array.isArray(next.who)?next.who:[]),text(' '+clean(next.word).trim(),'lvl_y')]);
     for(const l of (Array.isArray(popup.lines)?popup.lines:Array.isArray(d.lines)?d.lines:[]).filter(l=>l&&typeof l==='object'&&clean(l.text).trim()))
       out.push(...wrapText(clean(l.label||'').trim()+' '+clean(l.text).trim(),l.evidence===true?'dim':'loc_repo',columns,''));
+    // (its indents kept, at most half the width, and one empty row where it has a blank line between paragraphs)
+    const synthesis=(Array.isArray(popup.synthesis)?popup.synthesis:[]).filter(value=>typeof value==='string');
+    if(synthesis.some(value=>clean(value).trim())){
+      out.push([text(clean(popup.synthesis_label||'').trim()||'·','dim')]);
+      for(const value of synthesis){
+        const line=clean(value),indent=Math.min(line.length-line.trimStart().length,Math.floor(columns/2));
+        out.push(...(line.trim()?wrapText(line.trimStart(),'loc_repo',columns,'  '+' '.repeat(indent)):[[]]));
+      }
+    }
     const body=Array.isArray(popup.body)?popup.body:[];
     if(body.length){
       out.push([text(clean(popup.body_label||'').trim()||'·','dim')]);
@@ -3699,6 +3717,7 @@ function messagesBody({model={},columns=72,cellWidth}={}){
   }
   for(const q of withoutDiscussions(model.requests,discussions).filter(q=>q&&typeof q.id==='string')){
     if(out.length)out.push([]);
+    if(!('requests' in out.starts))out.starts.requests=out.length;
     // (11-16: its head is the route box's one-row request form, at the popup's width: the same values, one drawing;
     // 11-27: its arrow in the route box's request color too.)
     out.push(requestForms(q,{text,measure,width:columns,arrow:'zone_request'}).one);

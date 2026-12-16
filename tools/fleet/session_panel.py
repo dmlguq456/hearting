@@ -647,8 +647,10 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             mark = "%d %s" % (report.get("n", 0), kind_word)
             if report.get("late"):
                 rev = next((r for r in revisions if r.get("n") == report.get("revision")), {})
+                # (12-16: a late answer to a revision still current, after its discussion ended or its request closed, is `늦은 답`.)
                 mark += " · %d(%s)" % (report.get("revision", 0), word(
-                    "request_superseded" if rev.get("state") == "superseded" else "request_state_cancelled"))
+                    "request_superseded" if rev.get("state") == "superseded"
+                    else "request_late" if rev.get("state") == "current" else "request_state_cancelled"))
             result = str(report.get("result") or "")
             details.append([word("request_label_reports"), (mark + (" · " + result if result else "")), "dim"])
         body = str(view.get("body") or "")
@@ -689,23 +691,173 @@ def discussion_anchor(record):
     return anchor if isinstance(anchor, str) and anchor else None
 
 
-_SUMMARY_LINES = (("result", "결론:"), ("remaining", "남은 이견:"), ("evidence", "근거:"))
+_SUMMARY_KEYS = ("result", "remaining", "evidence")
+# `peer_request.discussion_summary`'s form: the summary a deadline, a stop, a new revision or a cancel writes itself.
+_AUTOMATIC_SUMMARY = re.compile(r"결론: [^\n]*\n남은 이견: [^\n]*\n근거: [^\n]*")
+# Before a label only: a list mark or a number (`- `, `* `, `• `, `1. `, `1) `); never a quote's `>`.
+_SUMMARY_MARK = re.compile(r"^(?:[-*+•]\s+|\d+[.)]\s+)+")
+# One list mark off a value taken from the line under its label (`근거:` / `- rq-…` reads `rq-…`); a number stays.
+_SUMMARY_BULLET = re.compile(r"^[-*+•]\s+")
+_SUMMARY_HEADING = re.compile(r"^#{1,6}(?:\s+|$)")
+_SUMMARY_FENCE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+# A value of dashes alone says "none" (`peer_request.discussion_summary` writes `-`).
+_SUMMARY_NONE = re.compile(r"[-—–]+")
+_SUMMARY_EMPHASIS = ("**", "__", "*", "_")
+
+
+def _summary_alnum(text):
+    return any(c.isalnum() for c in str(text or ""))
+
+
+@functools.lru_cache(maxsize=1)
+def _summary_words():
+    """``({label word: key}, {synthesis word}, label pattern, synthesis lead)``, the words casefolded: the three labels and
+    `종합` in every language the screen's catalog has (12-16: a synthesis is written in its writer's language, read in this
+    window's; the automatic one is always Korean), a label line with its value (`결론: 값`, `**결론:** 값`, `**결론**: 값`),
+    and the `종합:` a synthesis may begin with, its emphasis taken off only in pairs (`**종합:**`, `**종합**:`)."""
+    from .config import _ui_catalog
+    words, synthesis = {"결론": "result", "남은 이견": "remaining", "근거": "evidence"}, {"종합"}
+    try:
+        catalog = _ui_catalog()
+        for lang in catalog.LANGUAGES:
+            for key in _SUMMARY_KEYS:
+                word = " ".join(catalog.text("fleet.session_panel.discussion_" + key, lang).strip().rstrip(":：").split())
+                if word:
+                    words.setdefault(word, key)
+            word = " ".join(catalog.text("fleet.session_panel.discussion_synthesis", lang).strip().rstrip(":：").split())
+            if word:
+                synthesis.add(word)
+    except Exception:  # noqa: BLE001 - a missing catalog still reads the automatic summary's Korean labels
+        pass
+
+    def either(names):
+        return "|".join(r"\s+".join(re.escape(part) for part in word.split()) for word in sorted(names, key=len, reverse=True))
+    labelled = re.compile(r"^(?P<open>\*\*|__|\*|_)?(?P<word>%s)(?P<close>\*\*|__|\*|_)?\s*[:：](?P<rest>.*)$" % either(words), re.I)
+    mark, word = r"\*\*|__|\*|_", "(?:%s)" % either(synthesis)
+    lead = re.compile(r"^(?:(?P<a>%s)%s(?P=a)\s*[:：]|(?P<b>%s)%s\s*[:：](?P=b)|%s\s*[:：])\s*" % (mark, word, mark, word, word), re.I)
+    return ({word.casefold(): key for word, key in words.items()}, {word.casefold() for word in synthesis}, labelled, lead)
+
+
+def _summary_unwrap(value):
+    """A value without the one pair of emphasis or backquotes that wraps it whole (`**한 번**` → `한 번`); any other mark stays
+    (`2) B안`, `` `a()` 뒤에 `b()` ``)."""
+    value = value.strip()
+    for mark in (*_SUMMARY_EMPHASIS[:2], "`", *_SUMMARY_EMPHASIS[2:]):
+        inner = value[len(mark):-len(mark)]
+        if len(value) > 2 * len(mark) and value.startswith(mark) and value.endswith(mark) and mark not in inner:
+            return inner.strip()
+    return value
+
+
+def _summary_word(line, marks=True):
+    """The one word a line is once its heading mark, a number or list mark (``marks``), the emphasis around the whole line
+    and a closing colon are off, casefolded (`## 1. 결론` → `결론`, `**종합:**` → `종합`)."""
+    bare = _SUMMARY_HEADING.sub("", line, count=1)
+    bare = (_SUMMARY_MARK.sub("", bare, count=1) if marks else bare).strip().rstrip(":：").strip()
+    for mark in _SUMMARY_EMPHASIS:
+        if len(bare) > 2 * len(mark) and bare.startswith(mark) and bare.endswith(mark):
+            bare = bare[len(mark):-len(mark)].strip()
+            break
+    return " ".join(bare.rstrip(":：").split()).casefold()
+
+
+def _summary_lines(summary):
+    """``(kind, line)`` for each line of a summary, its spaces made one: ``"skip"`` (blank, or without a letter or a digit),
+    ``"fence"`` (a code fence's line or one inside it, followed to its closing fence; an unclosed one runs to the end),
+    ``"code"`` (indented four spaces at the top, or after a blank line, a heading or a closing fence), ``"quote"`` (`>`),
+    ``"heading"`` (`#`) or ``"text"``. A byte order mark at its start is no character of it."""
+    fence, opens = None, True
+    for raw in str(summary or "").removeprefix("\ufeff").splitlines():
+        line = " ".join(raw.split())
+        if fence is not None:
+            if re.fullmatch(re.escape(fence[0]) + "{%d,}" % len(fence), line):
+                fence, opens = None, True
+            yield "fence", line
+            continue
+        indent = len(raw.expandtabs(4)) - len(raw.expandtabs(4).lstrip(" "))
+        if line and indent >= 4 and opens:
+            yield "code", line
+            continue
+        if (opened := _SUMMARY_FENCE.match(line)) and not (opened[1][0] == "`" and "`" in opened[2]):
+            fence = opened[1]
+            yield "fence", line
+            continue
+        kind = ("skip" if not _summary_alnum(line) else "quote" if line.startswith(">")
+                else "heading" if _SUMMARY_HEADING.match(line) else "text")
+        opens = kind in ("skip", "heading")
+        yield kind, line
+
+
+def _summary_label(kind, line):
+    """``(key, value)`` of a label's line, or None: ``value`` None for a label alone (`결론:`, `## 결론`, `**결론**`,
+    `결론`, `- 결론`, `결론: **`), ``"-"`` for one that says none (`결론: -`). A label alone is exactly a label word once its
+    heading mark, number or list mark, the emphasis around the whole line and a closing colon are off (`## 결론 (요약)` is none)."""
+    if kind not in ("text", "heading"):
+        return None
+    words, _synthesis, labelled, _lead = _summary_words()
+    if key := words.get(_summary_word(line)):
+        return key, None
+    match = labelled.match(_SUMMARY_MARK.sub("", _SUMMARY_HEADING.sub("", line, count=1), count=1).strip())
+    if not match or (match["close"] and match["close"] != match["open"]):
+        return None
+    rest = match["rest"].strip()
+    if match["open"] and not match["close"]:
+        # (`**결론:** 값`: the emphasis closes after the colon; `**결론: 값**`: at the end of the line.)
+        if rest.startswith(match["open"]):
+            rest = rest[len(match["open"]):].strip()
+        elif rest.endswith(match["open"]):
+            rest = rest[:-len(match["open"])].strip()
+    rest = _summary_unwrap(rest)
+    key = words[" ".join(match["word"].split()).casefold()]
+    return key, ("-" if _SUMMARY_NONE.fullmatch(rest) else rest if _summary_alnum(rest) else None)
 
 
 def _summary_parts(summary):
-    """``{"result", "remaining", "evidence"}`` of a written summary (``peer_request.discussion_summary``'s three
-    lines, or the opener's own synthesis: its labelled lines, else its first line as the conclusion)."""
+    """``{"result", "remaining", "evidence", "synthesis"}`` of a written summary (``peer_request.discussion_summary``'s three
+    lines, or the opener's own synthesis in any form), the one reading the box, the timeline and the popup share; a part
+    whose value is ``"-"`` says it has none.
+
+    12-16 (the supervisor's rule, the third review of #2537): only what a synthesis begins with is read; nothing is looked
+    for further down. Its beginning is its first line past blank lines, lines without a letter or a digit and a line
+    that is `종합` alone (`## 종합`, `**종합**`, `종합:`). There, label lines that follow one another are read (`라벨: 값`;
+    a label alone with the text line under it, one list mark off, unless another label, a heading, a quote or a fence
+    comes first; a dash says none and takes nothing) up to the first other line. A sentence there stands as ``synthesis``
+    (`종합: …`, a leading `종합:` off); anything else (a heading, a quote, a fence, indented code) gives nothing."""
+    _words, synthesis, _labelled, lead = _summary_words()
+    lines = list(_summary_lines(summary))
+    at = 0
+    while at < len(lines) and (lines[at][0] == "skip" or lines[at][0] in ("text", "heading")
+                               and _summary_word(lines[at][1], marks=False) in synthesis):
+        at += 1
+    if at == len(lines):
+        return {}
+    if _summary_label(*lines[at]) is None:
+        if lines[at][0] != "text":
+            return {}
+        first = _summary_unwrap(lead.sub("", _summary_unwrap(lines[at][1]), count=1))
+        return {"synthesis": first} if _summary_alnum(first) else {}
     found = {}
-    lines = [" ".join(line.split()) for line in str(summary or "").splitlines()]
-    for line in lines:
-        for key, label in _SUMMARY_LINES:
-            if key not in found and line.startswith(label):
-                found[key] = line[len(label):].strip()
-    if "result" not in found:
-        first = next((line for line in lines if line), "")
-        if first:
-            found["result"] = first
-    return {key: value for key, value in found.items() if value and value != "-"}
+    while at < len(lines):
+        kind, line = lines[at]
+        at += 1
+        if kind == "skip":
+            continue
+        if (label := _summary_label(kind, line)) is None:
+            break
+        key, value = label
+        if value is None:                         # a label alone: the text line under it
+            under = at
+            while under < len(lines) and lines[under][0] == "skip":
+                under += 1
+            if under < len(lines) and lines[under][0] == "text" and _summary_label(*lines[under]) is None:
+                value, at = _summary_unwrap(_SUMMARY_BULLET.sub("", lines[under][1], count=1)), under + 1
+        if value is not None:
+            found.setdefault(key, value)
+    return found
+
+
+def _summary_automatic(summary):
+    return isinstance(summary, str) and _AUTOMATIC_SUMMARY.fullmatch(summary) is not None
 
 
 def _discussion_delivery(view, revision):
@@ -756,22 +908,34 @@ def discussion_rows(views, now, tag_of, own=None):
     answer is not seen). Nothing here changes a record; the rule of turns is ``peer_request``'s, read back:
     each session's first answer (partial), the opener's one follow-up once every partial is in, then each session's
     final answer; with three sessions the opener closes it with a synthesis (or a cancel, whose summary is automatic).
-    ``own`` is this window's ``(harness, session_id)``: its number is drawn bold."""
+    ``own`` is this window's ``(harness, session_id)``: its number is drawn bold. (12-16: so is the number of a session
+    this one took over, as the commands' ``current_requester``/``current_recipient`` follow it: the records this
+    session's views list are its own on their side.) Open boxes whose next turn is this window's come first."""
     from .session_line import when_text
     word = lambda key, **fields: ui_text("fleet.session_panel." + key, **fields)  # noqa: E731
     groups = {}
+    own = tuple(own) if own else None
+    mine = {own} if own else set()
     for view in views or ():
         record = view.get("record") if isinstance(view, dict) else None
         if not isinstance(record, dict) or record.get("state") not in _REQUEST_STATES:
             continue
+        endpoint = record.get("requester" if view.get("side") == "out" else "recipient")
+        if own and isinstance(endpoint, dict):
+            mine.add((endpoint.get("harness"), endpoint.get("session_id")))
         anchor = discussion_anchor(record)
         if anchor is None or view.get("discussion_expired"):
             continue
         group = groups.setdefault(anchor, {"records": {}, "views": []})
         group["views"].append(view)
+        # (12-16: a record stays in its discussion after a new revision made it an ordinary request: the root keeps the synthesis,
+        # either record the answers its opening took. What came of its later revisions is not the discussion's, below.)
         for item in [record, *(view.get("group") or ())]:
-            if isinstance(item, dict) and isinstance(item.get("id"), str) and discussion_anchor(item) == anchor:
+            if (isinstance(item, dict) and isinstance(item.get("id"), str)
+                    and (item["id"] == anchor or discussion_anchor(item) == anchor
+                         or (item.get("discussion_parent") == anchor and type(item.get("discussion_deadline")) in (int, float)))):
                 group["records"].setdefault(item["id"], item)
+    own_tag = tag_of(*own) if own else None
     rows = []
     for anchor, group in groups.items():
         records = sorted(group["records"].values(), key=lambda r: (r["id"] != anchor, r.get("created") or 0))
@@ -781,10 +945,13 @@ def discussion_rows(views, now, tag_of, own=None):
 
         def entry(endpoint):
             endpoint = endpoint if isinstance(endpoint, dict) else {}
+            me = (endpoint.get("harness"), endpoint.get("session_id")) in mine
+            # (A session this one took over reads as this window: its number, its harness.)
+            if me and own_tag:
+                endpoint = {**endpoint, "harness": own[0], "session_id": own[1]}
             harness = endpoint.get("harness") if endpoint.get("harness") in ("claude", "codex", "opencode") else "other"
             tag = tag_of(endpoint.get("harness"), endpoint.get("session_id"))
             name = str(tag).strip("[]") if tag else sanitize_title(str(endpoint.get("name") or ""))[:16] or "?"
-            me = bool(own) and (endpoint.get("harness"), endpoint.get("session_id")) == tuple(own)
             return {"tag": name, "key": "hb_" + harness if tag else "dim", **({"me": True} if me else {})}
         opener = entry(opener_end)
         # The sessions in it, the root's first: each with its own record (a second record not opened yet has none).
@@ -796,12 +963,21 @@ def discussion_rows(views, now, tag_of, own=None):
         summary = pair.get("summary") if pair and isinstance(pair.get("summary"), str) else None
 
         closed = lambda record: (record or {}).get("state") in ("final", "rejected", "cancelled")  # noqa: E731
+        # 12-16: a record a new revision made an ordinary request again ended its part then (`peer_request.settle_discussion`
+        # writes the synthesis of the answers secured the same moment): its later revisions are not this discussion's.
+        revised = {}
+        for record in records:
+            later = [float(v.get("created") or 0) for v in record.get("revisions") or ()
+                     if isinstance(v, dict) and type(v.get("n")) is int and v["n"] > 1]
+            if later:
+                revised[record["id"]] = min(later)
         if three:
-            done = summary is not None or (len(records) == 2 and all(closed(r) for r in records) and now >= deadline)
+            done = (summary is not None or bool(revised)
+                    or (len(records) == 2 and all(closed(r) for r in records) and now >= deadline))
         else:
             done = closed(root)
         # The latest close, including a synthesis written to the root, or the deadline that ended it.
-        closed_at = max(float(r.get("updated") or 0) for r in records)
+        closed_at = max(revised.get(r["id"], float(r.get("updated") or 0)) for r in records)
         if three and summary is None:
             closed_at = max(closed_at, float(deadline))
         if done and discussion_afterglow_expired(group["views"], now, closed_at):
@@ -814,8 +990,8 @@ def discussion_rows(views, now, tag_of, own=None):
             terminal = next((r for r in replies if r.get("kind") in ("final", "reject")), None)
             first = next((r for r in (record or {}).get("revisions") or () if isinstance(r, dict) and r.get("n") == 1), {})
             followup = bool(first.get("followups"))
-            final_mark = ("✓" if terminal and terminal.get("kind") == "final"
-                          else "✕" if terminal or (record or {}).get("state") == "cancelled" else "·")
+            cancelled = (record or {}).get("state") == "cancelled" and (record or {}).get("id") not in revised
+            final_mark = ("✓" if terminal and terminal.get("kind") == "final" else "✕" if terminal or cancelled else "·")
             turns.append({**entry(endpoint), "turns": [
                 {"word": word("request_report_partial"), "mark": "✓" if partial else "·"},
                 {"word": word("discussion_turn_followup"), "mark": "✓" if followup else "·"},
@@ -876,11 +1052,18 @@ def discussion_rows(views, now, tag_of, own=None):
                 evidence.extend(str(r["artifact"]) for r in replies if r.get("artifact"))
             parts = {key: " · ".join(value) for key, value in
                      (("result", results), ("remaining", remaining), ("evidence", evidence)) if value}
-        lines = [{"label": word("discussion_" + key), "text": tagged(parts[key]), **({"evidence": True} if key == "evidence" else {})}
-                 for key, _label in _SUMMARY_LINES if parts.get(key)]
+        # (12-16: a synthesis that begins with a sentence reads `종합: <it>` in the conclusion's place, never `결론:`; a part that
+        # says none, `-`, stands as no line.)
+        label = lambda key: word("discussion_synthesis") + ":" if key == "synthesis" else word("discussion_" + key)  # noqa: E731
+        lines = [{"label": label(key), "text": tagged(parts[key]), **({"evidence": True} if key == "evidence" else {})}
+                 for key in ("synthesis", *_SUMMARY_KEYS) if parts.get(key) and parts[key] != "-"]
         left = max(0, int(-(-(deadline - now) // 60))) if not done else 0
         note = word("discussion_done") if done else word("discussion_left", n=left)
-        mark = "⇄" if not done else ("✕" if not parts.get("result") else "✓")
+        # (12-16: a synthesis the opener wrote ended it whatever its form: `✕` is for an automatic summary without a conclusion,
+        # and for one that says its conclusion is none, `결론: -`, as the automatic one does.)
+        written = summary is not None and not _summary_automatic(summary)
+        result = parts.get("result") if parts.get("result") != "-" else None
+        mark = "⇄" if not done else ("✕" if parts.get("result") == "-" or not result and not written else "✓")
         # The popup's steps by time: the opening, each answer, the follow-ups, a cancel.
         steps = []
         opened = min((float(r.get("created") or 0) for r in records), default=0)
@@ -893,35 +1076,58 @@ def discussion_rows(views, now, tag_of, own=None):
                 if isinstance(event, dict) and event.get("event") == "followup" and event.get("revision") == 1:
                     steps.append((float(event.get("at") or 0), {"who": opener, "text": word("discussion_followup"), "key": "dim",
                                                                 "to": [entry(endpoint)]}))
-            for report in _discussion_answers(record):
+            # (12-16: an answer that came after the discussion ended, its new revision or its synthesis, reads `늦은 답` first.)
+            for report in [r for r in record.get("reports") or () if isinstance(r, dict) and r.get("revision") == 1]:
                 kind = report.get("kind")
-                said = [word("request_state_partial" if kind == "partial" else "request_state_final" if kind == "final"
-                             else "request_report_reject")]
+                said = [word("request_late")] if report.get("late") else []
+                said += [word("request_state_partial" if kind == "partial" else "request_state_final" if kind == "final"
+                              else "request_report_reject")]
                 said += [tagged(report[k]) for k in ("result",) if report.get(k)]
                 if report.get("remaining"):
                     said.append(word("discussion_remaining") + " " + tagged(report["remaining"]))
                 steps.append((float(report.get("at") or 0), {"who": entry(endpoint), "text": " · ".join(said),
                                                              "key": "lvl_r" if kind == "reject" else "loc_repo"}))
-            cancel = record.get("cancel") if isinstance(record.get("cancel"), dict) else None
+            # (A cancel after a new revision cancelled that ordinary request, not the discussion.)
+            cancel = record.get("cancel") if isinstance(record.get("cancel"), dict) and record["id"] not in revised else None
             if cancel:
                 said = word("discussion_deadline") if cancel.get("deadline") else word("request_state_cancelled")
                 reason = " ".join(str(cancel.get("reason") or "").split())
                 steps.append((float(cancel.get("at") or 0), {"who": opener, "text": said + (" · " + reason if reason else ""),
                                                              "key": "lvl_r", "to": [entry(endpoint)]}))
+        # 12-16: the synthesis is a step too (written then, or written by the new revision that ended it), with what the box reads
+        # from it (its conclusion, else its first body line); an automatic summary without a conclusion, which nobody wrote, is none.
+        headline = result or parts.get("synthesis") if summary is not None else None
+        if summary is not None and (written or result):
+            # (A new revision wrote it, the first of them: a later write to the root, a cancel of that ordinary request, does not move it.)
+            at = min(revised.values()) if revised else float(root.get("updated") or 0)
+            steps.append((at, {"who": opener, "text": " · ".join([word("discussion_synthesis"), *(
+                [tagged(headline)] if headline else [])]), "key": "loc_repo"}))
         steps.sort(key=lambda item: item[0])
         timeline = [{**step, "when": when_text(at, now)} for at, step in steps]
         body = next((str(view.get("body") or "") for view in group["views"] if view.get("body")), "")
         body_lines = body.splitlines()
         head = word("discussion_head", id=anchor, deadline=when_text(deadline, now))
-        rows.append((done, opened, {
+        # 12-16: the popup carries a written synthesis whole, in place of the lines the box reads from it: its indents, and one
+        # blank line between its paragraphs.
+        synthesis = []
+        for line in (summary.splitlines() if written else ()):
+            line = line.rstrip().expandtabs(4)
+            if line or (synthesis and synthesis[-1]):
+                synthesis.append(line)
+        while synthesis and not synthesis[-1]:
+            synthesis.pop()
+        mine_next = bool(next_turn) and any(e.get("me") for e in next_turn[0])
+        rows.append((done, not mine_next, opened, {
             "id": anchor, "title": " ".join(str(root.get("title") or "").split()), "done": done, "mark": mark, "note": note,
             "opener": opener, "members": turns,
             "next": ({"label": word("discussion_next"), "who": next_turn[0], "word": next_turn[1]} if next_turn else None),
             "lines": lines,
             "popup": {"head": head + ("" if done else " · " + note), "timeline": timeline, "body": body_lines[:_REQUEST_BODY_LINES],
-                      "body_more": len(body_lines) > _REQUEST_BODY_LINES, "body_label": word("discussion_opening")}}))
-    # Open ones first, then the ended ones; each by when it opened.
-    return [row for _done, _opened, row in sorted(rows, key=lambda item: item[:2])]
+                      "body_more": len(body_lines) > _REQUEST_BODY_LINES, "body_label": word("discussion_opening"),
+                      **({"lines": [], "synthesis": synthesis, "synthesis_label": word("discussion_synthesis")} if synthesis else {})}}))
+    # Open ones first, this window's turn first among them (a low window keeps it when the others fold), then the ended ones;
+    # each by when it opened.
+    return [row for *_key, row in sorted(rows, key=lambda item: item[:3])]
 
 
 def _git_part(part):
