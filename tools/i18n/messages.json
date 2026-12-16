@@ -278,6 +278,22 @@
    "en": "Finished with failures or unfinished work (below)",
    "ko": "끝남 — 실패·못 한 것 있음(아래)"
   },
+  "completion.review_same_model": {
+   "en": "Reviewed with the producer's own model: {items}",
+   "ko": "만든 쪽과 같은 모델로 한 검토: {items}"
+  },
+  "completion.review_same_model_none": {
+   "en": "{node} ({model}, no other usable model)",
+   "ko": "{node} ({model} · 쓸 수 있는 다른 모델 없음)"
+  },
+  "completion.review_same_model_selected": {
+   "en": "{node} ({model}, the selected tier or model kept)",
+   "ko": "{node} ({model} · 고른 등급 · 모델 그대로)"
+  },
+  "completion.review_same_model_unchecked": {
+   "en": "{node} ({model}, ran on the same model)",
+   "ko": "{node} ({model} · 같은 모델로 돎)"
+  },
   "completion.tier_note": {
    "en": "Ran below the selected tier: {items}",
    "ko": "고른 등급보다 낮게 돈 단계: {items}"
@@ -4282,6 +4298,10 @@
    "en": "frame assembles and proposes the direction and route",
    "ko": "frame이 방향과 경로를 조립해 제안합니다"
   },
+  "route.card.harness_choice": {
+   "en": "Harness: {target} {named} (named) · automatic allocation would pick {automatic} now — usage left {usage}",
+   "ko": "하네스: {target} {named}(지정) · 지금 자동 배분이면 {automatic} — 남은 사용량 {usage}"
+  },
   "route.card.header": {
    "en": "[Route] {capability} · {shape}({intensity}) {graph} · route {route_id} · origin compose · human gate {gates}",
    "ko": "[경로] {capability} · {shape}({intensity}) {graph} · route {route_id} · origin compose · 사람 게이트 {gates}"
@@ -4309,6 +4329,14 @@
   "route.card.plan_inherited": {
    "en": " (inherited)",
    "ko": " (상속)"
+  },
+  "route.card.review_model": {
+   "en": "Review: {node} on {harness} — same {model} as its producer ({producer}), so {rotated} ({profile}){keep} · usage left {usage}",
+   "ko": "검토: {node} {harness} — 만든 쪽({producer})과 같은 {model}라 {rotated}({profile})으로{keep} · 남은 사용량 {usage}"
+  },
+  "route.card.review_model_keep": {
+   "en": " · keeping the tier: {harness} {model} (every review of this route)",
+   "ko": " · 등급 유지면 {harness} {model}(이 route의 검토 모두)"
   },
   "route.card.scope": {
    "en": "Execution scope {scope}",
