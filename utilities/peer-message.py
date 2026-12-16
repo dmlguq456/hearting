@@ -6090,6 +6090,17 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 continue
             if recipient["harness"] == "claude" and _runtime_completion_copy(row):
                 continue
+            # A stale registered notice cannot spend a claim ahead of live
+            # messages. Ordinary peers keep their sender order and prompt-miss
+            # diagnostics. The write still checks the reserved row under lock.
+            if row.get("producer_binding") or row.get("dispatch_notice") or row.get("dispatch_notices"):
+                try:
+                    if not _registered_submission_current(row):
+                        continue
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                    continue  # Leave uncertain notices pending for another boundary.
+                if expired():
+                    break
             # The sole no-trailer context is the booked session-tidy continue;
             # ordinary peer bodies still require their exact sealed trailer.
             if row.get("no_trailer"):

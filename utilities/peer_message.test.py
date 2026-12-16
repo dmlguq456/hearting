@@ -2162,6 +2162,122 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         self.assertTrue(peer_message.note_pending_hold(ref, ""))
         self.assertNotIn("held", peer_message._read_pending(ref))
 
+    def hook_rows_with_stale_front(self, recipient, live_count, stale_count=3, *, extra_notice=False):
+        # A registered runtime notice and an ordinary peer have different
+        # delivery contracts. Only the latter participates in sender order.
+        # The recipient is still current. Only submission eligibility changes.
+        current = mock.patch("peer_obligations.ordinary_notice_transfer_is_current", return_value=True)
+        current.start()
+        self.addCleanup(current.stop)
+        refs = []
+        for number in range(stale_count + live_count):
+            sender = self.sender
+            options = {}
+            if number < stale_count + int(extra_notice):
+                sender = {"harness": "runtime", "session_id": None, "name": "Hearting runtime"}
+                duty = f"run-notice-{number:032x}"
+                delivery = f"delivery-{number:064x}"
+                carrier = "claude-parent-runtime" if recipient["harness"] == "claude" else "opencode-turn"
+                options = dict(refs=[duty, delivery], producer_binding={
+                    "schema": peer_message._RUNTIME_NOTICE_SCHEMA, "jobs": str(self.jobs_path),
+                    "duty_id": duty, "delivery_id": delivery, "carrier": carrier,
+                    "recipient": recipient, "receipt_digest": "b" * 64,
+                    "route_id": "rt-test", "route_node": "notice"})
+            _, ref = peer_message.prepare_peer_message("peer body %d" % number, sender, recipient,
+                                                        defer=True, **options)
+            refs.append(ref)
+        return refs[:stale_count], refs[stale_count:]
+
+    def hook_boundary(self, recipient, stale, event="UserPromptSubmit"):
+        stream = io.StringIO()
+        with mock.patch("peer_obligations.registered_submission_current",
+                        side_effect=lambda row, original_body=None: row["ref"] not in stale):
+            peer_message.emit_peer_context(recipient, event, stream=stream, native_delivery=True)
+        output = stream.getvalue()
+        return json.loads(output)["hookSpecificOutput"]["additionalContext"] if output else ""
+
+    def test_hook_row_behind_stale_rows_is_delivered(self):
+        # Both body boundaries share the loop: Claude's prompt hook and OpenCode's post-tool hook.
+        for harness, event in (("claude", "UserPromptSubmit"), ("opencode", "PostToolUse")):
+            with self.subTest(harness=harness):
+                recipient = dict(self.recipient, harness=harness, session_id="recipient-" + harness)
+                stale, live = self.hook_rows_with_stale_front(recipient, 1)
+                texts = {ref: peer_message._read_pending(ref)["text"] for ref in stale + live}
+                before = {ref: peer_message._pending_path(ref).read_bytes() for ref in stale}
+                saved = []
+                real_save = peer_message._save_pending
+                with mock.patch.object(peer_message, "_save_pending", side_effect=lambda row: (
+                        saved.append(row["ref"]), real_save(row))[1]):
+                    context = self.hook_boundary(recipient, set(stale), event)
+                self.assertEqual(context, texts[live[0]])
+                self.assertEqual(peer_message._read_pending(live[0])["state"], "received")
+                for ref in stale:
+                    self.assertNotIn(texts[ref], context)
+                    self.assertEqual(peer_message._read_pending(ref)["state"], "pending")
+                    # A stale row is neither reserved nor released, so a boundary does not rewrite it.
+                    self.assertNotIn(ref, saved)
+                    self.assertEqual(peer_message._pending_path(ref).read_bytes(), before[ref])
+
+    def test_hook_limit_counts_only_rows_it_delivers(self):
+        recipient = dict(self.recipient, harness="claude")
+        stale, live = self.hook_rows_with_stale_front(recipient, 5)
+        texts = {ref: peer_message._read_pending(ref)["text"] for ref in stale + live}
+        first = self.hook_boundary(recipient, set(stale))
+        self.assertEqual(first, "\n\n".join(texts[ref] for ref in live[:3]))
+        self.assertEqual([peer_message._read_pending(ref)["state"] for ref in live],
+                         ["received"] * 3 + ["pending"] * 2)
+        second = self.hook_boundary(recipient, set(stale))
+        self.assertEqual(second, "\n\n".join(texts[ref] for ref in live[3:]))
+        self.assertEqual([peer_message._read_pending(ref)["state"] for ref in live], ["received"] * 5)
+        self.assertEqual(self.hook_boundary(recipient, set(stale)), "")
+        for ref in stale:
+            row = peer_message._read_pending(ref)
+            self.assertEqual((row["state"], row.get("rpc_claim")), ("pending", None))
+
+    def test_hook_row_whose_check_raises_stays_pending_and_the_boundary_goes_on(self):
+        # A resume notice whose observation is unknown makes the check raise; the boundary
+        # must still deliver the rows behind it instead of failing as a whole.
+        recipient = dict(self.recipient, harness="claude")
+        stale, (unknown, live) = self.hook_rows_with_stale_front(recipient, 2, extra_notice=True)
+        text = peer_message._read_pending(live)["text"]
+
+        def current(row, original_body=None):
+            if row["ref"] == unknown:
+                raise ValueError("resume-observation-unknown")
+            return row["ref"] not in stale
+
+        stream = io.StringIO()
+        with mock.patch("peer_obligations.registered_submission_current", side_effect=current):
+            peer_message.emit_peer_context(recipient, "UserPromptSubmit", stream=stream,
+                                           native_delivery=True)
+        context = json.loads(stream.getvalue())["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(context, text)
+        self.assertEqual(peer_message._read_pending(live)["state"], "received")
+        row = peer_message._read_pending(unknown)
+        self.assertEqual((row["state"], row.get("rpc_claim")), ("pending", None))
+
+    def test_skipping_a_claim_does_not_bypass_claude_sender_order(self):
+        recipient = dict(self.recipient, harness="claude")
+        _, (first, second) = self.hook_rows_with_stale_front(recipient, 2, stale_count=0)
+        messages = [peer_message._read_pending(ref)["text"] for ref in (first, second)]
+        self.assertEqual(self.hook_boundary(recipient, {first}), "")
+        self.assertEqual(peer_message._read_pending(second)["state"], "pending")
+        self.assertEqual(self.hook_boundary(recipient, set()), "\n\n".join(messages))
+
+    def test_claude_hook_still_drops_a_row_that_goes_stale_after_its_reservation(self):
+        recipient = dict(self.recipient, harness="claude")
+        _stale, (ref,) = self.hook_rows_with_stale_front(recipient, 1, stale_count=0, extra_notice=True)
+        stream = io.StringIO()
+        # Current while unreserved, stale once this hook holds the reservation: the write refuses it.
+        with mock.patch("peer_obligations.registered_submission_current",
+                        side_effect=lambda row, original_body=None: not row.get("rpc_claim")):
+            peer_message.emit_peer_context(recipient, "UserPromptSubmit", stream=stream,
+                                           native_delivery=True)
+        self.assertEqual(stream.getvalue(), "")
+        row = peer_message._read_pending(ref)
+        self.assertEqual((row["state"], row.get("rpc_claim"), row["receipt"]),
+                         ("pending", None, "delivery-reservation-released"))
+
     def test_claude_native_context_rejects_wrong_target_and_corrupt_body(self):
         recipient = dict(self.recipient, harness="claude")
         text, ref = self.legacy_shell_pending(recipient)
