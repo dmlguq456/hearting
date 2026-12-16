@@ -5292,7 +5292,7 @@ def _discussion_turn_guidance(peer_request, request_id, seal, cmds):
         if not record or not peer_request.discussion_revision(record, seal["revision"]):
             return ""
         deadline = time.strftime("%H:%M", time.localtime(record["discussion_deadline"]))
-        final = cmds["final"] + ' --remaining "<remaining dissent>" --artifact "<evidence>"'
+        final = peer_request.discussion_final_command(cmds["final"])
         if seal["role"] == "followup":
             kinds = "Answer this follow-up with `%s` or `%s`." % (final, cmds["reject"])
         elif peer_request.discussion_parent(record):

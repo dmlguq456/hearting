@@ -2434,6 +2434,10 @@
    "en": "basis:",
    "ko": "근거:"
   },
+  "fleet.session_panel.discussion_evidence_report": {
+   "en": "{id} rev {revision} report {n}",
+   "ko": "{id} 판 {revision} 답 {n}"
+  },
   "fleet.session_panel.discussion_followup": {
    "en": "follow-up",
    "ko": "추가 확인"
@@ -3725,6 +3729,14 @@
   "peer.delivery.waiting": {
    "en": "awaiting delivery",
    "ko": "전달 대기"
+  },
+  "peer.discussion.placeholder_evidence": {
+   "en": "evidence",
+   "ko": "근거"
+  },
+  "peer.discussion.placeholder_remaining": {
+   "en": "remaining dissent",
+   "ko": "남은 이견"
   },
   "peer.steward_panel.count": {
    "en": "{count} session(s)",

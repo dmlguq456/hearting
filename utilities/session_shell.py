@@ -1615,6 +1615,58 @@ def _request_body(peer, ref):
     return text
 
 
+def _add_discussion_groups(peer_request, views, watched, now):
+    """Read each visible pair once, supplementing the session's own record snapshots."""
+    from fleet.model import DONE_AFTERGLOW_MIN
+    from fleet.session_panel import discussion_afterglow_expired, discussion_anchor
+
+    groups = {}
+    for view in views:
+        record = view["record"]
+        anchor = peer_request.discussion_parent(record)
+        if anchor and discussion_anchor(record):
+            groups.setdefault(anchor, []).append(view)
+    for anchor, group in groups.items():
+        known = {view["record"]["id"]: view["record"] for view in group}
+        root = known.get(anchor)
+        record = root or group[0]["record"]
+        pair = record.get("discussion_pair")
+        pair = pair if isinstance(pair, dict) else {}
+        other_id = pair.get("id") if root else anchor
+        other_path = None
+        if isinstance(other_id, str) and other_id not in known:
+            with contextlib.suppress(ValueError, OSError):
+                other_path = peer_request._record_path(other_id)
+                watched[str(other_path)] = None
+
+        closed_at = max(float(r.get("updated") or 0) for r in known.values())
+        if not isinstance(pair.get("summary"), str):
+            # Without the synthesis the pair can still be active until the deadline.
+            closed_at = max(closed_at, record["discussion_deadline"])
+        expired = (all(r["state"] in peer_request._CLOSED_STATES for r in known.values())
+                   and discussion_afterglow_expired(group, now, closed_at))
+        if expired and other_path is not None:
+            # A participant may have closed its own record well before a later synthesis.
+            # A fresh write on the other file needs a read. Keep watching it either way.
+            try:
+                expired = now - other_path.stat().st_mtime >= DONE_AFTERGLOW_MIN * 60
+            except FileNotFoundError:
+                pass
+            except OSError:
+                expired = False
+        if expired:
+            for view in group:
+                view["discussion_expired"] = True
+            continue
+
+        with contextlib.suppress(Exception):
+            records = peer_request.discussion_records(record, known=known)
+            for view in group:
+                view["group"] = records
+            for item in records:
+                watched[str(peer_request._record_path(item["id"]))] = None
+
+
 def _request_views(harness, sid, now, errors=None, *, read_context=None):
     """``(views, watched)``: what this session sent and received as requests, read from the
     request records (the index only narrows which; never the recent-message tail), with the
@@ -1629,11 +1681,11 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
         if errors is not None:
             errors.append("%s: %s" % (type(exc).__name__, str(exc)[:96]))
         return [], []
-    views, watched = [], []
+    views, watched = [], {}
     with contextlib.suppress(Exception):
-        watched.append(str(peer_request.index_path()))  # a new request repaints the panel
+        watched[str(peer_request.index_path())] = None  # a new request repaints the panel
     if not listing["out"] and not listing["in"]:
-        return [], watched
+        return [], list(watched)
     peer = _peer_message()
     obligations = None
     for side in ("in", "out"):
@@ -1641,7 +1693,7 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
         # the first views read a body (the panel opens one at a time).
         closed_views = 0
         for index, record in enumerate(listing[side]):
-            closed = record["state"] in ("final", "rejected", "cancelled")
+            closed = record["state"] in peer_request._CLOSED_STATES
             if closed and now - float(record.get("updated") or 0) > 7 * 86400:
                 continue
             if closed:
@@ -1659,11 +1711,11 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
                     continue
                 try:
                     rows[ref] = peer._read_pending(ref)
-                    watched.append(str(peer._pending_path(ref)))
+                    watched[str(peer._pending_path(ref))] = None
                 except Exception:
                     rows[ref] = None
             with contextlib.suppress(Exception):
-                watched.append(str(peer_request._record_path(record["id"])))
+                watched[str(peer_request._record_path(record["id"]))] = None
             current = next((r for r in reversed(record["revisions"]) if r.get("state") == "current"),
                            record["revisions"][-1] if record["revisions"] else {})
             gone = False
@@ -1680,17 +1732,9 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
             body = ""
             if not closed and current.get("transfer_ref") and index < _REQUEST_VIEWS:
                 body = _request_body(peer, current["transfer_ref"])
-            view = {"record": record, "side": side, "rows": rows, "gone": gone, "body": body}
-            # 12-16: a three-session discussion's records together (its root and its second record), so the panel's
-            # discussion box shows every session's turns and the opener's synthesis in each window of it (read only;
-            # a session in it lists its own record alone).
-            if peer_request.discussion_parent(record):
-                with contextlib.suppress(Exception):
-                    view["group"] = peer_request.discussion_records(record)
-                    for item in view["group"]:
-                        watched.append(str(peer_request._record_path(item["id"])))
-            views.append(view)
-    return views, watched
+            views.append({"record": record, "side": side, "rows": rows, "gone": gone, "body": body})
+    _add_discussion_groups(peer_request, views, watched, now)
+    return views, list(watched)
 
 
 _SEALED_TRANSFERS: dict = {}
