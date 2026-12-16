@@ -61,17 +61,19 @@ def _manual_scores() -> dict[str, float]:
 
 
 class _CapacityScore(float):
-    """A numeric allocation score carrying its raw quota for policy checks, and the seconds
-    until the window that set it resets (`reset_in`, None when unknown), for the reason line."""
+    """A numeric allocation score carrying its raw quota for policy checks, and, for the reason
+    line only, the seconds until the window that set it resets (`reset_in`, None when unknown)
+    and every window it was reduced from (`windows`: `(left %, score, seconds to reset)`)."""
 
-    def __new__(cls, adjusted, raw, reset_in=None):
+    def __new__(cls, adjusted, raw, reset_in=None, windows=None):
         score = super().__new__(cls, adjusted)
         score.raw_headroom = raw
         score.reset_in = reset_in
+        score.windows = windows
         return score
 
     def __getnewargs__(self):
-        return float(self), self.raw_headroom, self.reset_in
+        return float(self), self.raw_headroom, self.reset_in, self.windows
 
 
 def raw_headroom(scores, harness):
@@ -115,7 +117,8 @@ def _headroom(windows, now) -> float | None:
         return None
     score, unadjusted = min(adjusted), min(raw)
     reset_in = resets[adjusted.index(score)]
-    return _CapacityScore(score, unadjusted, reset_in) if score != unadjusted else score
+    return (_CapacityScore(score, unadjusted, reset_in, tuple(zip(raw, adjusted, resets)))
+            if score != unadjusted else score)
 
 
 def windows_score(windows, now) -> float | None:
@@ -1126,17 +1129,19 @@ def choose(policy, states, counts, declared_order, scores, *, strategy="capacity
 
 
 # ---------------------------------------------------------------------------
-# Why the head won: a fact the line names is one that, set equal, changes the pick
+# Why the head won: a fact the line names decided the pick, and its words hold
 # ---------------------------------------------------------------------------
 # Each term the selection used is tried on its own: that one fact (or that one
 # input inside the blended usage score) is set equal between the head and the
 # harness it is compared with, the same ranking runs again with ties going
-# against the head, and the term is a reason when another harness then wins.
-# When no term does it alone, the pair that does it together and moved the
-# difference most is named, at most two. `dispatch_allocation.REASON_CODES` lists
-# the codes with their screen text; batch placement uses the same judgement
-# (`decisive_terms`) over its own score, and a rule that outranks the automatic
-# order (a pin, a closure check) names itself where it is applied.
+# against the head, and the term decided when another harness then wins. When no
+# term does it alone, the pair that does it together and moved the difference
+# most decided, at most two. A deciding term is said only when its code's words
+# are true of the values the selection used (`_WORDS_HOLD`): setting it equal
+# finds *which* fact decided, the table checks the words say it the right *way*.
+# A pair is said whole or not at all. `dispatch_allocation.REASON_CODES` lists
+# the codes with their screen text; a rule that outranks the automatic order (a
+# pin, a closure check) names itself where it is applied.
 
 _TERM_CODES = {
     "bias": "env-bias", "gate": "others-near-limit", "all-gated": "all-near-limit",
@@ -1154,8 +1159,7 @@ def decisive_terms(terms, flips, lead=None, *, limit=2, tie=None):
 
     `flips(names)` re-runs the same ordering with those terms set equal and says whether
     another candidate wins. `tie` is the term that changes nothing but the tie-break: when
-    it alone flips, the choice was a tie broken by the set order and that is the reason.
-    Shared by the single selection and the batch placement."""
+    it alone flips, the choice was a tie broken by the set order and that is the reason."""
     if tie is not None and tie in terms and flips((tie,)):
         return [tie]
     singles = [term for term in terms if flips((term,))]
@@ -1191,9 +1195,163 @@ def _rebuilt(raw, factor, reset_in=None):
     return _CapacityScore(adjusted, float(raw), reset_in) if adjusted != float(raw) else float(raw)
 
 
-def _hours(scores, name):
-    reset_in = getattr(scores.get(name), "reset_in", None)
+def _windows(scores, name):
+    """`(score window, shown window)` of `name`'s reading, each `(left %, score, seconds to
+    reset)`: the window that set its score and the window whose quota left the line shows
+    (the same window when it shows that quota). A reading kept without its windows is one
+    window; `(None, None)` for an unknown gauge."""
+    value = scores.get(name)
+    if value is None:
+        return None, None
+    windows = getattr(value, "windows", None)
+    if not windows:
+        one = (float(raw_headroom(scores, name)), float(value), getattr(value, "reset_in", None))
+        return one, one
+    scored = min(windows, key=lambda window: window[1])
+    least = min(window[0] for window in windows)
+    return scored, (scored if scored[0] == least else next(w for w in windows if w[0] == least))
+
+
+def _hours(window):
+    reset_in = window[2] if window else None
     return None if reset_in is None else round(float(reset_in) / 3600.0)
+
+
+def _shown(scores, name):
+    """The quota left as the line prints it (whole percent); None when unknown."""
+    value = _usage_value(scores, name)
+    return None if value is None else round(float(value))
+
+
+class _Said:
+    """The values one selection used, read by `_WORDS_HOLD` to tell whether a code's words hold."""
+
+    def __init__(self, inputs, flat, promote, details, head_band, head, gated_names, tied):
+        self.inputs, self.flat, self.promote, self.details = inputs, flat, promote, details
+        self.head_band, self.head, self.gated_names, self.tied_with = head_band, head, gated_names, tied
+        self.scores = inputs["scores"]
+        self.balanced = inputs["strategy"] == "balanced"
+        self.cutoff = gate_cutoff(inputs["usage_gate_used_percent"])
+        self.band_of = {name: band for band, name in flat}
+        self.bands = ("relief", "primary", "last_resort") if promote else _BANDS
+        self.pref = {name: i for i, name in enumerate(inputs["preference_order"] or ())}
+        self.parts = details[head_band].get("parts")
+
+    def gated(self, name):
+        return self.balanced and is_gated(self.scores, name,
+                                          usage_gate_used_percent=self.inputs["usage_gate_used_percent"])
+
+    def raw(self, name):
+        value = raw_headroom(self.scores, name)
+        return None if value is None else float(value)
+
+    def band_index(self, name):
+        return self.bands.index(self.band_of[name]) if self.band_of.get(name) in self.bands else len(self.bands)
+
+    def share(self, name):
+        parts = self.parts or {}
+        if name not in (parts.get("multipliers") or {}):
+            return None
+        return parts["multipliers"][name] * parts["weights"][name]
+
+    def lifted(self):
+        """The head's quota left is at or under the limit, and its near reset keeps it outside."""
+        raw = self.raw(self.head)
+        return self.balanced and raw is not None and raw <= self.cutoff and not self.gated(self.head)
+
+    def adds(self):
+        """The window that set the head's score counts more than its quota left (resets soon)."""
+        scored = _windows(self.scores, self.head)[0]
+        return scored is not None and scored[1] > scored[0]
+
+    def saves(self, other):
+        """`other`'s score is under its quota left, so the selection holds it back for later."""
+        scored = _windows(self.scores, other)[0]
+        return (scored is not None and scored[1] < scored[0]
+                and float(self.scores[other]) < float(self.raw(other)))
+
+    def tie(self, other):
+        """The head and `other` sort exactly level but for the set order."""
+        keys = self.details[self.head_band].get("keys") or {}
+        return (other is not None and self.head in keys and other in keys
+                and keys[self.head][:-1] == keys[other][:-1])
+
+
+# code -> when its words are true of the values the selection used (`c`: `_Said`, `o`: the
+# harness the term compared the head with, None for a term against no single harness).
+_WORDS_HOLD = {
+    "only-one": lambda c, o: len(c.flat) == 1,
+    "env-bias": lambda c, o: _bias_value() == c.head,
+    "others-near-limit": lambda c, o: (bool(c.gated_names) and all(c.gated(n) for n in c.gated_names)
+                                       and not c.gated(c.head)),
+    "all-near-limit": lambda c, o: all(c.gated(name) for _band, name in c.flat),
+    "limit-lifted-by-reset": lambda c, o: c.lifted(),
+    "first-in-order": lambda c, o: c.band_index(c.head) < c.band_index(o),
+    "first-choice-low": lambda c, o: (bool(c.promote) and c.band_of.get(c.head) == "relief"
+                                      and c.band_of.get(o) == "primary"),
+    "owner-order": lambda c, o: c.pref.get(c.head, len(c.pref)) < c.pref.get(o, len(c.pref)),
+    "owner-preference": lambda c, o: c.details[c.head_band].get("hoisted") == c.head,
+    "worker-preference": lambda c, o: c.details[c.head_band].get("hoisted") == c.head,
+    "more-usage-left": lambda c, o: (None not in (_shown(c.scores, c.head), _shown(c.scores, o))
+                                     and _shown(c.scores, c.head) > _shown(c.scores, o)),
+    "usage-unknown": lambda c, o: (c.scores.get(c.head) is None) != (c.scores.get(o) is None),
+    "resets-soon": lambda c, o: c.adds(),
+    "other-resets-later": lambda c, o: c.saves(o),
+    "set-share": lambda c, o: None not in (c.share(c.head), c.share(o)) and c.share(c.head) > c.share(o),
+    "fewer-recent": lambda c, o: int(c.inputs["counts"].get(c.head, 0)) < int(c.inputs["counts"].get(o, 0)),
+    "tie-order": lambda c, o: c.tie(o),
+}
+
+
+def _gated_names(inputs, flat):
+    """The candidates the balanced usage gate holds back, when it does not hold back them all."""
+    if inputs["strategy"] != "balanced":
+        return []
+    gated = [name for _band, name in flat
+             if is_gated(inputs["scores"], name, usage_gate_used_percent=inputs["usage_gate_used_percent"])]
+    return [] if len(gated) == len(flat) else gated
+
+
+def reason_words_hold(reason, policy, states, counts, declared_order, scores, *, strategy="capacity-aware",
+                      usage_gate_used_percent=90, preferred=None, affinity_weight=0.5, headroom_exponent=1,
+                      harness_weights=None, preference_order=None):
+    """`[(code, compared harness, holds)]` for a reason `choose` gave on these inputs: every code
+    the selection says, checked again by `words_hold` on the values it used. A check from outside
+    the reason (tests); rule codes around the selection (`dispatch_allocation.RULE_CODES`) are
+    not the selection's and are left out."""
+    inputs = dict(policy=policy, states=states, counts=counts, declared_order=list(declared_order),
+                  scores=scores, strategy=strategy, usage_gate_used_percent=usage_gate_used_percent,
+                  preferred=preferred, affinity_weight=affinity_weight, headroom_exponent=headroom_exponent,
+                  harness_weights=harness_weights, preference_order=preference_order)
+    flat, _ranks, promote, details, _preference = _rank(**inputs)
+    if not flat or not isinstance(reason, dict):
+        return []
+    facts = reason.get("facts") or {}
+    head_band, head = flat[0]
+    against = list(facts.get("against") or ())
+    tied = against[0] if reason.get("codes") == ["tie-order"] and against else None
+    said = _Said(inputs, flat, promote, details, head_band, head, _gated_names(inputs, flat), tied)
+    term_of = {code: term for term, code in _TERM_CODES.items()}
+    term_of.update({"limit-lifted-by-reset": "reset-own", "owner-preference": "preference"})
+    checked = []
+    for code in reason.get("codes") or ():
+        if code not in _WORDS_HOLD:
+            continue
+        others = [step.partition(":")[2] for step in facts.get("step") or ()
+                  if step.partition(":")[0] == term_of.get(code) and ":" in step]
+        for other in (others or [tied if code == "tie-order" else None]):
+            checked.append((code, other, words_hold(code, said, other)))
+    return checked
+
+
+def words_hold(code, said, other=None) -> bool:
+    """Whether `code`'s words are true of the values `said` (`_Said`) holds; False for a code
+    the table does not list."""
+    check = _WORDS_HOLD.get(code)
+    try:
+        return bool(check and check(said, other))
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def _choice_reason(inputs, flat, promote, details, preferred_for=None):
@@ -1215,7 +1373,7 @@ def _choice_reason(inputs, flat, promote, details, preferred_for=None):
     if strategy == "balanced":
         facts["usage_gate_used_percent"] = gate
 
-    def done(codes, against, annotate=()):
+    def done(codes, against, resets=None):
         facts["against"] = [name for name in dict.fromkeys(against) if name and name != head]
         names = [head] + facts["against"]
         facts["usage"] = {name: _usage_value(scores, name) for name in names}
@@ -1223,8 +1381,8 @@ def _choice_reason(inputs, flat, promote, details, preferred_for=None):
                     if _score_value(scores, name) != _usage_value(scores, name)}
         if adjusted:
             facts["usage_score"] = adjusted
-        if annotate:
-            facts["reset_hours"] = {name: _hours(scores, name) for name in dict.fromkeys(annotate)}
+        if resets:
+            facts["reset_hours"] = resets
         return {"codes": list(dict.fromkeys(codes)), "facts": facts}
 
     if len(flat) == 1:
@@ -1236,10 +1394,9 @@ def _choice_reason(inputs, flat, promote, details, preferred_for=None):
     # Every other candidate is compared with the head on its own; the usage gate is one more
     # term, against all the gated ones together.
     partners = [name for _band, name in flat[1:]]
-    gated_names = [name for _band, name in flat if gated(name)] if balanced and not all_gated else []
+    gated_names = _gated_names(inputs, flat)
     band_of = {name: band for band, name in flat}
     known = lambda name: scores.get(name) is not None
-    cutoff = gate_cutoff(gate)
     preference = inputs["preference_order"]
     pref = {name: i for i, name in enumerate(preference or ())}
     head_parts = details[head_band].get("parts")
@@ -1344,35 +1501,73 @@ def _choice_reason(inputs, flat, promote, details, preferred_for=None):
         return _lead(details, head_band, head, other) - _lead(run((term,))[3], head_band, head, other)
 
     decided = decisive_terms(terms, flips, lead, tie=("order", None))
-    facts["step"] = [name if other is None else f"{name}:{other}" for name, other in decided]
-    codes, against, annotate = [], [], []
-    for name, other in decided:
-        code = _TERM_CODES[name]
+    # A tie names the harness it was level with: the one the set order alone would put first.
+    tied = run((("order", None),))[0][0][1] if decided == [("order", None)] else None
+    said_by = _Said(inputs, flat, promote, details, head_band, head, gated_names, tied)
+    pair = len(decided) == 2 and not flips((decided[0],))
+
+    def words(name, other):
+        """The code a deciding term may say (its words hold), or None to leave it unsaid."""
         if name == "reset-own":
-            raw = raw_headroom(scores, head)
-            if balanced and raw is not None and float(raw) <= cutoff and not gated(head):
-                code = "limit-lifted-by-reset"
-                against += gated_names
-            annotate.append(head)
-        elif name == "reset-other":
-            annotate.append(other)
+            for code in ("limit-lifted-by-reset", "resets-soon"):
+                if words_hold(code, said_by):
+                    return code
+            return None
+        if name == "preference":
+            code = {"owner": "owner-preference"}.get(preferred_for, "worker-preference")
+        else:
+            code = _TERM_CODES[name]
+        return code if words_hold(code, said_by, tied if name == "order" else other) else None
+
+    said = [(term, words(*term)) for term in decided]
+    kept = [(term, code) for term, code in said if code]
+    if pair and len(kept) < len(said):
+        kept = []  # a pair decided together: half of it is not what decided
+    unsaid = [term for term, _code in said if (term, _code) not in kept]
+    if unsaid:
+        facts["unsaid"] = [name if other is None else f"{name}:{other}" for name, other in unsaid]
+    facts["step"] = [name if other is None else f"{name}:{other}" for (name, other), _code in kept]
+    codes, against, resets = [], [], {}
+
+    def reset_window(name, which):
+        # the time beside a number only when it is that number's window
+        scored, shown = _windows(scores, name)
+        window = shown if which == "shown" else scored
+        if window is not None and window is shown:
+            resets[name] = _hours(window)
+
+    for (name, other), code in kept:
+        if code == "limit-lifted-by-reset":
+            against += gated_names
+            reset_window(head, "shown")
+        elif code == "resets-soon":
+            reset_window(head, "score")
+        elif code == "other-resets-later":
+            reset_window(other, "score")
         elif name == "gate":
             against += gated_names
         elif name == "all-gated":
             against += [n for _band, n in flat[1:]]
         elif name == "preference":
-            code = {"owner": "owner-preference"}.get(preferred_for, "worker-preference")
             against.append(details[head_band].get("unhoisted_head"))
         elif name == "bias":
             against.append(details[head_band].get("unbiased_head"))
+        elif name == "order":
+            against.append(tied)
         if other is not None:
             against.append(other)
         codes.append(code)
+    # The line does not contradict itself: "the other is near its limit" beside a head whose own
+    # quota left is under that limit also says why the head is not held there.
+    if "others-near-limit" in codes and "limit-lifted-by-reset" not in codes and words_hold(
+            "limit-lifted-by-reset", said_by):
+        codes.append("limit-lifted-by-reset")
+        reset_window(head, "shown")
     order = ("env-bias", "others-near-limit", "limit-lifted-by-reset", "all-near-limit", "first-choice-low",
              "first-in-order", "owner-order", "owner-preference", "worker-preference", "more-usage-left",
              "usage-unknown", "resets-soon", "other-resets-later", "set-share", "fewer-recent", "tie-order")
     codes = sorted(dict.fromkeys(codes), key=lambda code: order.index(code) if code in order else len(order))
-    return done(codes, against, annotate)
+    return done(codes, against, resets)
 
 
 def _lead(details, band, head, partner):
@@ -1395,39 +1590,6 @@ def _usage_value(scores, name):
 def _score_value(scores, name):
     value = scores.get(name)
     return None if value is None else round(float(value), 1)
-
-
-def equalized_scores(scores, head, other, term):
-    """`scores` with one usage input of `head` set equal to `other`'s, for batch placement's
-    counterfactual: "raw" (actual quota left, keeping each side's reset factor), "reset-own"
-    (`head` without its reset adjustment), "reset-other" (`other` without its own) and
-    "unknown" (the unknown side takes the known side's reading)."""
-    new = dict(scores)
-    if term == "unknown":
-        source, target = (other, head) if scores.get(head) is None else (head, other)
-        new[target] = scores.get(source)
-    elif term == "raw" and raw_headroom(scores, head) is not None and raw_headroom(scores, other) is not None:
-        new[head] = _rebuilt(raw_headroom(scores, other), _factor(scores, head),
-                             getattr(scores.get(head), "reset_in", None))
-    elif term == "reset-own" and raw_headroom(scores, head) is not None:
-        new[head] = _rebuilt(raw_headroom(scores, head), 1.0)
-    elif term == "reset-other" and raw_headroom(scores, other) is not None:
-        new[other] = _rebuilt(raw_headroom(scores, other), 1.0)
-    return new
-
-
-def usage_terms(scores, head, other):
-    """The usage inputs that differ between `head` and `other` (see `equalized_scores`)."""
-    terms = []
-    if scores.get(head) is None or scores.get(other) is None:
-        return ["unknown"] if (scores.get(head) is None) != (scores.get(other) is None) else []
-    if float(raw_headroom(scores, head)) != float(raw_headroom(scores, other)):
-        terms.append("raw")
-    if _factor(scores, head) != 1.0:
-        terms.append("reset-own")
-    if _factor(scores, other) != 1.0:
-        terms.append("reset-other")
-    return terms
 
 
 if __name__ == "__main__":

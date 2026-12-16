@@ -166,17 +166,13 @@
    "en": "set to take a larger share",
    "ko": "설정에서 더 많이 맡기는 쪽"
   },
-  "allocation.reason.spread-legs": {
-   "en": "the two legs on different harnesses",
-   "ko": "두 갈래를 서로 다른 하네스에"
-  },
   "allocation.reason.stage-affinity": {
    "en": "the harness set for this stage",
    "ko": "이 단계에 정해 둔 하네스"
   },
   "allocation.reason.tie-order": {
-   "en": "conditions equal, so the set order decides",
-   "ko": "조건이 같아 설정 순서로"
+   "en": "weighed out even, so the set order decides",
+   "ko": "따져 본 결과가 같아 설정 순서로"
   },
   "allocation.reason.unsandboxed-checks": {
    "en": "checks that must run without a sandbox",
@@ -197,6 +193,10 @@
   "allocation.reset_unknown": {
    "en": " (reset time unknown)",
    "ko": "(초기화 시각 모름)"
+  },
+  "allocation.reset_within_hour": {
+   "en": " (resets within the hour)",
+   "ko": "(초기화까지 1시간 안)"
   },
   "allocation.usage_unknown": {
    "en": "unknown",

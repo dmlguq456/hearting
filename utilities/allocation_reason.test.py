@@ -322,6 +322,15 @@ def reset(left, hours):
     return CAP.windows_score([(100.0 - left, NOW + hours * 3600, WEEK)], NOW)
 
 
+FIVE_HOURS = 5 * 3600.0
+
+
+def two_windows(short, week):
+    """A gauge read from a five-hour and a one-week window, each `(left %, hours to reset or None)`."""
+    return CAP.windows_score([(100.0 - left, None if hours is None else NOW + hours * 3600, length)
+                              for (left, hours), length in ((short, FIVE_HOURS), (week, WEEK))], NOW)
+
+
 def choose(scores, *, policy=TWO, counts=EVEN, states=OK, strategy="balanced", gate=85, order=HARNESSES, **extra):
     return CAP.choose(policy, states, counts, list(order), scores, strategy=strategy,
                       usage_gate_used_percent=gate, **extra)
@@ -425,6 +434,16 @@ def stated_terms_decide(test, kw, choice):
     test.assertNotEqual(reselect(kw, head, tuple(steps)), head, (kw, choice.reason))
 
 
+def stated_words_hold(test, kw, choice):
+    """The words check: every code the selection says is true of the values it used (`words_hold`)."""
+    options = {k: v for k, v in kw.items() if k not in ("policy", "states", "counts", "declared_order", "scores")}
+    checked = CAP.reason_words_hold(choice.reason, kw["policy"], kw["states"], kw["counts"], kw["declared_order"],
+                                    kw["scores"], **options)
+    test.assertEqual([item for item in checked if not item[2]], [], (kw, choice.reason))
+    said = [code for code in choice.reason["codes"] if code in CAP._WORDS_HOLD]
+    test.assertEqual(sorted({code for code, _other, _holds in checked}), sorted(said), choice.reason)
+
+
 def inputs(scores, *, policy=TWO, counts=EVEN, states=OK, strategy="balanced", gate=85, order=HARNESSES, **extra):
     return {"policy": policy, "states": states, "counts": counts, "declared_order": list(order), "scores": scores,
             "strategy": strategy, "usage_gate_used_percent": gate, **extra}
@@ -449,6 +468,7 @@ class ReasonIsTheDecidingFactTest(unittest.TestCase):
             self.assertNotIn(code, choice.reason["codes"])
         if codes and codes != ["only-one"]:
             stated_terms_decide(self, kw, choice)
+        stated_words_hold(self, kw, choice)
         return choice
 
     def test_select_returns_the_same_four_values_as_choose(self):
@@ -520,6 +540,58 @@ class ReasonIsTheDecidingFactTest(unittest.TestCase):
     def test_other_resets_later(self):
         self.check(inputs({"claude": 50.0, "codex": reset(55.0, 150)}), "claude", ["other-resets-later"],
                    absent=["more-usage-left"])
+
+    def test_a_reset_that_adds_is_not_said_as_saving(self):
+        # N2: codex 30% resetting in 10h counts more than it has left; setting that boost equal lets
+        # opencode in, but "the other resets later, so it is saved" would be false. Only the true
+        # deciding fact is said.
+        three = POLICIES["three"]
+        choice = self.check(inputs({"claude": 40.0, "codex": reset(30.0, 10), "opencode": 100.0}, policy=three,
+                                   counts={"claude": 0, "codex": 1, "opencode": 1}), "claude", ["fewer-recent"],
+                            absent=["other-resets-later"])
+        self.assertIn("reset-other:codex", choice.reason["facts"]["unsaid"])
+
+    def test_the_time_beside_a_number_is_that_numbers_window(self):
+        # N1: codex has 5% left in its five-hour window, resetting in 12 minutes, and 70% in its week,
+        # resetting in 150h. The 5% is shown, so the time beside it is the five-hour window's.
+        lifted = two_windows((5.0, 0.2), (70.0, 150))
+        choice = self.check(inputs({"claude": 12.0, "codex": lifted}, **USER_OWNER), "codex",
+                            ["others-near-limit", "limit-lifted-by-reset"], absent=["resets-soon"])
+        self.assertEqual(choice.reason["facts"]["reset_hours"], {"codex": 0})
+        # claude's week (60% left, 150h) sets its score, its five-hour window (40%) is shown: no time.
+        saved = two_windows((40.0, 0.2), (60.0, 150))
+        choice = self.check(inputs({"claude": saved, "codex": 30.0}), "codex", ["other-resets-later"])
+        self.assertNotIn("reset_hours", choice.reason["facts"])
+        # one window: the time is that window's, as before
+        choice = self.check(inputs({"claude": reset(45.0, 150), "codex": 46.0}, **USER_OWNER), "codex",
+                            ["other-resets-later"])
+        self.assertEqual(choice.reason["facts"]["reset_hours"], {"claude": 150})
+
+    def test_resets_soon_is_said_only_when_the_scoring_window_adds(self):
+        # The head's five-hour window resets in 12 minutes, but its week (penalized, 150h) sets the
+        # score: removing the reset correction decides, yet "uses its usage left before it resets"
+        # is not true of the window that set the score, so nothing about the reset is said.
+        mixed = two_windows((40.0, 0.2), (95.0, 150))
+        kw = inputs({"claude": mixed, "codex": 30.0}, counts={"claude": 0, "codex": 0})
+        choice = CAP.choose(kw["policy"], kw["states"], kw["counts"], kw["declared_order"], kw["scores"],
+                            strategy="balanced", usage_gate_used_percent=85)
+        self.assertNotIn("resets-soon", choice.reason["codes"])
+        stated_words_hold(self, kw, choice)
+
+    def test_the_limit_beside_a_head_under_it_says_why(self):
+        # codex 14% left (score 40) and claude 10%: "the other is near its limit" beside a head that
+        # also shows under the limit says why the head is not held there, though that alone did not decide.
+        lifted = CAP._CapacityScore(40.0, 14.0)
+        choice = self.check(inputs({"claude": 10.0, "codex": lifted}, counts={"claude": 0, "codex": 3}), "codex",
+                            ["others-near-limit", "limit-lifted-by-reset"])
+        self.assertNotIn("reset-own", choice.reason["facts"]["step"])
+
+    def test_an_exact_tie_names_both_sides(self):
+        # claude 90% with one recent attempt and codex 30% with none weigh out exactly even.
+        choice = self.check(inputs({"claude": 90.0, "codex": 30.0}, counts={"claude": 1, "codex": 0}), "claude",
+                            ["tie-order"])
+        self.assertEqual(choice.reason["facts"]["against"], ["codex"])
+        self.assertEqual(choice.reason["facts"]["usage"], {"claude": 90.0, "codex": 30.0})
 
     def test_usage_unknown_counts_as_half(self):
         self.check(inputs({"claude": None, "codex": 30.0}, order=("codex", "claude", "opencode")), "claude",
@@ -615,8 +687,11 @@ def random_select_inputs(rng):
 
     def gauge():
         roll = rng.random()
-        if roll < 0.25:
+        if roll < 0.2:
             return reset(rng.choice([5.0, 10.0, 14.0, 30.0, 45.0, 60.0]), rng.choice([1, 2, 24, 80, 150]))
+        if roll < 0.35:
+            return two_windows((rng.choice([5.0, 10.0, 14.0, 30.0, 45.0, 80.0]), rng.choice([None, 0.2, 1, 2.5, 4])),
+                               (rng.choice([5.0, 14.0, 30.0, 60.0, 95.0]), rng.choice([None, 2, 24, 80, 150])))
         return rng.choice(values)
 
     bands = {"primary": [], "relief": [], "last_resort": []}
@@ -656,7 +731,10 @@ class StatedTermsDecideTest(unittest.TestCase):
             choice = CAP.choose(kw["policy"], kw["states"], kw["counts"], kw["declared_order"], kw["scores"],
                                 **{k: v for k, v in kw.items()
                                    if k not in ("policy", "states", "counts", "declared_order", "scores")})
-            if choice.name is None or not choice.reason["codes"] or choice.reason["codes"] == ["only-one"]:
+            if choice.name is None:
+                continue
+            stated_words_hold(self, kw, choice)
+            if not choice.reason["codes"] or choice.reason["codes"] == ["only-one"]:
                 continue
             stated_terms_decide(self, kw, choice)
             checked += 1
@@ -680,14 +758,24 @@ class StatedTermsDecideTest(unittest.TestCase):
             states = {name: ("limited(x)" if str(state).startswith("limited") else "ok")
                       for name, state in kw["states"].items()}
 
+            calls = []
+
             def head(allocation, policy, scores, counts):
-                with stage_patches(stage, scores, counts, states):
+                with stage_patches(stage, scores, counts, states), \
+                        mock.patch.object(stage.CAPACITY, "choose", wraps=stage.CAPACITY.choose) as spy:
                     ordered, context = stage.ordered_fallback_hops(
                         _stage_route(allocation), {**node, "harness_policy": policy}, Path(os.devnull))
+                calls[:] = spy.call_args_list
                 return (ordered[0]["candidates"][0]["child_harness"] if ordered else None), context
 
             chosen, context = head(allocation, kw["policy"], kw["scores"], kw["counts"])
             reason = (context or {}).get("reason")
+            if reason and calls:
+                # the words check on the exact inputs the stage gave the selection
+                args, options = calls[0]
+                options = {k: v for k, v in options.items() if k != "preferred_for"}
+                self.assertEqual([item for item in CAP.reason_words_hold(reason, *args, **options) if not item[2]],
+                                 [], reason)
             if not reason or not reason["codes"] or reason["codes"] == ["only-one"]:
                 continue
             self.assertEqual(reason["facts"]["chosen"], chosen)
@@ -710,6 +798,8 @@ class StatedTermsDecideTest(unittest.TestCase):
         self.assertGreater(checked, 600)
 
     def test_the_batch_placement(self):
+        """A leg records only what settled that leg alone, and each such code is true of the leg;
+        the placement's own reason is one code every leg shares, else none."""
         import random
         batch = load(ROOT, "dispatch-batch.py", "reason_property_batch")
         rng = random.Random(1219)
@@ -721,68 +811,42 @@ class StatedTermsDecideTest(unittest.TestCase):
                           "usage_headroom_exponent": kw["headroom_exponent"]}
             if kw["preferred"]:
                 allocation["depth_affinity"] = {"worker": kw["preferred"]}
-            if kw["harness_weights"]:
-                allocation["harness_weights"] = dict(kw["harness_weights"])
-            review = rng.random() < 0.5
             limited = tuple(name for name, state in kw["states"].items() if str(state).startswith("limited"))
-
-            def place(allocation, policy, scores, counts):
-                route = _batch_route(allocation, review=review, policy=policy)
-                for node in route["nodes"]:
-                    node["model_profile"] = "balanced-deep"
-                with batch_patches(batch, scores, counts, limited, ordinal=1):
-                    try:
-                        placed, _i, diagnostics = batch.assign_harnesses(
-                            route, route["nodes"], allow_degraded=True, jobs=Path(os.devnull))
-                    except batch.BatchError:
-                        return None, None
-                return tuple(adapter for _n, adapter, _h, _o in placed), diagnostics
-
-            chosen, diagnostics = place(allocation, kw["policy"], kw["scores"], kw["counts"])
-            reason = (diagnostics or {}).get("allocation_reason")
-            if not reason or reason["codes"] in ([], ["only-one"], ["named"]):
-                continue
-            steps = reason["facts"]["step"]
-            if any(step.split(":")[0] == "diversity" for step in steps):
-                continue  # not an input: the score's own term, checked in BatchPathReasonTest
-            runner = tuple(reason["facts"]["against_legs"].values())
-
-            def again(steps):
-                policy = {key: (list(value) if isinstance(value, list) else value)
-                          for key, value in kw["policy"].items()}
-                scores, counts = dict(kw["scores"]), dict(kw["counts"])
-                changed = dict(allocation)
-                weights = dict(allocation.get("harness_weights") or {})
-                for step in steps:
-                    name, _sep, pair = step.partition(":")
-                    head, _sep, other = pair.partition(">")
-                    if name in ("raw", "reset-own", "reset-other", "unknown"):
-                        scores = CAP.equalized_scores(scores, head, other, name)
-                    elif name == "count":
-                        counts[head] = counts.get(other, 0)
-                    elif name == "share":
-                        usable = [n for n in HARNESSES if n not in limited
-                                  and any(n in (policy.get(b) or []) for b in ("primary", "relief", "last_resort"))]
-                        pref, weight = kw["preferred"], kw["affinity_weight"]
-                        weights[head] = (_multiplier(other, usable, pref, weight) * weights.get(other, 1.0)
-                                         / _multiplier(head, usable, pref, weight))
-                        changed["harness_weights"] = weights
-                    elif name == "gate":
-                        changed["usage_gate_used_percent"] = 101
-                    elif name == "band":
-                        everyone = [n for b in ("primary", "relief", "last_resort") for n in policy.get(b) or []]
-                        policy = {"primary": everyone, "relief": [], "last_resort": [], "promote_relief_below": 0}
-                    elif name == "depth":
-                        changed.pop("depth_affinity", None)
-                # ties go to the next-best placement: its first differing harness first in the order
-                first = next(theirs for mine, theirs in zip(chosen, runner) if mine != theirs)
-                changed["harness_order"] = [first] + [n for n in allocation["harness_order"] if n != first]
-                return place(changed, policy, scores, counts)[0]
-
-            if not all(again((step,)) != chosen for step in steps):
-                self.assertEqual(len(steps), 2, reason)
-                self.assertNotEqual(again(tuple(steps)), chosen, reason)
-            checked += 1
+            pin = rng.choice([None, None, None, "claude", "codex"])
+            route = _batch_route(allocation, review=rng.random() < 0.5, pin=pin, policy=kw["policy"],
+                                 second_policy=rng.choice([kw["policy"], {**kw["policy"], "primary": ["claude"],
+                                                                          "relief": [], "last_resort": []}]))
+            for node in route["nodes"]:
+                node["model_profile"] = "balanced-deep"
+                if rng.random() < 0.3:
+                    node["harness_affinity"] = rng.choice(HARNESSES)
+            closure = {"plan": rng.choice(HARNESSES)} if rng.random() < 0.3 else None
+            with batch_patches(batch, kw["scores"], kw["counts"], limited, ordinal=1), \
+                    mock.patch.object(batch.itertools, "product", wraps=itertools.product) as product:
+                try:
+                    placed, _i, diagnostics = batch.assign_harnesses(
+                        route, route["nodes"], allow_degraded=True, jobs=Path(os.devnull),
+                        **({"closure_harnesses": closure} if closure else {}))
+                except batch.BatchError:
+                    continue
+            options = product.call_args.args  # each leg's candidates, as the placement built them
+            legs = {str(node["id"]): adapter for node, adapter, _h, _o in placed}
+            by_node = diagnostics["allocation_reason_by_node"]
+            for node_id, reason in by_node.items():
+                node = next(n for n in route["nodes"] if str(n["id"]) == node_id)
+                (code,) = reason["codes"]
+                self.assertEqual(reason["facts"]["chosen"], legs[node_id])
+                index = [str(n["id"]) for n in route["nodes"]].index(node_id)
+                holds = {"named": bool(pin) and legs[node_id] == pin,
+                         "only-one": len(options[index]) == 1,
+                         "closure-reviewer": (closure or {}).get(node_id) == legs[node_id],
+                         "stage-affinity": node.get("harness_affinity") == legs[node_id]}[code]
+                self.assertTrue(holds, (code, node_id, legs, reason))
+                checked += 1
+            shared = {tuple(by_node.get(node_id, {}).get("codes") or ()) for node_id in legs}
+            group = diagnostics["allocation_reason"]["codes"]
+            self.assertEqual(group, list(next(iter(shared))) if len(shared) == 1 else [])
+            self.assertFalse(set(group) - {"named", "only-one", "closure-reviewer", "stage-affinity"})
         self.assertGreater(checked, 300)
 
 
@@ -914,33 +978,35 @@ class BatchPathReasonTest(unittest.TestCase):
     ONLY_CLAUDE = {"primary": ["claude"], "relief": [], "last_resort": [], "promote_relief_below": 0}
 
     def test_two_legs_on_different_harnesses(self):
-        # the second leg can run only on claude; usage favours claude for the first leg as well
+        # The placement's own reason (why this whole combination) is not told yet: a leg records
+        # only what settled it alone. The leg that can run only on claude says so; the other none.
         legs, reason, by_node = self.place(_batch_route(self.allocation, policy=TWO, second_policy=self.ONLY_CLAUDE),
                                            {"claude": 90.0, "codex": 30.0})
-        self.assertEqual((legs, reason["codes"]), (["codex", "claude"], ["spread-legs"]))
-        self.assertEqual(reason["facts"]["against_legs"], {"plan": "claude", "plan-alt": "claude"})
-        # 🟡6: the leg that had one candidate records that, not the spread; the other records the spread
-        self.assertEqual(by_node["plan-alt"]["codes"], ["only-one"])
-        self.assertEqual(by_node["plan"]["codes"], ["spread-legs"])
-        # a review pair weighs the usage share first: the same facts put both legs on claude
+        self.assertEqual((legs, reason["codes"]), (["codex", "claude"], []))
+        self.assertEqual({node: value["codes"] for node, value in by_node.items()}, {"plan-alt": ["only-one"]})
         legs, reason, by_node = self.place(_batch_route(self.allocation, policy=TWO, second_policy=self.ONLY_CLAUDE,
                                                         review=True), {"claude": 90.0, "codex": 30.0})
-        self.assertEqual((legs, reason["codes"]), (["claude", "claude"], ["more-usage-left"]))
-        # two legs that may go either way and tie on everything else: the set order, and nothing else
+        self.assertEqual((legs, reason["codes"]), (["claude", "claude"], []))
         legs, reason, by_node = self.place(_batch_route(self.allocation, policy=TWO), {"claude": 90.0, "codex": 30.0})
-        self.assertEqual((sorted(legs), reason["codes"]), (["claude", "codex"], ["tie-order"]))
+        self.assertEqual((sorted(legs), reason["codes"], by_node), (["claude", "codex"], [], {}))
 
     def test_a_leg_near_its_limit(self):
-        # claude leads on recent attempts; at 10% it is past the 85% gate, so both legs go to codex
+        # claude leads on recent attempts; at 10% it is past the 85% gate, so both legs go to codex.
+        # The placement is unchanged; its reason is not told, so no leg records one.
         review = _batch_route(self.allocation, policy=TWO, review=True)
         busy = {"claude": 0, "codex": 9, "opencode": 0}
-        legs, reason, _by_node = self.place(review, {"claude": 10.0, "codex": 30.0}, busy)
-        self.assertEqual(legs, ["codex", "codex"])
-        self.assertIn("others-near-limit", reason["codes"])
+        legs, reason, by_node = self.place(review, {"claude": 10.0, "codex": 30.0}, busy)
+        self.assertEqual((legs, reason["codes"], by_node), (["codex", "codex"], [], {}))
         self.assertEqual(self.place(review, {"claude": 20.0, "codex": 30.0}, busy)[0], ["claude", "claude"])
-        # without those attempts codex leads on usage anyway: the gate did not decide, usage did
-        legs, reason, _by_node = self.place(review, {"claude": 10.0, "codex": 30.0})
-        self.assertEqual((legs, reason["codes"]), (["codex", "codex"], ["more-usage-left"]))
+
+    def test_a_stage_set_harness_and_a_closure_check(self):
+        route = _batch_route(self.allocation, policy=TWO)
+        route["nodes"][0]["harness_affinity"] = "codex"
+        legs, reason, by_node = self.place(route, {"claude": 90.0, "codex": 30.0})
+        self.assertEqual(legs[0], "codex")
+        self.assertEqual(by_node["plan"]["codes"], ["stage-affinity"])
+        self.assertNotIn("plan-alt", by_node)
+        self.assertEqual(reason["codes"], [])
 
     def test_a_pinned_group_is_named(self):
         legs, reason, by_node = self.place(_batch_route(self.allocation, policy=TWO, pin="codex"),
@@ -964,7 +1030,7 @@ class BatchPathReasonTest(unittest.TestCase):
                 {"allocation_reason": reason, "allocation_reason_by_node": by_node},
                 [{"launch_state": "started", "node": "plan", "adapter": "opencode"}])
         written = [call.kwargs["reason"] for call in record.call_args_list]
-        self.assertEqual([value and value["codes"] for value in written], [["spread-legs"], ["only-one"], None])
+        self.assertEqual([value and value["codes"] for value in written], [None, ["only-one"], None])
 
 
 def translator(lang):
@@ -988,6 +1054,12 @@ class WordsTest(unittest.TestCase):
         for key in [key for key in messages if key.startswith("allocation.reason.")]:
             self.assertIn(key.rsplit(".", 1)[1], (*DA.REASON_CODES, DA.REASON_NONE), key)
 
+    def test_every_code_has_one_line_saying_when_it_is_true(self):
+        # the selection's codes are checked on its values (`words_hold`), the rule codes by the place
+        # that writes them (`RULE_CODES`): together exactly the code list, each once
+        self.assertEqual(sorted([*CAP._WORDS_HOLD, *DA.RULE_CODES]), sorted(DA.REASON_CODES))
+        self.assertFalse(set(CAP._WORDS_HOLD) & set(DA.RULE_CODES))
+
     def test_reason_words_and_receipt_value(self):
         ko, en = translator("ko"), translator("en")
         reason = {"codes": ["more-usage-left", "fewer-recent"], "facts": {}}
@@ -996,6 +1068,8 @@ class WordsTest(unittest.TestCase):
         self.assertEqual(DA.reason_words(None, ko), "자동 배분")
         self.assertEqual(DA.reason_words({"codes": ["not-a-code"]}, en), "automatic allocation")
         self.assertEqual(DA.reason_value(reason), "more-usage-left+fewer-recent")
+        self.assertEqual(DA.reason_words({"codes": ["tie-order"]}, ko), "따져 본 결과가 같아 설정 순서로")
+        self.assertEqual(DA.reason_words({"codes": ["tie-order"]}, en), "weighed out even, so the set order decides")
         self.assertEqual(DA.reason_value(None), "none")
         self.assertEqual(DA.parse_reason_value("more-usage-left+fewer-recent")["codes"], reason["codes"])
         self.assertIsNone(DA.parse_reason_value("none"))
@@ -1046,6 +1120,40 @@ class CardLineTest(unittest.TestCase):
         self.assertEqual(self.lines(self.route(), lifted, self.ko, counts={"claude": 0, "codex": 5}),
                          ["하네스: owner codex(예정) · 다른 쪽은 사용량 한도에 가까움 · 이쪽은 초기화가 가까워 한도로 보지 않음"
                           " — 남은 사용량 codex 10%(초기화까지 24시간) · claude 14%"])
+
+    def test_the_time_is_shown_only_beside_its_own_window(self):
+        # codex 5% in its five-hour window (12 minutes to reset), 70% in its week (150h)
+        lifted = {"claude": 12.0, "codex": two_windows((5.0, 0.2), (70.0, 150))}
+        self.assertEqual(self.lines(self.route(), lifted, self.ko),
+                         ["하네스: owner codex(예정) · 다른 쪽은 사용량 한도에 가까움 · 이쪽은 초기화가 가까워 한도로 보지 않음"
+                          " — 남은 사용량 codex 5%(초기화까지 1시간 안) · claude 12%"])
+        self.assertEqual(self.lines(self.route(), lifted, self.en),
+                         ["Harness: owner codex (planned) · the other is near its usage limit · this one resets soon,"
+                          " so its limit is not counted — usage left codex 5% (resets within the hour) · claude 12%"])
+        # claude's week sets its score but its five-hour 40% is shown: the reason without a time
+        saved = {"claude": two_windows((40.0, 0.2), (60.0, 150)), "codex": 35.0}
+        self.assertEqual(self.lines(self.route(), saved, self.ko),
+                         ["하네스: owner codex(예정) · 다른 쪽은 초기화까지 멀어 아껴 씀 — 남은 사용량 codex 35% · claude 40%"])
+
+    def test_an_exact_tie_shows_both_numbers(self):
+        # the route sets codex at half a share: claude 90% with one recent attempt, codex 60% with none
+        self.assertEqual(self.lines(self.route(), {"claude": 90.0, "codex": 60.0}, self.ko,
+                                    counts={"claude": 1, "codex": 0}),
+                         ["하네스: owner claude(예정) · 따져 본 결과가 같아 설정 순서로 — 남은 사용량 claude 90% · codex 60%"])
+
+    def test_an_unreadable_registry_is_not_zero_recent_attempts(self):
+        # 🟡: a registry that is there but cannot be read gives no counts, so the line says no reason
+        route = self.route()
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root) / "state"
+            (state / "jobs.log").mkdir(parents=True)  # there, and reading it fails
+            with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(state / "jobs.log")}):
+                self.assertIsNone(self.WI._recent_counts(route, "deep"))
+                lines = self.WI.harness_choice_lines(route, t=self.ko, scores={"claude": 60.0, "codex": 60.0},
+                                                     enabled=HARNESSES)
+            self.assertEqual(lines, ["하네스: owner claude(예정) · 자동 배분 — 남은 사용량 claude 60%"])
+            with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(Path(root) / "none" / "jobs.log")}):
+                self.assertEqual(self.WI._recent_counts(route, "deep"), EVEN)  # no registry: none recent
 
     def test_a_card_without_recent_counts_says_no_reason(self):
         route = self.route()

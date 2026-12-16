@@ -746,6 +746,11 @@ def _recent_counts(route, profile):
                 lines = held.lines()
         except Exception:  # noqa: BLE001 -- without the held rows the registry is read as before
             lines = None
+        if lines is None and jobs.exists():
+            try:
+                lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                return None  # a registry that is there but unread is not "no recent attempts"
         return attempt_counts(jobs, window=int(allocation["window"]), allocation=allocation, profile=profile,
                               lines=lines)
     except Exception:  # noqa: BLE001 -- a notice line never stops the route

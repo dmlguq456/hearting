@@ -207,15 +207,17 @@ def rank_harnesses_with_reason(candidates, counts, *, declared_order=HARNESSES):
 # Why a harness was chosen: one closed code list, shared by every selecting path
 # ---------------------------------------------------------------------------
 # A line names a fact only when setting that fact equal between the chosen harness
-# and the one it is compared with (ties going against the chosen) changes the pick:
-# `harness-capacity.choose` judges it for the shared selection and `decisive_terms`
-# for the batch's placement. A rule that outranks the automatic order (a person's
+# and the one it is compared with (ties going against the chosen) changes the pick,
+# and only when the code's words are true of the values the selection used
+# (`harness-capacity.words_hold`, one table): `harness-capacity.choose` judges both
+# for the shared selection. A rule that outranks the automatic order (a person's
 # pin, a closure check, checks without a sandbox, the stage's set harness) names
-# itself where it is applied, even when the automatic order agreed. A code is shown
+# itself where it is applied, even when the automatic order agreed; a parallel
+# placement's legs record only such a rule or their one candidate. A code is shown
 # through `allocation.reason.<code>` in the user's language; a path that cannot name
 # its reason carries none and reads "automatic allocation". A new fact (for example
-# a sentence of the user's own allocation text) is a new code here plus its own key
-# in `facts`.
+# a sentence of the user's own allocation text) is a new code here, its own key in
+# `facts`, and its line in the words table.
 REASON_CODES = (
     # the shared selector (`harness-capacity.choose`)
     "only-one", "others-near-limit", "limit-lifted-by-reset", "all-near-limit", "more-usage-left",
@@ -224,8 +226,24 @@ REASON_CODES = (
     # the paths around it
     "light-even", "named", "frame-other-harness", "retry-without-refused", "fallback-outside-set",
     "closure-reviewer", "unsandboxed-checks", "stage-affinity", "quality-peer", "review-other-model",
-    "next-after-start-failure", "spread-legs",
+    "next-after-start-failure",
 )
+# The codes a rule around the shared selection writes, each with when it is true; the place
+# that writes it checks that condition. The selection's own codes are checked on its values,
+# one line each, by `harness-capacity.words_hold`.
+RULE_CODES = {
+    "light-even": "light work leaves out the set shares, and with them kept another harness would go first",
+    "named": "a person's pin or --owner placed this harness first",
+    "frame-other-harness": "the second frame leg moved off the first leg's harness",
+    "retry-without-refused": "a retry left out the harness that refused the attempt before it",
+    "fallback-outside-set": "no set candidate could run, so a harness outside the set ran",
+    "closure-reviewer": "the harness whose review blocked was put first to check again",
+    "unsandboxed-checks": "checks that need no sandbox put a harness that runs them first",
+    "stage-affinity": "the stage's set harness was put first (not held back by the usage limit)",
+    "quality-peer": "only a harness that keeps the review tier was kept ahead",
+    "review-other-model": "the review moved to a harness whose model differs from the producer's",
+    "next-after-start-failure": "the harness picked first could not start; this later one did",
+}
 REASON_NONE = "none"
 # Codes about a reset time: the line shows how long until that side resets.
 RESET_CODES = frozenset({"resets-soon", "other-resets-later", "limit-lifted-by-reset"})
@@ -338,7 +356,9 @@ def usage_words(names, usage, t, resets=None) -> str:
                 else f"{name} {t('allocation.usage_unknown')}")
         if isinstance(resets, dict) and name in resets:
             hours = resets[name]
-            cell += (t("allocation.reset_in", hours=hours) if hours is not None else t("allocation.reset_unknown"))
+            cell += (t("allocation.reset_unknown") if hours is None
+                     else t("allocation.reset_within_hour") if hours < 1
+                     else t("allocation.reset_in", hours=hours))
         cells.append(cell)
     return " · ".join(cells)
 
