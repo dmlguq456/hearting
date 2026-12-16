@@ -1314,7 +1314,8 @@ function askTable(){
       // A held collection (`reuse`) that this answer says was made over a minute ago is drawn with the words (its time is when it was
       // collected) and collected again behind them. Judged by the answer's own `read_at`: a read made afresh (no held backend, the
       // 12 s cut, a backend that died) is new, and is not read a second time.
-      if(reuse&&Date.now()/1000-t.readAt>=HELD_READ_AGE){t.stale={at:t.readAt,failed:false};t.collect=true;tableAgain=true;}
+      // Basis rows are always read on demand. readAt dates the route collection behind them.
+      if(reuse&&!basisAsked&&Date.now()/1000-t.readAt>=HELD_READ_AGE){t.stale={at:t.readAt,failed:false};t.collect=true;tableAgain=true;}
     }
     if(status){
       // The first screen is `part: 'list'`: for a generated campaign page the page's list screen (what was chosen and opened is kept by

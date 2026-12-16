@@ -3510,13 +3510,13 @@
    "en": "not in this input",
    "ko": "입력에 없음(미전달)"
   },
-  "fleet.work_basis.given_carried": {
-   "en": "kept from an earlier turn",
-   "ko": "앞 턴 입력을 이어감"
-  },
   "fleet.work_basis.given_differs": {
    "en": "differs from now",
    "ko": "지금과 다름"
+  },
+  "fleet.work_basis.given_earlier": {
+   "en": "seen in an earlier input · unconfirmed this turn",
+   "ko": "이전 입력에서 확인 · 이번 턴 미확인"
   },
   "fleet.work_basis.given_not_started": {
    "en": "never started",

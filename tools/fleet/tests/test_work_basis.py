@@ -163,7 +163,31 @@ class SameIdAcrossWorkersTest(Fixture):
                       f"mem history {rid}"):
             self.assertIn(words, screen)
 
-    def test_a_resumed_turn_shows_the_correction_it_was_told_and_what_it_kept(self):
+    def test_one_history_scan_supplies_every_visible_record(self):
+        ids = [self.prefer(FIRST, subject="column"), self.prefer(THIRD, subject="footnote")]
+        self.attempt("att-original", self.prompt_text("att-original"))
+        for subject in ("column", "footnote"):
+            self.prefer(LAST, subject=subject, turn="turn-2")
+        with mock.patch.object(mem, "_source_history_files", wraps=mem._source_history_files) as scan:
+            records = dict(self.collect()["records"])
+        self.assertEqual([records[rid]["history"][0]["body"] for rid in ids], [FIRST, THIRD])
+        scan.assert_called_once()
+
+    def test_owner_retry_uses_the_session_it_woke_and_a_unit_uses_its_continuation(self):
+        rid = self.prefer(FIRST)
+        owner = dict(worker_type="owner", dispatch_depth="1")
+        self.attempt("att-first", self.prompt_text("att-first"), session="fresh", **owner)
+        self.attempt("att-fresh", "Intro\nAssignment:\nreview\n", session="fresh",
+                     continues_attempt_id="att-first", **owner)
+        quiet = "Dispatch metadata:\n- x\n\nRequest for this turn:\ngo\n"
+        links = dict(automatic_retry_of="att-fresh", continues_attempt_id="att-first")
+        self.attempt("att-retry", quiet, session="resumed", **links, **owner)
+        self.attempt("att-unit", quiet, session="resumed", **links)
+        cells = self.cells(self.collect(), rid)
+        self.assertEqual(cells["att-retry"][0], "unknown")
+        self.assertEqual(cells["att-unit"][0], "earlier")
+
+    def test_a_resumed_turn_shows_corrections_and_marks_earlier_mentions(self):
         rid = self.prefer(FIRST)
         other = self.prefer("표의 각주에도 단위를 적는다.", subject="footnote-unit")
         self.attempt("att-first", self.prompt_text("att-first"), session="fresh")
@@ -183,11 +207,11 @@ class SameIdAcrossWorkersTest(Fixture):
         cells = self.cells(data, rid)
         self.assertEqual(cells["att-first"], ("differs", FIRST))
         self.assertEqual(cells["att-resume"], ("notice", THIRD))
-        self.assertEqual(cells["att-quiet"][0], "carried")
+        self.assertEqual(cells["att-quiet"][0], "earlier")
         self.assertEqual(cells["att-torn"][0], "unknown")
-        kept = self.cells(data, other)                               # unchanged record: no notice, still in the session
+        kept = self.cells(data, other)                               # earlier input only, no visible notice
         self.assertEqual((kept["att-first"][0], kept["att-resume"][0], kept["att-quiet"][0]),
-                         ("same", "carried", "carried"))
+                         ("same", "earlier", "earlier"))
         self.assertIn("재개 때 교정 알림: " + THIRD, self.screen())
 
     def test_a_title_only_delivery_is_not_shown_as_the_body(self):
@@ -325,6 +349,27 @@ class ReplacedRecordTest(Fixture):
         return self.mem_run("add", "durable", "preference", body, "--scope", "project", "--topic", "field:code",
                             "--source", subject).rsplit("→ ", 1)[1].split()[0]
 
+    def test_hidden_replacement_and_no_notice_have_the_same_screen(self):
+        old = self.add("OLD-RULE 옛 방식으로 말한다.", "old-rule")
+        self.attempt("att-first", self.prompt_text("att-first"), session="fresh")
+        new = self.add("NEW-RULE 새 방식으로 말한다.", "new-rule")
+        self.mem_run("supersede", old, "--by", new)
+        block = WB.memory_changes_block(self.jobs, "att-first", attempt_id="att-resume",
+                                        labels=["unit:qa/code-review", "field:code"], worktree=self.work)
+        self.assertIn(new, block)
+        turn = "Dispatch metadata:\n- x\n\n{}\n\nRequest for this turn:\ngo\n"
+        self.attempt("att-resume", turn.format(block), session="resumed", continues_attempt_id="att-first")
+        self.assertEqual(self.cells(self.collect(), old)["att-resume"][0], "notice")
+        self.sql("UPDATE records SET injection_flag=1 WHERE id=?", new)
+        shown = self.screen()
+        self.assertNotIn(new, shown)
+        self.assertNotIn("NEW-RULE", shown)
+        self.assertEqual(self.cells(self.collect(), old)["att-resume"][0], "earlier")
+        self.assertIn("이전 입력에서 확인 · 이번 턴 미확인", shown)
+        prompt = self.logs / "slug-att-resume.att-resume.claude.prompt.txt"
+        prompt.write_text(turn.format(""), encoding="utf-8")
+        self.assertEqual(self.screen(), shown)
+
     def test_a_replaced_record_shows_its_successor_and_a_hidden_successor_is_not_named(self):
         old = self.add("OLD-RULE 옛 방식으로 말한다.", "old-rule")
         new = self.add("NEW-RULE 새 방식으로 말한다.", "new-rule")
@@ -449,6 +494,21 @@ class NarrowerEvidenceTest(Fixture):
         self.assertEqual(self.cells(self.collect(), rid)["att-resume"][0], "notice-title")
         self.assertIn("바뀜 알림만 받음", self.screen())
 
+    def test_hidden_old_block_and_no_block_have_the_same_screen(self):
+        self.prefer(FIRST)
+        hidden = self.prefer("FLAGGED-BODY 나중에 표시된 지시.", subject="flagged-rule")
+        self.attempt("att-now", self.prompt_text("att-now"))
+        section = ("Unit bootstrap material (runtime-supplied, read-only reference):\n"
+                   "# Saved preferences (bodies, read-only reference; prior user preferences and decisions, "
+                   f"not overriding the assignment)\n## [durable/preference] {hidden} (project) · matched: field:code\n"
+                   "FLAGGED-BODY 나중에 표시된 지시.\n\n")
+        self.attempt("att-older", "Intro\n" + section + "Assignment:\nx\n")
+        self.sql("UPDATE records SET injection_flag=1 WHERE id=?", hidden)
+        shown = self.screen()
+        prompt = self.logs / "slug-att-older.att-older.claude.prompt.txt"
+        prompt.write_text("Intro\nAssignment:\nx\n", encoding="utf-8")
+        self.assertEqual(self.screen(), shown)
+
     def test_an_older_or_ambiguous_input_is_never_read_as_a_delivery(self):
         rid = self.prefer(FIRST)
         other = self.prefer("표의 각주에도 단위를 빠짐없이 적어 둔다.", subject="footnote-unit")
@@ -570,7 +630,11 @@ const key=async k=>{c.tableInput(Buffer.from(k));await tick();};
   const hit=()=>JSON.parse(JSON.stringify(c.basisHit(c.table,[[{text:'popup_route_page · e work basis'}]],9,4)));
   assert.deepEqual(hit(),[{row:9,left:23,right:34,action:['basis','rt-1']}]);
   await key('e');assert(!guide().includes('e work basis'));assert.deepEqual(hit(),[]);
-  await reply(basis);assert.deepEqual(words(),['근거']);await key('e');await reply(page);
+  // Evidence was read now, even when the route collection itself was held for over a minute.
+  const reads=c.asked.length;
+  await reply({...basis,read_at:Date.now()/1000-65});
+  assert.equal(c.asked.length,reads);assert(!c.table.stale);
+  assert.deepEqual(words(),['근거']);await key('e');await reply(page);
   c.table.scroll=3;
   // `e` opens the basis (asked with this window's folder); `e`, Enter and Esc each come back to the page as it stood.
   for(const back of ['e','\r','\x1b']){

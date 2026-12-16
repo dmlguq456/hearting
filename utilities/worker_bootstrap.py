@@ -3456,6 +3456,13 @@ def _carried_memory_baselines(text, attempt_id) -> dict[str, str | None] | None:
     return refs
 
 
+def memory_predecessor(meta):
+    """The session an attempt resumed. A retried owner can still name the original follow-up."""
+    if meta.get("worker_type") == "owner" and meta.get("automatic_retry_of"):
+        return meta["automatic_retry_of"]
+    return meta.get("continues_attempt_id")
+
+
 def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field_only, mem):
     """Walk the retained chain newest first. A missing ID in a footer may have been hidden then."""
     from dispatch_completion_join import JoinContractError, exact_attempt_row
@@ -3515,7 +3522,7 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
                 break
             for rid, digest in carried.items():
                 baselines.setdefault(rid, digest)
-            previous = (meta.get("automatic_retry_of") if worker_type == "owner" else None) or meta.get("continues_attempt_id")
+            previous = memory_predecessor(meta)
     return {rid: digest for rid, digest in baselines.items() if digest is not None}
 
 

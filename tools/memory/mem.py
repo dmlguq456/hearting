@@ -1337,9 +1337,11 @@ def _source_history_append(entry):
         return False
 
 
-def _source_history_entries(rid):
-    """Every kept entry for one record, oldest first."""
-    found = []
+def _source_histories(ids):
+    """Read the requested records in one pass over the generations, oldest first."""
+    found = {rid: [] for rid in ids}
+    if not found:
+        return found
     for path in _source_history_files():
         try:
             with path.open(encoding="utf-8") as f:
@@ -1348,11 +1350,17 @@ def _source_history_entries(rid):
                         entry = json.loads(raw)
                     except json.JSONDecodeError:
                         continue
-                    if isinstance(entry, dict) and entry.get("id") == rid:
-                        found.append(entry)
+                    rid = entry.get("id") if isinstance(entry, dict) else None
+                    if isinstance(rid, str) and rid in found:
+                        found[rid].append(entry)
         except OSError:
             continue
     return found
+
+
+def _source_history_entries(rid):
+    """Every kept entry for one record, oldest first."""
+    return _source_histories((rid,))[rid]
 
 
 def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=None,
@@ -2006,8 +2014,14 @@ def record_evidence(ids, *, project, history_limit=5):
                 tags, links = prior.get("tags") or [], prior.get("links") or []
                 tags = listed(tags) if isinstance(tags, str) else tags
                 links = listed(links) if isinstance(links, str) else links
+            entry.update(id=rid, successor=successor, origin=_origin_of(tags),
+                         said=_said_of(tags),
+                         grounds=[l for l in links if isinstance(l, str) and l.startswith(("evidence:", "approval:"))])
+            result[rid] = entry
+        histories = _source_histories(result)
+        for rid, entry in result.items():
             history = []
-            for kept in reversed(_source_history_entries(rid)):
+            for kept in reversed(histories[rid]):
                 if len(history) >= history_limit:
                     break
                 if not (kept.get("scope") == "global" or kept.get("cwd_origin") == project):
@@ -2020,10 +2034,7 @@ def record_evidence(ids, *, project, history_limit=5):
                     continue
                 history.append({"replaced_at": str(kept.get("replaced_at") or ""),
                                 "body": bootstrap_clean_body(masked)})
-            entry.update(id=rid, successor=successor, history=history, origin=_origin_of(tags),
-                         said=_said_of(tags),
-                         grounds=[l for l in links if isinstance(l, str) and l.startswith(("evidence:", "approval:"))])
-            result[rid] = entry
+            entry["history"] = history
         return result
     finally:
         con.close()

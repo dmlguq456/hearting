@@ -128,6 +128,19 @@ def attempt_input(item):
                 records=records, changes=changes)
 
 
+def _input_ids(attempts):
+    """First mention in the supplied inputs, preserving display order."""
+    ids = {}
+    for item in attempts:
+        data = item["input"]
+        ids.update(dict.fromkeys(data["records"]))
+        for change in data["changes"]:
+            ids[change["id"]] = None
+            if change["to"]:
+                ids[change["to"]] = None
+    return list(ids)
+
+
 def collect(route_id, *, cwd, jobs_paths=None):
     """``{"attempts": [...], "records": [(id, entry)], "readable": bool}`` for one route, read once.
     Everything about a record the panel's project may not see is dropped here, before any drawing."""
@@ -135,15 +148,10 @@ def collect(route_id, *, cwd, jobs_paths=None):
     attempts = route_attempts(route_id, jobs_paths if jobs_paths is not None else _jobs_paths())
     dropped = max(0, len(attempts) - MAX_ATTEMPTS)
     attempts = attempts[dropped:]
-    order = []
     for item in attempts:
         item["input"] = attempt_input(item)
-        order += list(item["input"]["records"])
-        for change in item["input"]["changes"]:
-            order += [change["id"]] + ([change["to"]] if change["to"] else [])
-    order = list(dict.fromkeys(order))
     try:
-        visible = mem.record_evidence(order, project=mem.project_key(Path(cwd)))
+        visible = mem.record_evidence(_input_ids(attempts), project=mem.project_key(Path(cwd)))
         readable = True
     except Exception:  # noqa: BLE001 -- unreadable memory shows no record at all, and says it could not read
         visible, readable = {}, False
@@ -152,7 +160,9 @@ def collect(route_id, *, cwd, jobs_paths=None):
         data["records"] = {rid: record for rid, record in data["records"].items() if rid in visible}
         data["changes"] = [change for change in data["changes"]
                            if change["id"] in visible and (not change["to"] or change["to"] in visible)]
-    records = [(rid, visible[rid]) for rid in order if rid in visible]
+        data["older"] = data["older"] and bool(data["records"])
+    # A notice with a hidden endpoint must not create or reorder even a visible row.
+    records = [(rid, visible[rid]) for rid in _input_ids(attempts)]
     return {"attempts": attempts, "records": records, "readable": readable, "earlier": dropped}
 
 
@@ -163,16 +173,19 @@ def _current_text(entry):
     return entry["successor"]["body"] if entry["successor"] else None
 
 
-def _held(item, rid, by_attempt, seen=()):
-    """Whether an earlier turn of this same session, in this route, was handed ``rid``."""
-    meta = item["meta"]
-    before = by_attempt.get(meta.get("continues_attempt_id") or meta.get("automatic_retry_of"))
-    if before is None or before["attempt"] in seen:
-        return False
-    data = before["input"]
-    if rid in data["records"] or any(rid in (c["id"], c["to"]) for c in data["changes"]):
-        return True
-    return data["state"] == "resumed" and _held(before, rid, by_attempt, (*seen, item["attempt"]))
+def _mentioned_earlier(item, rid, by_attempt):
+    """An earlier input can prove a mention, but cannot tell us what the current turn kept."""
+    from worker_bootstrap import memory_predecessor
+    seen = {item["attempt"]}
+    while item["input"]["state"] == "resumed":
+        item = by_attempt.get(memory_predecessor(item["meta"]))
+        if item is None or item["attempt"] in seen:
+            break
+        seen.add(item["attempt"])
+        data = item["input"]
+        if rid in data["records"] or any(rid in (c["id"], c["to"]) for c in data["changes"]):
+            return True
+    return False
 
 
 def delivery(rid, entry, attempts):
@@ -202,7 +215,7 @@ def delivery(rid, entry, attempts):
             elif data["state"] == "confirmed":
                 add("absent", number)
             else:
-                add("carried" if _held(item, rid, by_attempt) else "unknown", number)
+                add("earlier" if _mentioned_earlier(item, rid, by_attempt) else "unknown", number)
         elif data["older"]:
             add("unconfirmed", number)
         elif own["form"] == "title":

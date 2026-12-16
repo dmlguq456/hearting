@@ -1598,17 +1598,18 @@ table is read again at the events that change it, never on a timer: the routes
 when this session's route rows change (the shared answer-wait cache's existing
 watch); one reading at a time, in its own worker (a
 person's read never takes the answer's action slot; a read past its 12 seconds ends then, an answer's does not).
-Work basis (`fleet.work_basis`): a route's page offers `e` on the key line (also a press there; again, Enter or Esc
-goes back to the page as it stood). It reads only then, and again when the session's routes change while it stands. It
-lists the route's worker attempts (registry and its archive) and, for each memory record their kept inputs carried, what
-each attempt got (`same`, a different or earlier text, title only, a correction notice on resume, kept from an earlier
-turn, not in this input, unknown) beside the record's text in force now, its earlier bodies, ground and `mem show`.
-Evidence is the prompt kept beside the attempt's log, inside that registry's state root; a missing, unreadable, torn or
-ambiguous copy reads unknown and is never filled from today's memory. Records come only through `mem.record_evidence`,
-the default read fence of the panel's own folder (this project or global, never flagged): a record outside it is absent
-from every line, group, count and successor, so it reads like one never delivered (a correction notice naming one is
-dropped whole, so the record it replaced can read as kept from an earlier turn). A worker reader gets none. Nothing
-is written. Over the popup's rows, records are left off whole (changed ones first) with their count.
+Work basis (`fleet.work_basis`): press `e` on a route's page, or click the key hint. Press `e`, Enter or Esc
+to return to the same position. The panel reads the evidence on demand and refreshes it when the routes change.
+The evidence view reads the visible records’ history once per request. The age of the route list alone does
+not trigger a second evidence read. For each attempt it compares saved input with the current record and shows earlier versions, sources
+and the `mem show` command. Missing, unreadable, torn or ambiguous copies leave the delivery unknown.
+A resumed owner follows its actual retry before any older continuation link, just as the launcher does.
+When only an earlier input mentions a record, the panel shows that earlier mention and leaves the current turn
+unconfirmed. Only a visible correction notice proves a correction on resume.
+The panel uses `mem.record_evidence` for the window's project and global records. It omits flagged records and
+records outside that scope before ordering, grouping or counting them. A notice with a hidden endpoint leaves
+the same display as no notice. Workers cannot open the evidence. The view writes nothing. When space runs out,
+it keeps changed records first and counts omitted records without splitting them.
 
 NOW popup (11-17): this session's story, read in its own worker when the popup opens (never per paint, no
 poller, no new file read by the projection): the backend's `popup` reading of kind `now` draws only what

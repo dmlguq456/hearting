@@ -105,7 +105,8 @@ page with its paths), the status document for STATUS (a campaign page Hearting g
 messages whole for MESSAGES. A route's page starts at the upper edge of the popup area while it reads.
 On a route's page, **e** (or a press on those words) opens its **work basis**: which saved memory each worker was
 handed in the input kept for it, what that memory says now, and how it changed. A worker with no kept input reads
-unknown. Only records this window's project and global ones can show appear; receiving one does not mean it was followed.
+unknown. An earlier mention confirms only what appeared in that earlier input. The panel shows a correction
+on resume only when both records are visible. It shows records available to this window's project and global records.
 It grows down to fit its content and scrolls when the page is taller than that area.
 While a popup stands every key and press is its own,
 everything behind it reads in one dark gray (the native's output keeps
