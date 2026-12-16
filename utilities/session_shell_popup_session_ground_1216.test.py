@@ -1,8 +1,8 @@
-"""12-16 (popup session ground): the popup stands one step off the ground of the window it is over.
+"""12-16 (popup session ground): the popup's ground follows the ground of the window it is over.
 
 Where that ground's color is known (the one a native painted itself: OpenCode's) the ground, line and chosen row are
-steps taken from it (`FACES.*.popupOn`), in its own hue; where only dark or light is known (Claude, Codex) they are the
-face's fixed values. This runs the real popup paint with synthetic values: each face and color count, the contrast floors
+taken from it part way toward the face's earth tones (`FACES.*.popupOn`); where only dark or light is known (Claude,
+Codex) they are the face's fixed values. This runs the real popup paint with synthetic values: each face and color count, the contrast floors
 on the grounds OpenCode's own themes paint, the face mismatch, mono / eight colors / NO_COLOR with no ground at all, the
 settings popup, the same cells for every harness that gives no ground, and a design that keeps the terminal's own ground
 (`popup` null) by values alone. The terminal's own cells under each harness are in `session_shell_popup.test.py`.
@@ -40,11 +40,11 @@ class PopupSessionGroundTest(unittest.TestCase):
         result = subprocess.run(["node", "-e", HEAD + script, str(SHELL)], capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_a_known_ground_gives_a_step_in_its_own_hue_each_face_and_color_count(self):
+    def test_a_known_ground_is_taken_part_way_to_the_earth_tones_each_face_and_color_count(self):
         self.node(r"""
 // ground -> [popup, line, chosen] in 24-bit color; the 256-color steps are the nearest ones.
-const WANT={dark:{'#0a0a0a':['#1e1e1e','#6c6c6c','#2d354d'],'#1e1e2e':['#30303f','#787882','#3a4264']},
- light:{'#ffffff':['#f2f2f2','#8a8a8a','#dce1ff'],'#fdf6e3':['#f0ead8','#89857b','#dadae8']}};
+const WANT={dark:{'#0a0a0a':['#1a1614','#65594e','#442e1b'],'#1e1e2e':['#242026','#6e625e','#4f392f']},
+ light:{'#ffffff':['#f8f3ee','#a6917f','#ffe6d2'],'#fdf6e3':['#f7efe0','#a6907c','#fee1c4']}};
 for(const [face,table] of Object.entries(WANT))for(const [ground,[popup,line,chosen]] of Object.entries(table))for(const colors of [1<<24,256]){
   const r=draw({colors,background:face,ground}),label=[face,ground,colors].join(' ');
   const want=colors>256?{popup,line,chosen}:{popup:find(r,'PLAIN ').background,line:null,chosen:find(r,'PICK').background};
@@ -82,7 +82,7 @@ for(const colors of [256,1<<24])for(const background of ['','dark','light']){
   // A ground of the other lightness (a light theme setting over a dark painted ground, or the reverse) is not used.
   assert.deepEqual(draw({colors,background,ground:background==='light'?'#1e1e2e':'#fdf6e3'}).rows,plain.rows);
   // Claude and Codex give none: their popups are the same cells (the paint takes no harness at all).
-  assert.equal(find(plain,'PLAIN ').background,background==='light'?(colors>256?'#eeeeee':255):(colors>256?'#262626':235));
+  assert.equal(find(plain,'PLAIN ').background,background==='light'?(colors>256?'#f8f3ee':255):(colors>256?'#1f1b19':234));
 }
 assert.deepEqual(draw({configuration:{theme:'light'},background:'light',ground:'#1e1e2e'}).rows,draw({configuration:{theme:'light'},background:'light'}).rows);
 """)
@@ -101,11 +101,11 @@ for(const o of [{colors:8},{noColor:true},{configuration:{theme:'mono'}},{colors
 const made=settings.create({},{});
 const view=ground=>settings.draw({width:100,height:30,settings:made,model:{colors:1<<24},configuration:{},background:'dark',ground});
 const grounds=r=>[...new Set(cells(r).map(p=>p.background).filter(Boolean))].sort();
-assert.deepEqual(grounds(view('')),['#262626','#3a4560']);
-assert.deepEqual(grounds(view('#1e1e2e')),['#30303f','#3a4264']);
+assert.deepEqual(grounds(view('')),['#1f1b19','#42322a']);
+assert.deepEqual(grounds(view('#1e1e2e')),['#242026','#4f392f']);
 // The panel's own drawing hands it on.
 const whole=pv.render({width:100,height:30,settings:made,model:{colors:1<<24},configuration:{},background:'dark',ground:'#1e1e2e'});
-assert.deepEqual(grounds(whole),['#30303f','#3a4264']);
+assert.deepEqual(grounds(whole),['#242026','#4f392f']);
 """)
 
     def test_another_design_is_a_change_of_values_alone(self):

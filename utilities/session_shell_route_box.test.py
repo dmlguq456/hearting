@@ -328,7 +328,7 @@ const F={dark:pv.FACES.dark,light:pv.FACES.light};
 const level=n=>8+10*(n-232);
 // (11-17: the line is a theme step now, not a gray: it only has to stand off the ground and off the veil; its contrast
 // is measured in `session_shell_popup_ground_1117.test.py`.)
-assert(F.dark.popup>=235&&F.dark.popup<=238&&level(F.dark.popupFloor)-level(F.dark.veil)>=60&&F.dark.popupLine!==F.dark.popup,JSON.stringify(F.dark));
+assert(F.dark.popup>=234&&F.dark.popup<=238&&level(F.dark.popupFloor)-level(F.dark.veil)>=60&&F.dark.popupLine!==F.dark.popup,JSON.stringify(F.dark));
 assert(F.light.popup>=252&&F.light.popup<=255&&level(F.light.veil)-level(F.light.popupFloor)>=60,JSON.stringify(F.light));
 const styles={dim:{dim:true},loc_repo:{foreground:253},lvl_g:{foreground:150},g_dead:{foreground:217,bold:true},hb_claude:{foreground:116},soft:{foreground:253}};
 // Fleet's table cells as the backend sends them: plain, dim, a gray, a hue, a dim hue, a bold dim.

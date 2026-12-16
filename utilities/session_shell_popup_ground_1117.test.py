@@ -1,6 +1,6 @@
-"""11-17 (popup ground), 12-16 (session ground): the popup stands one step off the terminal's own ground, without a hue,
-with a quiet gray line and a muted slate-blue chosen row (the earth tones of 11-17 before it). A ground whose color is
-known (OpenCode's painted one) is in `session_shell_popup_session_ground_1216.test.py`.
+"""11-17 (popup ground), 12-16 (session ground): the popup stands on 11-17's earth tones pulled about half way toward
+the session's ground, with a softer brown-gray line and chosen row. A ground whose color is known (OpenCode's painted
+one) is in `session_shell_popup_session_ground_1216.test.py`.
 
 The values stand in `FACES` (`popup`, `popupLine`, `popupTitle`, `chosen` in 256 colors and `rgb` in 24-bit color) and
 nothing else: this test names them here, apart from the code, so a change of design is a change of both. It runs the real
@@ -27,8 +27,8 @@ const pv=require(path.join(process.argv[1],'panel-view.cjs'));
 const {cellAttr}=require(path.join(process.argv[1],'succession.cjs'));
 // What each face and color count must paint (named here, not read from FACES): ground, line, title, chosen ground.
 const WANT={
- dark:{256:{popup:235,line:242,title:255,chosen:238},24:{popup:'#262626',line:'#6c6c6c',title:'#eeeeee',chosen:'#3a4560'}},
- light:{256:{popup:255,line:245,title:235,chosen:189},24:{popup:'#eeeeee',line:'#8a8a8a',title:'#262626',chosen:'#dbe1fa'}}};
+ dark:{256:{popup:234,line:241,title:255,chosen:237},24:{popup:'#1f1b19',line:'#75685f',title:'#ede6df',chosen:'#42322a'}},
+ light:{256:{popup:255,line:137,title:232,chosen:223},24:{popup:'#f8f3ee',line:'#9c8571',title:'#342a23',chosen:'#ffe4cf'}}};
 const FACESET=[[{},'','dark'],[{},'dark','dark'],[{theme:'light'},'','light'],[{},'light','light']];
 // The cells' colors as sRGB: a 256-color step by the xterm palette, a hex as it is.
 const rgb=v=>{if(typeof v==='string'){const m=/^#(..)(..)(..)$/.exec(v);return m.slice(1).map(x=>parseInt(x,16));}
@@ -83,8 +83,8 @@ for(const [name,kind] of kinds)for(const colors of [256,1<<24])for(const [cfg,ba
   out.line=out.line||{};out.line[face+colors]=+ratio(w.line,w.popup).toFixed(2);assert(ratio(w.line,w.popup)>=2.5,label+' line ratio');
   assert(ratio(w.title,w.popup)>=10,label+' title ratio');
   // The chosen row stands off the ground (the person: "질문 선지 선택 효과를 틴트로 해 명확하게") without shouting (12-16):
-  // 13 or more apart (CIE76; the row also carries ▶ and bold), in 256 colors and in 24-bit.
-  out.chosenGap=out.chosenGap||{};out.chosenGap[face+colors]=+delta(w.chosen,w.popup).toFixed(1);assert(delta(w.chosen,w.popup)>=13,label+' chosen against ground '+delta(w.chosen,w.popup));
+  // 11 or more apart (CIE76; the row also carries ▶ and bold), in 256 colors and in 24-bit.
+  out.chosenGap=out.chosenGap||{};out.chosenGap[face+colors]=+delta(w.chosen,w.popup).toFixed(1);assert(delta(w.chosen,w.popup)>=11,label+' chosen against ground '+delta(w.chosen,w.popup));
 }
 assert.deepEqual(out.low,[],JSON.stringify(out.low));
 assert(out.checked>200,out.checked);

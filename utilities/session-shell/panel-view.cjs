@@ -86,17 +86,17 @@ const FACES={
     // its side lines too), its line in `popupLine`, its words in `bright`, and a word drawn dim or gray
     // never reads below `popupFloor`. ("질문 선지 선택 효과를 틴트로 해 명확하게"): the choice the
     // question popup has chosen stands on `chosen` across the popup's inside, one ground and no other.
-    // 12-16 (the person: "팝업의 배경 컬러가 지금와서 보니까 좀 눈이 아프긴해. 좀 더 원래 세션의 컬러에 맞춰줘."; the earth tones
-    // of 11-17 before it): the popup stands one step off the window's own ground, no hue of its own, with a quiet
-    // gray line and a muted slate-blue chosen row. The whole look is these values: `popup` the ground, `popupLine`
-    // the frame's line, `popupTitle` the title, `chosen` the chosen row's ground, each a 256-color step, `rgb` the
-    // same four in 24-bit color where the terminal says it takes it, and `popupOn` the same steps taken from a ground
-    // whose color is known (OpenCode's painted one): [toward which color, by what share]. A terminal's own color is
-    // not known (only dark or light), so Claude and Codex windows stand on the fixed values. Another design is a
-    // change of these values (`popup` null is the terminal's own ground).
-    bright:255,popup:235,popupLine:242,popupTitle:255,popupFloor:247,chosen:238,
-    rgb:{popup:'#262626',popupLine:'#6c6c6c',popupTitle:'#eeeeee',chosen:'#3a4560'},
-    popupOn:{popup:['#ffffff',0.08],popupLine:['#ffffff',0.4],chosen:['#6d86c8',0.35]},
+    // 12-16 (the person: "팝업의 배경 컬러가 지금와서 보니까 좀 눈이 아프긴해. 좀 더 원래 세션의 컬러에 맞춰줘."; of three drawn
+    // designs, "③ 지금 흙색을 절반쯤 당김"): the popup keeps 11-17's earth tones, pulled about half way toward the
+    // session's ground, with a softer brown-gray line and chosen row. The whole look is these values: `popup` the
+    // ground, `popupLine` the frame's line, `popupTitle` the title, `chosen` the chosen row's ground, each a
+    // 256-color step, `rgb` the same four in 24-bit color where the terminal says it takes it, and `popupOn` the
+    // ground, line and chosen row taken from a ground whose color is known (OpenCode's painted one): [toward which
+    // color, by what share]. A terminal's own color is not known (only dark or light), so Claude and Codex windows
+    // stand on the fixed values. Another design is a change of these values (`popup` null is the terminal's own ground).
+    bright:255,popup:234,popupLine:241,popupTitle:255,popupFloor:247,chosen:237,
+    rgb:{popup:'#1f1b19',popupLine:'#75685f',popupTitle:'#ede6df',chosen:'#42322a'},
+    popupOn:{popup:['#29221e',0.5],popupLine:['#b09a86',0.55],chosen:['#8a5a30',0.45]},
     // 11-15 (the person: "대기 중인건 점멸을 시키자" / "질문만"): what waits for the person's answer (the
     // question's red letters in QUESTIONS, `◑답 대기 N` on the folded strip) goes between these two reds,
     // the lit one first, on Fleet's one-second beat (WAIT_BLINK). 11-16 ("점멸은 안하는데"): 174 and 131 were
@@ -119,9 +119,9 @@ const FACES={
     working:22,idle:58,blocked:131,dead:88,done:22,steward:[132,175],
     orbit:[22,65,108,151],waveRGB:[[118,118,118],[0,95,0]],scan:[244,242,240,238,236],
     breath:[88,124,131],breathRGB:[[135,0,0],[175,95,95]],
-    veil:250,bright:232,popup:255,popupLine:245,popupTitle:235,popupFloor:241,chosen:189,waitBlink:[88,167],
-    rgb:{popup:'#eeeeee',popupLine:'#8a8a8a',popupTitle:'#262626',chosen:'#dbe1fa'},
-    popupOn:{popup:['#000000',0.05],popupLine:['#000000',0.46],chosen:['#3050ff',0.17]},
+    veil:250,bright:232,popup:255,popupLine:137,popupTitle:232,popupFloor:241,chosen:223,waitBlink:[88,167],
+    rgb:{popup:'#f8f3ee',popupLine:'#9c8571',popupTitle:'#342a23',chosen:'#ffe4cf'},
+    popupOn:{popup:['#f1e7dc',0.5],popupLine:['#9c8571',0.9],chosen:['#fecca4',0.5]},
     // (The light face: the deep hues 166, 25, 31 (L* 54.7, 40, 52.3). Codex's name is the step lighter, 68 (L* 56.7); Claude's deep orange
     // and OpenCode's deep sky have more contrast on white than their base hues, so their names are the head's own deep hue.)
     harnessName:{claude:166,codex:68,opencode:31},
@@ -152,7 +152,7 @@ function face(theme,background){return theme==='light'?'light':background==='lig
 // The ground a native painted itself (host.cjs samples its screen cells):
 // panel/strip cells that would otherwise keep the terminal's own background
 // stand on it, and shade/veil steps derive from it instead of the face's
-// fixed steps, and a popup stands a step off it (`popupFace`). A shade steps the sampled
+// fixed steps, and a popup's ground is taken from it (`popupFace`). A shade steps the sampled
 // color darker ('light' shade) or lighter ('medium'); the veil lifts a dark
 // ground (or lowers a light one) so what stands behind a popup still dims.
 function groundRgb(color){const m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(color||''));return m?m.slice(1).map(x=>parseInt(x,16)):null;}
@@ -3159,9 +3159,9 @@ function grayLevel(fg){
 // (where the terminal says it takes it) its `rgb` value.
 const popupTone=(F,key,colors)=>colors>256&&F.rgb&&F.rgb[key]!==undefined?F.rgb[key]:F[key];
 // 12-16: where the color of this window's ground is known (`ground`, the one a native painted itself) and it is of
-// this face's lightness, the popup's `popup`, `popupLine` and `chosen` are the face's steps taken from it
-// (`popupOn`), in the ground's own hue; else the face's fixed values. (A light theme setting over a dark
-// painted ground, or the reverse, keeps the face's own: its words would not read on a step from that ground.)
+// this face's lightness, the popup's `popup`, `popupLine` and `chosen` are taken from it toward the face's colors
+// (`popupOn`); else the face's fixed values. (A light theme setting over a dark
+// painted ground, or the reverse, keeps the face's own: its words would not read on a color taken from that ground.)
 function popupFace(F,light,ground){
   const rgb=groundRgb(ground);
   if(!rgb||!F.popupOn||(0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]>=128)!==light)return F;

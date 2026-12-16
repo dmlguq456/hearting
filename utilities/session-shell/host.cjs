@@ -1819,7 +1819,7 @@ function panelBackground(){
 }
 // The sampled color itself, for the places that stood on the terminal's own
 // background (the panel, the folded strip, shade and veil steps) and for the
-// popup's ground, a step off it.
+// popup's ground, taken from it.
 function panelGroundColor(){return sampleGroundColor();}
 // #1586 review follow-up 5: the press targets carry the placement they were drawn for; a press
 // while the panel is being drawn for another placement (folding or opening) is dropped.
