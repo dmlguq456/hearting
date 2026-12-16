@@ -1316,6 +1316,12 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
     The caller's hint is never evidence. An unverifiable hint is discarded and
     the sealed profile remains the launch profile.
     """
+    prior = getattr(args, "pair_model_context", None)
+    if isinstance(prior, dict) and prior.get("status") == "unverified-kept-sealed":
+        # This launch's derivation already failed once; re-deriving it here
+        # (the settings resolution prepares again) must not resurrect facts
+        # from the comparison that never completed.
+        return prior
     sealed = getattr(args, "model_profile", None)
     context: dict[str, object] = {
         "sealed_profile": sealed or "", "profile": sealed or "",

@@ -252,6 +252,11 @@ class WrapperCommonTest(unittest.TestCase):
                 context = C.prepare_pair_model_rotation(args, harness="claude")
             self.assertEqual(context["status"], "unverified-kept-sealed")
             self.assertNotIn("hint_differs", context)
+            # The settings resolution prepares again in the same launch; the
+            # failed derivation stays failed instead of resurrecting the fact.
+            again = C.prepare_pair_model_rotation(args, harness="claude")
+            self.assertIs(again, context)
+            self.assertNotIn("hint_differs", again)
             args = self._review_args(td, producer_model=other, hint=None)
             self.assertEqual(C.prepare_pair_model_rotation(args, harness="claude")["status"], "distinct")
 
