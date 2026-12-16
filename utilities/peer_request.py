@@ -91,6 +91,14 @@ def report_commands(request_id, revision):
             "partial": base + ' --partial --result "<one line>"',
             "reject": base + ' --reject "<reason>"'}
 
+
+def discussion_final_command(command):
+    """The final-answer command shared by receiver guidance and show."""
+    remaining = _ui_text("peer.discussion.placeholder_remaining")
+    evidence = _ui_text("peer.discussion.placeholder_evidence")
+    return '%s --remaining "<%s>" --artifact "<%s>"' % (command, remaining, evidence)
+
+
 # One table for the three places that read a message's kind. A sealed request
 # role wins over the first line; the first line is the fallback for messages
 # that carry no request field. (kind, read_only)
@@ -867,11 +875,14 @@ def discussion_lock(record):
     return request_lock("discussion-" + anchor) if anchor else contextlib.nullcontext()
 
 
-def discussion_records(record):
-    root = load(discussion_parent(record))
+def discussion_records(record, *, known=None):
+    """Read the linked records, reusing validated snapshots supplied by a display read."""
+    known = known or {}
+    anchor = discussion_parent(record)
+    root = known.get(anchor) or load(anchor)
     if not root or not (pair := root.get("discussion_pair")):
         return []
-    peer = load(pair["id"])
+    peer = known.get(pair["id"]) or load(pair["id"])
     if (peer and peer.get("discussion_parent") == root["id"] and record["id"] in (root["id"], peer["id"])
             and peer["requester"] == root["requester"] and peer["recipient"] == pair["recipient"]
             and peer.get("discussion_deadline") == root["discussion_deadline"]):
