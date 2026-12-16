@@ -1,0 +1,443 @@
+"""12-16: the discussions between sessions in the panel's second tab, renamed `소통` (`Talk`): one DISCUSSION box each at its top
+(the person: "세션간 토론은 꽤나 중요한 기능으로서 활용이 가능할것 같은데 그것과 관련해서 패널에서도 독립된 형식으로 띄워여할것 같아.",
+"요청 탭의 이름도 고치는게 좋겠어.", "연 / 나 는 좀 이상한데? PEERS 같은 형식을 참고하자(깃발을 쓰라는 소리는 아니고).", then the picked sketch).
+
+1. a discussion's records stand in its box alone, never in REQUESTS (the bottom layout keeps them as request rows);
+2. a three-session discussion's two records are one box, in the opener's window and in the window of a session in it;
+3. the number row is `[74]  ─ [c2] [d4]` (the opener, two cells, a dim dash, the sessions in it), this window's number bold, the others in their
+   harness's PEERS color; no word says who is who and no flag stands there;
+4. `다음:` follows peer_request's turns: the first answers, the opener's follow-up, the final answers, the opener's synthesis;
+5. once it ended `결론:` · `남은 이견:` · `근거:` (a `[name]` the records write read as its number), from the written summary else the answers,
+   and it stays as a request does (15 minutes; the opener's longer while its last answer is not seen);
+6. the tab reads `소통` (`Talk`), `⇄N` after its count to answer counting the discussions still open;
+7. the box reads the same in the three harnesses' windows (only the bold number moves to that window's own);
+8. short of cells the tab row gives up the work count, the dots, then `⇄N` (the count to answer stays) and the box cuts its title and texts
+   and drops the turn words before their marks; short of rows the evidence rows, the turn rows, the number rows, then the boxes go, the
+   boxes after REQUESTS;
+9. the MESSAGES popup reads each discussion by time at its top and does not repeat its request rows.
+"""
+import os
+import sys
+
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
+    os.execv(sys.executable, [
+        sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"),
+        "--direct-run", sys.executable, *sys.orig_argv[1:],
+    ])
+
+import json
+import re
+import subprocess
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "utilities")]
+RENDERER = ROOT / "utilities/session-shell/panel-view.cjs"
+
+from fleet import session_panel  # noqa: E402
+
+NOW = 1_800_000_000.0
+AT = lambda minutes: NOW + minutes * 60  # noqa: E731
+E = {"74": {"harness": "claude", "session_id": "s-74", "name": "claude"},
+     "c2": {"harness": "claude", "session_id": "s-c2", "name": "claude"},
+     "d4": {"harness": "codex", "session_id": "s-d4", "name": "codex"},
+     "f1": {"harness": "opencode", "session_id": "s-f1", "name": "opencode"},
+     "da": {"harness": "codex", "session_id": "s-da", "name": "codex"}}
+TAGS = {e["session_id"]: "[%s]" % tag for tag, e in E.items()}
+TITLE = "패널 토론 표시 정하기"
+
+
+def tag_of(harness, sid):
+    return TAGS.get(sid)
+
+
+def report(rid, n, kind, at, result="", remaining="", artifact=""):
+    return {"n": n, "revision": 1, "kind": kind, "result": result, "remaining": remaining, "artifact": artifact,
+            "transfer_ref": "tr-%s-r%d" % (rid, n), "reporter": None, "at": at, "elapsed": 0, "late": False}
+
+
+def record(rid, opener, member, steps=(), *, title=TITLE, parent=None, pair=None, cancel=None, deadline=AT(30)):
+    """A discussion record at the steps its session took: `partial`, `followup` (the opener's), `final`, `reject`."""
+    reports, events, followups, n = [], [{"event": "opened", "at": AT(0), "revision": 1}], [], 0
+    for i, step in enumerate(steps):
+        when = AT(4 + 2 * i)
+        if step == "followup":
+            followups.append("tr-%s-f" % rid)
+            events.append({"event": "followup", "at": when, "revision": 1})
+            continue
+        n += 1
+        reports.append(report(rid, n, step, when, "%s-%s" % (member, step), "남은-%s" % member if step == "final" else ""))
+    state = ("final" if any(r["kind"] == "final" for r in reports) else "rejected" if any(r["kind"] == "reject" for r in reports)
+             else "cancelled" if cancel else "partial" if reports else "open")
+    out = {"schema": "peer-request-v1", "id": rid, "title": title, "created": AT(0),
+           "updated": max([AT(0), *(r["at"] for r in reports), *(e["at"] for e in events), (cancel or {}).get("at") or 0]),
+           "requester": E[opener], "recipient": E[member], "address": member, "state": state,
+           "revisions": [{"n": 1, "label": "", "transfer_ref": "tr-%s-1" % rid, "created": AT(0), "state": "current",
+                          "followups": followups}],
+           "reports": reports, "cancel": cancel, "events": events, "sending": [], "discussion_deadline": deadline}
+    if parent:
+        out["discussion_parent"] = parent
+    if pair:
+        out["discussion_pair"] = pair
+    return out
+
+
+def three(c2=(), d4=(), *, summary=None, opener="74", members=("c2", "d4")):
+    pair = {"recipient": E[members[1]], "address": members[1], "id": "rq-4d5e6f", "label": "", "digest": "x",
+            **({"summary": summary} if summary is not None else {})}
+    root = record("rq-1a2b3c", opener, members[0], c2, pair=pair)
+    second = record("rq-4d5e6f", opener, members[1], d4, parent="rq-1a2b3c")
+    return [root, second]
+
+
+def two(steps=(), *, cancel=None):
+    return [record("rq-77aa01", "74", "d4", steps, title="재시도 횟수 정하기", cancel=cancel)]
+
+
+def seen(records, received=True):
+    rows = {}
+    for item in records:
+        refs = [r["transfer_ref"] for r in item["revisions"]] + [r["transfer_ref"] for r in item["reports"]]
+        refs.append((item.get("cancel") or {}).get("notice_ref"))
+        rows.update({ref: {"state": "received" if received else "queued"} for ref in refs if ref})
+    return rows
+
+
+def views_for(who, records, *, group=True, received=True):
+    out = []
+    for item in records:
+        side = "out" if item["requester"] is E[who] else "in" if item["recipient"] is E[who] else None
+        if side is None:
+            continue
+        view = {"record": item, "side": side, "rows": seen(records, received), "gone": False,
+                "body": "여는 글 본문" if item["state"] in ("open", "partial") else ""}
+        if group and ("discussion_parent" in item or "discussion_pair" in item):
+            view["group"] = list(records)
+        out.append(view)
+    return out
+
+
+def plain():
+    item = record("rq-aaaaaa", "da", "74", ["partial"], title="케언 전달부 구현과 감독")
+    del item["discussion_deadline"]
+    return {"record": item, "side": "in", "rows": seen([item]), "gone": False, "body": "전달부"}
+
+
+def boxes(who, views, now=NOW):
+    return session_panel.discussion_rows(views, now, tag_of, own=(E[who]["harness"], E[who]["session_id"]))
+
+
+STYLES = {"dim": {"dim": True}, "plain": {}, "loc_repo": {"foreground": 253}, "lvl_g": {"foreground": 150}, "lvl_y": {"foreground": 186},
+          "lvl_r": {"foreground": 217, "bold": True}, "g_blocked": {"foreground": 217}, "g_idle": {"foreground": 250},
+          "zone_request": {"foreground": 43}, "zoned_request": {"foreground": 43, "dim": True},
+          "hb_claude": {"foreground": 209}, "hb_codex": {"foreground": 147}, "hb_opencode": {"foreground": 153}}
+
+
+def model_for(who, views, now=NOW, **extra):
+    requests = session_panel.request_rows(views, now, tag_of)
+    return {"styles": STYLES, "colors": 256, "tag": TAGS[E[who]["session_id"]], "repo_side": [{"text": "hearting"}],
+            "selected": [{"text": "Opus high"}], "session_title": "Panel", "now": "Comparing",
+            "requests": requests, "discussions": boxes(who, views, now), "messages": [], **extra}
+
+
+SCRIPT = r"""
+const pv=require(process.argv.at(-1));
+const cases=JSON.parse(require('fs').readFileSync(0,'utf8'));
+process.stdout.write(JSON.stringify(cases.map(c=>{
+  const v=pv.render({width:c.width??40,height:c.height??44,side:c.side??true,fill:true,harness:c.harness??'claude',model:c.model,state:'idle',frame:1,
+    background:'dark',configuration:{theme:'terminal',rule_motion:'off'},folded:false,tab:c.tab??'requests'});
+  return {rows:v.rows.map(r=>r.map(p=>p.text).join('')),parts:v.rows,
+    popup:c.popup?pv.messagesBody({model:c.model,columns:c.popup}).map(r=>r.map(p=>p.text).join('')):null};
+})));
+"""
+
+
+def render(*cases):
+    done = subprocess.run(["node", "-e", SCRIPT, str(RENDERER)], input=json.dumps(list(cases), ensure_ascii=False),
+                          check=True, capture_output=True, text=True, timeout=300)
+    return json.loads(done.stdout)
+
+
+def inside(row):
+    """A box row's text without the panel's and the box's sides."""
+    return row.strip("│ ").strip("│ ").rstrip()
+
+
+def box_rows(rows, head):
+    """The rows of the first box whose top line names `head`, its top and bottom lines included."""
+    start = next(i for i, row in enumerate(rows) if "╭" in row and head in row)
+    end = next(i for i in range(start, len(rows)) if "╰" in rows[i])
+    return rows[start:end + 1]
+
+
+def tab_row(rows):
+    return next(row for row in rows if re.search(r"(작업|Work)( \d+)? │ ", row)).strip("│ ").rstrip()
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class RecordsInTheBoxAlone(Case):
+    def test_1_a_discussion_stands_in_its_box_and_never_in_requests(self):
+        views = views_for("74", three(["partial"], ["partial"])) + [plain()]
+        model = model_for("74", views)
+        self.assertEqual(sorted(r.get("discussion", "") for r in model["requests"]), ["", "rq-1a2b3c", "rq-1a2b3c"])
+        side, bottom, work = render({"model": model}, {"model": model, "side": False, "height": 16}, {"model": model, "tab": "work"})
+        whole = "\n".join(side["rows"])
+        self.assertEqual(whole.count(TITLE), 1, whole)
+        self.assertIn(TITLE, "\n".join(box_rows(side["rows"], "DISCUSSION")))
+        requests = box_rows(side["rows"], "REQUESTS")
+        self.assertIn("1 REQUESTS", requests[0])
+        self.assertNotIn(TITLE, "\n".join(requests))
+        self.assertIn("케언 전달부", "\n".join(requests))
+        # The bottom layout has no tab: the discussion's records stay request rows there; the work tab shows neither.
+        self.assertNotIn("DISCUSSION", "\n".join(bottom["rows"]))
+        self.assertNotIn("DISCUSSION", "\n".join(work["rows"]))
+
+
+class ThreeSessionsOneBox(Case):
+    def test_2_two_records_one_box_in_every_window(self):
+        records = three(["partial"], ["partial"])
+        opener = boxes("74", views_for("74", records))
+        self.assertEqual(len(opener), 1)
+        self.assertEqual(opener[0]["id"], "rq-1a2b3c")
+        self.assertEqual([m["tag"] for m in opener[0]["members"]], ["c2", "d4"])
+        # The session [c2] lists its own record alone; the host reads the second record and the root with it (`group`).
+        member = boxes("c2", views_for("c2", records))
+        self.assertEqual(len(member), 1)
+        self.assertEqual([[t["mark"] for t in m["turns"]] for m in member[0]["members"]], [["✓", "·", "·"], ["✓", "·", "·"]])
+        # (An older host that read no second record: the session in it still stands, its turns not known yet.)
+        alone = boxes("c2", views_for("c2", records[:1], group=False))
+        self.assertEqual([m["tag"] for m in alone[0]["members"]], ["c2", "d4"])
+        view, = render({"model": model_for("c2", views_for("c2", records))})
+        self.assertEqual(sum("DISCUSSION" in row for row in view["rows"]), 1, view["rows"])
+
+
+class NumberRow(Case):
+    def test_3_peers_drawing_without_flag_or_words(self):
+        records = three(["partial", "followup"], ["partial"])
+        for who in ("74", "c2", "d4"):
+            view, = render({"model": model_for(who, views_for(who, records))})
+            rows = box_rows(view["rows"], "DISCUSSION")
+            self.assertEqual(inside(rows[2]), "[74]  ─ [c2] [d4]", who)
+            at = view["rows"].index(rows[2])
+            numbers = {p["text"]: p for p in view["parts"][at] if re.fullmatch(r"\[[0-9a-z]+\]", p["text"])}
+            for tag, harness in (("74", "claude"), ("c2", "claude"), ("d4", "codex")):
+                part = numbers["[%s]" % tag]
+                if tag == who:
+                    self.assertTrue(part.get("bold"), (who, tag))
+                    self.assertEqual(part.get("role"), "peer")
+                else:
+                    self.assertFalse(part.get("bold"), (who, tag))
+                    self.assertEqual((part.get("role"), part.get("harness"), part.get("peer")), ("harness-name", harness, True))
+            dash = next(p for p in view["parts"][at] if p["text"] == "─")
+            self.assertTrue(dash.get("dim"), dash)
+            text = "\n".join(rows)
+            for word in ("연 ", " 나 ", "함께", "⚑"):
+                self.assertNotIn(word, text, who)
+
+
+class NextTurn(Case):
+    def next_of(self, records, who="74", now=NOW):
+        box, = boxes(who, views_for(who, records), now)
+        nxt = box["next"]
+        return None if nxt is None else ([e["tag"] for e in nxt["who"]], nxt["word"])
+
+    def test_4_the_turns_of_peer_request(self):
+        self.assertEqual(self.next_of(three()), (["c2", "d4"], "일부 답"))
+        self.assertEqual(self.next_of(three(["partial"])), (["d4"], "일부 답"))
+        self.assertEqual(self.next_of(three(["partial"], ["partial"])), (["74"], "추가 확인"))
+        # The session that has its follow-up is named before the opener's next follow-up.
+        self.assertEqual(self.next_of(three(["partial", "followup"], ["partial"])), (["c2"], "최종 답"))
+        self.assertEqual(self.next_of(three(["partial", "followup"], ["partial", "followup"])), (["c2", "d4"], "최종 답"))
+        self.assertEqual(self.next_of(three(["partial", "followup", "final"], ["partial"])), (["74"], "추가 확인"))
+        # Both answered finally and no synthesis yet: the opener's synthesis; a session that refused before answering: the same.
+        self.assertEqual(self.next_of(three(["partial", "followup", "final"], ["partial", "followup", "final"])), (["74"], "종합"))
+        self.assertEqual(self.next_of(three(["partial"], ["reject"])), (["74"], "종합"))
+        # Two sessions.
+        self.assertEqual(self.next_of(two()), (["d4"], "일부 답"))
+        self.assertEqual(self.next_of(two(["partial"])), (["74"], "추가 확인"))
+        self.assertEqual(self.next_of(two(["partial", "followup"])), (["d4"], "최종 답"))
+        box, = boxes("74", views_for("74", two(["partial", "followup", "final"])), AT(13))
+        self.assertTrue(box["done"])
+        self.assertIsNone(box["next"])
+        # The marks: done ✓, not yet ·, refused ✕.
+        box, = boxes("74", views_for("74", three(["partial", "followup"], ["reject"])))
+        self.assertEqual([[t["mark"] for t in m["turns"]] for m in box["members"]], [["✓", "✓", "·"], ["·", "·", "✕"]])
+        self.assertEqual([t["word"] for t in box["members"][0]["turns"]], ["일부", "확인", "최종"])
+        view, = render({"model": model_for("74", views_for("74", three(["partial"], ["partial"])))})
+        rows = [inside(row) for row in box_rows(view["rows"], "DISCUSSION")]
+        self.assertEqual(rows[3:6], ["[c2]         일부✓ 확인· 최종·", "[d4]         일부✓ 확인· 최종·", "다음: [74] 추가 확인"])
+
+
+class Ended(Case):
+    def test_5_conclusion_dissent_and_evidence(self):
+        records = three(["partial", "followup", "final"], ["partial", "followup", "final"],
+                        summary="결론: 소통 탭 위 상자로 짓는다\n남은 이견: [codex] 좁은 폭에서 접기\n근거: rq-1a2b3c · 답 2")
+        box, = boxes("74", views_for("74", records), AT(12))
+        self.assertTrue(box["done"])
+        self.assertEqual((box["mark"], box["note"]), ("✓", "끝"))
+        self.assertEqual([(l["label"], l["text"], l.get("evidence", False)) for l in box["lines"]],
+                         [("결론:", "소통 탭 위 상자로 짓는다", False), ("남은 이견:", "[d4] 좁은 폭에서 접기", False),
+                          ("근거:", "rq-1a2b3c · 답 2", True)])
+        view, = render({"model": model_for("74", views_for("74", records), AT(12))})
+        rows = box_rows(view["rows"], "DISCUSSION")
+        self.assertIn("끝", rows[0])
+        self.assertEqual([inside(r) for r in rows[1:-1]],
+                         ["✓ 패널 토론 표시 정하기", "[74]  ─ [c2] [d4]", "결론: 소통 탭 위 상자로 짓는다", "남은 이견: [d4] 좁은 폭에서 …",
+                          "근거: rq-1a2b3c · 답 2"])
+        at = view["rows"].index(rows[4])
+        self.assertTrue(any(p["text"] == "[d4]" and p.get("role") == "harness-name" for p in view["parts"][at]))
+        # Two sessions, closed by a final answer: its result, what remains and the evidence (the answers and the artifact).
+        box, = boxes("74", views_for("74", two(["partial", "followup", "final"])), AT(12))
+        self.assertEqual([l["text"] for l in box["lines"]],
+                         ["d4-final", "남은-d4", "rq-77aa01 판 1 답 1 · rq-77aa01 판 1 답 2"])
+        # Cancelled at its deadline: the automatic summary the record keeps.
+        cancel = {"at": AT(30), "reason": "", "notice_ref": "tr-cancel", "deadline": True,
+                  "summary": "결론: d4-partial\n남은 이견: [codex] 최종 답\n근거: rq-77aa01 판 1 답 1"}
+        box, = boxes("74", views_for("74", two(["partial"], cancel=cancel)), AT(31))
+        self.assertEqual([l["text"] for l in box["lines"]], ["d4-partial", "[d4] 최종 답", "rq-77aa01 판 1 답 1"])
+        # Both answered finally, the deadline passed and nobody wrote the synthesis: the answers, each with its number.
+        finals = three(["partial", "followup", "final"], ["partial", "followup", "final"])
+        box, = boxes("74", views_for("74", finals), AT(31))
+        self.assertTrue(box["done"])
+        # (It ended at its deadline, not at its last answer: it stays its 15 minutes from there.)
+        self.assertTrue(boxes("74", views_for("74", finals), AT(44)))
+        self.assertFalse(boxes("74", views_for("74", finals), AT(46)))
+        self.assertEqual(box["lines"][0]["text"], "[c2] c2-final · [d4] d4-final")
+
+    def test_5_it_stays_as_a_request_does(self):
+        records = two(["partial", "followup", "final"])
+        closed = max(r["updated"] for r in records)
+        self.assertTrue(boxes("74", views_for("74", records), closed + 14 * 60))
+        self.assertFalse(boxes("74", views_for("74", records), closed + 16 * 60))
+        self.assertFalse(boxes("d4", views_for("d4", records), closed + 16 * 60))
+        # The opener's stays while its last answer is not seen.
+        self.assertTrue(boxes("74", views_for("74", records, received=False), closed + 60 * 60))
+
+
+class TabRow(Case):
+    def test_6_the_tab_is_named_and_counts_open_discussions(self):
+        open_ = views_for("74", three(["partial"], ["partial"]))
+        member = views_for("c2", three(["partial"], ["partial"]))
+        ended = views_for("74", three(["partial", "followup", "final"], ["partial", "followup", "final"], summary="결론: x"))
+        both = open_ + views_for("74", two(["partial"]))
+        views = render({"model": model_for("74", open_)}, {"model": model_for("c2", member)}, {"model": model_for("74", ended, AT(12))},
+                       {"model": model_for("74", both)})
+        self.assertEqual([tab_row(v["rows"]) for v in views],
+                         ["작업 │ 소통 ⇄1 │ 기록", "작업 │ 소통 1 ⇄1 │ 기록", "작업 │ 소통 │ 기록", "작업 │ 소통 ⇄2 │ 기록"])
+        at = views[1]["rows"].index(next(r for r in views[1]["rows"] if "소통 1 ⇄1" in r))
+        parts = [p["text"] for p in views[1]["parts"][at]]
+        self.assertIn("⇄1", parts)
+        # The catalog: `소통`, and in English `Talk` (never PEERS' word).
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+            en = session_panel.presentation({"harness": "codex"}, {}, "codex", "s", 40)["labels"]
+        ko = session_panel.presentation({"harness": "codex"}, {}, "codex", "s", 40)["labels"]
+        self.assertEqual((ko["tab_requests"], en["tab_requests"]), ("소통", "Talk"))
+        view, = render({"model": {**model_for("74", open_), "labels": {"tab_work": en["tab_work"], "tab_requests": en["tab_requests"],
+                                                                         "tab_records": en["tab_records"]}}})
+        self.assertEqual(tab_row(view["rows"]), "Work │ Talk ⇄1 │ Records")
+
+
+class ThreeHarnesses(Case):
+    def test_7_the_box_reads_the_same_in_every_harness(self):
+        # [74] (Claude) opened it with [d4] (Codex) and [f1] (OpenCode): each window reads the box from its own records.
+        records = three(["partial", "followup"], ["partial"], members=("d4", "f1"))
+        shown = []
+        for who in ("74", "d4", "f1"):
+            view, = render({"model": model_for(who, views_for(who, records)), "harness": E[who]["harness"]})
+            rows = box_rows(view["rows"], "DISCUSSION")
+            shown.append(rows)
+            at = view["rows"].index(rows[2])
+            bold = [p["text"] for p in view["parts"][at] if p.get("bold")]
+            self.assertEqual(bold, ["[%s]" % who], who)
+        self.assertEqual(shown[0], shown[1])
+        self.assertEqual(shown[0], shown[2])
+        self.assertEqual(inside(shown[0][2]), "[74]  ─ [d4] [f1]")
+        self.assertEqual(inside(shown[0][-2]), "다음: [d4] 최종 답")
+
+
+class Narrow(Case):
+    def test_8_short_of_cells(self):
+        # The tab row: the work count first, then the records dot, the requests dot, then `⇄N`; the count to answer stays.
+        member = views_for("c2", three(["partial"], ["partial"]))
+        model = {**model_for("c2", member), "routes": [{"id": "rt-1", "title": "route", "state": "working", "kind": "working"}],
+                 "route_count": 1, "route_total": 12345, "messages_new": 1, "memory_new": 1}
+        seen_forms = []
+        for width in range(44, 24, -1):    # (narrower, the row itself is cut with `…`, as before)
+            view, = render({"model": model, "width": width})
+            row = tab_row(view["rows"])
+            form = ("12345" in row, row.count("•") >= 2, "•" in row, "⇄1" in row, "소통 1" in row)
+            if not seen_forms or seen_forms[-1] != form:
+                seen_forms.append(form)
+        self.assertEqual(seen_forms[0], (True, True, True, True, True))
+        for before, after in zip(seen_forms, seen_forms[1:]):
+            # Each step gives up one more, in the order of the tuple, and the count to answer never goes.
+            self.assertEqual(after[-1], True)
+            self.assertEqual(sum(after[:4]), sum(before[:4]) - 1, seen_forms)
+            self.assertEqual(after[:4], tuple(sorted(after[:4])), seen_forms)
+        self.assertEqual(seen_forms[-1], (False, False, False, False, True))
+        # The box: 40 and 32 cells hold the words; narrower the turn words go before their marks, and the title is cut.
+        records = three(["partial", "followup"], ["partial"])
+        model = model_for("74", views_for("74", records))
+        forty, thirty_two, thirty, twenty_six = render(*({"model": model, "width": w} for w in (40, 32, 30, 26)))
+        self.assertIn("[c2]         일부✓ 확인✓ 최종·", "\n".join(forty["rows"]))
+        self.assertIn("[c2] 일부✓ 확인✓ 최종·", "\n".join(thirty_two["rows"]))
+        self.assertIn("⇄ 패널 토론 표시 정하기", "\n".join(thirty_two["rows"]))
+        narrow = [inside(r) for r in box_rows(thirty["rows"], "DISCUSSION")]
+        self.assertIn("[c2]           ✓ ✓ ·", narrow)
+        self.assertNotIn("일부", "\n".join(narrow))
+        self.assertTrue(any(inside(r).startswith("⇄ 패널 토론") and inside(r).endswith("…") for r in twenty_six["rows"]), twenty_six["rows"])
+        self.assertNotIn("⇄ 패널 토론 표시 정하기", "\n".join(twenty_six["rows"]))
+
+    def test_8_short_of_rows(self):
+        # An open three-session discussion, an ended two-session one, an ordinary request: from a tall window to a low one, what goes and when.
+        views = (views_for("74", three(["partial"], ["partial"])) + views_for("74", two(["partial", "followup", "final"]))
+                 + [plain()])
+        model = model_for("74", views, AT(12))
+        gone = {}
+        for height in range(44, 9, -1):
+            view, = render({"model": model, "height": height})
+            text = "\n".join(view["rows"])
+            flags = {"evidence": "근거:" in text, "turns": "일부✓" in text, "numbers": "─ [c2] [d4]" in text,
+                     "second box": text.count("DISCUSSION") >= 2, "requests": "REQUESTS" in text, "discussion": "DISCUSSION" in text}
+            for key, shown in flags.items():
+                if not shown:
+                    gone.setdefault(key, height)
+            # (REQUESTS never stands where the discussion box does not.)
+            self.assertTrue(flags["discussion"] or not flags["requests"], (height, text))
+            if height == 44:
+                self.assertTrue(all(flags.values()), text)
+        order = ["evidence", "turns", "numbers", "second box", "requests", "discussion"]
+        self.assertEqual([k for k in order if k in gone], order, gone)
+        heights = [gone[k] for k in order]
+        self.assertEqual(heights, sorted(heights, reverse=True), gone)
+
+
+class Popup(Case):
+    def test_9_the_popup_reads_it_by_time(self):
+        views = views_for("74", three(["partial", "followup", "final"], ["partial"])) + [plain()]
+        model = model_for("74", views)
+        view, = render({"model": model, "popup": 72})
+        popup = view["popup"]
+        self.assertEqual(popup[0], "⇄ 패널 토론 표시 정하기")
+        self.assertTrue(popup[1].startswith("토론 rq-1a2b3c · 마감 "), popup)
+        self.assertEqual(popup[2], "[74]  ─ [c2] [d4]")
+        steps = [row for row in popup[3:] if re.match(r"^(\d\d:\d\d|\d\d-\d\d) \[", row)]
+        self.assertEqual([re.sub(r"^\S+ ", "", row) for row in steps],
+                         ["[74] 여는 글 → [c2] [d4]", "[c2] 일부 답 · c2-partial", "[d4] 일부 답 · d4-partial",
+                          "[74] 추가 확인 → [c2]", "[c2] 최종 답 · c2-final · 남은 이견: 남은-c2"])
+        self.assertIn("다음: [74] 추가 확인", popup)
+        # Its request rows are not read again below; the ordinary request is.
+        self.assertFalse(any(row.startswith(("→ [c2]", "→ [d4]", "✓ → [c2]")) for row in popup), popup)
+        self.assertTrue(any("케언 전달부" in row for row in popup), popup)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -409,7 +409,7 @@ l=tabLine({memory_new:2,width:36,route:true});
 assert.match(l,/작업 \d/,l);
 const narrow=tabLine({memory_new:2,messages_new:2,width:24});
 assert(!/기록•/.test(narrow),narrow);
-assert.match(narrow,/요청•/,narrow);
+assert.match(narrow,/소통•/,narrow);
 """)
         self.assertEqual(out, "")
 

@@ -1680,7 +1680,16 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
             body = ""
             if not closed and current.get("transfer_ref") and index < _REQUEST_VIEWS:
                 body = _request_body(peer, current["transfer_ref"])
-            views.append({"record": record, "side": side, "rows": rows, "gone": gone, "body": body})
+            view = {"record": record, "side": side, "rows": rows, "gone": gone, "body": body}
+            # 12-16: a three-session discussion's records together (its root and its second record), so the panel's
+            # discussion box shows every session's turns and the opener's synthesis in each window of it (read only;
+            # a session in it lists its own record alone).
+            if peer_request.discussion_parent(record):
+                with contextlib.suppress(Exception):
+                    view["group"] = peer_request.discussion_records(record)
+                    for item in view["group"]:
+                        watched.append(str(peer_request._record_path(item["id"])))
+            views.append(view)
     return views, watched
 
 
@@ -1848,7 +1857,7 @@ def block_labels(editor: int) -> dict:
               "answer_below", "answer_there", "answer_parent", "answer_sending", "answer_closed")
     labels = {key: ui_text("fleet.session_block." + key) for key in (
         *states, "choose", "choose_write", "writing", "writing_choices", "secret_writing_choices", "send", "navigate", "navigate_write",
-        "text", "changed", "complete", "busy", "empty", "full", "more", "more_choose", "more_down",
+        "text", "changed", "complete", "busy", "action_pending", "empty", "full", "more", "more_choose", "more_down",
         "more_page", "more_choices", "sent", "questions", "paste_stalled", "pasting",
         # 12-11: a question where several may be chosen (`{count}`: how many are on, filled by the editor).
         "multi_choose", "multi_choose_on")}
@@ -1890,7 +1899,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     from fleet.config import ui_text
     from fleet.session_view import observe
     from fleet.session_work import observe as observe_work, open_count, recent_memory, shown_records
-    from fleet.session_panel import MEMORY_ITEMS, presentation, request_rows, resource_rows, resource_summary, usage_rows
+    from fleet.session_panel import MEMORY_ITEMS, discussion_rows, presentation, request_rows, resource_rows, resource_summary, usage_rows
     from fleet.session_line import peer_message_rows
     read_sid, read_pid, read_start, parked = _panel_read_target(harness, sid, native_pid, native_start)
     display_reads = human_wait_state.PanelQuestionReads(PeerReadContext())
@@ -2139,6 +2148,8 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
         return found if isinstance(found, dict) else None
     own_known = doer_of(harness, read_sid) or {}
     panel["requests"] = request_rows(request_views, time.time(), assigned_tag, doer_of, own_repo=own_known.get("repo")) if request_views else []
+    # 12-16: the discussions between sessions, one box each at the top of the requests tab (their request rows name the box).
+    panel["discussions"] = discussion_rows(request_views, time.time(), assigned_tag, own=(harness, read_sid)) if request_views else []
     # The PEERS line: who supervises whom (the steward records the shared producer already read, `session_peers` in the
     # cache read above; no read of its own), this window's own group first when it is supervised, then the one it leads.
     panel["peers"] = peer_groups((view.get("session_peers") or {}).get(harness + "\0" + read_sid), tag, harness)
@@ -2214,7 +2225,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
             "questions": board, "context": values.get("ctx_pct"), "native_footer": native_footer,
             "block": {"prefix": [styled(line) for line in prefix], "tail": [styled(line) for line in tail],
                       "labels": labels, "styles": {**{key: style_components(key, colors=colors, no_color=no_color)
-                      for key in ("dim", "loc_repo", "g_blocked", "lvl_g", "lvl_r")},
+                      for key in ("dim", "loc_repo", "g_blocked", "lvl_g", "lvl_y", "lvl_r")},
                       # The chosen choice's `▶` takes this session's harness color (spec E9 rule 53).
                       "harness": style_components("hb_" + str(harness), colors=colors, no_color=no_color)}},
             "native_display": {"model": values.get("model"), "effort": values.get("effort"),
@@ -2666,7 +2677,6 @@ def _block_answer(binding, request):
     import contextlib
     import io
     import questions
-    import human_wait_state
     from types import SimpleNamespace
     if binding.get("harness") == "codex" and not answer_attachment_current(binding):
         return {"ok": False, "reason": "current-session-unverified"}
@@ -2677,7 +2687,7 @@ def _block_answer(binding, request):
         return {"ok": False, "reason": "question-changed"}
     if not isinstance(wanted, str) or len(wanted) > 512:
         return {"ok": False, "reason": "question-changed"}
-    board = human_wait_state.cached_view(request=False)
+    board = questions.load_board(wait=0, wanted=wanted)
     item, error = questions._find(board or {}, wanted)
     if error and not (board or {}).get("complete"):
         # The question stands while the waits are not observed (11-22); it is sent once they are.
