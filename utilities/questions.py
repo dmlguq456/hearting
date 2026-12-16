@@ -63,14 +63,31 @@ def _age(seconds):
     return "%dd %dh" % (seconds // 86400, seconds % 86400 // 3600)
 
 
-def load_board(*, wait=None):
+def _late_board():
+    """The last publication while a live producer's pass runs long, else None.
+
+    Same rule as the panel's route rows (``late_route_view``): up to 600 seconds old, the
+    producer's own idle cut. It only finds a question; an id it lacks may be newer than it,
+    so it never counts as a complete observation."""
+    view = HWS.cached_view(request=False, max_age=600.0)
+    if view is None or not HWS._producer_running():
+        return None
+    return dict(view, complete=False)
+
+
+def load_board(*, wait=None, wanted=None):
     """The shared projection Fleet reads, or None while it is unobserved.
 
     A missing or expired projection asks the existing producer for one pass and
-    waits a bounded moment for its publication; it never computes a second view."""
+    waits a bounded moment for its publication; it never computes a second view.
+    ``wanted`` is the one id being answered: a marked question's (S4) own file says
+    whether it is still open, so a late publication finds it at once. The other
+    sources are read from the fresh projection, so they wait for it."""
     wait = _CACHE_WAIT_SECONDS if wait is None else wait
     deadline = time.monotonic() + max(0.0, wait)
     view = HWS.cached_view(request=True)
+    if view is None and str(wanted or "").startswith("S4:"):
+        view = _late_board()
     while view is None and time.monotonic() < deadline:
         time.sleep(0.5)
         view = HWS.cached_view(request=False)
@@ -401,7 +418,7 @@ def build_response(envelope, *, choices=(), text=None, decision=None, answers=No
 
 
 def _answer(args):
-    board = load_board()
+    board = load_board(wanted=args.id)
     if board is None:
         print("questions: unknown · the shared answer-wait observation is not available yet",
               file=sys.stderr)

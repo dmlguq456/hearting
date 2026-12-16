@@ -1848,7 +1848,7 @@ def block_labels(editor: int) -> dict:
               "answer_below", "answer_there", "answer_parent", "answer_sending", "answer_closed")
     labels = {key: ui_text("fleet.session_block." + key) for key in (
         *states, "choose", "choose_write", "writing", "writing_choices", "secret_writing_choices", "send", "navigate", "navigate_write",
-        "text", "changed", "complete", "busy", "empty", "full", "more", "more_choose", "more_down",
+        "text", "changed", "complete", "busy", "action_pending", "empty", "full", "more", "more_choose", "more_down",
         "more_page", "more_choices", "sent", "questions", "paste_stalled", "pasting",
         # 12-11: a question where several may be chosen (`{count}`: how many are on, filled by the editor).
         "multi_choose", "multi_choose_on")}
@@ -2214,7 +2214,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
             "questions": board, "context": values.get("ctx_pct"), "native_footer": native_footer,
             "block": {"prefix": [styled(line) for line in prefix], "tail": [styled(line) for line in tail],
                       "labels": labels, "styles": {**{key: style_components(key, colors=colors, no_color=no_color)
-                      for key in ("dim", "loc_repo", "g_blocked", "lvl_g", "lvl_r")},
+                      for key in ("dim", "loc_repo", "g_blocked", "lvl_g", "lvl_y", "lvl_r")},
                       # The chosen choice's `▶` takes this session's harness color (spec E9 rule 53).
                       "harness": style_components("hb_" + str(harness), colors=colors, no_color=no_color)}},
             "native_display": {"model": values.get("model"), "effort": values.get("effort"),
@@ -2666,7 +2666,6 @@ def _block_answer(binding, request):
     import contextlib
     import io
     import questions
-    import human_wait_state
     from types import SimpleNamespace
     if binding.get("harness") == "codex" and not answer_attachment_current(binding):
         return {"ok": False, "reason": "current-session-unverified"}
@@ -2677,7 +2676,7 @@ def _block_answer(binding, request):
         return {"ok": False, "reason": "question-changed"}
     if not isinstance(wanted, str) or len(wanted) > 512:
         return {"ok": False, "reason": "question-changed"}
-    board = human_wait_state.cached_view(request=False)
+    board = questions.load_board(wait=0, wanted=wanted)
     item, error = questions._find(board or {}, wanted)
     if error and not (board or {}).get("complete"):
         # The question stands while the waits are not observed (11-22); it is sent once they are.
