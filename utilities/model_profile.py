@@ -513,9 +513,10 @@ def pair_model_rotation(
 
 
 def model_identity(model) -> str:
-    """The model a name runs, whichever provider route serves it: `opencode/x`, `opencode-go/x` and
-    `x` are one model (OpenCode's catalog lists a model it serves under both of its providers with
-    the same family, release and limits; only the price differs). Lower-cased; "" for no name."""
+    """The model a name runs, whichever provider route serves it: the name without its provider
+    prefix, lower-cased ("" for no name). OpenCode's catalog lists a model it serves under both of
+    its providers with the same family, release and limits (only the price differs), so the two
+    prefixed names and the bare name are one model."""
     text = str(model or "").strip().lower()
     return text.rsplit("/", 1)[-1] if text else ""
 
