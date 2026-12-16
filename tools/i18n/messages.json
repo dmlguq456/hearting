@@ -4574,10 +4574,6 @@
    "en": "Laptop: arrival confirmed ({files} files, {size} match)",
    "ko": "노트북: 도착 확인됨 (파일 {files}개, {size} 일치)"
   },
-  "show.laptop.busy_holder": {
-   "en": "Laptop: it has been receiving since {since} (UTC), process group {group} there. If it seems stuck, end that whole group on the laptop (kill -- -{group}) and run the same command again.",
-   "ko": "노트북: {since}(UTC)부터 받는 중, 그곳 프로세스 묶음 {group}. 멈춘 것 같으면 맥북에서 그 묶음째 끝내고(kill -- -{group}) 같은 명령을 다시 실행하세요."
-  },
   "show.laptop.edited": {
    "en": "Laptop: this version is already there but only {matched}/{total} files match; files changed or removed there are left as they are",
    "ko": "노트북: 이 판은 이미 있지만 파일 {matched}/{total}개만 일치 — 그곳에서 바뀌거나 없어진 파일은 그대로 둠"
@@ -4654,10 +4650,6 @@
    "en": "{file}: \"{ref}\" differs from the file's name only in Unicode form; rename one to match",
    "ko": "{file}: \"{ref}\"와 실제 파일 이름이 유니코드 형태만 다릅니다. 한쪽 이름을 맞추세요"
   },
-  "show.reason.busy": {
-   "en": "another hand-over of this page is being received on the laptop; nothing was written — run the same command again once it ends",
-   "ko": "노트북이 이 페이지의 다른 전달을 받는 중이라 아무것도 쓰지 않음 — 그것이 끝난 뒤 같은 명령을 다시 실행하세요"
-  },
   "show.reason.conflict": {
    "en": "the laptop holds other content under the same version; left as it is",
    "ko": "노트북에 같은 판으로 다른 내용이 있어 그대로 둠"
@@ -4685,10 +4677,6 @@
   "show.reason.slow": {
    "en": "the laptop folder could not be read in time; nothing was sent",
    "ko": "노트북 폴더를 제때 읽지 못해 보내지 않음"
-  },
-  "show.reason.superseded": {
-   "en": "another hand-over of this page finished on the laptop first; nothing was written — run the same command again",
-   "ko": "이 페이지의 다른 전달이 노트북에서 먼저 끝나 아무것도 쓰지 않음 — 같은 명령을 다시 실행하세요"
   },
   "show.reason.timeout": {
    "en": "the copy timed out",

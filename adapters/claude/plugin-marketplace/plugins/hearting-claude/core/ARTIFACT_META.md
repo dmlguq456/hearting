@@ -671,44 +671,43 @@ manifest's `artifact_id` when it lists the page, otherwise one derived from the
 artifact-root or source path), the version ID (the first 16 lowercase hex
 digits of the bundle hash: sha256 over one `<sha256>\t<bytes>\t<path>` line
 per sent file, sorted by path), and one attempt ID per transfer; sending the
-same version again keeps the first two. The files arrive in the hidden
-`<dir>/.hearting-delivery/<id>/incoming/<version>/`; only when every file's
-sha256 matches and nothing extra is there does the folder become
-`v/<version>/`, a fixed path whose files are never written again, and the
-`<dir>/<name>` alias move to it in one rename. The printed laptop link and every
+same version again keeps the first two. Each transfer receives into a hidden
+folder of its own, `<dir>/.hearting-delivery/<id>/incoming/<version>.<attempt>/`;
+only when every file's sha256 matches and nothing extra is there does that
+folder become `v/<version>/` in one rename, a fixed path whose files are never
+written again, and the `<dir>/<name>` alias move to it in one rename. The printed laptop link and every
 recorded open link name that fixed path, so a version keeps opening its own
 content after newer ones arrive. Nothing is decided on the laptop until the
 control part of the transfer arrived whole (its last member is there and the
 file list hashes to the bundle hash), and the state file is replaced only when
 written whole; an unreadable one is kept beside it. A failed or cut-off copy
 changes nothing that opens, and a version is published only when the end of
-the transfer arrived too; a copy cut after its last file waits in `incoming/`
-and the next send publishes it without sending a file. A copy cut off earlier
-continues next time with only the files whose sha256 does not match yet. A
+the transfer arrived too. A copy cut off earlier continues next time with only
+the files whose sha256 does not match yet: the next send copies the ones that
+match from the cut copy into its own folder (never moving or linking them) and
+receives the rest, so a copy cut after its last file is published without
+sending a file. A
 version the laptop already holds is not sent again: it is checked where it is,
 and files changed there since are recorded, never written over. A version
 opens only while every file its list names is on the laptop (changed content
-opens as an edited copy): each send marks every version `openable` or not, and
-`verified` and the alias follow the version just sent when it is whole, else
-the one that opened, else the newest whole one, or nothing; what opened is
-what the last state picked, so nothing whole stays nothing whole until a whole
-version arrives. A send whose own version does not open, or cut before its
-end, keeps the alias's version when it is whole. **One send at a time per
-delivery**: the laptop side holds the delivery's lock while it writes, so no
-two sends share a receiving folder or touch a version folder. A send that finds
-another being received writes nothing (`busy`); one whose laptop state changed
-after it read it writes nothing (`superseded`, another send finished first);
-both say so in one line, and running the command again is enough. Nothing is
-made in the delivery's folder before a send holds the lock and its plan stands.
-The lock names its holder's process group, shell and start, read the same way
-in every locale and time zone; the delivery stays held while any process of
-that group lives (a `tar` whose shell died too), and a send that finds it held
-names since when and the group to end on the laptop if it seems stuck. A lock
-whose whole group is gone is taken over by one send, which moves it aside and
-checks it again before removing it (a live holder's lock is put back), and the
-scratch it left is cleared then; a lock is released only by its own holder. A
-lock that cannot be written is a failed copy, not another send. The stream is unpacked only inside the receiving folder, never in
-the laptop folder itself; the command's size does not grow with the versions
+opens as an edited copy): `openable` is read for every version, and `verified`
+and the alias follow, of the whole versions, the one handed over last among
+those that arrived (the sender's order, never the laptop's clock), else the
+newest, or nothing. **Sends may overlap and none waits**: no two write the
+same place. A send writes only into its own folder and records; a version is
+published by one rename of a folder checked whole, and when another send
+published it first (ours lands inside it) only ours is taken out and theirs is
+checked. `delivery.json`, the alias and the list are not edited but worked out
+again from what is on the disk (the version folders, their lists, the records
+of each hand-over) and replaced whole, then read again and rewritten if the
+disk changed meanwhile (at most three times), so whichever send writes last
+the same disk gives the same state, and a version handed over earlier that
+ends later never takes back what opens. Nothing looks at processes on the
+laptop: a folder left by a send that is gone is cleared by age only (a day, or
+ten minutes once its version is published), and a send whose folder was
+cleared while it ran fails or finds the version published; it never publishes
+wrongly or loses a file there. The stream is unpacked only inside the send's
+own folder, never in the laptop folder itself; the command's size does not grow with the versions
 kept. A file whose name holds a backslash cannot be opened here and is left
 out, named in the output; an entry page named so is not sent, and the output
 says why. When the laptop cannot say in time whether the version is there,
@@ -728,8 +727,7 @@ is left alone and `<name>-<id>` is used; `"dir": "~"` is the
 laptop's home folder. When the laptop cannot be reached the output says the
 page has not arrived; folders over 1 GB are not copied. Handing a page over
 again clears the earlier arrival: until this hand-over's copy is checked,
-`--status` says it has not arrived, also when that copy was cut off or stepped
-aside (`busy`, `superseded`) and no copy of the same content was checked, and names
+`--status` says it has not arrived, also when that copy was cut off, and names
 the last checked copy that still opens; when the laptop said none is whole,
 `laptop_current` is null and the list links nothing for that page. Within the
 same ssh calls each copy reads the laptop folder (names, times, file counts,
