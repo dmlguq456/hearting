@@ -214,19 +214,57 @@ class RecordAndFlowTest(Fixture):
         self.assertIn("거절", line)
         self.assertIn("out of scope", line)
 
+    def _delay_warning(self, ref, age, hook):
+        row = peer_message._read_pending(ref)
+        with mock.patch.object(time, "time", return_value=row["created"] + age):
+            if hook:
+                stream = io.StringIO()
+                with mock.patch.object(peer_message, "_pending_rows", return_value=[row]):
+                    peer_message.emit_peer_context({"harness": A[0], "session_id": A[1]}, stream=stream)
+                return ref[:8] in stream.getvalue()
+            return peer_steward._ensure_sender_delay_notice_if_due(row) is not None
+
+    def test_cancelled_pending_messages_skip_only_their_own_delay_warning(self):
+        self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
+        for hook in (False, True):
+            for case in ("original", "followup", "superseded", "unknown", "missing-cancel",
+                         "wrong-original", "bad-followups", "unreadable"):
+                with self.subTest(case=case, hook=hook):
+                    rc, out = self.request(A, "dee", f"cancel {case} {hook}", rev="one")
+                    self.assertEqual(rc, 0, out)
+                    rid = out.split()[0].split("=")[1]
+                    ref = pr.load(rid)["revisions"][0]["transfer_ref"]
+                    if case in ("followup", "bad-followups"):
+                        self.assertEqual(self.request(A, rid, "one more thing")[0], 0)
+                        ref = pr.load(rid)["revisions"][0]["followups"][0]
+                    if case == "superseded":
+                        self.assertEqual(self.request(A, rid, "next", rev="two")[0], 0)
+                    rc, out = self.run_cmd(A, peer_steward.cmd_request, target=rid, cancel=True)
+                    self.assertEqual(rc, 0, out)
+                    record = pr.load(rid)
+                    if case == "unknown":
+                        record["cancel"].update(deadline=True, notice_ref=" ")
+                    elif case == "missing-cancel":
+                        record.pop("cancel")
+                    elif case == "wrong-original":
+                        record["revisions"][0]["transfer_ref"] = "f" * 32
+                    elif case == "bad-followups":
+                        record["revisions"][0]["followups"] = "prefix-" + ref
+                    if case == "unreadable":
+                        pr._record_path(rid).write_bytes(b"{")
+                    else:
+                        pr._store(record)
+                    before = peer_message._read_pending(ref)
+                    self.assertEqual(before["state"], "pending")
+                    self.assertFalse(self._delay_warning(ref, 3599, hook))
+                    expected = case not in ("original", "followup")
+                    self.assertEqual(self._delay_warning(ref, 3600, hook), expected)
+                    if not expected:
+                        self.assertEqual(peer_message._read_pending(ref), before)
+                        self.assertIsNone(peer_obligations.ObligationStore().get("delay-" + ref))
+
     def test_delay_notice_checks_the_original_on_both_sender_paths(self):
         self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
-        sender = {"harness": A[0], "session_id": A[1]}
-
-        def check(ref, age, hook):
-            row = peer_message._read_pending(ref)
-            with mock.patch.object(time, "time", return_value=row["created"] + age):
-                if hook:
-                    stream = io.StringIO()
-                    with mock.patch.object(peer_message, "_pending_rows", return_value=[row]):
-                        peer_message.emit_peer_context(sender, stream=stream)
-                    return ref[:8] in stream.getvalue()
-                return peer_steward._ensure_sender_delay_notice_if_due(row) is not None
 
         for hook in (False, True):
             for case in ("final", "unreported", "pending", "partial", "reserved",
@@ -263,19 +301,19 @@ class RecordAndFlowTest(Fixture):
                         pr._record_path(rid).write_bytes(b"{")
                     before = peer_message._read_pending(ref)
                     expected = case not in ("final", "received")
-                    self.assertFalse(check(ref, 3599, hook))
-                    self.assertEqual(check(ref, 3600, hook), expected)
+                    self.assertFalse(self._delay_warning(ref, 3599, hook))
+                    self.assertEqual(self._delay_warning(ref, 3600, hook), expected)
                     after = peer_message._read_pending(ref)
                     for key in ("state", "receipt", "actual_message_id"):
                         self.assertEqual(after.get(key), before.get(key))
                     if not expected:
                         self.assertEqual(after, before)
-                        self.assertFalse(check(ref, 3600, not hook))
+                        self.assertFalse(self._delay_warning(ref, 3600, not hook))
                     duty = peer_obligations.ObligationStore().get("delay-" + ref)
                     self.assertEqual(bool(duty), expected and not hook)
                     if duty:
-                        self.assertTrue(check(ref, 3601, False))
-                        self.assertFalse(check(ref, 3601, True))
+                        self.assertTrue(self._delay_warning(ref, 3601, False))
+                        self.assertFalse(self._delay_warning(ref, 3601, True))
 
     def test_report_reaches_the_requester_as_one_line_and_names_the_report(self):
         request_id, _ = self.new_request()
