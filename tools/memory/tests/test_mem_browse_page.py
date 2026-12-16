@@ -147,8 +147,10 @@ class BrowseGraphTest(unittest.TestCase):
             row("g-b", "durable", "project", "lesson", "active",
                 'Evil </script><b>& "q" headline', "SECRET-B",
                 links='["g-a","g-b","g-missing"]', topics='["t1"]'),
+            # Exercise topic matching in isolation. The fixture's shared default
+            # entity would otherwise fill the entire ring with unrelated records.
             row("g-orphan", "durable", "project", "note", "active", "Orphan note", "SECRET-O",
-                topics='["t1"]'),
+                topics='["t1"]', entities="[]"),
             row("g-ghost", "durable", "project", "note", "active", "Ghost ref", "SECRET-G",
                 canonical_id="g-missing-root"),
         ]
@@ -309,7 +311,7 @@ console.log(JSON.stringify(out));
         self.assertEqual(out["reachableRoot"], 37)  # 35 many + child1 + child2, over the cap
         self.assertEqual(out["orphanDefault"]["shown"], 1)  # weak off by default: isolated
         self.assertGreater(out["orphanWeak"]["shown"], 1)
-        self.assertIn("g-a", out["orphanWeak"]["ids"])
+        self.assertCountEqual(out["orphanWeak"]["ids"], ["g-orphan", "g-a", "g-b"])
         self.assertTrue(all(r <= 1 for r in out["rootDepth1"]["rings"]))
         self.assertIn("g-b", out["cycleA"]["ids"])
         self.assertEqual((out["cycleA"]["ov"], out["cycleA"]["clip"]), (0, 0))
@@ -325,6 +327,98 @@ console.log(JSON.stringify(out));
         self.assertEqual((out["rootWeak"]["ov"], out["rootWeak"]["clip"]), (0, 0))
         ep = out["edgePoint"]
         self.assertTrue(abs(abs(ep["x"] - 300) - 120) < 0.01 or abs(abs(ep["y"] - 80) - 32) < 0.01, ep)
+
+    @unittest.skipUnless(shutil.which("node"), "node runs the document exporter")
+    def test_mermaid_follows_placed_rows_and_direct_relations(self):
+        page, data = self.browse_page()
+        self.assertIn("문서에 붙일 Mermaid 텍스트", page)
+        block = re.search(r"/\* graph-block-start \*/([\s\S]*?)/\* graph-block-end \*/", page).group(1)
+        harness = r"""
+const assert = require("node:assert/strict");
+const DATA = JSON.parse(require("fs").readFileSync(0, "utf8"));
+""" + block + r"""
+function diagram(center, weak = false, depth = 2, reverse = false) {
+  gShowWeak = weak;
+  gMaxDepth = depth;
+  const nodes = reverse ? new Map([...GN].reverse()) : GN;
+  const adj = reverse ? buildGraphAdj(DATA.rows, [...DATA.graph.edges].reverse()) : GADJ;
+  const pos = graphLayout(center, nodes, adj);
+  const text = graphMermaid(pos, nodes);
+  const [header, ...lines] = text.split("\n");
+  assert.equal(header, "graph TD");
+  assert.doesNotMatch(text, /g-root|g-child|g-merged|g-missing|g-no-such|SECRET/);
+  const names = new Map(), edges = [];
+  for (const line of lines) {
+    const node = line.trim().match(/^(n\d+)\["([^"]*)"\]$/);
+    if (node) {
+      assert.ok(!names.has(node[1]));
+      names.set(node[1], node[2].replace(/#(\d+);/g, (_, code) => String.fromCodePoint(+code)));
+    } else {
+      const [, a, label, b] = line.trim().match(/^(n\d+) -->\|([^|]+)\| (n\d+)$/);
+      assert.ok(names.has(a) && names.has(b) && a !== b);
+      edges.push([names.get(a), label, names.get(b)]);
+    }
+  }
+  assert.equal(names.size, pos.size);
+  assert.ok(names.size <= 30);
+  return {text, titles:[...names.values()].sort(), edges};
+}
+const old = diagram("g-child1", false, 1);
+assert.deepEqual(old.titles, ["Child one", "Child two", "Root decision"]);
+assert.deepEqual(old.edges, [
+  ["Child one", "대체", "Root decision"],
+  ["Child two", "대체", "Root decision"],
+  ["Child two", "링크", "Child one"]
+]);
+assert.deepEqual(diagram("g-survivor").edges, [
+  ["Merged dup record", "합침", "Merge survivor"],
+  ["Merged old record", "합침", "Merge survivor"]
+]);
+assert.deepEqual(diagram("g-ghost").edges, []);
+const weak = diagram("g-orphan", true);
+assert.deepEqual(diagram("g-orphan").titles, ["Orphan note"]);
+const evil = 'Evil </script><b>& "q" headline';
+assert.deepEqual(weak.edges, [["Alpha lesson", "링크", evil], [evil, "링크", "Alpha lesson"]]);
+assert.equal(weak.titles.length, 3);
+const dense = diagram("dense");
+assert.equal(dense.titles.length, 30);
+assert.equal(dense.edges.filter(([a, k, b]) => a === "Parent" && k === "정본" && b === "Dense").length, 16);
+assert.equal(dense.titles.filter(t => t === "Child").length, 13);
+assert.equal(diagram("dense", false, 1).titles.length, 17);
+for (const id of ["g-root", "dense", "g-ghost"]) {
+  for (const weak of [false, true])
+    assert.equal(diagram(id, weak).text, diagram(id, weak, 2, true).text);
+}
+"""
+        result = subprocess.run(["node", "-e", harness], text=True, capture_output=True,
+                                input=json.dumps(data), timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "node runs the document exporter")
+    def test_mermaid_preserves_distinct_relations_and_literal_titles(self):
+        page, _ = self.browse_page()
+        block = re.search(r"/\* graph-block-start \*/([\s\S]*?)/\* graph-block-end \*/", page).group(1)
+        harness = r"""
+const DATA = {rows: [
+  {id:"z", headline:"same"},
+  {id:"b", headline:"same"},
+  {id:"c", headline:""},
+  {id:"a", headline:'Multi\nline "q" --> tail #1; &quot; `x`', canonical_id:"b",
+    superseded_by:"z", links:["z", "z", "outside", "a"]},
+  {id:"outside", headline:"Offscreen"},
+], graph:{edges:[]}};
+""" + block + r"""
+const pos = new Map(["a", "b", "c", "z"].map(id => [id, {}]));
+console.log(graphMermaid(pos, GN));
+"""
+        result = subprocess.run(["node", "-e", harness], text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            "graph TD",
+            '    n1["Multi line #34;q#34; --#62; tail #35;1; #38;quot; #96;x#96;"]',
+            '    n2["same"]', '    n3["제목 없음"]', '    n4["same"]',
+            "    n1 -->|대체| n4", "    n1 -->|정본| n2", "    n1 -->|링크| n4",
+        ])
 
     @unittest.skipUnless(shutil.which("node"), "node syntax-checks the generated page script")
     def test_generated_page_script_is_valid_javascript(self):

@@ -5970,6 +5970,9 @@ tr.selected{background:#dde}
 code{background:#eee;padding:.1em .3em}
 .graph-sec{margin-top:1em;border-top:1px solid #ccc;padding-top:.5em}
 .graph-sec svg{display:block;width:100%;height:auto;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px}
+.graph-sec details{margin-top:.6em}
+.graph-sec summary{cursor:pointer;font-weight:bold}
+.gmermaid{box-sizing:border-box;font:12px/1.6 ui-monospace,monospace;overflow:auto;max-width:100%;padding:10px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;user-select:all;white-space:pre}
 .gnode{cursor:pointer}
 .gnode text{text-anchor:middle;pointer-events:none;fill:#1e293b}
 .gnode .kind{font-size:25px;fill:#64748b}
@@ -6155,7 +6158,8 @@ function graphLayout(centerId, nodeMap, adj) {
       pos.set(id, {x: GCX + r * Math.cos(a), y: GCY + r * Math.sin(a), ring});
     });
   };
-  const ring1 = [...(adj.get(centerId) || new Map()).keys()].sort((a, b) => deg(b) - deg(a));
+  const byDegree = (a, b) => deg(b) - deg(a) || (a < b ? -1 : a > b ? 1 : 0);
+  const ring1 = [...(adj.get(centerId) || new Map()).keys()].sort(byDegree);
   place(ring1, GR1, 1);
   if (gMaxDepth >= 2 && pos.size < maxNodes) {
     const cand = [];
@@ -6163,13 +6167,13 @@ function graphLayout(centerId, nodeMap, adj) {
       if (parent === centerId) continue;
       const sibs = [...(adj.get(parent) || new Map()).keys()]
         .filter(id => !pos.has(id) && id !== centerId)
-        .sort((a, b) => deg(b) - deg(a));
+        .sort(byDegree);
       for (const id of sibs) if (!cand.includes(id)) cand.push(id);
     }
     place(cand, GR2, 2);
   }
   if (gShowWeak && pos.size < maxNodes) {
-    const weakIds = [...nodeMap.keys()].filter(id => id !== centerId && !pos.has(id) && gWeakShared(centerId, id, nodeMap));
+    const weakIds = [...nodeMap.keys()].filter(id => id !== centerId && !pos.has(id) && gWeakShared(centerId, id, nodeMap)).sort();
     place(weakIds, GRW, 3);
   }
   return pos;
@@ -6179,6 +6183,36 @@ function edgePoint(from, to, hw, hh) {
   const t = Math.min(dx ? hw / Math.abs(dx) : Infinity, dy ? hh / Math.abs(dy) : Infinity);
   return {x: to.x - dx * t, y: to.y - dy * t};
 }
+function graphMermaid(pos, nodeMap) {
+  const ids = [...pos.keys()].sort();
+  const token = new Map(ids.map((id, i) => [id, "n" + (i + 1)]));
+  const lines = ["graph TD"];
+  for (const id of ids) {
+    const title = String(nodeMap.get(id).headline || "").replace(/[\\r\\n\\t]+/g, " ").trim() || "제목 없음";
+    // Mermaid also decodes literal #digits; sequences, so encode the hash itself.
+    const label = title.replace(/[&#<>"`]/g, c => "#" + c.charCodeAt(0) + ";");
+    lines.push("    " + token.get(id) + '["' + label + '"]');
+  }
+  // Use the selected row's own metadata, not the undirected layout adjacency.
+  // A replacement and a reference to the same record are independent facts.
+  for (const id of ids) {
+    const row = nodeMap.get(id);
+    const add = (target, label) => {
+      if (target !== id && token.has(target))
+        lines.push("    " + token.get(id) + " -->|" + label + "| " + token.get(target));
+    };
+    const merged = row._action === "merge" ? row._canonical : null;
+    add(merged, "합침");
+    add(row.superseded_by, "대체");
+    if (row.canonical_id !== merged && row.canonical_id !== row.superseded_by)
+      add(row.canonical_id, "정본");
+    if (Array.isArray(row.links)) {
+      const links = row.links.filter(target => token.has(target));
+      for (const target of [...new Set(links)].sort()) add(target, "링크");
+    }
+  }
+  return lines.join("\\n");
+}
 /* graph-block-end */
 const GNS = "http://www.w3.org/2000/svg";
 function gel(tag, attrs) {
@@ -6186,7 +6220,7 @@ function gel(tag, attrs) {
   for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
   return e;
 }
-function renderGraph(centerId, svg, noteEl) {
+function renderGraph(centerId, svg, noteEl, sourceEl) {
   const row = GN.get(centerId);
   while (svg.childNodes.length) svg.removeChild(svg.firstChild);
   const defs = gel("defs", {});
@@ -6195,6 +6229,7 @@ function renderGraph(centerId, svg, noteEl) {
   defs.appendChild(marker);
   svg.appendChild(defs);
   const pos = graphLayout(centerId, GN, GADJ);
+  sourceEl.textContent = graphMermaid(pos, GN);
   const shown = new Set(pos.keys());
   const lines = gel("g", {});
   const drawn = new Set();
@@ -6292,7 +6327,7 @@ function showGraph(row, detail) {
     b.type = "button";
     b.textContent = label;
     b.classList.toggle("on", gMaxDepth === depth);
-    b.addEventListener("click", () => { gMaxDepth = depth; controls.querySelectorAll("button").forEach(x => x.classList.remove("on")); b.classList.add("on"); renderGraph(row.id, svg, note); });
+    b.addEventListener("click", () => { gMaxDepth = depth; controls.querySelectorAll("button").forEach(x => x.classList.remove("on")); b.classList.add("on"); renderGraph(row.id, svg, note, mpre); });
     return b;
   };
   depthLabel.append(mkBtn("1단계", 1), " ", mkBtn("2단계", 2));
@@ -6307,9 +6342,20 @@ function showGraph(row, detail) {
   legend.className = "gnote";
   legend.textContent = "링크(실선) · 대체·합침 — 정본으로 가는 간선, 화살표는 대체된 옛 기록을 가리킵니다(실선) · 같은 topic·entity(약한 간선, 점선)";
   sec.appendChild(legend);
+  const mdetail = document.createElement("details");
+  const msummary = document.createElement("summary");
+  msummary.textContent = "문서에 붙일 Mermaid 텍스트";
+  const mhelp = document.createElement("div");
+  mhelp.className = "gnote";
+  mhelp.textContent = "아래 내용을 복사해 문서의 Mermaid 코드 블록에 붙여 넣으세요. 문서의 대체·합침 화살표는 옛 기록에서 새 기록으로 향합니다. 링크는 참조한 기록을 가리키며 점선은 생략합니다.";
+  const mpre = document.createElement("pre");
+  mpre.className = "gmermaid";
+  mpre.tabIndex = 0;
+  mdetail.append(msummary, mhelp, mpre);
+  sec.appendChild(mdetail);
   detail.appendChild(sec);
-  weakBox.addEventListener("change", ev => { gShowWeak = ev.target.checked; renderGraph(row.id, svg, note); });
-  renderGraph(row.id, svg, note);
+  weakBox.addEventListener("change", ev => { gShowWeak = ev.target.checked; renderGraph(row.id, svg, note, mpre); });
+  renderGraph(row.id, svg, note, mpre);
 }
 
 const COOC = DATA.cooc;
