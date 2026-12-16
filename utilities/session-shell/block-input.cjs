@@ -567,6 +567,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   function pick(row,at,toggle=false){
     const local=state(row.item),id=row.question.id,choice=choices(row)[at];
     if(!active(row)||choice===undefined)return;
+    changeArmed=false; // an explicit pick engages the new question (12-16)
     // 12-11: several may be chosen: this one turns on or off (a press, its number, Space on it), the others stay.
     // The last one turned off leaves no choice marked, as a number repeated in a question of one does (cursor -1).
     if(several(row)){const on=new Set(local.answers[id]||[]),v=value(choice);if(on.has(v))on.delete(v);else on.add(v);
@@ -593,6 +594,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     const joined=chars.slice(0,at).join('')+c+chars.slice(at).join('');
     if(Buffer.byteLength(joined)>4096){local.notice=ANSWER_FULL;return;}
     enterRow(local,id,false,several(row));local.drafts[id]=joined;local.caret[id]=at+[...c].length;
+    changeArmed=false; // only text that actually landed disarms (12-16: a full answer does not)
   }
   // The place moves and deletes only in a row being typed to that has text (11-22).
   function placing(row){return !!row&&active(row)&&writable(row)&&!!state(row.item).typing[row.question.id]&&!!state(row.item).drafts[row.question.id];}
@@ -627,7 +629,12 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   function newline(row){if(breaks(row))append(row,'\n');else if(row&&active(row)&&writable(row))enterKey(row);}
   function enterKey(row){
     const local=state(row.item),id=row.question.id;
-    if(changeArmed){changeArmed=false;local.notice='';changed();return;}
+    if(changeArmed){
+      // Stay armed until the person engages the new question (a move, a pick,
+      // an arrow choice, or text that landed): a repeated Enter only keeps the
+      // same word up, so it can never send the untouched default (12-16).
+      local.notice=text('changed','question changed · Tab next');changed();return;
+    }
     // `\` then Enter (the native input's own way): the `\` before the place becomes a line break.
     if(breaks(row)&&local.typing[id]){
       const chars=[...(local.drafts[id]||'')],at=caretAt(local,id);
@@ -773,7 +780,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
               else{local.cursor[id]=at<0?(writable(row)?n-1:0):Math.max(0,Math.min(n-1,at+(up?-1:1)));
                 // 12-11: where several may be chosen an arrow only moves; what is on stays on.
                 if(!several(row)){local.answers[id]=[value(choices(row)[local.cursor[id]])];local.carried[id]=true;}}
-              scroll=0;follow=true;}
+              changeArmed=false;scroll=0;follow=true;}
             else if(up||escape==='\x1b[5~'){scroll-=escape.includes('5')?4:1;follow=false;}else if(down||escape==='\x1b[6~'){scroll+=escape.includes('6')?4:1;follow=false;}
           }
           escape='';
