@@ -518,7 +518,7 @@ def register(state: Path, root: Path, entry: str, name: str | None, files: dict[
     except Exception:
         record.pop('about', None)
     with contextlib.suppress(Exception):     # an unreadable root or manifest only leaves the ID to be fixed later
-        _fix_artifact(record, str(root), entry)
+        _fix_artifact(record, bundles, str(root), entry)
     record.pop('only', None)
     # What the person is asked (`--ask`, `--reason`, `--kind`): kept for Cairn, recorded even without it.
     if asked:
@@ -538,39 +538,48 @@ def register(state: Path, root: Path, entry: str, name: str | None, files: dict[
     return {'token': token, **record}
 
 
-def _fix_artifact(record: dict, source: str, entry: str) -> None:
-    """Fix the page's artifact ID in its record the first time it is handed over (see `page_artifact`).
+def _fix_artifact(record: dict, bundles: dict, source: str, entry: str) -> None:
+    """Fix the page's artifact ID the first time it is handed over (see `page_artifact`).
 
     The same page is the same entry path (`<source>/<entry>`, what a
-    path-based ID is made from). A producer ID listed for it at any hand-over
-    is kept beside the fixed one.
+    path-based ID is made from), however it is handed over: as a file or as
+    its folder (two records), under any name. Each record keeps a table from
+    entry path to that page's first ID, so a folder whose entry changes and
+    changes back keeps each page's own; the ID of this path is looked up in
+    this record and then in every other one before a new one is fixed, and
+    copied here. A producer ID listed for the path at any hand-over, through
+    any record, is kept beside it.
     """
     ref = artifact_ref(source, entry)
     path = posixpath.join(source, entry)
-    first = _obj(record.get('first_artifact'))
-    if first.get('path') != path or not first.get('artifact_id'):
-        first = {'path': path, **{k: ref[k] for k in ('artifact_id', 'kind', 'locator') if ref.get(k)}}
-    if ref.get('kind') == 'producer':
-        first['producer_artifact_id'] = ref['artifact_id']
-    record['first_artifact'] = first
+    known = [_obj(_obj(b.get('first_artifacts')).get(path)) for b in (record, *bundles.values())]
+    first = dict(next((f for f in known if f.get('artifact_id')), None)
+                 or {k: ref[k] for k in ('artifact_id', 'kind', 'locator') if ref.get(k)})
+    producer = (ref['artifact_id'] if ref.get('kind') == 'producer'
+                else next((f['producer_artifact_id'] for f in known if f.get('producer_artifact_id')), None))
+    if producer:
+        first['producer_artifact_id'] = producer
+    record.pop('first_artifact', None)
+    record['first_artifacts'] = {**_obj(record.get('first_artifacts')), path: first}
 
 
 def page_artifact(bundle: dict, entry_sha256: str | None = None) -> dict:
     """The page's artifact for this hand-over, under the ID fixed when the page was first handed over.
 
-    `register` fixes the ID in the page's record the first time (`show_…` or
-    the producer's `art_…`, whichever `artifact_ref` gave then), and every
-    hand-over after uses it: the laptop copy and a registration elsewhere read
-    it here, so one page stays one artifact when the producer lists it later.
+    `register` fixes the ID for the page's entry path the first time (`show_…`
+    or the producer's `art_…`, whichever `artifact_ref` gave then) and every
+    hand-over of that path after uses it, as a file or as its folder: the
+    laptop copy and a registration elsewhere read it here, so one page stays
+    one artifact when the producer lists it later.
     A producer ID known now or recorded before rides as `producer_artifact_id`
     (the ID itself when that is already the producer's) with the producer's
     other facts; it never changes the ID. A record without the fixed ID (lost
     with this command's state folder) gives `artifact_ref` as it reads now.
     """
     ref = artifact_ref(bundle['source'], bundle['entry'], entry_sha256)
-    first = _obj(bundle.get('first_artifact'))
+    first = _obj(_obj(bundle.get('first_artifacts')).get(posixpath.join(bundle['source'], bundle['entry'])))
     out = dict(ref)
-    if first.get('path') == posixpath.join(bundle['source'], bundle['entry']) and first.get('artifact_id'):
+    if first.get('artifact_id'):
         out.update({k: first.get(k) for k in ('artifact_id', 'kind', 'locator')})
     producer = ref['artifact_id'] if ref.get('kind') == 'producer' else first.get('producer_artifact_id')
     if isinstance(producer, str) and producer:
@@ -1359,13 +1368,18 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
     lines += [
         'set +e',
         JSON_LIST, TRACE, CHECK,
+        # listed <list>: 0 there and not empty, 1 missing or empty, 2 there but unreadable (only a list that does not
+        # look whole by its size is read, one byte)
+        'listed() { [ -s "$1" ] && return 0; [ -e "$1" ] || [ -L "$1" ] || return 1; '
+        'x=$(head -c 1 "$1" 2>/dev/null) || return 2; [ -n "$x" ] && return 0; return 1; }',
         # Once per version: its fields and its listed files, from its list and its mark, which never change
         # (`meta/<version>`: what opens, its artifact, its first-check time, then its lines in the state).
         'mkmeta() { k=$1; m="$store/manifests/$k.json"; '
         'vt=null; x=$(sed -n 2p "$store/v/$k/.hearting-show" 2>/dev/null); case $x in ""|*[!0-9TZ:-]*) ;; *) vt="\\"$x\\"";; esac; '
         # a list there but unreadable: nothing changes; a list missing or naming no file: the version is not whole
         # (no list of its files is kept, so it never opens), but an earlier-format folder's list is its entry
-        'rm -f "$wk/p"; c=0; if [ -f "$m" ]; then c=$(grep -c \'^   "path": \' "$m" 2>/dev/null); [ -n "$c" ] || return 1; fi; '
+        'rm -f "$wk/p"; c=0; listed "$m"; case $? in 2) return 1;; 0) '
+        'c=$(grep -c \'^   "path": \' "$m" 2>/dev/null); [ $? -le 1 ] || return 1;; esac; '
         'if [ "$c" -gt 0 ]; then '
         """sed -n 's/^   "path": "\\(.*\\)",$/\\1/p' "$m" | sed 's/\\\\"/"/g; s/\\\\\\\\/\\\\/g' > "$wk/p" """
         '&& [ "$(wc -l < "$wk/p" | tr -d " ")" = "$c" ] && '
@@ -1388,8 +1402,11 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         'build() { fail=0; : > "$wk/vl" || fail=1; ops=; '
         'for d in "$store"/v/*; do [ -d "$d" ] && [ ! -L "$d" ] || continue; k=${d##*/}; '
         'case $k in ""|*[!0-9a-z-]*) continue;; esac; '
-        '{ [ -s "$store/meta/$k" ] && [ -s "$store/meta/$k.paths" ]; } || mkmeta "$k" || { fail=1; continue; }; '
-        'av "$d" "$store/meta/$k.paths"; a=; IFS= read -r a < "$store/meta/$k"; '
+        # whether its list is there is looked at every time (the cache only spares reading it): a version whose
+        # list is missing or empty is not whole; one that cannot be read changes nothing
+        'lw=0; case $k in legacy-*) ;; *) listed "$store/manifests/$k.json"; lw=$?;; esac; [ "$lw" = 2 ] && { fail=1; continue; }; '
+        '{ [ -s "$store/meta/$k" ] && { [ -s "$store/meta/$k.paths" ] || [ "$lw" = 1 ]; }; } || mkmeta "$k" || { fail=1; continue; }; '
+        'op=false; [ "$lw" = 1 ] || av "$d" "$store/meta/$k.paths"; a=; IFS= read -r a < "$store/meta/$k"; '
         """printf '%s\\t%s\\t%s\\n' "$k" "$op" "$a" >> "$wk/vl" || fail=1; ops="$ops $k:$op"; done; """
         """if [ -d "$name" ] && [ ! -L "$name" ]; then op=false; [ -f "$name/$entry" ] && op=true; """
         """printf 'legacy\\t%s\\t\\n' "$op" >> "$wk/vl" || fail=1; ops="$ops legacy:$op"; fi; """
@@ -1494,7 +1511,7 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         """changed=0; ok=0; extra=0; clean=0; kind=; st=failed; reasons='"missing-files"'""",
         ': > "$ctl/l.missing"; : > "$ctl/l.mismatched"; : > "$ctl/l.extra"',
         'if [ "$mode" != conflict ]; then',
-        '  [ -f "$store/manifests/$ver.json" ] || { [ "$(top bundle_sha256 "$ctl/manifest.json")" = ' + bundle_sha256 + ' ] '
+        '  [ -s "$store/manifests/$ver.json" ] || { [ "$(top bundle_sha256 "$ctl/manifest.json")" = ' + bundle_sha256 + ' ] '
         """&& put "$ctl/manifest.json" "$store/manifests/$ver.json" '}'; } || bad=1""",
         # already published (or published meanwhile): check it there; our own copy of it is not kept
         '  if [ -d "$store/v/$ver" ] && [ ! -L "$store/v/$ver" ]; then kind=same; [ "$mode" = new ] && rm -rf "${rx:?}"',

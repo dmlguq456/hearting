@@ -669,8 +669,9 @@ or page again keeps its address.
 as a **version**. Three IDs stay apart: the artifact ID (the producer cycle
 manifest's `artifact_id` when it lists the page, otherwise one derived from the
 artifact-root or source path; fixed the first time the page is handed over and
-kept by every later hand-over, a producer ID listed later riding beside it as
-`producer_artifact_id` in new versions' lists), the version ID (the first 16 lowercase hex
+kept by every later hand-over of the same entry path, as a file or as its folder,
+a producer ID listed later riding beside it as `producer_artifact_id` in new
+versions' lists), the version ID (the first 16 lowercase hex
 digits of the bundle hash: sha256 over one `<sha256>\t<bytes>\t<path>` line
 per sent file, sorted by path), and one attempt ID per transfer; sending the
 same version again keeps the first two. Each transfer receives into a hidden
@@ -719,7 +720,8 @@ change there), never the one it copied from nor a folder others share; a send
 whose folder was cleared while it ran fails or finds the version published;
 it never publishes wrongly or loses a file there. On this computer, what a
 send handed over earlier ends with never replaces the record of one handed
-over later (handing a page over again starts its record afresh). What opens
+over later (handing a page over again starts its record afresh), except an
+arrival of the very version that later hand-over wants. What opens
 there (`laptop_current`) is as new as what the laptop had seen when it
 answered, the latest hand-over among the checked records there: an answer
 given before another send published never replaces a later one, whichever

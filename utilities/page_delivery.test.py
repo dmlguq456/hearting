@@ -1858,8 +1858,8 @@ class ShowTests(unittest.TestCase):
         self.assertEqual({v['artifact_id'] for v in state['versions'].values()}, {fixed})
         registry = json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles']
         record = next(r for r in registry.values() if r['id'] == rid)
-        self.assertEqual((record['first_artifact']['artifact_id'], record['first_artifact']['producer_artifact_id']),
-                         (fixed, 'art_deck'))
+        first = record['first_artifacts'][str(page / 'index.html')]
+        self.assertEqual((first['artifact_id'], first['producer_artifact_id']), (fixed, 'art_deck'))
         self.assertEqual(D.page_artifact(record)['artifact_id'], fixed)     # the one place a registration reads too
         # A page the producer lists from the start: its producer ID is its first, and rides as such too.
         other = cycle / 'artifacts' / 'designs' / 'other'
@@ -1870,6 +1870,179 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(sent['laptop']['artifact']['artifact_id'], 'art_other')
         listed = json.loads((self.store(sent['id']) / 'manifests' / f'{sent["laptop"]["version_id"]}.json').read_text())
         self.assertEqual((listed['artifact_id'], listed['artifact']['producer_artifact_id']), ('art_other', 'art_other'))
+
+    def producer_cycle(self):
+        """A cycle's artifacts folder and `lists(**{'<path below artifacts>': 'art_…'})` for its producer list."""
+        root = self.base / 'proj' / '.agent_reports'
+        cycle = root / 'campaigns' / '2026-12-01_c' / '2026-12-17_cy'
+        (cycle / 'artifacts').mkdir(parents=True)
+        (cycle / '.cycle.json').write_text(json.dumps({'campaign_id': 'camp_1', 'cycle_id': 'cyc_cd34'}))
+        listing = root / '.runtime' / 'artifact-producer' / 'v1' / 'open-manifests' / 'cyc_cd34.json'
+        listing.parent.mkdir(parents=True)
+
+        def lists(**pages):
+            listing.write_text(json.dumps({'manifest_id': 'man_2', 'cycle': {'cycle_id': 'cyc_cd34'}, 'artifact_revisions': [
+                {'artifact_id': art, 'artifact_revision_id': 'arev_' + art[4:],
+                 'content_digest': 'sha256:' + hashlib.sha256((cycle / 'artifacts' / rel).read_bytes()).hexdigest(),
+                 'locator': {'kind': 'cycle-relative', 'path': 'artifacts/' + rel}} for rel, art in pages.items()]}))
+        lists()
+        return cycle / 'artifacts', lists
+
+    def record_of(self, rid):
+        registry = json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles']
+        return next(r for r in registry.values() if r['id'] == rid)
+
+    def listed_artifact(self, sent):
+        """The artifact in the laptop's list of the version that hand-over sent."""
+        return json.loads((self.store(sent['id']) / 'manifests' / f'{sent["laptop"]["version_id"]}.json')
+                          .read_text(encoding='utf-8'))['artifact']
+
+    def test_a_page_handed_as_its_file_or_its_folder_keeps_one_first_id(self):
+        """The first ID is found by the entry path, whichever way the page is handed over and under any name."""
+        self.laptop_config()
+        artifacts, lists = self.producer_cycle()
+        rows = [('file', 'folder', False), ('folder', 'file', False), ('file', 'folder', True), ('folder', 'file', True)]
+        for n, (first, second, named) in enumerate(rows):
+            with self.subTest(first=first, second=second, named=named):
+                folder = artifacts / f'example{n}'
+                folder.mkdir()
+                (folder / 'index.html').write_text(f'<title>Example {n}</title><link rel="stylesheet" href="doc.css">',
+                                                   encoding='utf-8')
+                (folder / 'doc.css').write_text('body{color:#123}', encoding='utf-8')
+                target = {'file': str(folder / 'index.html'), 'folder': str(folder)}
+                a = self.show_json(target[first], *(('--name', f'a{n}') if named else ()))['bundle']
+                lists(**{f'example{n}/index.html': f'art_example{n}'})          # the producer lists it now
+                b = self.show_json(target[second], *(('--name', f'b{n}') if named else ()))['bundle']
+                self.assertNotEqual(a['id'], b['id'])                        # two records, two laptop folders
+                self.assertEqual(a['laptop']['version_id'], b['laptop']['version_id'])
+                fixed = a['laptop']['artifact']['artifact_id']
+                self.assertRegex(fixed, r'^show_[0-9a-f]{32}$')
+                self.assertEqual(b['laptop']['artifact']['artifact_id'], fixed)
+                self.assertEqual((self.delivery(a['id'])['artifact_id'], self.delivery(b['id'])['artifact_id']), (fixed, fixed))
+                self.assertNotIn('producer_artifact_id', self.listed_artifact(a))
+                self.assertEqual((self.listed_artifact(b)['artifact_id'], self.listed_artifact(b)['producer_artifact_id']),
+                                 (fixed, f'art_example{n}'))
+                # the first hand-over's record learns the producer ID too when handed again
+                again = self.show_json(target[first])['bundle']['laptop']
+                self.assertEqual((again['artifact']['artifact_id'], again['artifact']['producer_artifact_id']),
+                                 (fixed, f'art_example{n}'))
+
+    def test_each_entry_path_keeps_its_own_first_id_through_a_change_and_back(self):
+        """Another entry file is another page; a folder whose entry changes and changes back keeps each one's ID."""
+        self.laptop_config()
+        artifacts, lists = self.producer_cycle()
+        folder = artifacts / 'deck'
+        folder.mkdir()
+        (folder / 'report.html').write_text('<title>Report</title><p>one</p>', encoding='utf-8')
+        a = self.show_json(str(folder), '--name', 'deck')['bundle']          # entry report.html
+        report = a['laptop']['artifact']['artifact_id']
+        (folder / 'index.html').write_text('<title>Cover</title>', encoding='utf-8')
+        b = self.show_json(str(folder))['bundle']                            # entry index.html, the same record
+        self.assertEqual((b['id'], b['entry']), (a['id'], 'index.html'))
+        cover = b['laptop']['artifact']['artifact_id']
+        self.assertNotEqual(cover, report)                                   # another page: never the other's ID
+        (folder / 'index.html').unlink()
+        lists(**{'deck/report.html': 'art_report'})
+        c = self.show_json(str(folder))['bundle']                            # report.html again: the same version
+        self.assertEqual((c['entry'], c['laptop']['version_id'], c['laptop']['sent']), ('report.html', a['laptop']['version_id'], 0))
+        self.assertEqual(c['laptop']['artifact']['artifact_id'], report)
+        # the laptop's list of that version and this computer's record name the same ID
+        self.assertEqual(self.listed_artifact(c)['artifact_id'], report)
+        self.assertEqual(D.page_artifact(self.record_of(a['id']))['artifact_id'], report)
+        (folder / 'report.html').write_text('<title>Report</title><p>two</p>', encoding='utf-8')
+        d = self.show_json(str(folder))['bundle']                            # a new version of it
+        self.assertEqual((self.listed_artifact(d)['artifact_id'], self.listed_artifact(d)['producer_artifact_id']),
+                         (report, 'art_report'))
+        (folder / 'index.html').write_text('<title>Cover</title>', encoding='utf-8')
+        e = self.show_json(str(folder / 'index.html'), '--name', 'cover')['bundle']   # the cover as a file
+        self.assertEqual(e['laptop']['artifact']['artifact_id'], cover)
+        self.assertEqual(set(self.record_of(a['id'])['first_artifacts']),
+                         {str(folder / 'report.html'), str(folder / 'index.html')})
+
+    def test_a_version_whose_list_went_is_not_whole_even_with_its_cache(self):
+        """Whether a version's list is there is looked at every time; its cache only spares reading it."""
+        self.laptop_config()
+        rows = [('empty', True), ('gone', True), ('empty', False), ('gone', False)]
+        for n, (how, cache) in enumerate(rows):
+            with self.subTest(list=how, cache_kept=cache):
+                page, name = self.make_bundle(self.base / 'work' / f'row{n}'), f'row{n}'
+                one = self.show_json(str(page), '--name', name)['bundle']
+                rid, v1, store = one['id'], one['laptop']['version_id'], self.store(one['id'])
+                listed = store / 'manifests' / f'{v1}.json'
+                listed.write_text('') if how == 'empty' else listed.unlink()
+                if not cache:
+                    for path in (store / 'meta').glob(v1 + '*'):
+                        path.unlink()
+                (page / 'notes.txt').write_text(f'second {n}', encoding='utf-8')
+                two = self.show_json(str(page))['bundle']['laptop']
+                state = self.delivery(rid)
+                self.assertEqual((state['versions'][v1]['openable'], state['versions'][two['version_id']]['openable']),
+                                 (False, True))
+                self.assertEqual(state['verified']['version_id'], two['version_id'])
+        # The version that opens loses its list: what opens goes to the next whole one, then to none.
+        page = self.make_bundle(self.base / 'work' / 'opening')
+        one = self.show_json(str(page), '--name', 'opening')['bundle']
+        rid, v1, store = one['id'], one['laptop']['version_id'], self.store(one['id'])
+        (page / 'notes.txt').write_text('two', encoding='utf-8')
+        v2 = self.show_json(str(page))['bundle']['laptop']['version_id']
+        (store / 'manifests' / f'{v2}.json').unlink()
+        (page / 'notes.txt').write_text('three', encoding='utf-8')
+        self.show_json(str(page), extra={'FAKE_SSH_MODE': 'flip'})            # a send that fails there
+        state = self.delivery(rid)
+        self.assertEqual((state['verified']['version_id'], state['versions'][v2]['openable']), (v1, False))
+        self.assertEqual(os.readlink(self.laptop_home / 'agent_delivery' / 'opening'), f'{D.STORE}/{rid}/v/{v1}')
+        (store / 'manifests' / f'{v1}.json').write_text('')
+        (page / 'notes.txt').write_text('four', encoding='utf-8')
+        self.show_json(str(page), extra={'FAKE_SSH_MODE': 'flip'})
+        self.assertIsNone(self.delivery(rid)['verified'])
+        self.assertIsNone(self.show_json('--status', rid)['bundles'][0]['laptop_current'])
+
+    def test_a_list_that_cannot_be_read_changes_nothing_and_an_empty_one_is_written_again(self):
+        """A read error is not a missing list (what opens stays); a list left empty is written again by the same version."""
+        self.laptop_config()
+        one = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid, v0, store = one['id'], one['laptop']['version_id'], self.store(one['id'])
+        alias = self.laptop_home / 'agent_delivery' / 'analysis'
+        (self.page / 'notes.txt').write_text('V1', encoding='utf-8')
+        v1 = self.show_json(str(self.page))['bundle']['laptop']['version_id']
+        listed = store / 'manifests' / f'{v1}.json'
+        whole = listed.read_bytes()
+        broken = [('unreadable', lambda: listed.chmod(0), lambda: listed.chmod(0o644)),
+                  ('unreadable and empty', lambda: (listed.write_text(''), listed.chmod(0)),
+                   lambda: (listed.chmod(0o644), listed.write_bytes(whole)))]
+        if os.path.exists('/proc/self/mem'):            # there, but every read fails (`grep -c` still prints 0)
+            broken.append(('read error', lambda: (listed.unlink(), listed.symlink_to('/proc/self/mem')),
+                           lambda: (listed.unlink(), listed.write_bytes(whole))))
+        for n, (how, breaks, mends) in enumerate(broken):
+            for cache in (True, False):
+                with self.subTest(list=how, cache_kept=cache):
+                    if cache and not (store / 'meta' / v1).exists():         # made again by any whole look
+                        self.show_json(str(self.page), extra={'FAKE_SSH_MODE': 'flip'})
+                    if cache:
+                        self.assertTrue((store / 'meta' / v1).exists())
+                    else:
+                        for path in (store / 'meta').glob(v1 + '*'):
+                            path.unlink()
+                    breaks()
+                    try:
+                        (self.page / 'notes.txt').write_text(f'V2 {n} {cache}', encoding='utf-8')
+                        failed = self.show_json(str(self.page), extra={'FAKE_SSH_MODE': 'flip'})['bundle']['laptop']
+                    finally:
+                        mends()
+                    self.assertNotEqual(failed['state'], 'arrived')
+                    self.assertEqual(os.readlink(alias), f'{D.STORE}/{rid}/v/{v1}')       # V1 still opens
+                    self.assertEqual(self.delivery(rid)['verified']['version_id'], v1)
+        # A list left empty (the power went right after it was written) is written again when the version is sent
+        # again, and the version opens.
+        (self.page / 'notes.txt').write_text('V3', encoding='utf-8')
+        v3 = self.show_json(str(self.page), extra={
+            'FAKE_SSH_RECV_FROM': 'settle 1 3 || bad=1',
+            'FAKE_SSH_RECV_TO': ': > "$store/manifests/$ver.json"; settle 1 3 || bad=1'})['bundle']['laptop']['version_id']
+        self.assertEqual(self.delivery(rid)['verified']['version_id'], v1)    # V3 there without its list: not whole
+        again = self.show_json(str(self.page))['bundle']
+        self.assertEqual((again['laptop']['state'], again['laptop_current']['version_id']), ('arrived', v3))
+        self.assertEqual(self.state_matches_disk(rid)['verified']['version_id'], v3)
+        self.assertNotEqual(v0, v3)
 
     def test_a_page_with_nothing_whole_has_no_link_in_a_list_another_hand_over_writes(self):
         self.laptop_config()
