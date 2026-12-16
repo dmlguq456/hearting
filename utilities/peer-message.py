@@ -6139,8 +6139,8 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 from peer_obligations import ObligationStore
                 if ObligationStore().get("delay-" + row["ref"]):
                     continue
-                from peer_request import answered_opencode_original
-                if answered_opencode_original(current):
+                from peer_request import answered_opencode_original, cancelled_pending_original
+                if answered_opencode_original(current) or cancelled_pending_original(current):
                     continue
                 _save_pending(dict(current, sender_notice_at=now, sender_notice_receipt="context-unverified"))
         except BlockingIOError:

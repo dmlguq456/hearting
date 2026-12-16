@@ -305,6 +305,78 @@ class RecordAndFlowTest(Fixture):
         self.assertEqual(pr.recipient_load("", B[1]), "")
 
 
+class CancelDelayNoticeTest(Fixture):
+    """A cancelled request's still-pending original gets no new delay warning."""
+
+    def _warns(self, ref, age, hook):
+        row = peer_message._read_pending(ref)
+        sender = {"harness": A[0], "session_id": A[1]}
+        with mock.patch.object(time, "time", return_value=row["created"] + age):
+            if hook:
+                stream = io.StringIO()
+                with mock.patch.object(peer_message, "_pending_rows", return_value=[row]):
+                    peer_message.emit_peer_context(sender, stream=stream)
+                return ref[:8] in stream.getvalue()
+            return peer_steward._ensure_sender_delay_notice_if_due(row) is not None
+
+    def _pending_request(self, marker):
+        rc, out = self.request(A, "dee", f"cancel delay check {marker}", rev="one")
+        self.assertEqual(rc, 0, out)
+        rid = out.split()[0].split("=")[1]
+        return rid, pr.load(rid)["revisions"][0]["transfer_ref"]
+
+    def test_explicitly_cancelled_pending_original_warns_on_neither_path(self):
+        self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
+        for hook in (False, True):
+            with self.subTest(hook=hook):
+                rid, ref = self._pending_request(f"explicit {hook}")
+                rc, out = self.run_cmd(A, peer_steward.cmd_request, target=rid, cancel=True,
+                                       reason="synthetic cancel")
+                self.assertEqual(rc, 0, out)
+                row = peer_message._read_pending(ref)
+                self.assertEqual(row["state"], "pending")
+                self.assertTrue(pr.cancelled_pending_original(row))
+                self.assertFalse(self._warns(ref, 3599, hook))
+                self.assertFalse(self._warns(ref, 3600, hook))
+                after = peer_message._read_pending(ref)
+                self.assertEqual((after["state"], after.get("sender_notice_at")), ("pending", None))
+
+    def test_deadline_cancel_suppresses_only_once_its_close_notice_landed(self):
+        self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
+
+        def deadline_cancel(rid, notice):
+            with pr.request_lock(rid):
+                record = pr._load_for_update(rid)
+                pr._cancel_locked(record, "window ended", time.time(), deadline=True)
+                pr._store(record)
+            if notice:
+                pr.set_cancel_notice(rid, "notice-ref-fixture")
+
+        rid, ref = self._pending_request("deadline noticed")
+        deadline_cancel(rid, notice=True)
+        self.assertTrue(pr.cancelled_pending_original(peer_message._read_pending(ref)))
+        self.assertFalse(self._warns(ref, 3600, False))
+
+        rid, ref = self._pending_request("deadline unnoticed")
+        deadline_cancel(rid, notice=False)
+        self.assertFalse(pr.cancelled_pending_original(peer_message._read_pending(ref)))
+        self.assertTrue(self._warns(ref, 3600, False))  # the warning opportunity remains
+
+    def test_superseded_revision_original_keeps_its_warning(self):
+        self.patch(peer_obligations, "ensure_normal_runner", lambda *a, **k: None)
+        rid, ref1 = self._pending_request("superseded")
+        rc, out = self.request(A, rid, "new head", rev="two")
+        self.assertEqual(rc, 0, out)
+        ref2 = pr.load(rid)["revisions"][-1]["transfer_ref"]
+        self.assertFalse(pr.cancelled_pending_original(peer_message._read_pending(ref1)))
+        self.assertFalse(pr.cancelled_pending_original(peer_message._read_pending(ref2)))
+        rc, out = self.run_cmd(A, peer_steward.cmd_request, target=rid, cancel=True,
+                               reason="synthetic cancel")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(pr.cancelled_pending_original(peer_message._read_pending(ref1)))
+        self.assertTrue(pr.cancelled_pending_original(peer_message._read_pending(ref2)))
+
+
 class RevisionAndCancelTest(Fixture):
     def test_c_late_report_stays_on_its_revision(self):
         request_id, _ = self.new_request(title="t", rev="판1")

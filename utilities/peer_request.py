@@ -1229,6 +1229,43 @@ def answered_opencode_original(row):
         return False  # An unreadable request cannot suppress a warning.
 
 
+def cancelled_pending_original(row):
+    """Skip a new sender warning only for a still-pending formal original whose
+    own revision the request's cancellation closed.
+
+    The caller re-read the row under its pending lock and reads the request
+    without settling it. A superseded revision, a delivered row, or a deadline
+    cancellation whose close notice never landed keeps the warning
+    opportunity; unreadable evidence never suppresses.
+    """
+    if not row or row.get("state") != "pending":
+        return False
+    seal = row.get("request")
+    if not valid_seal(seal) or seal["role"] not in ("request", "followup"):
+        return False
+    number = seal["revision"]
+    if ref_for(seal["id"], number, seal["role"]) not in row.get("refs", ()):
+        return False
+    try:
+        record = load(seal["id"])
+        if not record or record["state"] != "cancelled":
+            return False
+        revision = revision_of(record, number)
+        if not revision or revision.get("state") != "cancelled":
+            return False
+        if seal["role"] == "request":
+            if revision.get("transfer_ref") != row["ref"]:
+                return False
+        elif row["ref"] not in (revision.get("followups") or ()):
+            return False
+        cancel = record.get("cancel") or {}
+        if cancel.get("deadline"):
+            return bool(cancel.get("notice_ref"))
+        return True
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False  # An unreadable request cannot suppress a warning.
+
+
 def current_transfer(row):
     """Read-only proof for opening a new request or follow-up delivery.
 
