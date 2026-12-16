@@ -917,7 +917,7 @@ function popupShown(){return (block.focused||!!table||!!settings)&&activated&&!r
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
   const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
-    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list(m.requests),MEM:list(m.memory_items)};
+    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list(m.requests)||list(m.discussions),MEM:list(m.memory_items)};
   const current=table?table.kind:'QUESTIONS';
   return SECTIONS.filter(name=>has[name]||name===current);
 }
@@ -1611,7 +1611,13 @@ function openPopup(name,open='',page=false){
     fleetGeneration:statusPopup.fleetGeneration,fleetWidth:statusPopup.fleetWidth});
   if(name==='ROUTE'&&!table.loaded)Object.assign(table,routeFirst(table)||{});
   if(block.focused)block.leave();
-  if(name==='MESSAGES')blockAction('r');
+  if(name==='MESSAGES'){
+    blockAction('r');
+    // 12-16: the popup reads the discussions first; it opens on the requests after them where there are any (a request to answer is
+    // never read after their long texts), and a press on a discussion's box opens it on that discussion (`popup:MESSAGES:discussion:<id>`).
+    const at=(panelView.messagesBody({model:panelModel,columns:Math.max(1,table.width-4),cellWidth}).starts||{})[open||'requests'];
+    if(Number.isInteger(at)&&at>0)table.scroll=at;
+  }
   else if(name==='SHELL'||name==='SCHEDULED'){}
   else if(name==='MEM'){
     // The popup opens on the record pressed (`popup:MEM:<n>`): its head is the first row on screen.

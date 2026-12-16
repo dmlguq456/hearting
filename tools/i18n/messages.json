@@ -283,8 +283,8 @@
    "ko": "만든 쪽과 같은 모델로 한 검토: {items}"
   },
   "completion.review_same_model_none": {
-   "en": "{node} ({model}, no other usable model)",
-   "ko": "{node} ({model} · 쓸 수 있는 다른 모델 없음)"
+   "en": "{node} ({model}, no other usable model among the candidates checked)",
+   "ko": "{node} ({model} · 확인한 후보 중 쓸 수 있는 다른 모델 없음)"
   },
   "completion.review_same_model_selected": {
    "en": "{node} ({model}, the selected tier or model kept)",
@@ -4037,6 +4037,10 @@
   "peer.discussion.placeholder_remaining": {
    "en": "remaining dissent",
    "ko": "남은 이견"
+  },
+  "peer.discussion.placeholder_synthesis": {
+   "en": "synthesis, first line conclusion: …",
+   "ko": "종합, 첫 줄은 결론: …"
   },
   "peer.steward_panel.count": {
    "en": "{count} session(s)",

@@ -7,6 +7,19 @@
 3. the receiving model's guidance names only the answers its turn takes: the opening of a three-session discussion a partial answer or a
    refusal (never a final one), a two-session one any, the follow-up a final answer (with what remains and the evidence) or a refusal;
 4. Fleet's LINKS reads `DISCUSSION` for a discussion's records, `REQUEST` for an ordinary request.
+5. (12-16, the review of #2533) the opener ends a three-session discussion with a new revision of the first ID (`--rev`): its box reads ended
+   with the saved summary's conclusion in the opener's window and in the window of the session left on the opening, whose record (still open)
+   is a request row again; that session's answer after it ended is late, and reads so; past the deadline the conclusion still stands;
+6. a synthesis written with `--synthesis --body-file` in another form than `결론: <value>` reads its conclusion, never `✕`, and the popup
+   carries it whole with its step in the timeline;
+7. a window that took over a session in a discussion draws its own number bold, and `다음:` names it when the turn is that session's;
+8. (the reviews of #2537) only what the synthesis begins with is read, in the box and in the timeline's synthesis step: label lines (a
+   label alone takes the text line under it, a dash says none), else `synthesis: <its first sentence>`, else (a heading, a quote, a fence)
+   nothing; blank lines and `종합` alone are passed by;
+9. the timeline of an ended discussion: a cancel or a refusal of a record's later (ordinary) revision is not its step, a record its opener
+   revised keeps the answers its opening took, with no synthesis written and no conclusion there is no synthesis step, and the synthesis a
+   new revision wrote stands at that revision, before a later cancel of the other record;
+10. `show` guides the opener's synthesis with its first line `결론: …` (in the person's language), a guide only.
 """
 
 import os
@@ -37,14 +50,14 @@ def load_fixture(name):
 
 
 requests = load_fixture("peer_request")
-A, B, D = requests.A, requests.B, requests.D
+A, B, B2, D = requests.A, requests.B, requests.B2, requests.D
 pr, pm, steward = requests.pr, requests.peer_message, requests.peer_steward
 import peer_request_cmd as pc  # noqa: E402
 import session_shell  # noqa: E402
 from fleet import session_panel  # noqa: E402
 from fleet.explorer import live  # noqa: E402
 
-TAGS = {A[1]: "[aa]", B[1]: "[bb]", D[1]: "[dd]"}
+TAGS = {A[1]: "[aa]", B[1]: "[bb]", B2[1]: "[b2]", D[1]: "[dd]"}
 
 
 def tag_of(harness, sid):
@@ -144,6 +157,216 @@ class DiscussionShown(requests.Fixture):
         box, = session_panel.discussion_rows(views, now, tag_of, own=D)
         self.assertEqual([r["text"] for r in box["lines"]], ["Use one retry", "Crash", "final reports"])
         self.assertEqual(watched.count(str(path)), 1)
+
+    def word(self, key, **fields):
+        return session_panel.ui_text("fleet.session_panel." + key, **fields)
+
+    def boxes(self, who, now):
+        views, _ = session_shell._request_views(who[0], who[1], now)
+        return session_panel.discussion_rows(views, now, tag_of, own=who), session_panel.request_rows(views, now, tag_of)
+
+    def test_5_a_new_revision_ends_the_three_session_discussion(self):
+        root, second = self.open_pair()
+        self.partial(root, B)
+        self.assertTrue(self.ack(pr.load(second)["revisions"][0]["transfer_ref"], D))
+        rc, out = self.cli(A, "request", root, "A new direction for bee", "--rev", "v2")
+        self.assertEqual(rc, 0, out)
+        summary = pr.load(root)["discussion_pair"]["summary"]
+        self.assertTrue(summary.startswith("결론: Keep one retry\n"), summary)
+        self.assertEqual(pr.load(second)["state"], "open")
+        now = time.time()
+        for who in (A, D):
+            (box,), rows = self.boxes(who, now)
+            self.assertEqual((box["id"], box["done"], box["mark"], box["next"]), (root, True, "✓", None), who)
+            self.assertEqual(box["lines"][0], {"label": self.word("discussion_result"), "text": "Keep one retry"}, who)
+            # (The record left on the opening is open: its row is the request row the requests tab draws again, `소통 1` for [dd].)
+            row = next(r for r in rows if r["id"] == second)
+            self.assertEqual((row["discussion"], row["state"]), (root, "open"), who)
+        self.assertEqual(self.boxes(B, now)[0], [])
+        # [dd] answers as it is still asked to: the answer is late, and the opener reads it so.
+        rc, out = self.report(D, second, rev=1, partial=True, result="dd late answer")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([r["late"] for r in pr.load(second)["reports"]], [True])
+        (box,), rows = self.boxes(A, time.time())
+        late = self.word("request_late")
+        self.assertEqual(box["popup"]["timeline"][-1]["text"],
+                         " · ".join([late, self.word("request_state_partial"), "dd late answer"]))
+        self.assertEqual(box["popup"]["timeline"][-2]["text"], self.word("discussion_synthesis") + " · Keep one retry")
+        row = next(r for r in rows if r["id"] == second)
+        self.assertTrue(any("1(%s)" % late in value for _label, value, _tone in row["details"]), row["details"])
+        # Past the deadline: [dd]'s record cancelled at it; the saved conclusion stands.
+        deadline = pr.load(second)["discussion_deadline"]
+        with mock.patch.object(pr.time, "time", return_value=deadline + 5):    # (settled as the deadline passes)
+            pr.settle(second, now=deadline + 5)
+        self.assertEqual(pr.load(second)["state"], "cancelled")
+        for who in (A, D):
+            (box,), _rows = self.boxes(who, deadline + 60)
+            self.assertEqual((box["mark"], box["lines"][0]["text"]), ("✓", "Keep one retry"), who)
+
+    def test_6_a_written_synthesis_in_any_form(self):
+        for body, result in (("결론:\n재시도는 한 번만 한다.\n남은 이견: 없음", "재시도는 한 번만 한다."),
+                             ("## 종합\n\n**결론:** 재시도는 한 번만 한다.", "재시도는 한 번만 한다."),
+                             ("Conclusion: retry once\nDissent: crash path\nBasis: log.md", "retry once")):
+            with self.subTest(body=body):
+                root, second = self.open_pair()
+                for rq, who in ((root, B), (second, D)):
+                    self.partial(rq, who)
+                for rq, who in ((root, B), (second, D)):
+                    rc, out = self.report(who, rq, rev=1, reject="done")
+                    self.assertEqual(rc, 0, out)
+                    self.ack(pc._field(out, "ref"), A)
+                path = Path(os.environ["TMPDIR"]) / "synthesis.txt"
+                path.write_text(body)
+                rc, out = self.cli(A, "request", root, "--body-file", str(path), "--synthesis")
+                self.assertEqual(rc, 0, out)
+                boxes, _rows = self.boxes(A, time.time())
+                box = next(b for b in boxes if b["id"] == root)
+                self.assertEqual((box["mark"], box["lines"][0]["text"]), ("✓", result))
+                self.assertEqual(box["popup"]["synthesis"], body.splitlines())
+                self.assertEqual(box["popup"]["timeline"][-1]["text"], self.word("discussion_synthesis") + " · " + result)
+
+    def test_7_a_window_that_took_over_a_session_in_it(self):
+        root, second = self.open_pair()
+        self.assertTrue(self.ack(pr.load(root)["revisions"][0]["transfer_ref"], B))
+        self.successors[B] = (B2[1], B2[0])
+        (box,), _rows = self.boxes(B2, time.time())
+        self.assertEqual(box["id"], root)
+        self.assertEqual([(m["tag"], m.get("me", False)) for m in box["members"]], [("b2", True), ("dd", False)])
+        self.assertEqual([(e["tag"], e.get("me", False)) for e in box["next"]["who"]], [("b2", True), ("dd", False)])
+        # (The opener's window still names the session it opened it with, as its request row does.)
+        (box,), _rows = self.boxes(A, time.time())
+        self.assertEqual([m["tag"] for m in box["members"]], ["bb", "dd"])
+
+    def closed_pair(self):
+        root, second = self.open_pair()
+        for rq, who in ((root, B), (second, D)):
+            self.partial(rq, who)
+        for rq, who in ((root, B), (second, D)):
+            rc, out = self.report(who, rq, rev=1, reject="stop")
+            self.assertEqual(rc, 0, out)
+            self.ack(pc._field(out, "ref"), A)
+        return root, second
+
+    def synthesize(self, root, body):
+        path = Path(os.environ["TMPDIR"]) / "synthesis.txt"
+        path.write_text(body)
+        rc, out = self.cli(A, "request", root, "--body-file", str(path), "--synthesis")
+        self.assertEqual(rc, 0, out)
+
+    def test_8_only_what_a_synthesis_begins_with_is_read(self):
+        result, synthesis, evidence, remaining = (self.word("discussion_result"), self.word("discussion_synthesis") + ":",
+                                                  self.word("discussion_evidence"), self.word("discussion_remaining"))
+        once = "재시도는 한 번만 한다."
+        # (the synthesis written, the box's lines, then the mark and the timeline's last step when they are not `✓` and
+        # `synthesis · <the first line's value>`)
+        for body, lines, *other in (
+                # (the third review: a participant's section, a title or a section begins it, and nothing stands)
+                ("## dd의 입장\n결론: 세 번 재시도한다.\n\n## 종합\n결론: 합의하지 못했다.", []),
+                ("## 각 입장\n- 결론: 세 번\n- 근거: bb\n\n## 결론\n" + once, []),
+                ("## dd의 입장\n세 번 재시도해야 한다.", []),
+                ("# 재시도 정책 토론\n결론: 한 번만 한다.", []),
+                ("## 배경\n재시도 정책이 두 갈래였다.\n\n## 결론\n" + once, []),
+                # (`종합` alone is passed by)
+                ("## 종합\n결론: 한 번만 한다.", [(result, "한 번만 한다.")]),
+                ("**종합**\n\n결론: " + once, [(result, once)]),
+                ("종합:\n결론: 재시도는 한 번", [(result, "재시도는 한 번")]),
+                ("## 결론\n한 번만 한다.", [(result, "한 번만 한다.")]),
+                ("합의에 이르지 못했다.\n```\n결론: PASS\n```", [(synthesis, "합의에 이르지 못했다.")]),
+                ("종합: 한 번만 재시도한다.", [(synthesis, "한 번만 재시도한다.")]),
+                ("> 결론: 세 번 재시도한다. (dd의 주장, 채택 안 함)\n\n## 결론\n" + once, []),
+                ("```\n" + once + "\n```", []),
+                # (a dash says none and takes nothing; the automatic form)
+                ("결론: -\n\ndd는 세 번을 주장했지만 채택하지 않았다.", [], "✕"),
+                ("결론: 한 번\n남은 이견: -\n\n두 세션 모두 로그를 확인했다.", [(result, "한 번")]),
+                ("결론: -\n남은 이견: [bb] 최종 답\n근거: -", [(remaining, "[bb] 최종 답")], "✕", None),
+                ("결론: 한 번\n남은 이견: 없음\n근거: rq-1 판 1 답 1", [(result, "한 번"), (remaining, "없음"), (evidence, "rq-1 판 1 답 1")]),
+                # (the first review's six forms and the second's four)
+                ("## 근거\n- 로그에 충돌 2건\n## 결론\n" + once, [(result, once), (evidence, "로그에 충돌 2건")]),
+                ("**결론**\n" + once, [(result, once)]),
+                ("결론\n" + once, [(result, once)]),
+                ("***\n" + once, [(synthesis, once)]),
+                ("---\n" + once, [(synthesis, once)]),
+                ("## 배경\n```\n결론: PASS\n```\n## 결론\n합의하지 못했다.", []),
+                ("합의 못 함. 템플릿:\n```\n## 결론\n<여기에 적기>\n```", [(synthesis, "합의 못 함. 템플릿:")]),
+                # (the guide's form, and another language's label)
+                ("결론: " + once + "\n\n## 배경\n재시도 정책이 두 갈래였다.", [(result, once)]),
+                ("## Conclusion\nretry once", [(result, "retry once")])):
+            with self.subTest(body=body):
+                root, _second = self.closed_pair()
+                self.synthesize(root, body)
+                boxes, _rows = self.boxes(A, time.time())
+                box = next(b for b in boxes if b["id"] == root)
+                mark = other[0] if other else "✓"
+                said = other[1] if len(other) > 1 else self.word("discussion_synthesis") + (" · " + lines[0][1] if lines else "")
+                self.assertEqual(box["mark"], mark)
+                self.assertEqual([(l["label"], l["text"]) for l in box["lines"]], lines)
+                steps = [s["text"] for s in box["popup"]["timeline"] if s["text"].startswith(self.word("discussion_synthesis"))]
+                self.assertEqual(steps, [said] if said else [])
+
+    def test_9_a_cancel_after_a_new_revision_is_not_the_discussions(self):
+        cancelled = self.word("request_state_cancelled")
+        # The opener revised the root and later cancelled that ordinary request: no cancel step in the discussion.
+        root, second = self.open_pair()
+        self.partial(root, B)
+        self.partial(second, D)
+        self.assertEqual(self.cli(A, "request", root, "A new direction", "--rev", "v2")[0], 0)
+        rc, out = self.cli(A, "request", root, "--cancel", "--reason", "no longer needed")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(pr.load(root)["state"], "cancelled")
+        box = next(b for b in self.boxes(A, time.time())[0] if b["id"] == root)
+        self.assertFalse([s for s in box["popup"]["timeline"] if s["text"].startswith(cancelled)], box["popup"]["timeline"])
+        self.assertEqual([[t["mark"] for t in m["turns"]] for m in box["members"]], [["✓", "·", "·"], ["✓", "·", "·"]])
+
+    def test_9_a_revised_second_record_keeps_its_answers(self):
+        # The opener revised the second record: [dd]'s answer to the opening stays in the discussion's timeline.
+        root, second = self.open_pair()
+        self.partial(root, B)
+        self.partial(second, D)
+        self.assertEqual(self.cli(A, "request", second, "A new direction for dee", "--rev", "v2")[0], 0)
+        for who in (A, B):
+            box = next(b for b in self.boxes(who, time.time())[0] if b["id"] == root)
+            self.assertEqual([s["who"]["tag"] for s in box["popup"]["timeline"]
+                              if s["text"].startswith(self.word("request_state_partial"))], ["bb", "dd"], who)
+
+    def test_9_the_synthesis_step_stands_when_a_new_revision_wrote_it(self):
+        # The opener revised the second record (the summary is written then), then cancelled the root: the synthesis, then the cancel.
+        cancelled, synthesis = self.word("request_state_cancelled"), self.word("discussion_synthesis")
+        root, second = self.open_pair()
+        self.partial(root, B)
+        self.partial(second, D)
+        self.assertEqual(self.cli(A, "request", second, "A new direction for dee", "--rev", "v2")[0], 0)
+        time.sleep(0.05)
+        rc, out = self.cli(A, "request", root, "--cancel", "--reason", "drop")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(pr.load(root)["state"], "cancelled")
+        box = next(b for b in self.boxes(A, time.time())[0] if b["id"] == root)
+        words = [s["text"].split(" · ")[0] for s in box["popup"]["timeline"]]
+        self.assertIn(synthesis, words)
+        self.assertIn(cancelled, words)
+        self.assertLess(words.index(synthesis), words.index(cancelled), box["popup"]["timeline"])
+
+    def test_9_no_synthesis_step_without_one(self):
+        synthesis = self.word("discussion_synthesis")
+        # Nobody wrote a synthesis and none of it concluded (cancelled, or past the deadline with no answer): no synthesis step.
+        root, second = self.open_pair()
+        self.assertEqual(self.cli(A, "request", root, "--cancel", "--reason", "drop")[0], 0)
+        box = next(b for b in self.boxes(A, time.time())[0] if b["id"] == root)
+        self.assertEqual((box["done"], box["mark"]), (True, "✕"))
+        self.assertFalse([s for s in box["popup"]["timeline"] if s["text"].startswith(synthesis)], box["popup"]["timeline"])
+        root, second = self.open_pair()
+        deadline = pr.load(root)["discussion_deadline"]
+        with mock.patch.object(pr.time, "time", return_value=deadline + 2):
+            pr.maintain(now=deadline + 2)
+        box = next(b for b in self.boxes(A, deadline + 60)[0] if b["id"] == root)
+        self.assertFalse([s for s in box["popup"]["timeline"] if s["text"].startswith(synthesis)], box["popup"]["timeline"])
+
+    def test_10_show_guides_the_synthesis_first_line(self):
+        root, _second = self.closed_pair()
+        for lang, placeholder in (("en", "synthesis, first line conclusion: …"), ("ko", "종합, 첫 줄은 결론: …")):
+            with self.subTest(lang=lang), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": lang}):
+                rc, shown = self.show(A, root)
+                self.assertEqual(rc, 0, shown)
+                self.assertIn('next=%s %s "<%s>" --synthesis' % (pr.REQUEST_COMMAND, root, placeholder), shown.splitlines())
 
     def test_2_the_notice_line_says_discussion_and_deadline(self):
         root, _second = self.open_pair()
