@@ -3684,8 +3684,7 @@ class SameModelReviewNoteTest(unittest.TestCase):
 
     def _record(self, status, /, **meta):
         meta.setdefault("worker_type", "review")
-        fields = ["2026-12-16T00:00:00Z", status, "/wt", "/wt", "fixture", "attempt_id=att-x"]
-        return SimpleNamespace(fields=fields,
+        return SimpleNamespace(status=status,
                                completion_metadata=lambda row=dict(meta): row)
 
     def _notes(self, records):
@@ -3737,6 +3736,27 @@ class SameModelReviewNoteTest(unittest.TestCase):
         for name, rows in cases.items():
             with self.subTest(case=name):
                 self.assertEqual(self._notes(rows), [])
+
+    def test_damaged_conflicts_on_other_rows_do_not_hide_a_legit_review(self):
+        passed = {"note": "completed-marker", "failure_class": "pass"}
+        rows = [
+            # An unrelated node's latest row carries malformed conflict evidence.
+            self._record("done", route_node="other-review", launch_started="1", model="sonnet",
+                         model_diversity="rotated", terminal_conflicts_b64="!",
+                         note="completed-marker", failure_class="pass"),
+            # An already-replaced attempt of the legit node is damaged too; the
+            # latest started run judged, so the node is still named.
+            self._record("done", route_node="rev", launch_started="1", model="opus",
+                         model_diversity="same-model", terminal_conflicts_b64="!",
+                         note="dead-worker-fail", failure_class="fail"),
+            self._record("done", route_node="rev", launch_started="1", model="opus",
+                         model_diversity="same-model", **passed),
+            # A same-model candidate whose own conflicts field is damaged is
+            # excluded alone; its legit neighbour stays named.
+            self._record("done", route_node="rev-bad", launch_started="1", model="opus",
+                         model_diversity="same-model", terminal_conflicts_b64="!", **passed),
+        ]
+        self.assertEqual(self._notes(rows), [("rev", "opus", "same-model")])
 
     def test_a_blocking_verdict_and_an_unstarted_retry_stay_named(self):
         rows = [

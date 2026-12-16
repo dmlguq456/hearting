@@ -635,19 +635,20 @@ def _same_model_reviews(request, route) -> list:
         latest = {}
         for record in records:
             meta = record.completion_metadata()
-            if not (meta.get("route_node") and meta.get("launch_started") == "1"):
+            if meta.get("route_node") and meta.get("launch_started") == "1":
+                latest[meta["route_node"]] = (record, meta)
+        notes = []
+        for node, (record, meta) in latest.items():
+            if meta.get("model_diversity") not in ("same-model", "same-model-selected", "same-model-unchecked"):
                 continue
-            fields = getattr(record, "fields", None) or []
-            status = fields[1] if len(fields) > 1 else ""
-            if ROUND.classify_round_row(
-                    status, meta, worker_type=meta.get("worker_type") or "review") == "verdict":
-                latest[meta["route_node"]] = meta
-            else:
-                # The latest started run produced no verdict: an earlier
-                # verdict does not make this naming true again.
-                latest.pop(meta["route_node"], None)
-        return [(node, str(meta.get("model") or "-"), meta["model_diversity"]) for node, meta in latest.items()
-                if meta.get("model_diversity") in ("same-model", "same-model-selected", "same-model-unchecked")]
+            try:
+                judged = ROUND.classify_round_row(
+                    record.status, meta, worker_type=meta.get("worker_type") or "review") == "verdict"
+            except Exception:  # noqa: BLE001 -- this candidate alone stays unnamed
+                judged = False
+            if judged:
+                notes.append((node, str(meta.get("model") or "-"), meta["model_diversity"]))
+        return notes
     except Exception:  # noqa: BLE001 -- an unreadable record leaves the summary without the line
         return []
 
