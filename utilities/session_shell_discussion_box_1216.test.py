@@ -19,14 +19,9 @@
     and in the window of the session still on the opening (`끝`, the saved summary's conclusion, no `다음:`), its `⇄N` not counting it; that
     session's record, still open, stands in REQUESTS (the tab's count to answer and the rows agree), and an answer that came after it ended
     reads `늦은 답` in the popup's timeline and the request's details; past the deadline the conclusion still stands;
-11. a synthesis the opener wrote is never `✕` (that mark is an automatic summary's without a conclusion), and only its head is read (the
-    supervisor's rule after the second review of #2537): from its top, past its title, the label lines that follow one another (`결론: 값`, or
-    a label alone, `## 결론`, `**결론**`, `결론`, `- 결론`, `결론: **`, with the text line under it, one list mark off); the head ends at its
-    first other line, and nothing below it is read (a quote's or a code fence's `결론:`, a `## 결론` section further down). No conclusion in
-    the head, `종합: <the writer's first text line>` (not a heading, a quote or a line in a fence; a leading `종합:` off); none, no line. A
-    label alone is exactly a label word of any language the catalog has (`## 결론 (요약)` is none); a value keeps its own marks but a pair
-    around it all. The popup carries it whole under `종합` (its blank lines between paragraphs and its indents kept) and its timeline has the
-    synthesis step with what the box reads;
+11. a synthesis the opener wrote is never `✕` (an automatic summary's mark without a conclusion); only its head, the label lines at
+    its top, is read (`session_panel._summary_parts`), else `종합: <the writer's first text line>`; the popup carries it whole under `종합`
+    and its timeline has the synthesis step with what the box reads;
 12. in a low window the open box whose next turn is this window's stays when the others fold;
 13. the MESSAGES popup opens past the discussions on the requests (with no request row, at the top), and a press on a discussion's box opens
     it on that one;
