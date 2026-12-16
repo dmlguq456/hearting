@@ -20,7 +20,9 @@ a single page hands over, also when a folder was handed; the files left out
 are counted in the output), as one version (`content_manifest`'s bundle hash
 of that set), under `artifact_ref`'s artifact ID; a label `v1`, `v2`, ... in
 the order this host first saw the artifact's versions and the time it first
-saw the version; the project (the artifact root's repository ID and the
+saw the version, in milliseconds and strictly rising with the label (Cairn
+takes the latest as the current version; an older waiting version sent later
+never takes its place); the project (the artifact root's repository ID and the
 project name); a provisional work, since Hearting names no work of its own
 (the campaign under the project, or the project's one "unsorted" work, both
 marked provisional in their title); what the person is asked (`--ask
@@ -65,6 +67,7 @@ the laptop can open it.
 """
 from __future__ import annotations
 
+import calendar
 import contextlib
 import fcntl
 import hashlib
@@ -237,8 +240,24 @@ def registration_id(artifact_id: str, version_id: str, attention: str) -> str:
     return 'hreg_' + _h(f'{artifact_id}\n{version_id}\n{attention}')
 
 
-def _utc(ts: float) -> str:
-    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(ts))
+def _now_ms() -> int:
+    """The clock, in milliseconds (the one place a time is read)."""
+    return time.time_ns() // 1_000_000
+
+
+def _utc(ms: int | None = None) -> str:
+    """ISO 8601 in UTC with milliseconds, e.g. `2026-12-16T10:20:30.123Z`."""
+    ms = _now_ms() if ms is None else ms
+    return time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(ms // 1000)) + f'.{ms % 1000:03d}Z'
+
+
+def _ms(stamp: str) -> int | None:
+    """Milliseconds of a time this module wrote (with or without milliseconds); None when it is not one."""
+    match = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{3}))?Z', stamp or '')
+    if not match:
+        return None
+    seconds = calendar.timegm(time.strptime(match.group(1), '%Y-%m-%dT%H:%M:%S'))
+    return seconds * 1000 + int(match.group(2) or 0)
 
 
 def _clip(value, limit: int) -> str | None:
@@ -438,14 +457,21 @@ class Store:
                 'bundle_sha256': _listing_hash(manifest['files']),
                 'sent': {'title': request['artifact']['title'], 'kind': request['artifact']['kind'],
                          'reason': request['attention']['reason']},
-                'state': 'pending', 'reason': 'waiting', 'first_at': _utc(time.time()), 'tries': 0, 'rebuilt': True}
+                'state': 'pending', 'reason': 'waiting', 'first_at': _utc(), 'tries': 0, 'rebuilt': True}
         except (KeyError, TypeError, ValueError, RecursionError):
             return None
         self.write(record)
         return record
 
     def label_for(self, artifact_id: str, version_id: str) -> tuple[str, str]:
-        """(label, first-seen time) of a version, from the artifact's records; a new version is numbered after them."""
+        """(label, first-seen time) of a version, from the artifact's records; a new version is numbered after them.
+
+        Within an artifact the first-seen time rises strictly with the label
+        (Cairn takes the latest `created_at` as the current version): a new
+        version seen in the same millisecond as the last one, or with the clock
+        set back, gets the last one's time plus one millisecond. Both are fixed
+        once made and never made again.
+        """
         known, unknown = {}, False
         folder = self.records / artifact_key(artifact_id)
         try:
@@ -465,7 +491,10 @@ class Store:
         if unknown:         # a version's label could be among the unreadable ones: never counted again
             raise Deferred('record')
         numbers = [int(label[1:]) for label, _ in known.values() if re.fullmatch(r'v\d+', label)]
-        return f'v{max(numbers, default=0) + 1}', _utc(time.time())
+        times = [_ms(created_at) for _, created_at in known.values()]
+        if None in times:       # a first-seen time this module did not write: the order cannot be kept
+            raise Deferred('record')
+        return f'v{max(numbers, default=0) + 1}', _utc(max([_now_ms()] + [ms + 1 for ms in times]))
 
     # -- the waiting copy -------------------------------------------------
 
@@ -788,7 +817,7 @@ class Turn:
                           'artifact_id': artifact_id, 'version_id': version_id, 'attention_id': attention,
                           'attention': kind, 'label': label, 'created_at': created_at, 'title': title,
                           'request': request, 'bundle_sha256': content['bundle_sha256'], 'sent': sent,
-                          'state': 'fixing', 'first_at': _utc(time.time()), 'tries': 0}
+                          'state': 'fixing', 'first_at': _utc(), 'tries': 0}
                 store.write(record)
         kept = not_taken(record.get('sent') or {}, given)
         if kept:
@@ -841,7 +870,7 @@ class Turn:
                 record.update(state='pending', reason='waiting')
                 store.write(record)
             result = call(self.setting, store.copy(rid) / REQUEST, rid, timeout)
-            now = _utc(time.time())
+            now = _utc()
             for key in ('reason', 'detail', 'code', 'status', 'sequence'):
                 record.pop(key, None)
             record.update(result, tries=int(record.get('tries') or 0) + 1, last_try_at=now)

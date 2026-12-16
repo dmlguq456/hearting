@@ -46,7 +46,8 @@ SOURCES = HERE.parent / '.agent_runtime'       # outside the test-source roots, 
 ROOT = os.geteuid() == 0                       # permissions do not stop root: those cases are skipped
 # The real `hearting show`, with this test's limits (one call, every waiting one
 # together, the pause before trying `busy` again) and, with `full`, a disk that
-# is full whenever a record, pointer or copy file is written.
+# is full whenever a record, pointer or copy file is written, or with
+# `clock:<ms>` a clock that stands at that millisecond.
 LAUNCH = r'''
 import errno, sys
 sys.path.insert(0, sys.argv[1])
@@ -58,6 +59,8 @@ if sys.argv[4] == 'full':
     def full(*args, **kwargs):
         raise OSError(errno.ENOSPC, 'No space left on device')
     cairn_register._write_private = full
+if sys.argv[4].startswith('clock:'):
+    cairn_register._now_ms = lambda: int(sys.argv[4][6:])
 import page_delivery
 sys.exit(page_delivery.main(sys.argv[5:]))
 '''
@@ -434,6 +437,14 @@ class SettingAndAnswerTests(unittest.TestCase):
                          'entry missing')
         self.assertEqual(C.judge(0, line(ok=True, status='duplicate', registration_id=rid, sequence=7), rid)['sequence'], 7)
 
+    def test_times_carry_milliseconds_and_read_back(self):
+        self.assertEqual(C._utc(1797400000123), '2026-12-16T05:46:40.123Z')
+        self.assertEqual(C._utc(1797400000003), '2026-12-16T05:46:40.003Z')
+        for ms in (0, 1797400000123, 1797400000999):
+            self.assertEqual(C._ms(C._utc(ms)), ms)
+        self.assertEqual(C._ms('2026-12-16T05:46:40Z'), 1797400000000)      # one written before milliseconds
+        self.assertIsNone(C._ms('2026-12-16 10:13:20'))
+
     def test_the_command_gets_only_what_it_needs(self):
         caller = {'PATH': '/bin', 'HOME': '/h', 'LANG': 'ko_KR.UTF-8', 'LC_ALL': 'C', 'LC_TIME': 'C', 'TZ': 'UTC',
                   'TMPDIR': '/t', 'CAIRN_WORK_HOME_ALLOW_SYNTHETIC': '1', 'CAIRN_DB_MODE': 'remote',
@@ -524,7 +535,8 @@ class FlowTests(CairnRegisterTests):
         self.assertEqual((record['state'], record['version_id'], record['label'], record['tries']),
                          ('accepted', manifest['version_id'], 'v1', 1))
         self.assertIsInstance(record['sequence'], int)
-        self.assertRegex(record['accepted_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
+        self.assertRegex(record['accepted_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$')
+        self.assertRegex(record['created_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$')
         self.assertNotIn('cairn', self.bundle())        # bundles.json holds no Cairn state
         self.assertNotIn('laptop', self.bundle())
         if not self.real:
@@ -856,6 +868,54 @@ class StateTests(CairnRegisterTests):
         self.make_page(self.page_dir, '실용신안 명세서 v3', 'third')
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v3 · v3', self.show_page().stdout)
         self.assertEqual(json.loads(self.calls()[-1]['request'])['revision']['label'], 'v3')
+
+    def versions(self) -> list[tuple[str, str]]:
+        """(label, created_at) of each version of the page's artifact, in label order."""
+        artifact = self.pointer()['artifact_id']
+        rows = {(json.loads(p.read_text())['label'], json.loads(p.read_text())['created_at'])
+                for p in (self.show_state() / 'cairn' / 'records' / C.artifact_key(artifact)).glob('*/*.json')}
+        return sorted(rows, key=lambda row: int(row[0][1:]))
+
+    def test_two_versions_in_the_same_millisecond_get_rising_times(self):
+        self.set_cairn()
+        clock = 'clock:1797400000123'
+        self.show_page(disk=clock)
+        self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
+        self.show_page(disk=clock)
+        self.assertEqual(self.versions(), [('v1', '2026-12-16T05:46:40.123Z'), ('v2', '2026-12-16T05:46:40.124Z')])
+        sent = [json.loads(c['request'])['revision'] for c in self.calls()]
+        self.assertEqual([(r['label'], r['created_at']) for r in sent], self.versions())
+
+    def test_a_clock_set_back_never_puts_a_new_version_before_the_last(self):
+        self.set_cairn()
+        self.show_page(disk='clock:1797400000500')
+        self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
+        self.show_page(disk='clock:1797399940000')          # a minute earlier
+        self.make_page(self.page_dir, '실용신안 명세서 v3', 'third')
+        self.show_page(disk='clock:1797400100000')          # and later again
+        self.assertEqual(self.versions(), [('v1', '2026-12-16T05:46:40.500Z'), ('v2', '2026-12-16T05:46:40.501Z'),
+                                           ('v3', '2026-12-16T05:48:20.000Z')])
+        times = [C._ms(created_at) for _, created_at in self.versions()]
+        self.assertEqual(times, sorted(set(times)))
+
+    def test_a_waiting_v1_sent_after_v2_keeps_its_first_label_and_time(self):
+        self.set_cairn()
+        self.set_modes('error')
+        self.show_page(disk='clock:1797400000000')           # v1 waits
+        v1 = self.rec()
+        self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
+        self.set_modes('stored')
+        done = self.show_page(disk='clock:1797400000000')    # v2 goes first, then v1
+        v2 = self.rec()
+        calls = [json.loads(c['request']) for c in self.calls()]
+        self.assertEqual([(r['registration_id'], r['revision']['label']) for r in calls],
+                         [(v1['registration_id'], 'v1'), (v2['registration_id'], 'v2'), (v1['registration_id'], 'v1')])
+        self.assertEqual(self.calls()[2]['request'], self.calls()[0]['request'])     # word for word
+        self.assertEqual((calls[0]['revision']['created_at'], calls[1]['revision']['created_at']),
+                         ('2026-12-16T05:46:40.000Z', '2026-12-16T05:46:40.001Z'))
+        self.assertEqual(calls[2]['revision'], calls[0]['revision'])
+        self.assertIn('  Received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 1)', done.stdout.splitlines())
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 2)', done.stdout.splitlines())
 
     def test_received_stays_received_and_refused_stays_until_handed_over_again(self):
         self.set_cairn()

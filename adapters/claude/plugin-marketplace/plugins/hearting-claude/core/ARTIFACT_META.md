@@ -761,7 +761,9 @@ a single page hands over, also when a folder was handed: a folder's other
 files (journals, reports, reviews, notes) stay here, and the output counts
 them. The version ID is that set's bundle hash. The request carries it with
 the artifact ID above; a label (`v1`, `v2`, ... in the order this host first
-saw the artifact's versions) and the time it first saw the version; the
+saw the artifact's versions) and the time it first saw the version (in
+milliseconds, strictly rising with the label: Cairn takes the latest as the
+current version, so an older waiting version sent later never replaces it); the
 project (the artifact root's repository ID and the project name); a
 provisional work, marked so in its title, since Hearting names no work of its
 own (the campaign, with an ID from the project and the campaign, or the
