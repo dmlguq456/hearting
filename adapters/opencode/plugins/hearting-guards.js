@@ -810,9 +810,18 @@ function isCompactSubSession() {
   return process.env.AGENT_DISPATCH_STAGE_AUTHORITY === "0" || Boolean(process.env.AGENT_DISPATCH_SUBSESSION_ID)
 }
 
-async function beforeCompact(ctx, input, output) {
-  if (isCompactSubSession()) runWorkerState("compact-before", input || {})
-  // Native summaries receive no main-session tidy instructions.
+async function beforeCompact(ctx, input, output, worker = false) {
+  if (isCompactSubSession()) { runWorkerState("compact-before", input || {}); return }
+  // Native summaries receive no main-session tidy instructions; the shared hook
+  // prints at most the declared reply language, for a main session only.
+  const sid = input?.sessionID || ""
+  if (!sid || worker || isWorkerSession()) return
+  const info = await compactSessionInfo(ctx, sid)
+  if (info?.parentID) return
+  const line = runCompactHook("compact-before", { sessionID: sid, cwd: baseDir(ctx), worker: false })
+  if (!line) return
+  if (!Array.isArray(output.context)) output.context = []
+  if (!output.context.includes(line)) output.context.push(line)
 }
 
 async function afterCompact(ctx, event) {
@@ -1543,8 +1552,16 @@ async function setupOpenCodeV2(ctx) {
       }
       return
     }
+    const output = { ...event, context: [] }
     await hooks["experimental.session.compacting"]?.(
-      { sessionID: event.sessionID }, { ...event })
+      { sessionID: event.sessionID }, output)
+    if (Array.isArray(event.system)) {
+      for (const text of output.context) {
+        if (!event.system.some((part) => part.type === "text" && part.text === text)) {
+          event.system.push({ type: "text", text })
+        }
+      }
+    }
   }))
   // A registered headless worker has no person to wait for a provider back-off: a long proposed
   // retry (a 429 with a one-hour retry-after) is vetoed, so `opencode run` reports the provider
@@ -2012,6 +2029,7 @@ function collectCandidates(args) {
     "--prompt", prompt, "--cwd", cwd, "--session-id", sid,
     "--runtime", "opencode", "--format", "hook-json"]
   if (turn) command.push("--turn-id", turn)
+  if (knownChildSession(sid)) command.push("--subagent")
   const result = spawnSync("bash", command, {
     cwd: root,
     env: { ...process.env, AGENT_HOME: root, MEM_CANDIDATE_DEFER_COMMIT: "1" },
@@ -4397,7 +4415,7 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
       const text = compactionWorkerContract(contract)
       if (!output.context.includes(text)) output.context.push(text)
     }
-    await beforeCompact(ctx, input || {}, output)
+    await beforeCompact(ctx, input || {}, output, Boolean(contract))
   },
   "shell.env": async (input, output) => {
     // A harness clears the inherited caller name and every other harness's session id from
