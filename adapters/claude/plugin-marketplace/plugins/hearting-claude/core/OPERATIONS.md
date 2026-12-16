@@ -3503,6 +3503,9 @@ ordinary peer notice closes neither kind of wait. Direct input closes a message
 question with choices only as one in-range choice number or a choice's own
 wording; other input stays an ordinary prompt with the question open, and a
 claimed Fleet answer awaiting delivery stays the answer over later direct input.
+When the asking session itself records the answer with `questions answer`, the question
+closes and nothing is delivered back to that session; an answer picked in Fleet or the
+panel, or recorded by another session or an unidentified caller, is delivered.
 
 **S6** ledger — every message sent or received is a typed record in the `peer-messages/`
 ledger under the dispatch state root. Its content is limited to a bounded summary

@@ -3292,7 +3292,7 @@ class RecoveryTest(ProducerTestBase):
                 "harness": "claude", "session_id": "native-question-session"}}]}
             with (mock.patch.object(questions, "load_board", return_value=board),
                   mock.patch.object(human_wait_state, "submit_selected_response",
-                                    side_effect=lambda *args, action_id: {"state": "applied", "action_id": action_id}) as submit,
+                                    side_effect=lambda *args, action_id, **_: {"state": "applied", "action_id": action_id}) as submit,
                   contextlib.redirect_stdout(io.StringIO())):
                 self.assertEqual(questions.main(["answer", question, "--choice", "2"]), 0)
             selection = submit.call_args.args[1]["answers"]["message-response"][0]

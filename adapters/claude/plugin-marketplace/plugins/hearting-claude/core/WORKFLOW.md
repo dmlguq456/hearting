@@ -657,7 +657,7 @@ the primary checkout; another session or artifact root supplies no default),
 else to the one active stream of the routes sealed for this folder, and otherwise
 is an existing or new stream key, `--parent-cycle`, or an explicit `--unassigned`
 (the refusal names this folder's streams first, then the root's active keys; a
-folder name or close spelling of one active key joins it); `--profile light` or `--owner <harness>` is an explicit choice. Leave the harness out unless the person named it or independent review needs another harness; the runtime already leans by kind of work.
+folder name or close spelling of one active key joins it); `--profile light` or `--owner <harness>` is an explicit choice. Leave the harness out unless the person named it: the runtime already leans by kind of work, and independent review needs another model, not another harness.
 The task file contains the requested work, not instructions for running the
 parent. The runtime seals it, prepares its cycle, starts the frame pair when
 declared, and returns one receipt. Reuse that receipt's `resume_command` after
