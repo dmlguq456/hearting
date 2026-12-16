@@ -5972,7 +5972,7 @@ code{background:#eee;padding:.1em .3em}
 .graph-sec svg{display:block;width:100%;height:auto;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px}
 .graph-sec details{margin-top:.6em}
 .graph-sec summary{cursor:pointer;font-weight:bold}
-.gmermaid{font:12px/1.6 ui-monospace,monospace;overflow:auto;max-width:100%;padding:10px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;user-select:all;white-space:pre}
+.gmermaid{box-sizing:border-box;font:12px/1.6 ui-monospace,monospace;overflow:auto;max-width:100%;padding:10px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;user-select:all;white-space:pre}
 .gnode{cursor:pointer}
 .gnode text{text-anchor:middle;pointer-events:none;fill:#1e293b}
 .gnode .kind{font-size:25px;fill:#64748b}
@@ -6158,7 +6158,8 @@ function graphLayout(centerId, nodeMap, adj) {
       pos.set(id, {x: GCX + r * Math.cos(a), y: GCY + r * Math.sin(a), ring});
     });
   };
-  const ring1 = [...(adj.get(centerId) || new Map()).keys()].sort((a, b) => deg(b) - deg(a) || (a < b ? -1 : a > b ? 1 : 0));
+  const byDegree = (a, b) => deg(b) - deg(a) || (a < b ? -1 : a > b ? 1 : 0);
+  const ring1 = [...(adj.get(centerId) || new Map()).keys()].sort(byDegree);
   place(ring1, GR1, 1);
   if (gMaxDepth >= 2 && pos.size < maxNodes) {
     const cand = [];
@@ -6166,7 +6167,7 @@ function graphLayout(centerId, nodeMap, adj) {
       if (parent === centerId) continue;
       const sibs = [...(adj.get(parent) || new Map()).keys()]
         .filter(id => !pos.has(id) && id !== centerId)
-        .sort((a, b) => deg(b) - deg(a) || (a < b ? -1 : a > b ? 1 : 0));
+        .sort(byDegree);
       for (const id of sibs) if (!cand.includes(id)) cand.push(id);
     }
     place(cand, GR2, 2);
@@ -6183,54 +6184,43 @@ function edgePoint(from, to, hw, hh) {
   return {x: to.x - dx * t, y: to.y - dy * t};
 }
 function graphMermaid(pos, nodeMap) {
-  // Document text for the placed nodes only: older record -> successor for
-  // supersede/merge/canonical (the reverse of the on-screen canon arrow),
-  // links in their referencing direction. Weak topic/entity neighbours are
-  // placed nodes, but their dashed similarity is not a direct relation.
-  const byId = new Map();
-  for (const id of pos.keys()) if (nodeMap.get(id)) byId.set(id, nodeMap.get(id));
-  const sel = [...byId.keys()].sort();
-  const token = new Map(sel.map((id, i) => [id, "n" + (i + 1)]));
-  const prio = {"합침": 0, "대체": 1, "정본": 2, "링크": 3};
-  const edges = new Map();
-  function addEdge(from, to, label) {
-    if (!token.has(from) || !token.has(to) || from === to) return;
-    edges.set(from + "\\u0000" + to + "\\u0000" + label, label);
-  }
-  function hasEdge(from, to, label) { return edges.has(from + "\\u0000" + to + "\\u0000" + label); }
-  for (const id of sel) {
-    const r = byId.get(id);
-    if (r._action === "merge" && r._canonical && token.has(r._canonical)) addEdge(id, r._canonical, "합침");
-    if (r.superseded_by && r.superseded_by !== id && token.has(r.superseded_by)) addEdge(id, r.superseded_by, "대체");
-    if (r.canonical_id && r.canonical_id !== id && token.has(r.canonical_id)) {
-      if (!hasEdge(id, r.canonical_id, "대체") && !hasEdge(id, r.canonical_id, "합침")) addEdge(id, r.canonical_id, "정본");
-    }
-    for (const entry of r.links || []) {
-      if (typeof entry === "string" && token.has(entry)) addEdge(id, entry, "링크");
-    }
-  }
-  const escape = s => String(s || "").replace(/[<>"`]/g, ch => ({"<": "&lt;", ">": "&gt;", '"': "&quot;", "`": "'"}[ch]));
+  const ids = [...pos.keys()].sort();
+  const token = new Map(ids.map((id, i) => [id, "n" + (i + 1)]));
   const lines = ["graph TD"];
-  for (const id of sel) {
-    const head = String(byId.get(id).headline || "").replace(/[\\r\\n\\t]+/g, " ").trim() || "제목 없음";
-    lines.push("    " + token.get(id) + '["' + escape(head) + '"]');
+  for (const id of ids) {
+    const title = String(nodeMap.get(id).headline || "").replace(/[\\r\\n\\t]+/g, " ").trim() || "제목 없음";
+    // Mermaid also decodes literal #digits; sequences, so encode the hash itself.
+    const label = title.replace(/[&#<>"`]/g, c => "#" + c.charCodeAt(0) + ";");
+    lines.push("    " + token.get(id) + '["' + label + '"]');
   }
-  const sorted = [...edges.keys()]
-    .map(k => { const [a, b, label] = k.split("\\u0000"); return {a, b, label}; })
-    .sort((x, y) => (x.a < y.a ? -1 : x.a > y.a ? 1
-      : (x.b < y.b ? -1 : x.b > y.b ? 1 : (prio[x.label] - prio[y.label]))));
-  for (const e of sorted) lines.push("    " + token.get(e.a) + " -->|" + e.label + "| " + token.get(e.b));
+  // Use the selected row's own metadata, not the undirected layout adjacency.
+  // A replacement and a reference to the same record are independent facts.
+  for (const id of ids) {
+    const row = nodeMap.get(id);
+    const add = (target, label) => {
+      if (target !== id && token.has(target))
+        lines.push("    " + token.get(id) + " -->|" + label + "| " + token.get(target));
+    };
+    const merged = row._action === "merge" ? row._canonical : null;
+    add(merged, "합침");
+    add(row.superseded_by, "대체");
+    if (row.canonical_id !== merged && row.canonical_id !== row.superseded_by)
+      add(row.canonical_id, "정본");
+    if (Array.isArray(row.links)) {
+      const links = row.links.filter(target => token.has(target));
+      for (const target of [...new Set(links)].sort()) add(target, "링크");
+    }
+  }
   return lines.join("\\n");
 }
 /* graph-block-end */
-let gMermaidPre = null;
 const GNS = "http://www.w3.org/2000/svg";
 function gel(tag, attrs) {
   const e = document.createElementNS(GNS, tag);
   for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
   return e;
 }
-function renderGraph(centerId, svg, noteEl) {
+function renderGraph(centerId, svg, noteEl, sourceEl) {
   const row = GN.get(centerId);
   while (svg.childNodes.length) svg.removeChild(svg.firstChild);
   const defs = gel("defs", {});
@@ -6239,7 +6229,7 @@ function renderGraph(centerId, svg, noteEl) {
   defs.appendChild(marker);
   svg.appendChild(defs);
   const pos = graphLayout(centerId, GN, GADJ);
-  if (gMermaidPre) gMermaidPre.textContent = graphMermaid(pos, GN);
+  sourceEl.textContent = graphMermaid(pos, GN);
   const shown = new Set(pos.keys());
   const lines = gel("g", {});
   const drawn = new Set();
@@ -6337,7 +6327,7 @@ function showGraph(row, detail) {
     b.type = "button";
     b.textContent = label;
     b.classList.toggle("on", gMaxDepth === depth);
-    b.addEventListener("click", () => { gMaxDepth = depth; controls.querySelectorAll("button").forEach(x => x.classList.remove("on")); b.classList.add("on"); renderGraph(row.id, svg, note); });
+    b.addEventListener("click", () => { gMaxDepth = depth; controls.querySelectorAll("button").forEach(x => x.classList.remove("on")); b.classList.add("on"); renderGraph(row.id, svg, note, mpre); });
     return b;
   };
   depthLabel.append(mkBtn("1단계", 1), " ", mkBtn("2단계", 2));
@@ -6357,16 +6347,15 @@ function showGraph(row, detail) {
   msummary.textContent = "문서에 붙일 Mermaid 텍스트";
   const mhelp = document.createElement("div");
   mhelp.className = "gnote";
-  mhelp.textContent = "아래 내용을 선택해 복사한 뒤 문서의 Mermaid 코드 블록에 붙여 넣으세요. 이 텍스트에서는 옛 기록에서 후속 기록으로 잇는 방향으로 그립니다(화면 그림의 화살표와 반대입니다). 약한 이웃의 점선 관계는 직접 관계가 아니므로 포함하지 않았습니다.";
+  mhelp.textContent = "아래 내용을 복사해 문서의 Mermaid 코드 블록에 붙여 넣으세요. 문서의 대체·합침 화살표는 옛 기록에서 새 기록으로 향합니다. 링크는 참조한 기록을 가리키며 점선은 생략합니다.";
   const mpre = document.createElement("pre");
   mpre.className = "gmermaid";
   mpre.tabIndex = 0;
   mdetail.append(msummary, mhelp, mpre);
   sec.appendChild(mdetail);
-  gMermaidPre = mpre;
   detail.appendChild(sec);
-  weakBox.addEventListener("change", ev => { gShowWeak = ev.target.checked; renderGraph(row.id, svg, note); });
-  renderGraph(row.id, svg, note);
+  weakBox.addEventListener("change", ev => { gShowWeak = ev.target.checked; renderGraph(row.id, svg, note, mpre); });
+  renderGraph(row.id, svg, note, mpre);
 }
 
 const COOC = DATA.cooc;
