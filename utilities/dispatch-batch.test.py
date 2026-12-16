@@ -324,16 +324,45 @@ class PairModelProposalTest(unittest.TestCase):
         receipt = self._receipt(("opus", "sonnet"))
         self.assertIn("model", receipt["realized_independence_axes"])
 
+    def test_realized_model_axis_uses_model_identity_not_the_raw_name(self):
+        for models, claimed in (
+                (("opus", "opus"), False),
+                (("opencode/muse-x", "opencode-go/muse-x"), False),
+                (("Opus", "opus"), False),
+                (("opus", "sonnet"), True),
+                (("opus", ""), False),
+                (("opus", None), False),
+                (("opus", "-"), False),
+                (("opus", "  "), False)):
+            with self.subTest(models=models):
+                receipt = self._receipt(models)
+                self.assertEqual("model" in receipt["realized_independence_axes"], claimed)
+        # The raw names are preserved verbatim in the realized rows.
+        args = SimpleNamespace(parallel_group="plan")
+        legs = [{"attempt_id": "att-a"}, {"attempt_id": "att-b"}]
+        results = [
+            {"attempt_id": "att-a", "node": "a", "launch_state": "started", "model": "opencode/muse-x"},
+            {"attempt_id": "att-b", "node": "b", "launch_state": "started", "model": "opencode-go/muse-x"},
+        ]
+        diagnostics = {}
+        BATCH.batch_receipt(
+            args=args, lifecycle="detached", independence="persona", required_axes=["model"],
+            realized_axes=[], degradation_reason="", legs=legs, results=results, admitted=2,
+            selection_diagnostics=diagnostics)
+        realized = diagnostics["model_diversity_realized"]
+        self.assertEqual(realized["a"]["model"], "opencode/muse-x")
+        self.assertEqual(realized["b"]["model"], "opencode-go/muse-x")
+
     def test_proposal_diagnostics_are_separate_from_realized_row_fields(self):
         args = SimpleNamespace(parallel_group="plan")
         legs = [{"attempt_id": "att-a"}, {"attempt_id": "att-b"}]
         results = [
-            {"attempt_id": "att-a", "launch_state": "started", "model_profile": "deep",
+            {"attempt_id": "att-a", "node": "plan", "launch_state": "started", "model_profile": "deep",
              "model": "opus", "model_source": "profile", "model_diversity": "distinct",
              "model_diversity_from": "deep"},
-            {"attempt_id": "att-b", "launch_state": "started", "model_profile": "balanced",
+            {"attempt_id": "att-b", "node": "plan-alternative", "launch_state": "started", "model_profile": "balanced",
              "model": "sonnet", "model_source": "profile+diversity", "model_diversity": "rotated",
-             "model_diversity_from": "balanced-deep/opus"},
+             "model_diversity_from": "balanced-deep/opus", "model_hint": "differs"},
         ]
         diagnostics = {"model_diversity_proposal": {"reason": "proposed", "profile": "balanced"}}
         receipt, _ = BATCH.batch_receipt(
@@ -347,6 +376,22 @@ class PairModelProposalTest(unittest.TestCase):
         self.assertEqual(rotated["model_diversity"], "rotated")
         self.assertEqual(rotated["model_profile"], "balanced")
         self.assertEqual(rotated["model_source"], "profile+diversity")
+        self.assertEqual(rotated["model_hint"], "differs")
+        distinct = next(row for row in realized.values() if row["model"] == "opus")
+        self.assertNotIn("model_hint", distinct)
+
+    def test_wrapper_result_keeps_only_the_differs_model_hint_token(self):
+        leg = {"attempt_id": "att-1", "node": "impl-review", "adapter": "claude"}
+
+        def collect(raw):
+            return BATCH.wrapper_result(
+                leg, SimpleNamespace(returncode=0),
+                "check=ok\nadapter=claude\nstatus=start\nattempt_id=att-1\n"
+                f"registered=1\nstarted=1\nchild_spawned=1\nduplicate_attempt=0\n{raw}\n", "")
+
+        self.assertEqual(collect("model_hint=differs").get("model_hint"), "differs")
+        self.assertNotIn("model_hint", collect("model_hint=bogus"))
+        self.assertNotIn("model_hint", collect("model_profile=balanced"))
 
     def test_effort_or_variant_does_not_create_model_axis(self):
         receipt = self._receipt(("opus", "opus"))

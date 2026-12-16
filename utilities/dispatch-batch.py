@@ -2264,6 +2264,7 @@ def wrapper_result(
         **{key: fields[key] for key in
            ("model_profile", "model", "model_source", "model_diversity", "model_diversity_from")
            if fields.get(key)},
+        **({"model_hint": "differs"} if fields.get("model_hint") == "differs" else {}),
         **(_leg_tier_note(node, leg, fields) if receipt_valid else {}),
     }
 
@@ -2673,16 +2674,24 @@ def batch_receipt(
 ) -> tuple[dict[str, object], bool]:
     order = {str(leg["attempt_id"]): index for index, leg in enumerate(legs)}
     results.sort(key=lambda leg: order[str(leg["attempt_id"])])
-    observed_models = [str(result.get("model", "")) for result in results]
-    if (len(results) == 2 and all(observed_models)
-            and observed_models[0] != observed_models[1] and "model" not in realized_axes):
+    from model_profile import model_identity
+    observed_identities = []
+    for result in results:
+        raw = result.get("model")
+        identity = model_identity(raw) if isinstance(raw, str) else ""
+        observed_identities.append(identity if identity != "-" else "")
+    if (len(results) == 2 and all(observed_identities)
+            and observed_identities[0] != observed_identities[1] and "model" not in realized_axes):
         realized_axes.append("model")
     if selection_diagnostics is not None:
-        selection_diagnostics["model_diversity_realized"] = (
-            {str(result.get("node", result.get("route_node", "-"))): {
-                key: result.get(key, "-") for key in
-                ("model_profile", "model", "model_source", "model_diversity", "model_diversity_from")
-             } for result in results})
+        realized = {}
+        for result in results:
+            entry = {key: result.get(key, "-") for key in
+                     ("model_profile", "model", "model_source", "model_diversity", "model_diversity_from")}
+            if result.get("model_hint") == "differs":
+                entry["model_hint"] = "differs"
+            realized[str(result.get("node", result.get("route_node", "-")))] = entry
+        selection_diagnostics["model_diversity_realized"] = realized
     started_count = sum(leg.get("launch_state") == "started" for leg in results)
     existing_count = sum(leg.get("launch_state") == "existing" for leg in results)
     success = (

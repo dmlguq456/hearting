@@ -3231,6 +3231,15 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                 f"{'The answer is kept; run' if kept else 'Run'} resume_command once it has ended.")
             if kept:
                 attention["required_action"] = "resume-later"
+        elif replacement["reason"] == "replacement-process-unverifiable":
+            # An owner that ended normally whose exit cleanup is still being confirmed waits on the same one
+            # automatic resume when its answer is kept; a process that cannot be verified at all stays as it was.
+            from dispatch_supervision import SETTLING_PROCESS_REASONS
+            if (str(replacement.get("detail", "")).split(":", 1)[0] in SETTLING_PROCESS_REASONS
+                    and dispatch_replacement._retained_corrections(jobs, aid)):
+                attention["next_step"] = ("No replacement started: the owner's exit cleanup is still being confirmed. "
+                                          "The answer is kept; run resume_command once it is confirmed.")
+                attention["required_action"] = "resume-later"
         # A refusal with its own next_step and no retry condition is not
         # cleared by running the same command again.
         if (replacement["reason"] == "replacement-parent-identity-unproven"
@@ -4078,9 +4087,11 @@ def _arm_capacity_resume(result, path, jobs):
         return {**result, "state": "waiting-capacity", "retry_at": armed["resume_at"],
                 "auto_resume": armed, "required_action": "wait-for-auto-resume",
                 "parent_next": "end-turn", "parent_next_reason": "launch-auto-resume",
-                "next_step": ("Nothing failed: the owner did not start and nothing ran. " if not result.get("live_pids") else
-                    f"The answer is kept; the owner's {result.get('live_kind', 'process')} "
-                    f"{', '.join(result['live_pids'])} is still alive, so no replacement started. ")
+                "next_step": (f"The answer is kept; the owner's {result.get('live_kind', 'process')} "
+                    f"{', '.join(result['live_pids'])} is still alive, so no replacement started. " if result.get("live_pids") else
+                    "The answer is kept; the owner's exit cleanup is still being confirmed, so no replacement started. "
+                    if result.get("reason") == "replacement-process-unverifiable" else
+                    "Nothing failed: the owner did not start and nothing ran. ")
                     + f"The runtime runs resume_command itself at {armed['resume_at']} and then leaves this session one "
                     "notice of the result; there is nothing to run now. resume_command stays valid to try earlier."}
     if armed.get("cause") == "launch-capacity":

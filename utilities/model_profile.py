@@ -1072,9 +1072,12 @@ def selection_receipt(args):
     version = route.get("profile_selection_contract_version")
     pair = getattr(args, "pair_model_context", None)
     record = review_same_model_record(pair, (getattr(args, "resolved_model_settings", None) or {}).get("model"))
+    hint_note = ({"model_hint": "differs"}
+                 if isinstance(pair, Mapping) and pair.get("hint_differs") is True else {})
     if version is None:
         return {"profile_selection_source": "legacy", "profile_resolver_version": "-",
-                "profile_demand_digest": "-", "profile_judgment_floor": "unknown", **(record or {})}
+                "profile_demand_digest": "-", "profile_judgment_floor": "unknown",
+                **(record or {}), **hint_note}
     if type(version) is not int or version not in (1, *SHARED_ONE_SHOT_CONTRACTS):
         raise ModelProfileError("unsupported profile selection contract", "profile-selection-version-unsupported")
     profile = args.resolved_model_settings["profile"]
@@ -1099,4 +1102,5 @@ def selection_receipt(args):
             receipt["model_source"] = "profile+diversity"
     # A review leg's same-model record is set here, from the model that will run (one place).
     receipt.update(record or {})
+    receipt.update(hint_note)
     return receipt
