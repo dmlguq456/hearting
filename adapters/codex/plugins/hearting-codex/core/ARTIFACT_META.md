@@ -666,25 +666,32 @@ or page again keeps its address.
 
 **Laptop copy.** With `"laptop": {"ssh_host": ..., "ssh_port": ..., "ssh_user":
 ..., "dir": "~/<folder>"}` in the same file, the folder is delivered over ssh
-as a **version**: the first 16 hex digits of the sha256 over one
-`<sha256>\t<bytes>\t<path>` line per file, so the same files are the same
-version on every device. The files arrive in the hidden
+as a **version**. Three IDs stay apart: the artifact ID (the producer cycle
+manifest's `artifact_id` when it lists the page, otherwise one derived from the
+artifact-root or source path), the version ID (the first 16 lowercase hex
+digits of the bundle hash: sha256 over one `<sha256>\t<bytes>\t<path>` line
+per sent file, sorted by path), and one attempt ID per transfer; sending the
+same version again keeps the first two. The files arrive in the hidden
 `<dir>/.hearting-delivery/<id>/incoming/<version>/`; only when every file's
 sha256 matches and nothing extra is there does the folder become
-`v/<version>/` and `<dir>/<name>` switch, in one rename, to a link to it.
-Otherwise the link, the copy that opened before and the list stay as they
-were. A copy cut off continues next time with only the files whose sha256 does
-not match yet; a version the laptop already holds is checked again and not
-sent. The version that opens and the one it replaced are kept; older ones are
-removed. A folder of the earlier format (a plain `<dir>/<name>/` with this
+`v/<version>/`, a fixed path whose files are never written again, and the
+`<dir>/<name>` alias move to it in one rename. The printed laptop link and every
+recorded open link name that fixed path, so a version keeps opening its own
+content after newer ones arrive. A failed or cut-off copy changes nothing that
+opens. A copy cut off continues next time with only the files whose sha256
+does not match yet; a version the laptop already holds is not sent again, and
+files changed there since are recorded, not written over. No version folder is
+removed. The same IDs with other content are kept as a conflict and nothing is
+rewritten. A folder of the earlier format (a plain `<dir>/<name>/` with this
 hand-over's mark) still opens until a checked version replaces it, and is then
-kept as the previous copy. `delivery.json` beside the versions records, for
-other tools on the laptop, a device-independent artifact ID (the sealed cycle
-manifest's `artifact_id` when it lists the page, otherwise one derived from
-the artifact-root or source path), the open, previous and latest version,
-each version's state (receiving, arrived, failed), files received, extra
-files and the last successful sync; `manifests/<version>.json` lists each
-file's path, size and sha256. Files
+kept as a version of its own. `<dir>/cairn` belongs to Cairn and is never
+written. `delivery.json` beside the versions records, for other programs on the
+laptop, the attempted version (attempt ID, state, missing, mismatched and extra
+paths, reasons), the verified version that opens, every kept version with its
+open path, and the last attempt and last success apart, so a failure never
+hides the last success; `manifests/<version>.json` lists the entry page and each
+sent file's path, size and sha256 with the bundle hash, plus the original's
+root, path and hash, a display name and the campaign and cycle when known. Files
 only: nothing is opened on the laptop. A name that the command did not create
 is left alone and `<name>-<id>` is used; `"dir": "~"` is the
 laptop's home folder. When the laptop cannot be reached the output says the

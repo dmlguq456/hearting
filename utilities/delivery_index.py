@@ -389,6 +389,9 @@ def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATC
                      'laptop_state': laptop.get('state'),
                      # a checked earlier copy opens there while this hand-over's copy has not passed
                      'laptop_kept': bool(_obj(record.get('laptop_current'))) and laptop.get('state') != 'arrived',
+                     # the checked version's own path: it keeps opening that version after newer ones arrive
+                     'laptop_open': _obj(record.get('laptop_current')).get('open')
+                     if isinstance(_obj(record.get('laptop_current')).get('open'), str) else None,
                      'laptop_reason': laptop.get('reason') if isinstance(laptop.get('reason'), str) else None,
                      'scratch': is_scratch(record['source'], scratch),
                      'gone': not os.path.isdir(record['source'])})
@@ -449,7 +452,8 @@ def _row(row: dict, t, now: float, days: list[str]) -> str:
         meta.append(_esc(t('show.index.source_gone')))
     chip = f'<button class="work" data-work="{_esc(key)}">{_esc(label)}</button>' if key else ''
     text = ' '.join(filter(None, [title, row['name'], label, row.get('campaign_title'), project, row.get('item')])).lower()
-    link = (f'<a class="open" href="{_esc(_href(folder, row["entry"]))}">{_esc(t("show.index.open"))}</a>' if folder
+    target = _href(row['laptop_open']) if row.get('laptop_open') else _href(folder, row['entry']) if folder else None
+    link = (f'<a class="open" href="{_esc(target)}">{_esc(t("show.index.open"))}</a>' if folder
             else '<span class="open off">—</span>')
     return (f'<div class="row{" gone" if row["gone"] else ""}" data-id="{_esc(row["id"])}" data-proj="{_esc(project)}" '
             f'data-work="{_esc(key)}" data-text="{_esc(text)}">'

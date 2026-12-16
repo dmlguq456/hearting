@@ -263,14 +263,17 @@ class DeliveryIndexTests(unittest.TestCase):
 
     def test_a_newer_copy_not_yet_checked_shows_the_last_verified_one(self):
         bundles = self.registry()
-        bundles['t1'] = {**bundles['t1'], 'laptop': {'state': 'mismatch'}, 'laptop_current': {'version': '0123456789abcdef'}}
-        bundles['t2'] = {**bundles['t2'], 'laptop_current': {'version': 'fedcba9876543210'}}       # arrived: ✓ as before
+        fixed = '.hearting-delivery/aaaaaaa1/v/0123456789abcdef/index.html'
+        bundles['t1'] = {**bundles['t1'], 'laptop': {'state': 'mismatch'},
+                         'laptop_current': {'version_id': '0123456789abcdef', 'open': fixed}}
+        bundles['t2'] = {**bundles['t2'], 'laptop_current': {'version_id': 'fedcba9876543210'}}    # arrived: ✓ as before
         page = self.build(bundles)
         kept = self.row(page, 'aaaaaaa1')
         self.assertIn('마지막 확인본', kept)
         self.assertNotIn('노트북 ✓', kept)
-        self.assertIn('href="clearnote-research-r12-35/index.html"', kept)                 # the checked copy opens
+        self.assertIn(f'href="{fixed}"', kept)                         # the checked version, by its own path
         self.assertIn('노트북 ✓', self.row(page, 'aaaaaaa2'))
+        self.assertIn('href="clearnote-start-r12-33/index.html"', self.row(page, 'aaaaaaa2'))    # no fixed path recorded
 
     def test_english_page_and_empty_laptop(self):
         page = X.build({}, [], base='/home/me/', now=self.now, t=ui_text.translator('en'), lang='en')

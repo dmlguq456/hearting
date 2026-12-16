@@ -2,8 +2,10 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import hashlib
 import http.client
 import json
+import posixpath
 import re
 import shutil
 import signal
@@ -16,6 +18,7 @@ import unittest
 import uuid
 from pathlib import Path
 from unittest import mock
+from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -28,9 +31,10 @@ CHROME_WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36'
 # Runs the remote command locally with the laptop's HOME. FAKE_SSH_MODE: down (no
 # tunnel), hang (the copy never finishes), partial (one file lost on the way),
-# flip (one byte of style.css changed on the way, same size), extra (a file that
-# was not sent appears beside the received ones), cut (the connection drops in
-# the middle of the file FAKE_SSH_CUT_AT), index-fail (the list cannot be renamed
+# flip (one byte of FAKE_SSH_FLIP, default style.css, changed on the way, same
+# size), extra (a file that was not sent appears beside the received ones), cut
+# (the connection drops in the middle of the file FAKE_SSH_CUT_AT, or just before
+# it with `<file>@start`), index-fail (the list cannot be renamed
 # into place), listing-cut (the laptop folder listing never reaches its end),
 # slow-walk (counting a folder from outside Hearting takes 25 seconds).
 # FAKE_SSH_TAR_LOG: a folder that keeps every tar stream sent, before any cut.
@@ -50,7 +54,8 @@ if 'tar -xf' in command and mode == 'hang':
 if mode == 'partial':
     command = command.replace('tar -xf -;', 'tar -xf -; rm -f style.css;')
 if mode == 'flip':
-    command = command.replace('tar -xf -;', 'tar -xf -; printf X | dd of=style.css bs=1 count=1 conv=notrunc 2>/dev/null;')
+    flip = os.environ.get('FAKE_SSH_FLIP', 'style.css')
+    command = command.replace('tar -xf -;', 'tar -xf -; printf X | dd of=%s bs=1 count=1 conv=notrunc 2>/dev/null;' % flip)
 if mode == 'extra':
     command = command.replace('tar -xf -;', 'tar -xf -; printf x > extra.bin;')
 if mode == 'index-fail':
@@ -67,9 +72,10 @@ if 'tar -xf' in command and (log or mode == 'cut'):
         with open(os.path.join(log, '%03d.tar' % len(os.listdir(log))), 'wb') as handle:
             handle.write(data)
     if mode == 'cut':
+        at, _, where = os.environ['FAKE_SSH_CUT_AT'].partition('@')
         with tarfile.open(fileobj=io.BytesIO(data)) as stream:
-            member = next(m for m in stream if m.name == os.environ['FAKE_SSH_CUT_AT'])
-        data = data[:member.offset_data + member.size // 2]
+            member = next(m for m in stream if m.name == at)
+        data = data[:member.offset if where == 'start' else member.offset_data + member.size // 2]
     done = subprocess.run(['sh', '-c', command], input=data)
     sys.exit(255 if mode == 'cut' else done.returncode)
 os.execvp('sh', ['sh', '-c', command])
@@ -436,7 +442,8 @@ class ShowTests(unittest.TestCase):
         self.assertNotEqual(target.name, 'analysis')             # not written into a folder it did not make
         self.assertEqual(sorted(p.name for p in foreign.iterdir()), ['notes.txt'])
         self.assertEqual((target / '영상' / 'clip.mp4').read_bytes(), self.video)
-        self.assertEqual(laptop['url'], 'file://' + str(target) + '/%EB%B6%84%EC%84%9D%20%EA%B2%B0%EA%B3%BC.html')
+        fixed = target.parent / D.STORE / report['bundle']['id'] / 'v' / laptop['version_id']
+        self.assertEqual(laptop['url'], 'file://' + str(fixed) + '/%EB%B6%84%EC%84%9D%20%EA%B2%B0%EA%B3%BC.html')
         again = self.show_json(str(self.page))['bundle']['laptop']
         self.assertEqual(again['dir'], laptop['dir'])             # the same hand-over reuses its folder
 
@@ -598,6 +605,12 @@ class ShowTests(unittest.TestCase):
     def delivery(self, rid):
         return json.loads((self.store(rid) / 'delivery.json').read_text(encoding='utf-8'))
 
+    def opened(self, rid, version_id, rel):
+        """A file read through a version's fixed path below the laptop folder."""
+        state = self.delivery(rid)
+        entry = state['versions'][version_id]['open']
+        return (self.laptop_home / 'agent_delivery' / posixpath.dirname(entry) / rel).read_bytes()
+
     def tar_log(self):
         log = self.base / 'tars'
         log.mkdir(exist_ok=True)
@@ -612,71 +625,87 @@ class ShowTests(unittest.TestCase):
                 sent.append(sorted(m.name for m in stream if not m.name.startswith('.hearting-ctl-')))
         return sent
 
+    @staticmethod
+    def bundle_rule(folder, rels):
+        """`hearting-bundle/v1` computed here independently of the tool."""
+        lines = []
+        for rel in sorted(rels, key=lambda p: p.encode('utf-8')):
+            data = (folder / rel).read_bytes()
+            lines.append(f'{hashlib.sha256(data).hexdigest()}\t{len(data)}\t{rel}\n')
+        return hashlib.sha256(''.join(lines).encode('utf-8')).hexdigest()
+
     def test_the_laptop_opens_a_version_checked_file_by_file(self):
         self.laptop_config()
         bundle = self.show_json(str(self.page), '--name', 'analysis')['bundle']
-        laptop = bundle['laptop']
+        laptop, rid = bundle['laptop'], bundle['id']
         self.assertEqual((laptop['state'], laptop['matched'], laptop['sent'], laptop['reused']), ('arrived', 6, 6, False))
         _, _, files = D.check_bundle(self.page, '분석 결과.html')
-        content = D.content_manifest(self.page, files)
-        version = content['version']
-        self.assertEqual((laptop['version'], laptop['content_digest']), (version, content['content_digest']))
+        digest = self.bundle_rule(self.page, files)
+        version = digest[:16]
+        self.assertEqual((laptop['version_id'], laptop['bundle_sha256']), (version, digest))
+        self.assertRegex(laptop['attempt_id'], r'^tx_[0-9a-f]{16}$')
         copy = self.base / 'elsewhere' / 'page'
         shutil.copytree(self.page, copy)
-        self.assertEqual(D.content_manifest(copy, files)['version'], version)       # same content, same version
-        link = self.laptop_home / 'agent_delivery' / 'analysis'
-        self.assertEqual(os.readlink(link), f'{D.STORE}/{bundle["id"]}/v/{version}')
-        self.assertEqual((link / '영상' / 'clip.mp4').read_bytes(), self.video)
-        state = self.delivery(bundle['id'])
-        self.assertEqual((state['schema'], state['delivery_id'], state['current'], state['latest'], state['previous']),
-                         ('hearting-delivery/v1', bundle['id'], version, version, None))
-        self.assertEqual(state['open'], 'analysis/분석 결과.html')
-        self.assertIsNotNone(state['last_sync_at'])
-        row = state['versions'][version]
-        self.assertEqual((row['state'], row['files'], row['received'], row['extra'], row['path']),
-                         ('arrived', 6, 6, 0, f'v/{version}'))
-        manifest = json.loads((self.store(bundle['id']) / row['manifest']).read_text(encoding='utf-8'))
-        self.assertEqual((manifest['schema'], manifest['version'], manifest['files']),
-                         ('hearting-delivery-manifest/v1', version, content['files']))
-        self.assertEqual(state['artifact'], laptop['artifact'])
-        self.assertEqual(state['artifact']['kind'], 'host-path')                    # the fixture is outside an artifact root
-        self.assertTrue(state['artifact']['artifact_id'].startswith('show_'))
-        self.assertNotIn(str(self.laptop_home), json.dumps(state['artifact'], ensure_ascii=False))
-        self.assertEqual(bundle['laptop_current'], {'version': version, 'url': laptop['url'], 't': laptop['t']})
+        self.assertEqual(D.content_manifest(copy, files)['version_id'], version)     # same content, same version
+        fixed = f'{D.STORE}/{rid}/v/{version}/분석 결과.html'
+        base = (self.laptop_home / 'agent_delivery').resolve()
+        self.assertEqual(laptop['url'], 'file://' + str(base) + '/' + quote(fixed))  # the link names this version
+        self.assertEqual(os.readlink(self.laptop_home / 'agent_delivery' / 'analysis'), f'{D.STORE}/{rid}/v/{version}')
+        state = self.delivery(rid)
+        self.assertEqual((state['schema'], state['delivery_id'], state['artifact_id']),
+                         ('hearting-delivery/v1', rid, laptop['artifact']['artifact_id']))
+        self.assertEqual(state['verified'], {'artifact_id': state['artifact_id'], 'version_id': version,
+                                             'verified_at': state['versions'][version]['verified_at'], 'open': fixed})
+        target = state['target']
+        self.assertEqual((target['version_id'], target['attempt_id'], target['state'], target['received'],
+                          target['missing'], target['reasons']), (version, laptop['attempt_id'], 'verified', 6, [], []))
+        self.assertEqual(state['last_success_at'], state['last_attempt_at'])
+        self.assertEqual(self.opened(rid, version, '영상/clip.mp4'), self.video)
+        manifest = json.loads((self.store(rid) / f'manifests/{version}.json').read_text(encoding='utf-8'))
+        self.assertEqual((manifest['schema'], manifest['bundle_rule'], manifest['version_id'], manifest['bundle_sha256'],
+                          manifest['entry'], manifest['artifact_id']),
+                         ('hearting-delivery-manifest/v1', 'hearting-bundle/v1', version, digest, '분석 결과.html',
+                          state['artifact_id']))
+        self.assertEqual([row['path'] for row in manifest['files']], sorted(files, key=lambda p: p.encode('utf-8')))
+        self.assertEqual(manifest['files'][-1], {'path': '영상/clip.mp4', 'bytes': len(self.video),
+                                                 'sha256': hashlib.sha256(self.video).hexdigest()})
+        self.assertEqual(manifest['source']['sha256'], hashlib.sha256(self.entry_text.encode('utf-8')).hexdigest())
+        self.assertNotIn(str(self.laptop_home), json.dumps(state['artifact_id']))
+        self.assertEqual(bundle['laptop_current']['version_id'], version)
 
-    def test_same_size_other_bytes_fail_the_check_and_the_checked_copy_stays(self):
+    def test_same_size_other_bytes_fail_the_check_and_every_checked_copy_stays(self):
         self.laptop_config()
         first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
-        old, link = first['laptop']['version'], self.laptop_home / 'agent_delivery' / 'analysis'
+        rid, old = first['id'], first['laptop']['version_id']
+        success = self.delivery(rid)['last_success_at']
+        time.sleep(1.1)                       # the next attempt is visibly later
         (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
         done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'flip'})
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn('Laptop: copy incomplete (5/6 files match)', done.stdout)
         self.assertIn('Laptop: the last verified copy still opens: ' + first['laptop']['url'], done.stdout)
         self.assertNotIn('Link (laptop file)', done.stdout)                     # the new copy is not offered
-        self.assertIn('State: handed over, not yet confirmed', done.stdout)
-        self.assertEqual(os.readlink(link), f'{D.STORE}/{first["id"]}/v/{old}')
-        self.assertEqual((link / 'notes.txt').read_text(), 'unrelated work beside the page')
-        self.assertEqual((link / 'style.css').read_bytes(), (self.page / 'style.css').read_bytes())
-        state = self.delivery(first['id'])
-        new = state['latest']
+        state = self.delivery(rid)
+        new = state['target']['version_id']
         self.assertNotEqual(new, old)
-        self.assertEqual((state['current'], state['versions'][old]['state']), (old, 'arrived'))
-        self.assertEqual((state['versions'][new]['state'], state['versions'][new]['received']), ('failed', 5))
-        status = self.show_json('--status', first['id'])['bundles'][0]
-        self.assertEqual((status['states'], status['laptop']['state'], status['laptop']['bad']),
+        self.assertEqual((state['target']['state'], state['target']['received'], state['target']['mismatched'],
+                          state['target']['reasons']), ('failed', 5, ['style.css'], ['hash-mismatch']))
+        self.assertEqual((state['verified']['version_id'], state['last_success_at']), (old, success))
+        self.assertNotEqual(state['last_attempt_at'], success)
+        self.assertNotIn(new, state['versions'])
+        self.assertEqual(self.opened(rid, old, 'notes.txt'), b'unrelated work beside the page')
+        status = self.show_json('--status', rid)['bundles'][0]
+        self.assertEqual((status['states'], status['laptop']['state'], status['laptop']['mismatched_paths']),
                          (['pending'], 'mismatch', ['style.css']))
-        self.assertEqual(status['laptop_current']['version'], old)
-        # The next hand-over sends only the damaged file; the copy it replaces stays as the previous one.
+        # The next hand-over sends only the damaged file; the earlier version stays and still opens.
         log = self.tar_log()
         again = self.show_json(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']['laptop']
-        self.assertEqual((again['state'], again['sent'], again['version']), ('arrived', 1, new))
+        self.assertEqual((again['state'], again['sent'], again['version_id']), ('arrived', 1, new))
         self.assertEqual(self.payloads(log), [['style.css']])
-        self.assertEqual(os.readlink(link), f'{D.STORE}/{first["id"]}/v/{new}')
-        self.assertEqual((link / 'notes.txt').read_text(), 'changed')
-        state = self.delivery(first['id'])
-        self.assertEqual((state['current'], state['previous']), (new, old))
-        self.assertEqual(sorted(p.name for p in (self.store(first['id']) / 'v').iterdir()), sorted([old, new]))
+        self.assertEqual(sorted(p.name for p in (self.store(rid) / 'v').iterdir()), sorted([old, new]))
+        self.assertEqual(self.opened(rid, old, 'notes.txt'), b'unrelated work beside the page')
+        self.assertEqual(self.opened(rid, new, 'notes.txt'), b'changed')
+        self.assertEqual(self.delivery(rid)['verified']['version_id'], new)
 
     def test_an_extra_file_fails_the_check_and_nothing_unchecked_opens(self):
         self.laptop_config()
@@ -686,21 +715,20 @@ class ShowTests(unittest.TestCase):
         self.assertIn('Laptop: 1 files that were not sent are in the new copy; it was not used', done.stdout)
         for line in ('Link (laptop file)', 'last verified copy', 'Laptop: arrival confirmed'):
             self.assertNotIn(line, done.stdout)
-        link = self.laptop_home / 'agent_delivery' / 'analysis'
-        self.assertFalse(os.path.lexists(link))
+        self.assertFalse(os.path.lexists(self.laptop_home / 'agent_delivery' / 'analysis'))
         report = self.show_json('--status')['bundles'][0]
         self.assertEqual((report['states'], report['laptop']['extra'], report['laptop_current']), (['pending'], 1, None))
         state = self.delivery(report['id'])
-        self.assertIsNone(state['current'])
-        self.assertEqual((state['versions'][state['latest']]['state'], state['versions'][state['latest']]['extra']),
-                         ('failed', 1))
+        self.assertEqual((state['verified'], state['last_success_at'], state['versions']), (None, None, {}))
+        self.assertEqual((state['target']['state'], state['target']['extra'], state['target']['extra_count'],
+                          state['target']['reasons']), ('failed', ['extra.bin'], 1, ['extra-files']))
         # Next time the stray file is removed and every file already there is kept: nothing is sent.
         log = self.tar_log()
         done = self.run_show(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})
         self.assertIn('Laptop: arrival confirmed (6 files', done.stdout)
         self.assertIn('Laptop: 0 of 6 files sent; the rest were already there and verified', done.stdout)
         self.assertEqual(self.payloads(log), [[]])
-        self.assertFalse((link / 'extra.bin').exists())
+        self.assertFalse((self.laptop_home / 'agent_delivery' / 'analysis' / 'extra.bin').exists())
 
     def test_a_copy_cut_off_continues_with_only_the_files_that_did_not_arrive(self):
         self.laptop_config()
@@ -709,40 +737,57 @@ class ShowTests(unittest.TestCase):
                              extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': '영상/clip.mp4', 'FAKE_SSH_TAR_LOG': str(log)})
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
-        link = self.laptop_home / 'agent_delivery' / 'analysis'
-        self.assertFalse(os.path.lexists(link))
+        self.assertFalse(os.path.lexists(self.laptop_home / 'agent_delivery' / 'analysis'))
         rid = self.show_json('--status')['bundles'][0]['id']
         state = self.delivery(rid)
-        self.assertEqual((state['current'], state['versions'][state['latest']]['state']), (None, 'receiving'))
-        incoming = self.store(rid) / 'incoming' / state['latest']
-        self.assertEqual((incoming / 'notes.txt').read_text(), 'unrelated work beside the page')
-        self.assertLess((incoming / '영상' / 'clip.mp4').stat().st_size, len(self.video))
+        self.assertEqual((state['verified'], state['target']['state'], state['target']['received'],
+                          state['target']['mismatched']), (None, 'interrupted', 5, ['영상/clip.mp4']))
+        self.assertIn('interrupted', state['target']['reasons'])
         done = self.run_show(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})
         self.assertIn('Laptop: arrival confirmed (6 files', done.stdout)
         self.assertIn('Laptop: 1 of 6 files sent; the rest were already there and verified', done.stdout)
         self.assertEqual([len(sent) for sent in self.payloads(log)], [6, 1])
         self.assertEqual(self.payloads(log)[1], ['영상/clip.mp4'])
-        self.assertEqual((link / '영상' / 'clip.mp4').read_bytes(), self.video)
+        version = self.delivery(rid)['verified']['version_id']
+        self.assertEqual(self.opened(rid, version, '영상/clip.mp4'), self.video)
         self.assertFalse((self.store(rid) / 'incoming').exists())
 
-    def test_the_same_version_again_sends_nothing_and_makes_nothing_new(self):
+    def test_the_same_version_again_keeps_both_ids_and_makes_nothing_new(self):
         self.laptop_config()
         log = self.tar_log()
         first = self.show_json(str(self.page), '--name', 'analysis', extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']
-        version, before = first['laptop']['version'], self.delivery(first['id'])
-        done = self.run_show(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})
-        self.assertIn('Laptop: arrival confirmed (6 files', done.stdout)
-        self.assertIn('Laptop: 0 of 6 files sent', done.stdout)
+        rid, version, before = first['id'], first['laptop']['version_id'], self.delivery(first['id'])
+        again = self.show_json(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']['laptop']
+        self.assertEqual((again['state'], again['sent'], again['reused']), ('arrived', 0, True))
+        self.assertEqual((again['version_id'], again['artifact']['artifact_id']),
+                         (version, first['laptop']['artifact']['artifact_id']))
+        self.assertNotEqual(again['attempt_id'], first['laptop']['attempt_id'])         # a new attempt, the same pair
         self.assertEqual([len(sent) for sent in self.payloads(log)], [6, 0])
-        store = self.store(first['id'])
-        self.assertEqual(sorted(p.name for p in (store / 'v').iterdir()), [version])
-        self.assertEqual(sorted(p.name for p in (store / 'manifests').iterdir()), [version + '.json'])
-        self.assertFalse((store / 'incoming').exists())
+        self.assertEqual(sorted(p.name for p in (self.store(rid) / 'v').iterdir()), [version])
+        self.assertEqual(sorted(p.name for p in (self.store(rid) / 'manifests').iterdir()), [version + '.json'])
+        self.assertFalse((self.store(rid) / 'incoming').exists())
         self.assertEqual(sorted(p.name for p in (self.laptop_home / 'agent_delivery').iterdir()),
                          ['.hearting-delivery', 'analysis', 'index.html'])
-        after = self.delivery(first['id'])
-        self.assertEqual((after['current'], after['previous']), (version, None))
+        after = self.delivery(rid)
+        self.assertEqual((after['verified']['version_id'], after['target']['attempt_id']), (version, again['attempt_id']))
         self.assertEqual(after['versions'][version]['created_at'], before['versions'][version]['created_at'])
+        self.assertEqual(after['versions'][version]['verified_at'], before['versions'][version]['verified_at'])
+
+    def test_the_same_ids_with_other_content_are_kept_as_a_conflict(self):
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid, version = first['id'], first['laptop']['version_id']
+        manifest = self.store(rid) / 'manifests' / f'{version}.json'
+        recorded = manifest.read_text(encoding='utf-8').replace(first['laptop']['bundle_sha256'], '0' * 64)
+        manifest.write_text(recorded, encoding='utf-8')         # as if this version had been sent with other bytes
+        done = self.run_show(str(self.page))
+        self.assertIn('Laptop: not delivered (the laptop holds other content under the same version; left as it is)',
+                      done.stdout)
+        state = self.delivery(rid)
+        self.assertEqual((state['target']['state'], state['verified']['version_id']), ('conflict', version))
+        self.assertEqual((state['conflicts'][-1]['recorded_bundle_sha256'], state['conflicts'][-1]['sent_bundle_sha256']),
+                         ('0' * 64, first['laptop']['bundle_sha256']))
+        self.assertEqual(manifest.read_text(encoding='utf-8'), recorded)            # nothing rewritten
 
     def test_an_earlier_format_folder_still_opens_until_a_checked_version_replaces_it(self):
         self.laptop_config()
@@ -760,19 +805,126 @@ class ShowTests(unittest.TestCase):
         self.assertIn('Laptop: copy incomplete (5/6 files match)', done.stdout)
         self.assertIn('Laptop: the last verified copy still opens: file://' + str(base.resolve() / 'analysis'), done.stdout)
         self.assertFalse(old.is_symlink())
-        self.assertEqual((old / '분석 결과.html').read_text(encoding='utf-8'), 'earlier copy')
+        self.assertEqual(self.delivery(rid)['verified']['version_id'], 'legacy')
         done = self.run_show(str(self.page))
         self.assertIn('Laptop: arrival confirmed', done.stdout)
         self.assertTrue(old.is_symlink())
         self.assertEqual((old / '분석 결과.html').read_text(encoding='utf-8'), self.entry_text)
         state = self.delivery(rid)
-        self.assertRegex(state['previous'], r'^legacy-[0-9a-f]{8}$')
-        kept = self.store(rid) / 'v' / state['previous']
-        self.assertEqual((kept / '분석 결과.html').read_text(encoding='utf-8'), 'earlier copy')
+        legacy = [v for v in state['versions'] if v.startswith('legacy-')]
+        self.assertEqual(len(legacy), 1)
+        self.assertEqual(self.opened(rid, legacy[0], '분석 결과.html'), 'earlier copy'.encode())
         self.assertFalse(theirs.is_symlink())
         self.assertEqual(sorted(p.name for p in theirs.iterdir()), ['.hearting-show', 'index.html'])
 
-    def test_the_list_links_only_a_checked_copy(self):
+    def test_nothing_is_written_under_the_cairn_folder(self):
+        self.laptop_config()
+        cairn = self.laptop_home / 'agent_delivery' / 'cairn' / 'incoming'
+        cairn.mkdir(parents=True)
+        (cairn / 'note.txt').write_text('Cairn\'s own')
+        bundle = self.show_json(str(self.page), '--name', 'cairn')['bundle']
+        self.assertEqual(bundle['laptop']['state'], 'arrived')
+        self.assertEqual(Path(bundle['laptop']['dir']).name, 'cairn-' + bundle['id'])
+        self.assertEqual([str(p.relative_to(cairn.parent)) for p in sorted(cairn.parent.rglob('*'))],
+                         ['incoming', 'incoming/note.txt'])
+
+    def make_deck(self, root, body):
+        (root / 'img').mkdir(parents=True, exist_ok=True)
+        (root / 'type').mkdir(exist_ok=True)
+        (root / 'img' / 'figure.png').write_bytes(b'\x89PNG-figure')
+        (root / 'type' / 'body.woff2').write_bytes(b'wOF2' + bytes(range(64)))
+        (root / 'style.css').write_text('@font-face { font-family: B; src: url("type/body.woff2") } body { font-family: B }')
+        (root / 'index.html').write_text('<!doctype html><link rel="stylesheet" href="style.css">'
+                                         f'<img src="img/figure.png"><p>{body}</p>', encoding='utf-8')
+
+    def test_v1_opens_while_v2_is_cut_or_broken_and_both_open_once_v2_arrives(self):
+        """The three synthetic cases agreed with Cairn (HTML, picture and font)."""
+        self.laptop_config()
+        deck = self.base / 'work' / 'deck'
+        self.make_deck(deck, 'version one')
+        v1 = self.show_json(str(deck), '--name', 'deck')['bundle']
+        rid, one = v1['id'], v1['laptop']['version_id']
+        first_success = self.delivery(rid)['last_success_at']
+        alias = self.laptop_home / 'agent_delivery' / 'deck'
+        # 1. v2 is cut just before its font: v2 does not open, v1 does.
+        self.make_deck(deck, 'version two')
+        log = self.tar_log()
+        done = self.run_show(str(deck), extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': 'type/body.woff2@start',
+                                               'FAKE_SSH_TAR_LOG': str(log)})
+        self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
+        self.assertIn('Laptop: the last verified copy still opens: ' + v1['laptop']['url'], done.stdout)
+        state = self.delivery(rid)
+        two = state['target']['version_id']
+        self.assertEqual((state['target']['state'], state['target']['missing'], state['verified']['version_id']),
+                         ('interrupted', ['type/body.woff2'], one))
+        self.assertEqual(state['target']['reasons'], ['interrupted', 'missing-files'])
+        self.assertEqual(state['last_success_at'], first_success)
+        self.assertNotIn(two, state['versions'])
+        self.assertIn(b'version one', self.opened(rid, one, 'index.html'))
+        self.assertIn(b'version one', (alias / 'index.html').read_bytes())
+        # 2. Only the font is sent again, with other bytes of the same length: v2 fails, v1 still opens.
+        done = self.run_show(str(deck), extra={'FAKE_SSH_MODE': 'flip', 'FAKE_SSH_FLIP': 'type/body.woff2',
+                                               'FAKE_SSH_TAR_LOG': str(log)})
+        self.assertIn('Laptop: copy incomplete (3/4 files match)', done.stdout)
+        self.assertEqual(self.payloads(log)[1], ['type/body.woff2'])
+        state = self.delivery(rid)
+        self.assertEqual((state['target']['state'], state['target']['mismatched'], state['target']['reasons']),
+                         ('failed', ['type/body.woff2'], ['hash-mismatch']))
+        self.assertEqual((state['verified']['version_id'], state['last_success_at']), (one, first_success))
+        self.assertIn(b'version one', (alias / 'index.html').read_bytes())
+        # 3. A whole v2 arrives: v1 and v2 each open their own content, again and again.
+        time.sleep(1.1)                       # the new success is visibly later
+        done = self.run_show(str(deck), extra={'FAKE_SSH_TAR_LOG': str(log)})
+        self.assertIn('Laptop: arrival confirmed (4 files', done.stdout)
+        self.assertEqual(self.payloads(log)[2], ['type/body.woff2'])
+        self.assertIn(b'version one', self.opened(rid, one, 'index.html'))
+        self.assertIn(b'version two', self.opened(rid, two, 'index.html'))
+        self.assertEqual(self.opened(rid, two, 'type/body.woff2'), (deck / 'type' / 'body.woff2').read_bytes())
+        self.assertNotEqual(self.delivery(rid)['last_success_at'], first_success)
+        again = self.show_json(str(deck), extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']['laptop']
+        self.assertEqual((again['state'], again['sent'], self.payloads(log)[3]), ('arrived', 0, []))
+        self.assertEqual(sorted(p.name for p in (self.store(rid) / 'v').iterdir()), sorted([one, two]))
+        # A file changed on the laptop is never written over by sending the same version again.
+        published = self.store(rid) / 'v' / two / 'index.html'
+        published.write_text('edited on the laptop', encoding='utf-8')
+        done = self.run_show(str(deck), extra={'FAKE_SSH_TAR_LOG': str(log)})
+        self.assertIn('Laptop: 1 files changed there after the check were left as they are', done.stdout)
+        self.assertEqual(self.payloads(log)[4], [])
+        self.assertEqual(published.read_text(encoding='utf-8'), 'edited on the laptop')
+        state = self.delivery(rid)
+        self.assertEqual(state['versions'][two]['device_changes'], {'changed': ['index.html']})
+        self.assertIn(b'version one', self.opened(rid, one, 'index.html'))
+        self.assertEqual(sorted(state['versions']), sorted([one, two]))
+
+    def test_the_artifact_id_is_the_producers_and_provenance_is_optional(self):
+        root = self.base / 'proj' / '.agent_reports'
+        cycle = root / 'campaigns' / '2026-12-01_c' / '2026-12-16_cy'
+        page = cycle / 'artifacts' / 'designs' / 'deck'
+        page.mkdir(parents=True)
+        (page / 'index.html').write_text('<title>Deck</title>', encoding='utf-8')
+        sha = hashlib.sha256((page / 'index.html').read_bytes()).hexdigest()
+        (cycle / '.cycle.json').write_text(json.dumps({'campaign_id': 'camp_1', 'cycle_id': 'cyc_ab12'}))
+        opened = root / '.runtime' / 'artifact-producer' / 'v1' / 'open-manifests'
+        opened.mkdir(parents=True)
+        revision = {'artifact_id': 'art_deck', 'artifact_revision_id': 'arev_deck', 'content_digest': 'sha256:' + sha,
+                    'locator': {'kind': 'cycle-relative', 'path': 'artifacts/designs/deck/index.html'}}
+        (opened / 'cyc_ab12.json').write_text(json.dumps({'manifest_id': 'man_1', 'cycle': {'cycle_id': 'cyc_ab12'},
+                                                          'artifact_revisions': [revision]}))
+        ref = D.artifact_ref(str(page), 'index.html', sha)
+        self.assertEqual(ref, {'artifact_id': 'art_deck', 'kind': 'producer', 'locator': 'artifacts/designs/deck/index.html',
+                               'manifest_id': 'man_1', 'cycle_id': 'cyc_ab12', 'artifact_revision_id': 'arev_deck'})
+        extra = D.provenance(str(page), 'index.html', sha, {'title': 'Deck', 'campaign_key': 'c', 'item': 'deck'})
+        self.assertEqual(extra['source'], {'sha256': sha, 'path': 'campaigns/2026-12-01_c/2026-12-16_cy/artifacts/'
+                                                                     'designs/deck/index.html'})
+        self.assertEqual(extra['work'], {'campaign_id': 'camp_1', 'cycle_id': 'cyc_ab12', 'campaign_key': 'c', 'item': 'deck'})
+        self.assertEqual(extra['display_name'], 'Deck')
+        # Not listed by the producer: a stable ID from the path below the root, the same on every call.
+        (opened / 'cyc_ab12.json').write_text(json.dumps({'artifact_revisions': []}))
+        first = D.artifact_ref(str(page), 'index.html', sha)
+        self.assertEqual((first['kind'], first), ('root-path', D.artifact_ref(str(page), 'index.html', None)))
+        self.assertRegex(first['artifact_id'], r'^show_[0-9a-f]{32}$')
+
+    def test_the_list_links_only_a_checked_copy_by_its_fixed_path(self):
         laptop = {'ssh_host': 'localhost', 'dir': '~/agent_delivery'}
         bundle = {'id': 'abcdef12', 'name': 'analysis', 'source': str(self.page), 'entry': '분석 결과.html', 'page': None,
                   'updated': time.time(), 'files': 6, 'bytes': 4436}
@@ -798,16 +950,17 @@ class ShowTests(unittest.TestCase):
         self.assertIn('Not on laptop', row)
         self.assertNotIn('href=', row)
         result, row = deliver()
+        one = result['version_id']
         self.assertEqual(result['state'], 'arrived')
         self.assertIn('On laptop ✓', row)
-        self.assertIn('href="analysis/', row)
+        self.assertIn(f'href="{D.STORE}/abcdef12/v/{one}/', row)
         (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
         result, row = deliver('flip')                       # a newer copy failed: the checked one still opens
-        self.assertEqual((result['state'], result['current']['version']), ('mismatch', result['current']['version']))
-        self.assertNotEqual(result['current']['version'], result['version'])
+        self.assertEqual((result['state'], result['current']['version_id']), ('mismatch', one))
+        self.assertNotEqual(result['version_id'], one)
         self.assertIn('Last verified copy', row)
         self.assertNotIn('On laptop ✓', row)
-        self.assertIn('href="analysis/', row)
+        self.assertIn(f'href="{D.STORE}/abcdef12/v/{one}/', row)
 
     def test_user_config_is_validated_and_reported(self):
         with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}):
