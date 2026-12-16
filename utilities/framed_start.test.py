@@ -11,6 +11,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -767,6 +768,42 @@ class RuntimeBuiltInterviewTest(StartBase):
         self.assertEqual([o.get(FI.PROPOSAL_MARK) for o in questions[0]["options"]], ["frame", None])
         self.assertTrue(all(q["question"] == "" and q["why"] == "" for q in questions))   # wording is the session's
 
+    def test_same_graph_distinct_completion_selects_and_replays_the_marked_brief(self):
+        first = {**DIRECT, "done_when": ["first result"], "verify": "check first"}
+        second = {**DIRECT, "done_when": ["second result"], "verify": "check second",
+                  "hands_over": ["second report"]}
+        self.set_briefs(first, second)
+        questions = self.built()
+        self.assertEqual(questions[0]["kind"], "choice")
+        interview = self.submit(self.worded(questions), {FI.ROUTE_QUESTION_ID: 1})
+        rows = W._proposal_rows(self.route, self.jobs, *W._framed_cycle(self.route))
+        options = interview["route_proposals"]["by_option"]
+        for ordered in (rows, list(reversed(rows))):
+            for index, node in enumerate(F.FRAME_IDS):
+                label = f"Option {index}"
+                self.assertEqual(W._selected_proposal_row(ordered, interview, label, options[label])["node"], node)
+        self.assertIsNone(W._selected_proposal_row(rows, interview, "Option 1",
+                                                  {**options["Option 1"], "execution_scope": "report"}))
+        self.assertEqual(self.settle()["state"], "inline")
+        record = self.record()
+        self.assertEqual(record["decision"]["proposal"]["legs"][0]["verify"], "check second")
+        selected = [row for row in record["decision"]["proposals"] if row.get("selected")]
+        self.assertEqual([row["node"] for row in selected], ["frame-alternative"])
+        route = json.loads(self.leg_routes()[0].read_text(encoding="utf-8"))
+        plan = RP.leg_plan(route)
+        self.assertTrue(plan["adopted_brief"].endswith("shards/frame-alternative/direction-brief.md"))
+        self.assertEqual(plan["leg"]["hands_over"], ["second report"])
+        self.settle()
+        self.assertEqual(self.record()["digest"], record["digest"])
+        self.assertEqual(len(self.leg_routes()), 1)
+
+    def test_legacy_sparse_same_graph_choice_does_not_guess_between_distinct_plans(self):
+        self.set_briefs({**DIRECT, "verify": "check first"}, {**DIRECT, "verify": "check second"})
+        self.set_interview({"legs": [DIRECT]})
+        self.settle()
+        self.assertEqual(self.record()["decision"]["selected"], RP.NONE)
+        self.assertEqual(self.record()["decision"]["reason"], "proposal-not-verified")
+
     def test_different_proposals_get_one_choice_per_brief_and_each_selects_its_own_route(self):
         for choice, expected in ((0, "inline"), (1, "running")):
             with self.subTest(choice=choice):
@@ -1297,7 +1334,9 @@ class LegPlanTest(StartBase):
         self.assertNotIn("items.json", owner)
         test_node = next(n["id"] for n in route["nodes"] if str(n.get("unit") or "").startswith("qa/"))
         primary = str(self.root / "test-report.md")
-        verifier = WB.plan_leg_prompt(route, test_node, primary)
+        with mock.patch.object(RP, "leg_plan", wraps=RP.leg_plan) as read_plan:
+            verifier = WB.plan_leg_prompt(route, test_node, primary)
+        self.assertEqual(read_plan.call_count, 1)
         self.assertIn(f"`{primary}.items.json`", verifier)
         self.assertIn('"route_id": "' + route["route_id"] + '"', verifier)
         self.assertEqual(WB.plan_leg_prompt({**route, "route_plan": None}, test_node), "")
@@ -2257,6 +2296,15 @@ class SelectionPinInheritanceTest(PinnedStartBase):
 
 
 class CatalogueInputTest(F.FramedBase):
+    @staticmethod
+    def expand(catalogue):
+        return [{**recipe, "borrowable": [catalogue["borrowable_parts"][key] for key in recipe["borrowable"]]}
+                for recipe in catalogue["recipes"]]
+
+    @staticmethod
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
     def test_a_frame_leg_gets_the_request_the_hints_and_the_full_catalogue_from_the_same_source_as_stages(self):
         route = self.compose(capability="autopilot-spec", graph="plan,execute",
                              work_request={"text": "Make the thing", "owner_harness": None})
@@ -2269,13 +2317,68 @@ class CatalogueInputTest(F.FramedBase):
         registry = R.TOPO.load_registry()
         expected = [R.stages_block(registry, r) for r in registry["recipes"]
                     if r["capability"] not in R.TOPO.COMPILER_INTERNAL_CAPABILITIES]
-        self.assertEqual(json.loads(block), json.loads(json.dumps(expected)))
+        catalogue = json.loads(block)
+        expanded = self.expand(catalogue)
+        self.assertEqual(expanded, expected)
+        self.assertEqual(self.canonical(expanded), self.canonical(expected))
+        self.assertLess(len(block.encode("utf-8")), len(self.canonical(expected)))
+        self.assertIn("ordered borrowable keys are its allow-list", text)
+        code = next(b for b in expanded if b["capability"] == "autopilot-code")
+        borrowed = {row["part"]: row for row in code["borrowable"]}
+        self.assertEqual(borrowed["autopilot-lab:full-run"]["start_approval"], "full-run")
+        self.assertIsNone(borrowed["autopilot-lab:host-run"]["start_approval"])
+        self.assertTrue(all(row["part"] != "autopilot-code:execute"
+                            for recipe in expanded for row in recipe["borrowable"]))
+        draft = next(b for b in expanded if b["capability"] == "autopilot-draft")
+        own_review = next(row for row in draft["nodes"] if row["part"] == "autopilot-draft:quality-review")
+        self.assertNotEqual(own_review, borrowed["autopilot-draft:quality-review"])
         self.assertIn("autopilot-lab", block)
         self.assertIn('"start_approval":"full-run"', block)
         self.assertNotIn("route-frame", block)
         self.assertNotIn('"capability":"unit"', block)
         self.assertIn("do not read another leg's brief", text)
         self.assertEqual(text, W.frame_task_text(route))
+
+    def test_conflicting_definitions_reserve_real_ids_and_reuse_variants_in_order(self):
+        first = {"part": "가:x", "values": [1, 2], "start_approval": None}
+        variant = {"part": "가:x", "values": [2, 1], "start_approval": "승인"}
+        real_suffix = {"part": "가:x#2", "values": []}
+        blocks = [{"name": "one", "nodes": [first], "borrowable": [first, variant, real_suffix, variant]},
+                  {"name": "empty", "nodes": [], "borrowable": []},
+                  {"name": "two", "nodes": [], "borrowable": [variant, first]}]
+        before = copy.deepcopy(blocks)
+        catalogue = W._frame_catalogue(blocks)
+        self.assertEqual([r["borrowable"] for r in catalogue["recipes"]],
+                         [["가:x", "가:x#3", "가:x#2", "가:x#3"], [], ["가:x#3", "가:x"]])
+        self.assertEqual(self.canonical(self.expand(catalogue)), self.canonical(before))
+        self.assertEqual(blocks, before)
+
+    def test_old_and_new_first_prompt_bytes_survive_interrupted_launch_and_reentry(self):
+        for old in (True, False):
+            with self.subTest(old=old):
+                route, path = self.admitted(slug="prompt-old" if old else "prompt-new")
+                text = W.frame_task_text(route)
+                if old:
+                    catalogue = json.loads(text.split("```json\n", 1)[1].split("\n```", 1)[0])
+                    encoded = self.canonical(self.expand(catalogue)).decode("utf-8")
+                    text = text.replace(self.canonical(catalogue).decode("utf-8"), encoded)
+                    text = text.replace("Each recipe's ordered borrowable keys are its allow-list: resolve them in borrowable_parts and use each row's part in the graph.\n", "")
+                prompt_path = W._decision_home(route["artifact_root"]) / f"{route['route_id']}.frame-prompt.md"
+                if old:
+                    prompt_path.parent.mkdir(parents=True, exist_ok=True)
+                    prompt_path.write_bytes(text.encode("utf-8"))
+                else:
+                    self.assertEqual(W._frame_prompt_file(route), prompt_path)
+                before = prompt_path.read_bytes()
+                self.assertEqual(before, text.encode("utf-8"))
+                digest = hashlib.sha256(before).hexdigest()
+                commands = []
+                for node in (F.FRAME_IDS[0], F.FRAME_IDS[1], F.FRAME_IDS[0]):
+                    W._start(route, path, self.jobs, node, None,
+                             lambda command, **kw: commands.append(command) or subprocess.CompletedProcess(command, 1, "", "interrupted"))
+                self.assertEqual([Path(c[c.index("--prompt-file") + 1]) for c in commands], [prompt_path] * 3)
+                self.assertEqual(prompt_path.read_bytes(), before)
+                self.assertEqual(hashlib.sha256(prompt_path.read_bytes()).hexdigest(), digest)
 
     def test_recipe_internal_and_quick_frames_get_the_same_unit_prompt_and_catalogue(self):
         for shape, graph in (("staged", None), ("solo", None)):
@@ -2948,6 +3051,46 @@ class InterruptionTest(OwnCheckout, StartBase):
         self.assertEqual({k: v for k, v in second.items() if k != "route_decision"},
                          {k: v for k, v in first.items() if k != "route_decision"})
         self.assertEqual((self.record_path().read_bytes(), self.registry_rows(), [p.name for p in self.leg_routes()]), before)
+
+    def test_selected_same_graph_brief_survives_crash_and_resume(self):
+        for boundary in ("after-intent-save", "after-decision-write", "after-route-publish", "after-first-start"):
+            with self.subTest(boundary=boundary):
+                self.tearDown()
+                self.setUp()
+                self.set_briefs({**CODE_STAGED, "verify": "first check"},
+                                {**CODE_STAGED, "verify": "chosen check", "done_when": ["chosen result"]})
+                def readiness(route, jobs):
+                    return {"tuples": [{**T.nested("claude", "codex"), "checked_worktree": str(Path(route["cwd"]).resolve())}],
+                            "candidates": T.registered_headless()["candidates"]}
+                with mock.patch.object(R, "proposal_readiness", side_effect=readiness):
+                    rows = W._proposal_rows(self.route, self.jobs, *W._framed_cycle(self.route))
+                questions = W._interview_questions(rows)
+                for number, item in enumerate(questions):
+                    item.update(topic=f"topic {number}", question=f"Question {number}?", why="Choose.")
+                    for at, option in enumerate(item["options"]):
+                        option.update(label=f"Option {at}", means=f"Option {at}")
+                interview = {"schema": FI.SCHEMA, "route_id": self.route["route_id"], "round": 1,
+                             "summary": "-", "understanding": "Do the requested work.",
+                             "brief": {"problem": "p", "outcome": "o", "affected": "a", "constraints": "c", "open": ""},
+                             "questions": questions}
+                with mock.patch.object(R, "proposal_readiness", side_effect=readiness):
+                    interview, errors = W._marked_route_proposals(self.route, self.jobs, interview)
+                self.assertEqual(errors, [])
+                self.assertIn("route_proposals", interview, (questions, rows))
+                answers = {"schema": FI.ANSWERS_SCHEMA, "route_id": self.route["route_id"], "round": 1,
+                           "actor_kind": "user", "understanding_confirmed": True, "correction": "",
+                           "answers": {FI.ROUTE_QUESTION_ID: {"choice": 1, "note": ""}}}
+                base = Path(self._tmp.name)
+                (base / "interview.json").write_text(json.dumps(interview), encoding="utf-8")
+                (base / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
+                self.assertEqual(self.run_driver(boundary).returncode, CRASH_EXIT)
+                result = self.result_of(self.run_driver())
+                self.assertEqual(result.get("state"), "running", (result, self.record()["decision"]))
+                self.assert_settled_once(result)
+                record = self.record()
+                self.assertEqual(record["decision"]["proposal"]["legs"][0]["verify"], "chosen check")
+                route = json.loads(self.leg_routes()[0].read_text(encoding="utf-8"))
+                self.assertTrue(RP.leg_plan(route)["adopted_brief"].endswith("frame-alternative/direction-brief.md"))
 
     def test_a164_6_every_boundary_resumes_to_one_record_one_route_and_one_attempt(self):
         for boundary in BOUNDARIES:

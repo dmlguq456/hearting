@@ -1803,6 +1803,20 @@ record in that session. A resumed input can show that nothing changed only if it
 start of the previous result, request or recovery context. If the archive ends earlier, comparison stops
 there. Later confirmed deliveries still count, and the session continues even without a comparison.
 
+For a later owner request after PASS, when the earlier session ended above the 700K work boundary
+(`context_alert.THRESHOLDS[1]`) and its sealed summary is available, start `fresh:context-boundary`
+with that summary. Bounded context measurement uses Claude transcripts and Codex supervisor logs or
+rollouts; OpenCode and unmeasurable sessions keep the existing resume decision. In-flight recovery and unit
+turns keep their existing session decisions.
+
+A fresh owner session on any harness, for a later request or for a replacement of a later turn, gets the
+route's earlier requests and corrections as one oldest-first list in which the later item holds and which
+outranks saved preferences; a later turn's own request comes after it. A correction is listed as one only when an
+owner is recorded to have received it, including an answer a replacement was started with. A replacement
+follows the request as written unless the recovery context or later history confirms a correction to it.
+Uncertain deliveries appear separately and carry no instructions. The prompt identifies missing registry
+rows, unreadable records and omissions due to size.
+
 ### §5.11. Commit and Push Policy for `<agent-home>`
 
 Fleet's two-hex session numbers have one shared resolver,
