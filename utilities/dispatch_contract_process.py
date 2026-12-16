@@ -1277,6 +1277,7 @@ class ProcessTableScan:
     error: str = ""
     tag_access_errors: tuple[tuple[int, str, str], ...] = ()
     tag_access_cgroups: tuple[tuple[tuple[int, str], str], ...] = ()
+    tag_access_ancestors: tuple[tuple[tuple[int, str], _TaggedAncestor], ...] = ()
 
 
 _PROCESS_TABLE_SCAN: contextvars.ContextVar = contextvars.ContextVar(
@@ -1305,6 +1306,7 @@ def scan_process_table() -> ProcessTableScan:
     group_errors: list[tuple[int, int | None, str]] = []
     tag_access_errors: list[tuple[int, str, str]] = []
     tag_access_cgroups: list[tuple[tuple[int, str], str]] = []
+    tag_access_ancestors: list[tuple[tuple[int, str], _TaggedAncestor]] = []
     try:
         entries = tuple(Path("/proc").iterdir())
     except OSError as exc:
@@ -1371,6 +1373,9 @@ def scan_process_table() -> ProcessTableScan:
                     cgroup = _denied_process_cgroup(entry, stable_start)
                     if cgroup:
                         tag_access_cgroups.append(((pid, stable_start), cgroup))
+                    ancestor = _readable_tagged_ancestor(entry, stable_start)
+                    if ancestor is not None:
+                        tag_access_ancestors.append(((pid, stable_start), ancestor))
                 continue
             incomplete_reason = f"procfs-environ:{entry.name}:{exc.errno or 'error'}"
             continue
@@ -1388,6 +1393,7 @@ def scan_process_table() -> ProcessTableScan:
         tuple(group_errors),
         tag_access_errors=tuple(tag_access_errors),
         tag_access_cgroups=tuple(tag_access_cgroups),
+        tag_access_ancestors=tuple(tag_access_ancestors),
     )
 
 
@@ -1470,10 +1476,11 @@ def _tagged_descendants_from_scan(
             "unverifiable", (), "observer-namespace-mismatch"
         )
     cgroups = dict(scan.tag_access_cgroups)
+    ancestors = dict(scan.tag_access_ancestors)
     blocking = [(pid, reason) for pid, start, reason in scan.tag_access_errors
                 if pid not in excluded_pids and not _denied_process_outside_attempt(
                     start, metadata, host_complete=host_complete,
-                    cgroup=cgroups.get((pid, start), ""))]
+                    cgroup=cgroups.get((pid, start), ""), ancestor=ancestors.get((pid, start)))]
     if blocking:
         return ProcessGroupObservation("unverifiable", (), blocking[0][1], _blocker_word(blocking))
     return ProcessGroupObservation("empty")
@@ -1540,7 +1547,8 @@ def _in_user_manager_scope(entry: Path) -> bool:
 
 def _tag_access_observation(entry: Path, start: str = "") -> tuple[str, str]:
     """Only another UID, a fork across a UID boundary, the user's service manager scope, or an
-    adjacent stable birth observation may exclude denial."""
+    adjacent stable birth observation may exclude denial here; the per-attempt rules of
+    `_denied_process_outside_attempt` read the stable birth, cgroup and nearest readable ancestor."""
     try:
         if entry.stat().st_uid != os.getuid():
             return "", ""
@@ -1583,6 +1591,102 @@ def _denied_process_cgroup(entry: Path, stable_start: str) -> str:
     return path if current == stable_start else ""
 
 
+_TAGGED_ANCESTOR_HOPS = 16
+# Hearting's own child subreapers. With a PID-namespace init they are the parents that may
+# hold an adopted orphan, whose environment came from a dead parent and not from them.
+_SUBREAPER_SCRIPTS = frozenset({
+    "model-worker-governor.py", "verification-background-lease.py", "first-journey.py",
+})
+
+
+@dataclass(frozen=True)
+class _TaggedAncestor:
+    """The nearest readable ancestor of a denied same-UID process: start ticks, attempt tags, environment."""
+
+    start: int
+    tags: frozenset[str]
+    environ: bytes
+
+
+def _stat_fields(path: Path) -> list[str]:
+    raw = (path / "stat").read_text(encoding="utf-8")
+    return raw[raw.rfind(")") + 2:].split()
+
+
+def _may_hold_adopted_orphan(path: Path) -> bool:
+    """A PID-namespace init or a Hearting subreaper may be a process's adopter instead of its forker."""
+
+    status = (path / "status").read_text(encoding="utf-8")
+    nspid = next(line.split()[1:] for line in status.splitlines() if line.startswith("NSpid:"))
+    if not nspid or nspid[-1] == "1":
+        return True
+    argv = (path / "cmdline").read_bytes().split(b"\0")
+    head = argv[:argv.index(b"--")] if b"--" in argv else argv
+    return any(Path(arg.decode("utf-8", "replace")).name in _SUBREAPER_SCRIPTS for arg in head)
+
+
+def _readable_tagged_ancestor(entry: Path, stable_start: str) -> _TaggedAncestor | None:
+    """The nearest readable ancestor of a denied same-UID process, or None.
+
+    Walks the live parent chain over denied same-UID parents only, at most 16 hops. Every hop
+    needs ppid > 1, a parent directory owned by this UID, a parent no younger than its child,
+    the child's start ticks unchanged, and a parent that cannot have adopted the child
+    (`_may_hold_adopted_orphan`). The first readable parent counts only if its start ticks and
+    the child's ppid read the same again after its environment. Any failed read or mismatch
+    is None. It names no attempt; `_younger_other_attempt_ancestor` judges it.
+    """
+
+    if not stable_start.isdigit():
+        return None
+    prefix = f"{ATTEMPT_DESCENDANT_ENV}=".encode()
+    child, child_start = entry, int(stable_start)
+    try:
+        for _hop in range(_TAGGED_ANCESTOR_HOPS):
+            fields = _stat_fields(child)
+            ppid = int(fields[1])
+            if int(fields[19]) != child_start or ppid <= 1:
+                return None
+            parent = entry.parent / str(ppid)
+            parent_start = int(_stat_fields(parent)[19])
+            if (parent_start > child_start or parent.stat().st_uid != os.getuid()
+                    or _may_hold_adopted_orphan(parent)):
+                return None
+            try:
+                environ = (parent / "environ").read_bytes()
+            except PermissionError:
+                child, child_start = parent, parent_start
+                continue
+            again = _stat_fields(child)
+            if (int(_stat_fields(parent)[19]) != parent_start or int(again[1]) != ppid
+                    or int(again[19]) != child_start):
+                return None
+            tags = frozenset(item[len(prefix):].decode("utf-8", "replace")
+                             for item in environ.split(b"\0") if item.startswith(prefix))
+            return _TaggedAncestor(parent_start, tags, environ)
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    return None
+
+
+def _younger_other_attempt_ancestor(ancestor: _TaggedAncestor | None, metadata: dict[str, str]) -> bool:
+    """The denied process hangs, over denied parents only, under another attempt's process born
+    after this exact local child.
+
+    An environment passes from parent to child only, and this child's own ancestors are older
+    than it, so the denied process cannot carry this attempt's tag. The ancestor must carry
+    only non-empty tags, none of them this attempt's, and name this attempt nowhere in its
+    environment, so a worker this attempt launched (`AGENT_DISPATCH_PARENT_ATTEMPT_ID`) is not
+    one."""
+
+    attempt_id = metadata.get("attempt_id", "")
+    origin = metadata.get("pid_start", "")
+    return bool(ancestor is not None and attempt_id and isinstance(origin, str) and origin.isdigit()
+                and ancestor.tags and all(ancestor.tags)
+                and attempt_id.encode() not in ancestor.environ
+                and ancestor.start > int(origin)
+                and attempt_scan_namespace_authority(metadata))
+
+
 def _service_cgroup_outside_launch(cgroup: str, metadata) -> bool:
     """A denied process in a systemd service unit disjoint from the recorded launch cgroup is not a descendant."""
 
@@ -1608,10 +1712,12 @@ def _lineage_empty_fact(metadata: dict[str, str]) -> bool:
 
 
 def _denied_process_outside_attempt(
-    start: str, metadata: dict[str, str], *, host_complete=False, cgroup: str = ""
+    start: str, metadata: dict[str, str], *, host_complete=False, cgroup: str = "",
+    ancestor: _TaggedAncestor | None = None,
 ) -> bool:
-    """A denied process born before this exact local child, or running in a systemd service
-    unit disjoint from the cgroup recorded at launch, is not its descendant."""
+    """A denied process born before this exact local child, running in a systemd service
+    unit disjoint from the cgroup recorded at launch, or hanging under another attempt's
+    process born after that child (`_younger_other_attempt_ancestor`), is not its descendant."""
     if not metadata.get('pid') and metadata.get('launch_outcome') in {'never-launched', 'reaped-before-publish'}:
         return True  # atomic fenced outcome: no payload could create a descendant
     if (metadata.get("launch_claimed") == "0"
@@ -1629,6 +1735,8 @@ def _denied_process_outside_attempt(
     if _lineage_empty_fact(metadata):
         return True
     if _service_cgroup_outside_launch(cgroup, metadata):
+        return True
+    if _younger_other_attempt_ancestor(ancestor, metadata):
         return True
     origin = metadata.get("pid_start", "")
     authority = attempt_scan_namespace_authority(metadata) or (
@@ -1653,9 +1761,12 @@ def attempt_tagged_descendants(
     from anywhere else the tagged processes may simply be invisible, so that
     case is ``unverifiable`` rather than a false death. Only a verified different
     UID, a fork by a live parent under another real UID (`_forked_across_uid_boundary`),
-    an adjacent stable birth earlier than this exact local child, or a systemd
+    an adjacent stable birth earlier than this exact local child, a systemd
     `.service` unit disjoint from the cgroup recorded at launch (`launch_cgroup_b64`,
-    same cgroup namespace), excludes a denied environment. Readable positive tags always win. ``host_complete`` is used only once the
+    same cgroup namespace), or a nearest readable ancestor, reached over denied same-UID
+    parents that cannot have adopted it, that carries another attempt's tag, names this
+    attempt nowhere and was born after this exact local child (`_readable_tagged_ancestor`),
+    excludes a denied environment. Readable positive tags always win. ``host_complete`` is used only once the
     recorded namespaces are extinct (`attempt_process_quiescence`): then a
     complete walk by a host-like observer, which sees every namespace, is the
     one that may answer ``empty``.
@@ -1713,7 +1824,8 @@ def attempt_tagged_descendants(
                 stable_start, reason = _tag_access_observation(entry, start)
                 if reason:
                     access_errors.append((int(entry.name), stable_start, reason,
-                                          _denied_process_cgroup(entry, stable_start)))
+                                          _denied_process_cgroup(entry, stable_start),
+                                          _readable_tagged_ancestor(entry, stable_start)))
                 continue
             incomplete_reason = f"procfs-environ:{entry.name}:{exc.errno or 'error'}"
             continue
@@ -1733,8 +1845,9 @@ def attempt_tagged_descendants(
         return ProcessGroupObservation(
             "unverifiable", (), "observer-namespace-mismatch"
         )
-    blocking = [(pid, reason) for pid, start, reason, cgroup in access_errors if not _denied_process_outside_attempt(
-        start, metadata, host_complete=host_complete, cgroup=cgroup)]
+    blocking = [(pid, reason) for pid, start, reason, cgroup, ancestor in access_errors
+                if not _denied_process_outside_attempt(
+                    start, metadata, host_complete=host_complete, cgroup=cgroup, ancestor=ancestor)]
     if blocking:
         return ProcessGroupObservation('unverifiable', (), blocking[0][1], _blocker_word(blocking))
     return ProcessGroupObservation("empty")

@@ -14,6 +14,7 @@ sys.path.insert(0,str(P.parent))
 sys.path.insert(0,str(ROOT/"tools"))
 from fixture_processes import reap, unique_attempt_id  # noqa: E402
 import dispatch_contract as D
+import dispatch_contract_process as PROC
 from replica_batch_contract import build_manifest
 from split_module_fixture import patch_split
 
@@ -5563,6 +5564,206 @@ class DrainReceiptDeniedEnvironTest(unittest.TestCase):
                     ("unverifiable",f"procfs-environ:{self.late.pid}:{errno.EIO}"))
    self.assertEqual(D.attempt_process_quiescence(self.sealed,terminal_receipt=True).reason,
                     "attempt-descendant-unverifiable")
+
+
+# A root that forks `levels` descendants one below the other, each `gap` seconds after its
+# parent; with `hide` the deepest makes itself non-dumpable (its environment then reads EACCES).
+DENIED_CHAIN = (
+ "import ctypes, os, sys, time\n"
+ "levels, gap, hide = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3] == '1'\n"
+ "level = child = 0\n"
+ "while level < levels:\n"
+ "    time.sleep(gap)\n"
+ "    child = os.fork()\n"
+ "    if child:\n"
+ "        break\n"
+ "    level += 1\n"
+ "if hide and level == levels and ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:\n"
+ "    os._exit(3)\n"
+ "os.write(1, b'%d %d\\n' % (level, os.getpid()))\n"
+ "os.read(0, 1)\n"
+ "if child:\n"
+ "    os.waitpid(child, 0)\n"
+ "os._exit(0)\n"
+)
+
+
+@contextlib.contextmanager
+def denied_chain(test, levels, *, env, hide=False, extra=()):
+    """Yield `{level: (pid, start)}` of a running chain whose root has exactly `env` as its dispatch values."""
+    base = {key: value for key, value in os.environ.items() if not key.startswith("AGENT_")}
+    root = subprocess.Popen([sys.executable, "-c", DENIED_CHAIN, str(levels), "0.05", "1" if hide else "0", *extra],
+                            env={**base, **env}, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    found = {}
+    try:
+        pending = b""
+        deadline = time.monotonic() + 10
+        while len(found) <= levels and time.monotonic() < deadline:
+            if not select.select([root.stdout], [], [], 0.5)[0]:
+                continue
+            chunk = os.read(root.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                level, pid = map(int, line.split())
+                found[level] = (pid, D.process_start_ticks(pid))
+        test.assertEqual(sorted(found), list(range(levels + 1)), "the process chain did not start")
+        yield found
+    finally:
+        root.stdin.close()
+        try:
+            root.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            for pid, _start in found.values():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, 9)
+            root.wait(timeout=5)
+        root.stdout.close()
+
+
+class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
+ """A same-UID process whose environment cannot be read is outside an attempt when its nearest
+ readable ancestor, reached over denied same-UID parents that cannot have adopted it, carries
+ another attempt's tag, names this attempt nowhere and was born after the attempt: another
+ task's sandbox. Anything else keeps today's unverifiable answer."""
+
+ def setUp(self):
+  proc=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"],start_new_session=True)
+  self.plain=dict(D.process_launch_identity(proc.pid),pgid=str(proc.pid),
+                  attempt_id=unique_attempt_id("att-younger-ancestor"),launch_lifecycle="detached")
+  proc.terminate();proc.wait(timeout=5)
+  self.other=unique_attempt_id("att-other-task")
+  time.sleep(0.05)   # every chain below is born at a later clock tick than this attempt
+
+ def chain(self,levels=1,env=None,**kwargs):
+  return denied_chain(self,levels,env={D.ATTEMPT_DESCENDANT_ENV:self.other} if env is None else env,**kwargs)
+
+ def denied(self,*pids):
+  real=Path.read_bytes
+  targets={f"/proc/{pid}/environ" for pid in pids}
+  def read_bytes(path):
+   if str(path) in targets:
+    raise PermissionError(errno.EACCES,"denied")
+   return real(path)
+  return mock.patch.object(Path,"read_bytes",read_bytes)
+
+ def stat_fields(self,change):
+  """The ancestor walk's stat reads, `change(fields, pid, nth read of that pid)` applied."""
+  real=PROC._stat_fields
+  reads={}
+  def fields(path):
+   pid=int(path.name);reads[pid]=reads.get(pid,0)+1
+   return change(list(real(path)),pid,reads[pid])
+  return mock.patch.object(PROC,"_stat_fields",fields)
+
+ def probes(self,metadata,preserved=frozenset()):
+  """Single-shot and batch answers for the same row."""
+  single=D.attempt_tagged_descendants(metadata,preserved=preserved)
+  with D.process_table_scan_scope():
+   batch=D.attempt_tagged_descendants(metadata,preserved=preserved)
+  self.assertEqual((single.state,single.reason,single.blocker),(batch.state,batch.reason,batch.blocker))
+  return single
+
+ def unverifiable(self,metadata,pid,preserved=frozenset()):
+  probe=self.probes(metadata,preserved)
+  self.assertEqual((probe.state,probe.reason,probe.blocker),
+                   ("unverifiable",f"procfs-environ:{pid}:same-uid-unobservable",f"blocker_pid={pid}"))
+
+ def test_an_unreadable_process_under_a_younger_ancestor_of_another_attempt_is_outside_the_attempt(self):
+  with self.chain() as chain,self.denied(chain[1][0]):
+   self.assertGreater(int(chain[0][1]),int(self.plain["pid_start"]))
+   self.assertEqual(self.probes(self.plain).state,"empty")
+   self.assertEqual(D.attempt_process_quiescence(self.plain,terminal_receipt=True).state,"quiescent")
+
+ def test_two_unreadable_levels_under_a_younger_tagged_ancestor_are_outside_the_attempt(self):
+  # A network sandbox's outer stage and its fork child, both denied.
+  with self.chain(2) as chain,self.denied(chain[1][0],chain[2][0]):
+   probe=self.probes(self.plain)
+   self.assertEqual((probe.state,probe.blocker),("empty",""))
+
+ def test_an_unreadable_orphan_under_an_older_tagged_subreaper_stays_unverifiable(self):
+  # An ancestor no younger than the attempt may be its launch path (a governor that adopted its orphan).
+  with self.chain() as chain,self.denied(chain[1][0]):
+   for born in (chain[0][1],str(int(chain[0][1])+1)):
+    self.unverifiable(dict(self.plain,pid_start=born),chain[1][0])
+
+ def test_an_ancestor_that_may_have_adopted_the_process_keeps_it_unverifiable(self):
+  # A Hearting subreaper or a PID-namespace init may hold an orphan whose environment it never gave.
+  with self.chain(extra=("/opt/hearting/utilities/model-worker-governor.py",)) as chain,self.denied(chain[1][0]):
+   self.unverifiable(self.plain,chain[1][0])
+  with self.chain() as chain,self.denied(chain[1][0]):
+   real=Path.read_text
+   target=f"/proc/{chain[0][0]}/status"
+   def read_text(path,*args,**kwargs):
+    text=real(path,*args,**kwargs)
+    if str(path)==target:
+     return "".join(f"NSpid:\t{chain[0][0]}\t1\n" if line.startswith("NSpid:") else line+"\n"
+                    for line in text.splitlines())
+    return text
+   with mock.patch.object(Path,"read_text",read_text):
+    self.unverifiable(self.plain,chain[1][0])
+
+ def test_an_ancestor_that_names_this_attempt_keeps_the_process_unverifiable(self):
+  own=self.plain["attempt_id"]
+  with self.chain(env={D.ATTEMPT_DESCENDANT_ENV:own}) as chain,self.denied(chain[1][0]):
+   self.assertEqual(self.probes(self.plain).state,"populated")   # the ancestor is this attempt's member
+   self.unverifiable(self.plain,chain[1][0],preserved=frozenset({chain[0]}))
+  with self.chain(env={D.ATTEMPT_DESCENDANT_ENV:self.other,"AGENT_DISPATCH_PARENT_ATTEMPT_ID":own}) as chain, \
+       self.denied(chain[1][0]):
+   self.unverifiable(self.plain,chain[1][0])   # a worker this attempt launched
+
+ def test_an_untagged_or_unstable_ancestor_chain_keeps_todays_answer(self):
+  for env in ({},{D.ATTEMPT_DESCENDANT_ENV:""}):
+   with self.subTest(env=env),self.chain(env=env) as chain,self.denied(chain[1][0]):
+    self.unverifiable(self.plain,chain[1][0])
+  with self.chain() as chain,self.denied(chain[1][0]):
+   root,child=chain[0][0],chain[1][0]
+   def edit(pid,index,value,every=1):
+    def change(fields,read_pid,nth):
+     if read_pid==pid and nth%every==0:
+      fields[index]=value(fields[index])
+     return fields
+    return change
+   def fail(fields,read_pid,_nth):
+    if read_pid==root:
+     raise OSError(errno.EIO,"io")
+    return fields
+   variants={
+    "parent-younger-than-child":edit(root,19,lambda _start:str(int(chain[1][1])+1)),
+    "parent-is-init":edit(child,1,lambda _ppid:"1"),
+    "parent-start-changed-while-read":edit(root,19,lambda start:str(int(start)+1),every=2),
+    "child-ppid-changed-while-read":edit(child,1,lambda ppid:str(int(ppid)+1),every=2),
+    "read-failed-while-walking":fail,
+   }
+   for name,change in variants.items():
+    with self.subTest(name),self.stat_fields(change):
+     self.unverifiable(self.plain,child)
+   real=Path.stat
+   def other_uid(path,*args,**kwargs):
+    result=real(path,*args,**kwargs)
+    if str(path)==f"/proc/{root}":
+     values=list(result[:10]);values[4]=result.st_uid+1
+     return os.stat_result(values)
+    return result
+   with self.subTest("parent-under-another-uid"),mock.patch.object(Path,"stat",other_uid):
+    self.unverifiable(self.plain,child)
+
+ def test_a_real_non_dumpable_child_of_a_younger_other_attempt_process_is_outside(self):
+  with self.chain(hide=True) as chain:
+   parent,child=chain[0],chain[1]
+   try:
+    Path(f"/proc/{child[0]}/environ").read_bytes()
+   except PermissionError:
+    pass
+   else:
+    self.skipTest("this observer reads a non-dumpable process's environment")
+   self.assertGreater(int(parent[1]),int(self.plain["pid_start"]))
+   self.assertEqual(self.probes(self.plain).state,"empty")
+   # The same structure seen by an attempt born after that parent and no later than the child.
+   probe=self.probes(dict(self.plain,pid_start=str(int(parent[1])+1)))
+   self.assertEqual((probe.state,probe.reason),
+                    ("unverifiable",f"procfs-environ:{child[0]}:same-uid-unobservable"))
 
 
 class LaunchCgroupDeniedEnvironTest(unittest.TestCase):
