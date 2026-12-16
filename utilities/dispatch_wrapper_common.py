@@ -1556,6 +1556,7 @@ def _review_model_turn(args, context, *, route, route_path, current, harness, hi
         candidate = entry["candidate"]
         if hint and (candidate is None or hint != candidate["profile"]):
             context["detail"] = f"hint-differs-from-plan:{hint}"
+            context["hint_differs"] = True
         if entry["status"] == "same-model-selected":
             context.update({"status": "same-model-selected", "selected": True})
             return
@@ -1576,6 +1577,8 @@ def _review_model_turn(args, context, *, route, route_path, current, harness, hi
         if context.get("status") != "target-limited":
             context["status"] = "unverified-kept-sealed"
         context["detail"] = str(exc)[:200]
+        # The comparison never completed, so its fact is not recorded.
+        context.pop("hint_differs", None)
 
 
 def _route_guard_refusal(stderr: str, *, returncode: int = 65,
