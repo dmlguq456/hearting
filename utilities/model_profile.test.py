@@ -1022,17 +1022,41 @@ class ReviewModelChoiceTest(unittest.TestCase):
                 self.assertEqual((entry["status"], entry["candidate"]), ("same-model-selected", None))
         self.assertIsNone(self.choose(["claude"], "top", [top]))
 
-    def test_the_plan_turns_both_legs_on_the_producers_model_to_two_other_models(self):
-        opus = self.model("claude", "deep")
-        legs = [{"id": "r", "harness": "claude", "profile": "deep", "index": 0, "producers": [opus]},
-                {"id": "a", "harness": "claude", "profile": "balanced-deep", "index": 1, "producers": [opus]}]
-        plan = self.plan(legs)
-        self.assertEqual((plan["a"]["status"], plan["r"]["status"]), ("pair", "producer"))
-        models = [plan[leg]["candidate"]["model"] for leg in ("r", "a")]
-        self.assertNotIn(opus, models)
-        self.assertEqual(len(set(models)), 2)
-        # the same plan from the other order: every reader agrees
-        self.assertEqual(self.plan(list(reversed(legs))), plan)
+    def test_a_turn_goes_one_model_down_at_most(self):
+        # Two Claude `deep` legs on the producer's opus: one turns to sonnet, the one model a step
+        # down; the other keeps opus and says so -- no review falls to haiku.
+        opus, sonnet = self.model("claude", "deep"), self.model("claude", "balanced")
+        for second in ("deep", "balanced-deep"):
+            with self.subTest(second=second):
+                legs = [{"id": "r", "harness": "claude", "profile": "deep", "index": 0, "producers": [opus]},
+                        {"id": "a", "harness": "claude", "profile": second, "index": 1, "producers": [opus]}]
+                plan = self.plan(legs)
+                self.assertEqual((plan["a"]["status"], plan["a"]["candidate"]["model"]), ("pair", sonnet))
+                self.assertEqual((plan["r"]["status"], plan["r"]["candidate"]), ("same-model", None))
+                # the same plan from the other order: every reader agrees
+                self.assertEqual(self.plan(list(reversed(legs))), plan)
+        self.assertIsNone(PROFILE.pair_model_rotation("claude", self.CONFIGS["claude"], "deep", opus,
+                                                      avoid_models=[sonnet], one_step=True))
+        self.assertIsNotNone(PROFILE.pair_model_rotation("claude", self.CONFIGS["claude"], "deep", opus,
+                                                         avoid_models=[sonnet]))
+
+    def test_the_record_follows_the_model_that_runs(self):
+        record = PROFILE.review_same_model_record
+        base = {"producer_models": ["opus"], "sealed_profile": "deep"}
+        self.assertEqual(record({**base, "status": "rotated"}, "sonnet"), None)
+        self.assertEqual(record({**base, "status": "same-model", "searched": True}, "opus"),
+                         {"model_diversity": "same-model", "model_diversity_from": "deep/opus"})
+        for pair, expected in (({"status": "target-limited", "searched": True}, "same-model"),
+                               ({"status": "same-model-selected", "selected": True}, "same-model-selected"),
+                               ({"status": "explicit-model", "selected": True}, "same-model-selected"),
+                               ({"status": "explicit-model", "selected": False}, "same-model-unchecked"),
+                               ({"status": "unverified-kept-sealed"}, "same-model-unchecked")):
+            with self.subTest(pair=pair):
+                self.assertEqual(record({**base, **pair}, "opus")["model_diversity"], expected)
+        # a same-model status the actual model does not bear out is not kept
+        self.assertEqual(record({**base, "status": "same-model"}, "sonnet")["model_diversity"], "distinct")
+        self.assertIsNone(record({"status": "same-model"}, "opus"))
+        self.assertIsNone(record(None, "opus"))
 
     def test_a_pair_without_a_producer_keeps_the_sibling_rule(self):
         legs = [{"id": "p", "harness": "claude", "profile": "deep", "index": 0, "producers": []},

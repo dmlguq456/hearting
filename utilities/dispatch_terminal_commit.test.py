@@ -3690,6 +3690,8 @@ class SameModelReviewNoteTest(unittest.TestCase):
              "model_diversity": "same-model-selected"},
             {"route_node": "test", "launch_started": "0", "model": "sonnet", "model_diversity": "same-model"},
             {"route_node": "plan-check", "launch_started": "1", "model": "opus", "model_diversity": "same-model"},
+            {"route_node": "plan-check-alternative", "launch_started": "1", "model": "opus",
+             "model_diversity": "same-model-unchecked"},
         ]
         view = SimpleNamespace(completion_related=lambda *_args: [
             SimpleNamespace(completion_metadata=lambda row=row: row) for row in rows])
@@ -3697,7 +3699,8 @@ class SameModelReviewNoteTest(unittest.TestCase):
         with mock.patch("dispatch_registry_cache.registry_view", return_value=view):
             notes = T._same_model_reviews(request, {"route_id": "rt-x", "route_hash": "sha256:x"})
         self.assertEqual(notes, [("impl-review-alternative", "fable", "same-model-selected"),
-                                 ("plan-check", "opus", "same-model")])
+                                 ("plan-check", "opus", "same-model"),
+                                 ("plan-check-alternative", "opus", "same-model-unchecked")])
         with mock.patch("dispatch_registry_cache.registry_view", side_effect=OSError("unreadable")):
             self.assertEqual(T._same_model_reviews(request, {"route_id": "rt-x"}), [])
 

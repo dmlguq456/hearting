@@ -1322,13 +1322,16 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
         "status": "none", "sibling_model": "-",
     }
     hint = getattr(args, "pair_model_profile", None)
+    # A review leg's producer models ride in the context, so the receipt can compare them with the
+    # model that actually runs, whatever path decided it (`model_profile.review_same_model_record`).
+    producers = _review_producers(args)
+    if producers:
+        context.update({"producer_models": list(producers), "sibling_model": "|".join(producers)})
     if not sealed or getattr(args, "model", None):
         if getattr(args, "model", None):
             context["status"] = "explicit-model"
-            producers = _capacity_retry_producer_models(args)
-            if producers:
-                # A capacity retry's model came from the cascade, not from a person: said as it is.
-                context.update({"status": "same-model", "sibling_model": "|".join(producers)})
+            # A person's --model is their choice; a capacity retry's comes from the cascade.
+            context["selected"] = str(getattr(args, "capacity_retry", "") or "") not in {"1", "True", "true"}
         args.pair_model_context = context
         return context
     route_path = getattr(args, "route_file", None) or getattr(
@@ -1349,15 +1352,13 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
                       else route_authority.selection_pin_from_rows(
                           pins, worker_type=route_authority.node_pin_worker_type(current)))
         if isinstance(target_pin, dict) and target_pin.get("model"):
-            context["status"] = "explicit-model"
+            context.update({"status": "explicit-model", "selected": True})
             args.pair_model_context = context
             return context
-        # A review leg also avoids the model its producer ran: re-derived here from the registry
-        # (`model_profile.review_rotation_plan`), never from the caller's hint.
-        from model_profile import review_producer_models
+        # A review leg also avoids the model its producer ran: decided here from the shared plan and
+        # the usage this launcher sees (`model_profile.review_rotation_plan`), never from a hint.
         jobs = (Path(args.jobs) if getattr(args, "jobs", None)
                 else resolve_dispatch_state_root(args.agent_home) / "jobs.log")
-        producers = review_producer_models(route, current, jobs)
         if producers:
             _review_model_turn(args, context, route=route, route_path=route_path, current=current,
                                harness=harness, hint=hint, producers=producers, jobs=jobs)
@@ -1492,28 +1493,31 @@ def _verified_pair_manifest(args: argparse.Namespace, route_path, node_id, harne
     return manifest_members
 
 
-def _capacity_retry_producer_models(args: argparse.Namespace) -> list[str]:
-    """The producer models a capacity retry's cascade model equals, for a review leg; [] otherwise."""
-    if not str(getattr(args, "capacity_retry", "") or "") in {"1", "True", "true"}:
-        return []
+def _review_producers(args: argparse.Namespace) -> list[str]:
+    """The producer models of the review leg this launch starts (`review_producer_models`); [] for
+    any other launch or a record that cannot be read."""
     route_path = getattr(args, "route_file", None) or getattr(
         getattr(args, "owner_route_binding", None), "route_file", None)
+    node_id = getattr(args, "route_node", None)
+    if not route_path or not node_id:
+        return []
     try:
-        from model_profile import review_producer_models, same_model
+        from model_profile import review_producer_models
         route = json.loads(Path(route_path).read_text(encoding="utf-8"))
-        current = next(node for node in route.get("nodes", []) if node.get("id") == getattr(args, "route_node", None))
+        current = next(node for node in route.get("nodes", []) if node.get("id") == node_id)
         jobs = (Path(args.jobs) if getattr(args, "jobs", None)
                 else resolve_dispatch_state_root(args.agent_home) / "jobs.log")
-        producers = review_producer_models(route, current, jobs)
-        return producers if same_model(args.model, producers) else []
-    except Exception:  # noqa: BLE001 -- a record that cannot be read leaves the receipt as it was
+        return review_producer_models(route, current, jobs)
+    except Exception:  # noqa: BLE001 -- an unreadable record only leaves the comparison out
         return []
 
 
 def _review_model_turn(args, context, *, route, route_path, current, harness, hint, producers, jobs) -> None:
-    """Fill ``context`` for a review leg on a known producer (`review_rotation_plan`): the selector's
-    or batch's hint is checked against the same plan, a single leg without one takes the turn
-    itself, and a leg left on its producer's model says so."""
+    """Decide a review leg's model here, from the shared plan (`review_rotation_plan`) and the usage
+    this launcher sees. A selector's or batch's hint is only compared with that plan, and its
+    absence says nothing, so a first start, a resumed start and a rerun of the same leg decide the
+    same way. ``searched`` marks a leg the plan looked for another model for and found none usable;
+    ``selected`` a person-selected tier."""
     from model_config import resolve_config
     from model_profile import review_producer_models, review_rotation_plan
     from dispatch_capacity_evidence import usage_states
@@ -1550,24 +1554,21 @@ def _review_model_turn(args, context, *, route, route_path, current, harness, hi
 
         entry = review_rotation_plan(legs, config_for=config_for)[node_id]
         candidate = entry["candidate"]
-        if not candidate:
-            context["status"] = entry["status"]  # distinct, same-model, same-model-selected, unavailable
+        if hint and (candidate is None or hint != candidate["profile"]):
+            context["detail"] = f"hint-differs-from-plan:{hint}"
+        if entry["status"] == "same-model-selected":
+            context.update({"status": "same-model-selected", "selected": True})
             return
-        if hint and hint != candidate["profile"]:
-            raise ValueError("pair-hint-does-not-match-shared-policy")
-        if not hint and group:
-            # The batch placed this pair and left the turn out (its model was out of usage).
-            if entry["status"] != "producer":
-                raise ValueError("pair-hint-does-not-match-shared-policy")
-            context["status"] = "same-model"
+        if not candidate:
+            # distinct, same-model (no other model a step down) or unavailable (a pair clash)
+            context.update({"status": entry["status"],
+                            "searched": entry["status"] in ("same-model", "unavailable")})
             return
         state = usage_states(jobs, profile=candidate["profile"], models={harness: candidate["model"]},
                              recheck=False).get(harness, "unknown")
         if str(state).startswith("limited("):
-            if hint:
-                context["status"] = "target-limited"
-                raise ValueError("pair-target-limited")
-            context["status"] = "same-model"  # the only other model is out of usage
+            context.update({"status": "same-model" if entry["status"] == "producer" else "target-limited",
+                            "searched": True})
             return
         context.update({"profile": candidate["profile"], "status": "rotated"})
     except Exception as exc:

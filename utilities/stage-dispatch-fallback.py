@@ -966,6 +966,17 @@ def _review_model_choice(route, node, ranked, jobs, *, movable):
         return None
 
 
+def _sealed_model_settings(harness, node):
+    """(model, budget) the node's sealed profile resolves to on ``harness``, or None."""
+    try:
+        from model_profile import resolve_profile_values
+        values = resolve_profile_values(harness, resolve_config(harness, source_root=ROOT)[0],
+                                        str(node.get("model_profile")))
+        return values["model"], values["budget"]
+    except Exception:  # noqa: BLE001 -- an unresolvable seal leaves the cascade as configured
+        return None
+
+
 def _cascade_past_producer(route, node, jobs, harness, model, paired):
     """The first cascade entry from ``model`` on that is not this review leg's producer model, else
     ``model`` itself; any other node, or an unreadable record, keeps ``model``."""
@@ -2265,6 +2276,7 @@ def capacity_retry(
     # re-tried at lower effort. Opus exhausted -> sonnet, SOL -> LUNA, etc.
     alt_model = args.capacity_model
     alt_paired = capacity_pair(args, harness)
+    sealed_fallback = False
     if not alt_model:
         derived = capacity_cascade_next(harness, failed_model)
         if derived:
@@ -2272,12 +2284,19 @@ def capacity_retry(
             # A review leg's cascade passes over its producer's model when the cascade holds another
             # (CONVENTIONS §1.1); without one it runs that model and its receipt says so.
             alt_model, alt_paired = _cascade_past_producer(route, node, args.jobs, harness, alt_model, alt_paired)
+        elif failed.get("model_diversity") == "rotated":
+            # A review that turned to another model for independence and died on capacity goes back
+            # once to its sealed model, which the cascade may not hold: the review still starts, and
+            # its receipt records the same model (CONVENTIONS §1.1).
+            sealed = _sealed_model_settings(harness, node)
+            if sealed and not _declared_model_matches(sealed[0], failed_model):
+                (alt_model, alt_paired), sealed_fallback = sealed, True
     rejected = ""
     if not alt_model or not alt_paired:
         rejected = "capacity-alternative-unpaired"
     elif alt_model in context["cooled"] or alt_model == failed_model:
         rejected = "capacity-alternative-cooled"
-    elif not allowed_capacity_settings(harness, alt_model, alt_paired):
+    elif not sealed_fallback and not allowed_capacity_settings(harness, alt_model, alt_paired):
         rejected = "capacity-alternative-unproved"
     if rejected:
         attempts.append(f"{ordinal}:{tuple_key(row)}:{rejected}")

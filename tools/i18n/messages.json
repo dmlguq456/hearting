@@ -287,8 +287,12 @@
    "ko": "{node} ({model} · 쓸 수 있는 다른 모델 없음)"
   },
   "completion.review_same_model_selected": {
-   "en": "{node} ({model}, the selected tier kept)",
-   "ko": "{node} ({model} · 고른 등급 그대로)"
+   "en": "{node} ({model}, the selected tier or model kept)",
+   "ko": "{node} ({model} · 고른 등급 · 모델 그대로)"
+  },
+  "completion.review_same_model_unchecked": {
+   "en": "{node} ({model}, ran on the same model)",
+   "ko": "{node} ({model} · 같은 모델로 돎)"
   },
   "completion.tier_note": {
    "en": "Ran below the selected tier: {items}",

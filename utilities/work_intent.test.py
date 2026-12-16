@@ -872,9 +872,12 @@ class HarnessChoiceLineTest(unittest.TestCase):
                  "work_request": {"text": "의도: 검토 독립을 본다"}}
         self.assertNotIn("만든 쪽과 같은 모델", WI.completion_summary(route, report))
         text = WI.completion_summary(route, report, same_model=[
-            ("impl-review", "gpt-6-luna", "same-model"), ("impl-review-alternative", "fable", "same-model-selected")])
+            ("impl-review", "gpt-6-luna", "same-model"), ("impl-review-alternative", "fable", "same-model-selected"),
+            ("plan-check", "opus", "same-model-unchecked")])
+        # Each reason says what was done: searched and found none, the person's choice, or just ran so.
         self.assertIn("만든 쪽과 같은 모델로 한 검토: impl-review (gpt-6-luna · 쓸 수 있는 다른 모델 없음), "
-                      "impl-review-alternative (fable · 고른 등급 그대로)", text)
+                      "impl-review-alternative (fable · 고른 등급 · 모델 그대로), plan-check (opus · 같은 모델로 돎)",
+                      text)
 
 
 class CompletionSummaryLanguageTest(unittest.TestCase):

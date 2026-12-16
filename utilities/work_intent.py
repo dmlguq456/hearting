@@ -1424,7 +1424,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     that ran below it, on one line beside the review-independence one. That line takes only the room
     the summary leaves, so it never pushes the artifact path out; without it the summary is unchanged.
     `same_model` (`[(node, model, status)]`) names each review leg that judged with its producer's
-    model, saying why: no other usable model, or the person-selected `top` kept its tier.
+    model and says only what was done: no other usable model was found, the person's tier was kept,
+    or (without that search) it simply ran on the same model.
     """
     t = t or ui_translator()
     request = route.get("work_request") if isinstance(route.get("work_request"), dict) else {}
@@ -1480,8 +1481,9 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
         lines.append(t("completion.degraded", nodes=", ".join(degraded)))
     if same_model:
         lines.append(t("completion.review_same_model", items=", ".join(
-            t("completion.review_same_model_selected" if status == "same-model-selected"
-              else "completion.review_same_model_none", node=node, model=model)
+            t({"same-model-selected": "completion.review_same_model_selected",
+               "same-model": "completion.review_same_model_none"}.get(
+                  status, "completion.review_same_model_unchecked"), node=node, model=model)
             for node, model, status in same_model)))
     tier_at = len(lines)
     asked = request.get("text")

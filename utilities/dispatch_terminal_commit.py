@@ -624,8 +624,9 @@ def _tier_notes(request, route) -> list:
 
 def _same_model_reviews(request, route) -> list:
     """`[(node, model, status)]` for each review leg of this route whose latest run judged with its
-    producer's model: `same-model` (no other usable model) or `same-model-selected` (the
-    person-selected `top` kept its tier); [] when unreadable."""
+    producer's model: `same-model` (the launcher looked and no other model was usable),
+    `same-model-selected` (the person's tier or model) or `same-model-unchecked` (it ran so without
+    that search); [] when unreadable."""
     try:
         from dispatch_registry_cache import registry_view
         records = registry_view(Path(request.jobs)).completion_related(
@@ -636,7 +637,7 @@ def _same_model_reviews(request, route) -> list:
             if meta.get("route_node") and meta.get("launch_started") == "1":
                 latest[meta["route_node"]] = meta
         return [(node, str(meta.get("model") or "-"), meta["model_diversity"]) for node, meta in latest.items()
-                if meta.get("model_diversity") in ("same-model", "same-model-selected")]
+                if meta.get("model_diversity") in ("same-model", "same-model-selected", "same-model-unchecked")]
     except Exception:  # noqa: BLE001 -- an unreadable record leaves the summary without the line
         return []
 

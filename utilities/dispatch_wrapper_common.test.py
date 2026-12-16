@@ -218,9 +218,11 @@ class WrapperCommonTest(unittest.TestCase):
             self.assertEqual((settings["profile"], args.model_profile), ("balanced", "balanced-deep"))
             self.assertEqual(receipt["model_diversity"], "rotated")
             self.assertEqual(receipt["model_diversity_from"], f"balanced-deep/{same}")
+            # A hint is only compared with the launcher's own plan: a different one is noted, not followed.
             args = self._review_args(td, producer_model=same, hint="light")
             context = C.prepare_pair_model_rotation(args, harness="claude")
-            self.assertEqual((context["status"], context["profile"]), ("unverified-kept-sealed", "balanced-deep"))
+            self.assertEqual((context["status"], context["profile"]), ("rotated", "balanced"))
+            self.assertEqual(context["detail"], "hint-differs-from-plan:light")
             # Without the selector's hint (a later fallback hop, a direct start) the leg takes the
             # same turn itself; with that model out of usage it runs its own and says so.
             args = self._review_args(td, producer_model=same, hint=None)
@@ -278,8 +280,9 @@ class WrapperCommonTest(unittest.TestCase):
                     context = C.prepare_pair_model_rotation(args, harness="claude")
                     self.assertEqual((context["status"], context["profile"]), ("same-model-selected", "top"))
 
-    def _group_review(self, td, *, producer_model, profiles, harnesses, hint, node):
-        """A review pair on a known producer, launched through the batch reservation mocks."""
+    def _group_review(self, td, *, producer_model, profiles, harnesses, hint, node, usage="ok", receipt=False):
+        """A review pair on a known producer, launched through the batch reservation mocks; with
+        ``receipt`` the selection receipt of the launch that follows, else the decision context."""
         from model_profile import resolve_profile_demand
         args = self._review_args(td, producer_model=producer_model, hint=hint)
         route = json.loads(Path(args.route_file).read_text())
@@ -302,12 +305,18 @@ class WrapperCommonTest(unittest.TestCase):
                  mock.patch("route_authority.require_batch_reservation"),
                  mock.patch("replica_batch_contract.verify_manifest", return_value=(manifest, "digest", {})),
                  mock.patch("dispatch_capacity_evidence.usage_states",
-                            return_value={harness: "ok" for harness in harnesses})]
+                            return_value={harness: usage for harness in harnesses})]
         for patch in stack:
             patch.start()
         try:
             harness = dict(zip(("impl-review", "impl-review-alternative"), harnesses))[node]
-            return C.prepare_pair_model_rotation(args, harness=harness)
+            if not receipt:
+                return C.prepare_pair_model_rotation(args, harness=harness)
+            from model_profile import selection_receipt
+            for name in ("reasoning", "variant"):
+                setattr(args, name, getattr(args, name, None))
+            args.resolved_model_settings = load(harness).resolve_model_settings(args)
+            return selection_receipt(args)
         finally:
             for patch in reversed(stack):
                 patch.stop()
@@ -323,32 +332,64 @@ class WrapperCommonTest(unittest.TestCase):
             context = self._group_review(td, producer_model=top, profiles=("top", "light"),
                                          harnesses=("claude", "codex"), hint="deep", node="impl-review")
             self.assertEqual((context["status"], context["profile"]), ("same-model-selected", "top"))
-            # both legs on the producer's model: each verifies its own turn of the same plan
-            turned = {}
-            # the pair rule turns the lower leg first; the other leg then avoids that model too
-            for node, hint in (("impl-review", "light"), ("impl-review-alternative", "balanced")):
-                context = self._group_review(td, producer_model=opus, profiles=("deep", "balanced-deep"),
-                                             harnesses=("claude", "claude"), hint=hint, node=node)
-                turned[node] = (context["status"], context["profile"])
-            self.assertEqual(turned, {"impl-review": ("rotated", "light"),
-                                      "impl-review-alternative": ("rotated", "balanced")})
-            # a leg whose turn the batch left out runs its own model and says so
+            # both legs on the producer's model: the pair rule turns the lower leg one model down;
+            # the other leg's one step is then taken, so it keeps the sealed model and says so --
+            # the same with the batch's hint, without it (a resumed or rerun start), or another one.
+            for hint in ("balanced", None, "light"):
+                with self.subTest(hint=hint):
+                    turned = {node: (lambda c: (c["status"], c["profile"]))(self._group_review(
+                        td, producer_model=opus, profiles=("deep", "balanced-deep"),
+                        harnesses=("claude", "claude"), hint=hint, node=node))
+                        for node in ("impl-review", "impl-review-alternative")}
+                    self.assertEqual(turned, {"impl-review": ("same-model", "deep"),
+                                              "impl-review-alternative": ("rotated", "balanced")})
+            # a turn this launcher finds out of usage is left out, and the leg says it searched
             context = self._group_review(td, producer_model=opus, profiles=("deep", "balanced-deep"),
-                                         harnesses=("claude", "claude"), hint=None, node="impl-review")
-            self.assertEqual((context["status"], context["profile"]), ("same-model", "deep"))
+                                         harnesses=("claude", "claude"), hint=None, usage="limited(test)",
+                                         node="impl-review-alternative")
+            self.assertEqual((context["status"], context["profile"], context["searched"]),
+                             ("target-limited", "balanced-deep", True))
 
-    def test_a_capacity_retry_on_the_producers_model_says_so(self):
+    def test_every_review_leg_left_on_its_producers_model_is_recorded(self):
+        # The receipt compares the model that runs with the producer's, whatever path led there:
+        # a pair clash with nothing to turn to, a turn out of usage, a leg kept by the pair rule.
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        config, _ = resolve_config("claude", source_root=ROOT)
+        light = resolve_profile_values("claude", config, "light")["model"]
+        opus = resolve_profile_values("claude", config, "deep")["model"]
+        with tempfile.TemporaryDirectory() as td:
+            for case, kwargs in (
+                    ("pair clash, nothing below", dict(producer_model=light, profiles=("light", "light"),
+                                                       harnesses=("claude", "claude"), hint=None,
+                                                       node="impl-review-alternative")),
+                    ("turn out of usage", dict(producer_model=opus, profiles=("deep", "deep"),
+                                               harnesses=("claude", "claude"), hint="balanced",
+                                               usage="limited(test)", node="impl-review-alternative")),
+                    ("kept by the pair rule", dict(producer_model=opus, profiles=("deep", "deep"),
+                                                   harnesses=("claude", "claude"), hint=None,
+                                                   node="impl-review"))):
+                with self.subTest(case=case):
+                    receipt = self._group_review(td, receipt=True, **kwargs)
+                    self.assertEqual(receipt["model_diversity"], "same-model", receipt)
+
+    def test_an_explicit_model_on_the_producers_model_says_what_was_done(self):
+        # A capacity retry's cascade model ran without the launcher's search (neutral words); a
+        # person's own --model is their choice; another model leaves no record.
+        from model_profile import review_same_model_record
         from model_config import resolve_config
         from model_profile import resolve_profile_values
         config, _ = resolve_config("claude", source_root=ROOT)
         sonnet = resolve_profile_values("claude", config, "balanced")["model"]
         with tempfile.TemporaryDirectory() as td:
-            for model, retry, status in ((sonnet, 1, "same-model"), ("another-model", 1, "explicit-model"),
-                                         (sonnet, 0, "explicit-model")):
+            for model, retry, record in ((sonnet, 1, "same-model-unchecked"), (sonnet, 0, "same-model-selected"),
+                                         ("another-model", 1, None)):
                 with self.subTest(model=model, retry=retry):
                     args = self._review_args(td, producer_model=sonnet, hint=None)
                     args.model, args.capacity_retry = model, retry
-                    self.assertEqual(C.prepare_pair_model_rotation(args, harness="claude")["status"], status)
+                    context = C.prepare_pair_model_rotation(args, harness="claude")
+                    self.assertEqual(context["status"], "explicit-model")
+                    self.assertEqual((review_same_model_record(context, model) or {}).get("model_diversity"), record)
 
     def test_frame_pair_uses_the_first_registry_rows_actual_model(self):
         from model_config import resolve_config
