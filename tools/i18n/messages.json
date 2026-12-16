@@ -3958,6 +3958,14 @@
    "en": "Waiting for your answer. Reply in Fleet, or in this session with a choice number or the choice's wording.",
    "ko": "질문 대기 중입니다. Fleet에서 답하거나 이 창에 선택지 번호나 선택지 문구로 답해 주세요."
   },
+  "reply.input_line": {
+   "en": "Write everything the person sees in {language}, including short notes between tool calls; keep code and identifiers as written.",
+   "ko": "사람에게 보이는 글은 {language}로 씁니다(도구 호출 사이의 짧은 글도 포함). 코드와 식별자는 그대로 둡니다."
+  },
+  "reply.summary_line": {
+   "en": "Write the summary in {language}; keep code and identifiers as written.",
+   "ko": "요약을 {language}로 써 주세요. 코드와 식별자는 그대로 둡니다."
+  },
   "reports.empty": {
    "en": "No documents yet.",
    "ko": "아직 문서가 없습니다."

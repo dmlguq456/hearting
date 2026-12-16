@@ -6161,7 +6161,7 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
                     if row.get("sender_notice_at") or (due_only and not _sender_delay_notice_due(row)):
                         return None
                     import peer_request
-                    if peer_request.answered_opencode_original(current):
+                    if peer_request.suppress_sender_delay_notice(current):
                         return None
                     created = float(row.get("created") or time.time())
                     sent_at = datetime.datetime.fromtimestamp(
@@ -11055,10 +11055,10 @@ def build_parser():
     p_request.add_argument("--rev", default=None, help="label of this revision; a new label supersedes")
     p_request.add_argument("--cancel", action="store_true")
     p_request.add_argument("--reason", default=None)
-    p_request.add_argument("--discussion", action="store_true", help=argparse.SUPPRESS)
+    p_request.add_argument("--discussion", action="store_true", help="open a discussion with an existing session")
     p_request.add_argument("--discuss-with", help=argparse.SUPPRESS)
     p_request.add_argument("--synthesis", action="store_true", help=argparse.SUPPRESS)
-    p_request.add_argument("--deadline", type=int, default=None, help=argparse.SUPPRESS)
+    p_request.add_argument("--deadline", type=int, default=None, help="earlier discussion deadline as a Unix timestamp (default: 30 minutes)")
     p_request.add_argument("--route", action="append", default=None, metavar="ROUTE_ID",
                            help="also hand this route you hold to the receiver (repeatable; same harness)")
     p_request.set_defaults(func=cmd_request)
