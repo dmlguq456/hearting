@@ -5567,10 +5567,16 @@ class DrainReceiptDeniedEnvironTest(unittest.TestCase):
 
 
 # A root that forks `levels` descendants one below the other, each `gap` seconds after its
-# parent; with `hide` the deepest makes itself non-dumpable (its environment then reads EACCES).
+# parent. Flag `h`: the deepest makes itself non-dumpable (its environment then reads EACCES).
+# Flag `z`: the root first leaves one exited child unreaped (a zombie, reported as `z <pid>`).
 DENIED_CHAIN = (
  "import ctypes, os, sys, time\n"
- "levels, gap, hide = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3] == '1'\n"
+ "levels, gap, flags = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3]\n"
+ "if 'z' in flags:\n"
+ "    zombie = os.fork()\n"
+ "    if not zombie:\n"
+ "        os._exit(0)\n"
+ "    os.write(1, b'z %d\\n' % zombie)\n"
  "level = child = 0\n"
  "while level < levels:\n"
  "    time.sleep(gap)\n"
@@ -5578,7 +5584,7 @@ DENIED_CHAIN = (
  "    if child:\n"
  "        break\n"
  "    level += 1\n"
- "if hide and level == levels and ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:\n"
+ "if 'h' in flags and level == levels and ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:\n"
  "    os._exit(3)\n"
  "os.write(1, b'%d %d\\n' % (level, os.getpid()))\n"
  "os.read(0, 1)\n"
@@ -5589,16 +5595,18 @@ DENIED_CHAIN = (
 
 
 @contextlib.contextmanager
-def denied_chain(test, levels, *, env, hide=False, extra=()):
-    """Yield `{level: (pid, start)}` of a running chain whose root has exactly `env` as its dispatch values."""
+def denied_chain(test, levels, *, env, hide=False, zombie=False, extra=()):
+    """Yield `{level: (pid, start)}` (and `"z"`) of a running chain whose root has exactly `env` as its dispatch values."""
     base = {key: value for key, value in os.environ.items() if not key.startswith("AGENT_")}
-    root = subprocess.Popen([sys.executable, "-c", DENIED_CHAIN, str(levels), "0.05", "1" if hide else "0", *extra],
+    flags = ("h" if hide else "") + ("z" if zombie else "") or "-"
+    root = subprocess.Popen([sys.executable, "-c", DENIED_CHAIN, str(levels), "0.05", flags, *extra],
                             env={**base, **env}, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    expected = [*range(levels + 1), *(["z"] if zombie else [])]
     found = {}
     try:
         pending = b""
         deadline = time.monotonic() + 10
-        while len(found) <= levels and time.monotonic() < deadline:
+        while len(found) < len(expected) and time.monotonic() < deadline:
             if not select.select([root.stdout], [], [], 0.5)[0]:
                 continue
             chunk = os.read(root.stdout.fileno(), 4096)
@@ -5606,9 +5614,9 @@ def denied_chain(test, levels, *, env, hide=False, extra=()):
                 break
             *lines, pending = (pending + chunk).split(b"\n")
             for line in lines:
-                level, pid = map(int, line.split())
-                found[level] = (pid, D.process_start_ticks(pid))
-        test.assertEqual(sorted(found), list(range(levels + 1)), "the process chain did not start")
+                key, pid = line.decode().split()
+                found[key if key == "z" else int(key)] = (int(pid), D.process_start_ticks(int(pid)))
+        test.assertEqual(sorted(found, key=str), sorted(expected, key=str), "the process chain did not start")
         yield found
     finally:
         root.stdin.close()
@@ -5624,9 +5632,10 @@ def denied_chain(test, levels, *, env, hide=False, extra=()):
 
 class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
  """A same-UID process whose environment cannot be read is outside an attempt when its nearest
- readable ancestor, reached over denied same-UID parents that cannot have adopted it, carries
- another attempt's tag, names this attempt nowhere and was born after the attempt: another
- task's sandbox. Anything else keeps today's unverifiable answer."""
+ readable ancestor, reached over denied same-UID parents only, carries another attempt's tag,
+ names this attempt nowhere and was born after the attempt: another task's sandbox. A process
+ on that walk that is a zombie, is exiting or could have adopted it, and anything else, keeps
+ today's unverifiable answer."""
 
  def setUp(self):
   proc=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"],start_new_session=True)
@@ -5634,10 +5643,15 @@ class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
                   attempt_id=unique_attempt_id("att-younger-ancestor"),launch_lifecycle="detached")
   proc.terminate();proc.wait(timeout=5)
   self.other=unique_attempt_id("att-other-task")
+  self.own=set()     # this test's processes; any other blocker belongs to another task on the host
   time.sleep(0.05)   # every chain below is born at a later clock tick than this attempt
 
+ @contextlib.contextmanager
  def chain(self,levels=1,env=None,**kwargs):
-  return denied_chain(self,levels,env={D.ATTEMPT_DESCENDANT_ENV:self.other} if env is None else env,**kwargs)
+  with denied_chain(self,levels,env={D.ATTEMPT_DESCENDANT_ENV:self.other} if env is None else env,
+                    **kwargs) as found:
+   self.own.update(pid for pid,_start in found.values())
+   yield found
 
  def denied(self,*pids):
   real=Path.read_bytes
@@ -5657,16 +5671,46 @@ class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
    return change(list(real(path)),pid,reads[pid])
   return mock.patch.object(PROC,"_stat_fields",fields)
 
- def probes(self,metadata,preserved=frozenset()):
-  """Single-shot and batch answers for the same row."""
-  single=D.attempt_tagged_descendants(metadata,preserved=preserved)
-  with D.process_table_scan_scope():
-   batch=D.attempt_tagged_descendants(metadata,preserved=preserved)
+ @staticmethod
+ def edit(pid,index,value,when=lambda _nth:True):
+  """A `stat_fields` change: field `index` of `pid`'s reads for which `when(nth)` holds becomes `value(old)`."""
+  def change(fields,read_pid,nth):
+   if read_pid==pid and when(nth):
+    fields[index]=value(fields[index])
+   return fields
+  return change
+
+ @contextlib.contextmanager
+ def alias(self,source,target):
+  """`/proc/<source>` and its files read as `/proc/<target>`'s."""
+  prefix=f"/proc/{source}"
+  def moved(path):
+   text=str(path)
+   return Path(f"/proc/{target}"+text[len(prefix):]) if text==prefix or text.startswith(prefix+"/") else path
+  read_text,read_bytes,stat_=Path.read_text,Path.read_bytes,Path.stat
+  with mock.patch.object(Path,"read_text",lambda path,*a,**k:read_text(moved(path),*a,**k)), \
+       mock.patch.object(Path,"read_bytes",lambda path:read_bytes(moved(path))), \
+       mock.patch.object(Path,"stat",lambda path,*a,**k:stat_(moved(path),*a,**k)):
+   yield
+
+ def probes(self,metadata,preserved=frozenset(),**kwargs):
+  """Single-shot and batch answers for the same row.
+
+  A shared host runs other tasks' short-lived denied processes; while a blocker other than
+  exactly one of this test's processes shows, both are taken again (at most five looks)."""
+  for _look in range(5):
+   single=D.attempt_tagged_descendants(metadata,preserved=preserved,**kwargs)
+   with D.process_table_scan_scope():
+    batch=D.attempt_tagged_descendants(metadata,preserved=preserved,**kwargs)
+   if not any(probe.blocker and ("+" in probe.blocker or int(probe.blocker.split("=")[1]) not in self.own)
+              for probe in (single,batch)):
+    break
+   time.sleep(0.2)
   self.assertEqual((single.state,single.reason,single.blocker),(batch.state,batch.reason,batch.blocker))
   return single
 
- def unverifiable(self,metadata,pid,preserved=frozenset()):
-  probe=self.probes(metadata,preserved)
+ def unverifiable(self,metadata,pid,preserved=frozenset(),**kwargs):
+  probe=self.probes(metadata,preserved,**kwargs)
   self.assertEqual((probe.state,probe.reason,probe.blocker),
                    ("unverifiable",f"procfs-environ:{pid}:same-uid-unobservable",f"blocker_pid={pid}"))
 
@@ -5719,21 +5763,21 @@ class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
     self.unverifiable(self.plain,chain[1][0])
   with self.chain() as chain,self.denied(chain[1][0]):
    root,child=chain[0][0],chain[1][0]
-   def edit(pid,index,value,every=1):
-    def change(fields,read_pid,nth):
-     if read_pid==pid and nth%every==0:
-      fields[index]=value(fields[index])
-     return fields
-    return change
+   edit,later=self.edit,lambda start:str(int(start)+1)
+   first,second=(lambda nth:nth%2==1),(lambda nth:nth%2==0)   # each walk reads the child, then rereads it
    def fail(fields,read_pid,_nth):
     if read_pid==root:
      raise OSError(errno.EIO,"io")
     return fields
    variants={
-    "parent-younger-than-child":edit(root,19,lambda _start:str(int(chain[1][1])+1)),
+    "parent-younger-than-child":edit(root,19,lambda _start:later(chain[1][1])),
     "parent-is-init":edit(child,1,lambda _ppid:"1"),
-    "parent-start-changed-while-read":edit(root,19,lambda start:str(int(start)+1),every=2),
-    "child-ppid-changed-while-read":edit(child,1,lambda ppid:str(int(ppid)+1),every=2),
+    "parent-exiting":edit(root,6,lambda flags:str(int(flags)|0x4)),
+    "parent-zombie":edit(root,0,lambda _state:"Z"),
+    "child-start-changed-before-the-walk":edit(child,19,later,when=first),
+    "child-start-changed-while-reread":edit(child,19,later,when=second),
+    "parent-start-changed-while-reread":edit(root,19,later,when=second),
+    "child-ppid-changed-while-reread":edit(child,1,later,when=second),
     "read-failed-while-walking":fail,
    }
    for name,change in variants.items():
@@ -5764,6 +5808,124 @@ class YoungerTaggedAncestorDeniedEnvironTest(unittest.TestCase):
    probe=self.probes(dict(self.plain,pid_start=str(int(parent[1])+1)))
    self.assertEqual((probe.state,probe.reason),
                     ("unverifiable",f"procfs-environ:{child[0]}:same-uid-unobservable"))
+
+ def test_a_parent_numbered_one_ends_the_walk(self):
+  # Here /proc/1 reads as the younger tagged ancestor itself: only `ppid > 1` stops the walk.
+  with self.chain() as chain,self.denied(chain[1][0]):
+   root,child=chain[0][0],chain[1][0]
+   with self.alias(1,root),self.stat_fields(self.edit(child,1,lambda _ppid:"1")):
+    self.unverifiable(self.plain,child)
+
+ def test_the_walk_takes_at_most_sixteen_parents(self):
+  for levels,state in ((16,"empty"),(17,"unverifiable")):
+   with self.subTest(levels=levels),self.chain(levels) as chain, \
+        self.denied(*(chain[level][0] for level in range(1,levels+1))):
+    if state=="empty":
+     self.assertEqual(self.probes(self.plain).state,"empty")
+    else:   # only the deepest needs a seventeenth parent
+     self.unverifiable(self.plain,chain[levels][0])
+
+ def test_the_rule_needs_the_namespace_that_recorded_the_attempt(self):
+  # A host-like observer of extinct namespaces may still judge older births, never this rule.
+  with self.chain() as chain,self.denied(chain[1][0]), \
+       patch_split(D,"attempt_scan_namespace_authority",return_value=False), \
+       patch_split(D,"_current_observer_is_host_like",return_value=True), \
+       patch_split(D,"namespace_gone",return_value="extinct"):
+   self.unverifiable(self.plain,chain[1][0],host_complete=True)
+
+ def test_a_zombie_parent_ends_the_walk(self):
+  # The parent the child's stat named can exit before its own reads: a zombie's environment reads
+  # EACCES like a denied parent's, and walking past it would reach a parent it never forked from.
+  with self.chain(zombie=True) as chain,self.denied(chain[1][0]):
+   zombie,child=chain["z"][0],chain[1][0]
+   self.assertEqual(PROC._stat_fields(Path(f"/proc/{zombie}"))[0],"Z")
+   with self.assertRaises(PermissionError):
+    Path(f"/proc/{zombie}/environ").read_bytes()
+   with self.stat_fields(self.edit(child,1,lambda _ppid:str(zombie))):
+    self.unverifiable(self.plain,child)
+
+ def test_an_orphan_under_a_real_observation_subreaper_stays_unverifiable(self):
+  # `worktree-cleanup.py _observe` is a subreaper: an orphan it adopted never inherited its tag.
+  orphan=("import ctypes, os, sys, time\n"
+          "if os.fork():\n"
+          "    os._exit(0)\n"
+          "assert ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) == 0\n"
+          "time.sleep(0.2)\n"
+          "open(sys.argv[1] + '.part', 'w').write('%d %d' % (os.getpid(), os.getppid()))\n"
+          "os.rename(sys.argv[1] + '.part', sys.argv[1])\n"
+          "for _ in range(400):\n"
+          "    if os.path.exists(sys.argv[2]):\n"
+          "        break\n"
+          "    time.sleep(0.05)\n")
+  hold=("import os, subprocess, sys, time\n"
+        "ready, release, tag, orphan = sys.argv[1:5]\n"
+        "subprocess.run([sys.executable, orphan, ready, release],\n"
+        "               env={**os.environ, 'AGENT_DISPATCH_ATTEMPT_ID': tag})\n"
+        "for _ in range(400):\n"
+        "    if os.path.exists(release):\n"
+        "        break\n"
+        "    time.sleep(0.05)\n")
+  with tempfile.TemporaryDirectory() as tmp:
+   tmp=Path(tmp);ready,release=tmp/"ready",tmp/"release"
+   (tmp/"orphan.py").write_text(orphan);(tmp/"hold.py").write_text(hold)
+   base={key:value for key,value in os.environ.items() if not key.startswith("AGENT_")}
+   argv=[sys.executable,str(tmp/"hold.py"),str(ready),str(release),self.plain["attempt_id"],str(tmp/"orphan.py")]
+   observer=subprocess.Popen([sys.executable,str(ROOT/"utilities"/"worktree-cleanup.py"),"_observe","20",
+                              json.dumps(argv)],env={**base,D.ATTEMPT_DESCENDANT_ENV:self.other},
+                             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+   orphan_identity=None
+   try:
+    deadline=time.monotonic()+10
+    while not ready.exists() and time.monotonic()<deadline:
+     time.sleep(0.05)
+    pid,ppid=map(int,ready.read_text().split())
+    orphan_identity=(pid,D.process_start_ticks(pid))
+    self.own.add(pid)
+    self.assertEqual(ppid,observer.pid)   # adopted, still carrying this attempt's tag
+    try:
+     Path(f"/proc/{pid}/environ").read_bytes()
+    except PermissionError:
+     pass
+    else:
+     self.skipTest("this observer reads a non-dumpable process's environment")
+    self.unverifiable(self.plain,pid)
+   finally:
+    release.touch()
+    try:
+     observer.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+     observer.kill();observer.wait(timeout=5)
+    # The orphan sees the release file within 0.05 s; end it here before its directory goes.
+    deadline=time.monotonic()+5
+    while orphan_identity and D.process_start_ticks(orphan_identity[0])==orphan_identity[1]:
+     if time.monotonic()>deadline:
+      with contextlib.suppress(ProcessLookupError):
+       os.kill(orphan_identity[0],9)
+      break
+     time.sleep(0.05)
+
+ def test_the_adopter_names_cover_every_subreaper_in_the_repository(self):
+  # A new subreaper fails here until `_SUBREAPER_SCRIPTS` names it or this says why no name can.
+  unnamed={"first-journey.py":"runs its subreaper as `python3 -c` under `clean_env`, which has no attempt tag"}
+  listed=subprocess.run(["git","-C",str(ROOT),"ls-files","-z"],capture_output=True)
+  if listed.returncode:
+   self.skipTest("not a git checkout")
+  import re
+  site=re.compile(r"prctl\(\s*[\w.:]*?(?:\b36\b|PR_SET_CHILD_SUBREAPER\b)|(?<!def )\b_?become_subreaper\(")
+  found={}
+  for name in filter(None,listed.stdout.decode().split("\0")):
+   path=Path(name)
+   if (path.suffix==".md" or path.parts[0]=="docs" or "tests" in path.parts or ".test." in path.name
+       or path.name.startswith("test_") or path.name.endswith("_test.py")):
+    continue
+   try:
+    text=(ROOT/path).read_text(encoding="utf-8")
+   except (OSError,UnicodeDecodeError):
+    continue
+   if site.search(text):
+    found.setdefault(path.name,[]).append(name)
+  self.assertEqual(set(found)-set(unnamed),set(PROC._SUBREAPER_SCRIPTS),found)
+  self.assertLessEqual(set(unnamed),set(found),found)
 
 
 class LaunchCgroupDeniedEnvironTest(unittest.TestCase):

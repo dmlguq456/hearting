@@ -1594,8 +1594,11 @@ def _denied_process_cgroup(entry: Path, stable_start: str) -> str:
 _TAGGED_ANCESTOR_HOPS = 16
 # Hearting's own child subreapers. With a PID-namespace init they are the parents that may
 # hold an adopted orphan, whose environment came from a dead parent and not from them.
+# `tools/release/first-journey.py` also sets one, as `python3 -c`, so no name catches it;
+# it runs with `clean_env`, which carries no attempt tag, so the tag condition stops there.
 _SUBREAPER_SCRIPTS = frozenset({
-    "model-worker-governor.py", "verification-background-lease.py", "first-journey.py",
+    "model-worker-governor.py", "verification-background-lease.py", "worktree-cleanup.py",
+    "gitinfo.py",
 })
 
 
@@ -1611,6 +1614,17 @@ class _TaggedAncestor:
 def _stat_fields(path: Path) -> list[str]:
     raw = (path / "stat").read_text(encoding="utf-8")
     return raw[raw.rfind(")") + 2:].split()
+
+
+def _walk_stat(path: Path) -> list[str]:
+    """`stat` fields of a process on the ancestor walk; a zombie or exiting one ends the walk.
+
+    Its environment reads EACCES like a denied process's, but it no longer holds its children."""
+
+    fields = _stat_fields(path)
+    if fields[0] == "Z" or int(fields[6]) & 0x4:  # PF_EXITING
+        raise ProcessLookupError(path.name)
+    return fields
 
 
 def _may_hold_adopted_orphan(path: Path) -> bool:
@@ -1630,10 +1644,12 @@ def _readable_tagged_ancestor(entry: Path, stable_start: str) -> _TaggedAncestor
 
     Walks the live parent chain over denied same-UID parents only, at most 16 hops. Every hop
     needs ppid > 1, a parent directory owned by this UID, a parent no younger than its child,
-    the child's start ticks unchanged, and a parent that cannot have adopted the child
-    (`_may_hold_adopted_orphan`). The first readable parent counts only if its start ticks and
-    the child's ppid read the same again after its environment. Any failed read or mismatch
-    is None. It names no attempt; `_younger_other_attempt_ancestor` judges it.
+    the child's start ticks unchanged, and neither of them a zombie or exiting
+    (`_walk_stat`). No parent on the walk, the readable one included, may be one that could
+    have adopted the child (`_may_hold_adopted_orphan`). The first readable parent counts only
+    if its start ticks and the child's ppid read the same again after its environment. Any
+    failed read or mismatch is None. It names no attempt; `_younger_other_attempt_ancestor`
+    judges it.
     """
 
     if not stable_start.isdigit():
@@ -1642,12 +1658,12 @@ def _readable_tagged_ancestor(entry: Path, stable_start: str) -> _TaggedAncestor
     child, child_start = entry, int(stable_start)
     try:
         for _hop in range(_TAGGED_ANCESTOR_HOPS):
-            fields = _stat_fields(child)
+            fields = _walk_stat(child)
             ppid = int(fields[1])
             if int(fields[19]) != child_start or ppid <= 1:
                 return None
             parent = entry.parent / str(ppid)
-            parent_start = int(_stat_fields(parent)[19])
+            parent_start = int(_walk_stat(parent)[19])
             if (parent_start > child_start or parent.stat().st_uid != os.getuid()
                     or _may_hold_adopted_orphan(parent)):
                 return None
@@ -1656,8 +1672,8 @@ def _readable_tagged_ancestor(entry: Path, stable_start: str) -> _TaggedAncestor
             except PermissionError:
                 child, child_start = parent, parent_start
                 continue
-            again = _stat_fields(child)
-            if (int(_stat_fields(parent)[19]) != parent_start or int(again[1]) != ppid
+            again = _walk_stat(child)
+            if (int(_walk_stat(parent)[19]) != parent_start or int(again[1]) != ppid
                     or int(again[19]) != child_start):
                 return None
             tags = frozenset(item[len(prefix):].decode("utf-8", "replace")
@@ -1764,9 +1780,9 @@ def attempt_tagged_descendants(
     an adjacent stable birth earlier than this exact local child, a systemd
     `.service` unit disjoint from the cgroup recorded at launch (`launch_cgroup_b64`,
     same cgroup namespace), or a nearest readable ancestor, reached over denied same-UID
-    parents that cannot have adopted it, that carries another attempt's tag, names this
-    attempt nowhere and was born after this exact local child (`_readable_tagged_ancestor`),
-    excludes a denied environment. Readable positive tags always win. ``host_complete`` is used only once the
+    parents, that carries another attempt's tag, names this attempt nowhere and was born after
+    this exact local child, when no process on that walk, the ancestor included, is a zombie,
+    is exiting or could have adopted it (`_readable_tagged_ancestor`), excludes a denied environment. Readable positive tags always win. ``host_complete`` is used only once the
     recorded namespaces are extinct (`attempt_process_quiescence`): then a
     complete walk by a host-like observer, which sees every namespace, is the
     one that may answer ``empty``.
