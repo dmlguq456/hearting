@@ -513,6 +513,8 @@ def register(state: Path, root: Path, entry: str, name: str | None, files: dict[
         record['about'] = index_page.about(str(root), entry)
     except Exception:
         record.pop('about', None)
+    with contextlib.suppress(Exception):     # an unreadable root or manifest only leaves the ID to be fixed later
+        _fix_artifact(record, str(root), entry)
     record.pop('only', None)
     # The last copy was of earlier content: until this hand-over's copy is
     # compared, the laptop has not been confirmed (an interrupted or removed
@@ -525,6 +527,46 @@ def register(state: Path, root: Path, entry: str, name: str | None, files: dict[
     bundles[token] = record
     _save_registry(state, bundles)
     return {'token': token, **record}
+
+
+def _fix_artifact(record: dict, source: str, entry: str) -> None:
+    """Fix the page's artifact ID in its record the first time it is handed over (see `page_artifact`).
+
+    The same page is the same entry path (`<source>/<entry>`, what a
+    path-based ID is made from). A producer ID listed for it at any hand-over
+    is kept beside the fixed one.
+    """
+    ref = artifact_ref(source, entry)
+    path = posixpath.join(source, entry)
+    first = _obj(record.get('first_artifact'))
+    if first.get('path') != path or not first.get('artifact_id'):
+        first = {'path': path, **{k: ref[k] for k in ('artifact_id', 'kind', 'locator') if ref.get(k)}}
+    if ref.get('kind') == 'producer':
+        first['producer_artifact_id'] = ref['artifact_id']
+    record['first_artifact'] = first
+
+
+def page_artifact(bundle: dict, entry_sha256: str | None = None) -> dict:
+    """The page's artifact for this hand-over, under the ID fixed when the page was first handed over.
+
+    `register` fixes the ID in the page's record the first time (`show_…` or
+    the producer's `art_…`, whichever `artifact_ref` gave then), and every
+    hand-over after uses it: the laptop copy and a registration elsewhere read
+    it here, so one page stays one artifact when the producer lists it later.
+    A producer ID known now or recorded before rides as `producer_artifact_id`
+    (the ID itself when that is already the producer's) with the producer's
+    other facts; it never changes the ID. A record without the fixed ID (lost
+    with this command's state folder) gives `artifact_ref` as it reads now.
+    """
+    ref = artifact_ref(bundle['source'], bundle['entry'], entry_sha256)
+    first = _obj(bundle.get('first_artifact'))
+    out = dict(ref)
+    if first.get('path') == posixpath.join(bundle['source'], bundle['entry']) and first.get('artifact_id'):
+        out.update({k: first.get(k) for k in ('artifact_id', 'kind', 'locator')})
+    producer = ref['artifact_id'] if ref.get('kind') == 'producer' else first.get('producer_artifact_id')
+    if isinstance(producer, str) and producer:
+        out['producer_artifact_id'] = producer
+    return {k: v for k, v in out.items() if v}
 
 
 def read_log(state: Path) -> list[dict]:
@@ -1103,8 +1145,9 @@ JSON_LIST = (r'''jl() { printf '['; c=; head -n %d "$1" | while IFS= read -r p; 
 # entries), extra and clean, and writes the missing, mismatched and extra paths.
 # A path is looked up by the name the list gives, so a laptop that stores names
 # in another Unicode form still finds them. A send's own copy that went inside
-# the version folder for a moment (`<version>.<attempt 8 hex>/` holding its mark,
-# see TRACES) is not counted: it is no file of the version, nor a change there.
+# the version folder for a moment (see TRACE) is not counted: it is no file of
+# the version, nor a change there. Which subfolders are such copies is read
+# from the same listing the comparison uses.
 CHECK_AWK = r'''FILENAME == ARGV[1] { l = $0; e = 0; if (substr(l, 1, 1) == "\\") { e = 1; l = substr(l, 2) }
  h = substr(l, 1, 64); r = substr(l, 65); t = substr(r, 1, 2)
  if (t == "  " || t == " *") p = substr(r, 3); else p = substr(r, 2)
@@ -1113,13 +1156,19 @@ CHECK_AWK = r'''FILENAME == ARGV[1] { l = $0; e = 0; if (substr(l, 1, 1) == "\\"
  got[p] = h; next }
 { if (!($3 in got)) print $3 > (out "/l.missing"); else if (got[$3] != $1) print $3 > (out "/l.mismatched"); else ok++ }
 END { print ok + 0 }'''
-# `traces <folder>`: the `./<name>/` of each send's own copy that went inside it, one per line.
-TRACES = ('traces() { for t in "$1/$ver".*; do case ${t##*/} in "$ver".' + '[0-9a-f]' * 8 + ') '
-          '[ -d "$t" ] && [ ! -L "$t" ] && [ -f "$t/.hearting-show" ] && printf "./%s/\\n" "${t##*/}";; esac; done; }')
+# `trace <version folder>/<name>`: whether that is a send's own copy that went inside the version between its two
+# renames — named `<version>.<attempt 8 hex>` and holding that attempt's own mark (its third line is the attempt), or
+# already gone. A link, or a folder without that mark (a person's own copy), is not.
+TRACE = ('trace() { tv=${1%/*}; tv=${tv##*/}; case ${1##*/} in "$tv".' + '[0-9a-f]' * 8 + ') ;; *) return 1;; esac; '
+         '[ -e "$1" ] || [ -L "$1" ] || return 0; [ -d "$1" ] && [ ! -L "$1" ] && '
+         '[ "$(sed -n 3p "$1/.hearting-show" 2>/dev/null)" = "${1##*.}" ]; }')
 CHECK = ('check() { : > "$ctl/l.missing"; : > "$ctl/l.mismatched"; : > "$ctl/l.extra"; '
          '( cd "$1" && sed "s|^|./|" "$ctl/paths" | tr "\\n" "\\000" | xargs -0 $H 2>/dev/null ) > "$ctl/sums"; '
          "ok=$(awk -F \"$T\" -v out=\"$ctl\" '" + CHECK_AWK + "' \"$ctl/sums\" \"$ctl/manifest.tsv\"); "
-         f'(cd "$1" && {FILES}) > "$ctl/in.f"; (cd "$1" && {ODD}) > "$ctl/in.o"; traces "$1" > "$ctl/tr"; '
+         f'(cd "$1" && {FILES}) > "$ctl/in.f"; (cd "$1" && {ODD}) > "$ctl/in.o"; '
+         # of the subfolders this listing names, the ones that are such copies
+         """sed -n 's|^\\./\\([^/]*\\)/.*|\\1|p' "$ctl/in.f" "$ctl/in.o" | LC_ALL=C sort -u | """
+         'while IFS= read -r x; do trace "$1/$x" && printf "./%s/\\n" "$x"; done > "$ctl/tr"; '
          'if [ -s "$ctl/tr" ]; then for x in f o; do grep -v -F -f "$ctl/tr" "$ctl/in.$x" > "$ctl/in.y"; '
          'mv -f "$ctl/in.y" "$ctl/in.$x"; done; fi; '
          'have=$(wc -l < "$ctl/in.f" | tr -d " "); odd=$(wc -l < "$ctl/in.o" | tr -d " "); '
@@ -1249,10 +1298,14 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
     published (`same`, or found there now) is checked where it is; files
     changed or removed there are recorded, never written over. `conflict`
     changes no file and records the conflict. Leftovers are cleared by age
-    only (a day; a copy of a version already published after ten minutes),
-    once this send's own work is all done (`sweep`), never what it copied
-    from, never a folder sends share, and never at the cost of the send.
-    The stream is unpacked only inside this send's own folder.
+    only (a copy a day old, or ten minutes once its version is published,
+    and nothing in it changed in the last ten minutes; a send's own copy left
+    inside a version, ten minutes), whenever this send ends, arrived or not (`sweep`, from the exit
+    trap), never what it copied from, never a folder sends share, and never
+    at the cost of the send. The stream is unpacked only inside this send's
+    own folder. With what opens, the laptop says how far it had seen (the
+    latest hand-over among the checked records), so the sender can tell an
+    answer given before another send published from a later one.
     """
     q = shlex.quote
 
@@ -1272,9 +1325,11 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         # a new version is received in a folder of this send's own; anything else only brings control members
         'if [ "$mode" = new ]; then rx="$store/incoming/$ver.$n"; else rx="$store/.rx-$n"; fi',
         'tdir=$ver; [ "$mode" = conflict ] && tdir=conflict',
-        # only this send's own scratch goes when it ends; a shared folder stays even when empty (another send
-        # may be making its own place in it)
-        """trap 'rm -rf "${ctl:?}" "${wk:?}" "$B/${store:?}/.rx-$n" "$B/${store:?}/.raced-$n" "$B/.hearting-link-$n"' EXIT""",
+        # when it ends, arrived or not: leftovers by age (`sweep`, once the store is known to be no link), then
+        # only this send's own scratch; a shared folder stays even when empty (another send may be making its own
+        # place in it); neither changes how the send ended
+        """trap 'st=$?; set +e; cd "$B" 2>/dev/null && [ "$swp" = 1 ] && sweep; """
+        """rm -rf "${ctl:?}" "${wk:?}" "$B/${store:?}/.rx-$n" "$B/${store:?}/.raced-$n" "$B/.hearting-link-$n"; exit $st' EXIT""",
         "trap '' HUP PIPE",
         # never follow a link out of the delivery folder
         f'[ ! -L {STORE} ] && [ ! -L "$store" ] || exit 5', 'mkdir -p "$store"', '[ ! -L "$store" ] || exit 5',
@@ -1294,22 +1349,26 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
             lines += [f'mkdir -p "$store/ok" && : > "$store/ok/{carried}-$n"']
     lines += [
         'set +e',
-        JSON_LIST, TRACES, CHECK,
+        JSON_LIST, TRACE, CHECK,
         # Once per version: its fields and its listed files, from its list and its mark, which never change
         # (`meta/<version>`: what opens, its artifact, its first-check time, then its lines in the state).
         'mkmeta() { k=$1; m="$store/manifests/$k.json"; '
         'vt=null; x=$(sed -n 2p "$store/v/$k/.hearting-show" 2>/dev/null); case $x in ""|*[!0-9TZ:-]*) ;; *) vt="\\"$x\\"";; esac; '
-        'if [ -f "$m" ]; then '
-        """c=$(grep -c '^   "path": ' "$m"); sed -n 's/^   "path": "\\(.*\\)",$/\\1/p' "$m" | sed 's/\\\\"/"/g; s/\\\\\\\\/\\\\/g' > "$wk/p" """
+        # a list there but unreadable: nothing changes; a list missing or naming no file: the version is not whole
+        # (no list of its files is kept, so it never opens), but an earlier-format folder's list is its entry
+        'rm -f "$wk/p"; c=0; if [ -f "$m" ]; then c=$(grep -c \'^   "path": \' "$m" 2>/dev/null); [ -n "$c" ] || return 1; fi; '
+        'if [ "$c" -gt 0 ]; then '
+        """sed -n 's/^   "path": "\\(.*\\)",$/\\1/p' "$m" | sed 's/\\\\"/"/g; s/\\\\\\\\/\\\\/g' > "$wk/p" """
         '&& [ "$(wc -l < "$wk/p" | tr -d " ")" = "$c" ] && '
         "k=\"$k\" vt=\"$vt\" st=\"$store\" ei=\"$ei\" awk '" + META_AWK + "' \"$m\" > \"$wk/m\" || { rm -f \"$wk/p\" \"$wk/m\"; return 1; }; "
-        """else { printf '%s\\n' "$entry" > "$wk/p" && { """
+        """else { case $k in legacy-*) printf '%s\\n' "$entry" > "$wk/p";; esac && { """
         """printf '%s\\nnull\\n"%s/v/%s/%s"\\n   "artifact_id": null,\\n   "state": "verified",\\n   "verified_at": %s,\\n   """
         """"path": "v/%s",\\n   "open": "%s/v/%s/%s",\\n   "manifest": null,\\n   "bundle_sha256": null,\\n   "files": null,\\n   """
         """"bytes": null,\\n' "$vt" "$store" "$k" "$ei" "$vt" "$k" "$store" "$k" "$ei"; """
         """case $k in legacy-*) printf '   "legacy": true,\\n';; esac; printf '   "created_at": null,\\n'; } > "$wk/m"; } """
         '|| { rm -f "$wk/p" "$wk/m"; return 1; }; fi; '
-        """mkdir -p "$store/meta" && put "$wk/p" "$store/meta/$k.paths" '*' && put "$wk/m" "$store/meta/$k" '   "created_at": *,'; }""",
+        """mkdir -p "$store/meta" && { [ ! -e "$wk/p" ] || put "$wk/p" "$store/meta/$k.paths" '*'; } """
+        """&& put "$wk/m" "$store/meta/$k" '   "created_at": *,'; }""",
         # openable: every file its list names is in its folder as a regular file (changed content still opens)
         'av() { op=false; [ -d "$1" ] && [ ! -L "$1" ] && [ -s "$2" ] || return 0; '
         'while IFS= read -r p; do if [ ! -f "$1/$p" ] || [ -L "$1/$p" ]; then return 0; fi; done < "$2"; op=true; }',
@@ -1328,6 +1387,8 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         """pk=; grep -l '^  "state": "verified",$' "$store"/tx/*/*.1 2>/dev/null """
         """| sed 's|.*/tx/\\([^/]*\\)/\\([0-9]*\\)-.*|\\2 \\1|' | LC_ALL=C sort -r > "$wk/ord" || fail=1; """
         'while read -r o k; do case "$ops " in *" $k:true "*) pk=$k; break;; esac; done < "$wk/ord"; '
+        # how far this look reached: the latest hand-over among the checked records it saw (whole or not)
+        'reach=$(head -n 1 "$wk/ord" | cut -d" " -f1); case $reach in ""|*[!0-9]*) reach=0;; esac; '
         """[ -n "$pk" ] || pk=$(awk -F"$T" '$2 == "true" { print $3 "\\t" $1 }' "$wk/vl" | LC_ALL=C sort -r | head -n 1 | cut -f2); """
         """tgt=$(for f in "$store"/tx/*/*.[01]; do [ -f "$f" ] && printf '%s %s\\n' "${f##*/}" "$f"; done | LC_ALL=C sort | tail -n 1 | cut -d' ' -f2); """
         '{ ta=null; ts=null; '
@@ -1379,24 +1440,28 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         'while IFS= read -r b; do [ "$b" = "$top" ] || rm -f "$store/ok/$b"; done < "$wk/l"; '
         f'ls "$store/conflicts" 2>/dev/null | LC_ALL=C sort -r | tail -n +{LIST_CAP + 1} > "$wk/l"; '
         'while IFS= read -r b; do rm -f "$store/conflicts/$b"; done < "$wk/l"; return 0; }',
-        # Leftovers, by age only, once this send's own work is all done; never what it copied from or its own
-        # folder, never a shared folder; whatever cannot be removed stays and changes nothing of the send.
+        # Leftovers, by age only, once this send ends (arrived or not, from the exit trap); never what it copied from
+        # or its own folder, never a shared folder; whatever cannot be removed stays and changes nothing of the send.
         'sweep() { keep=; [ -s "$ctl/reuse" ] && keep="$store/incoming/$ver.$(head -n 1 "$ctl/reuse" | cut -f1)"; '
         'for d in "$store"/incoming/*; do [ -d "$d" ] && [ ! -L "$d" ] || continue; '
         '{ [ "$d" = "$keep" ] || [ "$d" = "$rx" ]; } && continue; k=${d##*/}; k=${k%%.*}; '
-        'if [ -n "$(find "$d" -maxdepth 0 -mmin +1440 2>/dev/null)" ] || { [ -d "$store/v/$k" ] && '
-        '[ -n "$(find "$d" -maxdepth 0 -mmin +10 2>/dev/null)" ]; }; then rm -rf "${d:?}" 2>/dev/null; fi; done; '
+        # a receiving folder a day old, or ten minutes once its version is published, and never while anything in
+        # it changed in the last ten minutes (a send may still be writing deep inside a folder whose own time is old)
+        'a=1440; [ -d "$store/v/$k" ] && a=10; [ -n "$(find "$d" -maxdepth 0 -mmin +$a 2>/dev/null)" ] && '
+        '[ -z "$(find "$d" -mmin -10 2>/dev/null | head -n 1)" ] && rm -rf "${d:?}" 2>/dev/null; done; '
         # a send's own copy left inside a published version between its two renames (its shell died there)
-        'for t in "$store"/v/*/*.*; do [ -d "$t" ] && [ ! -L "$t" ] && [ -f "$t/.hearting-show" ] || continue; v=${t%/*}; '
-        'case ${t##*/} in "${v##*/}".' + '[0-9a-f]' * 8 + ') ;; *) continue;; esac; '
+        'for t in "$store"/v/*/*.*; do [ -d "$t" ] && [ ! -L "${t%/*}" ] && trace "$t" || continue; '
         '[ -n "$(find "$t" -maxdepth 0 -mmin +10 2>/dev/null)" ] && rm -rf "${t:?}" 2>/dev/null; done; '
-        # what was tried of a version never published, a day untouched and no longer the latest hand-over
-        'find "$store/tx" -mindepth 1 -maxdepth 1 -type d -mmin +1440 2>/dev/null | while IFS= read -r d; do '
-        '[ -d "$store/v/${d##*/}" ] && continue; case $tgt in "$d"/*) continue;; esac; rm -rf "${d:?}" 2>/dev/null; done; '
+        # what was tried of a version never published (no checked record), a day untouched and not the latest
+        # hand-over (known only once the state was built)
+        '[ -n "$tgt" ] && find "$store/tx" -mindepth 1 -maxdepth 1 -type d -mmin +1440 2>/dev/null | while IFS= read -r d; do '
+        '[ -d "$store/v/${d##*/}" ] && continue; case $tgt in "$d"/*) continue;; esac; '
+        """grep -q '^  "state": "verified",$' "$d"/*.1 2>/dev/null && continue; rm -rf "${d:?}" 2>/dev/null; done; """
         """find "$store" -maxdepth 1 \\( -name '.ctl-*' -o -name '.wk-*' -o -name '.rx-*' -o -name '.raced-*' \\) """
         """-mmin +1440 -exec rm -rf {} + 2>/dev/null; """
         """find . -maxdepth 1 -name '.hearting-link-*' -mmin +120 -exec rm -f {} + 2>/dev/null; return 0; }""",
-        'publish=0; bad=0',
+        # from here on every end of this send, arrived or not, sweeps (the store is known to be no link)
+        'publish=0; bad=0; swp=1',
     ]
     if receiving is not None:     # this hand-over is the target from now on: receiving, until it ends
         lines += [f'{{ printf "%s" {q(receiving)} > "$wk/tx" && mkdir -p "$store/tx/$ver" && '
@@ -1429,7 +1494,7 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         '  if [ "$kind" = new ]; then',
         '    check "$rx"',
         # published in one rename, only with the end member too; otherwise the checked files wait for the next send
-        f'    if [ "$clean" = 1 ] && [ "$torn" = 0 ] && [ "$bad" = 0 ] && printf "%s\\n%s\\n" {marker} "$now" > "$rx/.hearting-show" && mv "$rx" "$store/v/$ver"; then',
+        f'    if [ "$clean" = 1 ] && [ "$torn" = 0 ] && [ "$bad" = 0 ] && printf "%s\\n%s\\n%s\\n" {marker} "$now" "$n" > "$rx/.hearting-show" && mv "$rx" "$store/v/$ver"; then',
         # another send published it first and ours went inside it: only ours (its own name) is taken out
         '      if [ -d "$store/v/$ver/$ver.$n" ]; then mv "$store/v/$ver/$ver.$n" "$store/.raced-$n"; rm -rf "$B/${store:?}/.raced-$n"; kind=same',
         '      else publish=1; fi',
@@ -1463,11 +1528,11 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         'if [ "$changed" = 1 ]; then ' + assemble('seen-chg', '"$wk/seen"') + '; elif [ "$publish" = 1 ]; then cp "$ctl/seen-ok" "$wk/seen"; fi',
         """[ ! -e "$wk/seen" ] || { mkdir -p "$store/seen" && put "$wk/seen" "$store/seen/$ver" '*,'; } || bad=1""",
         '[ "$publish" != 1 ] || { mkdir -p "$store/ok" && : > "$store/ok/$now-$n"; } || bad=1',
-        'settle 1 3 || bad=1', 'prune', 'sweep',
+        'settle 1 3 || bad=1', 'prune',
         # the state, the alias or this send's own record could not be written whole: it did not arrive (what it
         # published stays; the next send finds it there)
         '[ "$bad" = 0 ] || exit 1',
-        'echo "$out"', 'printf \'@@pick\\t%s\\t%s\\n\' "$pk" "$po"',
+        'echo "$out"', 'printf \'@@pick\\t%s\\t%s\\t%s\\n\' "$pk" "$po" "$reach"',
         '[ "$publish" = 1 ] || [ "$changed" = 1 ] || [ "$mode" = conflict ] || [ "$torn" = 0 ] || exit 4',
     ]
     return '\n'.join(lines)
@@ -1554,7 +1619,7 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         return {'state': 'missing', 'reason': 'copy-failed', 'attempt_id': attempt_id}
     version_id = content['version_id']
     sums = {row['path']: row['sha256'] for row in content['files']}
-    artifact = artifact_ref(bundle['source'], bundle['entry'], sums.get(bundle['entry']))
+    artifact = page_artifact(bundle, sums.get(bundle['entry']))      # the ID fixed at the page's first hand-over
     facts = {'version_id': version_id, 'attempt_id': attempt_id, 'bundle_sha256': content['bundle_sha256'],
              'artifact': artifact, **({'left_out': left_out[:10]} if left_out else {})}
     choose = _choose_script(laptop, bundle, version_id, bool(index))
@@ -1754,13 +1819,17 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     for reader in readers: reader.join(timeout=5)
     checked, found, outcome, pick = None, {'missing': [], 'mismatched': [], 'extra': []}, None, None
     for line in output.get('out', b'').decode('utf-8', 'replace').split('\n'):
-        if line.startswith('@@pick\t'):      # <version that opens>\t<its open path, as JSON>
-            key, _, opens = line[len('@@pick\t'):].partition('\t')
+        if line.startswith('@@pick\t'):
+            # <version that opens>\t<its open path, as JSON>\t<the latest hand-over among the checked records seen>
+            key, _, rest = line[len('@@pick\t'):].partition('\t')
+            opens, cut, reach = rest.rpartition('\t')
+            if not cut:
+                opens, reach = rest, ''
             try:
                 opens = json.loads(opens) if key else None
             except ValueError:
                 opens = None
-            pick = (key, opens) if key and isinstance(opens, str) else ('', None)
+            pick = ((key, opens) if key and isinstance(opens, str) else ('', None)), int(reach) if reach.isdigit() else 0
         elif pages and line.startswith('@@index-'):
             placed = line[len('@@index-'):]
             index_state = ({'state': 'written', 'url': url('index.html')} if placed == 'ok'
@@ -1771,8 +1840,10 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
             found[line.split('\t', 1)[0][2:]].append(line.split('\t', 1)[1])
         elif line in ('@@placed', '@@failed', '@@conflict', '@@changed'):
             outcome = line
-    if pick is not None:      # what the laptop found whole and opens now (none: nothing whole)
-        kept = {'current': {'version_id': pick[0], 'url': url(pick[1]), 'open': pick[1]} if pick[0] else None}
+    if pick is not None:      # what the laptop found whole and opens now (none: nothing whole), and how far it saw
+        (key, opens), reach = pick
+        kept = {'current': {'version_id': key, 'url': url(opens), 'open': opens} if key else None,
+                'current_seen': reach}
     if process.returncode == 5:
         return _with_index({'state': 'missing', 'reason': 'unsafe', **facts, **kept}, index_state)
     if process.returncode != 0:
@@ -1800,22 +1871,28 @@ def _with_index(result: dict, index_state: dict | None) -> dict:
     return result
 
 
-def _settle_current(record: dict, result: dict, order: int | None = None) -> None:
-    """`laptop_current`: the last version the laptop was seen to open, kept across hand-overs.
+def _settle_current(record: dict, result: dict) -> None:
+    """`laptop_current`: the version the laptop was last seen to open, kept across hand-overs.
 
     None when the laptop said nothing whole opens there (kept apart from never
     having said, so the list links nothing). Left as it was when the laptop did
-    not decide (not reached, cut short in its control part), so a later
-    failure never hides the copy that still opens there. With `order` (this
-    send's place among the page's hand-overs), what a send handed over later
-    said is never replaced by what one handed over earlier said.
+    not decide (not reached, cut short in its control part). An answer is as
+    new as what the laptop had seen when it gave it (`current_seen`: the latest
+    hand-over among the checked records there, whole or not): one that had seen
+    less than the answer kept is dropped, one that had seen as much or more
+    replaces it. Whether that send arrived, when it was handed over and in
+    which order the answers are recorded play no part, so an answer given
+    before another send published there never hides it, and a version broken
+    there since is no longer named.
     """
     if 'current' not in result:
         return
-    if order is not None:
-        if order < int(record.get('laptop_current_order') or 0):
-            return
-        record['laptop_current_order'] = order
+    seen = result.get('current_seen') if isinstance(result.get('current_seen'), int) else 0
+    kept = record.get('laptop_current_seen')
+    if seen < (kept if isinstance(kept, int) else 0):
+        return
+    record.pop('laptop_current_order', None)
+    record['laptop_current_seen'] = seen
     if result['current']:
         record['laptop_current'] = {**result['current'], 't': result.get('t')}
     else:       # the laptop said nothing whole opens: kept as such, apart from never having said
@@ -1955,7 +2032,7 @@ def cmd_show(target: str, name: str | None, as_json: bool) -> int:
                 stored = _obj(record.get('laptop'))
                 mine = int(bundle.get('order') or 0)
                 newer = int(record.get('order') or 0) > mine        # handed over again since
-                _settle_current(record, result, mine)
+                _settle_current(record, result)
                 same = bool(stored.get('version_id')) and stored.get('version_id') == result.get('version_id')
                 if same and stored.get('state') == 'arrived' and result.get('state') != 'arrived':
                     pass        # a version that arrived stays arrived: its folder is never written again
@@ -1964,7 +2041,10 @@ def cmd_show(target: str, name: str | None, as_json: bool) -> int:
                     # hand-over wanted is recorded; anything else of an earlier hand-over leaves its record alone.
                     record['laptop'] = result
                 _save_registry(state, bundles)
-        _settle_current(bundle, result)
+                # what this computer now holds as opening there (this send's answer, or a newer one kept)
+                bundle.update({k: record[k] for k in ('laptop_current', 'laptop_current_seen') if k in record})
+            else:
+                _settle_current(bundle, result)
         bundle['laptop'] = result
     else:
         bundle.pop('laptop', None)

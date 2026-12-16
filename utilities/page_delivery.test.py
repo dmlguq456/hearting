@@ -814,8 +814,7 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(self.opened(rid, version, '영상/clip.mp4'), self.video)
         cut = list((self.store(rid) / 'incoming').iterdir())
         self.assertEqual([p.name.split('.')[0] for p in cut], [version])          # only the cut copy, copied from
-        old = time.time() - 11 * 60
-        os.utime(cut[0], (old, old))
+        self.age(cut[0], 11 * 60)
         self.show_json(str(self.page))
         self.assertEqual(self.receiving(rid), [])
 
@@ -1265,6 +1264,15 @@ class ShowTests(unittest.TestCase):
         self.assertTrue(out, err)
         return json.loads(out)['bundle']['laptop']
 
+    @staticmethod
+    def age(path, seconds):
+        """Make a folder and everything in it look untouched for that long (as time passing would)."""
+        then = (time.time() - seconds,) * 2
+        for folder, dirs, files in os.walk(path):
+            for name in dirs + files:
+                os.utime(os.path.join(folder, name), then, follow_symlinks=False)
+        os.utime(path, then)
+
     def registered_id(self):
         return next(iter(json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles'].values()))['id']
 
@@ -1410,8 +1418,7 @@ class ShowTests(unittest.TestCase):
         self.assertLess(again['sent'], 6)                                      # what had arrived was copied, not sent
         self.assertTrue(self.published_matches(rid, again['version_id']))
         self.assertTrue(cut.exists())                                          # someone else's folder: left for now
-        old = time.time() - 11 * 60
-        os.utime(cut, (old, old))
+        self.age(cut, 11 * 60)
         self.show_json(str(self.page))
         self.assertEqual(self.receiving(rid), [])              # its version is there: cleared by age
         self.state_matches_disk(rid)
@@ -1434,8 +1441,7 @@ class ShowTests(unittest.TestCase):
         first, flags = self.streaming(str(self.page), '--name', 'analysis')
         rid = self.registered_id()
         mine = next((self.store(rid) / 'incoming').iterdir())
-        day = time.time() - 25 * 3600
-        os.utime(mine, (day, day))                                             # a day old as far as the disk says
+        self.age(mine, 25 * 3600)                                              # a day old as far as the disk says
         (self.page / 'notes.txt').write_text('another version meanwhile', encoding='utf-8')
         other = self.show_json(str(self.page))['bundle']['laptop']
         self.assertFalse(mine.exists())
@@ -1455,8 +1461,7 @@ class ShowTests(unittest.TestCase):
                       extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': '영상/clip.mp4', 'FAKE_SSH_TAR_LOG': str(log)})
         rid = self.registered_id()
         cut = next((self.store(rid) / 'incoming').iterdir())
-        day = time.time() - 25 * 3600
-        os.utime(cut, (day, day))
+        self.age(cut, 25 * 3600)
         again = self.show_json(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']['laptop']
         self.assertEqual((again['state'], again['sent']), ('arrived', 1))
         self.assertEqual(self.payloads(log)[-1], ['영상/clip.mp4'])
@@ -1617,6 +1622,255 @@ class ShowTests(unittest.TestCase):
         self.assertTrue(self.published_matches(rid, version))
         self.assertEqual(sorted(p.name for p in published.iterdir() if p.name.startswith(version)), [])
 
+    # -- what opens is as new as what the laptop had seen; every end sweeps; traces; the first artifact ID ----------
+    def row_of(self, rid):
+        """This page's row in the laptop list another hand-over writes now (from this computer's records; a /tmp
+        fixture listed like real work)."""
+        registry = json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles']
+        base = self.laptop_home / 'agent_delivery'
+        listing = subprocess.run(['sh', '-c', f'base={shlex.quote(str(base))}' + D.index_page.LISTING],
+                                 capture_output=True, text=True, timeout=30).stdout
+        folders, _ = D.index_page.parse_listing(listing)
+        with mock.patch.dict(os.environ, self.env):
+            page = D.index_page.build(registry, folders, base=str(base), now=time.time(), t=D._translator(), scratch=())
+        start = page.index(f'data-id="{rid}"')
+        return page[start:min(i for i in (page.find('<div class="row', start), page.find('</section>', start)) if i > 0)]
+
+    def test_what_opens_is_told_by_how_far_the_laptop_had_seen(self):
+        """다: an answer given before another send published never hides it, whichever is recorded last."""
+        self.laptop_config()
+        last_line = '[ "$publish" = 1 ] || [ "$changed" = 1 ]'
+        for n, (earlier, b_last) in enumerate(((False, False), (False, True), (True, False), (True, True))):
+            with self.subTest(earlier_version=earlier, b_recorded_last=b_last):
+                page, name = self.make_bundle(self.base / 'work' / f'case{n}'), f'case{n}'
+                v0 = self.show_json(str(page), '--name', name)['bundle']['laptop']['version_id'] if earlier else None
+                (page / 'notes.txt').write_text(f'content of A {n}', encoding='utf-8')
+                a, flags = self.streaming(str(page), '--name', name)            # A, handed first, still streaming
+                (page / 'notes.txt').write_text(f'content of B {n}', encoding='utf-8')
+                held = self.base / f'held{n}'
+                held.mkdir()
+                hold = {'FAKE_SSH_RECV_FROM': last_line, 'FAKE_SSH_RECV_TO':
+                        f'touch {held}/said; while [ ! -e {held}/go ]; do sleep 0.1; done; {last_line}'} if b_last else {}
+                b = self.start_show(str(page), extra={'FAKE_SSH_MODE': 'flip', **hold})   # B, handed last, fails there
+                if b_last:
+                    self.wait_for(held / 'said')            # B has said what opens, before A was published
+                else:
+                    b_out, _ = b.communicate(timeout=120)
+                ra = self.finish(a, flags)
+                if b_last:
+                    (held / 'go').touch()
+                    b_out, _ = b.communicate(timeout=120)
+                rb = json.loads(b_out)['bundle']
+                rid = rb['id']
+                self.assertEqual((ra['state'], rb['laptop']['state']), ('arrived', 'mismatch'))
+                self.assertEqual((rb['laptop']['current'] or {}).get('version_id'), v0)     # what B saw then
+                self.assertEqual(self.delivery(rid)['verified']['version_id'], ra['version_id'])
+                status = self.show_json('--status', rid)['bundles'][0]
+                self.assertEqual(status['laptop_current']['version_id'], ra['version_id'])
+                row = self.row_of(rid)                                          # the list another page writes
+                self.assertIn(f'/v/{ra["version_id"]}/', row)
+                self.assertIn('href=', row)
+
+    def test_a_send_ending_after_a_later_one_published_names_the_later_one(self):
+        self.laptop_config()
+        (self.page / 'notes.txt').write_text('A', encoding='utf-8')
+        a, flags = self.streaming(str(self.page), '--name', 'analysis')
+        rid = self.registered_id()
+        (self.page / 'notes.txt').write_text('B', encoding='utf-8')
+        b = self.show_json(str(self.page))['bundle']['laptop']
+        ra = self.finish(a, flags)
+        self.assertEqual((b['state'], ra['state'], ra['current']['version_id']), ('arrived', 'arrived', b['version_id']))
+        self.assertEqual(self.show_json('--status', rid)['bundles'][0]['laptop_current']['version_id'], b['version_id'])
+        self.assertEqual(self.state_matches_disk(rid)['verified']['version_id'], b['version_id'])
+
+    def test_a_version_broken_there_is_no_longer_named_after_a_failed_send(self):
+        """다: an answer that saw every publish there wins, so what opens can go back, or to none."""
+        self.laptop_config()
+        (self.page / 'notes.txt').write_text('one', encoding='utf-8')
+        one = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid = one['id']
+        (self.page / 'notes.txt').write_text('two', encoding='utf-8')
+        two = self.show_json(str(self.page))['bundle']
+        self.assertEqual(two['laptop_current']['version_id'], two['laptop']['version_id'])
+        (self.store(rid) / 'v' / two['laptop']['version_id'] / 'style.css').unlink()      # the person breaks it there
+        (self.page / 'notes.txt').write_text('three', encoding='utf-8')
+        failed = self.show_json(str(self.page), extra={'FAKE_SSH_MODE': 'flip'})['bundle']
+        self.assertEqual(failed['laptop']['state'], 'mismatch')
+        status = self.show_json('--status', rid)['bundles'][0]
+        self.assertEqual(status['laptop_current']['version_id'], one['laptop']['version_id'])
+        (self.store(rid) / 'v' / one['laptop']['version_id'] / 'style.css').unlink()
+        (self.page / 'notes.txt').write_text('four', encoding='utf-8')
+        self.show_json(str(self.page), extra={'FAKE_SSH_MODE': 'flip'})
+        status = self.show_json('--status', rid)['bundles'][0]
+        self.assertIn('laptop_current', status)
+        self.assertIsNone(status['laptop_current'])                          # nothing whole: no link anywhere
+        self.assertNotIn('href=', self.row_of(rid))                          # in the list another page writes
+
+    def test_a_send_that_does_not_arrive_still_clears_what_is_old(self):
+        """가: every end of a send sweeps, so an old copy filling the disk does not stop the next one."""
+        self.laptop_config()
+        self.run_show(str(self.page), '--name', 'analysis', extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': '영상/clip.mp4'})
+        rid = self.registered_id()
+        stale = next((self.store(rid) / 'incoming').iterdir())
+        self.age(stale, 25 * 3600)
+        (self.page / 'notes.txt').write_text('new content', encoding='utf-8')
+        full = {'FAKE_SSH_RECV_FROM': 'mkdir "$wk"\n',       # every file write fails while that copy is there
+                'FAKE_SSH_RECV_TO': f'[ ! -e "{stale}" ] || {{ trap "" XFSZ; ulimit -f 0; }}; mkdir "$wk"\n'}
+        first = self.show_json(str(self.page), extra=full)['bundle']['laptop']
+        self.assertEqual((first['state'], first['reason']), ('missing', 'copy-failed'))
+        self.assertFalse(stale.exists())
+        again = self.show_json(str(self.page), extra=full)['bundle']['laptop']
+        self.assertEqual(again['state'], 'arrived')
+        self.state_matches_disk(rid)
+
+    def test_a_version_without_its_list_is_not_whole_and_the_rest_goes_on(self):
+        """A list missing or empty is a fact of the disk (that version never opens); one that cannot be read changes nothing."""
+        self.laptop_config()
+        one = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid, v1 = one['id'], one['laptop']['version_id']
+        store = self.store(rid)
+
+        def forget(version):
+            for path in (store / 'meta').glob(version + '*'):
+                path.unlink()
+        (store / 'manifests' / f'{v1}.json').write_text('')                   # left empty (the power went)
+        forget(v1)
+        (self.page / 'notes.txt').write_text('second', encoding='utf-8')
+        two = self.show_json(str(self.page))['bundle']['laptop']
+        self.assertEqual(two['state'], 'arrived')
+        state = self.delivery(rid)
+        self.assertEqual((state['versions'][v1]['openable'], state['versions'][two['version_id']]['openable']),
+                         (False, True))
+        (store / 'manifests' / f'{two["version_id"]}.json').unlink()           # gone
+        forget(two['version_id'])
+        (self.page / 'notes.txt').write_text('third', encoding='utf-8')
+        three = self.show_json(str(self.page))['bundle']['laptop']
+        self.assertEqual(three['state'], 'arrived')
+        state = self.delivery(rid)
+        self.assertEqual([state['versions'][v]['openable'] for v in (v1, two['version_id'], three['version_id'])],
+                         [False, False, True])
+        self.assertEqual(state['verified']['version_id'], three['version_id'])
+        unreadable = store / 'manifests' / f'{three["version_id"]}.json'      # there but unreadable: nothing changes
+        forget(three['version_id'])
+        unreadable.chmod(0)
+        self.addCleanup(unreadable.chmod, 0o644)
+        before = (store / 'delivery.json').read_bytes()
+        (self.page / 'notes.txt').write_text('fourth', encoding='utf-8')
+        four = self.show_json(str(self.page))['bundle']['laptop']
+        self.assertEqual((four['state'], four['reason']), ('missing', 'copy-failed'))
+        self.assertEqual((store / 'delivery.json').read_bytes(), before)
+
+    def test_a_trace_is_told_from_the_one_listing_and_a_persons_copy_is_left(self):
+        """마: a send's own copy inside a version, gone by the time it is looked at, is no change; a person's copy is."""
+        self.laptop_config()
+        held = self.base / 'held'
+        held.mkdir()
+        check = 'if [ "$clean" = 1 ] && [ "$torn" = 0 ]'
+        inside = 'if [ -d "$store/v/$ver/$ver.$n" ]; then'
+        slow = self.start_show(str(self.page), '--name', 'analysis', extra={
+            'FAKE_SSH_RECV_FROM': check,
+            'FAKE_SSH_RECV_TO': f'touch {held}/checked; while [ ! -e {held}/go ]; do sleep 0.1; done; {check}',
+            'FAKE_SSH_RECV_FROM2': inside,
+            'FAKE_SSH_RECV_TO2': f'touch {held}/inside; while [ ! -e {held}/out ]; do sleep 0.1; done; {inside}'})
+        self.wait_for(held / 'checked')
+        rid = self.registered_id()
+        version = self.show_json(str(self.page))['bundle']['laptop']['version_id']     # publishes first
+        (held / 'go').touch()
+        self.wait_for(held / 'inside')                                     # the slow one's copy sits inside it
+        listed = '> "$ctl/in.o"; '
+        looking = self.start_show(str(self.page), extra={
+            'FAKE_SSH_RECV_FROM': listed,
+            'FAKE_SSH_RECV_TO': f'{listed}touch {held}/listed; while [ ! -e {held}/gone ]; do sleep 0.1; done; '})
+        self.wait_for(held / 'listed')                                     # listed with the copy in it
+        (held / 'out').touch()
+        slow.communicate(timeout=120)                                      # the copy is taken out
+        (held / 'gone').touch()
+        out, err = looking.communicate(timeout=120)
+        seen = json.loads(out)['bundle']['laptop']
+        self.assertEqual((seen['state'], seen.get('device_changes')), ('arrived', None), err)
+        self.assertNotIn('device_changes', self.delivery(rid)['versions'][version])
+        # A person's own copy of the version kept inside it under a dated name (the version's mark in it): never
+        # a trace, never cleared, and seen there as what it is.
+        folder = self.store(rid) / 'v' / version
+        keep = folder / f'{version}.20261216'
+        shutil.copytree(folder, keep)
+        (keep / 'notes.txt').write_text("the person's own notes", encoding='utf-8')
+        self.age(keep, 11 * 60)
+        again = self.show_json(str(self.page))['bundle']['laptop']
+        self.assertEqual(again['state'], 'mismatch')
+        self.assertIn(f'{version}.20261216/notes.txt', again['device_changes']['extra'])
+        self.assertEqual((keep / 'notes.txt').read_text(encoding='utf-8'), "the person's own notes")
+        self.assertTrue(self.published_matches(rid, version))
+
+    def test_a_live_copy_whose_own_folder_time_is_old_is_not_cleared(self):
+        """가: a receiving folder is left while anything in it changed in the last ten minutes."""
+        self.laptop_config()
+        first, flags = self.streaming(str(self.page), '--name', 'analysis')
+        rid = self.registered_id()
+        mine = next((self.store(rid) / 'incoming').iterdir())
+        old = time.time() - 11 * 60
+        os.utime(mine, (old, old))                                         # its own time old; it is still being written
+        other = self.show_json(str(self.page))['bundle']['laptop']         # the same version, published by another
+        self.assertEqual(other['state'], 'arrived')
+        self.assertTrue(mine.exists())
+        self.assertEqual(self.finish(first, flags)['state'], 'arrived')
+
+    def test_a_pages_first_artifact_id_stays_when_the_producer_lists_it_later(self):
+        """The ID a page was first handed over under names every later hand-over; the producer's rides beside it."""
+        self.laptop_config()
+        root = self.base / 'proj' / '.agent_reports'
+        cycle = root / 'campaigns' / '2026-12-01_c' / '2026-12-16_cy'
+        page = cycle / 'artifacts' / 'designs' / 'deck'
+        page.mkdir(parents=True)
+        (page / 'index.html').write_text('<title>Deck</title><p>one</p>', encoding='utf-8')
+        (cycle / '.cycle.json').write_text(json.dumps({'campaign_id': 'camp_1', 'cycle_id': 'cyc_ab12'}))
+        opened = root / '.runtime' / 'artifact-producer' / 'v1' / 'open-manifests'
+        opened.mkdir(parents=True)
+        listing = opened / 'cyc_ab12.json'
+
+        def lists(**pages):
+            revisions = [{'artifact_id': art, 'artifact_revision_id': 'arev_' + art[4:],
+                          'content_digest': 'sha256:' + hashlib.sha256((cycle / 'artifacts' / 'designs' / folder / 'index.html')
+                                                                       .read_bytes()).hexdigest(),
+                          'locator': {'kind': 'cycle-relative', 'path': f'artifacts/designs/{folder}/index.html'}}
+                         for folder, art in pages.items()]
+            listing.write_text(json.dumps({'manifest_id': 'man_1', 'cycle': {'cycle_id': 'cyc_ab12'},
+                                           'artifact_revisions': revisions}))
+        lists()                                                              # not listed yet
+        first = self.show_json(str(page), '--name', 'deck')['bundle']
+        rid, v1, fixed = first['id'], first['laptop']['version_id'], first['laptop']['artifact']['artifact_id']
+        self.assertRegex(fixed, r'^show_[0-9a-f]{32}$')
+        published = (self.store(rid) / 'manifests' / f'{v1}.json').read_bytes()
+        lists(deck='art_deck')                                               # listed now
+        again = self.show_json(str(page))['bundle']['laptop']               # the same version again
+        self.assertEqual((again['version_id'], again['artifact']['artifact_id'], again['sent']), (v1, fixed, 0))
+        (page / 'index.html').write_text('<title>Deck</title><p>two</p>', encoding='utf-8')
+        new = self.show_json(str(page))['bundle']['laptop']                 # a new version
+        v2 = new['version_id']
+        self.assertNotEqual(v2, v1)
+        listed = json.loads((self.store(rid) / 'manifests' / f'{v2}.json').read_text(encoding='utf-8'))
+        self.assertEqual((listed['artifact_id'], listed['artifact']['artifact_id'], listed['artifact']['producer_artifact_id']),
+                         (fixed, fixed, 'art_deck'))
+        self.assertEqual((self.store(rid) / 'manifests' / f'{v1}.json').read_bytes(), published)   # byte for byte
+        self.assertNotIn('producer_artifact_id', json.loads(published)['artifact'])
+        state = self.delivery(rid)
+        self.assertEqual((state['artifact_id'], state['verified']['artifact_id']), (fixed, fixed))
+        self.assertEqual({v['artifact_id'] for v in state['versions'].values()}, {fixed})
+        registry = json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles']
+        record = next(r for r in registry.values() if r['id'] == rid)
+        self.assertEqual((record['first_artifact']['artifact_id'], record['first_artifact']['producer_artifact_id']),
+                         (fixed, 'art_deck'))
+        self.assertEqual(D.page_artifact(record)['artifact_id'], fixed)     # the one place a registration reads too
+        # A page the producer lists from the start: its producer ID is its first, and rides as such too.
+        other = cycle / 'artifacts' / 'designs' / 'other'
+        other.mkdir()
+        (other / 'index.html').write_text('<title>Other</title>', encoding='utf-8')
+        lists(deck='art_deck', other='art_other')
+        sent = self.show_json(str(other), '--name', 'other')['bundle']
+        self.assertEqual(sent['laptop']['artifact']['artifact_id'], 'art_other')
+        listed = json.loads((self.store(sent['id']) / 'manifests' / f'{sent["laptop"]["version_id"]}.json').read_text())
+        self.assertEqual((listed['artifact_id'], listed['artifact']['producer_artifact_id']), ('art_other', 'art_other'))
+
     def test_a_page_with_nothing_whole_has_no_link_in_a_list_another_hand_over_writes(self):
         self.laptop_config()
         alpha = self.base / 'work' / 'alpha'
@@ -1716,6 +1970,22 @@ class ShowTests(unittest.TestCase):
         first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
         rid, one = first['id'], first['laptop']['version_id']
         store = self.store(rid)
+        record = next(iter(json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles'].values()))
+        bundle = {k: record.get(k) for k in ('id', 'name', 'source', 'entry', 'about')}
+        laptop = {'ssh_host': 'localhost', 'dir': '~/agent_delivery'}
+        sizes, make = [], D._receive_script
+
+        def measured(*args, **kwargs):
+            script = make(*args, **kwargs)
+            sizes.append(len(script.encode('utf-8')))
+            return script
+
+        def deliver(text):
+            (self.page / 'notes.txt').write_text(text, encoding='utf-8')
+            _, _, files = D.check_bundle(self.page, bundle['entry'])
+            with mock.patch.dict(os.environ, self.env), mock.patch.object(D, '_receive_script', measured):
+                return D.copy_to_laptop(laptop, bundle, self.page, files)
+        self.assertEqual(deliver('second')['state'], 'arrived')           # two versions there
         state = self.delivery(rid)
         made = []
         for i in range(299):        # versions published earlier, as the laptop keeps them
@@ -1726,24 +1996,14 @@ class ShowTests(unittest.TestCase):
                                       'open': f'{D.STORE}/{rid}/v/{vid}/분석 결과.html', 'manifest': f'manifests/{vid}.json'}
             made.append(vid)
         (store / 'delivery.json').write_text(D._dump(state), encoding='utf-8')
-        record = next(iter(json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles'].values()))
-        bundle = {k: record.get(k) for k in ('id', 'name', 'source', 'entry', 'about')}
-        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
-        _, _, files = D.check_bundle(self.page, bundle['entry'])
-        laptop = {'ssh_host': 'localhost', 'dir': '~/agent_delivery'}
-        sizes, make = [], D._receive_script
-
-        def measured(*args, **kwargs):
-            script = make(*args, **kwargs)
-            sizes.append(len(script.encode('utf-8')))
-            return script
-
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(D, '_receive_script', measured):
-            result = D.copy_to_laptop(laptop, bundle, self.page, files)
+        result = deliver('changed')
         self.assertEqual(result['state'], 'arrived', result)
-        self.assertLess(sizes[0], 16 << 10)             # not one line per version
+        # what is sent does not grow with the versions there (one line per version would add some 15 KB)
+        self.assertLess(abs(sizes[1] - sizes[0]), 1 << 10, sizes)
+        self.assertLess(sizes[1], 24 << 10)
+        _, _, files = D.check_bundle(self.page, bundle['entry'])
         state = self.delivery(rid)
-        self.assertEqual(len(state['versions']), 301)
+        self.assertEqual(len(state['versions']), 302)
         self.assertTrue(all(v['openable'] for v in state['versions'].values()))
         self.assertEqual(state['verified']['version_id'], result['version_id'])
         # A copy that cannot even start says so in one line; the hand-over itself still stands.
@@ -1808,7 +2068,7 @@ class ShowTests(unittest.TestCase):
             path.mkdir(parents=True)
             (path / 'x').write_text('left behind')
         for path in (old, stale):
-            os.utime(path, (time.time() - 25 * 3600,) * 2)
+            self.age(path, 25 * 3600)
         (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
         self.show_json(str(self.page))
         self.assertFalse(old.exists())
