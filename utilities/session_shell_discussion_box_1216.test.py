@@ -709,7 +709,7 @@ LABELLED = (
     ("## 종합\n결론: 한 번만 한다.", [("결론:", "한 번만 한다.")], "한 번만 한다."),
     ("**종합**\n\n결론: " + ONCE, [("결론:", ONCE)], ONCE),
     ("종합:\n결론: 재시도는 한 번", [("결론:", "재시도는 한 번")], "재시도는 한 번"),
-    ("﻿## 종합\n결론: " + ONCE, [("결론:", ONCE)], ONCE),
+    ("\ufeff## 종합\n결론: " + ONCE, [("결론:", ONCE)], ONCE),
     ("## 결론\n한 번만 한다.", [("결론:", "한 번만 한다.")], "한 번만 한다."),
     ("종합: 한 번만 재시도한다.", [("종합:", "한 번만 재시도한다.")], "한 번만 재시도한다."),
     # (a dash says none and takes nothing: a conclusion so stated looks as the automatic one's does, `✕`)

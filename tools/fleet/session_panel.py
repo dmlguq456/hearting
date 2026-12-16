@@ -767,7 +767,7 @@ def _summary_lines(summary):
     ``"code"`` (indented four spaces at the top, or after a blank line, a heading or a closing fence), ``"quote"`` (`>`),
     ``"heading"`` (`#`) or ``"text"``. A byte order mark at its start is no character of it."""
     fence, opens = None, True
-    for raw in str(summary or "").removeprefix("﻿").splitlines():
+    for raw in str(summary or "").removeprefix("\ufeff").splitlines():
         line = " ".join(raw.split())
         if fence is not None:
             if re.fullmatch(re.escape(fence[0]) + "{%d,}" % len(fence), line):
