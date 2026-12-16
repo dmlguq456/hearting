@@ -634,7 +634,7 @@ unimplemented follow-up work.
 ## Runtime compaction tidy
 
 - **Runtime surface:** the existing PreCompact/PostCompact hooks observe native compaction.
-- **Adapter realization:** the shared hook records the exact native session's compaction boundary only; it adds no card instructions, card or memory request, clear, or automatic continuation. Registered worker stage-ledger handling remains separate.
+- **Adapter realization:** the shared hook records the exact native session's compaction boundary only; it adds no card instructions, card or memory request, clear, or automatic continuation. PreCompact adds at most one line asking for the summary in the declared non-English language, when there is one. Registered worker stage-ledger handling remains separate.
 - **Fallback:** missing native identity leaves observation unverified without blocking native compaction. Manual `정리만` / `--no-clear` saves the card and queues memory work while retaining the conversation. It does not shrink context or prevent native automatic compaction.
 
 ## Idle tidy

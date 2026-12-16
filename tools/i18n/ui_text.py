@@ -56,9 +56,13 @@ def reply_line(message: str, declared: str | None = None) -> str:
     """One `reply.*` line naming the declared reply language; '' for none or English.
 
     Unlike screen text, any declared language counts: the line names it, in
-    Korean for Korean and in English for the others.
+    Korean for Korean and in English for the others. The name goes into model
+    context as written, so it passes the other language settings' check (at most
+    40 characters: letters, spaces, `_-`), whichever source it came from.
     """
     name = (_declared_language() if declared is None else declared or "").strip()
+    if len(name) > 40 or not all(ch.isalpha() or ch in " _-" for ch in name):
+        return ""
     key = name.lower().replace("_", "-").replace(" ", "-")
     if not name or key in _ENGLISH_NAMES or key.startswith(("en-", "english-")):
         return ""
