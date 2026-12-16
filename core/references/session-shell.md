@@ -556,6 +556,20 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   Two boxes take as many rows as the one box with its two rules, one box a row fewer than with its rule, so no step gives way for them; where
   the rules would go the zones go back into the one `N ROUTE` box. No request stands here (12-02, the person: "그 request가 1개만 보일거면 굳이 여기에 왜 넣지..?", then
   "작업 탭에서 뺌"): the requests live in the requests tab, and `소통 N` on the tab row tells of the ones to answer.
+  **Direction check box** (12-16, the person: "사용자와 직접 토론하는 라우팅도 있잖아? 그건 작업에 떠야할거고", "토론은 그냥 프롬프트 창에서 해도 상관없지?"):
+  a framed route's direction check (`frame-review`) stands above the route boxes in the discussions' box, `╭─ 1 DISCUSSION ── 답 필요 ›─╮`:
+  `⇄ <title>`, `frame · 물을 것 N` with the route's time, and, only while a question of that route is answered in this window, `◑ 답 필요:
+  <first question>` (the box's top line says `답 필요`; a press opens that question, else the route popup). The box takes no answer itself,
+  and the QUESTIONS row above stays. Its route leaves the DISPATCH box meanwhile (no second `frame → ??`), and `작업 2 ⇄1` on the tab row
+  counts the open checks (after `소통`'s `⇄N`, the last mark to go short of cells). Once it ended (`✓ <title>`, `끝`): `결론:`, `정한 것 N`
+  (`· 대신 정함` when the supervisor answered for the person), `남은 쟁점:` and `이어진 작업: code(team·standard) ›` (a press opens that route);
+  it stays as a route result does (10 minutes or the person's next input), and a check the supervisor answered at once shows only this form.
+  The conclusion is the name of the option chosen for the route; where that only says "go on" (`진행`, `예`), or none was chosen, it is the
+  first sentence of the agreed intent's Proposed Outcome. Every word comes from the records the check already writes
+  (`shards/frame/round-N/{interview,answers}.json`, `intent.md`, `route-decision.json`; `frame_discussion`, read only, framed routes only);
+  a record that is missing or cannot be read, or a revision or stop, leaves the route line as before. Short of rows `남은 쟁점` goes first,
+  then `이어진 작업` (an open box's `frame · 물을 것`), then `정한 것`, then the boxes from the last. The bottom layout and the folded strip
+  keep the route lines.
 - **소통 (requests; `요청` before 12-16)**: first, one box for each discussion between sessions (12-16, the person: "세션간 토론은 … 패널에서도
   독립된 형식으로 띄워여할것 같아", "연 / 나 는 좀 이상한데? PEERS 같은 형식을 참고하자(깃발을 쓰라는 소리는 아니고)", then the picked sketch),
   in the request zone's line, `╭─ 1 DISCUSSION ── 18분 ›─╮` (the count on the first box; the minutes left yellow, `끝` green once it ended):

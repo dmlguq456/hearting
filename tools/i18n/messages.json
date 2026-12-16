@@ -2414,6 +2414,38 @@
    "en": "Session details",
    "ko": "세션 상세"
   },
+  "fleet.session_panel.direction_decided": {
+   "en": "decided {n}",
+   "ko": "정한 것 {n}"
+  },
+  "fleet.session_panel.direction_meta": {
+   "en": "frame · {n} to ask",
+   "ko": "frame · 물을 것 {n}"
+  },
+  "fleet.session_panel.direction_need": {
+   "en": "needs answer",
+   "ko": "답 필요"
+  },
+  "fleet.session_panel.direction_need_line": {
+   "en": "answer:",
+   "ko": "답 필요:"
+  },
+  "fleet.session_panel.direction_next": {
+   "en": "next work:",
+   "ko": "이어진 작업:"
+  },
+  "fleet.session_panel.direction_on_behalf": {
+   "en": "decided for you",
+   "ko": "대신 정함"
+  },
+  "fleet.session_panel.direction_remaining": {
+   "en": "still open:",
+   "ko": "남은 쟁점:"
+  },
+  "fleet.session_panel.direction_untitled": {
+   "en": "direction check",
+   "ko": "방향 확인"
+  },
   "fleet.session_panel.direction_wait": {
    "en": "waiting for direction",
    "ko": "방향 확인 대기"
