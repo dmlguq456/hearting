@@ -178,6 +178,74 @@ class WrapperCommonTest(unittest.TestCase):
         self.assertEqual(context["profile"], "balanced-deep")
         self.assertEqual(args.model_profile, "balanced-deep")
 
+    def _review_args(self, base, *, producer_model, hint):
+        from model_profile import resolve_profile_demand
+        route = {"route_id": "rt-review", "route_hash": "sha256:review", "profile_selection_contract_version": 1,
+                 "nodes": [
+                     {"id": "execute", "kind": "pipeline-stage", "model_profile": "balanced"},
+                     {"id": "impl-review", "kind": "review-worker", "depends_on": ["execute"],
+                      "model_profile": "balanced-deep", "profile_demand": None,
+                      "profile_selection": resolve_profile_demand(None, explicit_profile="balanced-deep")}]}
+        route_path = Path(base) / "route.json"
+        route_path.write_text(json.dumps(route))
+        jobs = Path(base) / "jobs.log"
+        jobs.write_text("now\tdone\t/repo\t/tree\texecute\t"
+                        f"route_id={route['route_id']},route_hash={route['route_hash']},route_node=execute,"
+                        f"harness=claude,model={producer_model},attempt_id=att-execute,launch_started=1\n")
+        return argparse.Namespace(
+            model_profile="balanced-deep", pair_model_profile=hint, route_file=str(route_path),
+            owner_route_binding=None, route_node="impl-review", worker_type="review", action="start",
+            artifact_root=str(base), agent_home=str(ROOT), jobs=str(jobs), model=None, registered_worker=1,
+            dispatch_depth=2, inherit_model_settings=False, model_role="fast implementer", effort=None,
+            reasoning=None, variant=None, capacity_retry=0)
+
+    def test_a_review_leg_on_its_producers_model_is_rederived_from_the_registry(self):
+        # Independent review needs another model: the launcher re-derives the turn the selector asked
+        # for from the producer's registered model; a review on another model runs as sealed.
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values, selection_receipt
+        config, _ = resolve_config("claude", source_root=ROOT)
+        same = resolve_profile_values("claude", config, "balanced-deep")["model"]
+        other = resolve_profile_values("claude", config, "balanced")["model"]
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch("dispatch_capacity_evidence.usage_states", return_value={"claude": "ok"}):
+            args = self._review_args(td, producer_model=same, hint="balanced")
+            context = C.prepare_pair_model_rotation(args, harness="claude")
+            settings = load("claude").resolve_model_settings(args)
+            args.resolved_model_settings = settings
+            receipt = selection_receipt(args)
+            self.assertEqual((context["status"], context["profile"]), ("rotated", "balanced"))
+            self.assertEqual((settings["profile"], args.model_profile), ("balanced", "balanced-deep"))
+            self.assertEqual(receipt["model_diversity"], "rotated")
+            self.assertEqual(receipt["model_diversity_from"], f"balanced-deep/{same}")
+            for hint, status in (("light", "unverified-kept-sealed"), (None, "same-model")):
+                with self.subTest(hint=hint):
+                    args = self._review_args(td, producer_model=same, hint=hint)
+                    context = C.prepare_pair_model_rotation(args, harness="claude")
+                    self.assertEqual((context["status"], context["profile"]), (status, "balanced-deep"))
+            args = self._review_args(td, producer_model=other, hint=None)
+            self.assertEqual(C.prepare_pair_model_rotation(args, harness="claude")["status"], "distinct")
+
+    def test_a_review_leg_with_nothing_else_to_run_records_the_same_model(self):
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values, selection_receipt
+        config, _ = resolve_config("codex", source_root=ROOT)
+        light = resolve_profile_values("codex", config, "light")["model"]
+        with tempfile.TemporaryDirectory() as td:
+            args = self._review_args(td, producer_model=light, hint=None)
+            route = json.loads(Path(args.route_file).read_text())
+            route["nodes"][1]["model_profile"] = "light"
+            from model_profile import resolve_profile_demand
+            route["nodes"][1]["profile_selection"] = resolve_profile_demand(None, explicit_profile="light")
+            Path(args.route_file).write_text(json.dumps(route))
+            args.model_profile = "light"
+            context = C.prepare_pair_model_rotation(args, harness="codex")
+            args.resolved_model_settings = load("codex").resolve_model_settings(args)
+            receipt = selection_receipt(args)
+        self.assertEqual((context["status"], context["profile"]), ("same-model", "light"))
+        self.assertEqual(receipt["model_diversity"], "same-model")
+        self.assertEqual(receipt["model_diversity_from"], f"light/{light}")
+
     def test_frame_pair_uses_the_first_registry_rows_actual_model(self):
         from model_config import resolve_config
         from model_profile import resolve_profile_demand, resolve_profile_values, selection_receipt

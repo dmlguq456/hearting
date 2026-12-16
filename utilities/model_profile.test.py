@@ -936,6 +936,98 @@ class RepeatEscalationTest(unittest.TestCase):
             self.assertEqual(refused.exception.reason, "profile-selection-mismatch")
 
 
+class ReviewModelChoiceTest(unittest.TestCase):
+    """Independent review needs another model, not another harness: usage orders the harnesses,
+    and a review whose head would judge with its producer's model changes the model first."""
+
+    CONFIGS = {adapter: PROFILE.load_config(ROOT / "adapters" / adapter / "config" / "models.conf")
+               for adapter in ("claude", "codex", "opencode")}
+
+    def model(self, adapter, profile):
+        return PROFILE.resolve_profile_values(adapter, self.CONFIGS[adapter], profile)["model"]
+
+    def choose(self, order, profile, producers, **kwargs):
+        return PROFILE.review_model_choice(order, profile, producers,
+                                           config_for=lambda adapter: self.CONFIGS[adapter], **kwargs)
+
+    def test_a_distinct_model_keeps_the_usage_first_harness(self):
+        choice = self.choose(["codex", "claude"], "balanced-deep", [self.model("claude", "balanced")])
+        self.assertEqual((choice["harness"], choice["status"], choice["profile"]), ("codex", "distinct", None))
+
+    def test_the_same_model_turns_to_another_model_of_the_same_harness(self):
+        producer = self.model("claude", "balanced-deep")
+        choice = self.choose(["claude", "codex"], "balanced-deep", [producer])
+        self.assertEqual((choice["harness"], choice["status"]), ("claude", "rotated"))
+        self.assertNotEqual(choice["model"], producer)
+        self.assertIn(choice["profile"], ("balanced", "light"))
+
+    def test_without_another_model_the_next_harness_takes_it(self):
+        # Codex balanced and light share one model in the shipped config: a codex light review of a
+        # codex balanced producer has no other codex model below it.
+        producer = self.model("codex", "balanced")
+        self.assertEqual(self.model("codex", "light"), producer)
+        choice = self.choose(["codex", "claude"], "light", [producer])
+        self.assertEqual((choice["harness"], choice["status"], choice["profile"]), ("claude", "moved", None))
+        self.assertNotEqual(choice["model"], producer)
+
+    def test_with_no_other_model_anywhere_it_runs_the_same_model_and_says_so(self):
+        producer = self.model("codex", "balanced")
+        for order, movable in ((["codex"], None), (["codex", "claude"], lambda name: False)):
+            with self.subTest(order=order):
+                choice = self.choose(order, "light", [producer], movable=movable)
+                self.assertEqual((choice["harness"], choice["status"], choice["model"]),
+                                 ("codex", "same-model", producer))
+
+    def test_a_rotation_out_of_usage_moves_on(self):
+        producer = self.model("claude", "balanced-deep")
+        choice = self.choose(["claude", "codex"], "balanced-deep", [producer],
+                             rotation_limited=lambda adapter, candidate: adapter == "claude")
+        self.assertEqual((choice["harness"], choice["status"]), ("codex", "moved"))
+
+    def test_nothing_is_compared_without_a_producer_model_or_for_a_selected_top(self):
+        self.assertIsNone(self.choose(["claude"], "balanced-deep", []))
+        self.assertIsNone(self.choose(["claude"], "top", [self.model("claude", "deep")]))
+        self.assertIsNone(self.choose([], "deep", ["opus"]))
+
+    def test_the_rotation_also_avoids_every_producer_model(self):
+        config = dict(self.CONFIGS["claude"])
+        sonnet = self.model("claude", "balanced")
+        result = PROFILE.pair_model_rotation("claude", config, "deep", self.model("claude", "deep"),
+                                             avoid_models=[sonnet])
+        self.assertIsNotNone(result)
+        self.assertNotIn(result["model"], (sonnet, self.model("claude", "deep")))
+
+    def test_the_producer_is_the_predecessor_or_the_one_shot_owner(self):
+        team = {"route_id": "rt-team", "nodes": [
+            {"id": "execute", "kind": "pipeline-stage"},
+            {"id": "impl-review", "kind": "review-worker", "depends_on": ["execute"]},
+            {"id": "closure", "kind": "review-worker", "depends_on": ["impl-review"]}]}
+        solo = {"route_id": "rt-solo", "nodes": [
+            {"id": "impl-review", "kind": "review-worker", "depends_on": []},
+            {"id": "one-shot", "kind": "capability-owner", "worker_type": "owner",
+             "depends_on": ["impl-review"]}]}
+        unit = {"route_id": "rt-unit", "nodes": [{"id": "review", "kind": "review-worker"}]}
+        self.assertEqual(PROFILE.review_producer_nodes(team, team["nodes"][1]), ["execute"])
+        self.assertEqual(PROFILE.review_producer_nodes(team, team["nodes"][2]), [])
+        self.assertEqual(PROFILE.review_producer_nodes(team, team["nodes"][0]), [])
+        self.assertEqual(PROFILE.review_producer_nodes(solo, solo["nodes"][0]), ["one-shot"])
+        self.assertEqual(PROFILE.review_producer_nodes(unit, unit["nodes"][0]), [])
+
+    def test_the_producer_model_is_its_latest_registered_run(self):
+        route = {"route_id": "rt-team", "route_hash": "sha256:team", "nodes": [
+            {"id": "execute", "kind": "pipeline-stage"},
+            {"id": "impl-review", "kind": "review-worker", "depends_on": ["execute"]}]}
+        row = ("2026-12-16T00:00:0{n}Z\t{status}\t/w\t/w\tslug-{n}\troute_id=rt-team,route_node=execute,"
+               "attempt_id=att-{n},launch_started=1,harness=codex,model={model}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = Path(tmp) / "jobs.log"
+            jobs.write_text(row.format(n=1, status="done", model="gpt-6.1-sol")
+                            + row.format(n=2, status="done", model="gpt-6-luna"), encoding="utf-8")
+            self.assertEqual(PROFILE.review_producer_models(route, route["nodes"][1], jobs), ["gpt-6-luna"])
+            self.assertEqual(PROFILE.review_producer_models(route, route["nodes"][0], jobs), [])
+            self.assertEqual(PROFILE.review_producer_models(route, route["nodes"][1], Path(tmp) / "absent"), [])
+
+
 class FrameTierLadder(unittest.TestCase):
     def test_the_ladder_maps_every_owner_profile_to_its_frame_pair(self):
         expected = {

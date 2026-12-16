@@ -468,14 +468,18 @@ def resolve_profile_values(
 
 
 def pair_model_rotation(
-    adapter: str, config: Mapping[str, str], own_profile: str, sibling_model: str
+    adapter: str, config: Mapping[str, str], own_profile: str, sibling_model: str,
+    *, avoid_models=(),
 ) -> dict[str, str] | None:
     """Return the next declared profile whose model differs from a pair sibling.
 
     This is a pure policy helper: callers supply the already selected complete
     config mapping and own the evidence and capacity checks around the result.
     Profile order is a deterministic selection order, not a quality ranking.
+    ``avoid_models`` names further models the result must not be (a review's
+    producer models, ``review_producer_models``).
     """
+    avoid = {str(model) for model in avoid_models or () if model}
     if own_profile not in KNOWN_PROFILES:
         raise ModelProfileError(f"unknown model profile: {own_profile!r}")
     if not isinstance(sibling_model, str) or not sibling_model:
@@ -499,12 +503,91 @@ def pair_model_rotation(
             from model_config import main_session_only_models
         except ImportError:
             from utilities.model_config import main_session_only_models
-        if resolved["model"] == sibling_model or resolved["model"] == sealed["model"]:
+        if (resolved["model"] == sibling_model or resolved["model"] == sealed["model"]
+                or resolved["model"] in avoid):
             continue
         if resolved["model"] in main_session_only_models(config):
             continue
         return resolved
     return None
+
+
+def review_producer_nodes(route, node) -> list[str]:
+    """The route nodes whose work this review leg judges: its producing predecessors, or, for the
+    middle cell (`solo` at `standard` and up), the `one-shot` owner that waits on it and made the
+    work itself. Empty for anything else -- a separately started review unit has no producer link."""
+    if not isinstance(route, dict) or not isinstance(node, dict) or node.get("kind") != "review-worker":
+        return []
+    nodes = {str(item.get("id")): item for item in route.get("nodes") or ()
+             if isinstance(item, dict) and item.get("id")}
+    producers = [str(item) for item in node.get("depends_on") or ()
+                 if str(item) in nodes and nodes[str(item)].get("kind") != "review-worker"]
+    if producers:
+        return producers
+    return [node_id for node_id, item in nodes.items()
+            if item.get("worker_type") == "owner" and node.get("id") in (item.get("depends_on") or ())]
+
+
+def review_producer_models(route, node, jobs) -> list[str]:
+    """The model each producer of this review leg last ran (its latest registry row with a `model`),
+    in producer order without repeats; empty when nothing is known. Never raises: an unreadable
+    registry only leaves the comparison out."""
+    producers = review_producer_nodes(route, node)
+    if not producers or not jobs:
+        return []
+    try:
+        import worker_bootstrap as WB
+        rows = WB._lineage_rows(route, jobs)
+    except Exception:  # noqa: BLE001 -- an observation never stops the launch
+        return []
+    models: list[str] = []
+    for producer in producers:
+        seen = [meta.get("model") for _status, meta in rows.get(producer, ()) if meta.get("model")]
+        if seen and seen[-1] not in models:
+            models.append(str(seen[-1]))
+    return models
+
+
+def review_model_choice(order, sealed_profile, producer_models, *, config_for, movable=None,
+                        rotation_limited=None) -> dict | None:
+    """Keep the usage-first harness order for a review leg and change only the model when it would
+    judge with the producer's own model (CONVENTIONS §1.1, independent review).
+
+    ``order`` is the harness order usage, the gate, the band and any pin already decided, head
+    first. The head keeps its place when its model at ``sealed_profile`` differs from every
+    producer model (``distinct``); otherwise the same harness runs the next declared profile whose
+    model differs (``pair_model_rotation``, ``rotated``); without one, the next harness ``movable``
+    admits that has such a model (``moved``, or ``rotated`` there); without any, the head runs the
+    same model and the caller records it (``same-model``) -- never a refusal. ``config_for(harness)``
+    returns that harness's config; ``rotation_limited(harness, candidate)`` says a rotated model is
+    out of usage. None when there is nothing to compare (no producer model, a person-selected `top`)."""
+    avoid = [str(model) for model in producer_models or () if model]
+    if not avoid or not order or not sealed_profile or sealed_profile == TOP_PROFILE:
+        return None
+    head_model = None
+    for index, harness in enumerate(order):
+        if index and movable is not None and not movable(harness):
+            continue
+        try:
+            config = config_for(harness)
+            own = resolve_profile_values(harness, config, str(sealed_profile))["model"]
+        except (ModelProfileError, ValueError, OSError):
+            if not index:
+                return None  # the head's model is unknown: nothing to compare, the order stands
+            continue
+        if not index:
+            head_model = own
+        base = {"harness": harness, "sealed_profile": str(sealed_profile), "producer_models": avoid}
+        if own not in avoid:
+            return {**base, "status": "distinct" if not index else "moved", "profile": None, "model": own}
+        try:
+            rotated = pair_model_rotation(harness, config, str(sealed_profile), own, avoid_models=avoid)
+        except (ModelProfileError, ValueError):
+            rotated = None
+        if rotated and not (rotation_limited and rotation_limited(harness, rotated)):
+            return {**base, "status": "rotated", "profile": rotated["profile"], "model": rotated["model"]}
+    return {"harness": order[0], "sealed_profile": str(sealed_profile), "producer_models": avoid,
+            "status": "same-model", "profile": None, "model": head_model}
 
 
 # A producing stage that keeps failing the same way moves one profile up per repeat, in the same

@@ -882,6 +882,21 @@ def ordered_fallback_hops(
                         ranked = qp_eligible + [h for h in ranked if h not in qp_eligible]
                     else:
                         sole_gate = "degraded"
+    # Independent review needs another model, not another harness: after usage, the gate, the band
+    # and any pin have ordered the harnesses, a review leg whose head would judge with its
+    # producer's model runs another model of the same harness, else the next harness the same
+    # rules admit, else the same model, recorded (`model_profile.review_model_choice`).
+    review_model = None
+    if node.get("kind") == "review-worker" and ranked:
+        head = ranked[0]
+        review_model = _review_model_choice(
+            route, node, ranked, jobs,
+            movable=lambda name: (not pinned_head and gated(name) <= gated(head)
+                                  and (quality_band is None or name in ranks[quality_band])
+                                  and (not peers_bind or name in quality_peer)
+                                  and (handed_over_affinity != head or unsandboxed_harness(name))))
+        if review_model and review_model["harness"] != head:
+            ranked = [review_model["harness"]] + [h for h in ranked if h != review_model["harness"]]
     # The reason is recorded only when the observation actually decided the head.
     affinity_source = (unsandboxed_reason if handed_over_affinity and ranked
                        and ranked[0] == handed_over_affinity else None)
@@ -920,7 +935,47 @@ def ordered_fallback_hops(
         "affinity_source": affinity_source,
         "owner_family": owner_family,
         "quality_peer_set": quality_peer,
+        "review_model": review_model,
     }
+
+
+def _review_model_choice(route, node, ranked, jobs, *, movable):
+    """`model_profile.review_model_choice` for this launch; None when nothing is compared (no known
+    producer model, an explicit model pin, an unreadable config)."""
+    pin = selection_pin(route, worker_type=node_pin_worker_type(node))
+    if isinstance(pin, dict) and pin.get("model"):
+        return None  # the person named the model
+    try:
+        from model_config import resolve_config
+        from model_profile import review_model_choice, review_producer_models
+        producers = review_producer_models(route, node, jobs)
+        if not producers:
+            return None
+
+        def limited(harness, candidate):
+            from dispatch_capacity_evidence import usage_states
+            state = usage_states(jobs, profile=candidate["profile"], models={harness: candidate["model"]},
+                                 recheck=False).get(harness, "unknown")
+            return str(state).startswith("limited(")
+
+        return review_model_choice(
+            ranked, node.get("model_profile"), producers,
+            config_for=lambda harness: resolve_config(harness, source_root=ROOT)[0],
+            movable=movable, rotation_limited=limited)
+    except Exception:  # noqa: BLE001 -- the comparison never stops a launch; the order stands
+        return None
+
+
+def review_model_lines(context) -> list[str]:
+    """The receipt lines for a review leg's model choice; [] when nothing was compared."""
+    choice = (context or {}).get("review_model")
+    if not choice:
+        return []
+    lines = [f"review_model={choice['status']}",
+             f"review_model_from={choice['sealed_profile']}/{'|'.join(choice['producer_models'])}"]
+    if choice.get("profile"):
+        lines.append(f"review_model_profile={choice['profile']}")
+    return lines
 
 
 def _recompute_verdicts_for_child(context, child_harness):
@@ -935,6 +990,9 @@ def _recompute_verdicts_for_child(context, child_harness):
     if context is None:
         return context
     updated = dict(context)
+    # A review model choice describes the harness it chose; a later hop's own receipt says the rest.
+    if (context.get("review_model") or {}).get("harness") not in (None, child_harness):
+        updated["review_model"] = None
     # The handed-over reason names the launched child only when it is the harness it chose.
     if context.get("affinity_source") and child_harness != context.get("handed_over_affinity"):
         updated["affinity_source"] = None
@@ -1033,6 +1091,8 @@ def emit_allocation(context: dict | None) -> None:
     print(f"parent_cross={context.get('parent_cross') or 'not-applicable'}")
     print(f"parent_cross_cause={context.get('parent_cross_cause') or '-'}")
     print(f"sole_gate={context.get('sole_gate') or 'ok'}")
+    for line in review_model_lines(context):
+        print(line)
 
 
 TUPLE_FAILURE_CLASS = "launch-tuple"
@@ -1858,6 +1918,10 @@ def wrapper_command(
         command += ["--foreground-timeout", str(args.foreground_timeout)]
     command += ["--model-role", _unit_role(node.get("unit")) or node.get("role", "fast implementer")]
     command += ["--model-profile", getattr(args, "profile_override", None) or node["model_profile"]]
+    rotated = (getattr(args, "review_model_profiles", None) or {}).get(harness)
+    if rotated and not capacity_settings and not getattr(args, "profile_override", None):
+        # The launcher re-derives this from the registry; a hint it cannot prove keeps the seal.
+        command += ["--pair-model-profile", rotated]
     if capacity_settings:
         model, paired = capacity_settings
         command += ["--model", model]
@@ -2655,6 +2719,9 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
     except DISPATCH_NODE.DispatchNodeError as exc:
         return fail(exc.reason, 65, child_spawned="0", **exc.fields)
     if allocation_context is not None:
+        choice = allocation_context.get("review_model") or {}
+        if choice.get("status") == "rotated":
+            args.review_model_profiles = {choice["harness"]: choice["profile"]}
         os.environ["AGENT_DISPATCH_PARENT_CROSS"] = str(
             allocation_context.get("parent_cross") or "not-applicable"
         )

@@ -199,6 +199,17 @@ class SharedCacheFallbackTests(unittest.TestCase):
     def _cache(self):
         return C._usage_cache()
 
+    def test_cached_scores_read_the_cache_and_never_probe(self):
+        # The `[경로]` harness line reads what is already known: the manual setting and the cache.
+        with mock.patch.object(C.urllib.request, "urlopen", side_effect=AssertionError("probed")), \
+                mock.patch.object(C, "_claude_capacity_reading", return_value=(None, None)):
+            self.assertEqual(C.cached_scores(now=1000.0), {"claude": None, "codex": None, "opencode": None})
+            self._cache().record("codex", {"windows": [["5h", 76, None]]})
+            self.assertEqual(round(C.cached_scores()["codex"]), 24)
+            with mock.patch.dict(os.environ, {"HARNESS_CAPACITY_SCORES": "claude:93,opencode:0"}):
+                scores = C.cached_scores()
+        self.assertEqual((scores["claude"], scores["opencode"]), (93.0, 0.0))
+
     def test_live_probe_writes_through_and_reports_live(self):
         payload = {"rate_limit": {"primary_window": {"used_percent": 76.0},
                                   "secondary_window": {"used_percent": 40.0}}}

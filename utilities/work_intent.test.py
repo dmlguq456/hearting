@@ -777,6 +777,76 @@ class CompletionSummaryTest(unittest.TestCase):
         self.assertEqual(WI.sealed_summary(meta, "att-owner"), "")
 
 
+class HarnessChoiceLineTest(unittest.TestCase):
+    """`[경로]` shows the harness setup only where it is unclear (WORKFLOW §0.4): a named harness that
+    automatic allocation would not pick now, or a review that would run one profile down."""
+
+    PEERS = {"primary": ["claude", "codex"], "relief": [], "last_resort": [], "promote_relief_below": 0}
+
+    def setUp(self):
+        declared_language(self, "ko")
+
+    def route(self, *, owner=None, pins=None, owner_profile="balanced-deep", review_profile="balanced-deep"):
+        allocation = {"strategy": "balanced", "window": 30, "usage_gate_used_percent": 85,
+                      "harness_order": ["claude", "codex", "opencode"],
+                      "depth_affinity": {"owner": "claude", "worker": "codex"}, "depth_affinity_weight": 0.85,
+                      "usage_headroom_exponent": 2}
+        return {"route_id": "rt-harness-choice", "dispatch_allocation": allocation,
+                "owner_harness_policy": dict(self.PEERS), "owner_model_profile": owner_profile,
+                "selection_pins": {"contract_version": 1, **(pins or {})},
+                "work_request": {"text": "x", "owner_harness": owner},
+                "nodes": [{"id": "impl-review", "kind": "review-worker", "dispatch_depth": 2,
+                           "model_profile": review_profile, "harness_policy": dict(self.PEERS), "depends_on": []},
+                          {"id": "one-shot", "kind": "capability-owner", "worker_type": "owner",
+                           "dispatch_depth": 1, "depends_on": ["impl-review"]}]}
+
+    def lines(self, route, scores, launches=None):
+        return WI.harness_choice_lines(route, scores=scores, launches=launches)
+
+    def test_a_named_harness_shows_a_line_only_when_automatic_allocation_differs(self):
+        named = self.route(owner="codex", review_profile="light")
+        line = self.lines(named, {"claude": 94.0, "codex": 16.0, "opencode": None})
+        self.assertEqual(line, ["하네스: owner codex(지정) · 지금 자동 배분이면 claude — 남은 사용량 codex 16% · claude 94%"])
+        self.assertEqual(self.lines(self.route(owner="claude", review_profile="light"),
+                                    {"claude": 94.0, "codex": 16.0, "opencode": None}), [])
+        self.assertEqual(self.lines(named, {"claude": 94.0, "codex": None, "opencode": None}), [])
+        review = self.route(pins={"review": {"harness": "codex", "model": None, "effort": None}})
+        self.assertIn("하네스: review codex(지정)", self.lines(review, {"claude": 94.0, "codex": 16.0,
+                                                                     "opencode": None})[0])
+
+    def test_a_review_that_would_run_one_profile_down_shows_a_line(self):
+        scores = {"claude": 94.0, "codex": 30.0, "opencode": None}
+        lines = self.lines(self.route(), scores)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("검토: impl-review claude — 만든 쪽(one-shot)과 같은 "), lines[0])
+        self.assertIn("(balanced)으로 · 등급 유지면 codex ", lines[0])
+        self.assertTrue(lines[0].endswith("남은 사용량 claude 94% · codex 30%"), lines[0])
+
+    def test_a_clear_setup_shows_nothing(self):
+        scores = {"claude": 94.0, "codex": 30.0, "opencode": None}
+        # another model already: the usual solo pair (owner balanced, review deeper)
+        self.assertEqual(self.lines(self.route(owner_profile="balanced"), scores), [])
+        # the owner that started ran another model than the review would
+        launched = [{"receipt": "worker_type=owner\nadapter=codex\nmodel=gpt-6.1-terra\n"}]
+        self.assertEqual(self.lines(self.route(), scores, launched), [])
+        # a person-placed review is not an automatic one; an unknown gauge says nothing
+        pinned = self.route(pins={"review": {"harness": "claude", "model": None, "effort": None}})
+        self.assertFalse([line for line in self.lines(pinned, scores) if line.startswith("검토:")])
+        self.assertEqual(self.lines(self.route(), {"claude": None, "codex": None, "opencode": None}), [])
+        self.assertEqual(self.lines({"route_id": "rt-none", "nodes": []}, scores), [])
+
+    def test_the_completion_summary_names_a_review_on_its_producers_model(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        report = root / "final_report.md"
+        report.write_text("## 검증\npython3 tools/check.py\n")
+        route = {"route_id": "rt-6666666666666666", "capability": "autopilot-code", "artifact_root": str(root),
+                 "work_request": {"text": "의도: 검토 독립을 본다"}}
+        self.assertNotIn("만든 쪽과 같은 모델", WI.completion_summary(route, report))
+        text = WI.completion_summary(route, report, same_model=[("impl-review", "gpt-6-luna")])
+        self.assertIn("만든 쪽과 같은 모델로 한 검토(다른 모델 없음): impl-review (gpt-6-luna)", text)
+
+
 class CompletionSummaryLanguageTest(unittest.TestCase):
     """The completion summary is catalog text: English without a declaration, Korean when declared."""
 

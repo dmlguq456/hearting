@@ -3676,6 +3676,64 @@ class FallbackTest(unittest.TestCase):
   self.assertEqual(self._closure_rank("opencode",leader="claude",route=route,scores=gated),today)
   self.assertEqual(today[1][0],"claude")
   self.assertEqual(self._closure_rank("opencode",leader="claude",route=route)[1][0],"opencode")
+ # Independent review needs another model, not another harness (CONVENTIONS §1.1): usage orders the
+ # harnesses, and a review whose head would judge with its producer's model changes the model first.
+ def _review_context(self,producers,*,leader,profile="light",route=None,scores=None):
+  node={**self._closure_node(),"model_profile":profile}
+  with mock.patch("model_profile.review_producer_models",return_value=list(producers)):
+   return self._closure_context(leader=leader,node=node,route=route,scores=scores)
+ def _model(self,harness,profile):
+  from model_config import resolve_config
+  from model_profile import resolve_profile_values
+  return resolve_profile_values(harness,resolve_config(harness,source_root=F.ROOT)[0],profile)["model"]
+ def test_a_review_on_its_producers_model_turns_the_model_inside_the_usage_first_harness(self):
+  producer=self._model("claude","balanced-deep")
+  context,tried=self._review_context([producer],leader="claude",profile="balanced-deep")
+  choice=context["review_model"]
+  self.assertEqual((tried[0],choice["harness"],choice["status"]),("claude","claude","rotated"))
+  self.assertNotEqual(choice["model"],producer)
+  self.assertIn(f"review_model_profile={choice['profile']}",F.review_model_lines(context))
+  # the launch asks for that profile on that harness only; the launcher re-derives it
+  path=self.route(same_status="supported"); route=json.loads(path.read_text())
+  node={**next(n for n in route["nodes"] if n["id"]=="plan"),"kind":"review-worker"}
+  args=SimpleNamespace(action="dry-run",slug="stage",parent="owner",mode="dev/refactor",qa=None,worker_role=None,
+                       model_role="deep maker",prompt_file=None,jobs=self.jobs,route=path,launch_lifecycle="detached",
+                       foreground_timeout=1.0,review_model_profiles={"claude":choice["profile"]})
+  command=F.wrapper_command(args,route,node,self.tuple("claude","supported"),2,"att-test")
+  self.assertEqual(command[command.index("--pair-model-profile")+1],choice["profile"])
+  self.assertNotIn("--pair-model-profile",F.wrapper_command(args,route,node,self.tuple("codex","supported"),1,"att-test"))
+  # a model that already differs keeps today's order and turns nothing
+  context,tried=self._review_context([self._model("codex","balanced")],leader="claude",profile="balanced-deep")
+  self.assertEqual((tried[0],context["review_model"]["status"]),("claude","distinct"))
+ def test_without_another_model_on_that_harness_the_next_harness_takes_the_review(self):
+  # Nothing below `light` to turn to on codex, so the next harness usage ranked takes it.
+  producer=self._model("codex","light")
+  today=self._closure_rank(leader="codex")
+  context,tried=self._review_context([producer],leader="codex")
+  self.assertEqual(today[0][0],"codex")
+  self.assertEqual(context["review_model"]["status"],"moved")
+  self.assertEqual(tried[0],today[0][1])
+  self.assertEqual(sorted(context["rank"]),sorted(today[0]))
+ def test_with_no_other_model_it_runs_the_same_model_and_records_it(self):
+  # The other harnesses are past the usage gate where codex is not, so none may take the review:
+  # it runs on its producer's model, never refused, and the receipt says so.
+  producer=self._model("codex","light")
+  context,tried=self._review_context([producer],leader="codex",scores={"claude":5,"codex":80,"opencode":5})
+  self.assertEqual((tried[0],context["review_model"]["status"]),("codex","same-model"))
+  self.assertIn("review_model=same-model",F.review_model_lines(context))
+  self.assertIn(f"review_model_from=light/{producer}",F.review_model_lines(context))
+ def test_a_person_named_review_harness_still_leads(self):
+  producer=self._model("codex","light")
+  context,tried=self._review_context([producer],leader="claude",
+                                     route=self._pinned_balanced_route(pin="codex",target="review"))
+  self.assertEqual((tried,context["review_model"]["harness"],context["review_model"]["status"]),
+                   (["codex"],"codex","same-model"))
+ def test_a_review_with_no_known_producer_keeps_todays_order(self):
+  today=self._closure_rank(leader="codex")
+  context,tried=self._review_context([],leader="codex")
+  self.assertIsNone(context["review_model"])
+  self.assertEqual((context["rank"],tried),today)
+  self.assertEqual(F.review_model_lines(context),[])
 
  def _repeat_launch(self,escalation,wrapper,patches=()):
   out=io.StringIO()

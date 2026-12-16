@@ -984,48 +984,63 @@ def _policy_by_profile(route, nodes):
 
 
 def _pair_model_proposals(assignments, *, route=None, source_root=ROOT, jobs=None):
-    """Suggest one declared-profile turn for a same-harness, width-two pair."""
+    """Suggest one declared-profile turn for a width-two pair: a same-harness pair on one model, or
+    a review leg that would judge with its producer's model (`model_profile.review_producer_models`).
+    The launcher re-derives the same turn (`prepare_pair_model_rotation`); a leg that keeps its
+    producer's model runs and its receipt says so."""
     if len(assignments) != 2:
         return {}, {"reason": "out-of-scope"}
     (left, left_adapter, _, _), (right, right_adapter, _, _) = assignments
-    if left_adapter != right_adapter:
+    from model_profile import review_producer_models
+    producers = [review_producer_models(route, node, jobs) if jobs else [] for node in (left, right)]
+    if left_adapter != right_adapter and not any(producers):
         return {}, {"reason": "distinct-harness"}
     worker_pins = [selection_pin(route, worker_type=node_pin_worker_type(node)) for node in (left, right)]
     if any(isinstance(pin, dict) and pin.get("model") for pin in worker_pins):
         return {}, {"reason": "explicit-model"}
+    adapters = (left_adapter, right_adapter)
     try:
         from model_config import resolve_config
         from model_profile import pair_model_rotation, resolve_profile_values
-        config, _ = resolve_config(left_adapter, source_root=source_root)
-        own = [resolve_profile_values(left_adapter, config, str(node.get("model_profile")))
-               for node in (left, right)]
+        configs = {adapter: resolve_config(adapter, source_root=source_root)[0] for adapter in set(adapters)}
+        own = [resolve_profile_values(adapter, configs[adapter], str(node.get("model_profile")))
+               for node, adapter in zip((left, right), adapters)]
     except (ImportError, ValueError, OSError) as exc:
         return {}, {"reason": "unverified-kept-sealed", "detail": str(exc)[:160]}
-    if own[0]["model"] != own[1]["model"]:
-        return {}, {"reason": "distinct", "model": "-"}
+    same_harness = left_adapter == right_adapter
+    pair_clash = same_harness and own[0]["model"] == own[1]["model"]
+    producer_clash = [own[index]["model"] in producers[index] for index in range(2)]
+    if not pair_clash and not any(producer_clash):
+        return {}, ({"reason": "distinct", "model": "-"} if same_harness else {"reason": "distinct-harness"})
     order = {name: index for index, name in enumerate(("top", "deep", "balanced-deep", "balanced", "light"))}
-    rotate_index = max(range(2), key=lambda i: (
+    eligible = range(2) if pair_clash or all(producer_clash) else [producer_clash.index(True)]
+    rotate_index = max(eligible, key=lambda i: (
         order.get(str((left, right)[i].get("model_profile")), -1),
         int((left, right)[i].get("parallel_leg_index", i))))
-    node = (left, right)[rotate_index]
+    node, adapter = (left, right)[rotate_index], adapters[rotate_index]
+    compared = own[1 - rotate_index]["model"] if same_harness else own[rotate_index]["model"]
     try:
         candidate = pair_model_rotation(
-            left_adapter, config, str(node.get("model_profile")), own[1 - rotate_index]["model"])
+            adapter, configs[adapter], str(node.get("model_profile")), compared,
+            avoid_models=producers[rotate_index])
     except ValueError as exc:
         return {}, {"reason": "unverified-kept-sealed", "detail": str(exc)[:160]}
     if candidate is None:
         return {}, {"reason": "unavailable", "sealed_profile": str(node.get("model_profile"))}
     from dispatch_capacity_evidence import usage_states
     states = usage_states(jobs, profile=candidate["profile"],
-                          models={left_adapter: candidate["model"]}, recheck=False) if jobs else {}
-    state = states.get(left_adapter, "unknown")
+                          models={adapter: candidate["model"]}, recheck=False) if jobs else {}
+    state = states.get(adapter, "unknown")
     if str(state).startswith("limited("):
         return {}, {"reason": "target-limited", "profile": candidate["profile"]}
-    return {str(node["id"]): candidate["profile"]}, {
+    diagnostic = {
         "reason": "proposed", "node": str(node["id"]),
         "sealed_profile": str(node.get("model_profile")),
-        "profile": candidate["profile"], "sibling_model": own[1 - rotate_index]["model"],
+        "profile": candidate["profile"], "sibling_model": compared,
     }
+    if producers[rotate_index]:
+        diagnostic["producer_models"] = list(producers[rotate_index])
+    return {str(node["id"]): candidate["profile"]}, diagnostic
 
 
 def assign_harnesses(
@@ -1195,8 +1210,8 @@ def assign_harnesses(
                     "peer-gate:no-quality-peer-family-hard-eligible",
                     degradation_reason="sole-gate-non-peer-harness",
                 )
-    # Prefer distinct harnesses for automatically placed width-two groups after
-    # usage, quality, and capacity policy; explicit pins keep exact behavior.
+    # Distinct harnesses for automatically placed width-two groups break only a tie
+    # left after usage, quality, and capacity policy; explicit pins keep exact behavior.
     independence = "persona"
     degradation_cause = ""
     distinct_reason = None
@@ -1361,11 +1376,13 @@ def assign_harnesses(
             *gate_order,  # B-1: the balanced usage gate precedes quality band
             sum(band_rank(node, row[0]) for node, row in zip(nodes, rows)),
             *within_band_gate,
-            closure_misses,  # inside the usage gate and band, ahead of diversity
-            diversity_order,
+            closure_misses,  # inside the usage gate and band
             affinity_misses,
             depth_affinity_miss,
             *allocation_order,
+            # Two different harnesses only break a tie the usage share left: independent review
+            # needs another model, which `_pair_model_proposals` turns inside one harness.
+            diversity_order,
             sum(row[2] for row in rows),
             tuple(order.get(row[0], len(order)) for row in rows),
         )

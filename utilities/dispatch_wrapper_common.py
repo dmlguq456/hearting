@@ -1351,6 +1351,11 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
         group_key = "parallel_group" if current.get("parallel_group") else "replica_group"
         group = current.get(group_key)
         sibling = None
+        # A review leg also avoids the model its producer ran (`review_model_choice`): the launcher
+        # re-derives that from the registry here, never from the caller's hint.
+        from model_profile import review_producer_models
+        producers = review_producer_models(route, current, Path(args.jobs) if getattr(args, "jobs", None)
+                                           else resolve_dispatch_state_root(args.agent_home) / "jobs.log")
         if group:
             members = [node for node in nodes if node.get(group_key) == group]
             if len(members) != 2:
@@ -1398,7 +1403,7 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
             if len(sibling_members) != 1:
                 raise ValueError("pair-manifest-sibling-member-mismatch")
             sibling_member = sibling_members[0]
-            if sibling_member.get("harness") != harness:
+            if sibling_member.get("harness") != harness and not producers:
                 raise ValueError("pair-sibling-harness-mismatch")
             sibling_id = str(sibling_member.get("route_node", ""))
             sibling = next(node for node in members if node.get("id") == sibling_id)
@@ -1406,6 +1411,10 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
                 member.get("model_profile") for member in manifest_members
                 if member.get("route_node") == sibling_id):
                 raise ValueError("pair-sealed-profile-mismatch")
+            if sibling_member.get("harness") != harness:
+                sibling = None  # another harness's model is not this leg's sibling model
+        elif producers and node_id != "frame-alternative":
+            pass  # a single review leg: only the producer models are compared
         else:
             if node_id != "frame-alternative":
                 context["status"] = "none"
@@ -1439,15 +1448,23 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
             context["sibling_model"] = sibling_values["model"]
         config, _ = resolve_config(harness, source_root=ROOT)
         own_model = resolve_profile_values(harness, config, str(sealed))["model"]
-        if own_model == context["sibling_model"]:
+        same_as_producer = own_model in producers
+        if producers and context["sibling_model"] == "-":
+            context["sibling_model"] = "|".join(producers)
+        if own_model == context["sibling_model"] or same_as_producer:
             pass
         else:
             context["status"] = "distinct"
             args.pair_model_context = context
             return context
-        candidate = pair_model_rotation(harness, config, str(sealed), str(context["sibling_model"]))
-        if candidate is None:
-            context["status"] = "unavailable"
+        candidate = pair_model_rotation(
+            harness, config, str(sealed),
+            own_model if same_as_producer and sibling is None else str(context["sibling_model"]),
+            avoid_models=producers)
+        if candidate is None or (same_as_producer and not hint):
+            # Nothing else to run, or the selector kept this leg on its model: it runs, and the
+            # receipt says it judged with its producer's model.
+            context["status"] = "same-model" if same_as_producer else "unavailable"
             args.pair_model_context = context
             return context
         if not hint or candidate["profile"] != hint:

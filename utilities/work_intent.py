@@ -608,6 +608,181 @@ def owner_summary_line(route, owner, *, t=None) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# `[경로]`: the harness setup, shown only where it is unclear (WORKFLOW §0.4)
+# ---------------------------------------------------------------------------
+
+_HARNESSES = ("claude", "codex", "opencode")
+
+
+def harness_choice_lines(route, *, t=None, scores=None, launches=None) -> list[str]:
+    """`[경로]` lines for the two unclear harness setups, and nothing else:
+
+    (a) a harness the person named (`--owner`, `--pin owner|frame|worker|review=`) that automatic
+        allocation would not pick now, with both harnesses' usage left;
+    (b) a review leg whose usage-first harness would judge with its producer's model, so it would
+        run one profile down on that harness (`model_profile.review_model_choice`), with the
+        harness that keeps the tier.
+
+    Gauges are read from what is already cached (`harness-capacity.cached_scores`); a gauge that is
+    unknown leaves its line out. [] when everything is clear. Never raises and never asks: the
+    session folds a line into the §0.4 card, and its answer goes back through the existing flags."""
+    try:
+        return _harness_choice_lines(route, t or ui_translator(), scores, launches)
+    except Exception:  # noqa: BLE001 -- a notice line never stops or changes the route
+        return []
+
+
+def _capacity():
+    from dispatch_capacity_evidence import _capacity_reader
+    return _capacity_reader()
+
+
+def _automatic_order(route, policy, depth, scores, *, profile=None, owner_like=False) -> list[tuple[str, str]]:
+    """`(band, harness)` in the order automatic allocation would take now for a launch under
+    ``policy`` at ``depth``, from the given gauges and no recent attempts; [] when it cannot be told."""
+    allocation = route.get("dispatch_allocation")
+    if (not isinstance(allocation, dict) or allocation.get("strategy") not in ("capacity-aware", "balanced")
+            or not isinstance(policy, dict)):
+        return []
+    from dispatch_allocation import allocation_for_profile, effective_harness_weights
+    capacity = _capacity()
+    applied = allocation_for_profile(allocation, profile) if profile else allocation
+    gate = applied.get("usage_gate_used_percent", 90)
+    _selected, _band, ranks, promote = capacity.select(
+        policy, dict.fromkeys(_HARNESSES, "available"), dict.fromkeys(_HARNESSES, 0),
+        applied.get("harness_order") or list(_HARNESSES), scores,
+        strategy=applied["strategy"], usage_gate_used_percent=gate,
+        preferred=capacity.preferred_for_depth(applied, depth),
+        affinity_weight=applied.get("depth_affinity_weight", 0.5),
+        headroom_exponent=applied.get("usage_headroom_exponent", 1),
+        harness_weights=effective_harness_weights(applied),
+        preference_order=applied.get("owner_order") if owner_like else None)
+    band_order = ("relief", "primary", "last_resort") if promote else ("primary", "relief", "last_resort")
+    return list(capacity.ordered_candidates(ranks, band_order, scores, strategy=applied["strategy"],
+                                            usage_gate_used_percent=gate))
+
+
+def _target_policy(route, target):
+    """The sealed harness policy automatic allocation reads for a pin target, or None."""
+    if target == "owner":
+        return route.get("owner_harness_policy")
+    for node in route.get("nodes") or ():
+        if not isinstance(node, dict) or not isinstance(node.get("harness_policy"), dict):
+            continue
+        review = node.get("kind") == "review-worker" or node.get("worker_type") == "review"
+        frame = node.get("worker_type") == "frame" or node.get("kind") == "frame"
+        if ((target == "review" and review) or (target == "frame" and frame)
+                or (target == "worker" and node.get("dispatch_depth") == 2 and not review and not frame)):
+            return node["harness_policy"]
+    return None
+
+
+def _usage_words(names, scores) -> str:
+    capacity = _capacity()
+    return " · ".join(f"{name} {round(float(capacity.raw_headroom(scores, name)))}%"
+                      for name in dict.fromkeys(names))
+
+
+def _harness_choice_lines(route, t, scores, launches) -> list[str]:
+    if not isinstance(route, dict) or not isinstance(route.get("dispatch_allocation"), dict):
+        return []
+    from route_authority import selection_pin_rows
+    capacity = _capacity()
+    scores = capacity.cached_scores() if scores is None else scores
+    known = lambda name: capacity.raw_headroom(scores, name) is not None
+    pins = selection_pin_rows(route)
+    named = {"owner": requested_owner(route),
+             **{target: (pins.get(target) or {}).get("harness") for target in ("frame", "worker", "review")}}
+    lines = []
+    for target, harness in named.items():
+        if not harness:
+            continue
+        order = _automatic_order(route, _target_policy(route, target), 1 if target in ("owner", "frame") else 2,
+                                 scores, owner_like=target in ("owner", "frame"))
+        automatic = order[0][1] if order else None
+        if automatic and automatic != harness and known(harness) and known(automatic):
+            lines.append(t("route.card.harness_choice", target=target, named=harness, automatic=automatic,
+                           usage=_usage_words([harness, automatic], scores)))
+    if not (pins.get("review") or pins.get("worker")):  # a person-placed review is not an automatic one
+        lines += _review_model_lines(route, t, scores, named.get("owner"), launched_owner(launches))
+    return lines
+
+
+def _review_model_lines(route, t, scores, owner_named, owner_launched) -> list[str]:
+    """(b): a single review leg that would run one profile down because its usage-first harness
+    would judge with its producer's model. A pair's legs are placed together by the batch and are
+    left out here."""
+    from model_config import resolve_config
+    from model_profile import resolve_profile_values, review_model_choice, review_producer_nodes
+    capacity = _capacity()
+    gate = route["dispatch_allocation"].get("usage_gate_used_percent", 90)
+    known = lambda name: capacity.raw_headroom(scores, name) is not None
+    gated = lambda name: capacity.is_gated(scores, name, usage_gate_used_percent=gate)
+    configs: dict = {}
+
+    def config_for(harness):
+        if harness not in configs:
+            configs[harness] = resolve_config(harness)[0]
+        return configs[harness]
+
+    def model_of(harness, profile):
+        try:
+            return resolve_profile_values(harness, config_for(harness), str(profile))["model"]
+        except (ValueError, OSError):
+            return None
+
+    nodes = {node.get("id"): node for node in route.get("nodes") or () if isinstance(node, dict)}
+    owner_order = None
+    lines = []
+    for node in nodes.values():
+        if (node.get("kind") != "review-worker" or node.get("dispatch_depth") != 2
+                or node.get("parallel_group") or node.get("replica_group")):
+            continue
+        producers = []
+        for producer_id in review_producer_nodes(route, node):
+            producer = nodes.get(producer_id) or {}
+            if producer.get("worker_type") == "owner":
+                if owner_launched.get("model"):
+                    producers.append((producer_id, owner_launched["model"]))
+                    continue
+                if owner_order is None:
+                    owner_order = _automatic_order(route, route.get("owner_harness_policy"), 1, scores,
+                                                   owner_like=True)
+                harness = owner_launched.get("harness") or owner_named or (owner_order[0][1] if owner_order else None)
+                profile = route.get("owner_model_profile")
+            else:
+                order = _automatic_order(route, producer.get("harness_policy"), 2, scores,
+                                         profile=producer.get("model_profile"))
+                harness, profile = (order[0][1] if order else None), producer.get("model_profile")
+            model = model_of(harness, profile) if harness and profile else None
+            if model:
+                producers.append((producer_id, model))
+        if not producers:
+            continue
+        order = _automatic_order(route, node.get("harness_policy"), 2, scores, profile=node.get("model_profile"))
+        if not order or not known(order[0][1]):
+            continue
+        head_band, head = order[0]
+        models = [model for _producer, model in producers]
+        choice = review_model_choice(
+            [name for _band, name in order], node.get("model_profile"), models, config_for=config_for,
+            movable=lambda name: gated(name) <= gated(head) and (head_band, name) in order)
+        if not choice or choice["status"] != "rotated" or choice["harness"] != head:
+            continue
+        keep = next((name for _band, name in order[1:]
+                     if known(name) and model_of(name, node.get("model_profile")) not in (None, *models)), None)
+        lines.append(t(
+            "route.card.review_model", node=node.get("id"), harness=head,
+            producer=",".join(dict.fromkeys(producer for producer, _model in producers)),
+            model=model_of(head, node.get("model_profile")) or "-", rotated=choice["model"],
+            profile=choice["profile"],
+            keep=(t("route.card.review_model_keep", harness=keep,
+                    model=model_of(keep, node.get("model_profile"))) if keep else ""),
+            usage=_usage_words([head, *([keep] if keep else [])], scores)))
+    return lines
+
+
+# ---------------------------------------------------------------------------
 # The end: one mechanical completion summary, sealed with the owner envelope
 # ---------------------------------------------------------------------------
 
@@ -1209,7 +1384,7 @@ def _entrance_line(route, primary, t):
 
 
 def completion_summary(route, primary, *, route_file=None, t=None, cost=None, corrections=None, assessment=None,
-                       publication=None, owner=None, tier_notes=None) -> str:
+                       publication=None, owner=None, tier_notes=None, same_model=None) -> str:
     """The runtime's close text for one completed owner: intent, result, cost, changes, checks, the rest.
 
     Every value comes from the sealed route, the route outcome, the registered
@@ -1222,6 +1397,8 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     `tier_notes` (`model_profile.top_stage_tier_notes`) name each stage the person selected at `top`
     that ran below it, on one line beside the review-independence one. That line takes only the room
     the summary leaves, so it never pushes the artifact path out; without it the summary is unchanged.
+    `same_model` (`[(node, model)]`) names each review leg that judged with its producer's model
+    because no other model was available, on one line beside it (`model_profile.review_model_choice`).
     """
     t = t or ui_translator()
     request = route.get("work_request") if isinstance(route.get("work_request"), dict) else {}
@@ -1275,6 +1452,9 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
         lines.append(t("completion.unreadable"))
     if degraded:
         lines.append(t("completion.degraded", nodes=", ".join(degraded)))
+    if same_model:
+        lines.append(t("completion.review_same_model", items=", ".join(
+            f"{node} ({model})" for node, model in same_model)))
     tier_at = len(lines)
     asked = request.get("text")
     published = report_publication(text, asked)
