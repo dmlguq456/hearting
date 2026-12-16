@@ -1199,32 +1199,54 @@ def _revision_withdrawn(record, parsed, *, require_parent=False):
     return False
 
 
-def answered_opencode_original(row):
-    """Skip a new sender warning only for an accepted, answered original.
+def suppress_sender_delay_notice(row):
+    """Read the request once, without settling it under the caller's pending lock.
 
-    The caller re-read the row and its transfer under the pending lock. Read
-    the request without settling it here. A report can explicitly name an
-    undelivered revision, so the report alone is never delivery evidence.
+    Suppress only a new warning. A cancellation or report is never a receipt.
     """
-    if (not row or row.get("state") != "queued" or row.get("receipt") != "context-api-accepted"
-            or (row.get("to") or {}).get("harness") != "opencode"
-            or not isinstance(row.get("actual_message_id"), str) or not row["actual_message_id"].strip()):
+    if not row or row.get("state") not in ("pending", "queued"):
         return False
     seal = row.get("request")
-    if not valid_seal(seal) or seal["role"] != "request":
+    if not valid_seal(seal) or seal["role"] not in ("request", "followup"):
         return False
-    number = seal["revision"]
-    if ref_for(seal["id"], number, "request") not in row.get("refs", ()):
+    number, role = seal["revision"], seal["role"]
+    if ref_for(seal["id"], number, role) not in row.get("refs", ()):
+        return False
+    queued = row["state"] == "queued"
+    if queued and (role != "request" or row.get("receipt") != "context-api-accepted"
+                   or (row.get("to") or {}).get("harness") != "opencode"
+                   or not isinstance(row.get("actual_message_id"), str) or not row["actual_message_id"].strip()):
         return False
     try:
         record = load(seal["id"])
-        if not record or record["state"] != "final":
+        if not record:
             return False
         revision = revision_of(record, number)
-        return bool(revision and revision.get("state") == "current"
-                    and revision.get("transfer_ref") == row["ref"]
+        if not revision:
+            return False
+        if role == "request":
+            if revision.get("transfer_ref") != row["ref"]:
+                return False
+        else:
+            followups = revision.get("followups")
+            if not isinstance(followups, list) or row["ref"] not in followups:
+                return False
+        if queued:
+            # Only a confirmed report on this accepted OpenCode original counts.
+            return (record["state"] == "final" and revision.get("state") == "current"
                     and any(report.get("kind") == "final" and report.get("late") is False
                             and report.get("revision") == number for report in record["reports"]))
+        if record["state"] != "cancelled" or revision.get("state") != "cancelled":
+            return False
+        cancel = record.get("cancel")
+        if not isinstance(cancel, dict) or type(cancel.get("at")) not in (int, float):
+            return False
+        if "deadline" not in cancel:
+            return True  # The requester withdrew this work.
+        # Automatic closure must have recorded a separate notice to the requester.
+        ref = cancel.get("notice_ref")
+        return (cancel["deadline"] is True and isinstance(ref, str) and ref != row["ref"]
+                and bool(re.fullmatch(r"[0-9a-f]{32}", ref)))
     except (AttributeError, KeyError, TypeError, ValueError):
         return False  # An unreadable request cannot suppress a warning.
 
