@@ -356,6 +356,11 @@ class CairnRegisterTests(unittest.TestCase):
         source = str((page or self.page_dir).resolve())
         return next({'token': token, **b} for token, b in self.bundles().items() if b['source'] == source)
 
+    def page_name(self, page=None) -> str:
+        """How `hearting show` heads the page's block: `name [id]`."""
+        bundle = self.bundle(page)
+        return f"{bundle['name']} [{bundle['id']}]"
+
     def pointer(self, page=None) -> dict:
         return json.loads((self.show_state() / 'cairn' / 'pages' / f"{self.bundle(page)['token']}.json").read_text())
 
@@ -742,8 +747,9 @@ class WaitingTests(CairnRegisterTests):
         self.assertEqual((retried[0]['request'], retried[0]['files']), (sent['request'], sent['files']))
         lines = done.stdout.splitlines()
         own = '  Received by the Cairn server — Another page · v1 (sequence 1)'
-        earlier = 'Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 2)'
-        self.assertLess(lines.index(own), lines.index(earlier))
+        earlier = f'  {self.page_name()} · v1 — received (sequence 2)'      # apart, named, after the page's block
+        self.assertLess(lines.index(own), lines.index('1 Cairn registration that was waiting from before:'))
+        self.assertEqual(lines[-1], earlier)
         self.assertEqual(json.loads(self.record_file(rid).read_text())['state'], 'accepted')
         self.assertEqual(self.pending(), [])
 
@@ -849,7 +855,10 @@ class StateTests(CairnRegisterTests):
         self.set_modes('stored')
         status = self.run_show('--status')
         self.assertEqual(status.returncode, 0)
-        self.assertIn('Cairn registration deferred — 1 records or waiting copies could not be read or written', status.stdout)
+        self.assertEqual(status.stdout.splitlines()[-2:], [
+            '1 Cairn registration that was waiting from before:',
+            '  1 record or waiting copy could not be read or written; left as it is and tried again at the next '
+            '`hearting show`'])
         self.assertIn('Cairn registration waiting — the registration record could not be read or written', status.stdout)
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(sorted(p.name for p in path.parent.iterdir() if not p.name.startswith('.')), [path.name])
@@ -961,7 +970,8 @@ class StateTests(CairnRegisterTests):
                          ('2026-12-16T05:46:40.000Z', '2026-12-16T05:46:40.001Z'))
         self.assertEqual(calls[2]['revision'], calls[0]['revision'])
         self.assertIn('  Received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 1)', done.stdout.splitlines())
-        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 2)', done.stdout.splitlines())
+        self.assertEqual(done.stdout.splitlines()[-2:], ['1 Cairn registration that was waiting from before:',
+                                                         f'  {self.page_name()} · v1 — received (sequence 2)'])
 
     def test_received_stays_received_and_refused_stays_until_handed_over_again(self):
         self.set_cairn()
@@ -1158,7 +1168,9 @@ class BoundaryTests(CairnRegisterTests):
             turn.hand_over(self.bundle(), self.page_dir, {}, {}, D)
             self.assertEqual(turn.info(self.bundle())['reason'], 'deferred-error')
             self.assertEqual(turn.failed, 'ValueError')
-            self.assertIn('the registration step stopped on an error', ' '.join(turn.tail_lines()))
+            self.assertEqual(turn.tail_lines(), ['Cairn registrations that were waiting from before:',
+                                                 '  trying them again stopped on an error; tried again at the next '
+                                                 '`hearting show`'])
 
     def test_tidying_keeps_records_and_what_still_waits(self):
         self.set_cairn()
@@ -1679,6 +1691,260 @@ class ReviewFixTests(CairnRegisterTests):
             request = json.loads(call['request'])
             self.assertEqual(sorted(request['reading']['include']), ['here.woff2', 'touch.png'], name)
             self.assertEqual(sorted(call['files']), ['here.woff2', 'index.html', 'touch.png'], name)   # no stand-in
+
+
+
+class EarlierRegistrationTests(CairnRegisterTests):
+    """What an earlier registration tried again comes to is said apart from the page's block, naming its page."""
+
+    DETAIL = '열람에 필요한 파일 ‘figures/x.png’을 추가하거나 참조 경로를 고쳐 주세요.'
+
+    def block(self, out: str) -> list[str]:
+        """The page's own block: from its head to the 'give the links' line."""
+        lines = out.splitlines()
+        start = next(i for i, x in enumerate(lines) if x and not x.startswith((' ', 'Preview', '미리보기')))
+        end = next(i for i, x in enumerate(lines) if x.startswith(('Give the person', '위 링크를')))
+        return lines[start:end]
+
+    def test_another_pages_refusal_comes_after_the_links_naming_that_page(self):
+        self.set_cairn()
+        other = self.make_page(self.reports / 'research' / 'other', 'Other page', 'o')
+        self.set_modes('error')
+        self.show_page(other)
+        self.set_modes('stored rejected-detail')
+        done = self.show_page()
+        own = self.block(done.stdout)
+        self.assertEqual([x for x in own if 'Cairn' in x], ['  Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)'])
+        self.assertEqual(done.stdout.splitlines()[-2:], [
+            '1 Cairn registration that was waiting from before:',
+            f'  {self.page_name(other)} · v1 — refused: {self.DETAIL} Fix that page, then hand it over again to register '
+            'it (reading-file-unavailable)'])
+        self.assertNotIn('this page', done.stdout)
+        # Korean, --status: the pages' blocks first, each with its own line; the group after them.
+        self.set_modes('error')
+        third = self.make_page(self.reports / 'research' / 'third', 'Third page', 't')
+        self.show_page(third)
+        self.set_modes('stored')
+        ko = self.run_show('--status', extra={'FLEET_NOW_LANG': 'ko'}).stdout.splitlines()
+        self.assertEqual(ko[-2:], ['앞서 대기하던 케언 등록 1건:', f'  {self.page_name(third)} · v1 — 접수됨(순번 2)'])
+        self.assertIn(f'  케언 등록 거절(v1) — {self.DETAIL} 고친 뒤 이 페이지를 다시 건네면 등록됩니다 (reading-file-unavailable)',
+                      ko[:-2])
+        retried = json.loads(self.run_show('--status', '--json').stdout)['cairn']['retried']
+        self.assertEqual(retried, [])           # nothing waits any more
+
+    def test_the_same_pages_earlier_version_is_named_by_its_version(self):
+        self.set_cairn()
+        self.set_modes('error')
+        self.show_page()
+        self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
+        name = self.page_name()
+        for modes, what in (('stored rejected-plain', 'refused: reading-file-unavailable. Fix that page, then hand it '
+                                                     'over again to register it'),):
+            self.set_modes(modes)
+            done = self.json_show()
+            self.assertEqual(done['bundle']['cairn']['label'], 'v2')
+            self.assertEqual([(r['page'], r['label'], r['state']) for r in done['cairn']['retried']],
+                             [(name, 'v1', 'fix')])
+        self.make_page(self.page_dir, '실용신안 명세서 v3', 'third')
+        self.set_modes('error')
+        self.show_page()                         # v3 waits
+        self.make_page(self.page_dir, '실용신안 명세서 v4', 'fourth')
+        self.set_modes('stored error')
+        done = self.show_page().stdout
+        self.assertIn('  Received by the Cairn server — 실용신안 명세서 v4 · v4 (sequence 2)', self.block(done))
+        self.assertEqual(done.splitlines()[-2:], [
+            '1 Cairn registration that was waiting from before:',
+            f'  {name} · v3 — still waiting: the registration command failed. Tried again at the next `hearting show`'])
+        self.assertNotIn('this page', '\n'.join(done.splitlines()[-2:]))
+
+    def test_two_pages_shown_alike_are_told_apart_by_their_versions(self):
+        turn = C.Turn(self.show_state(), D._translator())
+        turn.retried = [{'state': 'accepted', 'title': 'Same', 'artifact_id': 'a1', 'version_id': '1111222233334444',
+                         'label': 'v1', 'sequence': 1},
+                        {'state': 'accepted', 'title': 'Same', 'artifact_id': 'a2', 'version_id': '5555666677778888',
+                         'label': 'v1', 'sequence': 2},
+                        {'state': 'accepted', 'page': {'name': 'spec', 'id': 'abcd1234'}, 'title': 'Same',
+                         'artifact_id': 'a3', 'version_id': '9999', 'label': 'v1', 'sequence': 3}]
+        self.assertEqual(turn.tail_lines(), ['3 Cairn registrations that were waiting from before:',
+                                             '  Same (11112222) · v1 — received (sequence 1)',
+                                             '  Same (55556666) · v1 — received (sequence 2)',
+                                             '  spec [abcd1234] · v1 — received (sequence 3)'])
+
+
+class RoundThreeFixTests(CairnRegisterTests):
+    """Overlapping hand-overs, a hand-over that could not work, its cause, another command holding, tidying, counts."""
+
+    def test_an_earlier_hand_over_ending_late_never_replaces_the_later_ones_pointer(self):
+        self.set_cairn()
+        for change in (False, True):
+            with self.subTest(changed=change):
+                slow = self.start_show(str(self.page_dir / 'index.html'), disk='py:' + (
+                    "real = C.Store.point\n"
+                    "def point(self, token, pointer):\n"
+                    "    touch('a-at-pointer'); wait_for('b-done'); return real(self, token, pointer)\n"
+                    "C.Store.point = point"))
+                deadline = time.monotonic() + 60
+                while not (self.base / 'flags' / 'a-at-pointer').exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if change:
+                    self.make_page(self.page_dir, '실용신안 명세서 changed', 'changed')
+                later = self.show_page()
+                (self.base / 'flags' / 'b-done').touch()
+                slow.communicate(timeout=120)
+                status = self.run_show('--status').stdout
+                self.assertNotIn('left no Cairn record', status)
+                self.assertIn('Received by the Cairn server', [x for x in self.block_lines(status) if 'Cairn' in x][0])
+                self.assertIn('Received by the Cairn server', later.stdout)
+                for name in ('a-at-pointer', 'b-done'):
+                    (self.base / 'flags' / name).unlink()
+
+    def block_lines(self, out: str) -> list[str]:
+        return [x for x in out.splitlines() if x.startswith('  ')]
+
+    @unittest.skipIf(ROOT, 'permissions do not stop root')
+    def test_a_hand_over_that_could_not_work_answers_deferred_over_an_earlier_refusal(self):
+        self.set_cairn()
+        self.set_modes('rejected-plain')
+        self.show_page()
+        rid = self.pointer()['registration_id']
+        folder = self.record_file(rid).parent
+        folder.chmod(0o500)                     # the record cannot be written again now
+        self.addCleanup(folder.chmod, 0o700)
+        self.set_modes('stored')
+        done = self.show_page()
+        data = self.json_show()
+        self.assertIn('  Cairn registration deferred (v1) — the registration record could not be read or written. Hand '
+                      'this page over again to register it', done.stdout.splitlines())
+        self.assertNotIn('refused', done.stdout)
+        cairn = data['bundle']['cairn']
+        self.assertEqual((cairn['state'], cairn['reason']), ('deferred', 'deferred-record'))
+        self.assertEqual(cairn['blocked'], self.record_file(rid).relative_to(self.show_state()).as_posix())
+        self.assertEqual(len(self.calls()), 1)
+        folder.chmod(0o700)
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', self.show_page().stdout)
+
+    def test_a_deferral_names_its_cause_in_json_only(self):
+        self.set_cairn()
+        boom = "def boom(*a, **k):\n    raise RuntimeError('x')\nC.placement = boom"
+        data = self.json_show(disk='py:' + boom)
+        self.assertEqual((data['bundle']['cairn']['state'], data['bundle']['cairn']['error']), ('deferred', 'RuntimeError'))
+        out = self.show_page(disk='py:' + boom).stdout
+        self.assertIn('  Cairn registration deferred — the registration step stopped on an error. Hand this page over '
+                      'again to register it', out.splitlines())
+        self.assertNotIn('RuntimeError', out)
+        if not ROOT:        # an earlier registration whose record cannot be read: named in `cairn.blocked`
+            self.set_modes('error')
+            other = self.make_page(self.reports / 'research' / 'other', 'Other', 'o')
+            self.show_page(other)
+            path = self.record_file(self.pointer(other)['registration_id'])
+            path.chmod(0)
+            self.addCleanup(path.chmod, 0o600)
+            data = json.loads(self.run_show('--status', '--json').stdout)
+            self.assertEqual(data['cairn']['blocked'], [path.relative_to(self.show_state()).as_posix()])
+            self.assertNotIn(str(self.base), json.dumps(data['cairn']['blocked']))
+
+    def test_another_command_holding_the_registration_is_not_promised_a_retry(self):
+        import fcntl
+        self.set_cairn()
+        self.set_modes('error')
+        self.show_page()
+        rid = self.pointer()['registration_id']
+        lock = self.record_file(rid).parent / f'.{rid}.lock'
+        fd = os.open(lock, os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        done = self.show_page(disk='py:C.HOLD_SECONDS = 0.5')
+        self.assertIn('  Cairn registration being sent (v1) — another command is sending it; see `hearting show '
+                      '--status` for the result', done.stdout.splitlines())
+        self.assertNotIn('Tried again', done.stdout)
+        ko = self.show_page(disk='py:C.HOLD_SECONDS = 0.5', extra={'FLEET_NOW_LANG': 'ko'})
+        self.assertIn('  케언 등록 보내는 중(v1) — 다른 명령이 이 등록을 보내고 있음. 결과는 `hearting show --status`에서',
+                      ko.stdout.splitlines())
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def test_tidying_leaves_a_refused_copy_whose_registration_is_held(self):
+        import fcntl
+        self.set_cairn()
+        self.set_modes('rejected-plain')
+        self.show_page()
+        rid = self.pointer()['registration_id']
+        old = time.time() - 8 * 86400
+        os.utime(self.pending_folder(rid), (old, old))
+        fd = os.open(self.record_file(rid).parent / f'.{rid}.lock', os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.run_show('--status')
+        self.assertIn(rid, self.pending())          # held by another command: left this time
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.run_show('--status')
+        self.assertNotIn(rid, self.pending())
+
+    def test_counts_agree_in_english(self):
+        self.set_cairn()
+        arts = self.page_dir.parent
+        (arts / 'journal.jsonl').write_text('{"private": 1}\n')
+        (arts / 'index.html').write_text('<!doctype html><title>R</title><img src="spec/figures/bg.png">', encoding='utf-8')
+        for extra in arts.iterdir():
+            if extra.name not in ('index.html', 'journal.jsonl', 'spec'):
+                shutil.rmtree(extra) if extra.is_dir() else extra.unlink()
+        shutil.rmtree(arts / 'spec')
+        (arts / 'spec' / 'figures').mkdir(parents=True)
+        (arts / 'spec' / 'figures' / 'bg.png').write_bytes(b'\x89PNG-bg')
+        out = self.run_show(str(arts)).stdout
+        self.assertIn('Not sent to Cairn: 1 file the entry page does not reach (it still opens at the address above)',
+                      out)
+
+
+class FirstArtifactIdTests(CairnRegisterTests):
+    """A page keeps the artifact ID of its first hand-over; the producer's ID rides on new requests only."""
+
+    PRODUCER = 'art_' + 'e' * 32
+
+    def list_by_producer(self, page=None):
+        folder = (page or self.page_dir).resolve()
+        cycle = folder.parents[1]
+        manifest = (self.reports / '.runtime' / 'artifact-producer' / 'v1' / 'open-manifests'
+                    / ('cyc_' + 'd' * 32 + '.json'))
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        rel = (folder / 'index.html').relative_to(cycle).as_posix()
+        digest = hashlib.sha256((folder / 'index.html').read_bytes()).hexdigest()
+        manifest.write_text(json.dumps({'manifest_id': 'man_1', 'cycle': {'cycle_id': 'cyc_' + 'd' * 32},
+                                        'artifact_revisions': [{'artifact_id': self.PRODUCER, 'artifact_revision_id': 'rev_1',
+                                                                'locator': {'kind': 'cycle-relative', 'path': rel},
+                                                                'content_digest': 'sha256:' + digest}]}))
+
+    def test_one_artifact_and_one_request_before_and_after_the_producer_lists_the_page(self):
+        self.set_cairn()
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)', self.show_page().stdout)
+        self.list_by_producer()
+        self.assertIn('Already received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)', self.show_page().stdout)
+        self.assertEqual(len(self.calls()), 1)
+        self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 2)', self.show_page().stdout)
+        first, second = [json.loads(c['request']) for c in self.calls()]
+        self.assertEqual(first['artifact']['id'], second['artifact']['id'])
+        self.assertTrue(first['artifact']['id'].startswith('show_'))
+        self.assertEqual(first['attention']['id'], second['attention']['id'])
+        self.assertNotIn('producer_artifact_id', first['artifact'])
+        self.assertEqual(second['artifact']['producer_artifact_id'], self.PRODUCER)
+        self.assertEqual(second['artifact']['id'], D.page_artifact(self.bundle())['artifact_id'])
+
+    def test_a_waiting_request_goes_word_for_word_after_the_producer_lists_the_page(self):
+        self.set_cairn()
+        self.set_modes('error')
+        self.show_page()
+        self.list_by_producer()
+        self.set_modes('stored')
+        self.run_show('--status')
+        self.assertEqual(self.calls()[1]['request'], self.calls()[0]['request'])
+        self.assertNotIn('producer_artifact_id', self.calls()[1]['request'])
+
+    def test_a_page_listed_from_the_start_carries_the_producers_id_as_both(self):
+        self.set_cairn()
+        self.list_by_producer()
+        self.show_page()
+        artifact = json.loads(self.calls()[0]['request'])['artifact']
+        self.assertEqual((artifact['id'], artifact['producer_artifact_id']), (self.PRODUCER, self.PRODUCER))
 
 
 if __name__ == '__main__':

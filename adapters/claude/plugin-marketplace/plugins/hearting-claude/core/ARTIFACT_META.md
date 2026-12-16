@@ -779,7 +779,10 @@ nothing, the page alone): a folder's other files (journals, reports, reviews,
 notes) stay here, and the output counts them. A file a hint names (an icon, a
 `preload` or `modulepreload`) goes when it is there; one that is not there is
 not sent and nothing stands in for it. The version ID is that set's bundle hash. The request carries it with
-the artifact ID above; a label (`v1`, `v2`, ... in the order this host first
+the page's artifact ID, the one fixed at its first hand-over (`page_artifact`,
+the same ID the laptop copy uses), and, on a new request only, the producer's
+ID once it is known (`artifact.producer_artifact_id`; a request already made
+keeps its words); a label (`v1`, `v2`, ... in the order this host first
 saw the artifact's versions) and the time it first saw the version (in
 milliseconds, strictly rising with the label: Cairn takes the latest as the
 current version, so an older waiting version sent later never replaces it); the
@@ -807,8 +810,11 @@ version's or request's receipt; when it has no record or it cannot be read,
 the line says why and either that the next `hearting show` tries again (only
 when its waiting copy is there) or that handing the page over again registers
 it (`deferred`). `--status` shows, with its label, the version the page's last
-recorded hand-over names (`cairn/pages/<token>.json`, identity only) and says
-so when a later hand-over left no record. Before the first call the
+recorded hand-over names (`cairn/pages/<token>.json`, identity only; an
+earlier hand-over ending late never replaces a later one's, by the page's
+strictly rising `order`) and says so when a later hand-over left no record.
+When another command holds the registration, the line says so and points to
+`--status` for the result, promising no retry. Before the first call the
 request and a real copy of the sent files wait in `cairn/pending/<server root
 key>/<registration ID>/` (0700, files 0600), checked against the record before
 every call; only a copy whose contents really differ is not sent as that
@@ -830,16 +836,24 @@ within a time limit (no daemon, no polling; without a setting the worker's
 turn is one file check). The same (artifact, version, attention) handed again
 keeps its first request (once received, nothing is called), and the line and
 `--json` (`not_taken`) name this call's reason, kind or title it does not
-carry; another `--ask` is another request. A record, copy, folder or lock that
-cannot be had now (permissions, a full disk, an I/O error, broken contents, a
-lock another command holds) is left as it is and the registration waits or is
-deferred, in one line; a folder that cannot be listed is never taken as empty,
+carry; another `--ask` is another request. What earlier registrations tried
+again come to (received, refused, still waiting, not registered) is one group
+after everything else, headed "earlier Cairn registrations", each line naming
+its page as its block is headed (`name [id]`, or the title for one recorded
+before) and its version; "this page" is said only in the page's own lines, and
+`--json` (`cairn.retried`) gives each one's `page` and `label`. A record, copy,
+folder or lock that cannot be had now (permissions, a full disk, an I/O error,
+broken contents, a lock another command holds) is left as it is and the
+registration waits or is deferred, in one line (`--json` names what was
+blocked, below the state folder, or the error); a hand-over that could not do
+its work says so even when an earlier attempt of the same version was refused
+(only received stays received); a folder that cannot be listed is never taken as empty,
 and a missing or broken record is rebuilt from its waiting copy's request
 when one is there, never made anew. Nothing on the
 Cairn side fails `hearting show` or `--status`: the links and the rest of the
 output always come. A received one's copy goes at once, refused copies after
-seven days and half-made ones after one; records stay, and what still waits is
-never tidied. Received on
+seven days (only while no command holds the registration) and half-made ones
+after one; records stay, and what still waits is never tidied. Received on
 the server is not arrived on the laptop. Without the file nothing above
 changes; a file that cannot be used is one setting-error line, nothing is
 registered or guessed, no laptop copy is made and what waits is left as it is.

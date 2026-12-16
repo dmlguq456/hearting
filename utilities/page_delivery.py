@@ -2077,11 +2077,11 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
                           **cairn.json()},
                          ensure_ascii=False, indent=1))
     else:
-        # This hand-over first; the earlier registrations tried after it, below.
-        print('\n'.join(_server_line(server, t) + cairn.head_lines() + report['text'] + cairn.tail_lines()))
+        print('\n'.join(_server_line(server, t) + cairn.head_lines() + report['text']))
         for line in warnings:
             print('  ' + t('show.warning', text=line))
-        print(t('show.next', id=bundle['id']))
+        # Earlier registrations tried after this hand-over: a group of their own at the end, each naming its page.
+        print('\n'.join([t('show.next', id=bundle['id'])] + cairn.tail_lines()))
     return 0 if not check[1] else 1
 
 
@@ -2093,7 +2093,7 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
     cairn.sweep()       # what still waits is tried once more first
     if not _registry(state):
         print(json.dumps({'server': None, 'bundles': [], **cairn.json()}) if as_json
-              else '\n'.join(cairn.head_lines() + cairn.tail_lines() + [t('show.none')]))
+              else '\n'.join(cairn.head_lines() + [t('show.none')] + cairn.tail_lines()))
         return 0
     with _locked(state):
         server = ensure_server(state)
@@ -2110,12 +2110,12 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
         print(json.dumps({'server': server, 'bundles': [{k: v for k, v in r.items() if k != 'text'} for r in reports],
                           **cairn.json()}, ensure_ascii=False, indent=1))
         return 0
-    lines = _server_line(server, t) + cairn.head_lines() + cairn.tail_lines()
+    lines = _server_line(server, t) + cairn.head_lines()
     for report in reports:
         lines += report['text']
     if not reports:
         lines.append(t('show.none'))
-    print('\n'.join(lines))
+    print('\n'.join(lines + cairn.tail_lines()))       # earlier registrations apart, after the pages
     return 0
 
 

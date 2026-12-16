@@ -20,19 +20,20 @@ single page hands over, also when a folder was handed; the files left out are
 counted in the output; when it reaches nothing, the page alone; a file a hint
 such as an icon or a preload names that is not there is not sent, and nothing
 stands in for it), as one version (`content_manifest`'s bundle hash of that
-set), under `artifact_ref`'s artifact ID; a label `v1`, `v2`, ... in the order
-this host first saw the artifact's versions and the time it first saw the
-version, in milliseconds and strictly rising with the label (Cairn takes the
-latest as the current version; an older waiting version sent later never takes
-its place); the project (the artifact root's repository ID and the project
-name); a provisional work, since Hearting names no work of its own (the
-campaign under the project, or the project's one "unsorted" work, both marked
-provisional in their title); what the person is asked (`--ask
-review|select|approve`, a new result by default; `--reason`; `--kind`, a
-document by default). The attention ID follows (project, work, artifact, kind)
-and stays across versions; the registration ID follows (artifact, version,
-attention). An entry page under `/tmp`, `/var/tmp` or `/dev/shm` is a test and
-is not registered.
+set), under the page's artifact ID fixed at its first hand-over
+(`page_artifact`; the producer's ID, once known, rides on new requests as
+`producer_artifact_id`); a label `v1`, `v2`, ... in the order this host first
+saw the artifact's versions and the time it first saw the version, in
+milliseconds and strictly rising with the label (Cairn takes the latest as the
+current version; an older waiting version sent later never takes its place);
+the project (the artifact root's repository ID and the project name); a
+provisional work, since Hearting names no work of its own (the campaign under
+the project, or the project's one "unsorted" work, both marked provisional in
+their title); what the person is asked (`--ask review|select|approve`, a new
+result by default; `--reason`; `--kind`, a document by default). The attention
+ID follows (project, work, artifact, kind) and stays across versions; the
+registration ID follows (artifact, version, attention). An entry page under
+`/tmp`, `/var/tmp` or `/dev/shm` is a test and is not registered.
 
 One record per registration is the only truth about it:
 `<state>/cairn/records/<artifact key>/<server root key>/<registration ID>.json`,
@@ -57,12 +58,18 @@ the command leaves a child holding its output.
 
 `bundles.json` holds no Cairn state. A hand-over's line comes only from the
 record of the version and request it worked out; another version's or
-request's receipt is never its answer. When that record is missing or cannot
+request's receipt is never its answer, and when the hand-over could not do its
+work that is its answer even over an earlier refusal (received stays
+received). What earlier registrations tried again come to is one group after
+everything else, each line naming its page (`name [id]`, as its block is
+headed) and version; "this page" is said only in a page's own lines. When that record is missing or cannot
 be read, the line says why and, only when a waiting copy is there, that the
 next `hearting show` tries again; otherwise that handing the page over again
-registers it. `--status` reads the version the page's last recorded hand-over
-names (`<state>/cairn/pages/<token>.json`, identity only) and says so when a
-later hand-over left no record. A record, copy, folder or lock that cannot be
+registers it; when another command holds it, that the result is in `--status`.
+`--status` reads the version the page's last recorded hand-over names
+(`<state>/cairn/pages/<token>.json`, identity only, never replaced by an
+earlier hand-over of the page that ends late) and says so when a later
+hand-over left no record. `--json` names what blocked a deferral. A record, copy, folder or lock that cannot be
 had now is left as it is and the registration waits or is deferred (one line);
 a broken or missing record is rebuilt from its waiting copy's request when one
 is there, never made anew.
@@ -132,11 +139,15 @@ KEPT_FIELDS = ('reason', 'kind', 'title')   # a value given again that the kept 
 
 
 class Deferred(Exception):
-    """A record (`what='record'`), waiting copy (`'copy'`) or lock (`'lock'`) not to be had now: left as it is."""
+    """A record (`what='record'`), waiting copy (`'copy'`) or lock (`'lock'`) not to be had now: left as it is.
 
-    def __init__(self, what: str):
+    `path` is what could not be had, shown in `--json` (below the state folder) so the cause can be found.
+    """
+
+    def __init__(self, what: str, path=None):
         super().__init__(what)
         self.what = what
+        self.path = path
 
 
 # ---------------------------------------------------------------- the setting
@@ -401,7 +412,7 @@ def _names(folder: Path) -> list[str]:
     except FileNotFoundError:
         return []
     except OSError:
-        raise Deferred('record') from None
+        raise Deferred('record', folder) from None
 
 
 def _settled(records: Path, key: str, rid: str) -> bool:
@@ -470,12 +481,13 @@ class Store:
 
     def read(self, artifact_id: str, rid: str, key: str | None = None) -> dict | None:
         """The record; None when there is none. A missing or broken one comes back from its waiting copy when it can."""
+        path = self.record_path(artifact_id, rid, key)
         try:
-            raw = _read_bytes(self.record_path(artifact_id, rid, key))
+            raw = _read_bytes(path)
         except FileNotFoundError:
             raw = None
         except OSError:
-            raise Deferred('record') from None
+            raise Deferred('record', path) from None
         if raw is not None:
             record = _parse_record(raw, rid)
             if record is not None:
@@ -484,9 +496,9 @@ class Store:
         if rebuilt is None:
             if raw is None:
                 return None
-            raise Deferred('record')        # broken and not rebuildable: kept as it is
+            raise Deferred('record', path)        # broken and not rebuildable: kept as it is
         if rebuilt['artifact_id'] != artifact_id:
-            raise Deferred('record')
+            raise Deferred('record', path)
         return rebuilt
 
     def write(self, record: dict, *, fresh: bool = False, wait: float = 0.0) -> dict:
@@ -498,11 +510,11 @@ class Store:
         What cannot be read or written now is deferred.
         """
         artifact_id, rid, key = record['artifact_id'], record['registration_id'], record.get('root') or self.key
+        path = self.record_path(artifact_id, rid, key)
         try:
             with self.hold(artifact_id, rid, key, wait) as held:
                 if not held:
-                    raise Deferred('record')
-                path = self.record_path(artifact_id, rid, key)
+                    raise Deferred('lock', path.parent / f'.{rid}.lock')
                 try:
                     current = _parse_record(_read_bytes(path), rid)
                 except FileNotFoundError:
@@ -513,7 +525,7 @@ class Store:
                 _write_private(path, json.dumps(record, ensure_ascii=False, indent=1) + '\n')
                 return record
         except OSError:
-            raise Deferred('record') from None
+            raise Deferred('record', path) from None
 
     def rebuild(self, rid: str, key: str | None = None) -> dict | None:
         """A record made again from the waiting copy's request: its label and first-seen time come with it."""
@@ -524,7 +536,7 @@ class Store:
         except FileNotFoundError:
             return None
         except OSError:
-            raise Deferred('copy') from None
+            raise Deferred('copy', folder) from None
         except (UnicodeError, ValueError, RecursionError):
             return None
         try:
@@ -542,7 +554,8 @@ class Store:
                 'bundle_sha256': _listing_hash(manifest['files']),
                 'sent': {'title': request['artifact']['title'], 'kind': request['artifact']['kind'],
                          'reason': request['attention']['reason']},
-                'state': 'pending', 'reason': 'waiting', 'first_at': _utc(), 'tries': 0, 'rebuilt': True}
+                'state': 'pending', 'reason': 'waiting', 'first_at': _utc(), 'tries': 0, 'rebuilt': True,
+                **({'page': manifest['page']} if isinstance(manifest.get('page'), dict) else {})}
             if _parse_record(json.dumps(record).encode(), rid) is None:
                 return None
         except (KeyError, TypeError, ValueError, RecursionError):
@@ -570,19 +583,19 @@ class Store:
                     continue
                 try:
                     record = self.read(artifact_id, name[:-5], key)
-                except Deferred:
-                    unknown = True
+                except Deferred as exc:
+                    unknown = exc.path or folder / key / name
                     continue
                 if record:
                     known[record['version_id']] = (record['label'], record['created_at'])
         if version_id in known:
             return known[version_id]
         if unknown:         # a version's label could be among the unreadable ones: never counted again
-            raise Deferred('record')
+            raise Deferred('record', unknown)
         numbers = [int(label[1:]) for label, _ in known.values() if re.fullmatch(r'v\d+', label)]
         times = [_ms(created_at) for _, created_at in known.values()]
         if None in times:       # a first-seen time this module did not write: the order cannot be kept
-            raise Deferred('record')
+            raise Deferred('record', folder)
         return f'v{max(numbers, default=0) + 1}', _utc(max([_now_ms()] + [ms + 1 for ms in times]))
 
     # -- the waiting copy -------------------------------------------------
@@ -604,7 +617,7 @@ class Store:
         except FileNotFoundError:
             return 'missing'
         except OSError:
-            raise Deferred('copy') from None
+            raise Deferred('copy', folder) from None
         if not stat.S_ISDIR(info.st_mode):
             return 'differs'
         try:
@@ -628,7 +641,7 @@ class Store:
         except FileNotFoundError:
             return 'differs'
         except OSError:
-            raise Deferred('copy') from None
+            raise Deferred('copy', folder) from None
         except (UnicodeError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
             return 'differs'
 
@@ -648,7 +661,7 @@ class Store:
             tmp = target.parent / f'.tmp-{rid}-{secrets.token_hex(4)}'
             os.mkdir(tmp, 0o700)
         except OSError:
-            raise Deferred('copy') from None
+            raise Deferred('copy', target) from None
         try:
             reading = tmp / READING
             os.mkdir(reading, 0o700)
@@ -697,7 +710,7 @@ class Store:
             return 'unreadable-source'
         except OSError:
             shutil.rmtree(tmp, ignore_errors=True)
-            raise Deferred('copy') from None
+            raise Deferred('copy', target) from None
 
     def drop_copy(self, record: dict) -> None:
         shutil.rmtree(self.copy(record['registration_id'], record.get('root')), ignore_errors=True)
@@ -705,26 +718,45 @@ class Store:
     # -- pages ------------------------------------------------------------
 
     def point(self, token: str, pointer: dict) -> None:
-        """Which version and request the page's last hand-over registers (identity only; never its answer or state)."""
+        """Which version and request the page's last hand-over registers (identity only; never its answer or state).
+
+        A pointer of a later hand-over of the page (its `order`, which rises
+        strictly with each hand-over) is never replaced by an earlier one that
+        ends later.
+        """
+        path = self.pages / f'{token}.json'
         try:
-            _write_private(self.pages / f'{token}.json', json.dumps(pointer, ensure_ascii=False) + '\n')
+            with _flock(self.pages / f'.{token}.lock', HOLD_SECONDS) as held:
+                if not held:
+                    raise Deferred('lock', self.pages / f'.{token}.lock')
+                current = self.pointer(token)
+                if current and _order(current) > _order(pointer):
+                    return
+                _write_private(path, json.dumps(pointer, ensure_ascii=False) + '\n')
         except OSError:
-            raise Deferred('record') from None
+            raise Deferred('record', path) from None
 
     def pointer(self, token: str) -> dict | None:
+        path = self.pages / f'{token}.json'
         try:
-            data = json.loads(_read_bytes(self.pages / f'{token}.json').decode('utf-8'))
+            data = json.loads(_read_bytes(path).decode('utf-8'))
         except FileNotFoundError:
             return None
         except OSError:
-            raise Deferred('record') from None
+            raise Deferred('record', path) from None
         except (UnicodeError, ValueError, RecursionError):
-            raise Deferred('record') from None
+            raise Deferred('record', path) from None
         return data if isinstance(data, dict) else None
 
 
 def _raise(error):
     raise error
+
+
+def _order(pointer: dict) -> int:
+    """The page's hand-over a pointer belongs to (`hearting show`'s strictly rising `order`); 0 when unknown."""
+    value = pointer.get('order')
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def _parse_record(raw: bytes, rid: str) -> dict | None:
@@ -830,8 +862,8 @@ def outcome(record: dict, **extra) -> dict:
     """
     if record.get('state') == 'fix' and record.get('reason') in FIX_REASONS:
         record = {**record, 'reason': record.get('detail'), 'detail': record.get('note')}
-    keys = ('state', 'registration_id', 'artifact_id', 'version_id', 'attention_id', 'label', 'title', 'attention',
-            'sequence', 'status', 'accepted_at', 'reason', 'detail', 'code')
+    keys = ('state', 'registration_id', 'artifact_id', 'version_id', 'attention_id', 'label', 'title', 'page',
+            'attention', 'sequence', 'status', 'accepted_at', 'reason', 'detail', 'code')
     out = {k: record[k] for k in keys if record.get(k) is not None}
     out.update({k: v for k, v in extra.items() if v is not None})
     return out
@@ -852,7 +884,8 @@ class Turn:
         self.own: dict[str, dict] = {}         # this command's hand-overs: what each worked out and met; never kept
         self.shown: dict[str, dict | None] = {}
         self.retried: list[dict] = []
-        self.deferred = 0                      # records or copies left as they were this time
+        self.deferred = 0                      # earlier ones' records or copies left as they were this time
+        self.blocked: list[str] = []           # what could not be had for them (below the state folder)
         self.failed = None
         try:
             self.setting = load()
@@ -874,17 +907,27 @@ class Turn:
         try:
             self._hand_over(facts, bundle, root, files, asked or {}, show)
         except Deferred as exc:
-            facts['reason'] = 'deferred-' + exc.what
-        except OSError:         # the state folder itself (a lock, a folder): left as it is
-            facts['reason'] = 'deferred-record'
+            facts.update(reason='deferred-' + exc.what, blocked=self._where(exc.path))
+        except OSError as exc:      # the state folder itself (a lock, a folder): left as it is
+            facts.update(reason='deferred-record', blocked=self._where(exc.filename))
         except Exception as exc:  # noqa: BLE001 -- one line, never a failed hand-over
             facts.update(reason='deferred-error', error=type(exc).__name__)
         self.sweep(exclude={facts['rid']} if facts.get('rid') else ())
 
+    def _where(self, path) -> str | None:
+        """What could not be had, below the state folder (never an absolute path in the output)."""
+        if not path:
+            return None
+        path = Path(os.fsdecode(path))
+        try:
+            return path.relative_to(self.store.base.parent).as_posix()
+        except ValueError:
+            return path.name
+
     def _hand_over(self, facts: dict, bundle, root, files, asked, show) -> None:
         store, t, token = self.store, self.t, bundle['token']
         source, entry = bundle['source'], bundle['entry']
-        mark = {'root': store.key, 'handed': bundle.get('updated')}     # which hand-over of the page this is
+        mark = {'root': store.key, 'order': bundle.get('order')}     # which hand-over of the page this is
 
         def unsent(reason: str) -> None:
             facts['unsent'] = reason
@@ -907,7 +950,11 @@ class Turn:
         if content['bytes'] > MAX_BYTES:
             return unsent('too-large')
         sums = {row['path']: row['sha256'] for row in content['files']}
-        artifact_id = show.artifact_ref(source, entry, sums.get(entry))['artifact_id']
+        # The page's ID fixed at its first hand-over (one place decides it for every way a page goes), and the
+        # producer's ID once it is known: carried by a new request only, never mixed into any ID.
+        artifact = show.page_artifact(bundle, sums.get(entry))
+        artifact_id, producer = artifact['artifact_id'], _clip(artifact.get('producer_artifact_id'), 200)
+        page = {k: v for k, v in (('name', _clip(bundle.get('name'), 120)), ('id', _clip(bundle.get('id'), 32))) if v}
         about = bundle.get('about') if isinstance(bundle.get('about'), dict) else {}
         where = show.provenance(source, entry, sums.get(entry), about)
         origin = {**{k: v for k, v in (where.get('source') or {}).items() if k in ('repository_id', 'root_id')},
@@ -928,13 +975,14 @@ class Turn:
         store.point(token, pointer)      # first: `--status` names what the page's last hand-over registers
         with _flock(store.records / artifact_key(artifact_id) / '.lock', HOLD_SECONDS) as held:
             if not held:
-                raise Deferred('lock')
+                raise Deferred('lock', store.records / artifact_key(artifact_id) / '.lock')
             record = store.read(artifact_id, rid)
             if record is None:
                 label, created_at = store.label_for(artifact_id, version_id)
                 request = _dump(build_request(
                     self.setting, rid=rid, project=project, work=work,
-                    artifact={'id': artifact_id, 'title': title, 'kind': sent['kind']},
+                    artifact={'id': artifact_id, 'title': title, 'kind': sent['kind'],
+                              **({'producer_artifact_id': producer} if producer else {})},
                     revision={'id': version_id, 'label': label, 'created_at': created_at},
                     attention={'id': attention, 'kind': kind, 'reason': sent['reason']},
                     entry=entry, include=[row['path'] for row in content['files'] if row['path'] != entry]))
@@ -943,7 +991,7 @@ class Turn:
                     'version_id': version_id, 'attention_id': attention, 'attention': kind, 'label': label,
                     'created_at': created_at, 'title': title, 'request': request,
                     'bundle_sha256': content['bundle_sha256'], 'sent': sent, 'state': 'fixing', 'first_at': _utc(),
-                    'tries': 0}, fresh=True, wait=HOLD_SECONDS)
+                    'tries': 0, **({'page': page} if page else {})}, fresh=True, wait=HOLD_SECONDS)
         kept = not_taken(record.get('sent') or {}, given)
         if kept:
             facts['not_taken'] = kept
@@ -953,7 +1001,8 @@ class Turn:
         manifest = _dump({'schema': 'hearting-delivery-manifest/v1', 'bundle_rule': 'hearting-bundle/v1',
                           'artifact_id': artifact_id, 'version_id': version_id,
                           'bundle_sha256': content['bundle_sha256'], 'entry': entry, 'files': content['files'],
-                          'bytes': content['bytes'], 'created_at': record['created_at']})
+                          'bytes': content['bytes'], 'created_at': record['created_at'],
+                          **({'page': record['page']} if isinstance(record.get('page'), dict) else {})})
         result = self._attempt(artifact_id, rid, CALL_SECONDS, wait=HOLD_SECONDS,
                                source=(Path(source), content['files'], manifest))
         if result and result.get('held'):
@@ -1011,10 +1060,19 @@ class Turn:
             return
         try:
             self._sweep(set(exclude), SWEEP_SECONDS if seconds is None else seconds)
-        except (Deferred, OSError):
-            self.deferred += 1
+        except Deferred as exc:
+            self._defer(exc.path)
+        except OSError as exc:
+            self._defer(exc.filename)
         except Exception as exc:  # noqa: BLE001 -- one line, never a failed command
             self.failed = type(exc).__name__
+
+    def _defer(self, path) -> None:
+        """An earlier registration's record or copy left as it was this time."""
+        self.deferred += 1
+        where = self._where(path)
+        if where and where not in self.blocked:
+            self.blocked.append(where)
 
     def _sweep(self, exclude: set, seconds: float) -> None:
         store = self.store
@@ -1027,20 +1085,21 @@ class Turn:
                 continue
             try:
                 names = _names(store.records / artifact / store.key)
-            except Deferred:
-                self.deferred += 1      # a folder that cannot be listed is not taken as empty
+            except Deferred as exc:
+                self._defer(exc.path)       # a folder that cannot be listed is not taken as empty
                 continue
             for name in names:
                 if name.startswith('.') or not name.endswith('.json'):
                     continue
                 rid = name[:-5]
                 have.add(rid)
+                path = store.records / artifact / store.key / name
                 try:
-                    raw = _read_bytes(store.records / artifact / store.key / name)
+                    raw = _read_bytes(path)
                 except FileNotFoundError:
                     continue
                 except OSError:
-                    self.deferred += 1
+                    self._defer(path)
                     continue
                 record = _parse_record(raw, rid)
                 if record is None:
@@ -1049,7 +1108,7 @@ class Turn:
                     except Deferred:
                         record = None
                     if record is None:
-                        self.deferred += 1      # broken and not rebuildable: left as it is
+                        self._defer(path)       # broken and not rebuildable: left as it is
                         continue
                 if record['state'] in ('pending', 'fixing') and rid not in exclude:
                     waiting.append((record.get('last_try_at') or record.get('first_at') or '', record['artifact_id'], rid))
@@ -1063,7 +1122,7 @@ class Turn:
                 record = None
             if record is None:
                 if store.queued(rid):
-                    self.deferred += 1
+                    self._defer(store.copy(rid))
                 continue                # gone meanwhile: received through another command
             if record['state'] in ('pending', 'fixing'):
                 waiting.append(('', record['artifact_id'], rid))
@@ -1074,8 +1133,11 @@ class Turn:
                 break           # the rest waits for the next command
             try:
                 result = self._attempt(artifact_id, rid, min(CALL_SECONDS, left))
-            except (Deferred, OSError):
-                self.deferred += 1
+            except Deferred as exc:
+                self._defer(exc.path)
+                continue
+            except OSError as exc:
+                self._defer(exc.filename)
                 continue
             if result and not result.get('held'):
                 self.retried.append(result)
@@ -1099,18 +1161,28 @@ class Turn:
                 with contextlib.suppress(OSError):
                     if folder.name.startswith('.tmp-') and now - folder.lstat().st_mtime > HALF_MADE_SECONDS:
                         shutil.rmtree(folder)
+        def done_with(path: Path, key: str) -> Path | None:
+            """The copy to remove, read again from the record: received, or refused (or unsent) a week ago."""
+            record = _parse_record(_read_bytes(path), path.stem) if path.suffix == '.json' else None
+            if not record or record['state'] not in ('accepted', 'fix', 'unsent'):
+                return None
+            copy = self.store.copy(record['registration_id'], key)
+            if not os.path.lexists(copy):
+                return None
+            return copy if record['state'] == 'accepted' or now - copy.lstat().st_mtime > REFUSED_COPY_SECONDS else None
+
         for artifact in below(self.store.records):
             for key in below(artifact):
                 for path in below(key):
-                    with contextlib.suppress(OSError):
-                        record = _parse_record(_read_bytes(path), path.stem) if path.suffix == '.json' else None
-                        if not record or record['state'] not in ('accepted', 'fix', 'unsent'):
+                    with contextlib.suppress(OSError, Deferred):
+                        if done_with(path, key.name) is None:
                             continue
-                        copy = self.store.copy(record['registration_id'], key.name)
-                        if not os.path.lexists(copy):
-                            continue
-                        if record['state'] == 'accepted' or now - copy.lstat().st_mtime > REFUSED_COPY_SECONDS:
-                            shutil.rmtree(copy) if copy.is_dir() and not copy.is_symlink() else os.unlink(copy)
+                        # Only when the registration's lock is free at once: a command handing it over again keeps it.
+                        record = _parse_record(_read_bytes(path), path.stem)
+                        with self.store.hold(record['artifact_id'], path.stem, key.name, wait=0) as held:
+                            copy = done_with(path, key.name) if held else None
+                            if copy is not None:
+                                shutil.rmtree(copy) if copy.is_dir() and not copy.is_symlink() else os.unlink(copy)
 
     # -- what the output shows ---------------------------------------------
 
@@ -1136,33 +1208,43 @@ class Turn:
         extra = {k: facts[k] for k in ('not_taken', 'skipped') if facts.get(k)}
         if facts.get('unsent'):         # nothing to send, known before any version: its own fact
             return {'state': 'unsent', 'reason': facts['unsent'], **extra}
-        reason, record = facts.get('reason'), None
+        own = facts.get('reason')       # what stopped this hand-over itself, when something did
+        cause = {k: facts[k] for k in ('blocked', 'error') if facts.get(k)}
+        record = None
         if facts.get('rid'):
             try:
                 record = self.store.read(facts['artifact_id'], facts['rid'])
             except Deferred as exc:
-                reason = reason or 'deferred-' + exc.what
-            except OSError:
-                reason = reason or 'deferred-record'
-            except Exception:  # noqa: BLE001 -- reading a state never fails the command
-                reason = reason or 'deferred-error'
+                own = own or 'deferred-' + exc.what
+                cause.setdefault('blocked', self._where(exc.path))
+            except OSError as exc:
+                own = own or 'deferred-record'
+                cause.setdefault('blocked', self._where(exc.filename))
+            except Exception as exc:  # noqa: BLE001 -- reading a state never fails the command
+                own = own or 'deferred-error'
+                cause.setdefault('error', type(exc).__name__)
+        cause = {k: v for k, v in cause.items() if v}
         # The one check before the line: the record shown is this hand-over's version and request, or none is.
         want = (facts.get('rid'), facts.get('version_id'), facts.get('attention_id'))
         mine = record is not None and None not in want and \
             (record.get('registration_id'), record.get('version_id'), record.get('attention_id')) == want
-        if mine and record['state'] in ('accepted', 'fix', 'unsent'):
+        if mine and record['state'] == 'accepted':      # received stays true whatever stopped this hand-over
             info = outcome(record, **extra)
-            if record['state'] == 'accepted' and not facts.get('took'):
+            if not facts.get('took'):
                 info['again'] = True
             return info
-        # Not received (yet): this hand-over's own version and request, and why.
+        if mine and record['state'] in ('fix', 'unsent') and not own:
+            return outcome(record, **extra)
+        # Not received (yet), or this hand-over could not do its work (an earlier refusal is not its answer):
+        # its own version and request, and why.
         info = {k: v for k, v in outcome(record, **extra).items() if k not in ANSWER_KEYS} if mine else {
             **{key: facts[name] for key, name in (('registration_id', 'rid'), ('artifact_id', 'artifact_id'),
                                                   ('version_id', 'version_id'), ('attention_id', 'attention_id'))
                if facts.get(name)}, **extra}
-        reason = reason or (record.get('reason') if mine else None) or 'waiting'
-        queued = reason == 'held' or self.store.queued(facts.get('rid'))
-        info.update(state='pending' if queued else 'deferred', reason=reason)
+        reason = own or (record.get('reason') if mine else None) or 'waiting'
+        # In the queue only when its copy is there and its record does not say refused or unsent.
+        queued = self.store.queued(facts.get('rid')) and not (mine and record['state'] in ('fix', 'unsent'))
+        info.update(state='pending' if queued or reason == 'held' else 'deferred', reason=reason, **cause)
         return info
 
     def _status(self, bundle: dict) -> dict | None:
@@ -1170,13 +1252,16 @@ class Turn:
         store = self.store
         try:
             pointer = store.pointer(bundle.get('token'))
+        except Deferred as exc:
+            return {'state': 'pending', 'reason': 'deferred-record', 'blocked': self._where(exc.path)}
         except Exception:  # noqa: BLE001 -- reading a state never fails the command
             return {'state': 'pending', 'reason': 'deferred-record'}
         if not pointer or pointer.get('root') != store.key:
             return None
         info = {k: pointer[k] for k in ('not_taken', 'skipped') if pointer.get(k)}
         # A later hand-over of the page left no record (no setting then, or nowhere to write): said in one line.
-        if 'handed' in pointer and pointer['handed'] != bundle.get('updated'):
+        # The page's hand-overs are told apart by their strictly rising `order`, never by a clock.
+        if _order(pointer) and _order(pointer) < _order(bundle):
             info['stale'] = True
         if pointer.get('unsent'):
             return {'state': 'unsent', 'reason': pointer['unsent'], **info}
@@ -1184,11 +1269,11 @@ class Turn:
         try:
             record = store.read(pointer['artifact_id'], rid)
         except Deferred as exc:
-            reason = 'deferred-' + exc.what
-        except OSError:
-            reason = 'deferred-record'
-        except Exception:  # noqa: BLE001
-            reason = 'deferred-error'
+            reason, cause = 'deferred-' + exc.what, {'blocked': self._where(exc.path)}
+        except OSError as exc:
+            reason, cause = 'deferred-record', {'blocked': self._where(exc.filename)}
+        except Exception as exc:  # noqa: BLE001
+            reason, cause = 'deferred-error', {'error': type(exc).__name__}
         else:
             if record is None:
                 return {'state': 'unsent', 'reason': 'no-record', 'registration_id': rid, **info}
@@ -1199,7 +1284,8 @@ class Turn:
                 else:
                     info.update(state='unsent', reason='no-copy')
             return info
-        return {**info, 'state': 'pending' if store.queued(rid) else 'deferred', 'reason': reason}
+        return {**info, 'state': 'pending' if store.queued(rid) else 'deferred', 'reason': reason,
+                **{k: v for k, v in cause.items() if v}}
 
     def page_lines(self, bundle: dict) -> list[str]:
         info = self.info(bundle)
@@ -1209,23 +1295,45 @@ class Turn:
         if info.get('stale'):
             lines.append(self.t('show.cairn.stale'))
         if info.get('skipped'):
-            lines.append(self.t('show.cairn.skipped', count=info['skipped']))
+            lines.append(self.t('show.cairn.skipped_one' if info['skipped'] == 1 else 'show.cairn.skipped',
+                                count=info['skipped']))
         return [x for x in lines if x]
 
     def head_lines(self) -> list[str]:
         return [x for x in [setting_line(self.setting, self.t)] if x]
 
+    def earlier(self) -> list[dict]:
+        """Earlier registrations this command tried again, each with the page and version it belongs to."""
+        items = [dict(r) for r in self.retried if r.get('state') in ('accepted', 'fix', 'pending', 'unsent')]
+        names = [page_name(r) for r in items]
+        for i, item in enumerate(items):        # two pages shown alike: told apart by their versions
+            alike = [j for j, other in enumerate(items) if names[j] == names[i]
+                     and other.get('artifact_id') != item.get('artifact_id')]
+            item['page_name'] = names[i] + (f" ({str(item.get('version_id', ''))[:8]})" if alike else '')
+        return items
+
     def tail_lines(self) -> list[str]:
-        """Earlier registrations this command got received or refused, and what it left as it was."""
+        """Earlier registrations this command tried again: one group apart from the pages' own lines.
+
+        Each line names its page and version; "this page" is never said here,
+        whatever the result (received, refused, still waiting, not registered).
+        """
+        t = self.t
         try:
-            lines = [line(r, self.t) for r in self.retried if r.get('state') in ('accepted', 'fix')]
+            items = ['  ' + earlier_line(item, item['page_name'], t) for item in self.earlier()]
         except Exception:  # noqa: BLE001 -- a line that cannot be made is left out
-            lines = []
+            items = []
+        count = len(items) + self.deferred
+        if not count and not self.failed:
+            return []
+        lines = [t('show.cairn.earlier_one' if count == 1 else 'show.cairn.earlier', count=count) if count
+                 else t('show.cairn.earlier_some')] + items
         if self.deferred:
-            lines.append(self.t('show.cairn.deferred', count=self.deferred))
+            lines.append('  ' + t('show.cairn.deferred_one' if self.deferred == 1 else 'show.cairn.deferred',
+                                  count=self.deferred))
         if self.failed:
-            lines.append(line({'state': 'pending', 'reason': 'deferred-error'}, self.t))
-        return [x for x in lines if x]
+            lines.append('  ' + t('show.cairn.earlier.failed'))
+        return lines
 
     def json(self) -> dict:
         """The `--json` field (nothing without a setting)."""
@@ -1238,7 +1346,12 @@ class Turn:
                 out['key'] = self.setting['key']
         if self.store is not None:
             out['server_root_key'] = self.store.key
-        out.update(retried=[self._noted(r) for r in self.retried], deferred=self.deferred,
+        try:
+            retried = [self._noted({**{k: v for k, v in item.items() if k != 'page_name'}, 'page': item['page_name']})
+                       for item in self.earlier()]
+        except Exception:  # noqa: BLE001
+            retried = []
+        out.update(retried=retried, deferred=self.deferred, **({'blocked': self.blocked} if self.blocked else {}),
                    **({'error': self.failed} if self.failed else {}))
         return {'cairn': out}
 
@@ -1263,6 +1376,9 @@ def line(info: dict, t) -> str | None:
     elif state == 'unsent':
         text = t('show.cairn.unsent', which=which, reason=t('show.cairn.why.' + (
             reason if reason in UNSENT_REASONS else 'unreadable-source')))
+    elif state in ('pending', 'fixing') and reason == 'held':
+        # Another command holds it: what that command meets (maybe a refusal) decides, so no "tried again".
+        text = t('show.cairn.held', which=which)
     elif state in ('pending', 'fixing', 'deferred'):
         why = t('show.cairn.why.' + (reason if reason in WAIT_REASONS else 'waiting'))
         text = t('show.cairn.pending' if state != 'deferred' else 'show.cairn.hand_again', which=which, reason=why)
@@ -1272,6 +1388,37 @@ def line(info: dict, t) -> str | None:
     if fields:
         text += ' · ' + t('show.cairn.not_taken', fields=', '.join(t('show.cairn.field.' + f) for f in fields))
     return text
+
+
+def page_name(info: dict) -> str:
+    """The page a registration belongs to, as `hearting show` heads its block (`name [id]`); else its title."""
+    page = info.get('page') if isinstance(info.get('page'), dict) else {}
+    name, pid = _clip(page.get('name'), 120), _clip(page.get('id'), 32)
+    if name:
+        return f'{name} [{pid}]' if pid else name
+    return _clip(info.get('title'), 120) or _clip(info.get('artifact_id'), 120) or '?'
+
+
+def earlier_line(info: dict, page: str, t) -> str | None:
+    """The one line for an earlier registration tried again: its page, its version, and what came of it."""
+    state = info.get('state')
+    reason = info.get('reason')
+    if state == 'accepted':
+        what = t('show.cairn.earlier.accepted', sequence=info.get('sequence'))
+    elif state == 'fix':
+        code = reason or t('show.cairn.why.' + ('usage' if info.get('code') == 2 else 'rejected'))
+        note = t('show.cairn.earlier.fix_note')
+        what = t('show.cairn.earlier.refused_detail', detail=info['detail'], note=note, reason=code) \
+            if info.get('detail') else t('show.cairn.earlier.refused', reason=code, note=note)
+    elif state == 'unsent':
+        what = t('show.cairn.earlier.unsent', reason=t('show.cairn.why.' + (
+            reason if reason in UNSENT_REASONS else 'unreadable-source')))
+    elif state in ('pending', 'fixing', 'deferred'):
+        what = t('show.cairn.earlier.pending', reason=t('show.cairn.why.' + (
+            reason if reason in WAIT_REASONS else 'waiting')))
+    else:
+        return None
+    return t('show.cairn.earlier.item', page=page, label=info.get('label') or '?', what=what)
 
 
 def setting_line(setting: dict, t) -> str | None:

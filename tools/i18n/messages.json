@@ -4463,8 +4463,56 @@
    "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않음"
   },
   "show.cairn.deferred": {
-   "en": "Cairn registration deferred — {count} records or waiting copies could not be read or written; left as they are and tried again at the next `hearting show`",
-   "ko": "케언 등록 미룸 — 기록 · 대기 사본 {count}개를 읽거나 쓰지 못함. 옮기거나 지우지 않고 다음 `hearting show` 때 다시 시도"
+   "en": "{count} records or waiting copies could not be read or written; left as they are and tried again at the next `hearting show`",
+   "ko": "기록 · 대기 사본 {count}개를 읽거나 쓰지 못함 — 옮기거나 지우지 않고 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.deferred_one": {
+   "en": "1 record or waiting copy could not be read or written; left as it is and tried again at the next `hearting show`",
+   "ko": "기록 · 대기 사본 1개를 읽거나 쓰지 못함 — 옮기거나 지우지 않고 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.earlier": {
+   "en": "{count} Cairn registrations that were waiting from before:",
+   "ko": "앞서 대기하던 케언 등록 {count}건:"
+  },
+  "show.cairn.earlier.accepted": {
+   "en": "received (sequence {sequence})",
+   "ko": "접수됨(순번 {sequence})"
+  },
+  "show.cairn.earlier.failed": {
+   "en": "trying them again stopped on an error; tried again at the next `hearting show`",
+   "ko": "다시 시도하다 오류로 멈춤 — 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.earlier.fix_note": {
+   "en": "Fix that page, then hand it over again to register it",
+   "ko": "그 페이지를 고쳐 다시 건네면 등록됩니다"
+  },
+  "show.cairn.earlier.item": {
+   "en": "{page} · {label} — {what}",
+   "ko": "{page} · {label} — {what}"
+  },
+  "show.cairn.earlier.pending": {
+   "en": "still waiting: {reason}. Tried again at the next `hearting show`",
+   "ko": "아직 대기: {reason}. 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.earlier.refused": {
+   "en": "refused: {reason}. {note}",
+   "ko": "거절: {reason}. {note}"
+  },
+  "show.cairn.earlier.refused_detail": {
+   "en": "refused: {detail} {note} ({reason})",
+   "ko": "거절: {detail} {note} ({reason})"
+  },
+  "show.cairn.earlier.unsent": {
+   "en": "not registered: {reason}",
+   "ko": "등록하지 않음: {reason}"
+  },
+  "show.cairn.earlier_one": {
+   "en": "1 Cairn registration that was waiting from before:",
+   "ko": "앞서 대기하던 케언 등록 1건:"
+  },
+  "show.cairn.earlier_some": {
+   "en": "Cairn registrations that were waiting from before:",
+   "ko": "앞서 대기하던 케언 등록:"
   },
   "show.cairn.field.kind": {
    "en": "kind",
@@ -4485,6 +4533,10 @@
   "show.cairn.hand_again": {
    "en": "Cairn registration deferred{which} — {reason}. Hand this page over again to register it",
    "ko": "케언 등록 미룸{which} — {reason}. 이 페이지를 다시 건네면 등록"
+  },
+  "show.cairn.held": {
+   "en": "Cairn registration being sent{which} — another command is sending it; see `hearting show --status` for the result",
+   "ko": "케언 등록 보내는 중{which} — 다른 명령이 이 등록을 보내고 있음. 결과는 `hearting show --status`에서"
   },
   "show.cairn.not_taken": {
    "en": "not taken in ({fields}): the request first sent stands",
@@ -4541,6 +4593,10 @@
   "show.cairn.skipped": {
    "en": "Not sent to Cairn: {count} files the entry page does not reach (they still open at the address above)",
    "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 {count}개(위 주소에서는 그대로 열림)"
+  },
+  "show.cairn.skipped_one": {
+   "en": "Not sent to Cairn: 1 file the entry page does not reach (it still opens at the address above)",
+   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 1개(위 주소에서는 그대로 열림)"
   },
   "show.cairn.stale": {
    "en": "The page's last hand-over left no Cairn record, so the line above is an earlier version; hand it over again to register it",
