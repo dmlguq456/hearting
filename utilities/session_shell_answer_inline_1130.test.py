@@ -199,11 +199,11 @@ for(const width of [50,36]){
  // 12-01: beside the native area the work tab's request zone keeps ONE request (two rows); the other eleven are `+11` on the zone's rule,
  // and a press on the count shows the requests tab.
  // 12-02 (the work tab's boxes): the work tab shows no request at all: no zone rule, no request row, no `+11`, no press on the middle that shows the requests; the tab
- // row stands, and its `요청` still shows the requests tab.
+ // row stands, and its `소통` still shows the requests tab.
  const v=draw({width,model:{requests:twelve}}),{rows,rule,end,body}=rowsOf(v),label=width+'\n'+rows.join('\n');
  assert(rule<0&&body.length===0,label);
  assert(!rows.some(r=>/^│ │ [→←✓✕] |─ request ─|\+\d|REQUESTS|╭─/.test(r)),label);
- const tabRow=rows.findIndex(r=>/(작업|Work).*(요청|Requests).*(기록|Records)/.test(r));assert(tabRow>0,label);
+ const tabRow=rows.findIndex(r=>/(작업|Work).*(소통|Talk).*(기록|Records)/.test(r));assert(tabRow>0,label);
  // (12-02: the rule under the tab row presses as the tab row does)
  assert.deepEqual(v.hits.filter(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&h.row!==tabRow&&h.row!==tabRow+1),[],label);
  for(const r of rows)assert.equal(cells(r),width,label);
@@ -261,7 +261,7 @@ for(const n of [1,2,3]){
 }
 // The work tab keeps one: a single request stands whole and without a count, two or three leave `+1`, `+2` that press to the requests tab.
 // 12-02 (the work tab's boxes): the work tab shows none, whatever their number: no zone rule, no row, no count, no press that shows the requests but the tab row's.
-for(const n of [1,2,3]){const v=draw({model:{requests:twelve.slice(0,n)}}),{rows,rule,body}=rowsOf(v),tabRow=rows.findIndex(r=>/(작업|Work).*(요청|Requests).*(기록|Records)/.test(r));
+for(const n of [1,2,3]){const v=draw({model:{requests:twelve.slice(0,n)}}),{rows,rule,body}=rowsOf(v),tabRow=rows.findIndex(r=>/(작업|Work).*(소통|Talk).*(기록|Records)/.test(r));
  assert(rule<0&&body.length===0&&tabRow>0,rows.join('\n'));
  assert(!rows.some(r=>/^│ │ [→←✓✕] |─ request ─|\+\d/.test(r)),rows.join('\n'));
  assert.deepEqual(v.hits.filter(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&h.row!==tabRow&&h.row!==tabRow+1),[],rows.join('\n'));}

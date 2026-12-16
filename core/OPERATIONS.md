@@ -1929,6 +1929,14 @@ included in a published stable release. A version occupied by another commit
 is replanned from the current version without moving tags or asking the caller
 to repair the release queue. The release policy owns the version rules.
 
+**GitHub releases in any repository.** Connector tools may only read releases. Create, upload and
+check with the installed `gh`, on the repository the user approved for this release:
+`gh release view <tag> -R <owner>/<repo>`;
+`gh release create <tag> -R <owner>/<repo> --verify-tag --notes-file <file> [<asset>…]`;
+`gh release upload <tag> <asset>… -R <owner>/<repo>`;
+then `gh release view <tag> -R <owner>/<repo> --json url,assets` and compare names and sizes.
+Mail and messenger read-only rules are unchanged.
+
 After validating changes to instructions, rules, hooks, preflight, or runtime status surfaces under `<agent-home>`, commit and push them in the same turn without a separate user signal. A work repository's push is separate and remains subject to its deployment gate.
 
 ### §5.12. Continuation Supervisor and Tracked-Workflow Completion
@@ -3490,6 +3498,9 @@ ordinary peer notice closes neither kind of wait. Direct input closes a message
 question with choices only as one in-range choice number or a choice's own
 wording; other input stays an ordinary prompt with the question open, and a
 claimed Fleet answer awaiting delivery stays the answer over later direct input.
+When the asking session itself records the answer with `questions answer`, the question
+closes and nothing is delivered back to that session; an answer picked in Fleet or the
+panel, or recorded by another session or an unidentified caller, is delivered.
 
 **S6** ledger — every message sent or received is a typed record in the `peer-messages/`
 ledger under the dispatch state root. Its content is limited to a bounded summary
@@ -3898,8 +3909,12 @@ one carrier.
   timed-out write is not typed again.
 - A row whose endpoint was not proven (`receipt=peer-endpoint-unverified`) is
   outside this class: no carrier can deliver it, so it keeps none and remains the
-  sender's one-hour notice target. After one hour the sender is notified for any
-  still-pending row.
+  sender's one-hour notice target. After one hour the sender is notified for
+  pending messages. Skip a new warning for the original or a follow-up of a
+  cancelled request revision when the requester cancelled it or automatic
+  closure recorded its notice to the requester. If the closure notice failed
+  or the cancellation is unclear, keep the warning. Delivery receipts and
+  warnings already issued stay unchanged.
 
 `peer-steward.py prompt` prints `prompted=queued` while the ref is pending or
 accepted by a native queue, and `prompted=true` only with the exact native
@@ -3918,6 +3933,8 @@ cancel notice, the panel request line and `show`, so where the remaining work li
 findable — there is no separate handover state or flag. Its answer is
 `report [<rq-id>] [--partial | --reject <why>] --result <line>`, and
 `show [<rq-id>]` prints the sealed body (no id: this session's open requests).
+Request lines print these as `hearting run peer-steward …`; where `hearting` is not on
+`PATH`, run `~/.local/bin/hearting run …`.
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes
 the sender holds to that session: their completions, attention notices and
 `start`/`correct`/`close` move to the receiver, the sender keeps its questions, requests,
@@ -3982,6 +3999,12 @@ conclusion, remaining disagreement and evidence with
 either ID. Cancelling either opening revision stops both attached opening
 revisions. A deadline, stop or new revision preserves a synthesis of the replies
 already secured.
+
+People see a discussion apart from ordinary requests (display only): the shell
+panel's `소통` (`Talk`) tab draws one `DISCUSSION` box for it (a three-session one's
+two records together) with each session's turns, whose turn is next and, once it
+ended, the conclusion, remaining disagreement and evidence; the receiving window's
+notice line adds `토론 · 마감 HH:MM`; Fleet's LINKS reads `DISCUSSION`.
 
 A lost native response is reconciled from exact persisted history before continuing
 the same ref. Duplicate or ambiguous matches are left pending without resubmitting

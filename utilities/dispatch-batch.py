@@ -64,6 +64,7 @@ from replica_batch_contract import (  # noqa: E402
 from dispatch_launch_evidence import OUTPUT_TAIL_BYTES, save_wrapper_evidence  # noqa: E402
 from dispatch_degradation import record_degradation  # noqa: E402
 from dispatch_allocation_receipt import record_allocation_receipt  # noqa: E402
+from parent_next_directive import worker_utility  # noqa: E402
 from dispatch_quality_peer import quality_peer_families  # noqa: E402
 from stage_session_contract import StageSessionError, validate_subdivision_or_fallback  # noqa: E402
 from dispatch_allocation import (  # noqa: E402
@@ -2916,8 +2917,9 @@ def _run_subdivision_batch_admission(args: argparse.Namespace, route: dict[str, 
     }
     if getattr(args, "slices", None):
         receipt["chain_manifest"] = str(args.subdivision_manifest)
+        utility = worker_utility(os.environ.get("AGENT_HOME") or ROOT, "capability-route.py")
         receipt["next_command"] = (
-            f"python3 $AGENT_HOME/utilities/capability-route.py complete --route {args.route} "
+            f"{utility} complete --route {args.route} "
             f"--node {args.parallel_group} --jobs {jobs} "
             f"--subsession-manifest {args.subdivision_manifest} --evidence <stage evidence>"
         )

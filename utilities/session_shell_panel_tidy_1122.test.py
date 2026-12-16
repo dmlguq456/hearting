@@ -84,7 +84,7 @@ const SHOWN=[
 '│  MODEL  Opus 5.5 xhigh      ━━━━──── 41% │',
 '│  TITLE  시험용 세션                      │',
 '│  NOW    시험용 NOW 한 줄               › │',
-'│  작업 1 │ 요청 │ 기록                    │',   // (12-02: the work tab's one route)
+'│  작업 1 │ 소통 │ 기록                    │',   // (12-02: the work tab's one route)
 '│ ────────────────━━━━━━                   │',   // (12-02: the tab row's rule, `━` under the records tab)
 '│ ╭─ 1 QUESTIONS ───────────────────── ›─╮ │',
 '│ │ ◑ 답 대기 · 시험용 질문?    ↵ answer │ │',

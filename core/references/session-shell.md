@@ -540,21 +540,36 @@ the repository and the session together (and the two buttons), then GIT, PEERS, 
 
 **Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
 native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; the row under it then parts it from
-QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 요청 N• │ 기록` (the screen language's names; English
-`Work N │ Requests N• │ Records`), the shown tab bright and bold, the others in the same
-color, not dim; `작업`'s `N` is the route box head's count, `요청`'s the received requests still open or partial, in the question's rose and
-bold whichever tab shows (none: no number); a green `•` after `요청` while messages came since the person's last input (`messages_new`; bold
+QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 소통 N ⇄N• │ 기록` (the screen language's names; English
+`Work N │ Talk N ⇄N• │ Records`; 12-16, the person: "요청 탭의 이름도 고치는게 좋겠어", then 「탭 이름 「소통」 (권장)」: `요청`/`Requests`
+before), the shown tab bright and bold, the others in the same
+color, not dim; `작업`'s `N` is the route box head's count, `소통`'s the received requests still open or partial, in the question's rose and
+bold whichever tab shows (none: no number); `⇄N` after it in the request zone's hue, the discussions between sessions still open (12-16; none:
+nothing); a green `•` after `소통` while messages came since the person's last input (`messages_new`; bold
 where no hue shows; the records tab has none). The row under it is the tab row's rule, as long as the tab row: `━` in the shown tab's color
 under its press cells, `─` in the frame's line color under the rest, so the shown tab reads without color too; a press on it is the tab row's.
-Short of cells `작업`'s count goes first (12-02), then the dot; the count to answer stays. (12-02, the person: "작업 요청 기록 탭이 좀 더
+Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; the count to answer stays. (12-02, the person: "작업 요청 기록 탭이 좀 더
 누르고 싶게", the mixed form of five pictures; before it the others were dim, with no dot, and the row under the tab row was empty.)
 - **작업 (work)**, a new window's tab: the routes, each zone in a box of its own (12-02, the person: "그 direct / dispatch / request를 각각의 박스
   혹은 구역으로 나누는것을 이제 고려해도 되지 않나", then "안 1 · 상자 셋" on the pictures): `╭─ 2 DIRECT ── ›─╮` then `╭─ 3 DISPATCH ── ›─╮`, the
   zone's count of routes and its name on the top line where its rule stood (a press on it opens the route popup), a zone with no route no box.
   Two boxes take as many rows as the one box with its two rules, one box a row fewer than with its rule, so no step gives way for them; where
   the rules would go the zones go back into the one `N ROUTE` box. No request stands here (12-02, the person: "그 request가 1개만 보일거면 굳이 여기에 왜 넣지..?", then
-  "작업 탭에서 뺌"): the requests live in the requests tab, and `요청 N` on the tab row tells of the ones to answer.
-- **요청 (requests)**: one box of every request, `17 REQUESTS ›` on its top line (no zone rule), the ones to answer first, each in its
+  "작업 탭에서 뺌"): the requests live in the requests tab, and `소통 N` on the tab row tells of the ones to answer.
+- **소통 (requests; `요청` before 12-16)**: first, one box for each discussion between sessions (12-16, the person: "세션간 토론은 … 패널에서도
+  독립된 형식으로 띄워여할것 같아", "연 / 나 는 좀 이상한데? PEERS 같은 형식을 참고하자(깃발을 쓰라는 소리는 아니고)", then the picked sketch),
+  in the request zone's line, `╭─ 1 DISCUSSION ── 18분 ›─╮` (the count on the first box; the minutes left yellow, `끝` green once it ended):
+  `⇄ <title>`; the number row as PEERS draws it without its flag, `[74]  ─ [c2] [d4]` (the session that opened it, two cells, a dim dash,
+  the sessions in it; each number in its harness's color, this window's own bold; no word says who is who); one row each session in it,
+  `[c2]   일부✓ 확인· 최종·` (its partial answer, the opener's follow-up to it, its final answer: done green, `·` not yet, `✕` refused);
+  `다음: [74] 추가 확인`, whose turn is next and what, in numbers. A three-session discussion's two records are one box (a session in it
+  reads the other record and the root as well). Once it ended (its record closed with two sessions; its synthesis written with three)
+  `✓ <title>`, the number row, `결론:`, `남은 이견:` and `근거:` (dim), from the written summary, else the answers; it stays as a request does
+  (15 minutes, the opener's longer while its last answer is not seen). A press opens MESSAGES, whose top reads each discussion by time (read
+  only). Short of rows, after the requests' two-row form, the evidence rows go, then the turn rows, the number rows and boxes from the last;
+  the boxes go after REQUESTS. A discussion's request rows stand there alone, never in REQUESTS (the bottom layout keeps them as request
+  rows). The rule of turns, the records and the delivery are `peer_request`'s, unchanged. Then one box of every other request,
+  `17 REQUESTS ›` on its top line (no zone rule), the ones to answer first, each in its
   `requestForms` form (two rows or one), scrolling short of rows. MESSAGES under it: five, long ones on two rows as MEM's (12-02; short
   of rows second rows go, oldest first, then to three).
 - **기록 (records)**: STATUS, BACKLOG and MEM under QUESTIONS, one after another, each as a section (the name at the row's start, `›` at its end):
@@ -1442,11 +1457,17 @@ stays). A registered question (`questions ask`) the panel already shows has gone
 from this session's waits only when a complete observation of the waits leaves it
 out (11-22): while that observation is missing, past its display time or incomplete
 (the producer's failure record included) and does not list it at all, the question
-stands as its own request says, an open one with its choices and its answer row, and
-an answer sent before the next observation is refused with one line saying why and
+stands as its own request says, an open one with its choices and its answer row.
+A registered question's answer does not wait for a late producer (12-16): while a
+producer still holds its lock, its last publication up to 600 seconds old finds the
+question, whose own file then says whether it can still be answered, so one Enter
+sends it and a closed or answered one is refused. Otherwise an answer sent before
+the next observation is refused with one line saying why and
 what is left (`not sent · reading the waits · Enter again or answer below`,
 `아직 안 보냄 · 대기 목록 읽는 중 · 다시 Enter 또는 아래 입력창에 답`), the typed
-answer kept. Another kind of wait (a native form, a human gate) leaves the panel
+answer kept. The line under the choices that says why nothing was sent is in the
+warning color, not dim, and reads as words (a waiting action or a changed question
+too, never a reason code). Another kind of wait (a native form, a human gate) leaves the panel
 until the next observation. The head carries the short form under 64 columns and the body row the
 whole words. Every count of answer waits (Fleet's head and session rows, the
 `questions list` head, the status line, the panel's `◑ N` and the folded strip) counts every wait a person must answer, wherever
