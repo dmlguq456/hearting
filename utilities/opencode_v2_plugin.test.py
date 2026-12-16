@@ -3077,6 +3077,12 @@ try {
             self.assertLess(elapsed, 15000)
 
     def test_v2_registers_guards_and_worker_hooks_are_silent(self):
+        korean = [{"type": "text", "text": "요약을 한국어로 써 주세요. 코드와 식별자는 그대로 둡니다."}]
+        for language, main_summary in (("", []), ("ko", korean)):
+            with self.subTest(language=language or "undeclared"):
+                self._v2_guards_and_silent_workers(language, main_summary)
+
+    def _v2_guards_and_silent_workers(self, language, main_summary):
         node = shutil.which("node")
         if not node:
             self.skipTest("node is unavailable for the V2 plugin module contract")
@@ -3173,8 +3179,11 @@ for (const sid of ["ses_child", "ses_titler", "ses_main"]) {
   assert.ok(!unrelated.system.some((part) => part.text?.includes(contract)), "worker contract leaked to " + sid)
   const summary = { sessionID: sid, system: [] }
   await hooks.get("session.compaction")(summary)
-  // Main V2 compaction keeps the native summary template untouched.
-  assert.deepEqual(summary.system, [], "compaction instructions leaked to " + sid)
+  await hooks.get("session.compaction")(summary)
+  // Only the main session's summary is asked for the declared language, exactly once;
+  // without a declared language it keeps the native summary template untouched.
+  const expected = sid === "ses_main" ? JSON.parse(process.env.MAIN_SUMMARY) : []
+  assert.deepEqual(summary.system, expected, "compaction instructions for " + sid)
 }
 await cleanup()
 '''
@@ -3182,7 +3191,9 @@ await cleanup()
                    "TEMP_ROOT": str(project), "HOME": str(home), "AGENT_HOME": str(ROOT),
                    "PYTHONDONTWRITEBYTECODE": "1", "XDG_STATE_HOME": str(home / ".state"),
                    "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".data"),
-                   "XDG_CACHE_HOME": str(home / ".cache")}
+                   "XDG_CACHE_HOME": str(home / ".cache"),
+                   "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+                   "FLEET_NOW_LANG": language, "MAIN_SUMMARY": json.dumps(main_summary)}
             result = subprocess.run([node, "--input-type=module", "-e", script],
                                     cwd=ROOT, env=env, text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

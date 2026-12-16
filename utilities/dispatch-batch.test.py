@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -6830,7 +6831,7 @@ class SlicesOneCommandTest(unittest.TestCase):
         self.assertEqual(receipt["state"], "single-session-required")
         self.assertEqual(receipt["reason"], reason)
         self.assertEqual(receipt["schema_version"], 2)
-        self.assertIn("stage-dispatch-fallback.py", receipt["next_action"])
+        self.assertIn("utilities/stage-dispatch-fallback.py --route ", receipt["next_action"])
         self.assertIn("--node execute --slug pe --parent owner --start", receipt["next_action"])
         self.admit.assert_not_called()
         self.reserve.assert_not_called()
@@ -6899,9 +6900,45 @@ class SlicesOneCommandTest(unittest.TestCase):
         self.assertEqual(manifest["mode"], "parallel")
         self.assertEqual(manifest["worktree"], str(self.primary.resolve()))
         self.assertEqual(self.admit.call_args.kwargs["manifest_path"], manifest_path)
-        self.assertIn("capability-route.py complete --route", receipt["next_command"])
+        self.assertIn("utilities/capability-route.py complete --route", receipt["next_command"])
         self.assertIn(f"--subsession-manifest {manifest_path}", receipt["next_command"])
         self.assertIn("--node execute", receipt["next_command"])
+
+    def test_owner_commands_run_with_agent_home_and_no_launcher_on_path(self):
+        # Only an owner reads these three lines. Its AGENT_HOME is always set (its sealed
+        # release); nothing puts `hearting` on the PATH it inherited from its parent.
+        release = self.base / "release"
+        (release / "utilities").mkdir(parents=True)
+        for name in ("capability-route.py", "stage-dispatch-fallback.py"):
+            (release / "utilities" / name).write_text("print('ran', __file__)\n", encoding="utf-8")
+        shell_bin = self.base / "bin"
+        shell_bin.mkdir()
+        (shell_bin / "python3").symlink_to(sys.executable)
+        env = {"PATH": os.pathsep.join((str(shell_bin), "/usr/bin", "/bin")), "AGENT_HOME": str(release)}
+        self.assertIsNone(shutil.which("hearting", path=env["PATH"]))
+
+        _, out = self.run_slices(
+            self.plan(self.GOOD), action="start", env={"AGENT_HOME": str(release)},
+            admit=lambda **kw: SimpleNamespace(reservation_identity="r" * 8, sessions=[{}, {}]),
+            start=lambda *a, **kw: [{"started": 1, "registered": 1}] * 2)
+        completion = json.loads(out)["next_command"].replace("<stage evidence>", "evidence.md")
+        _, out = self.run_slices(self.plan(name="none.md"), env={"AGENT_HOME": str(release)})
+        single = json.loads(out)["next_action"].split(": ", 1)[1]
+        hook = subprocess.run(
+            ["/bin/sh", str(ROOT / "hooks/stage-dispatch-reminder.sh"), "--skill", "code-plan",
+             "--dispatch-depth", "1", "--intensity", "standard"],
+            cwd=self.base, env=env, capture_output=True, text=True, timeout=60, check=True)
+        message = json.loads(hook.stdout)["hookSpecificOutput"]["additionalContext"]
+        reminder = message.split("route-bound with ", 1)[1].split(" --start", 1)[0] + " --start"
+
+        for command, name in ((completion, "capability-route.py"),
+                              (single, "stage-dispatch-fallback.py"),
+                              (reminder, "stage-dispatch-fallback.py")):
+            with self.subTest(command=command):
+                done = subprocess.run(["/bin/sh", "-c", command], cwd=self.base, env=env,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.split(), ["ran", str(release / "utilities" / name)])
 
     def test_replacement_owner_same_slices_registers_new_attempt(self):
         plan = self.plan(self.GOOD)

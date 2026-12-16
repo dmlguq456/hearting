@@ -2,6 +2,38 @@
  "schema": 1,
  "note": "User-facing text. Korean entries match the pre-catalog strings byte for byte. {name} fields are filled by str.format.",
  "messages": {
+  "backlog.notice.ambiguous": {
+   "en": "this title does not select a single item; close it manually in {path}",
+   "ko": "이 제목으로는 한 항목만 고를 수 없어 {path}에서 직접 닫기"
+  },
+  "backlog.notice.branch_ref": {
+   "en": "branch {branch}",
+   "ko": "{branch} 가지를"
+  },
+  "backlog.notice.close": {
+   "en": "close: {command}",
+   "ko": "닫기: {command}"
+  },
+  "backlog.notice.named": {
+   "en": "backlog: \"{title}\" — last memo mentions {ref} · ",
+   "ko": "backlog: \"{title}\" — 마지막 메모가 {ref} 적음 · "
+  },
+  "backlog.notice.pr_ref": {
+   "en": "PR #{pr}",
+   "ko": "PR #{pr}을"
+  },
+  "backlog.notice.pr_text": {
+   "en": "PR #{pr} merged",
+   "ko": "PR #{pr} 병합"
+  },
+  "backlog.notice.route_ref": {
+   "en": "route {route}",
+   "ko": "{route} route를"
+  },
+  "backlog.notice.route_text": {
+   "en": "{route} completed",
+   "ko": "{route} 완료"
+  },
   "board.run.added": {
    "en": "Added · {part}",
    "ko": "넣음 · {part}"

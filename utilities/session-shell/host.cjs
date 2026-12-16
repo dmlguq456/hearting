@@ -1130,7 +1130,7 @@ function popupNow(){
   let title,body,view;
   if(!table&&settings){
     view=panelView.render({width:cols,height:rows,settings,model:panelModel,
-      configuration:displayConfiguration,cellWidth,background:panelBackground()});
+      configuration:displayConfiguration,cellWidth,background:panelBackground(),ground:panelGroundColor()});
     view.editor=settings;
   }else if(table){
     // The keys, broken between their ` · ` pieces where the popup is narrow (never cut), and where the
@@ -1173,7 +1173,7 @@ function popupNow(){
     table.space=space;
     title=tableTitle(table.kind);
     body=[...note,...all.slice(table.scroll,table.scroll+space),...guide];
-    view=panelView.popup({cols,rows,band,kind,title,body,sections:table.kind==='STEWARD'?[]:names,current,model:panelModel,configuration:displayConfiguration,cellWidth,background:panelBackground(),
+    view=panelView.popup({cols,rows,band,kind,title,body,sections:table.kind==='STEWARD'?[]:names,current,model:panelModel,configuration:displayConfiguration,cellWidth,background:panelBackground(),ground:panelGroundColor(),
       fixedTop:table.kind==='ROUTE'&&table.page});
     // The table's own press targets, moved to where its rows stand on the screen.
     const first=view.frame.top+1+note.length,left=view.frame.left+2;
@@ -1194,7 +1194,7 @@ function popupNow(){
     else if(block.question){const all=block.detail({budget:room+1,columns:inner});title=all[0]||label;body=all.slice(1);}
     else body=block.detail({budget:room,columns:inner});
     view=panelView.popup({cols,rows,band,kind,title,body,sections:names,current,model:panelModel,
-      configuration:displayConfiguration,cellWidth,background:panelBackground()});
+      configuration:displayConfiguration,cellWidth,background:panelBackground(),ground:panelGroundColor()});
   }
   // OpenCode paints its own background: every popup row starts from the terminal's own look. The cell
   // each side of the frame on its own ground (`margin`) is first written plain and then painted: a wide
@@ -1823,8 +1823,8 @@ function panelBackground(){
   return succession.bgFace(`48;2;${r};${g};${b}`)||terminalBackground;
 }
 // The sampled color itself, for the places that stood on the terminal's own
-// background (the panel, the folded strip, shade and veil steps). Popup
-// earth tones never take it.
+// background (the panel, the folded strip, shade and veil steps) and for the
+// popup's ground, taken from it.
 function panelGroundColor(){return sampleGroundColor();}
 // #1586 review follow-up 5: the press targets carry the placement they were drawn for; a press
 // while the panel is being drawn for another placement (folding or opening) is dropped.
