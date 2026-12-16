@@ -109,8 +109,8 @@ record pointer; keep requested output.
 
 A main prompt may carry memory candidates (headline and ID): ignore unrelated
 ones; read a relevant record or pending obligation in full first.
-Run the `session-tidy` Skill when context is filling, before compact or a handoff to
-another session, and when a large task ends. Context pressure never lowers intensity,
+Run the `session-tidy` Skill when context is filling, before compact or handoff to
+another session, and after a large task. Context pressure never lowers intensity,
 dispatch depth, model role, tests, safety, or validation.
 
 ## Where to look
@@ -122,13 +122,13 @@ dispatch depth, model role, tests, safety, or validation.
 - Memory: `core/MEMORY.md`
 - Capabilities, roles, modes: `capabilities/README.md`, `roles/README.md`, `roles/MODES.md`
 - Route health: `hearting run workflow-supervisor status --route <id> --json`
-- Asked to backlog: `hearting run backlog add` (only `<artifact root>/backlog.md`, no dated or campaign copy); rule: `core/ARTIFACT_META.md` `backlog.md`; fix merged/installed or job folded: `hearting run backlog close`
+- Asked to backlog: `hearting run backlog add` (only `<artifact root>/backlog.md`, no dated or campaign copy); rule: `core/ARTIFACT_META.md` `backlog.md`; done: `hearting run backlog close`
 - Compute hosts: `compute-hosts`, `~/.config/hearting/compute-hosts.yaml`; receipts show GPU headroom
-- This runtime's commands and edge cases: the adapter `README.md` and `ADAPTATION.md`
+- Runtime commands, edge cases: adapter `README.md`, `ADAPTATION.md`
 
-Linked worktrees use the primary checkout's canonical artifact root.
+Linked worktrees use the primary checkout's artifact root.
 For runtime-surface or parity changes, check current
-official documentation, then the local realization and its fallback; never
+official documentation, then local realization and its fallback; never
 infer support from another adapter.
 
 ## Response Policy
