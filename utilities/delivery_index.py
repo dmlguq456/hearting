@@ -41,15 +41,18 @@ GENERIC = frozenset({'show', 'show2', 'page', 'page-impl', 'pages', 'preview', '
                      'designs', 'plans', 'draft', 'evidence', 'html', 'out', 'output'})
 
 # Shell text run on the laptop with `$base` set. First the names: one `@@ent`
-# row per visible folder (mtime, marker id or `-`, name), then `@@end`. Then
-# the counts, which may be cut short: one `@@size` row (file count, KB, name)
-# per folder without a hand-over marker, then `@@sized`. A marked folder is
-# never walked; its size is in the record.
+# row per visible folder (mtime, marker id or `-`, name), then `@@end`; a
+# hand-over's link to its checked version (`.hearting-delivery/...`) counts as
+# its folder, any other link is skipped. Then the counts, which may be cut
+# short: one `@@size` row (file count, KB, name) per folder without a
+# hand-over marker, then `@@sized`. A marked folder is never walked; its size
+# is in the record.
 LISTING = r'''
 ( set +e
   case $(uname -s 2>/dev/null) in Darwin|*BSD) mt='stat -f %m';; *) mt='stat -c %Y';; esac
   for d in "$base"/*; do
-    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    [ -d "$d" ] || continue
+    if [ -L "$d" ]; then case $(readlink "$d") in .hearting-delivery/*) ;; *) continue;; esac; fi
     n=${d##*/}
     case $n in *'
 '*) continue;; esac
@@ -384,6 +387,8 @@ def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATC
                      'files': int(_number(record.get('files'))), 'bytes': _number(record.get('bytes')),
                      'laptop_dir': folder['dir'] if folder else None,
                      'laptop_state': laptop.get('state'),
+                     # a checked earlier copy opens there while this hand-over's copy has not passed
+                     'laptop_kept': bool(_obj(record.get('laptop_current'))) and laptop.get('state') != 'arrived',
                      'laptop_reason': laptop.get('reason') if isinstance(laptop.get('reason'), str) else None,
                      'scratch': is_scratch(record['source'], scratch),
                      'gone': not os.path.isdir(record['source'])})
@@ -429,7 +434,9 @@ def _row(row: dict, t, now: float, days: list[str]) -> str:
     title = row.get('title') or row['name']
     project = row.get('project') or ''
     folder = row['laptop_dir']
-    if folder and row.get('laptop_state') == 'mismatch':
+    if folder and row.get('laptop_kept'):
+        badge = '<span class="badge warn">' + _esc(t('show.index.kept')) + '</span>'
+    elif folder and row.get('laptop_state') == 'mismatch':
         badge = '<span class="badge warn">' + _esc(t('show.index.incomplete')) + '</span>'
     elif folder:
         badge = '<span class="badge ok">' + _esc(t('show.index.on_laptop')) + '</span>'

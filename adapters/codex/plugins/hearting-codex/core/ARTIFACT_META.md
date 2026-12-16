@@ -665,18 +665,39 @@ Files are served in place, so an edit shows on reload; handing the same folder
 or page again keeps its address.
 
 **Laptop copy.** With `"laptop": {"ssh_host": ..., "ssh_port": ..., "ssh_user":
-..., "dir": "~/<folder>"}` in the same file, the folder is copied to
-`<dir>/<name>/` over ssh and its file count and sizes are compared there. Files
-only: nothing is opened on the laptop. A folder of that name that the command
-did not create is left alone and `<name>-<id>` is used; `"dir": "~"` is the
+..., "dir": "~/<folder>"}` in the same file, the folder is delivered over ssh
+as a **version**: the first 16 hex digits of the sha256 over one
+`<sha256>\t<bytes>\t<path>` line per file, so the same files are the same
+version on every device. The files arrive in the hidden
+`<dir>/.hearting-delivery/<id>/incoming/<version>/`; only when every file's
+sha256 matches and nothing extra is there does the folder become
+`v/<version>/` and `<dir>/<name>` switch, in one rename, to a link to it.
+Otherwise the link, the copy that opened before and the list stay as they
+were. A copy cut off continues next time with only the files whose sha256 does
+not match yet; a version the laptop already holds is checked again and not
+sent. The version that opens and the one it replaced are kept; older ones are
+removed. A folder of the earlier format (a plain `<dir>/<name>/` with this
+hand-over's mark) still opens until a checked version replaces it, and is then
+kept as the previous copy. `delivery.json` beside the versions records, for
+other tools on the laptop, a device-independent artifact ID (the sealed cycle
+manifest's `artifact_id` when it lists the page, otherwise one derived from
+the artifact-root or source path), the open, previous and latest version,
+each version's state (receiving, arrived, failed), files received, extra
+files and the last successful sync; `manifests/<version>.json` lists each
+file's path, size and sha256. Files
+only: nothing is opened on the laptop. A name that the command did not create
+is left alone and `<name>-<id>` is used; `"dir": "~"` is the
 laptop's home folder. When the laptop cannot be reached the output says the
 page has not arrived; folders over 1 GB are not copied. Handing a page over
-again clears the earlier arrival: until this hand-over's copy is compared,
-`--status` says it has not arrived, also when that copy was cut off. Within the
+again clears the earlier arrival: until this hand-over's copy is checked,
+`--status` says it has not arrived, also when that copy was cut off, and names
+the last checked copy that still opens. Within the
 same ssh calls each copy reads the laptop folder (names, times, file counts,
-sizes, hand-over marks) and rewrites `<dir>/index.html` by rename: hand-overs by
+sizes, hand-over marks) and rewrites `<dir>/index.html` by rename once the
+check has decided: hand-overs by
 project, newest first, with the page title, the work (campaign and item from
-the source path and `meta.json`), arrival and a link to the copy; older than
+the source path and `meta.json`), arrival and a link only to a checked copy;
+older than
 seven days folded, `/tmp` tests hidden, folders from outside Hearting listed
 only, and no auto-reload. An `index.html` it did not write is left alone, and a
 list that cannot be written is one output line, never a failed hand-over.

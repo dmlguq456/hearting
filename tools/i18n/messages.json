@@ -4466,6 +4466,10 @@
    "en": "Copy incomplete",
    "ko": "복사 불완전"
   },
+  "show.index.kept": {
+   "en": "Last verified copy",
+   "ko": "마지막 확인본"
+  },
   "show.index.no_project": {
    "en": "No project",
    "ko": "프로젝트 모름"
@@ -4570,6 +4574,14 @@
    "en": "Laptop: arrival confirmed ({files} files, {size} match)",
    "ko": "노트북: 도착 확인됨 (파일 {files}개, {size} 일치)"
   },
+  "show.laptop.extra": {
+   "en": "Laptop: {count} files that were not sent are in the new copy; it was not used",
+   "ko": "노트북: 보내지 않은 파일 {count}개가 새 판에 있어 쓰지 않음"
+  },
+  "show.laptop.kept": {
+   "en": "Laptop: the last verified copy still opens: {url}",
+   "ko": "노트북: 마지막 확인본은 그대로 열립니다: {url}"
+  },
   "show.laptop.mismatch": {
    "en": "Laptop: copy incomplete ({matched}/{total} files match); run the same command again",
    "ko": "노트북: 복사 불완전 (파일 {matched}/{total}개 일치) — 같은 명령을 다시 실행하세요"
@@ -4577,6 +4589,10 @@
   "show.laptop.missing": {
    "en": "Laptop: not delivered ({reason})",
    "ko": "노트북: 미도착 ({reason})"
+  },
+  "show.laptop.resumed": {
+   "en": "Laptop: {sent} of {total} files sent; the rest were already there and verified",
+   "ko": "노트북: 파일 {total}개 중 {sent}개만 보냄 — 나머지는 이미 있어 확인함"
   },
   "show.link.index": {
    "en": "List (laptop): {url}",

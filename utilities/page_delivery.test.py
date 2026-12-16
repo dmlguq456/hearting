@@ -5,9 +5,11 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import http.client
 import json
 import re
+import shutil
 import signal
 import socket
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -26,11 +28,14 @@ CHROME_WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36'
 # Runs the remote command locally with the laptop's HOME. FAKE_SSH_MODE: down (no
 # tunnel), hang (the copy never finishes), partial (one file lost on the way),
-# index-fail (the list cannot be renamed into place), listing-cut (the laptop
-# folder listing never reaches its end), slow-walk (counting a folder from
-# outside Hearting takes 25 seconds).
+# flip (one byte of style.css changed on the way, same size), extra (a file that
+# was not sent appears beside the received ones), cut (the connection drops in
+# the middle of the file FAKE_SSH_CUT_AT), index-fail (the list cannot be renamed
+# into place), listing-cut (the laptop folder listing never reaches its end),
+# slow-walk (counting a folder from outside Hearting takes 25 seconds).
+# FAKE_SSH_TAR_LOG: a folder that keeps every tar stream sent, before any cut.
 FAKE_SSH = r'''#!/usr/bin/env python3
-import os, sys, time
+import io, os, subprocess, sys, tarfile, time
 mode = os.environ.get('FAKE_SSH_MODE')
 if mode == 'down':
     sys.stderr.write('ssh: connect to host localhost port 2222: Connection refused\n')
@@ -44,6 +49,10 @@ if 'tar -xf' in command and mode == 'hang':
     sys.exit(255)
 if mode == 'partial':
     command = command.replace('tar -xf -;', 'tar -xf -; rm -f style.css;')
+if mode == 'flip':
+    command = command.replace('tar -xf -;', 'tar -xf -; printf X | dd of=style.css bs=1 count=1 conv=notrunc 2>/dev/null;')
+if mode == 'extra':
+    command = command.replace('tar -xf -;', 'tar -xf -; printf x > extra.bin;')
 if mode == 'index-fail':
     command = command.replace('elif mv -f', 'elif false')
 if mode == 'listing-cut':
@@ -51,6 +60,18 @@ if mode == 'listing-cut':
 if mode == 'slow-walk':
     command = command.replace('du -sk', 'sleep 25; du -sk')
 os.environ['HOME'] = os.environ['FAKE_LAPTOP_HOME']
+log = os.environ.get('FAKE_SSH_TAR_LOG')
+if 'tar -xf' in command and (log or mode == 'cut'):
+    data = sys.stdin.buffer.read()
+    if log:
+        with open(os.path.join(log, '%03d.tar' % len(os.listdir(log))), 'wb') as handle:
+            handle.write(data)
+    if mode == 'cut':
+        with tarfile.open(fileobj=io.BytesIO(data)) as stream:
+            member = next(m for m in stream if m.name == os.environ['FAKE_SSH_CUT_AT'])
+        data = data[:member.offset_data + member.size // 2]
+    done = subprocess.run(['sh', '-c', command], input=data)
+    sys.exit(255 if mode == 'cut' else done.returncode)
 os.execvp('sh', ['sh', '-c', command])
 '''
 
@@ -562,9 +583,231 @@ class ShowTests(unittest.TestCase):
             self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': folder})
             report = self.show_json(str(self.page), '--name', name)
             self.assertEqual(report['bundle']['laptop']['state'], 'arrived', folder)
-            self.assertEqual(Path(report['bundle']['laptop']['dir']), (self.laptop_home / name).resolve())
+            self.assertEqual(Path(report['bundle']['laptop']['dir']), self.laptop_home.resolve() / name)
+            self.assertTrue(os.readlink(self.laptop_home / name).startswith('.hearting-delivery/'), folder)
             self.kill_server()
         self.assertFalse((self.laptop_home / '~').exists())
+
+    # -- checked versions on the laptop --------------------------------------
+    def laptop_config(self):
+        self.set_config(port=free_port(), laptop={'ssh_host': 'localhost', 'dir': '~/agent_delivery'})
+
+    def store(self, rid):
+        return self.laptop_home / 'agent_delivery' / D.STORE / rid
+
+    def delivery(self, rid):
+        return json.loads((self.store(rid) / 'delivery.json').read_text(encoding='utf-8'))
+
+    def tar_log(self):
+        log = self.base / 'tars'
+        log.mkdir(exist_ok=True)
+        return log
+
+    @staticmethod
+    def payloads(log):
+        """The files each logged tar stream carried, control members left out."""
+        sent = []
+        for path in sorted(log.iterdir()):
+            with tarfile.open(path) as stream:
+                sent.append(sorted(m.name for m in stream if not m.name.startswith('.hearting-ctl-')))
+        return sent
+
+    def test_the_laptop_opens_a_version_checked_file_by_file(self):
+        self.laptop_config()
+        bundle = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        laptop = bundle['laptop']
+        self.assertEqual((laptop['state'], laptop['matched'], laptop['sent'], laptop['reused']), ('arrived', 6, 6, False))
+        _, _, files = D.check_bundle(self.page, '분석 결과.html')
+        content = D.content_manifest(self.page, files)
+        version = content['version']
+        self.assertEqual((laptop['version'], laptop['content_digest']), (version, content['content_digest']))
+        copy = self.base / 'elsewhere' / 'page'
+        shutil.copytree(self.page, copy)
+        self.assertEqual(D.content_manifest(copy, files)['version'], version)       # same content, same version
+        link = self.laptop_home / 'agent_delivery' / 'analysis'
+        self.assertEqual(os.readlink(link), f'{D.STORE}/{bundle["id"]}/v/{version}')
+        self.assertEqual((link / '영상' / 'clip.mp4').read_bytes(), self.video)
+        state = self.delivery(bundle['id'])
+        self.assertEqual((state['schema'], state['delivery_id'], state['current'], state['latest'], state['previous']),
+                         ('hearting-delivery/v1', bundle['id'], version, version, None))
+        self.assertEqual(state['open'], 'analysis/분석 결과.html')
+        self.assertIsNotNone(state['last_sync_at'])
+        row = state['versions'][version]
+        self.assertEqual((row['state'], row['files'], row['received'], row['extra'], row['path']),
+                         ('arrived', 6, 6, 0, f'v/{version}'))
+        manifest = json.loads((self.store(bundle['id']) / row['manifest']).read_text(encoding='utf-8'))
+        self.assertEqual((manifest['schema'], manifest['version'], manifest['files']),
+                         ('hearting-delivery-manifest/v1', version, content['files']))
+        self.assertEqual(state['artifact'], laptop['artifact'])
+        self.assertEqual(state['artifact']['kind'], 'host-path')                    # the fixture is outside an artifact root
+        self.assertTrue(state['artifact']['artifact_id'].startswith('show_'))
+        self.assertNotIn(str(self.laptop_home), json.dumps(state['artifact'], ensure_ascii=False))
+        self.assertEqual(bundle['laptop_current'], {'version': version, 'url': laptop['url'], 't': laptop['t']})
+
+    def test_same_size_other_bytes_fail_the_check_and_the_checked_copy_stays(self):
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        old, link = first['laptop']['version'], self.laptop_home / 'agent_delivery' / 'analysis'
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'flip'})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('Laptop: copy incomplete (5/6 files match)', done.stdout)
+        self.assertIn('Laptop: the last verified copy still opens: ' + first['laptop']['url'], done.stdout)
+        self.assertNotIn('Link (laptop file)', done.stdout)                     # the new copy is not offered
+        self.assertIn('State: handed over, not yet confirmed', done.stdout)
+        self.assertEqual(os.readlink(link), f'{D.STORE}/{first["id"]}/v/{old}')
+        self.assertEqual((link / 'notes.txt').read_text(), 'unrelated work beside the page')
+        self.assertEqual((link / 'style.css').read_bytes(), (self.page / 'style.css').read_bytes())
+        state = self.delivery(first['id'])
+        new = state['latest']
+        self.assertNotEqual(new, old)
+        self.assertEqual((state['current'], state['versions'][old]['state']), (old, 'arrived'))
+        self.assertEqual((state['versions'][new]['state'], state['versions'][new]['received']), ('failed', 5))
+        status = self.show_json('--status', first['id'])['bundles'][0]
+        self.assertEqual((status['states'], status['laptop']['state'], status['laptop']['bad']),
+                         (['pending'], 'mismatch', ['style.css']))
+        self.assertEqual(status['laptop_current']['version'], old)
+        # The next hand-over sends only the damaged file; the copy it replaces stays as the previous one.
+        log = self.tar_log()
+        again = self.show_json(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']['laptop']
+        self.assertEqual((again['state'], again['sent'], again['version']), ('arrived', 1, new))
+        self.assertEqual(self.payloads(log), [['style.css']])
+        self.assertEqual(os.readlink(link), f'{D.STORE}/{first["id"]}/v/{new}')
+        self.assertEqual((link / 'notes.txt').read_text(), 'changed')
+        state = self.delivery(first['id'])
+        self.assertEqual((state['current'], state['previous']), (new, old))
+        self.assertEqual(sorted(p.name for p in (self.store(first['id']) / 'v').iterdir()), sorted([old, new]))
+
+    def test_an_extra_file_fails_the_check_and_nothing_unchecked_opens(self):
+        self.laptop_config()
+        done = self.run_show(str(self.page), '--name', 'analysis', extra={'FAKE_SSH_MODE': 'extra'})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('Laptop: copy incomplete (6/6 files match)', done.stdout)
+        self.assertIn('Laptop: 1 files that were not sent are in the new copy; it was not used', done.stdout)
+        for line in ('Link (laptop file)', 'last verified copy', 'Laptop: arrival confirmed'):
+            self.assertNotIn(line, done.stdout)
+        link = self.laptop_home / 'agent_delivery' / 'analysis'
+        self.assertFalse(os.path.lexists(link))
+        report = self.show_json('--status')['bundles'][0]
+        self.assertEqual((report['states'], report['laptop']['extra'], report['laptop_current']), (['pending'], 1, None))
+        state = self.delivery(report['id'])
+        self.assertIsNone(state['current'])
+        self.assertEqual((state['versions'][state['latest']]['state'], state['versions'][state['latest']]['extra']),
+                         ('failed', 1))
+        # Next time the stray file is removed and every file already there is kept: nothing is sent.
+        log = self.tar_log()
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})
+        self.assertIn('Laptop: arrival confirmed (6 files', done.stdout)
+        self.assertIn('Laptop: 0 of 6 files sent; the rest were already there and verified', done.stdout)
+        self.assertEqual(self.payloads(log), [[]])
+        self.assertFalse((link / 'extra.bin').exists())
+
+    def test_a_copy_cut_off_continues_with_only_the_files_that_did_not_arrive(self):
+        self.laptop_config()
+        log = self.tar_log()
+        done = self.run_show(str(self.page), '--name', 'analysis',
+                             extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': '영상/clip.mp4', 'FAKE_SSH_TAR_LOG': str(log)})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
+        link = self.laptop_home / 'agent_delivery' / 'analysis'
+        self.assertFalse(os.path.lexists(link))
+        rid = self.show_json('--status')['bundles'][0]['id']
+        state = self.delivery(rid)
+        self.assertEqual((state['current'], state['versions'][state['latest']]['state']), (None, 'receiving'))
+        incoming = self.store(rid) / 'incoming' / state['latest']
+        self.assertEqual((incoming / 'notes.txt').read_text(), 'unrelated work beside the page')
+        self.assertLess((incoming / '영상' / 'clip.mp4').stat().st_size, len(self.video))
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})
+        self.assertIn('Laptop: arrival confirmed (6 files', done.stdout)
+        self.assertIn('Laptop: 1 of 6 files sent; the rest were already there and verified', done.stdout)
+        self.assertEqual([len(sent) for sent in self.payloads(log)], [6, 1])
+        self.assertEqual(self.payloads(log)[1], ['영상/clip.mp4'])
+        self.assertEqual((link / '영상' / 'clip.mp4').read_bytes(), self.video)
+        self.assertFalse((self.store(rid) / 'incoming').exists())
+
+    def test_the_same_version_again_sends_nothing_and_makes_nothing_new(self):
+        self.laptop_config()
+        log = self.tar_log()
+        first = self.show_json(str(self.page), '--name', 'analysis', extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']
+        version, before = first['laptop']['version'], self.delivery(first['id'])
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})
+        self.assertIn('Laptop: arrival confirmed (6 files', done.stdout)
+        self.assertIn('Laptop: 0 of 6 files sent', done.stdout)
+        self.assertEqual([len(sent) for sent in self.payloads(log)], [6, 0])
+        store = self.store(first['id'])
+        self.assertEqual(sorted(p.name for p in (store / 'v').iterdir()), [version])
+        self.assertEqual(sorted(p.name for p in (store / 'manifests').iterdir()), [version + '.json'])
+        self.assertFalse((store / 'incoming').exists())
+        self.assertEqual(sorted(p.name for p in (self.laptop_home / 'agent_delivery').iterdir()),
+                         ['.hearting-delivery', 'analysis', 'index.html'])
+        after = self.delivery(first['id'])
+        self.assertEqual((after['current'], after['previous']), (version, None))
+        self.assertEqual(after['versions'][version]['created_at'], before['versions'][version]['created_at'])
+
+    def test_an_earlier_format_folder_still_opens_until_a_checked_version_replaces_it(self):
+        self.laptop_config()
+        rid = self.show_json(str(self.page), '--name', 'analysis', extra={'FAKE_SSH_MODE': 'down'})['bundle']['id']
+        base = self.laptop_home / 'agent_delivery'
+        old = base / 'analysis'
+        old.mkdir(parents=True)
+        (old / '.hearting-show').write_text(rid + '\n')
+        (old / '분석 결과.html').write_text('earlier copy', encoding='utf-8')
+        theirs = base / 'someone'
+        theirs.mkdir()
+        (theirs / '.hearting-show').write_text('0badc0de\n')
+        (theirs / 'index.html').write_text('another hand-over')
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'flip'})
+        self.assertIn('Laptop: copy incomplete (5/6 files match)', done.stdout)
+        self.assertIn('Laptop: the last verified copy still opens: file://' + str(base.resolve() / 'analysis'), done.stdout)
+        self.assertFalse(old.is_symlink())
+        self.assertEqual((old / '분석 결과.html').read_text(encoding='utf-8'), 'earlier copy')
+        done = self.run_show(str(self.page))
+        self.assertIn('Laptop: arrival confirmed', done.stdout)
+        self.assertTrue(old.is_symlink())
+        self.assertEqual((old / '분석 결과.html').read_text(encoding='utf-8'), self.entry_text)
+        state = self.delivery(rid)
+        self.assertRegex(state['previous'], r'^legacy-[0-9a-f]{8}$')
+        kept = self.store(rid) / 'v' / state['previous']
+        self.assertEqual((kept / '분석 결과.html').read_text(encoding='utf-8'), 'earlier copy')
+        self.assertFalse(theirs.is_symlink())
+        self.assertEqual(sorted(p.name for p in theirs.iterdir()), ['.hearting-show', 'index.html'])
+
+    def test_the_list_links_only_a_checked_copy(self):
+        laptop = {'ssh_host': 'localhost', 'dir': '~/agent_delivery'}
+        bundle = {'id': 'abcdef12', 'name': 'analysis', 'source': str(self.page), 'entry': '분석 결과.html', 'page': None,
+                  'updated': time.time(), 'files': 6, 'bytes': 4436}
+        _, _, files = D.check_bundle(self.page, bundle['entry'])
+        listed = self.laptop_home / 'agent_delivery' / 'index.html'
+
+        def deliver(mode=None):
+            with mock.patch.dict(os.environ, {**self.env, **({'FAKE_SSH_MODE': mode} if mode else {})}):
+                t = D._translator()
+
+                def index(folders, base, outcome):      # scratch=(): this /tmp fixture is listed like real work
+                    return D.index_page.build({'tok': {**bundle, **outcome}}, folders, base=base, now=time.time(),
+                                              t=t, scratch=())
+                result = D.copy_to_laptop(laptop, bundle, self.page, files, index=index)
+            self.assertEqual(result.get('index', {}).get('state'), 'written', result)
+            page = listed.read_text(encoding='utf-8')
+            start = page.index('data-id="abcdef12"')
+            ends = [i for i in (page.find('<div class="row', start), page.find('</section>', start)) if i > 0]
+            return result, page[start:min(ends)]
+
+        result, row = deliver('flip')                       # nothing checked yet: nothing to open
+        self.assertEqual((result['state'], result['current']), ('mismatch', None))
+        self.assertIn('Not on laptop', row)
+        self.assertNotIn('href=', row)
+        result, row = deliver()
+        self.assertEqual(result['state'], 'arrived')
+        self.assertIn('On laptop ✓', row)
+        self.assertIn('href="analysis/', row)
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        result, row = deliver('flip')                       # a newer copy failed: the checked one still opens
+        self.assertEqual((result['state'], result['current']['version']), ('mismatch', result['current']['version']))
+        self.assertNotEqual(result['current']['version'], result['version'])
+        self.assertIn('Last verified copy', row)
+        self.assertNotIn('On laptop ✓', row)
+        self.assertIn('href="analysis/', row)
 
     def test_user_config_is_validated_and_reported(self):
         with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}):

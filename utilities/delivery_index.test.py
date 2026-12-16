@@ -244,6 +244,34 @@ class DeliveryIndexTests(unittest.TestCase):
         self.assertNotIn('0 파일 · 0 B', orphan)                           # not counted, so not shown as empty
         self.assertIn('<span class="c">2</span>', page[:page.index('<section')])  # both counted as other folders
 
+    def test_a_hand_over_link_to_its_checked_version_is_its_folder(self):
+        base = self.base / 'laptop'
+        version = base / '.hearting-delivery' / 'aaaaaaa1' / 'v' / '0123456789abcdef'
+        version.mkdir(parents=True)
+        (version / '.hearting-show').write_text('aaaaaaa1\n')
+        (version / 'index.html').write_text('<!doctype html>')
+        (base / 'clearnote-research-r12-35').symlink_to('.hearting-delivery/aaaaaaa1/v/0123456789abcdef')
+        (base / 'dangling').symlink_to('.hearting-delivery/aaaaaaa1/v/ffffffffffffffff')    # nothing checked to open
+        (base / 'elsewhere').mkdir()
+        (base / 'outside-link').symlink_to(base / 'elsewhere')
+        done = subprocess.run(['sh', '-c', f'base={base}' + X.LISTING], capture_output=True, text=True, timeout=30)
+        folders, complete = X.parse_listing(done.stdout)
+        self.assertTrue(complete)
+        by_name = {f['dir']: f for f in folders}
+        self.assertEqual(sorted(by_name), ['clearnote-research-r12-35', 'elsewhere'])
+        self.assertEqual(by_name['clearnote-research-r12-35']['marker'], 'aaaaaaa1')
+
+    def test_a_newer_copy_not_yet_checked_shows_the_last_verified_one(self):
+        bundles = self.registry()
+        bundles['t1'] = {**bundles['t1'], 'laptop': {'state': 'mismatch'}, 'laptop_current': {'version': '0123456789abcdef'}}
+        bundles['t2'] = {**bundles['t2'], 'laptop_current': {'version': 'fedcba9876543210'}}       # arrived: ✓ as before
+        page = self.build(bundles)
+        kept = self.row(page, 'aaaaaaa1')
+        self.assertIn('마지막 확인본', kept)
+        self.assertNotIn('노트북 ✓', kept)
+        self.assertIn('href="clearnote-research-r12-35/index.html"', kept)                 # the checked copy opens
+        self.assertIn('노트북 ✓', self.row(page, 'aaaaaaa2'))
+
     def test_english_page_and_empty_laptop(self):
         page = X.build({}, [], base='/home/me/', now=self.now, t=ui_text.translator('en'), lang='en')
         self.assertIn('<title>me — handed pages</title>', page)
