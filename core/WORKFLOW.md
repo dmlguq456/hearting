@@ -533,15 +533,15 @@ the interview is submitted the runtime builds `route_proposals`
 `{question, by_option}` from the marks and the validated proposals and records
 it with the question. An interview that writes `route_proposals` itself is read
 as written and offers only routes a brief proposed, started as the brief wrote them;
-the selected option's frame mark identifies that brief throughout start and replay.
+the one exception is a `solo` leg of a kind that declares one review, whose card says
+`standard` where the brief reads `strong`, `thorough` or `adversarial` (a card an
+earlier version drew), which starts at `standard`.
+The selected option's frame mark identifies that brief throughout start and replay.
 Graph compatibility alone does not establish identity: automatic agreement and
 single-option presentation also require the same completion, verification,
 handover, parallel, extra-stage, execution-scope and preparation boundaries.
 An unmarked legacy choice with ambiguous different boundaries is not verified.
-the one exception is a `solo` leg of a kind that declares one review, whose card says
-`standard` where the brief reads `strong`, `thorough` or `adversarial` (a card an
-earlier version drew), which starts at `standard`. After the answers, the
-same `start` records the decision, compiles and starts the first leg only
+After the answers, the same `start` records the decision, compiles and starts the first leg only
 (`--route-plan <record>#0`, `--parent-cycle <frame cycle>`), and closes the frame
 route once that start receipt exists; its receipt is the first leg's own.
 With no valid, chosen and approved proposal it records `selected: none` and

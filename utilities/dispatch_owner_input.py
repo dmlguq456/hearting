@@ -704,7 +704,7 @@ def correction_receipt(path, unreadable=None):
         return value
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, AttributeError, UnicodeError):
+    except (OSError, ValueError, AttributeError):
         if unreadable is not None:
             unreadable.add(str(path))
         return {}

@@ -1321,26 +1321,27 @@ def delivered_correction_refs(jobs, attempt, meta):
 
     Its sealed launch refs, plus the answers its claim pinned from the replaced owner (their receipt
     keeps them `retained`, so the state alone does not say they reached anyone). Missing or unproven
-    evidence adds nothing."""
+    evidence, in whatever shape it is damaged, adds nothing."""
     if meta.get('launch_started') != '1':
         return []
     refs = []
     if meta.get('replacement_input_digest'):
         try:
             refs.extend(launch_input(jobs, attempt, meta).get('correction_refs') or [])
-        except (OSError, ValueError, DC.DispatchContractError):
+        except Exception:  # noqa: BLE001
             pass
     family, prior = meta.get('replacement_family_id', ''), meta.get('replacement_original_attempt_id')
     if prior and re.fullmatch(r'[0-9a-f]{64}', family):
         try:
             from dispatch_owner_input import _path
-            claim = _check_record(_read(_record_path(jobs, family)), family)
-            if claim['replacement_attempt_id'] == attempt:
-                refs.extend([str(_path(jobs, prior)), item['id'], item['digest']]
-                            for item in (claim.get('proof') or {}).get('corrections') or [])
-        except (OSError, ValueError, KeyError, TypeError, DC.DispatchContractError):
+            claim = _check_record(_read(_record_path(jobs, family)), family, meta)
+            if (claim['replacement_attempt_id'], claim.get('original_attempt_id')) == (attempt, prior):
+                refs.extend([[str(_path(jobs, prior)), item['id'], item['digest']]
+                             for item in claim['proof'].get('corrections') or []])
+        except Exception:  # noqa: BLE001
             pass
-    return refs
+    return [ref for ref in refs if isinstance(ref, list) and len(ref) == 3
+            and all(isinstance(value, str) for value in ref)]
 
 
 def pending_unit_correction(jobs, source, *, lines=None):

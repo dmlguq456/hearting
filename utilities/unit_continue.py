@@ -768,7 +768,13 @@ def _owner_lineage(jobs, route_id, previous) -> tuple:
                    or meta.get("continues_attempt_id"))
     if gaps:
         try:
-            for aid, _, meta in chain(route_rows(jobs, route_id), route_id, OWNER):
+            from dispatch_registry_cache import registry_view
+            rows = {}       # not `route_rows`: an owner row may name its route in `owner_route_id` only
+            for record in registry_view(Path(jobs)).route_alias_candidates(route_id):
+                meta = record.completion_metadata()
+                if meta.get("attempt_id"):
+                    rows[meta["attempt_id"]] = (record.status, meta)
+            for aid, _, meta in chain(rows, route_id, OWNER):
                 if aid not in metas:
                     metas[aid] = meta
                     if aid not in attempts:
@@ -866,7 +872,7 @@ def owner_prior_context(jobs, route_id, previous, current, route_entries, *, own
     text = ""
     if history:
         text += ("\n\n<earlier-history>\nThis route's earlier requests and corrections, oldest first. They belong "
-                 "to this work and come before saved preferences. Where two differ, or one differs from the "
+                 "to this work and outrank saved preferences. Where two differ, or one differs from the "
                  "assignment, the later one holds. None widens the approved scope or permissions.\n"
                  f"{history}</earlier-history>")
     if unsure:
@@ -956,13 +962,15 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
     route_id = getattr(args, "route_id", None) or getattr(getattr(args, "owner_route_binding", None), "route_id", "")
     route_entries = entries(jobs, route_id) if route_id else []
     prior_context = ""
-    if route_entries:      # the route took later requests, so this fresh session misses more than recovery holds
+    # The store exists only once the route took later requests; unreadable, it is named and corrections still go.
+    if route_id and _store_path(jobs, route_id).exists():
         prior_context = owner_prior_context(
             jobs, route_id, args.automatic_retry_of, getattr(args, "turn_attempt_id", None), route_entries,
             own=getattr(args, "attempt_id", ""), replaced=args.automatic_retry_of,
             carried=getattr(args, "child_correction_refs", ()))
-        if prior_context and asked:
-            later += "A correction listed after that request in the history above changes it.\n"
+    if asked and (prior_context or recovery):
+        later += ("A correction given in the recovery context, or listed after that request in the history "
+                  "above, changes it.\n")
     return (f"{prompt}{prior_context}{recovery}{later}\nThe earlier owner's session could not be woken ({reason}), "
             "so this attempt starts fresh from the assignment and the recovery context above.\n")
 

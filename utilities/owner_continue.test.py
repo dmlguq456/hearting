@@ -278,6 +278,81 @@ class OwnerHistoryTest(unittest.TestCase):
         self.assertEqual(self.block(text, "earlier-history"), [])
         self.assertIn("Not in this history: 1 correction(s)", text)
 
+    def test_a_gap_is_recovered_from_owner_rows_bound_by_owner_route_id_alone(self):
+        second, third, current = self.three_turns()
+        first = registry_row(self.root, owner(FIRST))
+        self.jobs.write_text(first.replace(f"attempt_id={FIRST},route_id={ROUTE_ID},", f"attempt_id={FIRST},"))
+        self.assertNotIn(f",route_id={ROUTE_ID}", self.jobs.read_text())
+        self.row(third, continues_attempt_id=second)
+        self.correction(FIRST, "never publish")
+        self.assertIn("never publish",
+                      [item["text"] for item in self.block(self.prompt(third, current), "earlier-history")])
+
+    def test_a_damaged_claim_or_sealed_input_adds_no_delivery_and_never_stops_the_launch(self):
+        import dispatch_replacement as DR
+        _, current = self.request("finish the report", "later")
+        replacement, family = "att-" + "b" * 32, "f" * 64
+        _, item = self.correction(FIRST, "choose option B", "retained")
+        claim_path = DR._record_path(self.jobs, family)
+        claim_path.parent.mkdir(parents=True)
+        sealed = DR._directory(self.jobs) / "inputs" / (replacement + ".json")
+        sealed.parent.mkdir(parents=True)
+        sealed.write_text("[1]")
+        self.row(FIRST)
+        self.row(replacement, automatic_retry_of=FIRST, replacement_original_attempt_id=FIRST,
+                 replacement_family_id=family, replacement_input_digest="0" * 64)
+        for proof in ("x", ["x"], {"corrections": 7}, {"corrections": ["x"]}):
+            claim = {"proof": proof, "schema": DR.SCHEMA, "family_id": family, "ordinal": 1,
+                     "replacement_attempt_id": replacement, "original_attempt_id": FIRST}
+            claim_path.write_text(json.dumps(claim))
+            with mock.patch.object(DR, "_check_record", return_value=claim):
+                text = self.prompt(replacement, current)
+            self.assertIn("Not in this history: 1 correction(s)", text, proof)
+
+    def test_a_claim_pins_an_answer_only_for_the_row_and_predecessor_it_was_made_for(self):
+        import dispatch_replacement as DR
+        replacement, family = "att-" + "b" * 32, "f" * 64
+        meta = {"launch_started": "1", "replacement_family_id": family, "replacement_original_attempt_id": FIRST}
+        claim = {"original_attempt_id": FIRST, "replacement_attempt_id": replacement,
+                 "proof": {"corrections": [{"id": "c", "digest": "d"}]}}
+        with mock.patch.object(DR, "_read", return_value=claim), \
+                mock.patch.object(DR, "_check_record", return_value=claim):
+            self.assertEqual([ref[1:] for ref in DR.delivered_correction_refs(self.jobs, replacement, meta)],
+                             [["c", "d"]])
+            claim["original_attempt_id"] = "att-" + "9" * 32
+            self.assertEqual(DR.delivered_correction_refs(self.jobs, replacement, meta), [])
+
+    def test_a_replacement_keeps_the_history_when_the_request_store_is_unreadable(self):
+        self.row(FIRST)
+        self.correction(FIRST, "keep the old title")
+        _, second = self.request("use format X", "two")
+        self.row(second, continues_attempt_id=FIRST)
+        UC._store_path(self.jobs, ROUTE_ID).write_text("{broken")
+        args = launch(automatic_retry_of=second, route_id=ROUTE_ID, attempt_id="att-" + "c" * 32)
+        text = UC.owner_turn_prompt(args, UC.SessionPlan("fresh", "resume-refused", "", ""), "META", "FULL",
+                                    "", self.jobs)
+        self.assertEqual([item["text"] for item in self.block(text, "earlier-history")], ["keep the old title"])
+        self.assertIn("Unreadable request records", text)
+
+    def test_each_size_limit_keeps_an_exact_fit_and_drops_the_oldest_at_one_byte_less(self):
+        _, second = self.request("write the table", "two")
+        _, current = self.request("finish the report", "three")
+        self.row(FIRST)
+        self.row(second, continues_attempt_id=FIRST)
+        for state, block, limit in (("delivery-unknown", "unconfirmed-corrections", "UNCONFIRMED_BYTES"),
+                                    ("turn-completed", "earlier-history", "HISTORY_BYTES")):
+            self.correction(second, f"older {state}", state)
+            self.correction(second, f"newer {state}", state)
+            body = self.prompt(second, current).split(f"<{block}>", 1)[1].split(f"</{block}>", 1)[0]
+            size = sum(len((line + "\n").encode()) for line in body.splitlines() if line.startswith("{"))
+            with mock.patch.object(UC, limit, size):
+                exact = self.block(self.prompt(second, current), block)
+            with mock.patch.object(UC, limit, size - 1):
+                short_text = self.prompt(second, current)
+            self.assertEqual(len(self.block(short_text, block)), len(exact) - 1, limit)
+            self.assertEqual(self.block(short_text, block)[-1]["text"], f"newer {state}")
+            self.assertIn("Left out for size: 1 older item(s)", short_text)
+
     def test_the_size_limit_keeps_a_newest_run_and_names_what_it_left_out(self):
         _, second = self.request("write the table", "two")
         _, current = self.request("finish the report", "three")
@@ -307,7 +382,7 @@ class OwnerHistoryTest(unittest.TestCase):
                                     "\n\nRECOVERY\n", self.jobs)
         self.assertEqual([item["text"] for item in self.block(text, "earlier-history")],
                          ["keep the old title", "use format X", "use format Y instead"])
-        self.assertIn("A correction listed after that request", text)
+        self.assertIn("listed after that request in the history above, changes it", text)
         self.assertLess(text.index("</earlier-history>"), text.index("RECOVERY"))
         # What the recovery context already gives this launch is not listed a second time.
         args = launch(automatic_retry_of=second, route_id=ROUTE_ID, attempt_id="att-" + "c" * 32)
