@@ -3345,15 +3345,34 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
             "records": [{"id": rid, "form": "body", "why": why, "body": None} for rid, why in older_blocks[0]]}
 
 
-def memory_input_whole(text: str, attempt_id: str) -> bool:
-    """Whether a fresh session's stored prompt is readable where its preference block goes, so a record
-    it does not carry was not in the input. A closed block must parse; without one, the heading that
-    follows the bootstrap section must have survived."""
+def fresh_memory_input(text: str, attempt_id: str) -> dict | None:
+    """Read a fresh delivery or return None when the archive cannot prove what was sent."""
+    from work_intent import REQUEST_END, REQUEST_PREFIX
     lines = text.split("\n")
     if f"{_MEMORY_CLOSE}{attempt_id}" in lines:
-        return parse_delivered_memory(text, attempt_id)["evidence"] == "current"
-    section = max((n for n, line in enumerate(lines) if line == BOOTSTRAP_SECTION_HEAD), default=0)
-    return any(line in _BOOTSTRAP_NEXT_HEADS for line in lines[section:])
+        block = parse_delivered_memory(text, attempt_id)
+        return block if block["evidence"] == "current" else None
+
+    # The sealed request can quote assignment and bootstrap headings. It precedes the real
+    # bootstrap. Conversely, the task after the assignment heading can quote the bootstrap.
+    for index, line in enumerate(lines):
+        if line.startswith(REQUEST_PREFIX):
+            try:
+                lines = lines[lines.index(REQUEST_END, index + 1) + 1:]
+            except ValueError:
+                return None
+            break
+        if line in _BOOTSTRAP_NEXT_HEADS:
+            break
+    boundary = next((i for i, line in enumerate(lines) if line in _BOOTSTRAP_NEXT_HEADS), None)
+    if boundary is None:
+        return None
+    if _MEMORY_HEAD not in lines[:boundary]:
+        return {"evidence": "none", "records": []}
+    # The old renderer left no attempt footer. Its limited evidence can never confirm a
+    # current-format block that lost its closing line.
+    block = parse_delivered_memory("\n".join(lines), attempt_id)
+    return block if block["evidence"] in ("older-format", "ambiguous") else None
 
 
 def _archived_attempt_prompt(jobs, row) -> str:

@@ -118,9 +118,12 @@ def attempt_input(item):
         return dict(result, state="unknown-start")
     resumed = meta.get("session") == "resumed"
     head = WB.memory_turn_head(text, resumed)
-    if head is None or (not resumed and not WB.memory_input_whole(head, item["attempt"])):
+    if head is None:
         return dict(result, state="unknown-torn")
-    delivered = WB.parse_delivered_memory(head, item["attempt"])
+    delivered = (WB.parse_delivered_memory(head, item["attempt"]) if resumed
+                 else WB.fresh_memory_input(head, item["attempt"]))
+    if delivered is None:
+        return dict(result, state="unknown-torn")
     if delivered["evidence"] == "ambiguous":
         return dict(result, state="unknown-format")
     changes = WB.parse_memory_changes(head, item["attempt"])
@@ -186,6 +189,8 @@ def _mentioned_earlier(item, rid, by_attempt):
             break
         seen.add(item["attempt"])
         data = item["input"]
+        if data["older"]:
+            break
         if rid in data["records"] or any(rid in (c["id"], c["to"]) for c in data["changes"]):
             return True
     return False
@@ -230,7 +235,9 @@ def delivery(rid, entry, attempts):
         else:
             version = next((kept["replaced_at"] for kept in entry["history"] if kept["body"] == own["body"]), "")
             add("differs" if current is not None else "received", number, own["body"], version)
-    return [(kind, (text, version), numbers) for (kind, text, version), numbers in groups.items()]
+    # The newest attempt may share an answer with the oldest one.
+    return [(kind, (text, version), numbers) for (kind, text, version), numbers
+            in sorted(groups.items(), key=lambda group: group[1][-1])]
 
 
 def _when(value):
@@ -256,12 +263,18 @@ def wrap(text, room, lines=BODY_LINES):
                 continue
             if line:
                 out.append(line)
-            line = ""
+            line, used = "", 0
             for char in word:
-                if cell_width(line + char) > room:
+                width = cell_width(char)
+                if used + width > room:
                     out.append(line)
-                    line = ""
+                    if len(out) > lines:
+                        break
+                    line, used = "", 0
                 line += char
+                used += width
+            if len(out) > lines:
+                break
         if line:
             out.append(line)
         if len(out) > lines:
@@ -326,6 +339,7 @@ _INPUT_TONE = {"confirmed": "done", "resumed": "done", "not-started": "dim"}
 def _attempts(page, attempts, earlier):
     page.blank()
     page.put(_text("inputs"), "branch_s")
+    edges = [len(page.rows)]
     if earlier:
         page.put(_text("earlier_attempts", count=earlier), "dim", 1)
     for number, item in enumerate(attempts, 1):
@@ -339,14 +353,16 @@ def _attempts(page, attempts, earlier):
         else:
             page.put(line, "soft", 1)
             page.put(word, tone, 4)
+        edges.append(len(page.rows))
+    return edges
 
 
 _STATE_TONE = {"active": "done", "conflict": "lvl_r", "expired": "lvl_y", "superseded": "lvl_y",
                "merged": "lvl_y", "retired": "lvl_y"}
 
 
-def _record(page, rid, entry, attempts, keep=None):
-    """One record. ``keep``: only its last ``keep`` groups of worker answers, the others counted."""
+def _record(page, rid, entry, attempts):
+    """Draw once and return the row boundaries of the removable delivery groups."""
     page.blank()
     scope = _text("scope_global" if entry["scope"] == "global" else "scope_project")
     page.put(f"◆ {rid}", "branch_s")
@@ -362,11 +378,8 @@ def _record(page, rid, entry, attempts, keep=None):
     else:
         page.field("now", _text("now_unknown" if state == "conflict" else "now_none"), "dim")
     first = "given"
-    groups = delivery(rid, entry, attempts)
-    if keep is not None and keep < len(groups):
-        page.field(first, _text("given_omitted", count=len(groups) - keep), "dim", BODY_LINES)
-        first, groups = "", groups[len(groups) - keep:]
-    for kind, (text, version), numbers in groups:
+    edges = [len(page.rows)]
+    for kind, (text, version), numbers in delivery(rid, entry, attempts):
         who = _ranges(numbers)
         word = _text("given_" + kind.replace("-", "_"))
         if version:
@@ -374,6 +387,7 @@ def _record(page, rid, entry, attempts, keep=None):
         tone = {"same": "done", "same-excerpt": "done", "differs": "lvl_y", "unknown": "lvl_y"}.get(kind, "soft")
         page.field(first, f"[{who}] {word}" + (f": {text}" if text else ""), tone, BODY_LINES)
         first = ""
+        edges.append(len(page.rows))
     if state == "superseded" or state == "merged":
         cut |= page.field("earlier_body", entry["body"], "dim", 3)
     for index, kept in enumerate(entry["history"]):
@@ -385,16 +399,44 @@ def _record(page, rid, entry, attempts, keep=None):
     ground += entry["grounds"][:3]
     page.field("ground", " · ".join(ground) if ground else _text("ground_none"), "dim", 4)
     command = f"mem show {rid} --no-touch" if state != "merged" else f"mem show {rid} --include-superseded"
-    page.field("source", command, "dim", 4)
+    page.field("source", command, "dim", 12)
     if entry["history"]:
-        page.field("", f"mem history {rid}", "dim", 4)
+        page.field("", f"mem history {rid}", "dim", 12)
+    return edges
+
+
+def _weight(rows):
+    return sum(8 + sum(16 + len(json.dumps(text, ensure_ascii=False).encode()) for text, _key in row)
+               for row in rows)
 
 
 def _fits(rows, counted):
-    """Whether these rows go out whole, with room for the omission line when records remain."""
-    weight = sum(8 + sum(16 + len(json.dumps(text, ensure_ascii=False).encode()) for text, _key in row) for row in rows)
+    """Reserve the omission notice when the page has more records."""
     return (len(rows) <= MAX_ROWS - (_NOTICE_ROWS if counted else 0)
-            and weight <= MAX_BYTES - (_NOTICE_BYTES if counted else 0))
+            and _weight(rows) <= MAX_BYTES - (_NOTICE_BYTES if counted else 0))
+
+
+def _trim_earliest(page, edges, counted, earlier=None):
+    """Remove whole groups, keeping the newest and all fixed rows, including source commands.
+
+    The boundaries belong to the page as drawn. Trim later sections first so earlier offsets hold.
+    """
+    if len(edges) < 3 or _fits(page.rows, counted):
+        return
+    start = edges[0]
+    size = _weight(page.rows)
+    for count, end in enumerate(edges[1:-1], 1):
+        size -= _weight(page.rows[edges[count - 1]:end])
+        notice = _Page(page.width)
+        if earlier is None:
+            notice.field("given", _text("given_omitted", count=count), "dim")
+        else:
+            notice.put(_text("earlier_attempts", count=earlier + count), "dim", 1)
+        remaining = len(page.rows) - (end - start) + len(notice.rows)
+        if (remaining <= MAX_ROWS - (_NOTICE_ROWS if counted else 0)
+                and size + _weight(notice.rows) <= MAX_BYTES - (_NOTICE_BYTES if counted else 0)):
+            break
+    page.rows[start:end] = notice.rows
 
 
 def rows(data, width, title=""):
@@ -407,14 +449,15 @@ def rows(data, width, title=""):
         page.blank()
         page.put(_text("no_inputs"), "lvl_y", lines=6)
         return page.rows
-    _attempts(page, attempts, data.get("earlier", 0))
-    if not data["readable"]:
+    earlier = data.get("earlier", 0)
+    inputs = _attempts(page, attempts, earlier)
+    if not data["readable"] or not data["records"]:
         page.blank()
-        page.put(_text("memory_unreadable"), "lvl_r", lines=4)
-        return page.rows
-    if not data["records"]:
-        page.blank()
-        page.put(_text("no_records"), "dim", lines=6)
+        if data["readable"]:
+            page.put(_text("no_records"), "dim", lines=6)
+        else:
+            page.put(_text("memory_unreadable"), "lvl_r", lines=4)
+        _trim_earliest(page, inputs, False, earlier)
         return page.rows
     # What moved first (a changed or ended record, or a worker handed something else), so a long page keeps it.
     ordered = sorted(data["records"], key=lambda item: not _moved(*item, attempts))
@@ -422,18 +465,11 @@ def rows(data, width, title=""):
         before = len(page.rows)
         counted = shown + 1 < len(ordered)
         if shown < MAX_RECORDS:
-            _record(page, rid, entry, attempts)
+            deliveries = _record(page, rid, entry, attempts)
+            if not shown:
+                _trim_earliest(page, deliveries, counted)
+                _trim_earliest(page, inputs, counted, earlier)
             if _fits(page.rows, counted):
-                continue
-            # A first record too long by itself keeps its state and the way to its source.
-            keep = 0 if shown else len(delivery(rid, entry, attempts))
-            while keep:
-                keep -= 1
-                del page.rows[before:]
-                _record(page, rid, entry, attempts, keep)
-                if _fits(page.rows, counted):
-                    break
-            if not shown and _fits(page.rows, counted):
                 continue
         del page.rows[before:]
         page.blank()

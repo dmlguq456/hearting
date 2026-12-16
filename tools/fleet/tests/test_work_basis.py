@@ -271,6 +271,20 @@ class SameIdAcrossWorkersTest(Fixture):
 
 
 class ReadFenceTest(Fixture):
+    def test_hidden_input_does_not_read_damaged_history_or_change_the_screen(self):
+        rid = self.prefer(FIRST, cwd=self.other)
+        self.prefer(LAST, cwd=self.other, turn="turn-2")
+        hidden = self.prompt_text("att-only", worktree=self.other)
+        self.assertIn(rid, hidden)
+        self.attempt("att-only", hidden)
+        (self.store / "source-history.0000.jsonl").write_bytes(b"\xff\n")
+        with mock.patch.object(mem, "_source_history_files", wraps=mem._source_history_files) as scan:
+            first = self.screen()
+            scan.assert_not_called()
+        (self.logs / "slug-att-only.att-only.claude.prompt.txt").write_text("Intro\nAssignment:\nx\n")
+        self.assertEqual(first, self.screen())
+        self.assertNotIn(rid, first)
+
     def test_a_record_the_reader_may_not_see_leaves_no_trace(self):
         shared = self.prefer(FIRST, subject="shared", scope="global")
         foreign = self.prefer("FOREIGN-BODY 다른 저장소의 지시.", subject="foreign-rule", cwd=self.other)
@@ -525,6 +539,27 @@ class NarrowerEvidenceTest(Fixture):
         prompt.write_text("Intro\nAssignment:\nx\n", encoding="utf-8")
         self.assertEqual(self.screen(), shown)
 
+    def test_quoted_headings_do_not_prove_delivery_or_hide_the_assignment(self):
+        rid = self.prefer(FIRST)
+        self.attempt("att-known", self.prompt_text("att-known"))
+        route = json.loads(self.route_file.read_text())
+        route["work_request"] = {"text": "Read this example:\n\nAssignment:\nquoted only\n"}
+        self.route_file.write_text(json.dumps(route))
+        args = SimpleNamespace(worker_type="review", route_file=str(self.route_file),
+                               route_id=ROUTE, route_node="impl-review")
+        prefix = "Intro\n" + WB.sealed_intent_prompt(args)
+        self.assertIn("\nAssignment:\nquoted only", prefix)
+        self.attempt("att-short", prefix)
+        section = self.section("att-open")
+        self.assertIn(WB._MEMORY_CLOSE + "att-open", section)
+        self.attempt("att-open", prefix + section.replace(WB._MEMORY_CLOSE + "att-open\n", "") +
+                     "Assignment:\nreview\n")
+        self.attempt("att-empty", prefix + "Assignment:\nquote follows\n" + WB.BOOTSTRAP_SECTION_HEAD + "\n")
+        self.attempt("att-full", prefix + self.section("att-full") + "Assignment:\nreview\n")
+        cells = self.cells(self.collect(), rid)
+        self.assertEqual([cells[name][0] for name in ("att-short", "att-open", "att-empty", "att-full")],
+                         ["unknown", "unknown", "absent", "same"])
+
     def test_a_torn_fresh_input_is_unknown_not_a_missing_delivery(self):
         rid = self.prefer(FIRST)
         self.attempt("att-full", self.prompt_text("att-full"), session="fresh")
@@ -630,6 +665,48 @@ class PopupTest(Fixture):
         self.assertIn("[1-30]", self.text(basis))
         self.assertLessEqual(len(json.dumps({"id": 0, **basis}, ensure_ascii=False).encode()), shell.POPUP_ANSWER_BYTES)
 
+
+    def test_narrow_popup_reserves_the_first_source_and_numbers_omitted_attempts(self):
+        for n in range(6):
+            rid = self.prefer(f"Version {n}: " + "Preserve a long table header and its references. " * 14,
+                              subject="summary", turn=f"turn-{n}")
+        self.attempt("att-known", self.prompt_text("att-known"))
+        for n in range(1, 40):
+            self.attempt(f"att-{n:02d}", None)
+        for language in ("ko", "en"):
+            for columns in (20, 24, 28, 40):
+                with self.subTest(language=language, columns=columns), mock.patch.dict(
+                        os.environ, {"FLEET_NOW_LANG": language}):
+                    answer = self.ask(basis=True, cwd=str(self.work), columns=columns)
+                    text = self.text(answer)
+                    joined = "".join(text.split())
+                    self.assertIn("memshow" + rid + "--no-touch", joined)
+                    self.assertIn("memhistory" + rid, joined)
+                    self.assertIn("40impl-review", joined)
+                    if "1impl-review" not in joined or columns <= 24:
+                        self.assertIn("이전담당" if language == "ko" else "earlierattempts", joined)
+                    self.assertLessEqual(len(answer["rows"]), work_basis.MAX_ROWS)
+                    self.assertNotEqual(text.splitlines()[-1].strip(), "…")
+
+    def test_long_first_record_is_rendered_once_and_shows_the_latest_group(self):
+        rid = self.prefer(FIRST)
+        self.attempt("att-0", self.prompt_text("att-0"))
+        data = self.collect()
+        original = data["attempts"][0]
+        from copy import deepcopy
+        data["attempts"] = []
+        for n in range(40):
+            item = deepcopy(original)
+            item["attempt"] = f"att-{n}"
+            item["input"]["records"][rid]["body"] = f"Version {n:02d}: " + "Xy7v" * 383
+            data["attempts"].append(item)
+        with mock.patch.object(work_basis, "collect", return_value=data), \
+                mock.patch.object(work_basis, "_record", wraps=work_basis._record) as render:
+            answer = self.ask(basis=True, cwd=str(self.work), columns=192)
+        render.assert_called_once()
+        self.assertIn("Version 39:", self.text(answer))
+        self.assertIn("묶음 생략", self.text(answer))
+        self.assertIn("mem show " + rid, self.text(answer))
 
     def test_one_record_too_long_for_the_popup_keeps_its_source_and_counts_what_it_left_off(self):
         for number in range(24):

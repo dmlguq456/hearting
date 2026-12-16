@@ -1937,11 +1937,28 @@ def record_evidence(ids, *, project, history_limit=5):
     today_iso = datetime.date.today().isoformat()
     columns = ("id", "type", "scope", "cwd_origin", "status", "superseded_by", "expires",
                "injection_flag", "body", "tags", "links")
-    # Before the snapshot: a writer keeps a replaced body only after its commit, so nothing read here
-    # can be the text the snapshot still shows as current because of that same write.
-    histories = _source_histories(ids)
     con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
     try:
+        # Read only history for IDs visible here, including the proven prior state of a merged ID.
+        # History is appended after commit. Take the display snapshot after reading history so a
+        # concurrent correction cannot appear as both the current and previous text of one edit.
+        con.execute("BEGIN")
+        eligible = []
+        for rid in ids:
+            row = con.execute("SELECT scope,cwd_origin,injection_flag FROM records WHERE id=?", (rid,)).fetchone()
+            if row is not None:
+                state = dict(zip(("scope", "cwd_origin", "injection_flag"), row))
+            else:
+                trail = merge_trail(con, rid, project=project)
+                state = trail.get("prior") if trail and trail["visible"] else None
+            if _state_visible(state, project):
+                eligible.append(rid)
+        if not eligible:
+            return {}
+        con.rollback()
+        histories = _source_histories(eligible)
+        ids = eligible
+        # Recheck visibility on the rows and successors used for display.
         con.execute("BEGIN")
         conflicted = has_sync_conflicts(con)
         disputed = {row[0] for row in con.execute(
