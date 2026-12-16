@@ -1648,6 +1648,40 @@ table is read again at the events that change it, never on a timer: the routes
 when this session's route rows change (the shared answer-wait cache's existing
 watch); one reading at a time, in its own worker (a
 person's read never takes the answer's action slot; a read past its 12 seconds ends then, an answer's does not).
+Work basis (`fleet.work_basis`): press `e` on a route's page, or click the key hint. Press `e`, Enter or Esc
+to return to the same position. The panel reads the evidence on demand and refreshes it when the routes change.
+The evidence view reads the visible records’ history once per request. The age of the route list alone does
+not trigger a second evidence read. For each attempt it compares saved input with the current record and shows earlier versions, sources
+and the `mem show` command. Missing, unreadable, torn or ambiguous copies leave the delivery unknown.
+A quoted heading in the work request cannot prove that the saved input reached the assignment.
+A current preference block needs its own attempt's closing line.
+The launcher records the saved input's digest on the attempt row (`input_sha256`). A copy that no longer
+matches it, or is not valid UTF-8, leaves delivery unknown. Only a matching copy can show that a record was not
+supplied when no block is closed for that attempt.
+A copy from before the digest is read as an older delivery only in the section the launcher wrote: after the
+work request the copy carries, whose end the route's own request text proves, and before the first assignment
+heading. Otherwise it stays unknown.
+`workflow-supervisor.py status --memory` and the resume assembly judge a kept input the same way
+(`worker_bootstrap.kept_input_evidence`). A copy that judgement leaves unknown is unknown in all three, and it
+never becomes the baseline of a correction notice. The panel alone also shows as unknown a copy without the
+digest whose closed block holds no record the reader may see, so a hidden block looks like none; the status
+and the resume assembly still read that block.
+The evidence is read from one committed state of the store. When a checkpoint or WAL restart moves the files
+during the read, it reads again. A store that never settles is reported as unreadable rather than as two states
+mixed. The store is checked even when no record is named, so a hidden notice and an empty input look the same.
+Earlier versions follow the store's write order (that write's replica counter), not a clock. Entries kept
+before that order keep their file order, and a damaged history line costs only that line.
+A resumed owner follows its actual retry before any older continuation link, just as the launcher does.
+When only an earlier input mentions a record, the panel shows that earlier mention and leaves the current turn
+unconfirmed. Only a visible correction notice proves a correction on resume.
+The panel uses `mem.record_evidence` for the window's project and global records. It omits flagged records and
+records outside that scope before ordering, grouping or counting them. A notice with a hidden endpoint leaves
+the same display as no notice. Workers cannot open the evidence. The view writes nothing, not even a file
+beside the memory store, and its rows fit the popup's inside on a narrow window. When space runs out,
+it shows changed records first. The first record keeps its state, current text, history and `mem show` command.
+The panel counts omitted records, older attempts and omitted groups of worker inputs. The remaining rows
+keep their original attempt numbers.
+
 NOW popup (11-17): this session's story, read in its own worker when the popup opens (never per paint, no
 poller, no new file read by the projection): the backend's `popup` reading of kind `now` draws only what
 `tools/fleet/explorer/timeline.py` gives (`rows`, `fold`, `passage`; `scroll_steps` is not called) in the

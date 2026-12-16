@@ -468,14 +468,21 @@ def resolve_profile_values(
 
 
 def pair_model_rotation(
-    adapter: str, config: Mapping[str, str], own_profile: str, sibling_model: str
+    adapter: str, config: Mapping[str, str], own_profile: str, sibling_model: str,
+    *, avoid_models=(), one_step=False,
 ) -> dict[str, str] | None:
     """Return the next declared profile whose model differs from a pair sibling.
 
     This is a pure policy helper: callers supply the already selected complete
     config mapping and own the evidence and capacity checks around the result.
     Profile order is a deterministic selection order, not a quality ranking.
+    ``avoid_models`` names further models the result must not be (a review's
+    producer models, ``review_producer_models``), compared by ``model_identity``.
+    ``one_step`` (a review's turn) goes at most one model down: the first lower profile whose model
+    differs from the sealed one is the only candidate, so a `deep` review on Claude can turn from
+    opus to sonnet but never on to haiku.
     """
+    avoid = [str(model) for model in avoid_models or () if model]
     if own_profile not in KNOWN_PROFILES:
         raise ModelProfileError(f"unknown model profile: {own_profile!r}")
     if not isinstance(sibling_model, str) or not sibling_model:
@@ -499,12 +506,190 @@ def pair_model_rotation(
             from model_config import main_session_only_models
         except ImportError:
             from utilities.model_config import main_session_only_models
-        if resolved["model"] == sibling_model or resolved["model"] == sealed["model"]:
-            continue
-        if resolved["model"] in main_session_only_models(config):
+        if resolved["model"] == sealed["model"]:
+            continue  # the same model under another profile name is no step at all
+        if (resolved["model"] == sibling_model or same_model(resolved["model"], avoid)
+                or resolved["model"] in main_session_only_models(config)):
+            if one_step:
+                return None  # the one model a step down is taken: no further descent
             continue
         return resolved
     return None
+
+
+def model_identity(model) -> str:
+    """The model a name runs, whichever provider route serves it: the name without its provider
+    prefix, lower-cased ("" for no name). OpenCode's catalog lists a model it serves under both of
+    its providers with the same family, release and limits (only the price differs), so the two
+    prefixed names and the bare name are one model."""
+    text = str(model or "").strip().lower()
+    return text.rsplit("/", 1)[-1] if text else ""
+
+
+def same_model(model, models) -> bool:
+    """Whether ``model`` is one of ``models`` by ``model_identity``."""
+    key = model_identity(model)
+    return bool(key) and any(model_identity(other) == key for other in models or ())
+
+
+def review_rotation_plan(legs, *, config_for) -> dict[str, dict]:
+    """What each leg of one launch runs -- a single review leg, or a width-two pair -- so that no
+    review judges with the model its producer ran and a same-harness pair keeps two models.
+
+    ``legs``: one or two mappings with ``id``, ``harness``, ``profile``, ``index`` and
+    ``producers`` (the producer models; empty for a leg that is not a review). The batch that
+    places a pair and the launcher that starts each leg compute the same plan from the same route
+    and registry, so neither trusts the other's word. Returns ``{id: {"status", "own",
+    "candidate"}}``:
+
+    - ``pair``: a same-harness pair on one model turns its lower leg, as before this rule (a review
+      leg's turn also avoids its producer models);
+    - ``producer``: a review leg on its producer's model turns to the next model down its harness's
+      profiles, if that model differs from its producers and from the other leg;
+
+    Every turn goes one model down at most (``pair_model_rotation(one_step=True)``): when both legs
+    sit on the producer's model and the one model a step down is free for one leg only, only that
+    leg turns.
+    - ``same-model``: on its producer's model with no other model to turn to;
+    - ``same-model-selected``: on its producer's model, but sealed at the person-selected `top`,
+      which keeps its tier (only a pair clash turns a `top` leg, as before);
+    - ``unavailable``: a pair clash with nothing to turn to; ``distinct``: nothing to change.
+
+    Usage limits are the caller's to check. Raises ``ModelProfileError`` for an unresolvable leg."""
+    legs = sorted(legs, key=lambda item: int(item.get("index", 0)))  # the same order for every reader
+    own = {leg["id"]: resolve_profile_values(leg["harness"], config_for(leg["harness"]),
+                                             str(leg["profile"]))["model"] for leg in legs}
+    effective = dict(own)
+    plan = {leg["id"]: {"status": "distinct", "own": own[leg["id"]], "candidate": None} for leg in legs}
+    if len(legs) == 2 and legs[0]["harness"] == legs[1]["harness"] and own[legs[0]["id"]] == own[legs[1]["id"]]:
+        order = {name: index for index, name in enumerate((TOP_PROFILE, "deep", "balanced-deep", "balanced", "light"))}
+        leg = max(legs, key=lambda item: (order.get(str(item["profile"]), -1), int(item.get("index", 0))))
+        other = legs[1] if leg is legs[0] else legs[0]
+        candidate = pair_model_rotation(leg["harness"], config_for(leg["harness"]), str(leg["profile"]),
+                                        own[other["id"]], avoid_models=leg.get("producers") or (),
+                                        one_step=True)
+        plan[leg["id"]] = {"status": "pair" if candidate else "unavailable", "own": own[leg["id"]],
+                           "candidate": candidate}
+        if candidate:
+            effective[leg["id"]] = candidate["model"]
+    for leg in legs:
+        producers = leg.get("producers") or ()
+        if plan[leg["id"]]["status"] != "distinct" or not same_model(own[leg["id"]], producers):
+            continue
+        if leg["profile"] == TOP_PROFILE:
+            plan[leg["id"]]["status"] = "same-model-selected"
+            continue
+        others = [effective[item["id"]] for item in legs if item is not leg]
+        candidate = pair_model_rotation(leg["harness"], config_for(leg["harness"]), str(leg["profile"]),
+                                        own[leg["id"]], avoid_models=[*producers, *others], one_step=True)
+        plan[leg["id"]] = {"status": "producer" if candidate else "same-model", "own": own[leg["id"]],
+                           "candidate": candidate}
+        if candidate:
+            effective[leg["id"]] = candidate["model"]
+    return plan
+
+
+def review_same_model_record(pair, model) -> dict | None:
+    """The receipt's say on a review leg's independence, decided from what will actually run.
+
+    ``pair`` is the launcher's context (``producer_models``, ``status``, ``searched``,
+    ``selected``, ``sealed_profile``); ``model`` is the model the launch resolved. When that model is
+    one of the producer models, whichever path led there, the record is ``same-model-selected``
+    (the person chose that tier or model), ``same-model`` (the launcher looked and no other model
+    was usable) or ``same-model-unchecked`` (it ran so without that search, e.g. a capacity retry or
+    an unverifiable pair). When it differs, no same-model record stands. None for anything else."""
+    if not isinstance(pair, Mapping):
+        return None
+    producers = [str(item) for item in pair.get("producer_models") or () if item]
+    if not producers or not model:
+        return None
+    source = f"{pair.get('sealed_profile') or '-'}/{'|'.join(producers)}"
+    if same_model(model, producers):
+        status = ("same-model-selected" if pair.get("selected")
+                  else "same-model" if pair.get("searched") else "same-model-unchecked")
+        return {"model_diversity": status, "model_diversity_from": source}
+    if str(pair.get("status") or "").startswith("same-model"):
+        return {"model_diversity": "distinct", "model_diversity_from": source}
+    return None
+
+
+def review_producer_nodes(route, node) -> list[str]:
+    """The route nodes whose work this review leg judges: its producing predecessors, or, for the
+    middle cell (`solo` at `standard` and up), the `one-shot` owner that waits on it and made the
+    work itself. Empty for anything else -- a separately started review unit has no producer link."""
+    if not isinstance(route, dict) or not isinstance(node, dict) or node.get("kind") != "review-worker":
+        return []
+    nodes = {str(item.get("id")): item for item in route.get("nodes") or ()
+             if isinstance(item, dict) and item.get("id")}
+    producers = [str(item) for item in node.get("depends_on") or ()
+                 if str(item) in nodes and nodes[str(item)].get("kind") != "review-worker"]
+    if producers:
+        return producers
+    return [node_id for node_id, item in nodes.items()
+            if item.get("worker_type") == "owner" and node.get("id") in (item.get("depends_on") or ())]
+
+
+def review_producer_models(route, node, jobs) -> list[str]:
+    """The model each producer of this review leg last ran (its latest registry row with a `model`),
+    in producer order without repeats; empty when nothing is known. Never raises: an unreadable
+    registry only leaves the comparison out."""
+    producers = review_producer_nodes(route, node)
+    if not producers or not jobs:
+        return []
+    try:
+        import worker_bootstrap as WB
+        rows = WB._lineage_rows(route, jobs)
+    except Exception:  # noqa: BLE001 -- an observation never stops the launch
+        return []
+    models: list[str] = []
+    for producer in producers:
+        seen = [meta.get("model") for _status, meta in rows.get(producer, ()) if meta.get("model")]
+        if seen and seen[-1] not in models:
+            models.append(str(seen[-1]))
+    return models
+
+
+def review_model_choice(order, sealed_profile, producer_models, *, config_for, movable=None,
+                        rotation_limited=None) -> dict | None:
+    """Keep the usage-first harness order for a review leg and change only the model when it would
+    judge with the producer's own model (CONVENTIONS §1.1, independent review).
+
+    ``order`` is the harness order usage, the gate, the band and any pin already decided, head
+    first. The head keeps its place when its model at ``sealed_profile`` differs from every
+    producer model (``distinct``); otherwise the same harness runs the next declared profile whose
+    model differs (``pair_model_rotation``, ``rotated``); without one, the next harness ``movable``
+    admits that has such a model (``moved``, or ``rotated`` there); without any, the head runs the
+    same model and the caller records it (``same-model``) -- never a refusal. ``config_for(harness)``
+    returns that harness's config; ``rotation_limited(harness, candidate)`` says a rotated model is
+    out of usage. None when there is nothing to compare (no producer model, a person-selected `top`)."""
+    avoid = [str(model) for model in producer_models or () if model]
+    if not avoid or not order or not sealed_profile or sealed_profile == TOP_PROFILE:
+        return None
+    head_model = None
+    for index, harness in enumerate(order):
+        if index and movable is not None and not movable(harness):
+            continue
+        try:
+            config = config_for(harness)
+            own = resolve_profile_values(harness, config, str(sealed_profile))["model"]
+        except (ModelProfileError, ValueError, OSError):
+            if not index:
+                return None  # the head's model is unknown: nothing to compare, the order stands
+            continue
+        if not index:
+            head_model = own
+        base = {"harness": harness, "sealed_profile": str(sealed_profile), "producer_models": avoid}
+        if not same_model(own, avoid):
+            return {**base, "status": "distinct" if not index else "moved", "profile": None, "model": own}
+        try:
+            rotated = pair_model_rotation(harness, config, str(sealed_profile), own, avoid_models=avoid,
+                                          one_step=True)
+        except (ModelProfileError, ValueError):
+            rotated = None
+        if rotated and not (rotation_limited and rotation_limited(harness, rotated)):
+            return {**base, "status": "rotated", "profile": rotated["profile"], "model": rotated["model"]}
+    return {"harness": order[0], "sealed_profile": str(sealed_profile), "producer_models": avoid,
+            "status": "same-model", "profile": None, "model": head_model}
 
 
 # A producing stage that keeps failing the same way moves one profile up per repeat, in the same
@@ -885,9 +1070,11 @@ def selection_receipt(args):
     else:
         selection, demand = route.get("owner_profile_selection"), route.get("owner_profile_demand")
     version = route.get("profile_selection_contract_version")
+    pair = getattr(args, "pair_model_context", None)
+    record = review_same_model_record(pair, (getattr(args, "resolved_model_settings", None) or {}).get("model"))
     if version is None:
         return {"profile_selection_source": "legacy", "profile_resolver_version": "-",
-                "profile_demand_digest": "-", "profile_judgment_floor": "unknown"}
+                "profile_demand_digest": "-", "profile_judgment_floor": "unknown", **(record or {})}
     if type(version) is not int or version not in (1, *SHARED_ONE_SHOT_CONTRACTS):
         raise ModelProfileError("unsupported profile selection contract", "profile-selection-version-unsupported")
     profile = args.resolved_model_settings["profile"]
@@ -904,11 +1091,12 @@ def selection_receipt(args):
                "profile_judgment_floor": selection["judgment_floor"]}
     if getattr(args, "profile_escalated_from", None):
         receipt["profile_escalated_from"] = args.profile_escalated_from
-    pair = getattr(args, "pair_model_context", None)
     if isinstance(pair, Mapping) and pair.get("status") not in {None, "none"}:
         receipt["model_diversity"] = str(pair.get("status"))
         receipt["model_diversity_from"] = (
             f"{pair.get('sealed_profile', '-')}/{pair.get('sibling_model', '-')}")
         if pair.get("status") == "rotated":
             receipt["model_source"] = "profile+diversity"
+    # A review leg's same-model record is set here, from the model that will run (one place).
+    receipt.update(record or {})
     return receipt

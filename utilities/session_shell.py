@@ -3243,6 +3243,9 @@ def _panel_popup(binding, request):
     routes = tuple(route for route in tuple(getattr(vm, "routes", ()) or ()) if str(route.get("session_tag")) == tag)
     ids = [str(route.get("id") or "") for route in routes]
     page = request.get("page") is True and opened in ids
+    if page and request.get("basis") is True:
+        return _work_basis_answer(request, next(route for route in routes if str(route.get("id") or "") == opened),
+                                  columns, kind, ids, read_at, colors, no_color)
     if page:
         return _route_page_answer(replace(vm, routes=routes), opened, columns, kind, ids, read_at, colors, no_color,
                                   request.get("framed") is True)
@@ -3280,6 +3283,43 @@ def _route_page_answer(subset, opened, columns, kind, ids, read_at, colors, no_c
         if end is not None and end <= POPUP_ROWS and weight(answer) <= POPUP_ANSWER_BYTES:
             return answer
     return draw(False)[0]
+
+
+def _work_basis_answer(request, route, columns, kind, ids, read_at, colors, no_color):
+    """A route's work basis (``fleet.work_basis``), read when the person opens it from that route's page and
+    again when this session's routes change while it stands; the memory fence is the panel's own folder's
+    project. Rows past what the popup carries end in one dim ``…``."""
+    cwd = request.get("cwd")
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or len(cwd) > 4096 or "\0" in cwd:
+        return {"ok": False, "reason": "invalid-popup"}
+    from fleet import work_basis
+    from fleet.explorer.grid import cell_width
+    # The popup's inside can be narrower than the 20 columns a popup is asked for: the rows fit the inside.
+    inside = request.get("basis_columns")
+    width = min(columns, max(16, inside)) if type(inside) is int else columns
+    drawn = work_basis.page(str(route.get("id") or ""), cwd=cwd, width=width, title=str(route.get("title") or ""))
+    styles, index = [], {}
+
+    def style(key):
+        if key not in index:
+            index[key] = len(styles)
+            styles.append(_runs([("", key)], colors, no_color)[0] if key else {})
+            styles[-1].pop("text", None)
+        return index[key]
+    runs = [[[text, style(key), cell_width(text)] for text, key in row if text] for row in drawn]
+    result = {"ok": True, "kind": kind, "rows": runs, "styles": styles, "hits": [], "routes": ids[:64], "page": True,
+              "basis": True, "read_at": int(read_at)}
+
+    def weight(value):
+        return len(json.dumps({"id": 0, **value}, ensure_ascii=False).encode())
+    if len(runs) <= POPUP_ROWS and weight(result) <= POPUP_ANSWER_BYTES:
+        return result
+    tail = [[["…", style("dim"), 1]]]
+    low, high = 0, min(len(runs), POPUP_ROWS)      # the most rows that fit with the `…` under them
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (middle, high) if weight({**result, "rows": runs[:middle] + tail}) <= POPUP_ANSWER_BYTES else (low, middle)
+    return {**result, "rows": runs[:low] + tail}
 
 
 def _input_readiness(binding, request):

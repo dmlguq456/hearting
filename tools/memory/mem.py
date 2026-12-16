@@ -1259,12 +1259,68 @@ def find_dup(tier, scope, body, cwd_origin, con=None):
 
 
 SOURCE_HISTORY = STORE / "source-history.jsonl"
+_HISTORY_STAMP_FORMAT = "%Y%m%dT%H%M%S%f"     # every release names a rotated generation this way
+_HISTORY_STAMP = re.compile(r"source-history\.(\d{8}T\d{12})\.jsonl")
+
+
+def _source_history_stamp(path):
+    """The time a generation's name carries (``source-history.<%Y%m%dT%H%M%S%f>.jsonl``), or None."""
+    match = _HISTORY_STAMP.fullmatch(path.name)
+    if match is None:
+        return None
+    try:
+        stamp = datetime.datetime.strptime(match.group(1), _HISTORY_STAMP_FORMAT)
+    except ValueError:
+        return None
+    return stamp if stamp.strftime(_HISTORY_STAMP_FORMAT) == match.group(1) else None
 
 
 def _source_history_files():
-    """Rotated generations oldest first, then the active file."""
+    """Rotated generations oldest first (in name order), then the active file.
+
+    A generation is named by a time stamp of fixed width, so name order is stamp order. A rotation by
+    this release takes a stamp past the newest one already there (``_rotate_source_history``), so its
+    generation follows every earlier one whatever the clock or time zone said; a release before it took
+    its local time, which still follows the generations before it while the clock does not go back."""
     rotated = sorted(SOURCE_HISTORY.parent.glob("source-history.*.jsonl"))
     return rotated + ([SOURCE_HISTORY] if SOURCE_HISTORY.is_file() else [])
+
+
+def _rotate_source_history():
+    """Move the active history file to a new generation named after every existing one, never over one.
+
+    The stamp is the local time, or one microsecond past the newest generation's stamp when that is
+    later (a time zone or clock change, or a stamp an older release took ahead of this clock), so the
+    new generation is read after every generation already there. The name is taken with ``O_EXCL``
+    first, a microsecond later while it is taken, so a writer that rotates without the lock at the same
+    moment never replaces a generation; the rename then lands on that empty placeholder. If another
+    writer already moved the active file, there is nothing left to rotate. Past the last stamp a
+    datetime can hold, the active file is kept as it is (no body is lost, it only stops rotating)."""
+    step = datetime.timedelta(microseconds=1)
+    stamp = datetime.datetime.now()
+    stamps = (_source_history_stamp(path) for path in SOURCE_HISTORY.parent.glob("source-history.*.jsonl"))
+    newest = max((taken for taken in stamps if taken is not None), default=None)
+    try:
+        if newest is not None and newest + step > stamp:
+            stamp = newest + step
+        while True:
+            target = SOURCE_HISTORY.with_name(f"source-history.{stamp.strftime(_HISTORY_STAMP_FORMAT)}.jsonl")
+            try:
+                os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                                 0o600))
+            except FileExistsError:
+                stamp += step
+                continue
+            break
+    except OverflowError:
+        return
+    try:
+        SOURCE_HISTORY.rename(target)
+    except FileNotFoundError:
+        target.unlink(missing_ok=True)
+    except OSError:
+        target.unlink(missing_ok=True)
+        raise
 
 
 @contextlib.contextmanager
@@ -1305,12 +1361,14 @@ def _source_history_append(entry):
 
     The local, append-only file is a recovery aid: it is not part of the dump
     or of the v2 exchange.  When it grows past the size cap it is renamed to a
-    timestamped generation, so no body is ever dropped.  The size check, the
-    rotation and the append happen under one short file lock so two writers
-    cannot rotate over each other; if the lock cannot be taken the body is still
-    appended without it.  Returns True when the entry is on disk.
+    generation named after every existing one (``_rotate_source_history``), so
+    no body is ever dropped.  The size check, the rotation and the append happen
+    under one short file lock so two writers cannot rotate over each other; if
+    the lock cannot be taken the body is still appended without it, and the
+    rotation still takes a name no one has.  Returns True when the entry is on
+    disk.
     """
-    line = json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n"
+    line = (json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     try:
         SOURCE_HISTORY.parent.mkdir(parents=True, exist_ok=True)
         with _source_history_lock():
@@ -1318,15 +1376,18 @@ def _source_history_append(entry):
                 size = SOURCE_HISTORY.stat().st_size if SOURCE_HISTORY.is_file() else 0
             except OSError:
                 size = 0
-            if size and size + len(line.encode("utf-8")) > _source_history_max_bytes():
-                stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S%f")
-                SOURCE_HISTORY.rename(
-                    SOURCE_HISTORY.with_name(f"source-history.{stamp}.jsonl"))
+            if size and size + len(line) > _source_history_max_bytes():
+                _rotate_source_history()
+            # Read-write so the last byte can be checked: a line an interrupted writer left
+            # without its newline is closed first, so this entry never joins that line.
             fd = os.open(SOURCE_HISTORY,
-                         os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                         os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
                          0o600)
             try:
-                os.write(fd, line.encode("utf-8"))
+                size = os.fstat(fd).st_size     # the file this entry goes to, after any rotation
+                if size and os.pread(fd, 1, size - 1) != b"\n":
+                    line = b"\n" + line
+                os.write(fd, line)
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -1337,22 +1398,119 @@ def _source_history_append(entry):
         return False
 
 
-def _source_history_entries(rid):
-    """Every kept entry for one record, oldest first."""
-    found = []
+def _history_entry(raw):
+    """One kept entry from strict UTF-8 JSON bytes, or None."""
+    try:
+        entry = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return entry if isinstance(entry, dict) and isinstance(entry.get("id"), str) else None
+
+
+_UNDECODABLE = re.compile("[\udc80-\udcff]")
+_HISTORY_DECODER = json.JSONDecoder()
+
+
+def _history_line_entries(raw):
+    """Every whole entry one physical history line holds; a damaged part costs only itself.
+
+    A line is normally one entry. A writer interrupted mid-line (a torn multibyte tail) and an older
+    writer that appended without closing that line leave pieces and whole entries joined on one line,
+    and damage can follow a whole entry (stray bytes, NULs). Each entry is ``json.dumps(sort_keys=True)``
+    on one line, so a quote inside a string is escaped and ``{"`` starts an entry, or ends a string value
+    with ``{`` (then the piece cut there is an open string, and reading fails at the next key). From each
+    such start, one whole JSON object is read from the piece up to a later start or the line end, whatever
+    follows it in that piece; a longer piece is tried only while the shorter one ended inside a string, so
+    a long damaged line costs about its own length. An object that is a ``dict`` with a string ``id`` and
+    holds only strict UTF-8 is kept, and the next start tried is the first one after it. The line is
+    decoded once, bytes that are not UTF-8 kept apart as lone surrogates."""
+    whole = _history_entry(raw)
+    if whole is not None:
+        return [whole]
+    text = raw.decode("utf-8", "surrogateescape")
+    marks = [0]
+    at = text.find('{"', 1)
+    while at > 0:
+        marks.append(at)
+        at = text.find('{"', at + 1)
+    found, n = [], 0
+    while n < len(marks):
+        taken = None
+        for k in range(n + 1, len(marks) + 1):
+            piece = text[marks[n]:marks[k] if k < len(marks) else len(text)]
+            try:
+                entry, end = _HISTORY_DECODER.raw_decode(piece)
+            except ValueError as exc:
+                if str(getattr(exc, "msg", "")).startswith("Unterminated string"):
+                    continue    # cut inside a string: the entry may go on past this start
+                break
+            except RecursionError:
+                break
+            if (isinstance(entry, dict) and isinstance(entry.get("id"), str)
+                    and not _UNDECODABLE.search(piece, 0, end)):
+                found.append(entry)
+                taken = k       # the object ended past every start before this piece's end
+            break
+        n = taken if taken is not None else n + 1
+    return found
+
+
+def _in_write_order(entries):
+    """Kept entries in the order their writes committed, never by a clock.
+
+    An entry written since the history carried it holds its write's dot (``write_replica``,
+    ``write_counter``: the v2 operation's replica id and counter, allocated in the write's own
+    ``BEGIN IMMEDIATE`` transaction, so one replica's counters follow its commits; memory-system PRD
+    D-62). Within the places one replica's entries hold in file order, they are put in counter order.
+    An entry without a dot (kept before it existed) keeps its file place: an append can land late, and
+    ``replaced_at`` is the writer's local time, which a time zone or clock change can move backwards.
+    A replica's counters order its entries only when no counter value appears twice among them: one
+    held twice means its dots were used again (the database went back to an older copy and kept writing),
+    so that replica's entries keep their file places, which are the order of the appends. After such a
+    restore, new counters that meet none already in the history look like an ordinary sequence: they are
+    still put in counter order, which then is not proven (memory README, ``history``)."""
+    entries = list(entries)
+    places = {}
+    for at, entry in enumerate(entries):
+        replica, counter = entry.get("write_replica"), entry.get("write_counter")
+        if isinstance(replica, str) and replica and type(counter) is int and counter > 0:
+            places.setdefault(replica, []).append(at)
+    for slots in places.values():
+        if len({entries[at]["write_counter"] for at in slots}) < len(slots):
+            continue
+        ordered = sorted((entries[at] for at in slots), key=lambda entry: entry["write_counter"])
+        for at, entry in zip(slots, ordered):
+            entries[at] = entry
+    return entries
+
+
+def _source_histories(ids):
+    """Read the requested records in one pass over the generations, in write order (oldest first).
+
+    Lines are read as bytes and each one decoded on its own, so a damaged line (a torn UTF-8 tail,
+    two entries an older writer joined) costs only what it damaged; an unreadable file costs only
+    itself. Nothing here raises for what the files hold."""
+    found = {rid: [] for rid in ids}
+    if not found:
+        return found
     for path in _source_history_files():
         try:
-            with path.open(encoding="utf-8") as f:
+            with path.open("rb") as f:
                 for raw in f:
-                    try:
-                        entry = json.loads(raw)
-                    except json.JSONDecodeError:
+                    raw = raw.rstrip(b"\n")
+                    if not raw.strip():
                         continue
-                    if isinstance(entry, dict) and entry.get("id") == rid:
-                        found.append(entry)
+                    for entry in _history_line_entries(raw):
+                        if entry["id"] in found:
+                            found[entry["id"]].append(entry)
         except OSError:
             continue
-    return found
+    return {rid: _in_write_order(entries) for rid, entries in found.items()}
+
+
+def _source_history_entries(rid):
+    """Every kept entry for one record, oldest first in write order (``_in_write_order``)."""
+    return _source_histories((rid,))[rid]
 
 
 def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=None,
@@ -1498,6 +1656,9 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                 con, "put", post_ids=[existing],
                 reason="tidy-undo-update" if journal_action == "tidy-undo" else "source-upsert"
             )
+            if replaced:    # this write's place in the store's commit order (``_in_write_order``)
+                replaced.update(write_replica=operation["payload"]["replica_id"],
+                                write_counter=int(operation["payload"]["counter"]))
             if before_commit is not None:
                 before_commit(con, operation["op_id"])
             con.commit()
@@ -1601,6 +1762,9 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
         if _apid_set(json.loads(stored[0])) != _apid_set(meta["entities"]):
             raise ApidCapacityError("apid-exact-write-mismatch")
         operation = _capture_v2_operation(con, "put", post_ids=[sid], reason="record-write")
+        if retired:     # this write's place in the store's commit order (``_in_write_order``)
+            retired.update(write_replica=operation["payload"]["replica_id"],
+                           write_counter=int(operation["payload"]["counter"]))
         if before_commit is not None:
             before_commit(con, operation["op_id"])
         con.commit()
@@ -1908,6 +2072,171 @@ def merge_trail(con, rid, *, project, all_projects=False):
         seen.add(target)
         target = hop[0]
     return {"visible": True, "chain": chain, "prior": prior}
+
+
+_EVIDENCE_HOPS = 5
+
+
+def record_evidence(ids, *, project, history_limit=5, together=()):
+    """What each of ``ids`` is now, for a person reading in ``project``; read-only, one snapshot.
+
+    ``together`` holds ID pairs (a correction and its replacement) that are asked for only when both
+    are visible, so a notice with a hidden endpoint reads nothing about the other one. The store is read
+    without creating or rewriting any file beside it.
+
+    Only what the default read fence shows is returned (this project or global, never flagged). An ID
+    outside it, deleted, unknown or unprovable is simply absent, so a caller cannot tell it from an ID
+    that never existed; counts, successors and earlier bodies are fenced the same way. An entry is
+    ``{id, type, scope, state, body, replaced, successor, history, origin, said, grounds}`` (``replaced``:
+    the record itself is no longer an active row). ``state``: ``active``,
+    ``expired``, ``superseded``, ``merged``, ``conflict`` (unresolved; no ``body``) or ``retired``.
+    ``body`` is the text a worker prompt would carry now; ``history`` is newest first in the store's
+    write order (``_in_write_order``), only what this store kept.
+
+    Each database step reads one committed state (``_one_committed_state``): a checkpoint or WAL restart
+    that moves the files during the read makes it read again, and a store that never settles raises
+    ``StoreReadUnsettled`` instead of mixing two states. The store is checked even when no ID is asked
+    for, so an input whose records are all hidden reads the same as an empty one. Reads nothing when the
+    store is missing; raises when it cannot be read, with or without IDs."""
+    ids = list(dict.fromkeys(i for i in ids if isinstance(i, str) and i))
+    together = [tuple(pair) for pair in together]
+    if not DB.is_file():
+        return {}
+    if not (ids or together):
+        _one_committed_state(lambda con: con.execute("SELECT 1 FROM records LIMIT 1").fetchall())
+        return {}
+    today_iso = datetime.date.today().isoformat()
+    columns = ("id", "type", "scope", "cwd_origin", "status", "superseded_by", "expires",
+               "injection_flag", "body", "tags", "links")
+
+    # Read history only for IDs visible here, including the proven prior state of a merged ID. History is
+    # appended after commit, so the display snapshot is taken after it: a concurrent correction cannot
+    # appear as both the current and previous text of one edit.
+    def eligible_of(con):
+        def visible(rid):
+            row = con.execute("SELECT scope,cwd_origin,injection_flag FROM records WHERE id=?", (rid,)).fetchone()
+            if row is not None:
+                state = dict(zip(("scope", "cwd_origin", "injection_flag"), row))
+            else:
+                trail = merge_trail(con, rid, project=project)
+                state = trail.get("prior") if trail and trail["visible"] else None
+            return _state_visible(state, project)
+
+        eligible = dict.fromkeys(rid for rid in ids if visible(rid))
+        for pair in together:
+            if all(visible(rid) for rid in pair):
+                eligible.update(dict.fromkeys(pair))
+        return eligible
+
+    eligible = _one_committed_state(eligible_of)
+    if not eligible:
+        return {}
+    ids = list(eligible)
+    histories = _source_histories(ids)
+
+    # A new read sees what was committed while history was read; visibility is checked again.
+    def entries_of(con):
+        con.execute("BEGIN")
+        conflicted = has_sync_conflicts(con)
+        disputed = {row[0] for row in con.execute(
+            f"SELECT id FROM ({_disputed_preference_rows(con, serving=True)})")}
+        if conflicted:
+            disputed |= {row[0] for row in con.execute(
+                "SELECT record_id FROM sync_conflicts WHERE resolved_by IS NULL")}
+
+        def row_of(rid):
+            row = con.execute(f"SELECT {','.join(columns)} FROM records WHERE id=?", (rid,)).fetchone()
+            return dict(zip(columns, row)) if row else None
+
+        def shown(rid):
+            state = row_of(rid)
+            return state if state and _state_visible(state, project) else None
+
+        def listed(raw):
+            try:
+                value = json.loads(raw) if raw else []
+            except ValueError:
+                return []
+            return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+        def follow(rid):
+            """The record a replacement chain ends in, only while every hop is visible."""
+            seen = {rid}
+            for _ in range(_EVIDENCE_HOPS):
+                state = shown(rid)
+                if not state:
+                    return None
+                if state["status"] == "superseded" and state["superseded_by"]:
+                    rid = state["superseded_by"]
+                    if rid in seen:
+                        return None
+                    seen.add(rid)
+                    continue
+                if state["status"] != "active" or rid in disputed:
+                    return None
+                expired = bool(state["expires"]) and str(state["expires"]) < today_iso
+                return None if expired else {"id": rid, "body": bootstrap_clean_body(state["body"])}
+            return None
+
+        result = {}
+        for rid in ids:
+            row, successor, prior = row_of(rid), None, None
+            if row is not None:
+                if not _state_visible(row, project):
+                    continue
+                entry = {"type": row["type"], "scope": row["scope"], "body": bootstrap_clean_body(row["body"]),
+                         "replaced": row["status"] != "active"}
+                if rid in disputed:
+                    entry.update(state="conflict", body=None)
+                elif row["status"] == "superseded" and row["superseded_by"]:
+                    successor = follow(rid)
+                    entry["state"] = "superseded" if successor else "retired"
+                elif row["status"] != "active":
+                    entry["state"] = "retired"
+                elif row["expires"] and str(row["expires"]) < today_iso:
+                    entry["state"] = "expired"
+                else:
+                    entry["state"] = "active"
+                tags, links = listed(row["tags"]), listed(row["links"])
+            else:
+                if rid in disputed:
+                    continue
+                trail = merge_trail(con, rid, project=project)
+                prior = trail.get("prior") if trail and trail["visible"] else None
+                if not isinstance(prior, dict) or not _state_visible(prior, project):
+                    continue
+                target = trail["chain"][-1][0]
+                successor = follow(target) if target else None
+                entry = {"type": prior.get("type"), "scope": prior.get("scope"), "state": "merged",
+                         "body": bootstrap_clean_body(prior.get("body")), "replaced": True}
+                tags, links = prior.get("tags") or [], prior.get("links") or []
+                tags = listed(tags) if isinstance(tags, str) else tags
+                links = listed(links) if isinstance(links, str) else links
+            entry.update(id=rid, successor=successor, origin=_origin_of(tags),
+                         said=_said_of(tags),
+                         grounds=[l for l in links if isinstance(l, str) and l.startswith(("evidence:", "approval:"))])
+            result[rid] = entry
+        return result
+
+    result = _one_committed_state(entries_of)
+    for rid, entry in result.items():
+        history = []
+        # Newest version first, in the order the writes committed (never the writers' local clocks).
+        for kept in reversed(histories[rid]):
+            if len(history) >= history_limit:
+                break
+            if not (kept.get("scope") == "global" or kept.get("cwd_origin") == project):
+                continue
+            text = kept.get("prev_body")
+            if not isinstance(text, str):
+                continue
+            masked, flags = sanitize(text)
+            if "injection-pattern" in flags:
+                continue
+            history.append({"replaced_at": str(kept.get("replaced_at") or ""),
+                            "body": bootstrap_clean_body(masked)})
+        entry["history"] = history
+    return result
 
 
 def has_sync_conflicts(con):
@@ -2808,13 +3137,16 @@ def reference_updates(refs, *, project, labels, main_session=False, owner_field_
 
 
 def reference_view(refs, *, project, labels, main_session=False, owner_field_only=False):
-    """Read current visibility and changes from the same fail-closed SQLite snapshot."""
+    """Read current visibility and changes from the same fail-closed SQLite snapshot.
+
+    The store is read the way the work basis reads it (``_one_committed_state``): one committed state,
+    no file created or changed beside it. One lookup deadline covers every read again."""
     refs = [ref for ref in refs if isinstance(ref, dict) and isinstance(ref.get("id"), str)][:32]
     if not project or (labels is None and not main_session) or not DB.is_file():
         raise OSError("reference view unavailable")
-    con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-    try:
-        deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
+    deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
+
+    def read(con):
         con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
         con.execute("BEGIN")
         options = dict(project=project, labels=labels, main_session=main_session,
@@ -2822,8 +3154,8 @@ def reference_view(refs, *, project, labels, main_session=False, owner_field_onl
         visible = reference_snapshot([ref["id"] for ref in refs], **options)
         changes = reference_updates(refs, **options)
         return visible, changes
-    finally:
-        con.close()
+
+    return _one_committed_state(read)
 
 
 def reference_change_lines(changes, *, titles_only=False):
@@ -8822,34 +9154,135 @@ def _migration_store_db(value=None):
     return path / "memory.db" if path.is_dir() else path
 
 
+_READ_ATTEMPTS = 3
+_WAL_HEADER_BYTES = 32
+
+
+class StoreReadUnsettled(sqlite3.OperationalError):
+    """The store kept changing while it was read, so no single committed state was seen."""
+
+
+def _store_files_state(value=None):
+    """``(db, wal, header)`` of a store's files, read without creating or changing any of them.
+
+    ``db`` is the database file's ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` (None when
+    absent); ``wal`` its WAL's ``(st_ino, st_size)`` and ``header`` the WAL's first 32 bytes (checkpoint
+    sequence and salts, new at every WAL restart, TRUNCATE or re-creation). An absent WAL, an empty one
+    and one shorter than its 32-byte header (a header write cut short) are the same state (None, b""):
+    none holds a commit the database file lacks, since every commit frame follows a whole header."""
+    path = _migration_store_db(value)
+    try:
+        st = os.stat(path)
+        db = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except FileNotFoundError:
+        db = None
+    try:
+        with open(str(path) + "-wal", "rb") as handle:
+            st = os.fstat(handle.fileno())
+            header = handle.read(_WAL_HEADER_BYTES)
+    except FileNotFoundError:
+        return db, None, b""
+    if st.st_size < _WAL_HEADER_BYTES:
+        return db, None, b""
+    return db, (st.st_ino, st.st_size), header
+
+
+def _same_committed_files(before, after):
+    """True when ``after`` holds every commit ``before`` did, in the same files: the database file is
+    unchanged and the WAL is the same generation (header and inode), at most grown by new commits."""
+    (db_a, wal_a, head_a), (db_b, wal_b, head_b) = before, after
+    if db_a != db_b or head_a != head_b:
+        return False
+    if wal_a is None or wal_b is None:
+        return wal_a is None and wal_b is None
+    return wal_a[0] == wal_b[0] and wal_b[1] >= wal_a[1]
+
+
 def _migration_read_connection(value=None):
-    """Open an existing migration store with a zero-write SQLite URI."""
+    """Open an existing migration store with a zero-write SQLite URI.
+
+    Without a WAL (or with one shorter than its header) the database file itself is opened ``immutable``.
+    With a WAL, opening the live store read-only may create or rewrite ``-shm``, so a private DB+WAL clone
+    is read instead and the serving store stays byte-for-byte untouched. The clone is kept only when the files
+    did not move while they were copied (``_store_files_state`` before and after, and the copied WAL's
+    header equal to the one seen first): then the copied WAL holds every frame committed after the
+    copied database, and SQLite's recovery on the clone stops at its last whole commit, one committed
+    state. A checkpoint, WAL restart, TRUNCATE or WAL removal between the copies makes it copy again;
+    after ``_READ_ATTEMPTS`` it raises ``StoreReadUnsettled`` rather than mix two states. A restart,
+    TRUNCATE or removal is seen by the WAL header and inode, independent of file times; only the
+    ``immutable`` path's one case (a commit, checkpoint and TRUNCATE all inside one read, leaving the WAL
+    empty again) relies on the database file's size and nanosecond times, which ``_one_committed_state``
+    checks. The clone is a private local read copy on the same machine, not the cross-server copy or
+    merge memory-system PRD D1 rules out."""
     path = _migration_store_db(value)
     if not path.exists() or not path.is_file():
         raise sync_v2.SyncInvariantError("migration store is missing")
     wal = Path(str(path) + "-wal")
-    if not wal.exists() or wal.stat().st_size == 0:
-        con = sqlite3.connect(path.resolve().as_uri()
-            + "?mode=ro&immutable=1", uri=True,
-            factory=_MigrationReadConnection)
-    else:
-        # Opening a live WAL database read-only may create or rewrite -shm.
-        # Read a private DB+WAL clone instead so operational probes see WAL
-        # commits while the serving store remains byte-for-byte untouched.
+    for attempt in range(1, _READ_ATTEMPTS + 1):
+        before = _store_files_state(path)
+        if before[1] is None:
+            con = sqlite3.connect(path.resolve().as_uri()
+                + "?mode=ro&immutable=1", uri=True,
+                factory=_MigrationReadConnection)
+            break
         clone_root = Path(tempfile.mkdtemp(prefix="hearting-migration-ro-"))
         clone = clone_root / "memory.db"
+        con = None
         try:
             shutil.copyfile(path, clone)
-            shutil.copyfile(wal, Path(str(clone) + "-wal"))
-            con = sqlite3.connect(clone.as_uri() + "?mode=ro", uri=True,
-                factory=_MigrationReadConnection)
-            con._migration_clone_root = clone_root
-            con.execute("SELECT 1").fetchone()
+            try:
+                shutil.copyfile(wal, Path(str(clone) + "-wal"))
+                with open(str(clone) + "-wal", "rb") as handle:
+                    copied = handle.read(_WAL_HEADER_BYTES)
+            except FileNotFoundError:   # the last writer closed and removed it: read again
+                copied = None
+            if (copied is not None and len(before[2]) == _WAL_HEADER_BYTES and copied == before[2]
+                    and _same_committed_files(before, _store_files_state(path))):
+                con = sqlite3.connect(clone.as_uri() + "?mode=ro", uri=True,
+                    factory=_MigrationReadConnection)
+                con._migration_clone_root = clone_root
+                con.execute("SELECT 1").fetchone()
+                break
         except Exception:
+            if con is not None:
+                con.close()
             shutil.rmtree(clone_root, ignore_errors=True)
             raise
+        shutil.rmtree(clone_root, ignore_errors=True)
+        time.sleep(0.02 * attempt)
+    else:
+        raise StoreReadUnsettled("memory store kept changing while it was copied; no single state was read")
     con.execute("PRAGMA query_only=ON")
     return con
+
+
+def _one_committed_state(read, value=None):
+    """``read(con)`` over one committed state of the store, read-only, never mixing two.
+
+    A clone ``_migration_read_connection`` verified is already one state. The ``immutable`` path reads
+    the live database file, so the files are compared before and after: a change (a checkpoint wrote
+    the file, a commit reached the WAL) reads again, as does a ``DatabaseError`` the change may have
+    caused. An error on an unchanged store is real and raised; a store that never settles raises
+    ``StoreReadUnsettled``."""
+    for attempt in range(1, _READ_ATTEMPTS + 1):
+        before = _store_files_state(value)
+        con = _migration_read_connection(value)
+        cloned = con._migration_clone_root is not None
+        failed = None
+        try:
+            answer = read(con)
+        except sqlite3.DatabaseError as exc:    # pages a checkpoint moved can read as damage
+            answer, failed = None, exc
+        finally:
+            con.close()
+        if cloned and failed is None:
+            return answer
+        if _same_committed_files(before, _store_files_state(value)):
+            if failed is not None:
+                raise failed
+            return answer
+        time.sleep(0.02 * attempt)
+    raise StoreReadUnsettled("memory store kept changing while it was read; no single state was read")
 
 
 def _migration_join(args):

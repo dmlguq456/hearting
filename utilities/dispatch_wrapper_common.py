@@ -1322,9 +1322,16 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
         "status": "none", "sibling_model": "-",
     }
     hint = getattr(args, "pair_model_profile", None)
+    # A review leg's producer models ride in the context, so the receipt can compare them with the
+    # model that actually runs, whatever path decided it (`model_profile.review_same_model_record`).
+    producers = _review_producers(args)
+    if producers:
+        context.update({"producer_models": list(producers), "sibling_model": "|".join(producers)})
     if not sealed or getattr(args, "model", None):
         if getattr(args, "model", None):
             context["status"] = "explicit-model"
+            # A person's --model is their choice; a capacity retry's comes from the cascade.
+            context["selected"] = str(getattr(args, "capacity_retry", "") or "") not in {"1", "True", "true"}
         args.pair_model_context = context
         return context
     route_path = getattr(args, "route_file", None) or getattr(
@@ -1345,7 +1352,16 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
                       else route_authority.selection_pin_from_rows(
                           pins, worker_type=route_authority.node_pin_worker_type(current)))
         if isinstance(target_pin, dict) and target_pin.get("model"):
-            context["status"] = "explicit-model"
+            context.update({"status": "explicit-model", "selected": True})
+            args.pair_model_context = context
+            return context
+        # A review leg also avoids the model its producer ran: decided here from the shared plan and
+        # the usage this launcher sees (`model_profile.review_rotation_plan`), never from a hint.
+        jobs = (Path(args.jobs) if getattr(args, "jobs", None)
+                else resolve_dispatch_state_root(args.agent_home) / "jobs.log")
+        if producers:
+            _review_model_turn(args, context, route=route, route_path=route_path, current=current,
+                               harness=harness, hint=hint, producers=producers, jobs=jobs)
             args.pair_model_context = context
             return context
         group_key = "parallel_group" if current.get("parallel_group") else "replica_group"
@@ -1355,40 +1371,7 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
             members = [node for node in nodes if node.get(group_key) == group]
             if len(members) != 2:
                 raise ValueError("pair-cardinality-mismatch")
-            token = os.environ.get("AGENT_MODEL_GOVERNOR_RESERVATION_TOKEN", "")
-            if not token:
-                raise ValueError("pair-reservation-missing")
-            from dispatch_contract import (
-                _governor_json, replica_batch_expectation,
-                resolve_model_governor_root,
-            )
-            from replica_batch_contract import verify_manifest
-            expected = replica_batch_expectation(
-                route_path, node_id, getattr(args, "action", ""),
-                attempt_id=getattr(args, "attempt_id", ""),
-                parent_attempt_id=getattr(args, "parent_attempt_id", ""),
-                harness=harness,
-                fallback_hop=getattr(args, "fallback_hop", ""),
-                fallback_ordinal=getattr(args, "fallback_ordinal", None),
-                assignment_sha256=("sha256:" + hashlib.sha256(
-                    str(getattr(args, "prompt_text", "")).encode("utf-8")).hexdigest()
-                    if isinstance(getattr(args, "prompt_text", None), str) else ""),
-            )
-            if expected is None:
-                raise ValueError("pair-reservation-not-applicable")
-            governor_root = resolve_model_governor_root(args.artifact_root)
-            governor = Path(args.agent_home) / "utilities" / "model-worker-governor.py"
-            payload = _governor_json([
-                sys.executable, str(governor), "--root", str(governor_root),
-                "reservation-check", "--token", token, "--class", "dispatch",
-            ], allow_absent=True)
-            if payload.get("state") != "unclaimed":
-                raise ValueError("pair-reservation-not-unclaimed")
-            route_authority.require_batch_reservation(payload, expected)
-            manifest, _, _ = verify_manifest(payload.get("batch_manifest"))
-            manifest_members = manifest.get("members")
-            if not isinstance(manifest_members, list) or len(manifest_members) != 2:
-                raise ValueError("pair-manifest-cardinality-mismatch")
+            manifest_members = _verified_pair_manifest(args, route_path, node_id, harness)
             own_members = [member for member in manifest_members
                            if member.get("route_node") == node_id]
             if len(own_members) != 1:
@@ -1468,6 +1451,131 @@ def prepare_pair_model_rotation(args: argparse.Namespace, *, harness: str) -> di
         context["detail"] = str(exc)[:200]
     args.pair_model_context = context
     return context
+
+
+def _verified_pair_manifest(args: argparse.Namespace, route_path, node_id, harness: str) -> list:
+    """The two members of the batch reservation this launch claims, verified against the governor
+    and the batch manifest; raises ValueError for anything it cannot prove."""
+    token = os.environ.get("AGENT_MODEL_GOVERNOR_RESERVATION_TOKEN", "")
+    if not token:
+        raise ValueError("pair-reservation-missing")
+    from dispatch_contract import (
+        _governor_json, replica_batch_expectation,
+        resolve_model_governor_root,
+    )
+    from replica_batch_contract import verify_manifest
+    expected = replica_batch_expectation(
+        route_path, node_id, getattr(args, "action", ""),
+        attempt_id=getattr(args, "attempt_id", ""),
+        parent_attempt_id=getattr(args, "parent_attempt_id", ""),
+        harness=harness,
+        fallback_hop=getattr(args, "fallback_hop", ""),
+        fallback_ordinal=getattr(args, "fallback_ordinal", None),
+        assignment_sha256=("sha256:" + hashlib.sha256(
+            str(getattr(args, "prompt_text", "")).encode("utf-8")).hexdigest()
+            if isinstance(getattr(args, "prompt_text", None), str) else ""),
+    )
+    if expected is None:
+        raise ValueError("pair-reservation-not-applicable")
+    governor_root = resolve_model_governor_root(args.artifact_root)
+    governor = Path(args.agent_home) / "utilities" / "model-worker-governor.py"
+    payload = _governor_json([
+        sys.executable, str(governor), "--root", str(governor_root),
+        "reservation-check", "--token", token, "--class", "dispatch",
+    ], allow_absent=True)
+    if payload.get("state") != "unclaimed":
+        raise ValueError("pair-reservation-not-unclaimed")
+    route_authority.require_batch_reservation(payload, expected)
+    manifest, _, _ = verify_manifest(payload.get("batch_manifest"))
+    manifest_members = manifest.get("members")
+    if not isinstance(manifest_members, list) or len(manifest_members) != 2:
+        raise ValueError("pair-manifest-cardinality-mismatch")
+    return manifest_members
+
+
+def _review_producers(args: argparse.Namespace) -> list[str]:
+    """The producer models of the review leg this launch starts (`review_producer_models`); [] for
+    any other launch or a record that cannot be read."""
+    route_path = getattr(args, "route_file", None) or getattr(
+        getattr(args, "owner_route_binding", None), "route_file", None)
+    node_id = getattr(args, "route_node", None)
+    if not route_path or not node_id:
+        return []
+    try:
+        from model_profile import review_producer_models
+        route = json.loads(Path(route_path).read_text(encoding="utf-8"))
+        current = next(node for node in route.get("nodes", []) if node.get("id") == node_id)
+        jobs = (Path(args.jobs) if getattr(args, "jobs", None)
+                else resolve_dispatch_state_root(args.agent_home) / "jobs.log")
+        return review_producer_models(route, current, jobs)
+    except Exception:  # noqa: BLE001 -- an unreadable record only leaves the comparison out
+        return []
+
+
+def _review_model_turn(args, context, *, route, route_path, current, harness, hint, producers, jobs) -> None:
+    """Decide a review leg's model here, from the shared plan (`review_rotation_plan`) and the usage
+    this launcher sees. A selector's or batch's hint is only compared with that plan, and its
+    absence says nothing, so a first start, a resumed start and a rerun of the same leg decide the
+    same way. ``searched`` marks a leg the plan looked for another model for and found none usable;
+    ``selected`` a person-selected tier."""
+    from model_config import resolve_config
+    from model_profile import review_producer_models, review_rotation_plan
+    from dispatch_capacity_evidence import usage_states
+    node_id = current.get("id")
+    context["sibling_model"] = "|".join(producers)
+    legs = [{"id": node_id, "harness": harness, "profile": str(args.model_profile),
+             "index": int(current.get("parallel_leg_index", 0)), "producers": producers}]
+    group_key = "parallel_group" if current.get("parallel_group") else "replica_group"
+    group = current.get(group_key)
+    try:
+        if group:
+            members = [node for node in route.get("nodes", []) if node.get(group_key) == group]
+            if len(members) != 2:
+                raise ValueError("pair-cardinality-mismatch")
+            manifest_members = _verified_pair_manifest(args, route_path, node_id, harness)
+            if sum(member.get("route_node") == node_id for member in manifest_members) != 1:
+                raise ValueError("pair-manifest-current-member-mismatch")
+            siblings = [member for member in manifest_members if member.get("route_node") != node_id]
+            if len(siblings) != 1:
+                raise ValueError("pair-manifest-sibling-member-mismatch")
+            sibling = next(node for node in members if node.get("id") == siblings[0].get("route_node"))
+            if sibling.get("model_profile") != siblings[0].get("model_profile"):
+                raise ValueError("pair-sealed-profile-mismatch")
+            legs.append({"id": sibling.get("id"), "harness": str(siblings[0].get("harness")),
+                         "profile": str(sibling.get("model_profile")),
+                         "index": int(sibling.get("parallel_leg_index", 1)),
+                         "producers": review_producer_models(route, sibling, jobs)})
+        configs: dict = {}
+
+        def config_for(name):
+            if name not in configs:
+                configs[name] = resolve_config(name, source_root=ROOT)[0]
+            return configs[name]
+
+        entry = review_rotation_plan(legs, config_for=config_for)[node_id]
+        candidate = entry["candidate"]
+        if hint and (candidate is None or hint != candidate["profile"]):
+            context["detail"] = f"hint-differs-from-plan:{hint}"
+        if entry["status"] == "same-model-selected":
+            context.update({"status": "same-model-selected", "selected": True})
+            return
+        if not candidate:
+            # distinct, same-model (no other model a step down) or unavailable (a pair clash)
+            context.update({"status": entry["status"],
+                            "searched": entry["status"] in ("same-model", "unavailable")})
+            return
+        state = usage_states(jobs, profile=candidate["profile"], models={harness: candidate["model"]},
+                             recheck=False).get(harness, "unknown")
+        if str(state).startswith("limited("):
+            context.update({"status": "same-model" if entry["status"] == "producer" else "target-limited",
+                            "searched": True})
+            return
+        context.update({"profile": candidate["profile"], "status": "rotated"})
+    except Exception as exc:
+        context["profile"] = str(args.model_profile or "")
+        if context.get("status") != "target-limited":
+            context["status"] = "unverified-kept-sealed"
+        context["detail"] = str(exc)[:200]
 
 
 def _route_guard_refusal(stderr: str, *, returncode: int = 65,

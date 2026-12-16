@@ -45,11 +45,15 @@ ANSWER_WORDS = {
            "no": ("no",)},
     "ko": {"yes": ("진행", "진행해", "진행한다", "진행합니다", "예", "네"),
            "lead": ("이대로", "그대로", "제안대로", "권장대로", "권장안대로", "기존 지시대로", "예,", "네,"), "tail": (),
+           "exact_yes": ("예, 권장안대로", "네, 권장안대로", "예, 제안대로", "네, 제안대로",
+                         "예, 권장안대로 진행", "네, 권장안대로 진행", "예, 제안대로 진행", "네, 제안대로 진행"),
            "no": ("아니오", "아니요", "아니")},
 }
 _YES = frozenset(" ".join(part for part in (lead, core, tail) if part)
                  for words in ANSWER_WORDS.values() for core in words["yes"]
                  for lead in ("", *words["lead"]) for tail in ("", *words["tail"]))
+# Complete phrases do not take another lead or tail.
+_YES |= frozenset(phrase for words in ANSWER_WORDS.values() for phrase in words.get("exact_yes", ()))
 _NO = frozenset(word for words in ANSWER_WORDS.values() for word in words["no"])
 _EMPTY_OPEN = re.compile(r"(?i)\A(?:none(?: recorded)?|-|없음|해당 없음)[.。]?\Z")
 _KEEP = 4096                    # the most any cache holds, whether passes are marked or not

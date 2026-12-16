@@ -1823,6 +1823,8 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         "theme_mono", "shade", "shade_none", "shade_light", "shade_medium",
         # 11-15: the table popups' keys (the question popup's are the editor's own).
         "popup_keys", "popup_unfold", "popup_fold", "popup_route", "popup_route_page",
+        # A route's work basis, opened from its page.
+        "popup_basis", "popup_basis_open",
         # 11-17: the NOW popup's keys.
         "popup_now", "popup_now_page",
         # 11-21: the status popup's keys on its list screen (the document read whole has the keys every popup has).

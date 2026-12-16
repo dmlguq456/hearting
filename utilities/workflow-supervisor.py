@@ -4747,28 +4747,6 @@ def owner_completion_delivery(route, route_file, jobs_path, rows=None):
         return None
 
 
-def _launch_evidence(meta):
-    """What the registry says about the native start: ``True`` once the launch fence attested it
-    (``launch_started=1``, written right before the payload runs), ``False`` for a typed never-started
-    outcome, else ``None``. A log or prompt file on disk is not start evidence: both exist before launch."""
-    if meta.get("launch_started") == "1":
-        return True
-    if meta.get("launch_outcome") in {"never-launched", "reaped-before-publish"}:
-        return False
-    return None
-
-
-def _memory_reader_refusal():
-    """Why the caller may not read the memory delivery detail, or None. The detail is for the person
-    and the main session (the adopted direction); a registered worker keeps the ordinary status."""
-    import session_tidy
-    if session_tidy.is_worker() or os.environ.get("AGENT_SESSION_ROLE", "").lower() in {
-            "owner", "worker", "auxiliary", "reviewer"}:
-        return ("memory-detail-main-session-only: the memory delivery detail is read by the person and "
-                "the main session; a worker reads status without --memory/--attempt")
-    return None
-
-
 def _memory_delivery(route, rows, attempt=None, *, route_file=None, jobs_path=None):
     """Which saved preferences each attempt's stored prompt carried, why, and their state now (read-only).
 
@@ -4777,9 +4755,13 @@ def _memory_delivery(route, rows, attempt=None, *, route_file=None, jobs_path=No
     log is that attempt's own result and never stops the others. An explicit attempt whose settled row was
     moved to the registry archive is read from there, without restoring it. Whether a record still qualifies
     is judged for that attempt's own labels (from the route status loaded) and worktree.
+
+    The copy is read and judged the way the work basis panel and the resume assembly do
+    (``worker_bootstrap.read_kept_input`` and ``kept_input_evidence``): the same log folder check, digest,
+    strict UTF-8, start evidence and older-copy bounds. ``evidence`` is that judgement's word; an
+    ``unknown-*`` entry lists no record, which means unknown, not zero.
     """
     import worker_bootstrap as WB
-    from dispatch_log_retention import _prompt_name_for_log_name
     identity = route["route_id"]
     rows = list(rows or ())
     if attempt and jobs_path and not any(row["meta"].get("attempt_id") == attempt for row in rows):
@@ -4796,35 +4778,25 @@ def _memory_delivery(route, rows, attempt=None, *, route_file=None, jobs_path=No
                 or (attempt and aid != attempt)):
             continue
         seen.add(aid)
-        log = Path(str(meta.get("log_file") or ""))
-        name = _prompt_name_for_log_name(log.name, meta.get("harness")) if log.name else None
+        data, kept, mtime = WB.read_kept_input(jobs_path, meta, slug=row.get("slug"))   # bytes and time of one file
+        judged = WB.kept_input_evidence(data, kept, meta, aid, request=WB._route_request_of(meta))
         entry = {"attempt_id": aid, "node": meta.get("route_node"), "harness": meta.get("harness"),
-                 "unit": meta.get("unit"), "launched": _launch_evidence(meta), "evidence": "none",
-                 "records": [], "prompt": "prompt-not-kept"}
-        if name:
+                 "unit": meta.get("unit"), "launched": WB.attempt_launch_evidence(meta),
+                 "evidence": judged["evidence"], "records": [],
+                 "prompt": {"kept": "kept", "missing": "prompt-not-kept"}.get(kept, "prompt-unreadable")}
+        if judged["records"]:
             try:
-                with open(log.with_name(name), "rb") as handle:   # text and time from the one opened file
-                    mtime = os.fstat(handle.fileno()).st_mtime
-                    text = handle.read().decode("utf-8", "replace")
-                entry["prompt"] = "kept"
-            except FileNotFoundError:
-                text = None
-            except (OSError, ValueError):
-                text, entry["prompt"] = None, "prompt-unreadable"
-            if text is not None:
-                delivered = WB.parse_delivered_memory(text, aid)
-                try:
-                    labels = list(WB._work_style_labels(SimpleNamespace(
-                        worker_type=meta.get("worker_type"), unit=meta.get("unit"),
-                        route_file=str(route_file or meta.get("route_file") or ""), owner_route_binding=None)))
-                except Exception:
-                    labels = None
-                states = WB.memory_record_states(
-                    delivered["records"], datetime.fromtimestamp(mtime).isoformat(timespec="seconds"),
-                    labels=labels, worktree=row.get("worktree"), evidence=delivered["evidence"])
-                entry["evidence"] = delivered["evidence"]
-                entry["records"] = [{k: v for k, v in item.items() if k != "body"} | {"state": states[item["id"]]}
-                                    for item in delivered["records"]]
+                labels = list(WB._work_style_labels(SimpleNamespace(
+                    worker_type=meta.get("worker_type"), unit=meta.get("unit"),
+                    route_file=str(route_file or meta.get("route_file") or ""), owner_route_binding=None)))
+            except Exception:
+                labels = None
+            states = WB.memory_record_states(
+                judged["records"], datetime.fromtimestamp(mtime).isoformat(timespec="seconds"),
+                labels=labels, worktree=row.get("worktree"),
+                evidence=judged.get("delivered_evidence", judged["evidence"]))
+            entry["records"] = [{k: v for k, v in item.items() if k != "body"} | {"state": states[item["id"]]}
+                                for item in judged["records"]]
         report.append(entry)
     report.reverse()
     return report
@@ -4836,7 +4808,8 @@ def cmd_status(args):
     if not args.route and not given_attempt:
         raise SupervisorError("status needs --route, or --attempt alone to find its route")
     if getattr(args, "memory", False) or given_attempt:
-        refusal = _memory_reader_refusal()
+        import worker_bootstrap as WB
+        refusal = WB.memory_reader_refusal()
         if refusal:
             raise SupervisorError(refusal)
     try:   # an attempt id resolves through the same registry/archive lookup `--route` already accepts
@@ -4994,15 +4967,26 @@ def cmd_status(args):
                 print(f"delivery   {item['attempt_id']} {item['state']} {item['reason']}")
         for item in tier_notes:
             print(f"tier       {item['node']} {item[TIER_NOTE_KEY]}")
-        for entry in payload.get("memory_delivery") or []:
-            launch = {True: "launch attested", False: "prepared only, never launched",
-                      None: "launch not recorded"}[entry["launched"]]
-            print(f"memory     {entry['attempt_id']} {entry['node'] or '-'} {entry['harness'] or '-'}: "
-                  f"{len(entry['records'])} record(s), prompt {entry['prompt']}, {launch}, "
-                  f"evidence {entry['evidence']}")
-            for item in entry["records"]:
-                print(f"           {item['id']} [{item['form']}] {item['why'] or 'matched: (not recorded)'} -> {item['state']}")
+        for line in _memory_delivery_lines(payload.get("memory_delivery") or []):
+            print(line)
     return 0
+
+
+def _memory_delivery_lines(entries):
+    """The text form of ``_memory_delivery``. An unknown copy lists no record, which is not "0 records",
+    so it says ``records unknown`` instead of a count."""
+    lines = []
+    for entry in entries:
+        launch = {True: "launch attested", False: "prepared only, never launched",
+                  None: "launch not recorded"}[entry["launched"]]
+        counted = ("records unknown" if entry["evidence"].startswith("unknown")
+                   else f"{len(entry['records'])} record(s)")
+        lines.append(f"memory     {entry['attempt_id']} {entry['node'] or '-'} {entry['harness'] or '-'}: "
+                     f"{counted}, prompt {entry['prompt']}, {launch}, evidence {entry['evidence']}")
+        for item in entry["records"]:
+            lines.append(f"           {item['id']} [{item['form']}] {item['why'] or 'matched: (not recorded)'}"
+                         f" -> {item['state']}")
+    return lines
 
 
 def cmd_complete(args):

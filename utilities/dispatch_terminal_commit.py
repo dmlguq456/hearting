@@ -597,7 +597,8 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                                                   cost=_completion_cost(request, route),
                                                   corrections=completion_corrections(request.jobs, request.owner_attempt_id),
                                                   assessment=assessment, publication=publication, owner=owner,
-                                                  tier_notes=_tier_notes(request, route))
+                                                  tier_notes=_tier_notes(request, route),
+                                                  same_model=_same_model_reviews(request, route))
         if text:
             _write_exclusive(slot / work_intent.SUMMARY_NAME, text.encode())
     except Exception:  # noqa: BLE001 -- an existing or unrenderable summary keeps the delivery as it was
@@ -617,6 +618,26 @@ def _tier_notes(request, route) -> list:
             request.owner_attempt_id, str(route.get("route_id") or ""), str(route.get("route_hash") or ""))
         return top_stage_tier_notes(route, rows=[record.completion_metadata() for record in records],
                                     degradations=route_rows(route.get("route_id"), jobs=request.jobs))
+    except Exception:  # noqa: BLE001 -- an unreadable record leaves the summary without the line
+        return []
+
+
+def _same_model_reviews(request, route) -> list:
+    """`[(node, model, status)]` for each review leg of this route whose latest run judged with its
+    producer's model: `same-model` (the launcher looked and no other model was usable),
+    `same-model-selected` (the person's tier or model) or `same-model-unchecked` (it ran so without
+    that search); [] when unreadable."""
+    try:
+        from dispatch_registry_cache import registry_view
+        records = registry_view(Path(request.jobs)).completion_related(
+            request.owner_attempt_id, str(route.get("route_id") or ""), str(route.get("route_hash") or ""))
+        latest = {}
+        for record in records:
+            meta = record.completion_metadata()
+            if meta.get("route_node") and meta.get("launch_started") == "1":
+                latest[meta["route_node"]] = meta
+        return [(node, str(meta.get("model") or "-"), meta["model_diversity"]) for node, meta in latest.items()
+                if meta.get("model_diversity") in ("same-model", "same-model-selected", "same-model-unchecked")]
     except Exception:  # noqa: BLE001 -- an unreadable record leaves the summary without the line
         return []
 

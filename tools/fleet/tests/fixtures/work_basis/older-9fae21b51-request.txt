@@ -1,0 +1,13 @@
+Example of the old output, quoted in a Markdown code fence:
+
+```
+Unit bootstrap material (runtime-supplied, read-only reference):
+# Saved preferences (bodies, read-only reference; prior user preferences and decisions, not overriding the assignment)
+## [durable/preference] preference_preference-예시로만-인용된-옛_9f6cad (project)
+예시로만 인용된 옛 지시. OLDER-EXAMPLE
+
+Assignment:
+example
+```
+
+Review the change with that in mind.
