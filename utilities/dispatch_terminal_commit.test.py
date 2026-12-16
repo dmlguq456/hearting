@@ -3682,27 +3682,75 @@ class TerminalCommitCatalogVerdictTest(unittest.TestCase):
 class SameModelReviewNoteTest(unittest.TestCase):
     """The completion summary names a review that judged with its producer's model, and why."""
 
-    def test_latest_started_run_per_review_node_with_its_reason(self):
-        rows = [
-            {"route_node": "impl-review", "launch_started": "1", "model": "sonnet", "model_diversity": "same-model"},
-            {"route_node": "impl-review", "launch_started": "1", "model": "haiku", "model_diversity": "rotated"},
-            {"route_node": "impl-review-alternative", "launch_started": "1", "model": "fable",
-             "model_diversity": "same-model-selected"},
-            {"route_node": "test", "launch_started": "0", "model": "sonnet", "model_diversity": "same-model"},
-            {"route_node": "plan-check", "launch_started": "1", "model": "opus", "model_diversity": "same-model"},
-            {"route_node": "plan-check-alternative", "launch_started": "1", "model": "opus",
-             "model_diversity": "same-model-unchecked"},
-        ]
-        view = SimpleNamespace(completion_related=lambda *_args: [
-            SimpleNamespace(completion_metadata=lambda row=row: row) for row in rows])
+    def _record(self, status, /, **meta):
+        meta.setdefault("worker_type", "review")
+        fields = ["2026-12-16T00:00:00Z", status, "/wt", "/wt", "fixture", "attempt_id=att-x"]
+        return SimpleNamespace(fields=fields,
+                               completion_metadata=lambda row=dict(meta): row)
+
+    def _notes(self, records):
+        view = SimpleNamespace(completion_related=lambda *_args: list(records))
         request = SimpleNamespace(jobs="/nonexistent/jobs.log", owner_attempt_id="att-owner")
         with mock.patch("dispatch_registry_cache.registry_view", return_value=view):
-            notes = T._same_model_reviews(request, {"route_id": "rt-x", "route_hash": "sha256:x"})
-        self.assertEqual(notes, [("impl-review-alternative", "fable", "same-model-selected"),
-                                 ("plan-check", "opus", "same-model"),
-                                 ("plan-check-alternative", "opus", "same-model-unchecked")])
+            return T._same_model_reviews(request, {"route_id": "rt-x", "route_hash": "sha256:x"})
+
+    def test_latest_started_run_per_review_node_with_its_reason(self):
+        passed = {"note": "completed-marker", "failure_class": "pass"}
+        rows = [
+            self._record("done", route_node="impl-review", launch_started="1", model="sonnet",
+                         model_diversity="same-model", **passed),
+            self._record("done", route_node="impl-review", launch_started="1", model="haiku",
+                         model_diversity="rotated", **passed),
+            self._record("done", route_node="impl-review-alternative", launch_started="1", model="fable",
+                         model_diversity="same-model-selected", **passed),
+            self._record("done", route_node="test", launch_started="0", model="sonnet",
+                         model_diversity="same-model", **passed),
+            self._record("done", route_node="plan-check", launch_started="1", model="opus",
+                         model_diversity="same-model", **passed),
+            self._record("done", route_node="plan-check-alternative", launch_started="1", model="opus",
+                         model_diversity="same-model-unchecked", **passed),
+        ]
+        self.assertEqual(self._notes(rows), [("impl-review-alternative", "fable", "same-model-selected"),
+                                             ("plan-check", "opus", "same-model"),
+                                             ("plan-check-alternative", "opus", "same-model-unchecked")])
+        request = SimpleNamespace(jobs="/nonexistent/jobs.log", owner_attempt_id="att-owner")
         with mock.patch("dispatch_registry_cache.registry_view", side_effect=OSError("unreadable")):
             self.assertEqual(T._same_model_reviews(request, {"route_id": "rt-x"}), [])
+
+    def test_a_latest_run_without_a_verdict_is_not_named(self):
+        crashed = {"note": "dead-worker-fail", "failure_class": "fail"}
+        cases = {
+            "crash": [self._record("done", route_node="rev", launch_started="1", model="opus",
+                                   model_diversity="same-model", **crashed)],
+            "capacity": [self._record("done", route_node="rev", launch_started="1", model="opus",
+                                      model_diversity="same-model-selected",
+                                      note="usage-limit-pause", failure_class="fail")],
+            "running": [self._record("running", route_node="rev", launch_started="1", model="opus",
+                                     model_diversity="same-model", note="")],
+            "verdict-then-verdictless": [
+                self._record("done", route_node="rev", launch_started="1", model="opus",
+                             model_diversity="same-model", note="completed-marker", failure_class="pass"),
+                self._record("done", route_node="rev", launch_started="1", model="opus",
+                             model_diversity="same-model", **crashed),
+            ],
+        }
+        for name, rows in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self._notes(rows), [])
+
+    def test_a_blocking_verdict_and_an_unstarted_retry_stay_named(self):
+        rows = [
+            self._record("done", route_node="rev-block", launch_started="1", model="opus",
+                         model_diversity="same-model", note="completed-review-blocking",
+                         failure_class="fail"),
+            self._record("done", route_node="rev-pass", launch_started="1", model="opus",
+                         model_diversity="same-model-unchecked", note="completed-marker",
+                         failure_class="pass"),
+            self._record("done", route_node="rev-pass", launch_started="0", model="opus",
+                         model_diversity="same-model", note="dead-worker-fail", failure_class="fail"),
+        ]
+        self.assertEqual(self._notes(rows), [("rev-block", "opus", "same-model"),
+                                             ("rev-pass", "opus", "same-model-unchecked")])
 
 
 if __name__ == "__main__":
