@@ -9,6 +9,7 @@ import errno
 import fcntl
 import io
 import importlib.util
+import itertools
 import json
 import os
 import select
@@ -2233,6 +2234,31 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         for ref in stale:
             row = peer_message._read_pending(ref)
             self.assertEqual((row["state"], row.get("rpc_claim")), ("pending", None))
+
+    def test_opencode_post_tool_hook_keeps_acceptance_order_over_filename_order(self):
+        # R12: messages stack in acceptance order. Filenames are ref hashes, so
+        # descending refs make filename order the reverse of acceptance order;
+        # the three-claim PostToolUse boundary must still take the oldest first.
+        recipient = dict(self.recipient, harness="opencode", session_id="recipient-opencode")
+        counter = itertools.count()
+
+        def descending(nbytes):
+            return "%0*x" % (2 * nbytes, 0xFFFFFF - next(counter))
+
+        with mock.patch("secrets.token_hex", side_effect=descending):
+            stale, live = self.hook_rows_with_stale_front(recipient, 4)
+        self.assertEqual(sorted(live), list(reversed(live)))
+        texts = {ref: peer_message._read_pending(ref)["text"] for ref in stale + live}
+        first = self.hook_boundary(recipient, set(stale), "PostToolUse")
+        self.assertEqual(first, "\n\n".join(texts[ref] for ref in live[:3]))
+        self.assertEqual([peer_message._read_pending(ref)["state"] for ref in live],
+                         ["received"] * 3 + ["pending"])
+        second = self.hook_boundary(recipient, set(stale), "PostToolUse")
+        self.assertEqual(second, texts[live[3]])
+        self.assertEqual([peer_message._read_pending(ref)["state"] for ref in live], ["received"] * 4)
+        self.assertEqual(self.hook_boundary(recipient, set(stale), "PostToolUse"), "")
+        # A round does not rewrite or re-claim the stale rows it skipped.
+        self.assertEqual([peer_message._read_pending(ref)["state"] for ref in stale], ["pending"] * 3)
 
     def test_hook_row_whose_check_raises_stays_pending_and_the_boundary_goes_on(self):
         # A resume notice whose observation is unknown makes the check raise; the boundary

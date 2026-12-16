@@ -6048,7 +6048,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
     body_boundary = claude or (
         recipient["harness"] == "opencode" and native_delivery and event == "PostToolUse")
     if body_boundary:
-        candidates = sorted(rows, key=_peer_order_key) if claude else rows
+        candidates = sorted(rows, key=_peer_order_key)
         batch_refs = set()
         waiting_senders = set()
         for row in candidates:
