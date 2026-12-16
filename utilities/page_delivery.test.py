@@ -43,7 +43,7 @@ HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Geck
 # outside Hearting takes 25 seconds). FAKE_SSH_SLOW_AT and FAKE_SSH_SLOW: the
 # choosing call pauses that many seconds before that text. FAKE_SSH_RECV_FROM and
 # FAKE_SSH_RECV_TO: the receiving call has its first FROM replaced with TO (a pause
-# at one point of it, to run two hand-overs at once). FAKE_SSH_PAUSE_IN
+# at one point of it, to run two hand-overs at once); FAKE_SSH_RECV_FROM2/_TO2 a second one. FAKE_SSH_PAUSE_IN
 # (`<member>:<bytes>`) with FAKE_SSH_FLAGS (a folder): the stream stops that far
 # into the member, says so with `paused` there, and goes on once `go` appears
 # (a send still streaming while another starts). FAKE_SSH_TAR_LOG: a folder
@@ -73,7 +73,7 @@ if mode == 'flip':
 if mode == 'extra':
     command = command.replace('tar -xf -;', 'tar -xf -; printf x > extra.bin;')
 if mode == 'index-fail':
-    command = command.replace('elif mv -f', 'elif false')
+    command = command.replace('elif put "$wk/index.html"', 'elif false && put "$wk/index.html"')
 if mode == 'listing-cut':
     command = command.replace('@@end', '@@cut')
 if mode == 'slow-walk':
@@ -81,10 +81,11 @@ if mode == 'slow-walk':
 if mode == 'race':
     command = command.replace('&& mv "$rx" "$store/v/$ver"; then',
                               '&& cp -R "$rx" "$store/v/$ver" && mv "$rx" "$store/v/$ver"; then')
-recv_from = os.environ.get('FAKE_SSH_RECV_FROM')
-if recv_from and 'tar -xf' in command:
-    assert recv_from in command, recv_from
-    command = command.replace(recv_from, os.environ['FAKE_SSH_RECV_TO'], 1)
+for suffix in ('', '2'):
+    recv_from = os.environ.get('FAKE_SSH_RECV_FROM' + suffix)
+    if recv_from and 'tar -xf' in command:
+        assert recv_from in command, recv_from
+        command = command.replace(recv_from, os.environ['FAKE_SSH_RECV_TO' + suffix], 1)
 slow_at = os.environ.get('FAKE_SSH_SLOW_AT')
 if slow_at and '@@scan' in command:
     command = command.replace(slow_at, 'sleep %s; %s' % (os.environ.get('FAKE_SSH_SLOW', '5'), slow_at), 1)
@@ -660,6 +661,11 @@ class ShowTests(unittest.TestCase):
     def delivery(self, rid):
         return json.loads((self.store(rid) / 'delivery.json').read_text(encoding='utf-8'))
 
+    def receiving(self, rid):
+        """The sends' own receiving folders left in the delivery (the shared `incoming/` itself stays)."""
+        incoming = self.store(rid) / 'incoming'
+        return sorted(p.name for p in incoming.iterdir()) if incoming.is_dir() else []
+
     def opened(self, rid, version_id, rel):
         """A file read through a version's fixed path below the laptop folder."""
         state = self.delivery(rid)
@@ -811,7 +817,7 @@ class ShowTests(unittest.TestCase):
         old = time.time() - 11 * 60
         os.utime(cut[0], (old, old))
         self.show_json(str(self.page))
-        self.assertFalse((self.store(rid) / 'incoming').exists())
+        self.assertEqual(self.receiving(rid), [])
 
     def test_the_same_version_again_keeps_both_ids_and_makes_nothing_new(self):
         self.laptop_config()
@@ -826,7 +832,7 @@ class ShowTests(unittest.TestCase):
         self.assertEqual([len(sent) for sent in self.payloads(log)], [6, 0])
         self.assertEqual(sorted(p.name for p in (self.store(rid) / 'v').iterdir()), [version])
         self.assertEqual(sorted(p.name for p in (self.store(rid) / 'manifests').iterdir()), [version + '.json'])
-        self.assertFalse((self.store(rid) / 'incoming').exists())
+        self.assertEqual(self.receiving(rid), [])
         self.assertEqual(sorted(p.name for p in (self.laptop_home / 'agent_delivery').iterdir()),
                          ['.hearting-delivery', 'analysis', 'index.html'])
         after = self.delivery(rid)
@@ -1007,7 +1013,7 @@ class ShowTests(unittest.TestCase):
             done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': member})
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout, member)
-            self.assertFalse((self.store(rid) / 'incoming').exists(), member)
+            self.assertEqual(self.receiving(rid), [], member)
             self.assertEqual(self.leftovers(rid), [], member)
             return done
 
@@ -1071,7 +1077,7 @@ class ShowTests(unittest.TestCase):
         result = deliver('printf "@@inventoried')
         self.assertEqual((result['state'], result['sent'], result['reused'], result['matched']), ('mismatch', 0, True, 5))
         self.assertEqual(result['device_changes'], {'changed': ['style.css'], 'missing': [], 'extra': []})
-        self.assertFalse((self.store(rid) / 'incoming').exists())
+        self.assertEqual(self.receiving(rid), [])
         state = self.delivery(rid)
         self.assertEqual(state['versions'][one]['verified_at'], before['versions'][one]['verified_at'])
         self.assertEqual(state['versions'][one]['device_changes']['changed'], ['style.css'])
@@ -1083,7 +1089,7 @@ class ShowTests(unittest.TestCase):
         self.assertEqual((result['state'], result['reason']), ('missing', 'slow'))
         self.assertNotIn('sent', result)
         self.assertEqual((self.store(rid) / 'delivery.json').read_bytes(), written)
-        self.assertFalse((self.store(rid) / 'incoming').exists())
+        self.assertEqual(self.receiving(rid), [])
 
     def test_an_unreadable_state_file_is_kept_and_no_version_drops_out(self):
         self.laptop_config()
@@ -1114,7 +1120,7 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(bundle['laptop']['state'], 'arrived')
         self.assertFalse((self.store(rid) / 'v' / one / one).exists())
         self.assertEqual(sorted(p.name for p in (self.store(rid) / 'v').iterdir()), [one])
-        self.assertFalse((self.store(rid) / 'incoming').exists())
+        self.assertEqual(self.receiving(rid), [])
         self.assertEqual(self.leftovers(rid), [])
         self.assertEqual(self.opened(rid, one, '영상/clip.mp4'), self.video)
 
@@ -1124,6 +1130,7 @@ class ShowTests(unittest.TestCase):
         rid, one = first['id'], first['laptop']['version_id']
         outside = self.base / 'outside'
         outside.mkdir()
+        (self.store(rid) / 'incoming').rmdir()                                 # the shared folder, empty
         (self.store(rid) / 'incoming').symlink_to(outside)
         (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
         done = self.run_show(str(self.page))
@@ -1290,7 +1297,7 @@ class ShowTests(unittest.TestCase):
         self.assertEqual((late['state'], late['device_changes']['changed']), ('mismatch', ['style.css']))
         self.assertEqual(sorted(p.name for p in (self.store(rid) / 'v').iterdir()), [version])
         self.assertFalse((self.store(rid) / 'v' / version / version).exists())
-        self.assertFalse((self.store(rid) / 'incoming').exists())              # the first one's own copy is gone
+        self.assertEqual(self.receiving(rid), [])              # the first one's own copy is gone
         state = self.state_matches_disk(rid)
         self.assertEqual(state['verified']['version_id'], version)
 
@@ -1362,7 +1369,7 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(state['target']['version_id'], third['version_id'])  # the latest hand-over
         for r in ends + [third]:
             self.assertTrue(self.published_matches(rid, r['version_id']))
-        self.assertFalse((self.store(rid) / 'incoming').exists())
+        self.assertEqual(self.receiving(rid), [])
 
     def test_a_state_written_from_an_older_look_is_written_again(self):
         """A send builds the state, another publishes before the first writes it: the first reads again and rewrites."""
@@ -1373,9 +1380,9 @@ class ShowTests(unittest.TestCase):
         flags.mkdir()
         (self.page / 'notes.txt').write_text('two', encoding='utf-8')
         slow = self.start_show(str(self.page), extra={
-            'FAKE_SSH_RECV_FROM': 'mv -f "$wk/delivery.json" "$store/delivery.json" || return 1',
-            'FAKE_SSH_RECV_TO': f'[ -e {flags}/go ] || {{ touch {flags}/built; while [ ! -e {flags}/go ]; do sleep 0.1; done; }}; '
-                                'mv -f "$wk/delivery.json" "$store/delivery.json" || return 1'})
+            'FAKE_SSH_RECV_FROM': 'build && put "$wk/delivery.json"',
+            'FAKE_SSH_RECV_TO': f'build && {{ [ -e {flags}/go ] || {{ touch {flags}/built; while [ ! -e {flags}/go ]; '
+                                'do sleep 0.1; done; }; } && put "$wk/delivery.json"'})
         self.wait_for(flags / 'built')                                         # built from what it saw, not yet written
         (self.page / 'notes.txt').write_text('three', encoding='utf-8')
         three = self.show_json(str(self.page))['bundle']['laptop']
@@ -1406,7 +1413,7 @@ class ShowTests(unittest.TestCase):
         old = time.time() - 11 * 60
         os.utime(cut, (old, old))
         self.show_json(str(self.page))
-        self.assertFalse((self.store(rid) / 'incoming').exists())              # its version is there: cleared by age
+        self.assertEqual(self.receiving(rid), [])              # its version is there: cleared by age
         self.state_matches_disk(rid)
 
     def test_a_resumed_send_copies_from_the_cut_copy_holding_the_most_files_of_the_page(self):
@@ -1438,6 +1445,177 @@ class ShowTests(unittest.TestCase):
         state = self.state_matches_disk(rid)
         self.assertEqual(state['verified']['version_id'], other['version_id'])
         self.assertTrue(self.published_matches(rid, other['version_id']))
+
+    # -- the edges of the lock-free structure: clearing, writing, the sender's records, the order --------
+    def test_a_copy_cut_a_day_ago_is_resumed_at_the_first_try(self):
+        """가: leftovers are cleared only once the send's own work is done, never what it copies from."""
+        self.laptop_config()
+        log = self.tar_log()
+        self.run_show(str(self.page), '--name', 'analysis',
+                      extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': '영상/clip.mp4', 'FAKE_SSH_TAR_LOG': str(log)})
+        rid = self.registered_id()
+        cut = next((self.store(rid) / 'incoming').iterdir())
+        day = time.time() - 25 * 3600
+        os.utime(cut, (day, day))
+        again = self.show_json(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']['laptop']
+        self.assertEqual((again['state'], again['sent']), ('arrived', 1))
+        self.assertEqual(self.payloads(log)[-1], ['영상/clip.mp4'])
+        self.assertTrue(cut.exists())                       # what it copied from stays for now
+        self.show_json(str(self.page))
+        self.assertEqual(self.receiving(rid), [])           # the next send clears it by age
+
+    def test_a_send_that_starts_while_another_ends_keeps_its_place(self):
+        """가: a shared folder is never removed, so a send making its own place in it is never broken."""
+        self.laptop_config()
+        self.show_json(str(self.page), '--name', 'analysis')
+        rid = self.registered_id()
+        (self.page / 'notes.txt').write_text('two', encoding='utf-8')
+        older, flags = self.streaming(str(self.page))      # its folder is the only one in incoming/
+        (self.page / 'notes.txt').write_text('three', encoding='utf-8')
+        held = self.base / 'held'
+        held.mkdir()
+        newer = self.start_show(str(self.page), extra={
+            'FAKE_SSH_RECV_FROM': 'mkdir "$rx"',
+            'FAKE_SSH_RECV_TO': f'touch {held}/at; while [ ! -e {held}/go ]; do sleep 0.1; done; mkdir "$rx"'})
+        self.wait_for(held / 'at')
+        self.assertEqual(self.finish(older, flags)['state'], 'arrived')     # its folder became v/<version>
+        (held / 'go').touch()
+        out, err = newer.communicate(timeout=120)
+        last = json.loads(out)['bundle']['laptop']
+        self.assertEqual(last['state'], 'arrived', err)
+        self.assertEqual(self.state_matches_disk(rid)['verified']['version_id'], last['version_id'])
+
+    def test_a_send_that_cannot_write_its_state_did_not_arrive_and_the_next_one_does(self):
+        """나: nothing shared changes unless written whole; a send whose state could not be written did not arrive."""
+        self.laptop_config()
+        full = self.run_show(str(self.page), '--name', 'analysis', extra={      # the disk fills right after publishing
+            'FAKE_SSH_RECV_FROM': 'build() { ',
+            'FAKE_SSH_RECV_TO': 'build() { [ "$publish" = 1 ] && { trap "" XFSZ; ulimit -f 0; }; '})
+        self.assertIn('Laptop: not delivered (the copy stopped)', full.stdout)
+        self.assertNotIn('Link (laptop file)', full.stdout)
+        rid = self.registered_id()
+        store = self.store(rid)
+        version = next((store / 'v').iterdir()).name                          # published: it stays
+        self.assertEqual(self.delivery(rid)['target']['state'], 'receiving')  # the state before, whole
+        self.assertEqual([p.name for p in (store / 'meta').iterdir() if p.stat().st_size == 0]
+                         if (store / 'meta').exists() else [], [])
+        self.assertNotEqual(self.show_json('--status', rid)['bundles'][0]['states'], ['arrived'])
+        again = self.show_json(str(self.page))['bundle']                       # space is back
+        self.assertEqual((again['laptop']['state'], again['laptop']['sent'], again['laptop']['version_id']),
+                         ('arrived', 0, version))
+        state = self.state_matches_disk(rid)
+        self.assertEqual((state['verified']['version_id'], state['versions'][version]['openable']), (version, True))
+
+    def test_a_send_whose_own_record_cannot_be_written_did_not_arrive(self):
+        """나: this send's own record is part of what it writes; without it, it did not arrive."""
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']['laptop']
+        rid = self.registered_id()
+        records = self.store(rid) / 'tx' / first['version_id']
+        records.chmod(0o555)
+        self.addCleanup(records.chmod, 0o755)
+        again = self.show_json(str(self.page))['bundle']['laptop']
+        self.assertEqual((again['state'], again['reason']), ('missing', 'copy-failed'))
+        records.chmod(0o755)
+        self.assertEqual(self.show_json(str(self.page))['bundle']['laptop']['state'], 'arrived')
+        self.assertEqual(self.delivery(rid)['target']['state'], 'verified')
+
+    def test_an_earlier_hand_over_ending_later_never_takes_back_the_record(self):
+        """다: what a send handed over later recorded is not replaced by what an earlier one ends with."""
+        self.laptop_config()
+        older, flags = self.streaming(str(self.page), '--name', 'analysis')
+        rid = self.registered_id()
+        newer = self.show_json(str(self.page))['bundle']['laptop']            # same content, arrives
+        os.killpg(int((flags / 'pid').read_text()), signal.SIGKILL)            # the earlier one's connection drops
+        (flags / 'go').touch()
+        out, _ = older.communicate(timeout=120)
+        self.assertNotEqual(json.loads(out)['bundle']['laptop']['state'], 'arrived')
+        status = self.show_json('--status', rid)['bundles'][0]
+        self.assertEqual((status['states'], status['laptop']['state'], status['laptop']['version_id']),
+                         (['arrived'], 'arrived', newer['version_id']))
+        # What opens, as an earlier hand-over saw it before a later one published, never replaces the later view.
+        (self.page / 'notes.txt').write_text('older content', encoding='utf-8')
+        held = self.base / 'held'
+        held.mkdir()
+        last_line = '[ "$publish" = 1 ] || [ "$changed" = 1 ]'
+        early = self.start_show(str(self.page), extra={
+            'FAKE_SSH_RECV_FROM': last_line,
+            'FAKE_SSH_RECV_TO': f'touch {held}/said; while [ ! -e {held}/go ]; do sleep 0.1; done; {last_line}'})
+        self.wait_for(held / 'said')                                          # it has said what opens: its version
+        (self.page / 'notes.txt').write_text('newer content', encoding='utf-8')
+        late = self.show_json(str(self.page))['bundle']['laptop']
+        (held / 'go').touch()
+        out, err = early.communicate(timeout=120)
+        self.assertEqual(json.loads(out)['bundle']['laptop']['current']['version_id'],
+                         json.loads(out)['bundle']['laptop']['version_id'], err)
+        status = self.show_json('--status', rid)['bundles'][0]
+        self.assertEqual((status['laptop']['version_id'], status['laptop_current']['version_id']),
+                         (late['version_id'], late['version_id']))
+
+    def test_the_hand_over_order_only_grows_even_when_the_clock_goes_back(self):
+        """라: hand-overs of a page are ordered by a value that only grows, not by the clock as it reads."""
+        self.laptop_config()
+        clock = self.base / 'clock'
+        clock.mkdir()
+        (clock / 'sitecustomize.py').write_text(
+            "import os, time\nif os.environ.get('FAKE_CLOCK_OFFSET'):\n"
+            "    _real, _off = time.time, float(os.environ['FAKE_CLOCK_OFFSET'])\n"
+            "    time.time = lambda: _real() + _off\n")
+        (self.page / 'notes.txt').write_text('OLD', encoding='utf-8')
+        first = self.show_json(str(self.page), '--name', 'analysis',
+                               extra={'PYTHONPATH': str(clock), 'FAKE_CLOCK_OFFSET': '600'})['bundle']
+
+        def record():
+            registry = json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles']
+            return next(r for r in registry.values() if r['id'] == first['id'])
+        ahead = record()
+        (self.page / 'notes.txt').write_text('NEW', encoding='utf-8')
+        second = self.show_json(str(self.page), extra={'PYTHONPATH': str(clock), 'FAKE_CLOCK_OFFSET': '0'})['bundle']
+        self.assertEqual(second['laptop']['state'], 'arrived')
+        rid = first['id']
+        state = self.state_matches_disk(rid)
+        self.assertEqual(state['verified']['version_id'], second['laptop']['version_id'])
+        self.assertEqual((self.laptop_home / 'agent_delivery' / 'analysis' / 'notes.txt').read_text(), 'NEW')
+        status = self.show_json('--status', rid)['bundles'][0]
+        self.assertEqual(status['laptop_current']['version_id'], second['laptop']['version_id'])
+        self.assertLess(record()['updated'], ahead['updated'])                # the clock as it read, kept for browsers
+        self.assertGreater(record()['order'], ahead['order'])
+
+    def test_a_copy_that_went_inside_a_published_version_is_no_change_there(self):
+        """마: a send's own copy inside a published version a moment is not a change there, and goes by age."""
+        self.laptop_config()
+        held = self.base / 'held'
+        held.mkdir()
+        check = 'if [ "$clean" = 1 ] && [ "$torn" = 0 ]'
+        inside = 'if [ -d "$store/v/$ver/$ver.$n" ]; then'
+        slow = self.start_show(str(self.page), '--name', 'analysis', extra={
+            'FAKE_SSH_RECV_FROM': check,
+            'FAKE_SSH_RECV_TO': f'touch {held}/checked; while [ ! -e {held}/go ]; do sleep 0.1; done; {check}',
+            'FAKE_SSH_RECV_FROM2': inside,
+            'FAKE_SSH_RECV_TO2': f'echo $$ > {held}/pid; touch {held}/inside; while true; do sleep 0.1; done; {inside}'})
+        self.wait_for(held / 'checked')
+        rid = self.registered_id()
+        version = self.show_json(str(self.page))['bundle']['laptop']['version_id']    # publishes first
+        (held / 'go').touch()
+        self.wait_for(held / 'inside')
+        published = self.store(rid) / 'v' / version
+        traces = [p for p in published.iterdir() if p.name.startswith(version + '.')]
+        self.assertEqual(len(traces), 1)
+        for _ in range(2):          # at that moment, and after its laptop side died there
+            done = self.run_show(str(self.page))
+            self.assertIn('Laptop: arrival confirmed', done.stdout)
+            self.assertNotIn('files changed or removed there', done.stdout)
+            self.assertNotIn('device_changes', self.delivery(rid)['versions'][version])
+            if (held / 'pid').exists() and slow.poll() is None:
+                os.kill(int((held / 'pid').read_text()), signal.SIGKILL)
+                slow.communicate(timeout=60)
+        self.assertTrue(traces[0].exists())
+        old = time.time() - 11 * 60
+        os.utime(traces[0], (old, old))
+        self.show_json(str(self.page))
+        self.assertFalse(traces[0].exists())                                  # cleared by age
+        self.assertTrue(self.published_matches(rid, version))
+        self.assertEqual(sorted(p.name for p in published.iterdir() if p.name.startswith(version)), [])
 
     def test_a_page_with_nothing_whole_has_no_link_in_a_list_another_hand_over_writes(self):
         self.laptop_config()

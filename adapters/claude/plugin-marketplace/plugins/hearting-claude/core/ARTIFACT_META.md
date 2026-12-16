@@ -692,21 +692,29 @@ and files changed there since are recorded, never written over. A version
 opens only while every file its list names is on the laptop (changed content
 opens as an edited copy): `openable` is read for every version, and `verified`
 and the alias follow, of the whole versions, the one handed over last among
-those that arrived (the sender's order, never the laptop's clock), else the
-newest, or nothing. **Sends may overlap and none waits**: no two write the
+those that arrived, else the newest, or nothing. The order of hand-overs is the
+sender's own: each hand-over of a page gets a value strictly above the one
+before it, whatever the clocks say. **Sends may overlap and none waits**: no two write the
 same place. A send writes only into its own folder and records; a version is
 published by one rename of a folder checked whole, and when another send
 published it first (ours lands inside it) only ours is taken out and theirs is
-checked. `delivery.json`, the alias and the list are not edited but worked out
-again from what is on the disk (the version folders, their lists, the records
-of each hand-over) and replaced whole, then read again and rewritten if the
-disk changed meanwhile (at most three times), so whichever send writes last
-the same disk gives the same state, and a version handed over earlier that
-ends later never takes back what opens. Nothing looks at processes on the
-laptop: a folder left by a send that is gone is cleared by age only (a day, or
-ten minutes once its version is published), and a send whose folder was
-cleared while it ran fails or finds the version published; it never publishes
-wrongly or loses a file there. The stream is unpacked only inside the send's
+checked; that copy is never counted as a file of the version. `delivery.json`,
+the alias and the list are not edited but worked out again from what is on
+the disk (the version folders, their lists, the records of each hand-over) and
+replaced whole, then read again and rewritten if the disk changed meanwhile
+(at most three times), so whichever send writes last the same disk gives the
+same state, and a version handed over earlier that ends later never takes back
+what opens. Every file there that sends share changes only by one rename of a
+copy written in full; a send that could not write the state, the alias or its
+own record did not arrive (what it published stays, and the next send finds
+it there). Nothing looks at processes on the laptop: once a send has done all
+its own work it clears, by age only and never failing for it, the folders left
+by sends that are gone (a day, or ten minutes once their version is published),
+never the one it copied from nor a folder others share; a send whose folder
+was cleared while it ran fails or finds the version published; it never
+publishes wrongly or loses a file there. On this computer, a send handed over
+earlier never replaces what one handed over later recorded, and a version
+that arrived is not recorded as failed by a later failure of the same version. The stream is unpacked only inside the send's
 own folder, never in the laptop folder itself; the command's size does not grow with the versions
 kept. A file whose name holds a backslash cannot be opened here and is left
 out, named in the output; an entry page named so is not sent, and the output
