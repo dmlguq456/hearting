@@ -329,7 +329,7 @@ class ThreeSessionDiscussion(requests.Fixture):
         self.assertEqual(self.transfer_roles(), [(left, "request")])
         hint = f"request={left} delivery=refused next={pr.REQUEST_COMMAND} {left} --discussion"
         self.assertIn(hint, out.splitlines())
-        argv = shlex.split(hint.partition(" next=")[2])[2:]
+        argv = shlex.split(hint.partition(" next=")[2])[len(shlex.split(pr.REQUEST_COMMAND)) - 1:]
         rc, out = self.cli(A, *argv)
         self.assertEqual(rc, 0, out)
         self.assertEqual(pr._record_ids(), {left, right})

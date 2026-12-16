@@ -235,7 +235,7 @@ for(const rs of [routes,[]]){
   // 12-01: the work tab keeps one request; the count `+11` stays on the zone rule (or the lower border) and presses to the requests tab.
   // 12-02 (the work tab's boxes): the work tab shows no request, so no count of folded ones either: at height 14 its routes stand whole in their zone's box (the
   // box takes the rows the request zone took: `max` 2 → 0), a press on the box's top line opens the ROUTE popup, and nothing in the middle shows the requests or MESSAGES.
-  const start=draw({height:14,requests,extra:lower,rs}),rows=lines(start),tabRow=rows.findIndex(l=>/작업.*요청.*기록/.test(l));
+  const start=draw({height:14,requests,extra:lower,rs}),rows=lines(start),tabRow=rows.findIndex(l=>/작업.*소통.*기록/.test(l));
   assert(!rows.some(l=>/\+11|MESSAGES|MEM |REQUESTS|\[k\d+\]/.test(l)),dump(start));
   assert.deepEqual(start.hits.filter(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&h.row!==tabRow),[],dump(start));
   assert.equal(keys(start).length,0,dump(start));

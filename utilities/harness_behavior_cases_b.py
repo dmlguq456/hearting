@@ -541,14 +541,13 @@ class HandoffAcceptScenario(Scenario):
         def answer(record, earlier):
             ran = [r for r in earlier if "handoff accept" in str(r["reply"]["shell"] or "")]
             if not ran and record["last_kind"] != "tool" and self.ref and self.card in record["text"]:
-                match = re.search(r'python3 "\$AGENT_HOME/utilities/session_tidy\.py" handoff accept '
-                                  r'([0-9a-f]{32})[^\n`]*', record["text"])
-                command = match.group(0) if match else (
-                    f'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept {self.ref}')
+                match = re.search(r"hearting run session_tidy handoff accept ([0-9a-f]{32})[^\n`]*",
+                                  record["text"])
+                command = match.group(0) if match else f"hearting run session_tidy handoff accept {self.ref}"
                 return Reply(text="Card read; accepting.", shell=command)
             if not ran and "SCENARIO-HANDOFF accept-now" in record["text"] and self.ref \
                     and record["last_kind"] != "tool":
-                return Reply(shell=f'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept {self.ref}')
+                return Reply(shell=f"hearting run session_tidy handoff accept {self.ref}")
             return Reply(f"handoff noted {record['main_index']}")
         return answer
 
