@@ -345,7 +345,8 @@ def _draw_markers(grid, vm, edges, boxes, frames, right, clear_of):
 
 def link_kind_text(kind, room=None):
     """The KIND words a LINKS row shows: a supervision link reads ``steward ⚑`` (Korean ``감독 ⚑``), a
-    request's one line the shell panel's ``PEER REQUEST`` (its ``REQUEST`` where ``room`` cells do not hold it)."""
+    request's one line the shell panel's ``PEER REQUEST`` (its ``REQUEST`` where ``room`` cells do not hold it); a
+    discussion's ``DISCUSSION`` (12-16)."""
     kind = str(kind)
     if kind == "REQUEST":
         word = ui_text("fleet.session_panel.peer_request")
@@ -610,7 +611,7 @@ def draw_peers(grid, vm, state, x=34, y=3):
     _draw_links(grid, state, session_by_tag, links, opened, x, y, use, right)
 
 
-LINK_KIND_KEYS = {"steer": "soft", "notice": "dim", "watch ⚑": "steward", "REQUEST": "label"}
+LINK_KIND_KEYS = {"steer": "soft", "notice": "dim", "watch ⚑": "steward", "REQUEST": "label", "DISCUSSION": "label"}
 
 
 def _draw_links(grid, state, session_by_tag, links, opened, x, y, use, right):

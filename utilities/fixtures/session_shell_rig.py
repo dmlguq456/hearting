@@ -12,7 +12,8 @@ it slow to call back after an Enter (``slow``) or slow to paint a key (``lag``).
 terminal app does: cursor keys, focus and mouse reports and the terminal's own replies are taken without a
 paint, and Up on an empty composer brings back the last prompt. ``ARI_NATIVE_MOUSE`` makes it turn on mouse
 reporting, and a ``bgshell`` prompt ends its turn as Claude does while a background shell still runs
-(session record ``shell``). The obligation runner's own pass is called in-process, so a suite owns every
+(session record ``shell``); a ``bgworkflow`` prompt ends it as Claude does while dynamic workflows it
+started still run (the record keeps the ``busy`` its start wrote). The obligation runner's own pass is called in-process, so a suite owns every
 process it starts.
 """
 import contextlib
@@ -53,9 +54,9 @@ def record(status,waiting=None):
     with open(path+'.tmp','w') as f:f.write(json.dumps({'pid':os.getpid(),'procStart':start_of(os.getpid()),'sessionId':sid,
         'status':status,**({'waitingFor':waiting} if waiting else {}),'statusUpdatedAt':int(time.time()*1000)}))
     os.replace(path+'.tmp',path)
-def event(kind):
+def event(kind,keep=False):
     import socket
-    record('busy' if kind=='prompt' else 'idle')
+    if not keep:record('busy' if kind=='prompt' else 'idle')
     request={'op':'event','event':kind,'harness':harness,'sid':sid,'pid':os.getpid(),'start':start_of(os.getpid()),
              'token':os.environ['HEARTING_SHELL_TOKEN'],'seq':time.monotonic_ns()//1000}
     if kind=='start' and os.environ.get('ARI_CODEX_MODEL'):
@@ -234,7 +235,11 @@ while True:
         event('prompt')
         note(number=prompts,prompt=line,context=context)
         last='• Model changed to gpt-b high' if os.environ.get('ARI_CODEX_BODY_REPLY') else 'DONE_PROMPT_%d'%prompts
-        paint();event('stop')
+        paint()
+        # The turn ended with dynamic workflows still running: Claude leaves the `busy` it wrote at
+        # the turn's start past the stop callback (12-15), a moment after it.
+        if line=='bgworkflow':time.sleep(0.02)
+        event('stop',keep=line=='bgworkflow')
         # The turn ended with a background shell still running: Claude writes `shell`, not `idle`.
         if line=='bgshell':record('shell')
 """

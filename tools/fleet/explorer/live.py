@@ -2235,11 +2235,12 @@ def request_state_text(record, now):
 
 
 def _one_request_line(candidates, endpoint, observed, now):
-    """A request and its answers on one ``REQUEST`` link from the requester to the recipient.
+    """A request and its answers on one ``REQUEST`` link (``DISCUSSION`` for a discussion) from the requester to the recipient.
 
     With the request's record (the peer observation's) the link carries its work state in the
     shell panel's words and its title; without one, a ``request`` and its ``report`` still make
     one line. Every other link is kept as it was."""
+    from ..session_panel import discussion_anchor
     records = observed.get("requests") if isinstance(observed.get("requests"), Mapping) else {}
     built = {}
     for record in records.values():
@@ -2256,7 +2257,9 @@ def _one_request_line(candidates, endpoint, observed, now):
             continue
         title = " ".join(str(record.get("title") or "").split())
         note = " · ".join(part for part in (request_state_text(record, now), title) if part)
-        built[key] = (stamp, [src, dst, "REQUEST", when_text(stamp, now) or None, note,
+        # 12-16: a discussion between sessions reads `DISCUSSION` (each of a three-session one's two records, from its opener).
+        kind = "DISCUSSION" if discussion_anchor(dict(record)) else "REQUEST"
+        built[key] = (stamp, [src, dst, kind, when_text(stamp, now) or None, note,
                               {"request": record.get("id"), "state": record.get("state")}])
     pairs = {frozenset(key) for key in built}
     kept, pending = [], {}

@@ -5281,6 +5281,31 @@ def _body_reference_guidance(text, recipient):
             "confer session takeover authority.")
 
 
+def _discussion_turn_guidance(peer_request, request_id, seal, cmds):
+    """The report commands a discussion takes at this message (12-16), or ``""`` for an ordinary request.
+
+    The turns are ``peer_request``'s (``discussion_report_kinds``): the opening of a three-session discussion is
+    answered in part (or refused), never finally; a two-session one may be answered either way; the opener's one
+    follow-up is answered finally (with what remains disputed and the evidence) or refused."""
+    try:
+        record = peer_request.load(request_id)
+        if not record or not peer_request.discussion_revision(record, seal["revision"]):
+            return ""
+        deadline = time.strftime("%H:%M", time.localtime(record["discussion_deadline"]))
+        final = cmds["final"] + ' --remaining "<remaining dissent>" --artifact "<evidence>"'
+        if seal["role"] == "followup":
+            kinds = "Answer this follow-up with `%s` or `%s`." % (final, cmds["reject"])
+        elif peer_request.discussion_parent(record):
+            kinds = ("Answer first in part with `%s` (a final answer comes after the opener's follow-up) or `%s`."
+                     % (cmds["partial"], cmds["reject"]))
+        else:
+            kinds = ("Answer in part with `%s` (the opener may follow up once), or finally with `%s`, or `%s`."
+                     % (cmds["partial"], final, cmds["reject"]))
+        return "It closes at %s. %s" % (deadline, kinds)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return ""
+
+
 def _request_receiver_guidance(text, recipient):
     """Guidance for a sealed peer request or its report: commands, never the body.
 
@@ -5299,6 +5324,13 @@ def _request_receiver_guidance(text, recipient):
     show = '%s %s' % (peer_request.SHOW_COMMAND, request_id)
     if seal["role"] in ("request", "followup"):
         cmds = peer_request.report_commands(request_id, seal["revision"])
+        turn = _discussion_turn_guidance(peer_request, request_id, seal, cmds)
+        if turn:
+            return ("Peer discussion %s (revision %d) from another session. Open its sealed body with this shell "
+                    "command (the line above is only a notice):\n`%s`\n"
+                    "Start at your next natural pause; do not interrupt current work or the user's draft. %s "
+                    "A report is not approval, release or an answer to a user question."
+                    % (request_id, seal["revision"], show, turn))
         return ("Peer request %s (revision %d) from another session. Open its sealed body with this shell "
                 "command (the line above is only a notice):\n`%s`\n"
                 "Start at your next natural pause; do not interrupt current work or the user's draft. "
@@ -6150,8 +6182,8 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 from peer_obligations import ObligationStore
                 if ObligationStore().get("delay-" + row["ref"]):
                     continue
-                from peer_request import answered_opencode_original
-                if answered_opencode_original(current):
+                from peer_request import suppress_sender_delay_notice
+                if suppress_sender_delay_notice(current):
                     continue
                 _save_pending(dict(current, sender_notice_at=now, sender_notice_receipt="context-unverified"))
         except BlockingIOError:

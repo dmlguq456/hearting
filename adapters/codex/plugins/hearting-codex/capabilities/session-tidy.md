@@ -50,8 +50,10 @@ commands stay quiet. The advice changes neither the save, the exit code nor the 
 Native compaction does none of this (below).
 
 Native runtime compaction is not a session-tidy invocation. PreCompact adds no
-card instructions; PostCompact records the exact native session's compaction
-boundary only. It creates no card, memory-tidy queue, card request or
+card instructions; for a main session with a declared non-English language it
+adds one line asking for the summary in that language (Claude and OpenCode;
+Codex's PreCompact takes no summary instructions). PostCompact records the exact
+native session's compaction boundary only. It creates no card, memory-tidy queue, card request or
 continuation. Never block compaction or ask the model to repeat its summary.
 Manual session-tidy and handoff behavior below is unchanged by it.
 
