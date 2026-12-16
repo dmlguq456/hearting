@@ -2326,7 +2326,7 @@ def capacity_retry(
             # A review leg's cascade passes over its producer's model when the cascade holds another
             # (CONVENTIONS §1.1); without one it runs that model and its receipt says so.
             alt_model, alt_paired = _cascade_past_producer(route, node, args.jobs, harness, alt_model, alt_paired)
-        elif failed.get("model_diversity") == "rotated":
+        elif failed.get("model_diversity") == "rotated" and node.get("kind") == "review-worker":
             # A review that turned to another model for independence and died on capacity goes back
             # once to its sealed model, which the cascade may not hold: the review still starts, and
             # its receipt records the same model (CONVENTIONS §1.1).
