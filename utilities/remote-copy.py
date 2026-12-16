@@ -44,6 +44,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -454,11 +455,85 @@ def settle(ledger, reading, entry, now):
     return held
 
 
+# The waiting process becomes CMD in place; its group id and start time survive
+# exec. Only the manager can release it. Even SIGKILL before publication closes
+# the socket, so an unrecorded group cannot issue a transfer. The other direction
+# reports exec errors; successful exec closes the descriptor automatically.
+_WAIT_FOR_RESERVATION = """
+import os, signal, sys
+fd = int(sys.argv[1])
+os.set_inheritable(fd, False)
+if os.read(fd, 1) != b'1':
+    os._exit(125)
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+try:
+    os.execvp(sys.argv[2], sys.argv[2:])
+except OSError as exc:
+    os.write(fd, str(exc.errno).encode())
+    os._exit(126)
+"""
+
+
+def _start_reserved(command, ledger_path, ledger, reservation, stack, stopping):
+    """Called under the quota lock. Publish one complete row before letting CMD run."""
+    env = {**os.environ, "REMOTE_COPY_RESERVATION": reservation["id"],
+           "REMOTE_COPY_CAP_BYTES": str(reservation["cap_bytes"])}
+    try:
+        channel, child = socket.socketpair()
+        stack.enter_context(channel)
+        with child:
+            fd = child.fileno()
+            process = subprocess.Popen([sys.executable, "-I", "-S", "-c", _WAIT_FOR_RESERVATION,
+                                        str(fd), *command], env=env, pass_fds=(fd,), start_new_session=True)
+    except OSError as exc:
+        raise Refusal("transport-start-failed", detail=str(exc)) from exc
+    reservation.update(pgid=process.pid, pgid_start=_process_start(process.pid))
+    ledger["reservations"].append(reservation)
+    try:
+        _write_ledger(ledger_path, ledger)
+    except OSError as exc:
+        channel.close()
+        process.wait()
+        raise Refusal("transport-start-failed", detail=str(exc)) from exc
+    if stopping():
+        # The command has not been released. No transfer needs a settlement delay.
+        channel.close()
+        process.wait()
+        reservation.update(state="cancelled", settled_at=_now(), cancelled="stopped-before-start")
+        _write_ledger(ledger_path, ledger)
+        return None, None
+    try:
+        channel.sendall(b"1")
+    except OSError as exc:
+        channel.close()
+        process.wait()
+        reservation.update(state="cancelled", settled_at=_now(), cancelled="transport-start-failed")
+        _write_ledger(ledger_path, ledger)
+        raise Refusal("transport-start-failed", detail=str(exc)) from exc
+    return process, channel
+
+
 def fetch(args):
+    with contextlib.ExitStack() as stack:
+        return _fetch(args, stack)
+
+
+def _fetch(args, stack):
     receipt = {"schema_version": SCHEMA_VERSION, "action": "fetch", "provider": args.provider,
                "organization": args.organization, "target": args.target, "command": args.command[0]}
     ledger_path, lock_path = _ledger_paths(args.provider, args.organization)
-    reservation = None
+    stopped = None
+    waiting = False
+
+    def request_stop(signum, _frame):
+        # Defer interruption until we have a process handle and no ledger lock.
+        # A second signal must not interrupt group cleanup or accounting.
+        nonlocal stopped
+        if stopped is None:
+            stopped = signum
+            if waiting:
+                raise _Stopped
+
     try:
         entry = provider_entry(args.provider, args.organization)
         with _locked(lock_path):
@@ -479,15 +554,22 @@ def fetch(args):
                            "pid": os.getpid(), "pid_start": _process_start(os.getpid()),
                            "command_sha256": hashlib.sha256(
                                json.dumps(args.command).encode("utf-8")).hexdigest()}
-            ledger["reservations"].append(reservation)
-            _write_ledger(ledger_path, ledger)
+            receipt.update(reservation=reservation["id"])
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                if signal.getsignal(sig) != signal.SIG_IGN:
+                    previous = signal.signal(sig, request_stop)
+                    stack.callback(signal.signal, sig, previous)
+            process, channel = _start_reserved(args.command, ledger_path, ledger, reservation,
+                                               stack, lambda: stopped is not None)
     except Refusal as refusal:
         receipt.update(outcome="refused", reason=refusal.reason, **refusal.facts, remote_calls_started=0)
         _emit(receipt, args.receipt)
         return EXIT_REFUSED
-    receipt.update(reservation=reservation["id"])
-    env = {**os.environ, "REMOTE_COPY_RESERVATION": reservation["id"],
-           "REMOTE_COPY_CAP_BYTES": str(reservation["cap_bytes"])}
+
+    if process is None:
+        receipt.update(outcome="stopped", reservation_state="cancelled", signal=stopped, remote_calls_started=0)
+        _emit(receipt, args.receipt)
+        return 128 + stopped
 
     def mark(**fields):
         with contextlib.suppress(Refusal, OSError), _locked(lock_path):
@@ -497,49 +579,41 @@ def fetch(args):
                     row.update(**fields)
             _write_ledger(ledger_path, ledger)
 
-    previous = {sig: signal.signal(sig, _stop) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    pgid = process.pid
+    code = None
+    failure = b""
     try:
-        try:
-            process = subprocess.Popen(args.command, env=env, start_new_session=True)
-        except OSError as exc:
-            # Nothing ran, so nothing remote was called: the reservation goes at once.
-            mark(state="cancelled", settled_at=_now(), cancelled="transport-start-failed")
-            receipt.update(outcome="refused", reason="transport-start-failed", detail=str(exc),
-                           remote_calls_started=0)
-            _emit(receipt, args.receipt)
-            return EXIT_REFUSED
-        pgid = process.pid
-        mark(pgid=pgid, pgid_start=_process_start(pgid))
-        code = stopped = None
-        try:
-            code = process.wait()
-            # Background children the command left behind are still the transfer.
-            while _group_alive(pgid, None):
-                time.sleep(0.5)
-        except (_Stopped, KeyboardInterrupt) as exc:
-            stopped = getattr(exc, "signum", signal.SIGINT)
-            _stop_group(pgid, process)
-        if _group_alive(pgid, None):
-            receipt.update(outcome="stopped", reservation_state="running-group-left", signal=stopped)
-        else:
-            mark(state="ended", ended_at=_now(), exit_code=code, end_observed="stopped" if stopped else "exited")
-            receipt.update(outcome="stopped" if stopped else "ran", exit_code=code,
-                           reservation_state="ended-unsettled", **({"signal": stopped} if stopped else {}))
-        _emit(receipt, args.receipt)
-        return 128 + stopped if stopped else code
+        waiting = True
+        if stopped is not None:
+            raise _Stopped
+        with contextlib.suppress(ConnectionResetError):
+            failure = channel.recv(64)
+        code = process.wait()
+        # Background children the command left behind are still the transfer.
+        while _group_alive(pgid, None):
+            time.sleep(0.5)
+    except _Stopped:
+        _stop_group(pgid, process)
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+        waiting = False
+    if failure:
+        mark(state="cancelled", settled_at=_now(), cancelled="transport-start-failed")
+        receipt.update(outcome="refused", reason="transport-start-failed", detail=os.strerror(int(failure)),
+                       remote_calls_started=0)
+        _emit(receipt, args.receipt)
+        return EXIT_REFUSED
+    if _group_alive(pgid, None):
+        receipt.update(outcome="stopped", reservation_state="running-group-left", signal=stopped)
+    else:
+        mark(state="ended", ended_at=_now(), exit_code=code, end_observed="stopped" if stopped else "exited")
+        receipt.update(outcome="stopped" if stopped else "ran", exit_code=code,
+                       reservation_state="ended-unsettled", **({"signal": stopped} if stopped else {}))
+    _emit(receipt, args.receipt)
+    return 128 + stopped if stopped else code
 
 
 class _Stopped(Exception):
-    def __init__(self, signum):
-        super().__init__(signum)
-        self.signum = signum
-
-
-def _stop(signum, _frame):
-    raise _Stopped(signum)
+    pass
 
 
 def _stop_group(pgid, process, grace=10.0):

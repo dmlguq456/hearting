@@ -3001,10 +3001,12 @@ reaches it as `hearting run remote-copy`.
   `quota-unit-unsupported`, `quota-stale`, `quota-period-expired`,
   `transfer-cap-unenforceable`, `reservation-ledger-unreadable` or
   `quota-insufficient` (cap above remaining less held reservations and margin).
-  Allowed, it records a reservation of the cap, runs CMD once in its own process
-  group with `REMOTE_COPY_RESERVATION` and `REMOTE_COPY_CAP_BYTES`, records that
-  group, waits until the whole group is gone (background children included) and
-  records the end. TERM, HUP or INT to the manager stop the group (TERM, then KILL
+  Under that same lock, it records the cap and the waiting transport's process
+  group together. Only then can CMD start with `REMOTE_COPY_RESERVATION` and
+  `REMOTE_COPY_CAP_BYTES`. If the manager dies before releasing the transport,
+  the waiting process exits without running CMD. The manager waits for the whole
+  group (including background children) and records the end. TERM, HUP or INT
+  to the manager stop the group (TERM, then KILL
   after ten seconds). A command that cannot start (`transport-start-failed`)
   called nothing, so its reservation is cancelled at once. A reservation runs
   while its manager or its transport group lives, so a killed manager does not

@@ -9,10 +9,14 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import datetime
+import fcntl
 import http.server
 import importlib.util
 import json
+import select
 import shutil
+import signal
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -242,9 +246,18 @@ class IsolateTest(RemoteCopyBase):
         self.assertEqual(self.server.calls, [])
 
     def test_file_sockets_under_run_and_tmp_are_hidden(self):
-        done = self.run_tool("isolate", "--", "/bin/sh", "-c", "ls -A /run /tmp | grep -v '^/' | grep -v '^$' | grep -v home || true")
+        # The runner can place the explicitly bound work folder under /tmp.
+        # Its mount ancestors must be visible, but even a sibling socket must not be.
+        expected = {"/run": set(), "/tmp": {"home"}}
+        for parent in expected:
+            if self.work.is_relative_to(parent):
+                expected[parent].add(self.work.relative_to(parent).parts[0])
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder, socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(Path(folder) / "probe.sock"))
+            done = self.run_tool("isolate", "--", sys.executable, "-c",
+                                 "import json,os; print(json.dumps({p:os.listdir(p) for p in ('/run','/tmp')}))")
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.strip(), "")
+        self.assertEqual({p: set(names) for p, names in json.loads(done.stdout).items()}, expected)
         self.assertEqual(self.receipt(done)["unix_sockets"], "run-and-tmp-hidden")
 
     def test_folder_covering_home_is_refused(self):
@@ -486,6 +499,70 @@ class FetchLifetimeTest(RemoteCopyBase):
     def transfer_pids(self):
         found = subprocess.run(["pgrep", "-f", str(self.transfer)], capture_output=True, text=True).stdout.split()
         return [int(pid) for pid in found]
+
+    def test_stop_between_spawn_and_registration_never_starts_transport(self):
+        # Pause the manager in the exact gap after creating the group. Its child shares
+        # stderr, so communicate() also waits for a possible orphan to exit.
+        driver = """
+import runpy, signal, subprocess, sys
+for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(sig, signal.SIG_DFL)
+spawn = subprocess.Popen
+def pause(*args, **kwargs):
+    child = spawn(*args, **kwargs)
+    if kwargs.get("start_new_session"):
+        print("spawned", flush=True)
+        sys.stdin.buffer.read(1)
+    return child
+subprocess.Popen = pause
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        for sig in (signal.SIGKILL, signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(signal=sig):
+                command = [sys.executable, "-c", driver, str(TOOL), "fetch", "--provider", "fixture-db",
+                           "--organization", "org-a", "--target", "db-1", "--", *self.transports()["cli"]]
+                with subprocess.Popen(command, env=self.env, cwd=self.work, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as manager:
+                    try:
+                        self.assertTrue(select.select([manager.stdout], [], [], 10)[0])
+                        self.assertEqual(manager.stdout.readline(), b"spawned\n")
+                        _, lock = RC._ledger_paths("fixture-db", "org-a")
+                        with (self.state / lock.name).open("a+b") as contender:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        manager.send_signal(sig)
+                        _, err = manager.communicate(timeout=10)
+                    finally:
+                        if manager.poll() is None:
+                            manager.kill()
+                            manager.communicate(timeout=10)
+                self.assertNotIn(b"Traceback", err)
+                self.assertEqual(manager.returncode, -sig if sig == signal.SIGKILL else 128 + sig)
+                self.assertEqual(self.server.calls, [])
+        self.assertEqual(self.fetch("cli").returncode, 0)
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_registration_write_failure_does_not_start_the_client(self):
+        driver = """
+import runpy, sys
+sys.argv.pop(0)
+module = runpy.run_path(sys.argv[0])
+original = module["_write_ledger"]
+def fail_registration(path, value):
+    if any(row.get("pgid") for row in value["reservations"]):
+        raise OSError("synthetic registration failure")
+    original(path, value)
+module["fetch"].__globals__["_write_ledger"] = fail_registration
+sys.exit(module["main"]())
+"""
+        done = subprocess.run([sys.executable, "-c", driver, str(TOOL), "fetch", "--provider", "fixture-db",
+                               "--organization", "org-a", "--target", "db-1", "--", *self.transports()["library"]],
+                              env=self.env, cwd=self.work, capture_output=True, text=True, timeout=15)
+        self.assertEqual(self.server.calls, [])
+        self.assertEqual(done.returncode, RC.EXIT_REFUSED, done.stderr)
+        self.assertEqual(self.receipt(done)["remote_calls_started"], 0)
+        self.assertEqual(self.fetch("cli").returncode, 0)
 
     def test_terminate_stops_the_transfer_before_the_reservation_ends(self):
         wrapper = self.start_fetch(sys.executable, str(self.transfer))
