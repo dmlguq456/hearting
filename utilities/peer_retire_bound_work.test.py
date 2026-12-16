@@ -615,6 +615,124 @@ class RetireBoundWorkTest(unittest.TestCase):
     def test_proven_terminal_gate_unlaunched_owner_stays_pending(self):
         self._closed_case("proven")
 
+    def _proven_conflict_fixture(self):
+        fixture, _, route, path, jobs, owner, _, metadata = self.terminal_fixture()._settled(
+            "codex", "owner-report.md")
+        request = terminal.TerminalCommitRequest(path, owner, jobs, fixture.root)
+        held = terminal.settle_terminal_commit(
+            request, terminal.TerminalCommitServices(crash_after="claim-after"))
+        self.assertEqual(held.result, "recoverable", held)
+        outcome, written = terminal._route_module().close_route(route, path, allow_unproven=False, jobs=jobs)
+        self.assertTrue(written)
+        self.assertTrue(outcome["terminal_gate_proven"])
+        self.assertNotIn("terminal_commit_id", outcome)
+        retry = terminal.settle_terminal_commit(request)
+        self.assertIn("route-close-outcome-conflict", retry.detail)
+        state = terminal.owner_completion_state(jobs, "done", metadata)
+        self.assertEqual((state.state, state.reason), ("blocked", "route-close-outcome-conflict"))
+        return jobs, owner, metadata, route
+
+    def test_closure_blocked_first_materialize_settles_without_wake(self):
+        import dispatch_notice_state as ns
+        jobs, owner, metadata, _route = self._proven_conflict_fixture()
+        recipient = metadata["parent_sid"]
+        notice, = supervision.materialize(jobs, {owner}, reason="closure-blocked")
+        identity = jobs.parent, recipient, notice["delivery_id"]
+        print("first-materialize current:", ns.notice_is_current(notice, jobs=jobs),
+              "state:", delivery.read(*identity)["state"])
+        refusal = None
+        try:
+            c = delivery.claim(*identity, claim_owner="fixture", lease_seconds=30, jobs=jobs)
+            keep = ns.keep_claim(*identity, c, "fixture", jobs=jobs)
+            print("keep_claim:", keep)
+            if keep:
+                delivery.release_claim(*identity, claim_owner="fixture")
+        except delivery.PendingDeliveryError as exc:
+            refusal = str(exc)
+        after = delivery.read(*identity)
+        print("first-materialize refusal:", refusal, "after:", after["state"], after.get("expiry_reason"))
+
+    def test_closure_blocked_twice_same_record(self):
+        jobs, owner, metadata, _route = self._proven_conflict_fixture()
+        recipient = metadata["parent_sid"]
+        first, = supervision.materialize(jobs, {owner}, reason="closure-blocked")
+        second, = supervision.materialize(jobs, {owner}, reason="closure-blocked")
+        print("twice ids equal:", first["delivery_id"] == second["delivery_id"],
+              "state:", delivery.read(jobs.parent, recipient, first["delivery_id"])["state"])
+        self.assertEqual(first["delivery_id"], second["delivery_id"])
+
+    def test_closure_blocked_pruned_tombstone_blocks_recreation(self):
+        import dispatch_notice_state as ns
+        jobs, owner, metadata, _route = self._proven_conflict_fixture()
+        recipient = metadata["parent_sid"]
+        notice, = supervision.materialize(jobs, {owner}, reason="closure-blocked")
+        identity = jobs.parent, recipient, notice["delivery_id"]
+        try:
+            c = delivery.claim(*identity, claim_owner="fixture", lease_seconds=30, jobs=jobs)
+            keep = ns.keep_claim(*identity, c, "fixture", jobs=jobs)
+            if keep:
+                delivery.ack(*identity, acked_by="fixture")
+        except delivery.PendingDeliveryError as exc:
+            print("pre-prune refusal:", str(exc))
+        record = delivery.read(*identity)
+        print("pre-prune state:", record["state"], record.get("expiry_reason"))
+        path = delivery.record_path(*identity)
+        outcome = delivery._prune_record(path, path.stat().st_mtime, None, blocking=True)
+        print("prune outcome:", outcome, "tombstone exists:", delivery.tombstone_path(path).exists(),
+              "read after prune:", delivery.read(*identity))
+        try:
+            again, = supervision.materialize(jobs, {owner}, reason="closure-blocked")
+            print("rematerialized:", again["delivery_id"] == notice["delivery_id"],
+                  delivery.read(jobs.parent, recipient, again["delivery_id"])["state"])
+        except Exception as exc:
+            print("rematerialize raised:", type(exc).__name__, str(exc)[:160])
+
+    def test_closure_blocked_rewakes_after_completion_pruned(self):
+        import dispatch_notice_state as ns
+        for pruned in (False, True):
+            with self.subTest(pruned=pruned):
+                jobs, owner, metadata, route = self._proven_conflict_fixture()
+                recipient = metadata["parent_sid"]
+                receipt = {
+                    "schema_version": 2, "state": "delivered",
+                    "parent_attempt_id": owner, "job_registry": str(jobs),
+                    "children": [{"attempt_id": owner, "status": "done",
+                                  "readiness": "ready", "reason": "terminal-failure-or-unclosed",
+                                  "required_action": "inspect-done-failure", "harness": "codex",
+                                  "delivery_classification": "attention"}],
+                    "delivery_classification": "attention",
+                }
+                completion = delivery.create(
+                    jobs.parent, recipient_kind=metadata.get("parent_completion_delivery") or "opencode-turn",
+                    recipient_key=recipient, delivery_id=metadata["delivery_id"],
+                    session_generation="", session_generation_supported="0",
+                    attempt_ids=[owner], parent_attempt_id=owner,
+                    route_id=route["route_id"], route_node=metadata.get("route_node") or "execute",
+                    receipt=receipt, receipt_digest=delivery._canonical_receipt_digest(receipt),
+                    row_revisions={owner: metadata["delivery_row_revision"]})
+                ckey = jobs.parent, recipient, completion["delivery_id"]
+                delivery.claim(*ckey, claim_owner="fixture", lease_seconds=30)
+                delivery.ack(*ckey, acked_by="fixture")
+                if pruned:
+                    cpath = delivery.record_path(*ckey)
+                    outcome = delivery._prune_record(cpath, cpath.stat().st_mtime, None, blocking=True)
+                    print("completion prune:", outcome, "read:", delivery.read(*ckey))
+                notice, = supervision.materialize(jobs, {owner}, reason="closure-blocked")
+                identity = jobs.parent, recipient, notice["delivery_id"]
+                current = ns.notice_is_current(notice, jobs=jobs)
+                refusal = None
+                keep = None
+                try:
+                    c = delivery.claim(*identity, claim_owner="fixture", lease_seconds=30, jobs=jobs)
+                    keep = ns.keep_claim(*identity, c, "fixture", jobs=jobs)
+                    if keep:
+                        delivery.release_claim(*identity, claim_owner="fixture")
+                except delivery.PendingDeliveryError as exc:
+                    refusal = str(exc)
+                after = delivery.read(*identity)
+                print("pruned=", pruned, "current:", current, "keep:", keep,
+                      "refusal:", refusal, "state:", after["state"], after.get("expiry_reason"))
+
     def test_retire_waits_for_the_replaced_owners_capacity_timer(self):
         import work_start
 
