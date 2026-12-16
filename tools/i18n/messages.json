@@ -4458,10 +4458,6 @@
    "en": "Please choose one of the options.",
    "ko": "시안 가운데 하나를 골라 주세요."
   },
-  "show.cairn.code_note": {
-   "en": "{code} ({note})",
-   "ko": "{code}({note})"
-  },
   "show.cairn.config": {
    "en": "Cairn setting error — {detail} ({path}). Nothing is registered",
    "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않음"
@@ -4481,6 +4477,10 @@
   "show.cairn.field.title": {
    "en": "title",
    "ko": "제목"
+  },
+  "show.cairn.fix_note": {
+   "en": "Fix it, then hand this page over again to register it",
+   "ko": "고친 뒤 이 페이지를 다시 건네면 등록됩니다"
   },
   "show.cairn.hand_again": {
    "en": "Cairn registration deferred{which} — {reason}. Hand this page over again to register it",
@@ -4531,8 +4531,12 @@
    "ko": "프로젝트 밖 자료"
   },
   "show.cairn.refused": {
-   "en": "Cairn registration refused{which} — {reason}. Fix it, then hand this page over again to register it",
-   "ko": "케언 등록 거절{which} — {reason}. 고친 뒤 이 페이지를 다시 건네면 등록됩니다"
+   "en": "Cairn registration refused{which} — {reason}. {note}",
+   "ko": "케언 등록 거절{which} — {reason}. {note}"
+  },
+  "show.cairn.refused_detail": {
+   "en": "Cairn registration refused{which} — {detail} {note} ({reason})",
+   "ko": "케언 등록 거절{which} — {detail} {note} ({reason})"
   },
   "show.cairn.skipped": {
    "en": "Not sent to Cairn: {count} files the entry page does not reach (they still open at the address above)",

@@ -177,10 +177,16 @@ if mode == 'usage':
     reply(2, ok=False, status='usage', reason='--root needs an existing folder')
 if mode == 'rejected':
     reply(4, ok=False, status='rejected', registration_id=rid, reason='reading.entry is not in reading.root')
-if mode == 'rejected-code':     # Cairn's code and its own words
-    reply(4, ok=False, status='rejected', reason='reading-file-unavailable', message='figures/x.png is missing\nhere')
-if mode == 'rejected-plain':    # Cairn's code alone, as Cairn's command answers now
+if mode == 'rejected-detail':   # Cairn's code and its one-line `detail`
+    reply(4, ok=False, status='rejected', reason='reading-file-unavailable',
+          detail='열람에 필요한 파일 ‘figures/x.png’을 추가하거나 참조 경로를 고쳐 주세요.')
+if mode == 'rejected-plain':    # Cairn's code alone
     reply(4, ok=False, status='rejected', reason='reading-file-unavailable')
+if mode == 'rejected-odd-detail':   # a `detail` that is not a string
+    reply(4, ok=False, status='rejected', reason='reading-file-unavailable', detail={'path': 'figures/x.png'})
+if mode == 'rejected-long-detail':  # control characters and far more than one line's worth
+    reply(4, ok=False, status='rejected', reason='reading-file-unavailable',
+          detail='first\nsecond\tthird\x07\x1b[31m ' + 'x' * 600)
 if mode == 'silent':
     sys.exit(0)
 if mode == 'broken':
@@ -460,16 +466,20 @@ class SettingAndAnswerTests(unittest.TestCase):
             ((1, line(ok=False, status='error')), ('pending', 'error')),
             ((3, b''), ('pending', 'error')),
             ((-9, b''), ('pending', 'error')),
-            ((2, line(ok=False, status='usage', reason='--root is required')), ('fix', 'usage')),
-            ((4, line(ok=False, status='rejected', reason='entry missing')), ('fix', 'rejected')),
-            ((4, b''), ('fix', 'rejected')),
-            ((4, b'[' * 100000), ('fix', 'rejected')),
+            ((2, line(ok=False, status='usage', reason='--root is required')), ('fix', '--root is required')),
+            ((4, line(ok=False, status='rejected', reason='entry missing')), ('fix', 'entry missing')),
+            ((4, b''), ('fix', None)),
+            ((4, b'[' * 100000), ('fix', None)),
         ]
         for (code, out), (state, reason) in cases:
             got = C.judge(code, out, rid)
             self.assertEqual((got['state'], got.get('reason')), (state, reason), (code, out[:60]))
-        self.assertEqual(C.judge(4, line(ok=False, status='rejected', reason='entry\nmissing'), rid)['detail'],
-                         'entry missing')
+        # Cairn's code in `reason`, its words in `detail`: filtered to one printable line of at most 300 characters.
+        got = C.judge(4, line(ok=False, status='rejected', reason='entry\nmissing', detail='add\x07 it\nplease'), rid)
+        self.assertEqual((got['reason'], got['detail'], got['code']), ('entry missing', 'add it please', 4))
+        self.assertIsNone(C.judge(4, line(ok=False, status='rejected', reason='x', detail=['no']), rid)['detail'])
+        self.assertEqual(len(C.judge(4, line(ok=False, status='rejected', reason='x', detail='y' * 900), rid)['detail']),
+                         300)
         self.assertEqual(C.judge(0, line(ok=True, status='duplicate', registration_id=rid, sequence=7), rid)['sequence'], 7)
 
     def test_times_carry_milliseconds_and_read_back(self):
@@ -679,7 +689,7 @@ class WaitingTests(CairnRegisterTests):
                 self.assertNotIn(rid, self.pending())
                 self.assertIn(f'Received by the Cairn server — Page {mode} · v1', status.stdout)
         self.assertIn('Cairn registration refused (v1) — reading.entry is not in reading.root. Fix it', status.stdout)
-        self.assertEqual(self.info(pages['usage'][0])['detail'], '--root needs an existing folder')
+        self.assertEqual(self.info(pages['usage'][0])['reason'], '--root needs an existing folder')
         again = len(self.calls())
         self.run_show('--status')
         self.assertEqual(len(self.calls()), again)       # nothing waits; the refused ones are not repeated
@@ -1605,19 +1615,70 @@ class ReviewFixTests(CairnRegisterTests):
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2', done.stdout)
         self.assertEqual(json.loads(self.calls()[-1]['request'])['revision']['label'], 'v2')
 
-    def test_a_refusal_names_cairns_code_its_words_and_what_to_do(self):
+    def test_a_refusal_shows_cairns_detail_first_then_what_to_do_and_its_code(self):
         self.set_cairn()
-        self.set_modes('rejected-code')
+        self.set_modes('rejected-detail')
+        words = '열람에 필요한 파일 ‘figures/x.png’을 추가하거나 참조 경로를 고쳐 주세요.'
         done = self.show_page()
-        self.assertIn('Cairn registration refused (v1) — reading-file-unavailable (figures/x.png is missing here). '
-                      'Fix it, then hand this page over again to register it', done.stdout)
+        self.assertIn(f'Cairn registration refused (v1) — {words} Fix it, then hand this page over again to register '
+                      'it (reading-file-unavailable)', done.stdout)
         ko = self.run_show('--status', extra={'FLEET_NOW_LANG': 'ko'})
-        self.assertIn('케언 등록 거절(v1) — reading-file-unavailable(figures/x.png is missing here). 고친 뒤 이 페이지를 '
-                      '다시 건네면 등록됩니다', ko.stdout)
+        self.assertIn(f'케언 등록 거절(v1) — {words} 고친 뒤 이 페이지를 다시 건네면 등록됩니다 (reading-file-unavailable)',
+                      ko.stdout)
+        # `reason` is Cairn's code, `detail` Cairn's words, `note` Hearting's guidance; in the record too.
+        cairn = json.loads(self.run_show('--status', '--json').stdout)['bundles'][0]['cairn']
+        self.assertEqual((cairn['state'], cairn['reason'], cairn['detail'], cairn['code']),
+                         ('fix', 'reading-file-unavailable', words, 4))
+        self.assertEqual(cairn['note'], 'Fix it, then hand this page over again to register it')
+        self.assertEqual((self.rec()['reason'], self.rec()['detail']), ('reading-file-unavailable', words))
+        self.assertNotIn('note', self.rec())
+        for mode, name in (('rejected-plain', 'plain'), ('rejected-odd-detail', 'odd')):
+            self.set_modes(mode)
+            page = self.make_page(self.reports / 'research' / name, name, name)
+            self.assertIn('Cairn registration refused (v1) — reading-file-unavailable. Fix it, then hand this page '
+                          'over again to register it', self.show_page(page).stdout)
+            self.assertNotIn('detail', self.info(page))
+        self.set_modes('rejected-long-detail')
+        page = self.make_page(self.reports / 'research' / 'long', 'long', 'l')
+        self.show_page(page)
+        detail = self.info(page)['detail']
+        self.assertEqual(len(detail), 300)
+        self.assertTrue(detail.startswith('first second third'))
+        self.assertTrue(detail.isprintable())
+        line = next(x for x in self.run_show('--status').stdout.splitlines() if 'refused' in x and 'first second' in x)
+        self.assertTrue(line.endswith('Fix it, then hand this page over again to register it (reading-file-unavailable)'))
+
+    def test_a_refusal_recorded_before_reads_its_code_and_words(self):
+        self.set_cairn()
         self.set_modes('rejected-plain')
-        page = self.make_page(self.reports / 'research' / 'plain', 'Plain', 'p')
-        self.assertIn('Cairn registration refused (v1) — reading-file-unavailable. Fix it, then hand this page over '
-                      'again to register it', self.show_page(page).stdout)
+        self.show_page()
+        path = self.record_file(self.pointer()['registration_id'])
+        old = {**json.loads(path.read_text()), 'reason': 'rejected', 'detail': 'reading-file-unavailable',
+               'note': 'add figures/x.png'}        # the shape written before: Hearting's word, the code, Cairn's words
+        path.write_text(json.dumps(old))
+        self.assertIn('Cairn registration refused (v1) — add figures/x.png Fix it, then hand this page over again to '
+                      'register it (reading-file-unavailable)', self.run_show('--status').stdout)
+        cairn = json.loads(self.run_show('--status', '--json').stdout)['bundles'][0]['cairn']
+        self.assertEqual((cairn['reason'], cairn['detail']), ('reading-file-unavailable', 'add figures/x.png'))
+
+    def test_a_hint_whose_file_is_missing_is_not_sent_and_nothing_stands_in(self):
+        self.set_cairn()
+        page = ('<!doctype html><meta charset="utf-8"><title>Hints</title>'
+                '<link rel="icon" href="favicon.ico"><link rel="preload" href="f.woff2" as="font" crossorigin>'
+                '<link rel="modulepreload" href="gone.js"><link rel="apple-touch-icon" href="touch.png">'
+                '<link rel="preload" href="here.woff2" as="font" crossorigin><h1>hints</h1>')
+        for name, hand in (('hints-page', lambda f: self.show_page(f)), ('hints-folder', lambda f: self.run_show(str(f)))):
+            folder = self.reports / 'research' / name
+            folder.mkdir(parents=True)
+            (folder / 'touch.png').write_bytes(b'\x89PNG-touch')
+            (folder / 'here.woff2').write_bytes(b'wOF2-here')
+            (folder / 'index.html').write_text(page, encoding='utf-8')
+            before = len(self.calls())
+            self.assertEqual(hand(folder).returncode, 0)
+            call = self.calls()[before]
+            request = json.loads(call['request'])
+            self.assertEqual(sorted(request['reading']['include']), ['here.woff2', 'touch.png'], name)
+            self.assertEqual(sorted(call['files']), ['here.woff2', 'index.html', 'touch.png'], name)   # no stand-in
 
 
 if __name__ == '__main__':

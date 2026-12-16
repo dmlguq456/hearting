@@ -17,20 +17,22 @@ is guessed, nothing is registered, and what waits is left as it is.
 
 What goes: the files the entry page reaches through its references (the set a
 single page hands over, also when a folder was handed; the files left out are
-counted in the output; when it reaches nothing, the page alone), as one
-version (`content_manifest`'s bundle hash of that set), under `artifact_ref`'s
-artifact ID; a label `v1`, `v2`, ... in the order this host first saw the
-artifact's versions and the time it first saw the version, in milliseconds and
-strictly rising with the label (Cairn takes the latest as the current version;
-an older waiting version sent later never takes its place); the project (the
-artifact root's repository ID and the project name); a provisional work, since
-Hearting names no work of its own (the campaign under the project, or the
-project's one "unsorted" work, both marked provisional in their title); what
-the person is asked (`--ask review|select|approve`, a new result by default;
-`--reason`; `--kind`, a document by default). The attention ID follows
-(project, work, artifact, kind) and stays across versions; the registration ID
-follows (artifact, version, attention). An entry page under `/tmp`, `/var/tmp`
-or `/dev/shm` is a test and is not registered.
+counted in the output; when it reaches nothing, the page alone; a file a hint
+such as an icon or a preload names that is not there is not sent, and nothing
+stands in for it), as one version (`content_manifest`'s bundle hash of that
+set), under `artifact_ref`'s artifact ID; a label `v1`, `v2`, ... in the order
+this host first saw the artifact's versions and the time it first saw the
+version, in milliseconds and strictly rising with the label (Cairn takes the
+latest as the current version; an older waiting version sent later never takes
+its place); the project (the artifact root's repository ID and the project
+name); a provisional work, since Hearting names no work of its own (the
+campaign under the project, or the project's one "unsorted" work, both marked
+provisional in their title); what the person is asked (`--ask
+review|select|approve`, a new result by default; `--reason`; `--kind`, a
+document by default). The attention ID follows (project, work, artifact, kind)
+and stays across versions; the registration ID follows (artifact, version,
+attention). An entry page under `/tmp`, `/var/tmp` or `/dev/shm` is a test and
+is not registered.
 
 One record per registration is the only truth about it:
 `<state>/cairn/records/<artifact key>/<server root key>/<registration ID>.json`,
@@ -47,8 +49,11 @@ only a copy whose contents really differ is not sent as that version. Only exit
 0 with a single stdout line of JSON saying `ok`, `stored` or `duplicate`, the
 same registration ID and a positive sequence counts as received: then the copy
 is removed and the record keeps the rest. Exit 2 and 4 are kept as refused with
-Cairn's code (and its words when it gives some); everything else waits. The time
-limit holds even when the command leaves a child holding its output.
+Cairn's `reason` code and, when it gives one, its one-line `detail` (filtered
+and cut, never rewritten): the line shows the detail, what to do, then the
+code (or the code and what to do), and `--json` keeps `reason`, `detail` and
+Hearting's `note` apart. Everything else waits. The time limit holds even when
+the command leaves a child holding its output.
 
 `bundles.json` holds no Cairn state. A hand-over's line comes only from the
 record of the version and request it worked out; another version's or
@@ -118,6 +123,8 @@ SYNTHETIC_ENV = 'CAIRN_WORK_HOME_ALLOW_SYNTHETIC'
 # Reasons a registration waits, is refused or is not made; each has a line in the catalog.
 WAIT_REASONS = frozenset({'waiting', 'busy', 'error', 'launch', 'timeout', 'unreadable', 'mismatch', 'held',
                           'deferred-record', 'deferred-copy', 'deferred-lock', 'deferred-error'})
+# A refusal keeps Cairn's own code in `reason`; these two words name exit 2 and 4 when it gives none
+# (and were the `reason` of a refusal recorded before).
 FIX_REASONS = frozenset({'usage', 'rejected'})
 UNSENT_REASONS = frozenset({'scratch', 'too-large', 'unreadable-source', 'source-changed', 'copy-changed',
                             'no-record', 'no-copy'})
@@ -760,10 +767,10 @@ def judge(code: int, stdout: bytes, rid: str) -> dict:
         return {'state': 'pending', 'reason': 'unreadable'}
     if code in (2, 4):
         reply = reply or {}
-        # Cairn's code, and its words when it gives some; Hearting does not explain Cairn's codes itself.
-        note = next((_clip(reply[k], 300) for k in ('message', 'detail') if isinstance(reply.get(k), str)), None)
-        return {'state': 'fix', 'reason': 'usage' if code == 2 else 'rejected',
-                'detail': _clip(reply.get('reason'), 300), 'note': note, 'code': code}
+        # Cairn's `reason` code and, when it gives one, its one-line `detail`, as Cairn wrote them
+        # (control characters out, one line, at most 300 characters); Hearting explains neither.
+        return {'state': 'fix', 'reason': _clip(reply.get('reason'), 300), 'detail': _clip(reply.get('detail'), 300),
+                'code': code}
     if code == 75:
         return {'state': 'pending', 'reason': 'busy', 'code': code}
     return {'state': 'pending', 'reason': 'error', 'code': code}
@@ -815,9 +822,16 @@ ANSWER_KEYS = ('reason', 'detail', 'note', 'code', 'status', 'sequence')
 
 
 def outcome(record: dict, **extra) -> dict:
-    """What the output shows of one registration."""
+    """What the output shows of one registration.
+
+    For a refusal `reason` is Cairn's code and `detail` Cairn's words. A
+    record written before kept Hearting's word (`usage`, `rejected`) in
+    `reason`, Cairn's code in `detail` and Cairn's words in `note`: read so.
+    """
+    if record.get('state') == 'fix' and record.get('reason') in FIX_REASONS:
+        record = {**record, 'reason': record.get('detail'), 'detail': record.get('note')}
     keys = ('state', 'registration_id', 'artifact_id', 'version_id', 'attention_id', 'label', 'title', 'attention',
-            'sequence', 'status', 'accepted_at', 'reason', 'detail', 'note', 'code')
+            'sequence', 'status', 'accepted_at', 'reason', 'detail', 'code')
     out = {k: record[k] for k in keys if record.get(k) is not None}
     out.update({k: v for k, v in extra.items() if v is not None})
     return out
@@ -1107,9 +1121,15 @@ class Turn:
         token = bundle.get('token')
         if token not in self.shown:
             facts = self.own.get(token)
-            self.shown[token] = self._answer(facts) if facts is not None else self._status(bundle)
+            self.shown[token] = self._noted(self._answer(facts) if facts is not None else self._status(bundle))
         shown = self.shown[token]
         return dict(shown) if shown is not None else None
+
+    def _noted(self, info: dict | None) -> dict | None:
+        """Hearting's own guidance for a refusal, apart from Cairn's `reason` and `detail`."""
+        if info and info.get('state') == 'fix':
+            info = {**info, 'note': self.t('show.cairn.fix_note')}
+        return info
 
     def _answer(self, facts: dict) -> dict:
         """This hand-over's line, only from the record of the version and request it worked out."""
@@ -1218,7 +1238,8 @@ class Turn:
                 out['key'] = self.setting['key']
         if self.store is not None:
             out['server_root_key'] = self.store.key
-        out.update(retried=self.retried, deferred=self.deferred, **({'error': self.failed} if self.failed else {}))
+        out.update(retried=[self._noted(r) for r in self.retried], deferred=self.deferred,
+                   **({'error': self.failed} if self.failed else {}))
         return {'cairn': out}
 
 
@@ -1234,10 +1255,11 @@ def line(info: dict, t) -> str | None:
                  title=info.get('title') or info.get('artifact_id'), label=info.get('label') or '?',
                  sequence=info.get('sequence'))
     elif state == 'fix':
-        code = info.get('detail') or t('show.cairn.why.' + (reason if reason in FIX_REASONS else 'rejected'))
-        if info.get('note') and info['note'] != code:
-            code = t('show.cairn.code_note', code=code, note=info['note'])
-        text = t('show.cairn.refused', which=which, reason=code)
+        # Cairn's words first when it gives some, its code after them; else the code (or what the exit says).
+        code = reason or t('show.cairn.why.' + ('usage' if info.get('code') == 2 else 'rejected'))
+        note = t('show.cairn.fix_note')
+        text = t('show.cairn.refused_detail', which=which, detail=info['detail'], note=note, reason=code) \
+            if info.get('detail') else t('show.cairn.refused', which=which, reason=code, note=note)
     elif state == 'unsent':
         text = t('show.cairn.unsent', which=which, reason=t('show.cairn.why.' + (
             reason if reason in UNSENT_REASONS else 'unreadable-source')))

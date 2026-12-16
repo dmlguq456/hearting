@@ -758,7 +758,9 @@ alone brings files to the laptop, so no laptop line or link is printed.
 **What goes** is what the entry page reaches through its references, the set
 a single page hands over, also when a folder was handed (when it reaches
 nothing, the page alone): a folder's other files (journals, reports, reviews,
-notes) stay here, and the output counts them. The version ID is that set's bundle hash. The request carries it with
+notes) stay here, and the output counts them. A file a hint names (an icon, a
+`preload` or `modulepreload`) goes when it is there; one that is not there is
+not sent and nothing stands in for it. The version ID is that set's bundle hash. The request carries it with
 the artifact ID above; a label (`v1`, `v2`, ... in the order this host first
 saw the artifact's versions) and the time it first saw the version (in
 milliseconds, strictly rising with the label: Cairn takes the latest as the
@@ -795,8 +797,12 @@ every call; only a copy whose contents really differ is not sent as that
 version. Exit 0 with one stdout line of JSON saying `ok`, `stored` or
 `duplicate`, the same registration ID and a positive sequence counts as
 received; the copy goes, the record and its request stay. Exit 2 or 4 is kept
-as refused with Cairn's code (and its words when it gives some), and the line
-says to fix it and hand the page over again; anything else waits. The time limit holds even
+as refused with Cairn's `reason` code and, when Cairn gives one, its one-line
+`detail` (filtered and cut, never rewritten): the line shows the detail, then
+to fix it and hand the page over again, then the code (without a detail, the
+code and then what to do), and `--json` keeps `reason` (Cairn's code),
+`detail` (Cairn's words) and `note` (Hearting's guidance) apart; anything else
+waits. The time limit holds even
 when the command leaves a child holding its output. Registrations are apart
 for each server root, and moving the server root leaves the earlier root's
 records and waiting copies behind. A hand-over registers its own version first; then it,
