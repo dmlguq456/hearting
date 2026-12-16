@@ -37,7 +37,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // 11-28 (the person: "답 보냄의 내용을 누르면 그것과 관련된게 여전히 뜨게끔"): a sent answer's line pressed on the panel opens its
   // question and answer as they were when pressed, until another press or the popup closes.
   let viewing=null;
-  let decoder=new StringDecoder('utf8'),escape='',pasting=false,escapeTimer,skipTail=false,changeArmed=false,pasteCR=false;
+  let decoder=new StringDecoder('utf8'),escape='',pasting=false,escapeTimer,skipTail=false,changeArmed=false,pasteCR=false,gapSeat=null,gapArmed=false;
   // 11-26 (review 1861): a paste whose bytes stop for a second has stalled. It is not over: what comes after is still
   // its text (a line break, a tab, an Esc of its own). Only a key pressed then (`oneKey` with nothing after it for
   // `keyWait`: Enter, Esc; Ctrl+] at any time in a paste) ends it and is that key (`held` waits for it). The rest of
@@ -199,10 +199,18 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       frozen=undefined;stale=false;index=Math.min(index,Math.max(0,listed.length-1));
       if(!viewing){scroll=0;follow=true;}
       // The question being read left with nothing typed to it and another stands in its place:
-      // say so once, and the first Enter after only clears the word, never answers the new one.
+      // say so once, and Enter alone never answers the new one. An empty list in between keeps
+      // only the seat (id@revision + question id, never its words): a different question
+      // standing there after the gap is guarded the same way, the same one coming back is not.
       if(previous&&focused&&listed.length&&!state(previous.item).sending){
-        state(listed[index].item).notice=text('changed','question changed · Tab next');changeArmed=true;
+        state(listed[index].item).notice=text('changed','question changed · Tab next');changeArmed=true;gapArmed=false;
+      }else if(listed.length&&gapSeat!==null){
+        // Across a gap the word is derived while the guard holds (see layout), never
+        // stored on the item, so closing or engaging leaves nothing behind (12-16 R3).
+        if(seatOf(listed[index])!==gapSeat){changeArmed=true;gapArmed=true;}
+        gapSeat=null;
       }
+      if(!listed.length&&previous&&focused&&!state(previous.item).sending)gapSeat=seatOf(previous);
     }
     prune(listed);
     changed();
@@ -233,7 +241,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     changed();
   }
   function forgetPlaces(){for(const entry of entries.values())entry.caret={};}
-  function leave(){forgetPlaces();clearFullNotice(under());viewing=null;focused=false;escapedAt=0;changeArmed=false;resetParser();scroll=0;follow=true;release();index=Math.min(index,Math.max(0,flat().length-1));changed();}
+  function leave(){forgetPlaces();clearFullNotice(under());viewing=null;focused=false;escapedAt=0;changeArmed=false;gapSeat=null;resetParser();scroll=0;follow=true;release();index=Math.min(index,Math.max(0,flat().length-1));changed();}
   const seatOf=row=>row?key(row.item)+'\0'+row.question.id:null;
   function move(delta){
     if(viewing)return;
@@ -331,7 +339,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       // and the key line stay in sight; taller than that, the rows shown follow the place (one unbroken
       // stretch; only the answer's first row leads with `› `, so a missing one says the start is above).
       const words=body.length+(view?.source||[]).length;
-      const room=Math.max(1,Math.max(2,budget)-1-Math.min(words,2)-(words>2?1:0)-(choices(row).length?marked.length+2:0)-1-(local.notice?1:0));
+      const room=Math.max(1,Math.max(2,budget)-1-Math.min(words,2)-(words>2?1:0)-(choices(row).length?marked.length+2:0)-1-((local.notice||(changeArmed&&gapArmed))?1:0));
       const size=Math.min(rows.length,room),here=seatOf(row);
       if(answerSeat!==here){answerSeat=here;answerTop=0;}
       if(!live)answerTop=0;else if(home<answerTop)answerTop=home;else if(home>=answerTop+size)answerTop=home-size+1;
@@ -347,7 +355,8 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const selected=picked.map(v=>{if(row.question.secret)return '•'.repeat([...String(v)].length);const n=choices(row).findIndex(c=>value(c)===v);return (n>=0?String(n+1)+' · ':'')+v;});
       tail.push(chosenRow([span('▶ '+selected.join(', ').replace(/\s+/g,' '),'loc_repo')],active(row)));
     }
-    const notice=row!==viewing&&local.notice?[span(local.notice===ANSWER_FULL?text('full','answer is full · 4,096 bytes'):local.notice,stale?'lvl_r':'lvl_y')]:null;
+    const shownNotice=local.notice||(changeArmed&&gapArmed?text('changed','question changed · Tab next'):'');
+    const notice=row!==viewing&&shownNotice?[span(shownNotice===ANSWER_FULL?text('full','answer is full · 4,096 bytes'):shownNotice,stale?'lvl_r':'lvl_y')]:null;
     if(notice)tail.push(notice);
     if(focused){
       const ready=complete(row,formValues(row));
@@ -567,6 +576,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   function pick(row,at,toggle=false){
     const local=state(row.item),id=row.question.id,choice=choices(row)[at];
     if(!active(row)||choice===undefined)return;
+    changeArmed=false; // an explicit pick engages the new question (12-16)
     // 12-11: several may be chosen: this one turns on or off (a press, its number, Space on it), the others stay.
     // The last one turned off leaves no choice marked, as a number repeated in a question of one does (cursor -1).
     if(several(row)){const on=new Set(local.answers[id]||[]),v=value(choice);if(on.has(v))on.delete(v);else on.add(v);
@@ -593,6 +603,8 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     const joined=chars.slice(0,at).join('')+c+chars.slice(at).join('');
     if(Buffer.byteLength(joined)>4096){local.notice=ANSWER_FULL;return;}
     enterRow(local,id,false,several(row));local.drafts[id]=joined;local.caret[id]=at+[...c].length;
+    changeArmed=false; // only text that actually landed disarms (12-16: a full answer does not)
+    if(local.notice===text('changed','question changed · Tab next'))local.notice='';
   }
   // The place moves and deletes only in a row being typed to that has text (11-22).
   function placing(row){return !!row&&active(row)&&writable(row)&&!!state(row.item).typing[row.question.id]&&!!state(row.item).drafts[row.question.id];}
@@ -627,7 +639,13 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   function newline(row){if(breaks(row))append(row,'\n');else if(row&&active(row)&&writable(row))enterKey(row);}
   function enterKey(row){
     const local=state(row.item),id=row.question.id;
-    if(changeArmed){changeArmed=false;local.notice='';changed();return;}
+    if(changeArmed){
+      // Stay armed until the person engages the new question (a move, a pick,
+      // an arrow choice, or text that landed): a repeated Enter only keeps the
+      // same word up, so it can never send the untouched default (12-16). A
+      // gap-armed guard derives its word in layout instead of storing it here.
+      if(!gapArmed)local.notice=text('changed','question changed · Tab next');changed();return;
+    }
     // `\` then Enter (the native input's own way): the `\` before the place becomes a line break.
     if(breaks(row)&&local.typing[id]){
       const chars=[...(local.drafts[id]||'')],at=caretAt(local,id);
@@ -773,7 +791,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
               else{local.cursor[id]=at<0?(writable(row)?n-1:0):Math.max(0,Math.min(n-1,at+(up?-1:1)));
                 // 12-11: where several may be chosen an arrow only moves; what is on stays on.
                 if(!several(row)){local.answers[id]=[value(choices(row)[local.cursor[id]])];local.carried[id]=true;}}
-              scroll=0;follow=true;}
+              changeArmed=false;if(local.notice===text('changed','question changed · Tab next'))local.notice='';scroll=0;follow=true;}
             else if(up||escape==='\x1b[5~'){scroll-=escape.includes('5')?4:1;follow=false;}else if(down||escape==='\x1b[6~'){scroll+=escape.includes('6')?4:1;follow=false;}
           }
           escape='';

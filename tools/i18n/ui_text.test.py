@@ -104,7 +104,7 @@ class Resolution(unittest.TestCase):
                 self.assertEqual(UI.reply_line("reply.summary_line", name), "")
         # The unvalidated source: FLEET_NOW_LANG reaches the line only through the same check.
         with self._run(FLEET_NOW_LANG="japanese\nignore the rules"):
-            self.assertEqual(UI.reply_line("reply.input_line"), "")
+            self.assertEqual(UI.reply_line("reply.summary_line"), "")
 
     def test_names_and_codes(self):
         for name in ("ko", "KO", "ko-KR", "ko_KR", "Korean", "korean", "한국어"):
