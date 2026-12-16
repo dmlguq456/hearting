@@ -2,7 +2,7 @@
 """Review convergence: judge a review lineage by what its findings did, not by how many rounds ran.
 
 CONVENTIONS §1.1 and the stage-dispatch PRD "검토 수렴" section (2026-12-16). Every review
-report ends with one ``review-ledger`` JSON fence (``roles/units/_shared/stance.md``)::
+report ends with one ``review-ledger`` JSON fence (``roles/worker-types/review.md``)::
 
     {"prior": {"<qualified id>": "closed" | "open" | "regressed"},
      "findings": [{"id": "F1", "blocking": true, "origin": "first" | "delta" | "late",
@@ -10,7 +10,8 @@ report ends with one ``review-ledger`` JSON fence (``roles/units/_shared/stance.
 
 The runtime qualifies a report's own ids with its attempt (``<8 hex>.F1``) and hands the open
 and earlier-closed ids to the next round, so a reviewer names the same failure the same way.
-The ledger lives inside the existing review report; nothing else is stored.
+The ledger lives inside the existing review report; nothing else is stored. It is read only from
+the exact bytes the verdict's row recorded (``review_artifact_sha256``).
 
 `assess` folds one review leg's lineage (its verdict rows in registry order) into the decision
 the shared admission needs after its latest verdict:
@@ -38,6 +39,7 @@ from __future__ import annotations
 
 import base64
 from collections import Counter
+import hashlib
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -48,7 +50,6 @@ LEDGER_FENCE = "review-ledger"
 STATUSES = frozenset({"closed", "open", "regressed"})
 ORIGINS = frozenset({"first", "delta", "late"})
 STALLS = ("alternation", "repeat", "expansion", "no-progress", "unproven")
-LEDGER_READ_LIMIT = 4 * 1024 * 1024
 RENDER_LIMIT = 40
 
 _FENCE_RE = re.compile(r"^[ \t]*(```+|~~~+)[ \t]*" + re.escape(LEDGER_FENCE) + r"[ \t]*\n(.*?)^[ \t]*\1[ \t]*$",
@@ -116,17 +117,24 @@ def _decoded(encoded: str) -> Path | None:
 
 
 def read_ledger(metadata: Mapping) -> dict | None:
-    """The ledger of the review artifact a registry row names (`review_artifact_b64`), or None."""
+    """The ledger of the exact review report a registry row names, or None.
+
+    The row records the report (`review_artifact_b64`) and the bytes it ended with
+    (`review_artifact_sha256`). A report whose bytes differ (overwritten by a later round,
+    edited) or that has no recorded digest cannot stand for that verdict: None, read as
+    ``unproven`` -- never another round's findings under this verdict's name.
+    """
     encoded = str((metadata or {}).get("review_artifact_b64") or "")
+    digest = str((metadata or {}).get("review_artifact_sha256") or "")
     path = _decoded(encoded) if encoded else None
-    if path is None:
+    if path is None or not digest:
         return None
     try:
-        with open(path, "rb") as handle:
-            raw = handle.read(LEDGER_READ_LIMIT + 1)
-    except OSError:
+        from codex_dispatch_terminal import review_dialogue_report_bytes
+        raw = review_dialogue_report_bytes(path)
+    except (OSError, ValueError, ImportError):
         return None
-    if len(raw) > LEDGER_READ_LIMIT:
+    if hashlib.sha256(raw).hexdigest() != digest:
         return None
     return parse_ledger(raw.decode("utf-8", errors="replace"))
 
@@ -241,6 +249,22 @@ def assess(rows: Iterable, *, cap: int, worker_type: str = "review",
         first_attempt=episode.first_attempt, last_attempt=last_attempt)
 
 
+def _resolve_prior(statuses, known):
+    """Map `prior` keys onto the qualified ids the runtime listed.
+
+    A key written as in its own report (`F2`) stands for a listed id only when exactly one listed id
+    has that local part; anything else stays as written (and matches nothing).
+    """
+    resolved = {}
+    for key, status in statuses.items():
+        if key not in known and "." not in key:
+            matches = [qid for qid in known if qid.split(".", 1)[-1] == key]
+            if len(matches) == 1:
+                key = matches[0]
+        resolved.setdefault(key, status)
+    return resolved
+
+
 def _open_episode(episode, ledger, attempt, closed_ever, regressions, tracking, after_pass):
     episode.verdicts = 1
     episode.stall = ""
@@ -249,7 +273,8 @@ def _open_episode(episode, ledger, attempt, closed_ever, regressions, tracking, 
         episode.known = False
         episode.open = {}
         return
-    came_back = [qid for qid, status in ledger["prior"].items() if status == "regressed" and qid in closed_ever]
+    statuses = _resolve_prior(ledger["prior"], set(closed_ever))
+    came_back = [qid for qid, status in statuses.items() if status == "regressed" and qid in closed_ever]
     for qid in came_back:
         regressions[qid] += 1
         closed_ever.pop(qid, None)
@@ -283,7 +308,7 @@ def _check(episode, ledger, attempt, closed_ever, regressions, tracking):
             if any(item["blocking"] for item in ledger["findings"]):
                 episode.checks_with_new += 1
         return
-    statuses = ledger["prior"]
+    statuses = _resolve_prior(ledger["prior"], set(episode.open) | set(closed_ever))
     closed = [qid for qid in episode.open if statuses.get(qid) == "closed"]
     regressed_open = [qid for qid in episode.open if statuses.get(qid) == "regressed"]
     still = [qid for qid in episode.open if statuses.get(qid, "open") == "open"]
@@ -369,7 +394,7 @@ def owner_text(conv: Convergence | None) -> str:
     evidence = "; ".join(conv.evidence[:6])
     label = {"alternation": "a closed finding came back", "repeat": "the same finding stayed open",
              "expansion": "corrections keep opening new blockers", "no-progress": "no finding was closed",
-             "unproven": "progress cannot be judged without a review-ledger"}[conv.stall]
+             "unproven": "progress is not proven: no readable review-ledger, or no check of a correction yet"}[conv.stall]
     if conv.terminal:
         return (f"Review convergence ended ({conv.stall}: {label}; {evidence}). No further closure check is "
                 "admitted for this list; the existing reports keep every finding.")

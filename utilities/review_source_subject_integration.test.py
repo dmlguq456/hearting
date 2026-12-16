@@ -1290,11 +1290,36 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.assertEqual((blocked.budget.round_kind, blocked.closure_harness), ("closure-check", "codex"))
         self.assertIsNone(passed.closure_harness)
 
+    def test_a_blocked_review_of_any_kind_writes_its_next_round_beside_its_report(self):
+        # A plan review keeps one sealed report file. Its blocking round has no completion marker, so before
+        # the next round wrote over the report the earlier verdict's ledger names (independent review F1);
+        # now every review node's next round gets the file's next revision path.
+        import base64
+        import hashlib
+        node = {"id": "plan-check", "kind": "review-worker", "unit": "qa/plan-review", "dispatch_depth": 2,
+                "completion_gate": "plan-check", "write_scope": ["_internal/plan_reviews/**"],
+                "outputs": ["_internal/plan_reviews/round_1.md"], "depends_on": []}
+        self.route["nodes"] = [node]
+        self.route["route_hash"] = route_hash(self.route)
+        self.route["route_id"] = route_id_from_hash(self.route["route_hash"])
+        self.route_file.write_text(json.dumps(self.route, sort_keys=True), encoding="utf-8")
+        report = self.artifact_root / "_internal" / "plan_reviews" / "round_1.md"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("## Plan Review Results\nblocking\n", encoding="utf-8")
+        self.assertIsNone(DC.reopened_output_path(self.route, node, self.jobs, self.artifact_root))
+        self._row(self._metadata(node, "att-plan-blocked-1", "review"), note="completed-review-blocking",
+                  extra={"failure_class": "fail",
+                         "review_artifact_b64": base64.urlsafe_b64encode(str(report).encode()).decode().rstrip("="),
+                         "review_artifact_sha256": hashlib.sha256(report.read_bytes()).hexdigest()})
+        self.assertEqual(DC.reopened_output_path(self.route, node, self.jobs, self.artifact_root),
+                         str(report.with_name("round_1.r2.md")))
+
     def test_review_convergence_reads_each_legs_reports_through_the_registry(self):
         # Cairn's 12 -> 2 on the middle cell with a restarted primary leg and an unreadable, unrelated
         # replacement claim: the real admission reads the ledgers the registry rows name and admits both legs
         # on the corrected source (old: the primary was exhausted at its lineage count of 2).
         import base64
+        import hashlib
         import dispatch_replacement as REPLACEMENT
         import review_convergence as CONV
         self.solo_strong()
@@ -1305,7 +1330,8 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
                 {"id": local, "blocking": True, "origin": "first", "requirement": "localization"} for local in findings]}
             path.write_text("## 📋 Code Review Results\n\n```review-ledger\n" + json.dumps(ledger) + "\n```\n",
                             encoding="utf-8")
-            return base64.urlsafe_b64encode(str(path).encode()).decode().rstrip("=")
+            return {"review_artifact_b64": base64.urlsafe_b64encode(str(path).encode()).decode().rstrip("="),
+                    "review_artifact_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
         def judged(node_id, attempt_id, note, failure_class, extra=None):
             node = self.get_node(node_id)
@@ -1315,14 +1341,14 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
 
         first = "att-cv-primary-a"
         judged("impl-review", first, "completed-review-blocking", "fail",
-               {"review_artifact_b64": report(first, findings=[f"F{i}" for i in range(1, 13)])})
+               report(first, findings=[f"F{i}" for i in range(1, 13)]))
         judged("impl-review-alternative", "att-cv-alternative-a", "completed-marker", "pass")
         self.commit("B")
         judged("impl-review", "att-cv-primary-b-dead", "dead-capacity", "capacity")
         prior = {CONV.qualify(first, f"F{i}"): "closed" for i in range(1, 11)}
         prior.update({CONV.qualify(first, "F11"): "open", CONV.qualify(first, "F12"): "open"})
         judged("impl-review", "att-cv-primary-b", "completed-review-blocking", "fail",
-               {"review_artifact_b64": report("att-cv-primary-b", prior=prior), "continuation": "1"})
+               {**report("att-cv-primary-b", prior=prior), "continuation": "1"})
         claim = REPLACEMENT._record_path(self.jobs, "c" * 64)
         claim.parent.mkdir(parents=True, exist_ok=True)
         claim.write_text("{not json", encoding="utf-8")

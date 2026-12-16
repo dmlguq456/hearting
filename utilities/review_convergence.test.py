@@ -16,6 +16,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import base64
+import hashlib
 import importlib.util
 import json
 import tempfile
@@ -87,9 +88,12 @@ class Lineage:
             body += ["", "```review-ledger", json.dumps(data, ensure_ascii=False), "```"]
         path.write_text("\n".join(body) + "\n", encoding="utf-8")
         encoded = base64.urlsafe_b64encode(str(path).encode()).decode().rstrip("=")
+        # The terminal writers record the report reference with the bytes it ended with.
         self.rows.append(("done", {"attempt_id": attempt, "note": BLOCKING, "failure_class": "fail",
                                    "worker_type": "review", "review_subject_digest": digest,
-                                   "review_artifact_b64": encoded, **extra}))
+                                   "review_artifact_b64": encoded,
+                                   "review_artifact_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                                   **extra}))
         return attempt
 
     def passed(self, label, digest, **extra):
@@ -142,6 +146,25 @@ class LedgerTest(Base):
         self.assertEqual(CONV.read_ledger(lineage.rows[0][1])["findings"][0]["id"], "F1")
         self.assertIsNone(CONV.read_ledger({"review_artifact_b64": "bm90LWEtZmlsZQ"}))
         self.assertIsNone(CONV.read_ledger({}))
+        # no recorded digest: the bytes cannot be bound to this verdict
+        unbound = {k: v for k, v in lineage.rows[0][1].items() if k != "review_artifact_sha256"}
+        self.assertIsNone(CONV.read_ledger(unbound))
+
+    def test_an_overwritten_report_is_not_read_as_the_earlier_verdict(self):
+        # A later round wrote the same report path: the earlier verdict's ledger is unproven, never the
+        # later round's findings under its name (review-method independent review, alternative F1).
+        leg = Lineage(self.root, "leg")
+        leg.blocked("w1", "s1", findings=[(f"F{i}", "first") for i in range(1, 13)])
+        q = lambda i: leg.qid("w1", f"F{i}")  # noqa: E731
+        leg.blocked("w2", "s2", prior={**{q(i): "closed" for i in range(1, 11)}, q(11): "open", q(12): "open"})
+        progressing = decide(team_route(), "plan-check", leg.rows, "s3").budget
+        self.assertEqual((progressing.cause_check, progressing.convergence), (False, ""))
+        first_report = CONV._decoded(leg.rows[0][1]["review_artifact_b64"])
+        first_report.write_text("```review-ledger\n" + json.dumps({"prior": {}, "findings": [
+            {"id": "F9", "blocking": True, "origin": "first"}]}) + "\n```\n", encoding="utf-8")
+        overwritten = decide(team_route(), "plan-check", leg.rows, "s3").budget
+        self.assertEqual((overwritten.cause_check, overwritten.convergence), (True, "unproven"))
+        self.assertNotIn(leg.qid("w1", "F9"), [item[0] for item in overwritten.review_convergence.open_findings])
 
 
 class AlternativePlanReviewReplay(Base):
@@ -204,7 +227,9 @@ class AlternativePlanReviewReplay(Base):
 
 
 class SideAggregateChainReplay(Base):
-    """Revisions 26-30: every correction of the side aggregate opened a new finding (27, 28, 29)."""
+    """Revisions 26-30 as their own episode: every correction of the side aggregate opened a new finding
+    (27, 28, 29). The PASS before r26 is synthetic (the real r25 blocked); under the new rule the real
+    r21 episode already ends at r24 (AlternativePlanReviewReplay), so this isolates the chain mechanism."""
 
     def chain(self):
         leg = Lineage(self.root, "alt")
@@ -319,12 +344,105 @@ class SameAlternatingAndNewDefect(Base):
         self.assertIn(leg.qid("n2", "G1"), prompt)
         self.assertIn("(교정이 만든 경계 오류)", prompt)
 
+    def test_a_prior_id_written_as_in_its_report_counts_when_it_names_one_finding(self):
+        leg = Lineage(self.root, "leg")
+        leg.blocked("i1", "s1", findings=[("F1", "first"), ("F2", "first")])
+        leg.blocked("i2", "s2", prior={"F1": "closed", "F2": "open"})
+        after = decide(team_route(), "plan-check", leg.rows, "s3").budget
+        self.assertEqual((after.cause_check, after.convergence), (False, ""))
+        self.assertEqual([item[0] for item in after.review_convergence.open_findings], [leg.qid("i1", "F2")])
+        # two open findings share the local id: the short form names neither
+        other = Lineage(self.root, "other")
+        other.blocked("j1", "s1", findings=[("F1", "first")])
+        other.blocked("j2", "s2", prior={other.qid("j1", "F1"): "open"}, findings=[("F1", "delta")])
+        other.blocked("j3", "s3", prior={"F1": "closed"})
+        self.assertEqual(decide(team_route(), "plan-check", other.rows, "s4").budget.convergence, "repeat")
+
     def test_a_report_without_ledger_is_unproven_not_progress(self):
         leg = Lineage(self.root, "leg")
         leg.blocked("u1", "s1", findings=[("F1", "first")])
         leg.blocked("u2", "s2", ledger=False)
         after = decide(team_route(), "plan-check", leg.rows, "s3").budget
         self.assertEqual((after.state, after.cause_check, after.convergence), ("admit", True, "unproven"))
+
+
+class RevertToJudgedContent(Base):
+    """Primary independent review F1: returning to bytes an earlier verdict judged follows convergence on
+    team and solo alike (main: team first review / solo count exhaustion)."""
+
+    def test_a_return_to_passed_bytes_is_the_open_lists_closure_check(self):
+        for route, node_id in ((team_route(), "plan-check"), (solo_route(), "impl-review")):
+            with self.subTest(route=route["route_id"]):
+                leg = Lineage(self.root, "revert-a-" + route["route_id"])
+                leg.passed("x", "X")
+                leg.blocked("y", "Y", findings=[("D1", "delta", "req")])
+                back = decide(route, node_id, leg.rows, "X")
+                self.assertEqual((back.allowed, back.budget.state, back.budget.round_kind, back.budget.cause_check),
+                                 (True, "admit", "closure-check", False))
+                prompt = NODE.round_protocol_block(back.budget, [(["t", s, "", "", "leg"], m) for s, m in leg.rows],
+                                                   "review", node_id)
+                self.assertIn(leg.qid("y", "D1"), prompt)
+                self.assertNotIn("independent first review", prompt)
+
+    def test_a_return_to_blocked_bytes_returns_that_fail_on_team_and_solo(self):
+        for route, node_id in ((team_route(), "plan-check"), (solo_route(), "impl-review")):
+            with self.subTest(route=route["route_id"]):
+                leg = Lineage(self.root, "revert-b-" + route["route_id"])
+                leg.blocked("a", "A", findings=[("F1", "first"), ("F2", "first")])
+                leg.blocked("b", "B", prior={leg.qid("a", "F1"): "closed", leg.qid("a", "F2"): "open"})
+                back = decide(route, node_id, leg.rows, "A")
+                self.assertEqual((back.allowed, back.reason, back.next_action),
+                                 (False, "review-subject-unchanged", "correct-and-restart"))
+                self.assertEqual(back.budget.review_convergence.state, "progressing")
+
+
+class MixedGroupNotice(unittest.TestCase):
+    """Primary independent review F2: a team group whose one leg ended keeps the other leg's correction."""
+
+    def test_only_the_ended_leg_stops_and_is_disposed_first(self):
+        ended = {"kind": "review", "attempt": "att-ended", "artifact": "/c/ended.md", "target": "/c/plan.md",
+                 "source": False, "command": "python3 start-plan-check", "producer_command": "",
+                 "closure_spent": True, "convergence": "Review convergence ended (repeat: e)."}
+        going = {"kind": "review", "attempt": "att-going", "artifact": "/c/going.md", "target": "/c/plan.md",
+                 "source": False, "command": "python3 start-plan-check", "producer_command": ""}
+        text = W.continuation_followup_text([ended, going])
+        self.assertIn("Review FAIL att-ended: Review convergence ended (repeat: e). Do not correct this list "
+                      "further.", text)
+        self.assertIn("owner-closure with a disposition for each finding in /c/ended.md on the content it judged", text)
+        self.assertIn("Do that before correcting the findings of the other review, which still converges: "
+                      "Review FAIL att-going: batch the findings in /c/going.md into one correction of /c/plan.md.",
+                      text)
+        self.assertNotIn("/c/going.md, ", text.split("Do that before")[0])
+        alone = W.continuation_followup_text([ended, {**going, "attempt": "att-ended-2", "artifact": "/c/e2.md",
+                                                      "closure_spent": True}])
+        self.assertIn("Do not correct these lists further", alone)
+        self.assertNotIn("batch the findings", alone)
+
+
+class LedgerContractCoverage(unittest.TestCase):
+    """Alternative independent review F2: every unit a review node runs is told to write the ledger,
+    whatever its stance (research/fact-check has none)."""
+
+    def test_every_review_worker_unit_in_the_registry_carries_the_ledger_contract(self):
+        topologies = json.loads((HERE.parent / "capabilities" / "topologies.json").read_text(encoding="utf-8"))
+        units = set()
+
+        def walk(item):
+            if isinstance(item, dict):
+                if item.get("kind") == "review-worker" and item.get("unit"):
+                    units.add(item["unit"])
+                for value in item.values():
+                    walk(value)
+            elif isinstance(item, list):
+                for value in item:
+                    walk(value)
+        walk(topologies)
+        self.assertIn("research/fact-check", units)
+        for unit in sorted(units):
+            with self.subTest(unit=unit):
+                text = W.render_worker_bootstrap(HERE.parent, "review", unit=unit)
+                self.assertIn("```review-ledger", text)
+                self.assertIn("`regressed`", text)
 
 
 class RestartAndOwnerChange(Base):

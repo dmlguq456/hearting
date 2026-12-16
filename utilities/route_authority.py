@@ -1098,29 +1098,34 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
             import review_convergence as _CONVERGENCE
             convergence = _CONVERGENCE.assess(rows, cap=cap, worker_type=worker_type)
         if convergence is not None and state not in {"blocked-live", "blocked-unsettled", "verdictless-bound"}:
-            judged_now = any(
-                (meta.get("_review_subject_digest") or meta.get("review_subject_digest")) == source_digest
-                and _ROUND.classify_round_row(status, meta,
-                    worker_type=meta.get("worker_type") or worker_type) == "verdict"
-                for status, meta in rows)
-            if convergence.open_list and not judged_now:
+            latest_digest = next(((meta.get("_review_subject_digest") or meta.get("review_subject_digest"))
+                                  for status, meta in reversed(rows)
+                                  if _ROUND.classify_round_row(status, meta, worker_type=meta.get("worker_type")
+                                                               or worker_type) == "verdict"), None)
+            if _ROUND.open_blocking_verdict(same_content_rows, worker_type) is not None:
+                # These exact bytes carry an open blocking verdict (unchanged, or back to A in A->B->A): the
+                # same FAIL comes back while the list may still be corrected; once it ended, say so now,
+                # before another correction nobody may check (this also opens a team owner-closure).
+                state = ("exhausted" if convergence.terminal else "admit" if transport_retry
+                         else "review-correction-required" if action == "round" else "admit")
+            elif convergence.open_list:
+                # Corrected content, including a return to bytes an earlier verdict passed: the open
+                # list's closure check, admitted by what its findings did.
                 state = "admit" if convergence.admits else "exhausted"
                 round_kind = "closure-check"
-            elif convergence.open_list and convergence.terminal and state in {"admit", "review-correction-required"}:
-                # Say so on the judged content, before another correction nobody may check;
-                # this is also what makes a team list eligible for the existing owner-closure.
-                state = "exhausted"
-            elif (convergence.open_list and not convergence.terminal and state == "exhausted"
-                  and next(((meta.get("_review_subject_digest") or meta.get("review_subject_digest"))
-                            for status, meta in reversed(rows)
-                            if _ROUND.classify_round_row(status, meta, worker_type=meta.get("worker_type")
-                                                         or worker_type) == "verdict"), None) == source_digest):
-                # The list is still converging and these are the bytes its latest verdict blocked: the
-                # same FAIL comes back with its correction guidance, not a spent-count refusal.
-                state = "review-correction-required" if action == "round" else "admit"
-            elif convergence.last_pass and not judged_now and state in {"admit", "exhausted"}:
-                # The lineage passed other content: judge the change and what it affects.
-                state, round_kind = "admit", "delta-check"
+            elif convergence.last_pass and latest_digest != source_digest:
+                # The lineage passed other content: judge the change and what it affects. A return to bytes
+                # this lineage already judged keeps their spent budget (A->B->A); with budget left it is the
+                # same delta check, never a fresh audit.
+                judged_before = any(
+                    (meta.get("_review_subject_digest") or meta.get("review_subject_digest")) == source_digest
+                    and _ROUND.classify_round_row(status, meta,
+                        worker_type=meta.get("worker_type") or worker_type) == "verdict"
+                    for status, meta in rows)
+                if not judged_before:
+                    state, round_kind = "admit", "delta-check"
+                elif state == "admit":
+                    round_kind = "delta-check"
         budget = _ROUND.RoundBudget(len(verdicts), counted, budget_kinds_for_streak.count("verdict-less"), cap, state,
             len(rows) + 1, len(rows) + 1 if rows else 0,
             round_kind,

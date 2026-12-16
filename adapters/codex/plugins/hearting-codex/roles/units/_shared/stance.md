@@ -33,6 +33,3 @@ Review adversarially by default, regardless of the intensity that dispatched you
   proof; the rest is 🟡. Merge findings that share a cause.
 - Later rounds judge each prior 🔴 (`closed`/`open`/`regressed`) and the delta. A finding an
   earlier verdict could see is `late` and blocks only by this bar.
-- End with one fenced `review-ledger` JSON block, else progress is unproven: `{"prior":
-  {"<listed id>": "closed"}, "findings": [{"id": "F1", "blocking": true, "origin":
-  "first|delta|late", "requirement": "...", "title": "..."}]}`

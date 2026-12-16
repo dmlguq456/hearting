@@ -1624,11 +1624,24 @@ def _continuation_followup_text(fields):
             commands = list(dict.fromkeys(command(item.get("command")) for item in fields if item.get("command")))
             target = (", ".join(targets) if targets else "the source through the bounded producing stage"
                       if any(item.get("source") for item in fields) else "the reviewed inputs")
+            ended = [item for item in fields if item.get("closure_spent")]
+            if ended:
+                # Only the legs whose lists ended stop; a leg still converging keeps its correction. The ended
+                # list is disposed on the content it judged, so before the others change it.
+                going = [item for item in fields if not item.get("closure_spent")]
+                ended_attempts = ", ".join(dict.fromkeys(str(item.get("attempt") or "") for item in ended))
+                ended_reports = ", ".join(dict.fromkeys(bounded(item.get("artifact")) for item in ended))
+                ended_stalls = " ".join(dict.fromkeys(item["convergence"] for item in ended if item.get("convergence")))
+                ended_commands = "; ".join(dict.fromkeys(command(item.get("command")) for item in ended if item.get("command")))
+                text = (f"Review FAIL {ended_attempts}: " + (ended_stalls + " " if ended_stalls else "")
+                        + "Do not correct " + ("this list" if len(ended) == 1 else "these lists") + " further. The "
+                        "same start prints the existing next step for it (owner-closure with a disposition for each "
+                        f"finding in {ended_reports} on the content it judged, or a report): {ended_commands}")
+                if not going:
+                    return text
+                return (text + " Do that before correcting the findings of the other review, which still converges: "
+                        + _continuation_followup_text(going if len(going) > 1 else going[0]))
             stalled = " ".join(dict.fromkeys(item["convergence"] for item in fields if item.get("convergence")))
-            if any(item.get("closure_spent") for item in fields):
-                return ("Review FAIL: " + stalled + " Do not correct this list further. The same start prints the "
-                        "existing next step for it (owner-closure with a disposition for each finding in "
-                        + ", ".join(artifacts) + ", or a report): " + "; ".join(commands))
             return ("Review FAIL: batch the findings in " + ", ".join(artifacts) + " into one correction of " + target + "."
                     + (" " + stalled if stalled else "")
                     + (" First use " + "; ".join(producers) + "." if producers else "")
