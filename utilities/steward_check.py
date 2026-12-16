@@ -1099,6 +1099,7 @@ def _observe_role(harness: str, session_id: str) -> dict:
                 "name": str(target.get("name") or (t_sid or "-")[:8]),
                 "harness": t_harness or "-", "session_id": t_sid,
                 "state": state,
+                "turn_mark": (agent or {}).get("turn_mark"),
                 "liveness": liveness,
                 **({"unresolved": True} if target.get("unresolved") else {}),
                 "owed": _pending_count(module, t_harness, t_sid)})
@@ -1195,19 +1196,37 @@ def _waiting(target: dict) -> bool:
     return target.get("liveness") != "ended" and target.get("state") in _WAITING_STATES
 
 
-def _track_waiting(previous, targets: list[dict], now: float) -> dict:
-    """``{session_id: first-seen-waiting ts}`` for targets waiting now, from this duty's own
-    earlier observations; a target that resumed work drops out."""
+def _turn_binding(mark) -> str | None:
+    """A short binding for one target's last-turn mark, never the mark itself."""
+    if mark is None:
+        return None
+    return hashlib.sha256(str(mark).encode()).hexdigest()[:12]
+
+
+def _track_waiting(previous, targets: list[dict], now: float, previous_marks=None):
+    """``({session_id: first-seen-waiting ts}, {session_id: turn binding})`` for targets
+    waiting now, from this duty's own earlier observations; a target that resumed work
+    drops out. A target whose last turn changed between observations worked in between,
+    so its wait counts from this observation; a missing or unchanged mark keeps the
+    earlier start (older observations recorded no mark at all)."""
     previous = previous if isinstance(previous, dict) else {}
-    result = {}
+    previous_marks = previous_marks if isinstance(previous_marks, dict) else {}
+    result, marks = {}, {}
     for target in targets:
         sid = str(target.get("session_id") or "")
         if sid and _waiting(target):
+            mark = _turn_binding(target.get("turn_mark"))
+            if mark is not None:
+                marks[sid] = mark
             try:
-                result[sid] = min(float(previous.get(sid, now)), now)
+                first = float(previous.get(sid, now))
             except (TypeError, ValueError):
-                result[sid] = now
-    return result
+                first = now
+            before = previous_marks.get(sid)
+            if mark is not None and before is not None and mark != before:
+                first = now
+            result[sid] = min(first, now)
+    return result, marks
 
 
 def _label(name: str) -> str:
@@ -1710,8 +1729,9 @@ def _due_pass(duty, store, observation, harness, session_id, now) -> None:
             "reason": "no-steward-flag", "cause": _role_flag_cause(harness, session_id)})
         return
     seen = _observe_role(harness, session_id)
-    waiting_since = _track_waiting(observation.get("waiting_since"), seen["targets"], now)
-    observation = {**observation, "waiting_since": waiting_since}
+    waiting_since, waiting_turns = _track_waiting(
+        observation.get("waiting_since"), seen["targets"], now, observation.get("waiting_turns"))
+    observation = {**observation, "waiting_since": waiting_since, "waiting_turns": waiting_turns}
     action = _classify(seen)
     retained = dict(observation.get("lab_notified") or [])
     line, names, current = _lab_summary(seen, retained)
@@ -1869,7 +1889,8 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
     seen = _observe_role(harness, session_id)
     digest = _check_digest(seen)
     observation = dict((duty or {}).get("observation") or {})
-    waiting_since = _track_waiting(observation.get("waiting_since"), seen["targets"], now)
+    waiting_since, waiting_turns = _track_waiting(
+        observation.get("waiting_since"), seen["targets"], now, observation.get("waiting_turns"))
     changes = _changes(observation.get("check_signature"), digest)
     undelivered = 0
     delivery_id = observation.get("notice_delivery_id")
@@ -1881,7 +1902,7 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
         st.update(duty["id"], observation={
             **(observation or _new_observation(now)), "phase": "scheduled", "last_checked": now,
             "anchor": now, "check_signature": digest, "notice_delivery_id": None,
-            "waiting_since": waiting_since, "reason": "checked"})
+            "waiting_since": waiting_since, "waiting_turns": waiting_turns, "reason": "checked"})
         if delivery_id:
             _retire_notice(session_id, delivery_id, duty["id"])
         _THROTTLE.pop((duty["id"], "notified"), None)
