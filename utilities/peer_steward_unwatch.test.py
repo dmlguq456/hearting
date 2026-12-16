@@ -461,15 +461,16 @@ class UnwatchTest(f.GrantFixture):
 
     @contextlib.contextmanager
     def native(self, harness, sid, child, target_env, resolved=None):
-        """The real native_agent over one session row (a real child process) whose own environment is
-        ``target_env``; ``resolved`` is the pane a window address resolves with. Only the resolution,
-        turn and shell-binding reads are fixed."""
+        """Run native_agent on a window-started child with the given pane environment.
+        Its service ancestry is part of the fixture. The test runner itself may
+        be running under an app server, which would hide the child's pane."""
         import peer_address
         import session_shell
         import terminal_surface
         rows = [{'harness': harness, 'sid': sid, 'pid': child.pid, 'binding': None, 'env': dict(target_env)}]
         ident = {'harness': harness, 'session_id': sid, **({'pane': resolved} if resolved else {})}
         with mock.patch.object(peer_address, 'resolve', return_value=(ident, None)), \
+                mock.patch.object(peer_address, '_service_hosted', return_value=False), \
                 mock.patch.object(peer_address, 'native_sessions', return_value=rows), \
                 mock.patch.object(session_shell, 'exact_binding', return_value=(None, None)), \
                 mock.patch.object(terminal_surface, 'native_turn', return_value='idle'), \
