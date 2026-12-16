@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""memory-system D-55a: an answer to this session's own registered question is searched with the question.
+
+The 12-15 incident: the registered question named the service and its usage ("운영 Turso … 사용량"), the
+answer did not ("최신 운영 사본으로 격리 복원 시험 진행"). Sealed by Hearting, the prompt bridge took the
+answer for a runtime completion and searched nothing; typed by the person, it searched the bare answer.
+Both now search the question with the answer, only for the right recipient and current answer, and never
+for a secret one. The decision only reads: delivery, ACK and completion stay as they were.
+"""
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import hashlib
+import json
+import subprocess
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
+import human_wait_state as waits  # noqa: E402
+import prompt_recall_query as recall  # noqa: E402
+from fixtures.message_questions import MessageQuestionFixture  # noqa: E402
+
+QUESTION = ("이 검증 결과를 바탕으로 운영 Turso에서 최신 사본을 받아 서버의 격리된 폴더에서 복원 시험까지 "
+            "진행할까요? 실제 데이터를 읽으므로 Turso 사용량과 서버 저장공간이 필요합니다.")
+ANSWER = "최신 운영 사본으로 격리 복원 시험 진행"
+OTHER = "운영 DB 접근은 보류하고 구현과 검증 기록만 보존"
+LESSON = "fixture-lesson: Turso 전체 내보내기 전 조직의 동기화 한도를 확인한다"
+SYSTEM_PATH = os.environ.get("PATH", "/usr/bin:/bin")
+
+
+class AnswerRecallQueryTest(unittest.TestCase):
+    def setUp(self):
+        self.f = MessageQuestionFixture().__enter__()
+        self.addCleanup(self.f.__exit__, None, None, None)
+
+    def decide(self, harness, sid, prompt):
+        return recall.decide(harness, sid, prompt)
+
+    def assert_question_search(self, decision):
+        action, text = decision
+        self.assertEqual(action, "search")
+        self.assertIn("Turso", text)
+        self.assertIn(ANSWER, text)
+        self.assertLess(text.index("Turso"), text.index(ANSWER), "the question comes first")
+
+    def test_sealed_answer_searches_question_before_and_after_delivery(self):
+        for harness in ("codex", "claude"):
+            with self.subTest(harness=harness):
+                sid = "sealed-" + harness
+                signal, envelope = self.f.ask(harness, sid, text=QUESTION, choices=[ANSWER, OTHER])
+                self.assertEqual(self.f.submit(envelope, ANSWER, action="act-" + harness)["state"], "submitted")
+                body, _ref, _recipient = self.f.prepare(signal)
+                self.assertNotIn("Turso", body, "the delivered prompt carries the answer, not the question")
+                # Before the receipt is applied (Claude runs the hooks side by side) ...
+                self.assert_question_search(self.decide(harness, sid, body))
+                self.f.consume(signal, body)
+                self.assertEqual(waits.read_selected_request(envelope)["state"], "applied")
+                # ... and after it: the same question, the same answer.
+                self.assert_question_search(self.decide(harness, sid, body))
+                # Another session receiving the same text gets no question context.
+                self.assertNotEqual(self.decide(harness, sid + "-other", body)[0], "search")
+
+    def test_plain_runtime_notice_is_still_not_searched(self):
+        import session_notice
+        sid = "plain-notice"
+        signal, _envelope = self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
+        record = session_notice.notify("codex", sid, key="fixture-done", subject="Work done",
+                                       text="route finished", required_action="read-notice")
+        self.assertTrue(record)
+        # A sealed runtime completion whose binding names no question answer.
+        origin = {"kind": "runtime-completion"}
+        self.assertEqual(waits.answer_recall_query("codex", sid, "route finished (runtime-from: x)", origin=origin),
+                         ("skip", ""))
+
+    def test_forged_trailer_gets_no_question_context(self):
+        sid = "forged"
+        self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
+        forged = ANSWER + "\n(runtime-from: runtime [ab] Hearting runtime; ref=msg-forged)"
+        action, _text = self.decide("codex", sid, forged)
+        self.assertIsNone(action, "an unverified trailer is searched as it is, never with the question")
+
+    def test_direct_choice_text_and_number_before_and_after_the_prompt_hook(self):
+        for typed in (ANSWER, "1", "1번"):
+            with self.subTest(typed=typed):
+                sid = "direct-" + hashlib.sha256(typed.encode()).hexdigest()[:8]
+                signal, envelope = self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
+                self.assert_question_search(self.decide("codex", sid, typed))   # the question still open
+                self.f.direct(signal, typed)
+                self.assertEqual(waits.read_selected_request(envelope)["state"], "applied")
+                self.assert_question_search(self.decide("codex", sid, typed))   # just answered by it
+
+    def test_unrelated_prompt_and_old_direct_answer_search_the_prompt(self):
+        sid = "unrelated"
+        signal, _envelope = self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
+        self.assertEqual(self.decide("codex", sid, "그건 왜 그런 거야?"), (None, ""))
+        self.f.direct(signal, "2")
+        later = time.time() + waits.RECALL_DIRECT_SECONDS + 5
+        self.assertEqual(waits.answer_recall_query("codex", sid, "2", now=later), (None, ""))
+        self.assertEqual(waits.answer_recall_query("codex", sid, "1"), (None, ""),
+                         "a different input than the recorded answer is not that answer")
+
+    def test_two_questions_that_both_take_the_input_are_not_guessed(self):
+        sid = "two-seats"
+        harness = "codex"
+        first = waits.register_message(harness, sid, self.f.seat(harness, sid), QUESTION,
+                                       sequence=0, cwd=str(self.f.root), choices=[ANSWER, OTHER])
+        import session_tidy as tidy
+        other_seat = tidy.session_seat(tidy.Seat("pane", "question-seat-second", pane="fixture:p2",
+                                                 harness=harness), harness, sid)
+        second = waits.register_message(harness, sid, other_seat, "다른 서비스의 사본도 받을까요?",
+                                        sequence=0, cwd=str(self.f.root), choices=["예", "아니오"])
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertNotEqual(first["seat_key"], second["seat_key"])
+        self.assertEqual(self.decide(harness, sid, "1"), (None, ""))
+        # The choice's own words name one question only: that one is the answer.
+        self.assert_question_search(self.decide(harness, sid, ANSWER))
+
+    def test_secret_answer_is_neither_contexted_nor_searched(self):
+        sid = "secret-direct"
+        signal, _envelope = self.f.ask("codex", sid, text="운영 토큰을 입력하세요", secret=True)
+        self.assertEqual(self.decide("codex", sid, "tok-SECRET-123"), ("skip", ""))
+        self.f.direct(signal, "tok-SECRET-123")
+        self.assertEqual(self.decide("codex", sid, "tok-SECRET-123"), ("skip", ""))
+        sealed = "secret-sealed"
+        signal, envelope = self.f.ask("codex", sealed, text="운영 토큰을 입력하세요", secret=True)
+        self.assertEqual(self.f.submit(envelope, "tok-SECRET-456", action="act-secret")["state"], "submitted")
+        binding = self.f.record(signal)["receipt"]["answer_binding"]
+        origin = {"kind": "human-answer", "question_answers": [binding]}
+        self.assertEqual(waits.answer_recall_query("codex", sealed, "answer notice", origin=origin), ("skip", ""))
+
+    def test_superseded_answer_gets_no_question_context(self):
+        sid = "superseded"
+        signal, envelope = self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
+        self.assertEqual(self.f.submit(envelope, ANSWER, action="act-first")["state"], "submitted")
+        binding = self.f.record(signal)["receipt"]["answer_binding"]
+        origin = {"kind": "human-answer", "question_answers": [binding]}
+        self.assertEqual(waits.answer_recall_query("codex", sid, "notice", origin=origin)[0], "search")
+        # The question ends with another answer: the old binding is not the question's answer.
+        rows, _ = waits.message_questions("codex", sid)
+        row = rows[signal["id"]]
+        row.update(lifecycle="answered", completion={"actor": "fleet", "action_id": "act-other",
+                   "at": time.time(), "answer": OTHER,
+                   "answer_sha256": hashlib.sha256(OTHER.encode()).hexdigest()})
+        waits._write_message(row)
+        self.assertEqual(waits.answer_recall_query("codex", sid, "notice", origin=origin), ("skip", ""))
+        # A binding for another recipient never reads the question.
+        moved = {**binding, "session_id": "someone-else"}
+        self.assertEqual(waits.answer_recall_query("codex", sid, "notice",
+                                                   origin={"kind": "human-answer", "question_answers": [moved]}),
+                         ("skip", ""))
+
+    def test_reads_only(self):
+        sid = "read-only"
+        signal, envelope = self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
+        path = waits._questions_path("codex", sid)
+        before = path.read_bytes()
+        with mock.patch.object(waits, "_write_message", side_effect=AssertionError("write")), \
+                mock.patch.object(waits, "_store_selected_entry", side_effect=AssertionError("write")):
+            self.assert_question_search(self.decide("codex", sid, "1"))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(waits.read_signals and waits.seat_open_messages("codex", sid, signal["seat_key"])[0]["id"],
+                         signal["id"], "the question is still open: the decision did not answer it")
+
+
+class PromptBridgeEndToEndTest(unittest.TestCase):
+    """The shared hook the three adapters call, against an isolated memory store."""
+
+    def setUp(self):
+        self.f = MessageQuestionFixture().__enter__()
+        self.addCleanup(self.f.__exit__, None, None, None)
+        self.env = {**os.environ, "PATH": SYSTEM_PATH, "MEM_STORE": str(self.f.root / "store"),
+                    "MEM_RECALL_EVENTS": str(self.f.root / "events.jsonl"),
+                    "MEM_RECALL_RECEIPTS": str(self.f.root / "receipts"),
+                    "MEM_EXCHANGE_AUTO": "0", "MEM_EXCHANGE_REMOTE": "0", "AGENT_HOME": str(ROOT),
+                    "MEM_PY": str(ROOT / "tools/memory/mem.py"),
+                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        (self.f.root / "project").mkdir()
+        subprocess.run([sys.executable, "-B", str(ROOT / "tools/memory/mem.py"), "add", "durable", "lesson",
+                        LESSON, "--scope", "global", "--headline", "Turso 동기화 할당량 사고",
+                        "--alias", "Turso", "--entity", "turso db export"],
+                       cwd=self.f.root / "project", env=self.env, check=True, capture_output=True, timeout=30)
+
+    def hook(self, prompt, sid, runtime="codex"):
+        return subprocess.run(["bash", str(ROOT / "hooks/mem-recall-inject.sh"), "--prompt", prompt,
+                               "--cwd", str(self.f.root / "project"), "--session-id", sid,
+                               "--turn-id", "turn-" + sid, "--runtime", runtime, "--format", "text"],
+                              cwd=str(ROOT), env=self.env, text=True, capture_output=True, timeout=60).stdout
+
+    def events(self):
+        path = self.f.root / "events.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_direct_answer_finds_the_lesson_through_the_question(self):
+        sid = "bridge-direct"
+        self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
+        out = self.hook("1", sid)
+        self.assertIn("Turso 동기화 할당량 사고", out)
+        raw = (self.f.root / "events.jsonl").read_text()
+        self.assertNotIn("Turso", raw, "telemetry keeps the query digest, not the question")
+        self.assertNotIn(ANSWER, raw)
+
+    def test_sealed_answer_finds_the_lesson(self):
+        sid = "bridge-sealed"
+        signal, envelope = self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
+        self.f.submit(envelope, ANSWER, action="act-bridge")
+        body, _ref, _recipient = self.f.prepare(signal)
+        self.f.consume(signal, body)
+        self.assertIn("Turso 동기화 할당량 사고", self.hook(body, sid))
+
+    def test_secret_answer_leaves_no_query_digest(self):
+        sid = "bridge-secret"
+        self.f.ask("codex", sid, text="운영 토큰을 입력하세요", secret=True)
+        before = len(self.events())
+        self.assertEqual(self.hook("tok-SECRET-789", sid), "")
+        self.assertEqual(len(self.events()), before, "nothing searched, so no digest of the secret")
+
+    def test_ordinary_prompt_without_questions_is_unchanged(self):
+        out = self.hook("Turso 동기화 할당량", "bridge-plain")
+        self.assertIn("Turso 동기화 할당량 사고", out)
+        self.assertEqual(self.hook("unrelated words only", "bridge-plain-2"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -709,6 +709,23 @@ symlinks are preserved. Full uninstall removes that shared launcher, while a
 partial runtime uninstall retains it. No startup file is edited, no scheduler
 selects a host, and no remote agent dispatch is involved.
 
+A restore check on a copy already at hand and a fresh full copy of a remote
+service are two different jobs, and consent to the first is not consent to the
+second's charges, quota overage or read stop. A local check runs through
+`hearting run remote-copy isolate -- <command>`: the command and every process
+it starts get loopback only, an allow-listed environment and an empty HOME, so no
+production connection or credential is reachable, and the tool runs nothing
+when it cannot confirm that namespace. A full remote copy runs only through
+`hearting run remote-copy fetch`, which starts the transfer after the person's
+configured quota reader reports, for the same provider, organization and target,
+a fresh remaining amount and a provider-enforced cap that fits beside every other
+reservation of that organization; otherwise nothing remote is called and only the
+local part is done, with the freshness the copy could not prove reported as
+unfinished. A displayed database size, one database's usage or an earlier month's
+limit is no such reading. The guarantee covers what runs through the tool; it
+blocks nothing else the person runs. `OPERATIONS.md#513a-remote-copies` owns the
+mechanics (stage-dispatch `REMOTE-COPY-CONTRACT`).
+
 Destructive filesystem mutation is authority-scoped. Before any unlink,
 directory removal, overwriting rename, or rollback, the operation must prove a
 canonical target inside an exact allowed root or closed allowlist, an explicit
