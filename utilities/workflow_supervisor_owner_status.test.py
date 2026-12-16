@@ -165,7 +165,13 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
                          "log_file": str(log), "launch_started": "1", **meta}}
 
     def report(self, rows, **kwargs):
+        # The kept copy is read only inside its registry's state root, as the work basis panel reads it.
+        kwargs.setdefault("jobs_path", self.logs.parent / "jobs.log")
         return supervisor._memory_delivery({"route_id": self.ROUTE_ID}, rows, route_file=self.route_file, **kwargs)
+
+    def digest(self, text):
+        import hashlib
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     def setdb(self, sql, *args):
         con = sqlite3.connect(self.store / "memory.db")
@@ -226,8 +232,47 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
         }
         for name, (text, evidence, count) in cases.items():
             with self.subTest(name):
-                report = self.report([self.row("att-1", self.prompt("slug.att-1", text))])
+                # The launcher's digest proves the whole copy, so no block is no delivery.
+                report = self.report([self.row("att-1", self.prompt("slug.att-1", text),
+                                               input_sha256=self.digest(text))])
                 self.assertEqual((report[0]["evidence"], len(report[0]["records"])), (evidence, count))
+            with self.subTest(name, digest=False):
+                # Without it, only a block closed for this attempt says anything: the panel's own rule.
+                report = self.report([self.row("att-1", self.prompt("slug.att-1", text))])
+                if evidence == "none":
+                    evidence = "unknown-format"
+                self.assertEqual((report[0]["evidence"], len(report[0]["records"])), (evidence, count))
+
+    def test_a_copy_the_work_basis_leaves_unknown_is_unknown_here_too(self):
+        """R2·R6: the status reads a kept copy by the panel's judgement; unknown is never "0 records"."""
+        self.add("REAL-RECORD the reviewer lists blocking issues first.", "--topic", "field:code")
+        full = self.block("att-1")
+        torn = full.replace("# End of saved preferences for attempt att-1\n", "")
+        damaged = full.encode("utf-8").replace(b"REAL-RECORD", b"\xffEAL-RECORD", 1)
+        resumed = "Dispatch metadata:\n- x\n\nRequest for this turn:\ngo\n"
+        log = self.logs / "slug.att-1.claude.jsonl"
+        cases = {
+            "torn-with-digest": (torn, {"input_sha256": self.digest(full)}, "unknown-torn", "kept"),
+            "torn-without-digest": (torn, {}, "unknown-format", "kept"),
+            "damaged-bytes": (damaged, {}, "unknown-unreadable", "kept"),
+            "start-unrecorded": (full, {"launch_started": ""}, "unknown-start", "kept"),
+            "resumed": (resumed, {"session": "resumed"}, "resumed", "kept"),
+            "whole": (full, {"input_sha256": self.digest(full)}, "current", "kept"),
+        }
+        for name, (text, meta, evidence, prompt) in cases.items():
+            with self.subTest(name):
+                kept = self.logs / "slug.att-1.claude.prompt.txt"
+                kept.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+                report = self.report([self.row("att-1", log, **meta)])
+                self.assertEqual((report[0]["evidence"], report[0]["prompt"]), (evidence, prompt))
+                lines = supervisor._memory_delivery_lines(report)
+                if evidence.startswith("unknown"):
+                    self.assertEqual(report[0]["records"], [])
+                    self.assertIn("records unknown", lines[0])
+                    self.assertNotIn("record(s)", lines[0])
+                else:
+                    self.assertIn(f"{len(report[0]['records'])} record(s)", lines[0])
+                    self.assertEqual(len(report[0]["records"]), 0 if name == "resumed" else 1)
 
     def test_a_title_carrying_the_reason_words_keeps_the_renderers_reason(self):
         tricky = "Format example · matched: format example"
@@ -355,7 +400,8 @@ class MemoryDeliveryStatusTest(unittest.TestCase):
 
         def line(aid, log, route_id, status="done"):
             meta = (f"attempt_id={aid},route_id={route_id},route_file={self.tmp}/moved/{route_id}.json,"
-                    f"route_node=impl-review,worker_type=review,unit=qa/code-review,harness=claude,log_file={log}")
+                    f"route_node=impl-review,worker_type=review,unit=qa/code-review,harness=claude,log_file={log},"
+                    "launch_started=1")
             return "\t".join(("2026-12-11T00:00:00", status, str(self.work), str(self.work), "slug", meta))
         jobs = self.tmp / "dispatch" / "jobs.log"
         jobs.write_text(line("att-live", live_log, self.ROUTE_ID) + "\n"

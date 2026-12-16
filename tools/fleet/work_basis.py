@@ -8,10 +8,7 @@ input, the screen says so and nothing is inferred from what memory holds now.
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import stat
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -30,7 +27,6 @@ MAX_ROWS = 150          # under the popup's own row limit, so records are left o
 MAX_BYTES = 52 * 1024   # the same for what one popup answer may weigh, its frame left aside
 _NOTICE_ROWS, _NOTICE_BYTES = 5, 1024       # kept free for the line that counts the records left off
 BODY_LINES = 6
-_PROMPT_LIMIT = 4 * 1024 * 1024
 _FIELD_NAMES = ("state", "now", "given", "earlier_body", "changed", "ground", "source")
 _TRUNCATED = " … (truncated)"
 
@@ -76,70 +72,16 @@ def route_attempts(route_id, jobs_paths):
     return sorted(found.values(), key=lambda item: item["time"])
 
 
-def _kept_prompt(item):
-    """``(bytes, state)`` of the input kept for one attempt; only the registered adapter's own sibling of
-    its log, inside that registry's state root, never a path from a request."""
-    from dispatch_contract_roots import validate_dispatch_log_dir
-    from dispatch_log_retention import _prompt_name_for_log_name
-    meta = item["meta"]
-    log = Path(str(meta.get("log_file") or ""))
-    name = _prompt_name_for_log_name(log.name, meta.get("harness")) if log.name else None
-    if not name:
-        return None, "missing"
-    try:
-        if not log.is_absolute() or validate_dispatch_log_dir(item["jobs"], log.parent) != log.parent:
-            return None, "unreadable"
-        fd = os.open(log.with_name(name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                return None, "unreadable"
-            data = handle.read(_PROMPT_LIMIT + 1)
-    except FileNotFoundError:
-        return None, "missing"
-    except Exception:  # noqa: BLE001 -- one unreadable attempt never costs the others
-        return None, "unreadable"
-    if len(data) > _PROMPT_LIMIT:
-        return None, "unreadable"
-    return data, "kept"
-
-
-def attempt_input(item):
-    """What one attempt's kept input proves. ``state``: ``confirmed`` (a fresh session's input),
-    ``resumed`` (a later turn: only its own corrections are in it), ``not-started``, or an ``unknown-*``."""
+def attempt_input(item, request=None):
+    """What one attempt's kept input proves, by the judgement ``status --memory`` and the resume assembly
+    share (``worker_bootstrap.kept_input_evidence``). ``state``: ``confirmed`` (a fresh session's input),
+    ``resumed`` (a later turn: only its own corrections are in it), ``not-started``, or an ``unknown-*``.
+    ``request`` is the route's sealed request text, which bounds an older copy's launcher section."""
     import worker_bootstrap as WB
-    meta = item["meta"]
-    result = {"state": "unknown-copy", "older": False, "whole": False, "records": {}, "changes": []}
-    launched = WB.attempt_launch_evidence(meta)
-    if launched is False:
-        return dict(result, state="not-started")
-    data, kept = _kept_prompt(item)
-    if data is None:
-        return dict(result, state="unknown-copy" if kept == "missing" else "unknown-unreadable")
-    if launched is None:
-        return dict(result, state="unknown-start")
-    digest = meta.get("input_sha256")
-    if digest and hashlib.sha256(data).hexdigest() != digest:
-        return dict(result, state="unknown-torn")   # cut or changed since the launcher wrote it
-    try:
-        text = data.decode("utf-8")     # damaged bytes are never compared as if they were delivered text
-    except UnicodeDecodeError:
-        return dict(result, state="unknown-unreadable")
-    resumed = meta.get("session") == "resumed"
-    head = WB.memory_turn_head(text, resumed)
-    if head is None:
-        return dict(result, state="unknown-torn")
-    delivered = (WB.parse_delivered_memory(head, item["attempt"]) if resumed
-                 else WB.fresh_memory_input(head, item["attempt"], bool(digest)))
-    if delivered is None:
-        return dict(result, state="unknown-torn")
-    if delivered["evidence"] == "ambiguous":
-        return dict(result, state="unknown-format")
-    changes = WB.parse_memory_changes(head, item["attempt"])
-    if resumed and not changes and delivered["evidence"] == "none" and WB._carried_memory_baselines(head, item["attempt"]) is None:
-        return dict(result, state="unknown-torn")
-    records = {record["id"]: record for record in delivered["records"]}
-    return dict(result, state="resumed" if resumed else "confirmed", older=delivered["evidence"] == "older-format",
-                whole=bool(digest), records=records, changes=changes)
+    data, kept, _mtime = WB.read_kept_input(item["jobs"], item["meta"], item.get("slug"))
+    judged = WB.kept_input_evidence(data, kept, item["meta"], item["attempt"], request=request)
+    return {"state": judged["state"], "older": judged["older"], "whole": judged["whole"],
+            "records": {record["id"]: record for record in judged["records"]}, "changes": judged["changes"]}
 
 
 def _input_ids(attempts):
@@ -162,8 +104,14 @@ def collect(route_id, *, cwd, jobs_paths=None):
     attempts = route_attempts(route_id, jobs_paths if jobs_paths is not None else _jobs_paths())
     dropped = max(0, len(attempts) - MAX_ATTEMPTS)
     attempts = attempts[dropped:]
+    import worker_bootstrap as WB
+    requests = {}
     for item in attempts:
-        item["input"] = attempt_input(item)
+        meta = item["meta"]
+        key = (meta.get("route_file") or meta.get("owner_route_file"), meta.get("route_id") or meta.get("owner_route_id"))
+        if key not in requests:         # each route file is read once
+            requests[key] = WB._route_request_of(meta)
+        item["input"] = attempt_input(item, requests[key])
     # A correction's two ids are read only when both are visible; a delivered record stands on its own.
     direct = dict.fromkeys(rid for item in attempts for rid in item["input"]["records"])
     pairs = []

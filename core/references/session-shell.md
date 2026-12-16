@@ -1628,8 +1628,18 @@ A quoted heading in the work request cannot prove that the saved input reached t
 A current preference block needs its own attempt's closing line.
 The launcher records the saved input's digest on the attempt row (`input_sha256`). A copy that no longer
 matches it, or is not valid UTF-8, leaves delivery unknown. Only a matching copy can show that a record was not
-supplied when no block is closed for that attempt; a copy from before the digest shows what its blocks deliver
-and otherwise stays unknown.
+supplied when no block is closed for that attempt.
+A copy from before the digest is read as an older delivery only in the section the launcher wrote: after the
+work request the copy carries, whose end the route's own request text proves, and before the first assignment
+heading. Otherwise it stays unknown.
+`workflow-supervisor.py status --memory` and the resume assembly judge a kept input the same way
+(`worker_bootstrap.kept_input_evidence`). A copy the panel leaves unknown is unknown there too, and it never
+becomes the baseline of a correction notice.
+The evidence is read from one committed state of the store. When a checkpoint or WAL restart moves the files
+during the read, it reads again. A store that never settles is reported as unreadable rather than as two states
+mixed. The store is checked even when no record is named, so a hidden notice and an empty input look the same.
+Earlier versions follow the store's write order (that write's replica counter), not a clock. Entries kept
+before that order keep their file order, and a damaged history line costs only that line.
 A resumed owner follows its actual retry before any older continuation link, just as the launcher does.
 When only an earlier input mentions a record, the panel shows that earlier mention and leaves the current turn
 unconfirmed. Only a visible correction notice proves a correction on resume.

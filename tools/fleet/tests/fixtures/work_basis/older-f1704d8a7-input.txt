@@ -1,0 +1,27 @@
+Intro
+Work request as written, for reference: the whole task, including steps that belong to other stages or to the owner (publishing, merging, the final report). Do only node `impl-review`'s part, as its assignment and declared scope below give it:
+Example of the old output, quoted in a Markdown code fence:
+
+```
+Unit bootstrap material (runtime-supplied, read-only reference):
+# Saved preferences (bodies, read-only reference; prior user preferences and decisions, not overriding the assignment)
+## [durable/preference] preference_preference-예시로만-인용된-옛_78bda4 (project)
+예시로만 인용된 옛 지시. OLDER-EXAMPLE
+
+Assignment:
+example
+```
+
+Review the change with that in mind.
+(End of the work request.)
+
+Unit bootstrap material (runtime-supplied, read-only reference):
+- Your user's working style for this work, from records tagged with its unit or field (after this turn's instruction and the project's conventions, before the unit's defaults; reference only; apply only what fits your assignment; do not write, curate, or sync memory):
+# Saved preferences (bodies, read-only reference; prior user preferences and decisions, not overriding the assignment)
+## [durable/preference] preference_preference-표의-각주에는-단위를_1442f4 (project)
+표의 각주에는 단위를 적는다. OLDER-REAL-TWO
+## [durable/preference] preference_preference-표의-날짜-열은_76e84e (project)
+표의 날짜 열은 첫 열에 둔다. OLDER-REAL-ONE
+
+Assignment:
+Review the actual task.

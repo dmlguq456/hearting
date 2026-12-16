@@ -174,6 +174,12 @@ class SourceHistoryTest(unittest.TestCase):
         self.assertTrue(entry["replaced_at"])
         self.assertTrue(entry["actor"])
         self.assertIn("prev_headline", entry)
+        # The write's own place in the store's commit order, never a clock.
+        self.assertIsInstance(entry["write_replica"], str)
+        self.assertTrue(entry["write_replica"])
+        self.assertIs(type(entry["write_counter"]), int)
+        self.assertGreater(entry["write_counter"], 0)
+        self.assertNotIn("replaced_ns", entry)
 
     # -- source-keyed callers keep their ID and upsert meaning --------------
 
@@ -310,6 +316,140 @@ class SourceHistoryTest(unittest.TestCase):
         self.assertEqual(kept, written - {final.split()[2]})
         self.assertGreater(len(self.history_files()), 1)
         self.assertEqual(len(self.history_lines()), 12)
+        # Each append reached the disk, and each write has its own place in the commit order.
+        dots = [(entry["write_replica"], entry["write_counter"])
+                for entry in map(json.loads, self.history_lines())]
+        self.assertEqual(len(set(dots)), 12)
+        listed = self.listed(rid)
+        self.assertEqual(len(listed), 12)
+        counters = dict((entry["prev_body"].split()[2], entry["write_counter"])
+                        for entry in map(json.loads, self.history_lines()))
+        self.assertEqual([counters[n] for n in listed], sorted(counters.values(), reverse=True))
+
+    # -- a damaged or reordered file (the work basis reads it too) ----------
+
+    def listed(self, rid):
+        """The body numbers ``mem history`` lists, newest first."""
+        return [line.split(": ", 1)[1].split()[2] for line in self.mem("history", rid).stdout.splitlines()
+                if re.match(r"^\s+\d+\. replaced ", line)]
+
+    def driver(self, code):
+        script = f"import sys\nsys.path.insert(0, {str(MEMORY_DIR)!r})\nimport mem\n{code}"
+        return subprocess.run([sys.executable, "-c", script], cwd=self.project, env=self.env(), text=True,
+                              capture_output=True, timeout=120)
+
+    def numbered(self, rid, count, source):
+        self.written_id(self.add("body number 0 " + "x" * 20, source))
+        for n in range(1, count + 1):
+            self.add(f"body number {n} " + "x" * 20, source)
+
+    def test_an_append_after_a_torn_tail_starts_its_own_line(self):
+        rid = self.written_id(self.add("body number 0 " + "x" * 20, "test:torn"))
+        self.add("body number 1 " + "x" * 20, "test:torn")
+        path = self.store / HISTORY_NAME
+        line = json.dumps({"id": rid, "prev_body": "가나다라"}, ensure_ascii=False).encode("utf-8")
+        with path.open("ab") as handle:         # an append that stopped inside a character
+            handle.write(line[:line.index("다".encode("utf-8")) + 1])
+        result = self.add("body number 2 " + "x" * 20, "test:torn")
+        self.assertNotIn("could not keep", result.stderr)
+        raw = path.read_bytes().split(b"\n")
+        self.assertEqual(json.loads(raw[-2])["prev_body"].split()[2], "1")   # whole, on a line of its own
+        self.assertEqual(raw[-1], b"")
+        self.assertEqual(self.listed(rid), ["1", "0"])
+
+    def test_appends_leave_no_empty_line_and_a_rotation_starts_clean(self):
+        rid = self.written_id(self.add("body number 0 " + "x" * 60, "test:lines"))
+        for n in (1, 2):
+            self.add(f"body number {n} " + "x" * 60, "test:lines")
+        data = (self.store / HISTORY_NAME).read_bytes()
+        self.assertEqual(data.count(b"\n"), 2)
+        self.assertNotIn(b"\n\n", data)
+        self.assertTrue(data.endswith(b"\n") and data.startswith(b"{"))
+        small = {"MEM_SOURCE_HISTORY_MAX_BYTES": str(len(data) + 10)}
+        self.mem("add", "durable", "decision", "body number 3 " + "x" * 60, "--source", "test:lines",
+                 env_extra=small)
+        self.assertEqual(len(self.history_files()), 2)
+        fresh = (self.store / HISTORY_NAME).read_bytes()
+        self.assertTrue(fresh.startswith(b"{"))
+        self.assertEqual(fresh.count(b"\n"), 1)
+        self.assertEqual(self.listed(rid), ["2", "1", "0"])
+
+    def test_the_append_reports_what_reached_the_disk(self):
+        rid = self.written_id(self.add(FIRST, "test:append"))
+        entry = {"v": 1, "id": rid, "prev_body": "kept body"}
+        done = self.driver(f"print(mem._source_history_append({entry!r}))")
+        self.assertEqual(done.stdout.strip(), "True", done.stderr)
+        self.assertNotIn("could not keep", done.stderr)
+        (line,) = self.history_lines()
+        self.assertEqual(json.loads(line), entry)
+
+    def test_an_append_without_the_lock_keeps_lines_mode_and_links_refused(self):
+        rid = self.written_id(self.add(FIRST, "test:nolock"))
+        unlocked = ("import contextlib\n"
+                    "@contextlib.contextmanager\n"
+                    "def busy(wait=0):\n"
+                    "    yield False\n"
+                    "mem._source_history_lock = busy\n")
+        path = self.store / HISTORY_NAME
+        path.write_bytes(b'{"id": "x", "prev_body": "\xea\xb0')         # a torn tail
+        path.chmod(0o600)
+        done = self.driver(unlocked + f"print(mem._source_history_append({{'id': {rid!r}, 'prev_body': 'b'}}))")
+        self.assertEqual(done.stdout.strip(), "True", done.stderr)
+        lines = path.read_bytes().split(b"\n")
+        self.assertEqual(json.loads(lines[1]), {"id": rid, "prev_body": "b"})
+        self.assertEqual((len(lines), lines[2]), (3, b""))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        target = self.root / "elsewhere.jsonl"
+        target.write_bytes(b"")
+        path.unlink()
+        path.symlink_to(target)
+        done = self.driver(unlocked + f"print(mem._source_history_append({{'id': {rid!r}, 'prev_body': 'c'}}))")
+        self.assertEqual(done.stdout.strip(), "False")
+        self.assertIn("could not keep", done.stderr)
+        self.assertEqual(target.read_bytes(), b"")
+
+    def test_history_lists_in_write_order_whatever_the_file_order(self):
+        rid = self.written_id(self.add("body number 0 " + "x" * 20, "test:order"))
+        for n in (1, 2, 3):
+            self.add(f"body number {n} " + "x" * 20, "test:order")
+        path = self.store / HISTORY_NAME
+        lines = [line for line in path.read_bytes().split(b"\n") if line]
+        path.write_bytes(b"\n".join([lines[2], lines[0], lines[1]]) + b"\n")
+        self.assertEqual(self.listed(rid), ["2", "1", "0"])
+
+    def test_an_entry_with_a_flag_for_a_counter_keeps_its_file_place(self):
+        rid = self.written_id(self.add("body number 0 " + "x" * 20, "test:flag"))
+        for n in (1, 2):
+            self.add(f"body number {n} " + "x" * 20, "test:flag")
+        path = self.store / HISTORY_NAME
+        first, second = [json.loads(line) for line in path.read_bytes().split(b"\n") if line]
+        odd = dict(first, prev_body="body number 9 x", write_counter=True)
+        path.write_bytes(b"\n".join(json.dumps(entry, sort_keys=True, ensure_ascii=False).encode()
+                                     for entry in (second, odd, first)) + b"\n")
+        # the two dotted entries change places; the one whose counter is a flag stays in the middle
+        self.assertEqual(self.listed(rid), ["1", "9", "0"])
+
+    def test_whole_entries_an_older_writer_joined_are_each_listed(self):
+        rid = self.written_id(self.add("body number 0 " + "x" * 20, "test:joined"))
+        path = self.store / HISTORY_NAME
+
+        def entry(body):
+            return json.dumps({"v": 1, "id": rid, "scope": "project", "cwd_origin": self.project_key(),
+                               "prev_body": body, "replaced_at": "2026-12-15T01:00:00", "source": "test:joined"},
+                              sort_keys=True, ensure_ascii=False).encode("utf-8")
+        torn = entry("body number 7 가나다")
+        torn = torn[:torn.index("다".encode("utf-8")) + 1]
+        cases = {"A+B": (entry("body number 1 x{") + entry("body number 2 y"), ["2", "1"]),
+                 "frag+B": (torn + entry("body number 2 y"), ["2"]),
+                 "A+frag": (entry("body number 1 x{") + torn, ["1"])}
+        for name, (line, expected) in cases.items():
+            with self.subTest(name):
+                path.write_bytes(line + b"\n")
+                self.assertEqual(self.listed(rid), expected)
+
+    def project_key(self):
+        done = self.driver(f"from pathlib import Path\nprint(mem.project_key(Path({str(self.project)!r})))")
+        return done.stdout.strip()
 
     def test_history_stays_out_of_the_dump(self):
         rid = self.written_id(self.add(FIRST, "test:dump"))
