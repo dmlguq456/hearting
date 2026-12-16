@@ -1595,8 +1595,8 @@ function openPopup(name,open='',page=false){
   if(block.focused)block.leave();
   if(name==='MESSAGES'){
     blockAction('r');
-    // 12-16: the popup reads the discussions first; it opens on the requests and messages after them (a request to answer is never read
-    // after their long texts), and a press on a discussion's box opens it on that discussion (`popup:MESSAGES:discussion:<id>`).
+    // 12-16: the popup reads the discussions first; it opens on the requests after them where there are any (a request to answer is
+    // never read after their long texts), and a press on a discussion's box opens it on that discussion (`popup:MESSAGES:discussion:<id>`).
     const at=(panelView.messagesBody({model:panelModel,columns:Math.max(1,table.width-4),cellWidth}).starts||{})[open||'requests'];
     if(Number.isInteger(at)&&at>0)table.scroll=at;
   }

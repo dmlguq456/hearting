@@ -3550,8 +3550,8 @@ function scheduledBody({model={},columns=72,cellWidth}={}){
 // direction, the other session, then dim harness, time, kind and a sent one's delivery state) and
 // its whole text under it, two cells in. What the panel's rows cut reads whole here.
 // (12-16: `rows.starts` is the row each discussion starts at (`discussion:<id>`, a press on its box opens the popup on it, as the MEM popup
-// opens on a pressed record) and where the requests and messages after the discussions start (`requests`: the popup opens there otherwise,
-// so a request to answer is never read after the discussions' long texts).)
+// opens on a pressed record) and where the requests after the discussions start (`requests`: the popup opens there otherwise, so a request
+// to answer is never read after the discussions' long texts; with no request it opens at the top, the discussions first).)
 function messagesBody({model={},columns=72,cellWidth}={}){
   const measure=cellWidth||(s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
   const styles=model.styles||{},text=(value,key='dim')=>({text:String(value??''),...(styles[key]||{dim:key==='dim'})});
@@ -3597,10 +3597,14 @@ function messagesBody({model={},columns=72,cellWidth}={}){
     if(next)out.push([text(clean(next.label||'').trim()+' ','lvl_y'),...numbers(Array.isArray(next.who)?next.who:[]),text(' '+clean(next.word).trim(),'lvl_y')]);
     for(const l of (Array.isArray(popup.lines)?popup.lines:Array.isArray(d.lines)?d.lines:[]).filter(l=>l&&typeof l==='object'&&clean(l.text).trim()))
       out.push(...wrapText(clean(l.label||'').trim()+' '+clean(l.text).trim(),l.evidence===true?'dim':'loc_repo',columns,''));
+    // (its indents kept, at most half the width, and one empty row where it has a blank line between paragraphs)
     const synthesis=(Array.isArray(popup.synthesis)?popup.synthesis:[]).filter(value=>typeof value==='string');
     if(synthesis.some(value=>clean(value).trim())){
       out.push([text(clean(popup.synthesis_label||'').trim()||'·','dim')]);
-      for(const value of synthesis)out.push(...wrapText(value,'loc_repo',columns));
+      for(const value of synthesis){
+        const line=clean(value),indent=Math.min(line.length-line.trimStart().length,Math.floor(columns/2));
+        out.push(...(line.trim()?wrapText(line.trimStart(),'loc_repo',columns,'  '+' '.repeat(indent)):[[]]));
+      }
     }
     const body=Array.isArray(popup.body)?popup.body:[];
     if(body.length){
@@ -3626,7 +3630,6 @@ function messagesBody({model={},columns=72,cellWidth}={}){
   for(const m of (Array.isArray(model.messages)?model.messages:[]).slice().reverse()){
     if(!m||typeof m!=='object')continue;
     if(out.length)out.push([]);
-    if(!('requests' in out.starts))out.starts.requests=out.length;
     const delivery=Array.isArray(m.delivery)&&m.delivery[0]?[text(' · ','dim'),text(String(m.delivery[0]),m.delivery[1]||'dim')]:[];
     const head=[text(m.way,m.way==='←'?'lvl_g':'loc_repo'),text(' '),text(String(m.who||''),'loc_repo'),...(m.harness?[text(' '+m.harness,'dim')]:[]),
       ...(m.when?[text(' · '+m.when,'dim')]:[]),...(m.kind?[text(' · '+m.kind,'dim')]:[])];

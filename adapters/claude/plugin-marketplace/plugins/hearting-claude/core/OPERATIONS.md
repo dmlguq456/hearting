@@ -3994,7 +3994,8 @@ follow-up for a shareable excerpt from the other reply. Keep private evidence in
 its original request. After the terminal replies, the requester saves one
 conclusion, remaining disagreement and evidence with
 `request <rq-id> --synthesis --body-file <file>`, readable by the requester using
-either ID. Cancelling either opening revision stops both attached opening
+either ID. Start it with a `결론: …` (`conclusion: …`) line: the panel calls only a
+labelled line the conclusion and otherwise shows the synthesis's first line. Cancelling either opening revision stops both attached opening
 revisions. A deadline, stop or new revision preserves a synthesis of the replies
 already secured.
 

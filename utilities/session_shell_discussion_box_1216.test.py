@@ -19,12 +19,16 @@
     and in the window of the session still on the opening (`끝`, the saved summary's conclusion, no `다음:`), its `⇄N` not counting it; that
     session's record, still open, stands in REQUESTS (the tab's count to answer and the rows agree), and an answer that came after it ended
     reads `늦은 답` in the popup's timeline and the request's details; past the deadline the conclusion still stands;
-11. a synthesis the opener wrote is never `✕` (that mark is an automatic summary's without a conclusion): its conclusion, dissent and evidence
-    are its labelled lines' values, else the body line after the label, else (no conclusion label) its first body line; a heading and blank
-    lines are not read, list marks and emphasis come off, and the labels of every language the catalog has are read; the popup carries it
-    whole under `종합` and its timeline has the synthesis step;
+11. a synthesis the opener wrote is never `✕` (that mark is an automatic summary's without a conclusion), and only what its writer labelled
+    is called its conclusion (the supervisor's rule, after the review of #2537): a label's line with a value, else the body line right after a
+    label alone (`## 결론`, `**결론**`, `결론`, `## 1. 결론`; another heading or label first leaves it without one); no conclusion so found,
+    `종합: <its first body line>`, and no body line, no line; the dissent and the evidence the same way, without the last two. A label alone
+    is exactly a label word of any language the catalog has (`## 결론 (요약)` is none); a value keeps its own marks but a pair around it all.
+    The popup carries it whole under `종합` (its blank lines between paragraphs and its indents kept) and its timeline has the synthesis step
+    with what the box reads;
 12. in a low window the open box whose next turn is this window's stays when the others fold;
-13. the MESSAGES popup opens past the discussions, on the requests and messages, and a press on a discussion's box opens it on that one;
+13. the MESSAGES popup opens past the discussions on the requests (with no request row, at the top), and a press on a discussion's box opens
+    it on that one;
 14. a window with discussion boxes alone still has the MESSAGES section (`←→`, `Ctrl+]`).
 """
 import os
@@ -601,7 +605,7 @@ SYNTHESES = (
     ("## 종합\n\n**결론:** 재시도는 한 번만 한다.\n- **남은 이견**: 없음", [("결론:", "재시도는 한 번만 한다."), ("남은 이견:", "없음")]),
     ("결론: 재시도는 한 번\n- 단, 충돌이면 두 번\n남은 이견: 없음\n근거: log", [("결론:", "재시도는 한 번"), ("남은 이견:", "없음"), ("근거:", "log")]),
     ("Conclusion: retry once\nDissent: crash path\nBasis: log.md", [("결론:", "retry once"), ("남은 이견:", "crash path"), ("근거:", "log.md")]),
-    ("# 종합\n\n재시도는 한 번만 한다.\n\n근거:\n- rq-1a2b3c 답 2", [("결론:", "재시도는 한 번만 한다."), ("근거:", "rq-1a2b3c 답 2")]),
+    ("# 종합\n\n재시도는 한 번만 한다.\n\n근거:\n- rq-1a2b3c 답 2", [("종합:", "재시도는 한 번만 한다."), ("근거:", "- rq-1a2b3c 답 2")]),
     ("# 종합", []),
 )
 
@@ -635,8 +639,8 @@ class WrittenSynthesis(Case):
         view, = render({"model": model_for("74", views_for("74", records), AT(12)), "popup": 72})
         popup = view["popup"]
         at = popup.index("종합")
-        self.assertEqual(popup[at + 1:at + 4], ["  # 종합", "  재시도는 한 번만 한다.", "  근거:"])
-        self.assertEqual(popup[at + 4], "  - rq-1a2b3c 답 2")
+        # (one empty row where it has a blank line between paragraphs)
+        self.assertEqual(popup[at + 1:at + 7], ["  # 종합", "", "  재시도는 한 번만 한다.", "", "  근거:", "  - rq-1a2b3c 답 2"])
         self.assertTrue(any(re.search(r"\[74\] 종합 · 재시도는 한 번만 한다\.$", row) for row in popup), popup)
         # (The box's lines are not read again over the whole text.)
         self.assertNotIn("결론: 재시도는 한 번만 한다.", popup)
@@ -655,6 +659,63 @@ class LowWindowOrder(Case):
             text = "\n".join(view["rows"])
             self.assertIn("NEW my turn", text, height)
             self.assertNotIn("OLD waiting", text, height)
+
+
+# (the synthesis written, the box's lines, the synthesis step's words after `종합 · `): the supervisor's rule on the review of #2537's forms.
+LABELLED = (
+    ("## 배경\n재시도 정책이 두 갈래였다.\n\n## 결론\n재시도는 한 번만 한다.", [("결론:", "재시도는 한 번만 한다.")], "재시도는 한 번만 한다."),
+    ("## 근거\n- 로그에 충돌 2건\n## 결론\n재시도는 한 번만 한다.", [("결론:", "재시도는 한 번만 한다."), ("근거:", "- 로그에 충돌 2건")],
+     "재시도는 한 번만 한다."),
+    ("**결론**\n재시도는 한 번만 한다.\n\n**남은 이견**\n없음", [("결론:", "재시도는 한 번만 한다."), ("남은 이견:", "없음")], "재시도는 한 번만 한다."),
+    ("결론\n재시도는 한 번만 한다.", [("결론:", "재시도는 한 번만 한다.")], "재시도는 한 번만 한다."),
+    ("## 1. 결론\n재시도는 한 번만 한다.", [("결론:", "재시도는 한 번만 한다.")], "재시도는 한 번만 한다."),
+    ("***\n재시도는 한 번만 한다.", [("종합:", "재시도는 한 번만 한다.")], "재시도는 한 번만 한다."),
+    ("```\n재시도는 한 번만 한다.\n```", [("종합:", "재시도는 한 번만 한다.")], "재시도는 한 번만 한다."),
+    ("---\n재시도는 한 번만 한다.", [("종합:", "재시도는 한 번만 한다.")], "재시도는 한 번만 한다."),
+    # (a heading that is not exactly a label word is no label: the box falls back, never says `결론:` of another line)
+    ("## 결론 (요약)\n재시도는 한 번만 한다.", [("종합:", "재시도는 한 번만 한다.")], "재시도는 한 번만 한다."),
+    ("## 최종 결론\n재시도는 한 번만 한다.", [("종합:", "재시도는 한 번만 한다.")], "재시도는 한 번만 한다."),
+    ("## 결론\n## 배경\n재시도 정책이 두 갈래였다.", [("종합:", "재시도 정책이 두 갈래였다.")], "재시도 정책이 두 갈래였다."),
+    ("## 결론\n## 배경\n재시도 정책이 두 갈래였다.\n## 결론\n재시도는 한 번만 한다.", [("결론:", "재시도는 한 번만 한다.")], "재시도는 한 번만 한다."),
+    ("결론: 첫째 안\n\n결론: 둘째 안", [("결론:", "첫째 안")], "첫째 안"),
+    ("## Conclusion\nretry once\n## Dissent\ncrash path", [("결론:", "retry once"), ("남은 이견:", "crash path")], "retry once"),
+    ("토론을 마칩니다.\n최종 결론: 재시도는 한 번만 한다.", [("종합:", "토론을 마칩니다.")], "토론을 마칩니다."),
+    ("## 결론\n\n---", [], None),
+    # (a value keeps its own marks; only a pair around it all comes off)
+    ("결론: 2) B안", [("결론:", "2) B안")], "2) B안"),
+    ("결론: `a()` 뒤에 `b()`", [("결론:", "`a()` 뒤에 `b()`")], "`a()` 뒤에 `b()`"),
+    ("결론: **한 번만**", [("결론:", "한 번만")], "한 번만"),
+)
+
+
+class LabelledConclusionOnly(Case):
+    """11 (the review of #2537's must-fix): only what its writer labelled is called the conclusion."""
+
+    def test_11_only_a_labelled_line_is_the_conclusion(self):
+        for summary, lines, step in LABELLED:
+            with self.subTest(summary=summary):
+                records = three(["partial", "followup", "final"], ["partial", "followup", "final"], summary=summary)
+                box, = boxes("74", views_for("74", records), AT(12))
+                self.assertEqual(box["mark"], "✓")
+                self.assertEqual([(l["label"], l["text"]) for l in box["lines"]], lines)
+                self.assertEqual(box["popup"]["timeline"][-1]["text"], "종합" + (" · " + step if step else ""))
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+            records = three(["partial", "followup", "final"], ["partial", "followup", "final"], summary=LABELLED[5][0])
+            box, = boxes("74", views_for("74", records), AT(12))
+        self.assertEqual([(l["label"], l["text"]) for l in box["lines"]], [("synthesis:", "재시도는 한 번만 한다.")])
+        # Drawn: `종합:` in the conclusion's place, no `결론:` at all.
+        records = three(["partial", "followup", "final"], ["partial", "followup", "final"], summary="## 배경\n정책이 두 갈래였다.")
+        view, = render({"model": model_for("74", views_for("74", records), AT(12))})
+        rows = [inside(r) for r in box_rows(view["rows"], "DISCUSSION")]
+        self.assertEqual(rows[1:4], ["✓ " + TITLE, "[74]  ─ [c2] [d4]", "종합: 정책이 두 갈래였다."])
+        self.assertNotIn("결론:", "\n".join(view["rows"]))
+
+    def test_11_the_popup_keeps_indents(self):
+        summary = "결론: 한 번\n\n근거:\n- 로그\n    - 충돌 2건\n\n\n\n끝."
+        records = three(["partial", "followup", "final"], ["partial", "followup", "final"], summary=summary)
+        view, = render({"model": model_for("74", views_for("74", records), AT(12)), "popup": 72})
+        at = view["popup"].index("종합")
+        self.assertEqual(view["popup"][at + 1:at + 8], ["  결론: 한 번", "", "  근거:", "  - 로그", "      - 충돌 2건", "", "  끝."])
 
 
 SOURCE = ROOT / "utilities/session-shell/host.cjs"
@@ -697,6 +758,29 @@ console.log('ok');
             self.assertEqual({h["action"] for h in view["hits"] if h["row"] == at}, {"popup:MESSAGES:discussion:rq-1a2b3c"}, at)
         request = next(i for i, row in enumerate(view["rows"]) if "← [da]" in row)
         self.assertEqual({h["action"] for h in view["hits"] if h["row"] == request}, {"popup:MESSAGES"})
+
+    def test_13_with_no_request_row_it_opens_at_the_top(self):
+        # Messages and no request row: the discussions stay first on screen (one waits for this window's turn).
+        messages = [{"way": "←", "who": "[da]", "harness": "codex", "when": "14:0%d" % n, "kind": "message", "text": "메시지 %d" % n,
+                     "body": "메시지 %d" % n} for n in range(3)]
+        model = {**model_for("c2", views_for("c2", three(["partial", "followup"], ["partial", "followup"]))), "messages": messages}
+        model["requests"] = []
+        script = r"""
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),pv=require(process.argv[2]);
+const src=fs.readFileSync(process.argv[1],'utf8'),cut=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
+const model=JSON.parse(process.argv[3]),c={panelModel:model,panelView:pv,cellWidth:undefined,cols:120,epoch:0,empty:false,actionLines:[],table:null,
+  block:{focused:false,leave(){}},statusPopup:null,statusGeneration:0,resetTableInput(){},heldStop(){},listed:()=>false,tableKind:k=>k,
+  rankedRoutes:()=>[],routeFirst:()=>null,askTable(){},queueDisplay(){},blockAction(){},stewardTable(){},stewardAsk(){}};
+vm.createContext(c);
+vm.runInContext(cut('function openPopup(','// What a routes popup shows')+'this.openPopup=openPopup;this.at=()=>table;',c);
+const body=pv.messagesBody({model,columns:pv.popupWidth(120,'MESSAGES')-4});
+assert.equal(body.starts.requests,undefined);
+assert(body.map(r=>r.map(p=>p.text).join('')).some(r=>r.startsWith('← [da]')));
+c.openPopup('MESSAGES');assert.equal(c.at().scroll,0,'messages alone: the popup opens at the top, the discussions first');
+console.log('ok');
+"""
+        done = host_run(script, json.dumps(model, ensure_ascii=False))
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
 
 
 class BoxOnlySection(Case):
