@@ -114,6 +114,8 @@ ATTEMPT_MUTABLE_METADATA = {
     "parent_close_requested", "parent_close_route_id", "parent_close_route_hash",
     "parent_close_stop_resources", "parent_close_settled",
     "resolved_model",
+    # Digest of the input file as the launcher last wrote it: a kept copy that still matches is whole.
+    "input_sha256",
     # The launch snapshot may move the effective variant after the claim; the
     # original request and the observer ride along with it.
     "variant", "variant_fit_from", "catalog_fit_observer",
