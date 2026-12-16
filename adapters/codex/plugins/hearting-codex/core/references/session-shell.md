@@ -1606,7 +1606,8 @@ turn, not in this input, unknown) beside the record's text in force now, its ear
 Evidence is the prompt kept beside the attempt's log, inside that registry's state root; a missing, unreadable, torn or
 ambiguous copy reads unknown and is never filled from today's memory. Records come only through `mem.record_evidence`,
 the default read fence of the panel's own folder (this project or global, never flagged): a record outside it is absent
-from every line, group, count and successor, so it reads like one never delivered. A worker reader gets none. Nothing
+from every line, group, count and successor, so it reads like one never delivered (a correction notice naming one is
+dropped whole, so the record it replaced can read as kept from an earlier turn). A worker reader gets none. Nothing
 is written. Over the popup's rows, records are left off whole (changed ones first) with their count.
 
 NOW popup (11-17): this session's story, read in its own worker when the popup opens (never per paint, no

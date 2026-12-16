@@ -27,6 +27,7 @@ MAX_RECORDS = 24
 MAX_ROWS = 150          # under the popup's own row limit, so records are left off whole and counted
 BODY_LINES = 6
 _PROMPT_LIMIT = 4 * 1024 * 1024
+_FIELD_NAMES = ("state", "now", "given", "earlier_body", "changed", "ground", "source")
 _TRUNCATED = " … (truncated)"
 
 
@@ -271,9 +272,10 @@ class _Page:
     def field(self, name, text, key="soft", lines=BODY_LINES):
         """``name  value``, the value wrapped under itself; a narrow page puts the value below its name."""
         label = _text(name) if name else ""
-        column = 8 if self.width >= 40 else 2
+        # One value column for every field, a space clear of the longest name in the screen's language.
+        column = max(8, *(cell_width(_text(each)) + 2 for each in _FIELD_NAMES)) if self.width >= 40 else 2
         start = len(self.rows)
-        if label and column < cell_width(label) + 1:
+        if label and column < cell_width(label) + 2:
             self.put(label, "dim", 1)
             label = ""
         cut = self.put(text, key, column, lines)

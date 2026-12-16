@@ -409,6 +409,82 @@ class ScreenSizeTest(Fixture):
         self.assertTrue(all(cell_width(row) <= 10 for row in rows))
 
 
+class FieldNameTest(Fixture):
+    def test_every_field_name_stands_clear_of_its_value_in_both_languages(self):
+        rid = self.prefer(FIRST)
+        self.attempt("att-a", self.prompt_text("att-a"))
+        self.prefer(LAST, turn="turn-2")
+        for language, names in (("ko", ("상태", "지금", "당시", "교정", "근거", "원문")),
+                                ("en", ("state", "now", "then", "changes", "ground", "source"))):
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+                lines = self.screen().split("\n")
+            columns = set()
+            for name in names:
+                line = next(line for line in lines if line.startswith(f" {name} "))
+                value = line[len(name) + 1:]
+                self.assertTrue(value.startswith(" "), (language, line))
+                columns.add(cell_width(line) - cell_width(value.lstrip()))
+            self.assertEqual(len(columns), 1, (language, columns))       # one value column
+            self.assertIn(rid, "\n".join(lines))
+
+
+class NarrowerEvidenceTest(Fixture):
+    """Inputs that prove less than a whole current block, and records past their time."""
+
+    def test_a_cut_body_is_the_same_only_as_an_excerpt(self):
+        rid = self.prefer(ScreenSizeTest.LONG * 3)
+        self.attempt("att-cut", self.prompt_text("att-cut"))
+        self.assertEqual(self.cells(self.collect(), rid)["att-cut"], ("same-excerpt", None))
+        self.assertIn("발췌는 지금과 같음", self.screen())
+
+    def test_a_title_only_correction_notice_is_not_shown_as_the_body(self):
+        rid = self.prefer(FIRST)
+        self.attempt("att-first", self.prompt_text("att-first"), session="fresh")
+        self.prefer(ScreenSizeTest.LONG, turn="turn-2")
+        block = WB.memory_changes_block(self.jobs, "att-first", attempt_id="att-resume",
+                                        labels=["unit:qa/code-review", "field:code"], worktree=self.work)
+        self.assertIn(f"(mem show {rid} --no-touch)", block)
+        self.attempt("att-resume", f"Dispatch metadata:\n- x\n\n{block}\n\nRequest for this turn:\ngo\n",
+                     session="resumed", continues_attempt_id="att-first")
+        self.assertEqual(self.cells(self.collect(), rid)["att-resume"][0], "notice-title")
+        self.assertIn("바뀜 알림만 받음", self.screen())
+
+    def test_an_older_or_ambiguous_input_is_never_read_as_a_delivery(self):
+        rid = self.prefer(FIRST)
+        other = self.prefer("표의 각주에도 단위를 빠짐없이 적어 둔다.", subject="footnote-unit")
+        section = ("Unit bootstrap material (runtime-supplied, read-only reference):\n"
+                   "# Saved preferences (bodies, read-only reference; prior user preferences and decisions, "
+                   f"not overriding the assignment)\n## [durable/preference] {rid} (project) · matched: field:code\n"
+                   f"{FIRST}\n\nAssignment:\n")
+        self.attempt("att-older", "Intro\n" + section + "x\n")
+        self.attempt("att-two", "Intro\n" + section + "quoted\n" + section + "x\n")
+        self.attempt("att-now", self.prompt_text("att-now"))
+        data = self.collect()
+        self.assertEqual([item["input"]["state"] for item in data["attempts"]],
+                         ["confirmed", "unknown-format", "confirmed"])
+        self.assertEqual((self.cells(data, rid)["att-older"][0], self.cells(data, rid)["att-two"][0]),
+                         ("unconfirmed", "unknown"))
+        self.assertEqual(self.cells(data, other)["att-older"][0], "unknown")      # an older block is read in part
+        self.assertIn("미확인 · 이전 입력 형식", self.screen())
+
+    def test_an_expired_record_is_not_shown_as_in_force(self):
+        rid = self.prefer(FIRST)
+        self.attempt("att-a", self.prompt_text("att-a"))
+        self.sql("UPDATE records SET expires='2000-01-01' WHERE id=?", rid)
+        data = self.collect()
+        self.assertEqual(dict(data["records"])[rid]["state"], "expired")
+        self.assertEqual(self.cells(data, rid)["att-a"], ("received", FIRST))
+        shown = self.screen()
+        self.assertIn("만료됨", shown)
+        self.assertNotIn(f"지금   {FIRST}", shown)
+
+    def test_attempts_past_the_screens_limit_are_counted(self):
+        self.prefer(FIRST)
+        for number in range(work_basis.MAX_ATTEMPTS + 2):
+            self.attempt(f"att-{number:02}", None)
+        self.assertIn("이전 담당 2건은 생략", self.screen())
+
+
 @dataclass(frozen=True)
 class View:
     routes: tuple
