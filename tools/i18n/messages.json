@@ -131,8 +131,8 @@
    "ko": "쓸 수 있는 하네스가 이것뿐"
   },
   "allocation.reason.other-resets-later": {
-   "en": "the other resets later, so it is saved",
-   "ko": "다른 쪽은 초기화까지 멀어 아껴 씀"
+   "en": "the other has over half its period left before it resets, so it is saved",
+   "ko": "다른 쪽은 초기화까지 기간의 절반 넘게 남아 아껴 씀"
   },
   "allocation.reason.others-near-limit": {
    "en": "the other is near its usage limit",

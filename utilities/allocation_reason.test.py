@@ -543,8 +543,8 @@ class ReasonIsTheDecidingFactTest(unittest.TestCase):
 
     def test_a_reset_that_adds_is_not_said_as_saving(self):
         # N2: codex 30% resetting in 10h counts more than it has left; setting that boost equal lets
-        # opencode in, but "the other resets later, so it is saved" would be false. Only the true
-        # deciding fact is said.
+        # opencode in, but saying the other is saved until it resets would be false. Only the true deciding
+        # fact is said.
         three = POLICIES["three"]
         choice = self.check(inputs({"claude": 40.0, "codex": reset(30.0, 10), "opencode": 100.0}, policy=three,
                                    counts={"claude": 0, "codex": 1, "opencode": 1}), "claude", ["fewer-recent"],
@@ -1110,10 +1110,10 @@ class CardLineTest(unittest.TestCase):
     def test_a_reset_reason_shows_the_time_to_reset(self):
         scores = {"claude": reset(45.0, 150), "codex": 46.0}
         self.assertEqual(self.lines(self.route(), scores, self.ko),
-                         ["하네스: owner codex(예정) · 다른 쪽은 초기화까지 멀어 아껴 씀"
+                         ["하네스: owner codex(예정) · 다른 쪽은 초기화까지 기간의 절반 넘게 남아 아껴 씀"
                           " — 남은 사용량 codex 46% · claude 45%(초기화까지 150시간)"])
         self.assertEqual(self.lines(self.route(), scores, self.en),
-                         ["Harness: owner codex (planned) · the other resets later, so it is saved"
+                         ["Harness: owner codex (planned) · the other has over half its period left before it resets, so it is saved"
                           " — usage left codex 46% · claude 45% (resets in 150h)"])
         # claude has fewer recent attempts and would go without the gate; codex at 10% resets in 24h
         lifted = {"claude": 14.0, "codex": reset(10.0, 24)}
@@ -1133,7 +1133,7 @@ class CardLineTest(unittest.TestCase):
         # claude's week sets its score but its five-hour 40% is shown: the reason without a time
         saved = {"claude": two_windows((40.0, 0.2), (60.0, 150)), "codex": 35.0}
         self.assertEqual(self.lines(self.route(), saved, self.ko),
-                         ["하네스: owner codex(예정) · 다른 쪽은 초기화까지 멀어 아껴 씀 — 남은 사용량 codex 35% · claude 40%"])
+                         ["하네스: owner codex(예정) · 다른 쪽은 초기화까지 기간의 절반 넘게 남아 아껴 씀 — 남은 사용량 codex 35% · claude 40%"])
 
     def test_an_exact_tie_shows_both_numbers(self):
         # the route sets codex at half a share: claude 90% with one recent attempt, codex 60% with none
@@ -1178,7 +1178,7 @@ class CardLineTest(unittest.TestCase):
                                   "allocation_reason_reset_hours=claude:150\n").replace(
             "allocation_reason=others-near-limit", "allocation_reason=other-resets-later")
         self.assertEqual(self.lines(self.route(), {}, self.ko, launches=[{"receipt": several}]),
-                         ["하네스: owner codex · 다른 쪽은 초기화까지 멀어 아껴 씀"
+                         ["하네스: owner codex · 다른 쪽은 초기화까지 기간의 절반 넘게 남아 아껴 씀"
                           " — 남은 사용량 codex 60% · claude 10%(초기화까지 150시간) · opencode 모름"])
 
     def test_a_named_owner_keeps_todays_line(self):
