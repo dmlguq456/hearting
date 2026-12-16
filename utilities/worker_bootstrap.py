@@ -1189,6 +1189,15 @@ def _review_rounds(route) -> int:
     return review_round_cap.max_review_rounds(route["effective_intensity"])
 
 
+# CONVENTIONS §1.1 review convergence: a review's checks continue while its findings close;
+# the returned notice names a stall (one last check) or the end of corrections.
+_REVIEW_CONVERGENCE_RULE = (
+    "{subject} keeps admitting closure checks of your corrected work while {its} checks show the blocking findings "
+    "being closed; when a returned notice says {which} stalled, re-examine the cause, design or scope of those "
+    "findings before {its} one last check, and when a notice says no further check is admitted{test}, correct no "
+    "further, write the remaining findings in your report, and end with `verdict: FAIL`.")
+
+
 def one_shot_review_prompt(route, route_file, jobs=None) -> str:
     """The middle cell's paragraph for its owner: make the work, then start the declared review (from `strong`,
     the review group) with this one command and wait for it. Text only; the runtime still decides every start
@@ -1215,9 +1224,10 @@ def one_shot_review_prompt(route, route_file, jobs=None) -> str:
                 "every review passes, the `Next ready:` line gives the test's start command: run it and wait the same "
                 "way. If the test fails, fix what it found in one pass, run the same checks, commit, and start the "
                 "review group again with the same command: the changed work is reviewed first and tested again after "
-                f"the reviews pass. Each review and the test get {_review_rounds(route)} rounds in all: when the last "
-                "round of one still blocks, correct no further, write the remaining findings in your report, and end "
-                "with `verdict: FAIL`. If nothing blocks, return your final handoff. You cannot review or test your "
+                f"the reviews pass. The test gets {_review_rounds(route)} rounds in all. "
+                + _REVIEW_CONVERGENCE_RULE.format(subject="Each review", its="its", which="a review",
+                                                  test=" (or the test's last round still fails)")
+                + " If nothing blocks, return your final handoff. You cannot review or test your "
                 "own work or close any of these checks yourself: do not run `complete --inline` for them, and do not "
                 "report PASS without every review and the test. Do not start the reviews before your work is "
                 "committed.\n\n")
@@ -1231,10 +1241,9 @@ def one_shot_review_prompt(route, route_file, jobs=None) -> str:
                 "back to this same session. (A receipt that prints `parent_next=bounded-wait` instead names its own "
                 "wait command: run that printed command once, then read each review's result.) If any verdict "
                 "blocks, fix every blocking finding of every blocking report in this worktree in one pass, run the "
-                "same checks, commit, and start the closure checks with the same command, then wait again. Each "
-                f"review gets {_review_rounds(route)} rounds in all: when its last round still blocks, correct no "
-                "further, write the remaining findings in your report, and end with `verdict: FAIL`. If no review "
-                "blocks, return your final handoff. You cannot review your own work or close any of these reviews "
+                "same checks, commit, and start the closure checks with the same command, then wait again. "
+                + _REVIEW_CONVERGENCE_RULE.format(subject="Each review", its="its", which="a review", test="")
+                + " If no review blocks, return your final handoff. You cannot review your own work or close any of these reviews "
                 "yourself: do not run `complete --inline` for them, and do not report PASS without every review. "
                 "Do not start the reviews before your work is committed.\n\n")
     return (f"This route is one session that makes the work and one independent review ({node['id']}, "
@@ -1245,9 +1254,8 @@ def one_shot_review_prompt(route, route_file, jobs=None) -> str:
             "to this same session. (A receipt that prints `parent_next=bounded-wait` instead names its own wait "
             "command: run that printed command once, then read the review's result.) If the verdict blocks, fix every blocking finding in this worktree in one "
             "pass, run the same checks, commit, and start the closure check with the same command, then wait "
-            f"again. The review gets {_review_rounds(route)} rounds in all: if the closure check blocks too, correct "
-            "no further, write the remaining findings in your report, and end with `verdict: FAIL`. "
-            "If it does not block, return your final handoff. You cannot review your own work or close "
+            "again. " + _REVIEW_CONVERGENCE_RULE.format(subject="The review", its="its", which="it", test="")
+            + " If it does not block, return your final handoff. You cannot review your own work or close "
             "this review yourself: do not run `complete --inline` for it, and do not report PASS without the "
             "review. Do not start the review before your work is committed.\n\n")
 
@@ -1336,6 +1344,68 @@ def correction_continuation_eligible(route, node, metadata, jobs, parent_attempt
     return False
 
 
+def _admission_convergence(route, node, jobs):
+    """The review convergence the shared admission computes for this node now (read-only preview).
+
+    None when the admission does not apply convergence to this node (no content subject, a deterministic
+    check or a pre-deploy ship review) or cannot be read: the notice then claims nothing about it.
+    """
+    try:
+        from review_input import _dispatch_node_module
+        return _dispatch_node_module().admit_round(route, node, jobs, record_auto_revisions=False).budget.review_convergence
+    except Exception:  # advisory text only
+        return None
+
+
+def _plan_input_state(route, node, jobs, reviewed):
+    """``(current plan path, problem, follows producer)`` for a review whose input the plan stage produces.
+
+    The existing input resolver decides; when it cannot, the plan stage's canonical completion marker
+    tells which piece is missing: ``marker-missing:<path>``, ``marker-unreadable:<path>`` or
+    ``body-missing`` (the marker names a file that is gone). A review bound to an owner-supplied input
+    (no producer in its binding) keeps that input.
+    """
+    import review_input
+    import dispatch_contract as DC
+    from_producer = bool(reviewed.get("producer"))
+    try:
+        current = review_input.resolve_input(route, node, jobs)
+        return current["path"], "", from_producer or current["path"] == reviewed.get("path")
+    except DC.DispatchContractError:
+        pass
+    roots = DC.dispatch_state_roots(Path(__file__).resolve().parents[1], Path(jobs))
+    marker_path = next((root / "completion" / route["route_id"] / "plan.json" for root in roots
+                        if (root / "completion" / route["route_id"] / "plan.json").is_file()),
+                       DC.resolve_dispatch_state_root(Path(__file__).resolve().parents[1], Path(jobs))
+                       / "completion" / route["route_id"] / "plan.json")
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "", f"marker-missing:{marker_path}", True
+    except (OSError, ValueError):
+        return "", f"marker-unreadable:{marker_path}", True
+    path = str(((marker.get("evidence") if isinstance(marker, dict) else None) or {}).get("path") or "")
+    if path and not Path(path).is_file():
+        return path, "body-missing", True
+    return path, "unproven", True
+
+
+def _plan_recovery_text(problem, current_plan, route_file, jobs, command):
+    """A next step that can run for the missing piece of the plan a review reads (text only)."""
+    if problem == "body-missing":
+        return (f"The published plan `{current_plan}` is missing, so no closure check can start yet. Restore that "
+                "file (or publish the corrected plan through the existing plan revision), then run the same start "
+                f"for the closure check: {command}")
+    if problem.startswith(("marker-missing:", "marker-unreadable:")):
+        state, _, marker = problem.partition(":")
+        plan_start = route_start_command(route_file, "plan", jobs=jobs)
+        return (f"The plan stage's completion marker `{marker}` is {'missing' if state == 'marker-missing' else 'unreadable'}, "
+                "so neither a closure check nor a plan revision can start from it. Restore that marker, or complete "
+                f"the plan stage again with its start ({plan_start}); then run the same start for the closure check.")
+    return ("The current plan could not be proven from the plan stage's completion, so no closure check can start "
+            "yet. Report the open findings without assuming a current plan or PASS.")
+
+
 def continuation_followup_fields(route, node, metadata, jobs, route_file):
     """Project one exact terminal result into advisory continuation facts."""
     import review_round_cap as ROUND
@@ -1362,18 +1432,18 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
                 return {}
             from review_input import has_plan_producer
             explicit_input = reviewed["path"] if reviewed else None
+            current_plan, plan_problem = "", ""
             if reviewed and has_plan_producer(route, node):
-                from dispatch_contract import resolve_dispatch_state_root
-                marker_path = (resolve_dispatch_state_root(Path(__file__).resolve().parents[1], Path(jobs))
-                               / "completion" / route["route_id"] / "plan.json")
-                try:
-                    marker = json.loads(marker_path.read_text(encoding="utf-8"))
-                    if marker.get("evidence", {}).get("path") == reviewed["path"]:
-                        explicit_input = None
-                except (OSError, ValueError, TypeError):
-                    pass  # Keep the bound explicit path when the producer cannot be identified.
+                current_plan, plan_problem, follows_producer = _plan_input_state(route, node, jobs, reviewed)
+                if follows_producer:
+                    # The plan stage decides the current input (a revision may have moved it): the same start
+                    # resolves it. An explicit old path would review the old plan again.
+                    explicit_input = None
             start_node = node.get("parallel_anchor") or node["id"]
             command = route_start_command(route_file, start_node, jobs=jobs, reviewed_evidence=explicit_input)
+            if plan_problem:
+                return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
+                        "plan_recovery": _plan_recovery_text(plan_problem, current_plan, route_file, jobs, command)}
             dialogue = {}
             if metadata.get("review_artifact_sha256"):
                 from review_dialogue import eligible_node
@@ -1382,24 +1452,36 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
             producers = [n for n in _route_nodes(route) if n.get("kind") == "pipeline-stage"
                          and node["id"] in {n2["id"] for n2 in judging_stages(route, n["id"])}]
             source_review = bool(subject and subject.get("family") == "source")
+            # Review convergence (CONVENTIONS §1.1): what the lineage's findings did decides whether a
+            # closure check of corrected work follows, the same judgment the start applies.
+            import review_convergence
+            convergence = _admission_convergence(route, node, jobs)
+            stalled = review_convergence.owner_text(convergence)
             if node["id"] in one_shot_review_node_ids(route):
                 # The middle cell: the owner made the work this review blocked, so the owner corrects it. Every
-                # leg of a review group counts its own rounds, so one leg's spent rounds spend the correction.
-                verdicts = sum(1 for st, m in _lineage_rows(route, jobs).get(node["id"], ())
-                               if ROUND.classify_round_row(st, m, worker_type="review") == "verdict")
+                # leg of a review group keeps its own lineage, so one leg's ended corrections end the correction.
                 cap = ROUND.max_review_rounds(route["effective_intensity"])
+                if convergence is not None and convergence.open_list:
+                    spent = convergence.terminal
+                else:
+                    spent = sum(1 for st, m in _lineage_rows(route, jobs).get(node["id"], ())
+                                if ROUND.classify_round_row(st, m, worker_type="review") == "verdict") >= cap
                 return {"kind": "review", "attempt": attempt, "artifact": str(artifact), "target": "",
                         "source": True, "command": command, "producer_command": "", "owner_fixes": True,
-                        "closure_spent": verdicts >= cap, "corrections": cap - 1,
+                        "closure_spent": spent, "corrections": cap - 1,
+                        **({"convergence": stalled} if stalled else {}),
                         **dialogue,
                         **({"group": True} if node.get("parallel_group") else {})}
-            targets = [reviewed["path"]] if reviewed else []
+            targets = [current_plan or reviewed["path"]] if reviewed else []
             if (reviewed and subject and any(item.get("path") == "checklist.md"
                     for item in subject.get("manifest", ()) if isinstance(item, dict))):
                 targets.append(str(Path(reviewed["path"]).parent / "checklist.md"))
             return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
                     "target": ", ".join(targets),
                     "source": source_review, "command": command, **dialogue,
+                    **({"convergence": stalled} if stalled else {}),
+                    **({"closure_spent": True} if convergence is not None and convergence.open_list
+                       and convergence.terminal else {}),
                     "producer_command": route_start_command(route_file, producers[-1]["id"], jobs=jobs)
                         if source_review and producers else ""}
         cell_test = node["id"] in one_shot_review_node_ids(route)
@@ -1519,13 +1601,19 @@ def _continuation_followup_text(fields):
             attempts = ", ".join(dict.fromkeys(str(item["attempt"]) for item in fields))
             artifacts = ", ".join(dict.fromkeys(bounded(item.get("artifact")) for item in fields))
             commands = "; ".join(dict.fromkeys(command(item.get("command")) for item in fields if item.get("command")))
+            stalled = " ".join(dict.fromkeys(item["convergence"] for item in fields if item.get("convergence")))
             if any(item.get("closure_spent") for item in fields):
+                if stalled:
+                    return (f"Review FAIL {attempts}: a {check} still blocks. {stalled} Do not correct further. "
+                            f"Write the remaining findings from {artifacts} in your report and end with `verdict: FAIL`.")
                 n = min(item.get("corrections", 1) for item in fields)
                 allowed = "the correction allowed is" if n == 1 else f"the {n} corrections allowed are"
                 return (f"Review FAIL {attempts}: a {check} still blocks, and {allowed} spent. "
                         f"Do not correct further. Write the remaining findings from {artifacts} in your report and "
                         "end with `verdict: FAIL`.")
-            return (f"Review FAIL {attempts}: the independent {check}s of your work block. Fix every blocking finding "
+            return (f"Review FAIL {attempts}: the independent {check}s of your work block. "
+                    + (stalled + " " if stalled else "")
+                    + f"Fix every blocking finding "
                     f"in {artifacts} in this worktree in one pass, run the same checks you ran before, commit, then "
                     f"start the closure checks with the same command: {commands}. "
                     "Do not review it yourself and do not close any of them inline.")
@@ -1536,7 +1624,13 @@ def _continuation_followup_text(fields):
             commands = list(dict.fromkeys(command(item.get("command")) for item in fields if item.get("command")))
             target = (", ".join(targets) if targets else "the source through the bounded producing stage"
                       if any(item.get("source") for item in fields) else "the reviewed inputs")
+            stalled = " ".join(dict.fromkeys(item["convergence"] for item in fields if item.get("convergence")))
+            if any(item.get("closure_spent") for item in fields):
+                return ("Review FAIL: " + stalled + " Do not correct this list further. The same start prints the "
+                        "existing next step for it (owner-closure with a disposition for each finding in "
+                        + ", ".join(artifacts) + ", or a report): " + "; ".join(commands))
             return ("Review FAIL: batch the findings in " + ", ".join(artifacts) + " into one correction of " + target + "."
+                    + (" " + stalled if stalled else "")
                     + (" First use " + "; ".join(producers) + "." if producers else "")
                     + " Then run the same start for the closure check: " + "; ".join(commands))
         return "\n".join(dict.fromkeys(filter(None, (_continuation_followup_text(item) for item in fields))))
@@ -1566,23 +1660,38 @@ def _continuation_followup_text(fields):
         return ("The independent test is still running or its result has not settled; wait for that result. Do not "
                 "report PASS without it.")
     if fields.get("kind") == "review" and fields.get("owner_fixes"):
+        stalled = fields.get("convergence") or ""
         if fields.get("closure_spent"):
-            allowed = ("the one correction allowed is" if fields.get("corrections", 1) == 1
-                       else f"the {fields['corrections']} corrections allowed are")
             # A leg of a review group may have its last round as the first judgment of changed work, not a closure check.
             blocks = "a review still blocks" if fields.get("group") else "the closure check still blocks"
+            if stalled:
+                return (f"Review FAIL {fields['attempt']}: {blocks}. {stalled} Do not correct further. Write the "
+                        f"remaining findings from {bounded(fields['artifact'])} in your report and end with "
+                        "`verdict: FAIL`.")
+            allowed = ("the one correction allowed is" if fields.get("corrections", 1) == 1
+                       else f"the {fields['corrections']} corrections allowed are")
             return (f"Review FAIL {fields['attempt']}: {blocks}, and {allowed} "
                     f"spent. Do not correct further. Write the remaining findings from "
                     f"{bounded(fields['artifact'])} in your report and end with `verdict: FAIL`.")
-        return (f"Review FAIL {fields['attempt']}: the independent review of your work blocks. Fix every blocking "
+        return (f"Review FAIL {fields['attempt']}: the independent review of your work blocks. "
+                + (stalled + " " if stalled else "")
+                + f"Fix every blocking "
                 f"finding in {bounded(fields['artifact'])} in this worktree in one pass, run the same checks you "
                 f"ran before, commit, then start the closure check with the same command: {command(fields['command'])}. "
                 "Do not review it yourself and do not close it inline.")
+    if fields.get("kind") == "review" and fields.get("plan_recovery"):
+        return (f"Review FAIL {fields['attempt']}: the findings in {bounded(fields['artifact'])} stay open. "
+                + command(fields["plan_recovery"]))
     if fields.get("kind") == "review":
         target = bounded(fields.get("target")) or ("the source through the bounded producing stage" if fields.get("source") else "the reviewed inputs")
         producer = (" First use " + command(fields["producer_command"]) + ".") if fields.get("producer_command") else ""
+        stalled = (" " + fields["convergence"]) if fields.get("convergence") else ""
+        if fields.get("closure_spent"):
+            return (f"Review FAIL {fields['attempt']}:{stalled} Do not correct this list further. The same start "
+                    "prints the existing next step for it (owner-closure with a disposition for each finding in "
+                    f"{bounded(fields['artifact'])}, or a report): {command(fields['command'])}")
         return (f"Review FAIL {fields['attempt']}: batch the findings in {bounded(fields['artifact'])} into one correction of {target}."
-                f"{producer} Then run the same start for the closure check: {command(fields['command'])}")
+                f"{stalled}{producer} Then run the same start for the closure check: {command(fields['command'])}")
     if fields.get("kind") == "unfinished":
         return (f"Execute attempt {fields['attempt']} ended BLOCKED with an unfinished handoff. "
                 f"Read the blocker and {bounded(fields['artifact'])}. If it needs the person, raise it to your parent. "

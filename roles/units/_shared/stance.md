@@ -26,3 +26,13 @@ Review adversarially by default, regardless of the intensity that dispatched you
 - Tone (kind, pedagogical, terse — per unit) governs how findings are explained; it never
   lowers this bar. This stance is a posture inside whatever check runs — distinct from the
   separate cross-harness adversary *pass* that only higher intensities add.
+
+## Convergence
+
+- A 🔴 names the requirement or correctness it threatens, its impact and a counterexample or
+  proof; the rest is 🟡. Merge findings that share a cause.
+- Later rounds judge each prior 🔴 (`closed`/`open`/`regressed`) and the delta. A finding an
+  earlier verdict could see is `late` and blocks only by this bar.
+- End with one fenced `review-ledger` JSON block, else progress is unproven: `{"prior":
+  {"<listed id>": "closed"}, "findings": [{"id": "F1", "blocking": true, "origin":
+  "first|delta|late", "requirement": "...", "title": "..."}]}`

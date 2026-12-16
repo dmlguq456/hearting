@@ -525,7 +525,8 @@ def _decoded_artifact(encoded):
   return None
 
 
-def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None):
+def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None, prior=None,
+                      label="Prior blocking review"):
  """Exact inputs a closure check reads, from records the runtime already keeps.
 
  The lineage's open blocking verdict (`open_blocking_verdict`: not one the
@@ -534,14 +535,15 @@ def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None):
  binding manifest against the admitted subject's manifest is the delta. Only
  paths are rendered, never file bodies; an unreadable record renders nothing.
  """
- prior = REVIEW_ROUND_CAP.open_blocking_verdict(
-  [(cols[1] if isinstance(cols, (list, tuple)) else cols, meta) for cols, meta in rows], worker_type)
+ if prior is None:
+  prior = REVIEW_ROUND_CAP.open_blocking_verdict(
+   [(cols[1] if isinstance(cols, (list, tuple)) else cols, meta) for cols, meta in rows], worker_type)
  if prior is None:
   return ""
  lines = []
  artifact = _decoded_artifact(str(prior.get("review_artifact_b64") or ""))
  if artifact is not None and artifact.is_file():
-  lines.append(f"- Prior blocking review ({prior.get('attempt_id', 'unknown')}): `{artifact}`")
+  lines.append(f"- {label} ({prior.get('attempt_id', 'unknown')}): `{artifact}`")
  if jobs and current_manifest is not None:
   from review_source_subject import SourceSubjectError, read_binding
   try:
@@ -611,13 +613,28 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
   else:
    history_parts.append(f"{slug} ({note or 'open'})")
  history="; ".join(history_parts)
+ import review_convergence as REVIEW_CONVERGENCE
+ convergence=REVIEW_CONVERGENCE.reviewer_text(getattr(budget,"review_convergence",None), budget.round_kind)
+ if budget.round_kind=="delta-check" and worker_type=="review":
+  head=(f"Round protocol (round {budget.next_round} of route node `{node_id}`; prior attempts: {history}):\n"
+        "- This is a delta check, not a fresh audit: this lineage's latest verdict passed earlier content, and the content changed since. "
+        "Judge the change and the behavior, callers and requirements it affects, and whether any finding closed earlier came back.\n")
+  body=("- A finding in material the change does not affect is `late`: it blocks only when it threatens the user's goal or correctness with a counterexample or provable evidence; otherwise it is 🟡 `deferred`. Mark it `late` in the review-ledger either way.\n"
+        "- Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review; a PASS of the earlier content is not a PASS of this one.\n")
+  passed=next((meta for cols,meta in reversed(rows) if REVIEW_ROUND_CAP.classify_round_row(
+      cols[1] if isinstance(cols,(list,tuple)) else cols,meta,worker_type=meta.get("worker_type") or worker_type)=="verdict"),None)
+  if passed is not None:
+   body+=closure_materials(rows, worker_type, jobs=jobs, current_manifest=current_manifest, prior=passed,
+                           label="Prior passing review")
+  return "\n\n"+head+body+convergence
  head=(f"Round protocol (round {budget.next_round} of route node `{node_id}`; prior attempts: {history}):\n"
-       "- This is a correction round, not a fresh pass. One correction consumes one unit of the intensity retry budget and must close the whole prior 🔴 list at once.\n")
+       "- This is a correction round, not a fresh pass. One batched correction must close the whole prior 🔴 list at once; the next check is admitted by what the findings did (closed, still open, came back, new), never by a count alone.\n")
  if worker_type=="review":
   body=("- Apply your unit's Round Protocol for round >= 2: read the prior blocking review first (named below when the runtime recorded it; otherwise the owner assignment names it, or locate the latest `round_{N-1}.md` / `*_fix{M}.md` under the cycle's `_internal/`).\n"
-        "- Decide the verdict by exactly two questions: is every prior 🔴 closed, and did the delta since that review introduce a correctness defect? Report each prior 🔴 as closed/open/regressed with evidence. "
+        "- Decide the verdict by exactly two questions: is every prior 🔴 closed, and did the delta since that review introduce a correctness defect? Report each prior 🔴 as closed/open/regressed with evidence, and the same statuses in the review-ledger `prior`. "
         "A changed source subject is that delta, not a new audit.\n"
-        "- A finding that is neither a prior 🔴 nor a delta-introduced defect is 🟡 `deferred` and cannot flip the verdict. Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review.\n")
+        "- A finding that is neither a prior 🔴 nor a delta-introduced defect is `late`: it blocks only when it threatens the user's goal or correctness with a counterexample or provable evidence; otherwise it is 🟡 `deferred` and cannot flip the verdict. Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review.\n")
+  body+=convergence
   body+=closure_materials(rows, worker_type, jobs=jobs, current_manifest=current_manifest)
  else:
   body=("- Read the failing review artifact first and close every 🔴 it lists together, including the follow-on gaps it named; do not fix one finding and return for another audit.\n"
@@ -1044,7 +1061,7 @@ def main():
            "next_action":choice.next_action, "retry_when":choice.retry_when, "child_spawned":0}
    if choice.state in {"exhausted", "verdictless-bound", "review-correction-required"}:
     fields.update(review_budget_recovery_fields(node.get("kind"),choice.state,
-                  route=route, node=node, jobs=registry.path, route_file=a.route))
+                  route=route, node=node, jobs=registry.path, route_file=a.route, budget=round_budget))
    for key,value in fields.items(): print(f"{key}={value}")
    raise SystemExit(78 if choice.state=="blocked-live" else 65)
  try:

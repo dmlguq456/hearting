@@ -2090,7 +2090,9 @@ class CompletionMarkerTest(unittest.TestCase):
                         "registered_worker": False, "fallback_hop": "inline",
                     },
                 )
-        attempts = (f"att-scope89-{name}-r1", f"att-scope89-{name}-r2")
+        # Review convergence: two blocking rounds without a review-ledger leave one last check, so the
+        # list ends (and owner-closure opens) when that third, last check blocks too.
+        attempts = (f"att-scope89-{name}-r1", f"att-scope89-{name}-r2", f"att-scope89-{name}-r3")
         reviews = tuple(self.review_blocking_row(
             attempt, round_no, directory=source_output, node_id=node_id, source_bound=True,
         ) for round_no, attempt in enumerate(attempts, 1))
@@ -2176,7 +2178,7 @@ class CompletionMarkerTest(unittest.TestCase):
                     for attempt, review in zip(attempts, reviews)
                 ]
                 self.assertEqual(proof["reviews"], expected_reviews)
-                self.assertEqual(proof["rounds"], 2)
+                self.assertEqual(proof["rounds"], 3)
                 self.assertEqual(proof["source_attempt_id"], attempts[-1])
 
                 marker_path = ROUTE.completion_dir(route["route_id"], jobs=self.jobs) / f"{node['id']}.json"
@@ -2911,6 +2913,84 @@ class CompletionMarkerTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, f"owner-closure-round-{state}"):
                         ROUTE.complete_node(source, source_node, node["id"], memo, self.jobs, "att-source-review-r2")
             self.assertFalse((ROUTE.completion_dir(source["route_id"], jobs=self.jobs) / "plan-check.json").exists())
+
+    def test_review_restart_survives_a_missing_plan_and_names_a_recovery_that_can_run(self):
+        """6a15d227e independent review #3/#4 on the current source: a missing published plan body or
+        plan completion marker keeps the existing review results readable (the shared admission does
+        not raise, so an exact batch start can still classify its existing attempts), a new launch on
+        no current input is refused by the existing input check, and the owner notice names a step that
+        can run for each missing piece instead of a start or revision that cannot."""
+        import review_input
+        import worker_bootstrap as bootstrap
+        from dispatch_contract import resolve_dispatch_state_root
+        route, node, output, owner = self.sd161_input_fixture(
+            graph="plan,plan-check,execute,impl-review,test,report")
+        producer = next(n for n in route["nodes"] if n["id"] == "plan")
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            plan_a = output / "A" / "plan.md"
+            plan_a.parent.mkdir()
+            plan_a.write_text("plan A\n")
+            ROUTE._publish_completion_locked(
+                route, producer, "plan", plan_a, jobs=self.jobs, attempt_id="att-inline-plan",
+                attempt_metadata={"attempt_schema_version": 2, "dispatch_depth": producer["dispatch_depth"],
+                                  "transport": "interactive", "execution_surface": "inline",
+                                  "registered_worker": False, "fallback_hop": "inline"})
+            review = self.review_blocking_row("att-missing-A", 1, directory=output)
+            self.sd161_bind_row(route, "att-missing-A", plan_a)
+            plan_b = output / "B" / "plan.md"
+            plan_b.parent.mkdir()
+            plan_b.write_text("plan B\n")
+            ROUTE.publish_revision_locked(route, "plan", plan_b, jobs=self.jobs, basis="user-direction",
+                                          direction="move-B", author_attempt_id=owner)
+            meta = {**self.read_row("att-missing-A")[1], "route_file": str(self.current_route_file)}
+            present = bootstrap.continuation_followup_for_row(meta, self.jobs)
+            self.assertIn(str(review), present)
+            # the plan moved to B after A's FAIL: the notice targets B and the same start resolves it (old:
+            # `--reviewed-evidence <A>`, a start on the plan that FAIL already judged)
+            self.assertIn(f"one correction of {plan_b}", present)
+            self.assertIn("stage-dispatch-fallback", present)
+            self.assertNotIn("--reviewed-evidence", present)
+            before = DISPATCH_NODE.admit_round(route, node, self.jobs, record_auto_revisions=False)
+            # (#3) the published body is gone: results stay readable, a new launch has no input
+            parked = plan_b.rename(plan_b.with_name("in-transit.md"))
+            try:
+                admitted = DISPATCH_NODE.admit_round(route, node, self.jobs, record_auto_revisions=False)
+                self.assertIsNotNone(admitted.budget)
+                with self.assertRaises(D.DispatchContractError):
+                    review_input.resolve_input(route, node, self.jobs)
+                missing_body = bootstrap.continuation_followup_for_row(meta, self.jobs)
+                self.assertIn(str(review), missing_body)
+                self.assertIn(f"The published plan `{plan_b}` is missing", missing_body)
+                self.assertIn("Restore that file", missing_body)
+                self.assertNotIn("--reviewed-evidence", missing_body)
+            finally:
+                parked.rename(plan_b)
+            # (#4) the plan's completion marker is gone: neither the start nor `revise` can run
+            marker = (resolve_dispatch_state_root(Path(bootstrap.__file__).resolve().parents[1], self.jobs)
+                      / "completion" / route["route_id"] / "plan.json")
+            parked = marker.rename(marker.with_name("plan.json.in-transit"))
+            try:
+                DISPATCH_NODE.admit_round(route, node, self.jobs, record_auto_revisions=False)
+                missing_marker = bootstrap.continuation_followup_for_row(meta, self.jobs)
+                self.assertIn(str(review), missing_marker)
+                self.assertIn(f"completion marker `{marker}` is missing", missing_marker)
+                self.assertIn("complete the plan stage again with its start", missing_marker)
+                self.assertIn("--node plan --start", missing_marker)
+                self.assertNotIn(" revise ", missing_marker)
+                self.assertNotIn("--reviewed-evidence", missing_marker)
+                # the named plan start passes its completion gate; the review's own gate stays closed
+                self.assertIsNone(D.completion_marker_gate(str(self.current_route_file), "plan", "start",
+                                                           self.agent_home, jobs=self.jobs))
+                with self.assertRaises(D.DispatchContractError):
+                    D.completion_marker_gate(str(self.current_route_file), "plan-check", "start",
+                                             self.agent_home, jobs=self.jobs)
+            finally:
+                parked.rename(marker)
+            # restored: the same notice and admission as before
+            self.assertEqual(bootstrap.continuation_followup_for_row(meta, self.jobs), present)
+            self.assertEqual(DISPATCH_NODE.admit_round(route, node, self.jobs,
+                                                       record_auto_revisions=False).budget.state,
+                             before.budget.state)
 
     def test_sd161_input_revision_recovery_and_current_input_filter(self):
         import review_input

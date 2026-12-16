@@ -1083,10 +1083,52 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         # A correction answers an open 🔴 list; a PASS (or a disposed list) leaves none to close.
         round_kind = ("closure-check" if closure or lineage_closure else "correction"
                       if verdicts and _ROUND.open_blocking_verdict(budget_rows, worker_type) is not None else "first")
+        # Review convergence (CONVENTIONS §1.1): team and solo legs alike judge corrected content
+        # by what the lineage's findings did. Changed content no longer mints a fresh verdict
+        # budget, and a converging correction is not refused by count; a stall gets one last
+        # check, then the existing owner-closure/report path. Same-content and revert rules,
+        # live/unsettled waits and the verdict-less bound are unchanged.
+        convergence = None
+        from review_source_subject import is_deploy_review as _is_deploy_review
+        # A pre-deploy ship review keeps its own contract: changed deploy inputs get one
+        # ordinary independent review and identical inputs stay capped.
+        # A deterministic check gate re-runs its recorded check instead of a model review.
+        if (node.get("kind") == "review-worker" and source_aware and not _is_deploy_review(route, node)
+                and not _ROUND.is_deterministic_check(node)):
+            import review_convergence as _CONVERGENCE
+            convergence = _CONVERGENCE.assess(rows, cap=cap, worker_type=worker_type)
+        if convergence is not None and state not in {"blocked-live", "blocked-unsettled", "verdictless-bound"}:
+            judged_now = any(
+                (meta.get("_review_subject_digest") or meta.get("review_subject_digest")) == source_digest
+                and _ROUND.classify_round_row(status, meta,
+                    worker_type=meta.get("worker_type") or worker_type) == "verdict"
+                for status, meta in rows)
+            if convergence.open_list and not judged_now:
+                state = "admit" if convergence.admits else "exhausted"
+                round_kind = "closure-check"
+            elif convergence.open_list and convergence.terminal and state in {"admit", "review-correction-required"}:
+                # Say so on the judged content, before another correction nobody may check;
+                # this is also what makes a team list eligible for the existing owner-closure.
+                state = "exhausted"
+            elif (convergence.open_list and not convergence.terminal and state == "exhausted"
+                  and next(((meta.get("_review_subject_digest") or meta.get("review_subject_digest"))
+                            for status, meta in reversed(rows)
+                            if _ROUND.classify_round_row(status, meta, worker_type=meta.get("worker_type")
+                                                         or worker_type) == "verdict"), None) == source_digest):
+                # The list is still converging and these are the bytes its latest verdict blocked: the
+                # same FAIL comes back with its correction guidance, not a spent-count refusal.
+                state = "review-correction-required" if action == "round" else "admit"
+            elif convergence.last_pass and not judged_now and state in {"admit", "exhausted"}:
+                # The lineage passed other content: judge the change and what it affects.
+                state, round_kind = "admit", "delta-check"
         budget = _ROUND.RoundBudget(len(verdicts), counted, budget_kinds_for_streak.count("verdict-less"), cap, state,
             len(rows) + 1, len(rows) + 1 if rows else 0,
             round_kind,
-            _round_action(state, node.get("kind")), closure, counted < streak)
+            _round_action(state, node.get("kind")), closure, counted < streak,
+            convergence=(convergence.stall if convergence is not None and convergence.open_list else ""),
+            cause_check=bool(convergence is not None and convergence.cause_check),
+            episode_verdicts=convergence.episode_verdicts if convergence is not None else 0,
+            review_convergence=convergence)
     state = budget.state
     if action == "marker":
         site = facts["site"]
