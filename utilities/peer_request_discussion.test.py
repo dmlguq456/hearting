@@ -41,6 +41,14 @@ class DiscussionTest(fixture.Fixture):
                 rc = exc.code
         return rc, output.getvalue()
 
+    def test_request_help_shows_two_session_discussion_options(self):
+        rc, out = self.cli(A, "request", "--help")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--discussion", out)
+        self.assertIn("--deadline", out)
+        self.assertNotIn("--discuss-with", out)
+        self.assertNotIn("--synthesis", out)
+
     def seed(self, requester=A, recipient=B, address="bee"):
         """Seed revision 1's opt-in field so each check exercises its own transition."""
         rc, out = self.request(requester, address, "opening question")
