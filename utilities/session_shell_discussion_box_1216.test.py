@@ -19,9 +19,9 @@
     and in the window of the session still on the opening (`끝`, the saved summary's conclusion, no `다음:`), its `⇄N` not counting it; that
     session's record, still open, stands in REQUESTS (the tab's count to answer and the rows agree), and an answer that came after it ended
     reads `늦은 답` in the popup's timeline and the request's details; past the deadline the conclusion still stands;
-11. a synthesis the opener wrote is never `✕` (an automatic summary's mark without a conclusion); only its head, the label lines at
-    its top, is read (`session_panel._summary_parts`), else `종합: <the writer's first text line>`; the popup carries it whole under `종합`
-    and its timeline has the synthesis step with what the box reads;
+11. a synthesis the opener wrote is `✕` only where it says its conclusion is none (`결론: -`), as an automatic one does; only what it
+    begins with is read (`session_panel._summary_parts`): its label lines, else `종합: <its first sentence>`, else nothing; the popup
+    carries it whole under `종합` and its timeline has the synthesis step with what the box reads;
 12. in a low window the open box whose next turn is this window's stays when the others fold;
 13. the MESSAGES popup opens past the discussions on the requests (with no request row, at the top), and a press on a discussion's box opens
     it on that one;
@@ -660,12 +660,12 @@ class LowWindowOrder(Case):
             self.assertNotIn("OLD waiting", text, height)
 
 
-# (the synthesis written, the box's lines, the synthesis step's words after `종합 · `): the supervisor's rule (the head alone) on the
-# forms of both reviews of #2537.
+# (the synthesis written, the box's lines, the synthesis step's words after `종합 · `, the mark): the supervisor's rule (only what a
+# synthesis begins with is read) on the forms of the three reviews of #2537.
 ONCE = "재시도는 한 번만 한다."
 LABELLED = (
-    # The first review's six forms (a conclusion further down is the body's: the head ends at the first sentence).
-    ("## 배경\n재시도 정책이 두 갈래였다.\n\n## 결론\n" + ONCE, [("종합:", "재시도 정책이 두 갈래였다.")], "재시도 정책이 두 갈래였다."),
+    # The first review's six forms.
+    ("## 배경\n재시도 정책이 두 갈래였다.\n\n## 결론\n" + ONCE, [], None),
     ("## 근거\n- 로그에 충돌 2건\n## 결론\n" + ONCE, [("결론:", ONCE), ("근거:", "로그에 충돌 2건")], ONCE),
     ("**결론**\n" + ONCE + "\n\n**남은 이견**\n없음", [("결론:", ONCE), ("남은 이견:", "없음")], ONCE),
     ("결론\n" + ONCE, [("결론:", ONCE)], ONCE),
@@ -673,11 +673,11 @@ LABELLED = (
     ("***\n" + ONCE, [("종합:", ONCE)], ONCE),
     ("```\n" + ONCE + "\n```", [], None),
     ("---\n" + ONCE, [("종합:", ONCE)], ONCE),
-    # (a heading not exactly a label word is no label; an empty conclusion; two of them; another language's)
-    ("## 결론 (요약)\n" + ONCE, [("종합:", ONCE)], ONCE),
-    ("## 최종 결론\n" + ONCE, [("종합:", ONCE)], ONCE),
-    ("## 결론\n## 배경\n재시도 정책이 두 갈래였다.", [("종합:", "재시도 정책이 두 갈래였다.")], "재시도 정책이 두 갈래였다."),
-    ("## 결론\n## 배경\n재시도 정책이 두 갈래였다.\n## 결론\n" + ONCE, [("종합:", "재시도 정책이 두 갈래였다.")], "재시도 정책이 두 갈래였다."),
+    # (a heading that is no label begins it: nothing is looked for under it)
+    ("## 결론 (요약)\n" + ONCE, [], None),
+    ("## 최종 결론\n" + ONCE, [], None),
+    ("## 결론\n## 배경\n재시도 정책이 두 갈래였다.", [], None),
+    ("## 결론\n## 배경\n재시도 정책이 두 갈래였다.\n## 결론\n" + ONCE, [], None),
     ("결론: 첫째 안\n\n결론: 둘째 안", [("결론:", "첫째 안")], "첫째 안"),
     ("## Conclusion\nretry once\n## Dissent\ncrash path", [("결론:", "retry once"), ("남은 이견:", "crash path")], "retry once"),
     ("토론을 마칩니다.\n최종 결론: " + ONCE, [("종합:", "토론을 마칩니다.")], "토론을 마칩니다."),
@@ -687,47 +687,70 @@ LABELLED = (
     ("결론: `a()` 뒤에 `b()`", [("결론:", "`a()` 뒤에 `b()`")], "`a()` 뒤에 `b()`"),
     ("결론: **한 번만**", [("결론:", "한 번만")], "한 번만"),
     ("결론: 한 번\n근거:\n- rq-1a2b3c 판 1 답 2\n- rq-4d5e6f 판 1 답 2", [("결론:", "한 번"), ("근거:", "rq-1a2b3c 판 1 답 2")], "한 번"),
-    # The second review's must-fix: a quote's or a code fence's `결론:` is never the conclusion, nor a `## 결론` under them.
-    ("> 결론: 세 번 재시도한다. (dd의 주장, 채택 안 함)\n\n## 결론\n" + ONCE, [("종합:", ONCE)], ONCE),
-    ("## 배경\n```\n결론: PASS\n```\n## 결론\n합의하지 못했다.", [("종합:", "합의하지 못했다.")], "합의하지 못했다."),
+    # The second review's must-fix forms.
+    ("> 결론: 세 번 재시도한다. (dd의 주장, 채택 안 함)\n\n## 결론\n" + ONCE, [], None),
+    ("## 배경\n```\n결론: PASS\n```\n## 결론\n합의하지 못했다.", [], None),
     ("합의에 이르지 못했다.\n```\n결론: PASS\n```", [("종합:", "합의에 이르지 못했다.")], "합의에 이르지 못했다."),
     ("합의 못 함. 템플릿:\n```\n## 결론\n<여기에 적기>\n```", [("종합:", "합의 못 함. 템플릿:")], "합의 못 함. 템플릿:"),
     ("합의 전\n```\n결론: PASS", [("종합:", "합의 전")], "합의 전"),
-    # Its smaller points, as the rule reads them.
-    ("## 각 입장\n- 결론: 세 번\n- 근거: bb\n\n## 결론\n" + ONCE, [("결론:", "세 번"), ("근거:", "bb")], "세 번"),
+    # Its smaller points.
+    ("## 각 입장\n- 결론: 세 번\n- 근거: bb\n\n## 결론\n" + ONCE, [], None),
     ("## 결론\n\n**참고 자료**\n- log.md", [("결론:", "참고 자료")], "참고 자료"),
     ("결론: **\n배경 문장", [("결론:", "배경 문장")], "배경 문장"),
     ("**종합:** " + ONCE, [("종합:", ONCE)], ONCE),
-    ("종합: " + ONCE, [("종합:", ONCE)], ONCE),
     ("출력:\n\n    결론: PASS\n\n결론은 아직 없다.", [("종합:", "출력:")], "출력:"),
-    ("    결론: PASS\n\n결론은 아직 없다.", [("종합:", "결론은 아직 없다.")], "결론은 아직 없다."),
-    # The form the guide asks for: the conclusion at the top, the background below.
+    ("    결론: PASS\n\n결론은 아직 없다.", [], None),
     ("결론: " + ONCE + "\n\n## 배경\n재시도 정책이 두 갈래였다.\n\n> 결론: 세 번 (dd)", [("결론:", ONCE)], ONCE),
-    ("> dd: 세 번 재시도하자.\n\n" + ONCE, [("종합:", ONCE)], ONCE),
+    ("> dd: 세 번 재시도하자.\n\n" + ONCE, [], None),
+    # The third review: a participant's section, a title or a section begins it (nothing stands); `종합` alone is passed by.
+    ("## dd의 입장\n결론: 세 번 재시도한다.\n\n## 종합\n결론: 합의하지 못했다.", [], None),
+    ("## dd의 입장\n세 번 재시도해야 한다.", [], None),
+    ("# 재시도 정책 토론\n결론: 한 번만 한다.", [], None),
+    ("## 종합\n결론: 한 번만 한다.", [("결론:", "한 번만 한다.")], "한 번만 한다."),
+    ("**종합**\n\n결론: " + ONCE, [("결론:", ONCE)], ONCE),
+    ("종합:\n결론: 재시도는 한 번", [("결론:", "재시도는 한 번")], "재시도는 한 번"),
+    ("﻿## 종합\n결론: " + ONCE, [("결론:", ONCE)], ONCE),
+    ("## 결론\n한 번만 한다.", [("결론:", "한 번만 한다.")], "한 번만 한다."),
+    ("종합: 한 번만 재시도한다.", [("종합:", "한 번만 재시도한다.")], "한 번만 재시도한다."),
+    # (a dash says none and takes nothing: a conclusion so stated looks as the automatic one's does, `✕`)
+    ("결론: -\n\ndd는 세 번을 주장했지만 채택하지 않았다.", [], None, "✕"),
+    ("결론: —\n\ndd는 세 번을 주장했지만 채택하지 않았다.", [], None, "✕"),
+    ("결론: 한 번\n남은 이견: -\n\n두 세션 모두 로그를 확인했다.", [("결론:", "한 번")], "한 번"),
+    ("남은 이견: 있음\n근거: log\n\n그 밖의 문장", [("남은 이견:", "있음"), ("근거:", "log")], None),
+    # (the `종합:` taken off only with its own pair of marks; indented code under a heading)
+    ("종합: **한 번만** 한다.", [("종합:", "**한 번만** 한다.")], "**한 번만** 한다."),
+    ("종합: *.log 는 지운다.", [("종합:", "*.log 는 지운다.")], "*.log 는 지운다."),
+    ("## 종합\n    결론: PASS", [], None),
+    ("## 출력 예시\n    결론: PASS\n\n결론은 아직 없다.", [], None),
+    ("결론: 재시도를 늘린다는 안은\n채택하지 않는다.\n남은 이견: 있음", [("결론:", "재시도를 늘린다는 안은")], "재시도를 늘린다는 안은"),
 )
 
 
 class LabelledConclusionOnly(Case):
-    """11 (the review of #2537's must-fix): only what its writer labelled is called the conclusion."""
+    """11 (the three reviews of #2537): only what a synthesis begins with is read."""
 
-    def test_11_only_a_labelled_line_is_the_conclusion(self):
-        for summary, lines, step in LABELLED:
+    def test_11_only_what_it_begins_with_is_read(self):
+        for summary, lines, step, *mark in LABELLED:
             with self.subTest(summary=summary):
                 records = three(["partial", "followup", "final"], ["partial", "followup", "final"], summary=summary)
                 box, = boxes("74", views_for("74", records), AT(12))
-                self.assertEqual(box["mark"], "✓")
+                self.assertEqual(box["mark"], (mark or ["✓"])[0])
                 self.assertEqual([(l["label"], l["text"]) for l in box["lines"]], lines)
                 self.assertEqual(box["popup"]["timeline"][-1]["text"], "종합" + (" · " + step if step else ""))
         with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
             records = three(["partial", "followup", "final"], ["partial", "followup", "final"], summary=LABELLED[5][0])
             box, = boxes("74", views_for("74", records), AT(12))
         self.assertEqual([(l["label"], l["text"]) for l in box["lines"]], [("synthesis:", "재시도는 한 번만 한다.")])
-        # Drawn: `종합:` in the conclusion's place, no `결론:` at all.
-        records = three(["partial", "followup", "final"], ["partial", "followup", "final"], summary="## 배경\n정책이 두 갈래였다.")
-        view, = render({"model": model_for("74", views_for("74", records), AT(12))})
-        rows = [inside(r) for r in box_rows(view["rows"], "DISCUSSION")]
-        self.assertEqual(rows[1:4], ["✓ " + TITLE, "[74]  ─ [c2] [d4]", "종합: 정책이 두 갈래였다."])
-        self.assertNotIn("결론:", "\n".join(view["rows"]))
+        # Drawn: `종합:` for a sentence first, no `결론:`; nothing under the numbers for a heading first; `✕` for `결론: -`.
+        sentence, heading, none = (three(["partial", "followup", "final"], ["partial", "followup", "final"], summary=summary)
+                                   for summary in ("정책이 두 갈래였다.", "## 배경\n정책이 두 갈래였다.", "결론: -\n\n정책이 두 갈래였다."))
+        views = render(*({"model": model_for("74", views_for("74", records), AT(12))} for records in (sentence, heading, none)))
+        rows = [[inside(r) for r in box_rows(view["rows"], "DISCUSSION")] for view in views]
+        self.assertEqual(rows[0][1:4], ["✓ " + TITLE, "[74]  ─ [c2] [d4]", "종합: 정책이 두 갈래였다."])
+        self.assertNotIn("결론:", "\n".join(views[0]["rows"]))
+        self.assertEqual(rows[1][1:-1], ["✓ " + TITLE, "[74]  ─ [c2] [d4]"])
+        self.assertEqual(rows[2][1:-1], ["✕ " + TITLE, "[74]  ─ [c2] [d4]"])
+        self.assertNotIn("정책이", "\n".join(views[1]["rows"] + views[2]["rows"]))
 
     def test_11_the_popup_keeps_indents(self):
         summary = "결론: 한 번\n\n근거:\n- 로그\n    - 충돌 2건\n\n\n\n끝."

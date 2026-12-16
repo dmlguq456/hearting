@@ -694,12 +694,14 @@ def discussion_anchor(record):
 _SUMMARY_KEYS = ("result", "remaining", "evidence")
 # `peer_request.discussion_summary`'s form: the summary a deadline, a stop, a new revision or a cancel writes itself.
 _AUTOMATIC_SUMMARY = re.compile(r"결론: [^\n]*\n남은 이견: [^\n]*\n근거: [^\n]*")
-# Before a label at the top only: a list mark or a number (`- `, `* `, `• `, `1. `, `1) `); never a quote's `>`.
+# Before a label only: a list mark or a number (`- `, `* `, `• `, `1. `, `1) `); never a quote's `>`.
 _SUMMARY_MARK = re.compile(r"^(?:[-*+•]\s+|\d+[.)]\s+)+")
 # One list mark off a value taken from the line under its label (`근거:` / `- rq-…` reads `rq-…`); a number stays.
 _SUMMARY_BULLET = re.compile(r"^[-*+•]\s+")
 _SUMMARY_HEADING = re.compile(r"^#{1,6}(?:\s+|$)")
 _SUMMARY_FENCE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+# A value of dashes alone says "none" (`peer_request.discussion_summary` writes `-`).
+_SUMMARY_NONE = re.compile(r"[-—–]+")
 _SUMMARY_EMPHASIS = ("**", "__", "*", "_")
 
 
@@ -709,9 +711,10 @@ def _summary_alnum(text):
 
 @functools.lru_cache(maxsize=1)
 def _summary_words():
-    """``({label word, casefolded: key}, label pattern, synthesis pattern)``: the three labels in every language the screen's
-    catalog has (12-16: a synthesis is written in its writer's language, read in this window's; the automatic one is always
-    Korean), a label line with its value (`결론: 값`, `**결론:** 값`, `**결론**: 값`), and the `종합:` a synthesis may begin with."""
+    """``({label word: key}, {synthesis word}, label pattern, synthesis lead)``, the words casefolded: the three labels and
+    `종합` in every language the screen's catalog has (12-16: a synthesis is written in its writer's language, read in this
+    window's; the automatic one is always Korean), a label line with its value (`결론: 값`, `**결론:** 값`, `**결론**: 값`),
+    and the `종합:` a synthesis may begin with, its emphasis taken off only in pairs (`**종합:**`, `**종합**:`)."""
     from .config import _ui_catalog
     words, synthesis = {"결론": "result", "남은 이견": "remaining", "근거": "evidence"}, {"종합"}
     try:
@@ -730,8 +733,9 @@ def _summary_words():
     def either(names):
         return "|".join(r"\s+".join(re.escape(part) for part in word.split()) for word in sorted(names, key=len, reverse=True))
     labelled = re.compile(r"^(?P<open>\*\*|__|\*|_)?(?P<word>%s)(?P<close>\*\*|__|\*|_)?\s*[:：](?P<rest>.*)$" % either(words), re.I)
-    lead = re.compile(r"^(?:\*\*|__|\*|_)?(?:%s)(?:\*\*|__|\*|_)?\s*[:：]\s*(?:\*\*|__|\*|_)?\s*" % either(synthesis), re.I)
-    return {word.casefold(): key for word, key in words.items()}, labelled, lead
+    mark, word = r"\*\*|__|\*|_", "(?:%s)" % either(synthesis)
+    lead = re.compile(r"^(?:(?P<a>%s)%s(?P=a)\s*[:：]|(?P<b>%s)%s\s*[:：](?P=b)|%s\s*[:：])\s*" % (mark, word, mark, word, word), re.I)
+    return ({word.casefold(): key for word, key in words.items()}, {word.casefold() for word in synthesis}, labelled, lead)
 
 
 def _summary_unwrap(value):
@@ -745,51 +749,55 @@ def _summary_unwrap(value):
     return value
 
 
+def _summary_word(line, marks=True):
+    """The one word a line is once its heading mark, a number or list mark (``marks``), the emphasis around the whole line
+    and a closing colon are off, casefolded (`## 1. 결론` → `결론`, `**종합:**` → `종합`)."""
+    bare = _SUMMARY_HEADING.sub("", line, count=1)
+    bare = (_SUMMARY_MARK.sub("", bare, count=1) if marks else bare).strip().rstrip(":：").strip()
+    for mark in _SUMMARY_EMPHASIS:
+        if len(bare) > 2 * len(mark) and bare.startswith(mark) and bare.endswith(mark):
+            bare = bare[len(mark):-len(mark)].strip()
+            break
+    return " ".join(bare.rstrip(":：").split()).casefold()
+
+
 def _summary_lines(summary):
     """``(kind, line)`` for each line of a summary, its spaces made one: ``"skip"`` (blank, or without a letter or a digit),
     ``"fence"`` (a code fence's line or one inside it, followed to its closing fence; an unclosed one runs to the end),
-    ``"code"`` (indented four spaces after a blank line), ``"quote"`` (`>`), ``"heading"`` (`#`) or ``"text"``."""
-    fence, blank = None, True
-    for raw in str(summary or "").splitlines():
+    ``"code"`` (indented four spaces at the top, or after a blank line, a heading or a closing fence), ``"quote"`` (`>`),
+    ``"heading"`` (`#`) or ``"text"``. A byte order mark at its start is no character of it."""
+    fence, opens = None, True
+    for raw in str(summary or "").removeprefix("﻿").splitlines():
         line = " ".join(raw.split())
         if fence is not None:
             if re.fullmatch(re.escape(fence[0]) + "{%d,}" % len(fence), line):
-                fence = None
+                fence, opens = None, True
             yield "fence", line
             continue
         indent = len(raw.expandtabs(4)) - len(raw.expandtabs(4).lstrip(" "))
-        if line and indent >= 4 and blank:
+        if line and indent >= 4 and opens:
             yield "code", line
             continue
         if (opened := _SUMMARY_FENCE.match(line)) and not (opened[1][0] == "`" and "`" in opened[2]):
             fence = opened[1]
             yield "fence", line
             continue
-        blank = not line
-        if not _summary_alnum(line):
-            yield "skip", line
-        elif line.startswith(">"):
-            yield "quote", line
-        else:
-            yield ("heading" if _SUMMARY_HEADING.match(line) else "text"), line
+        kind = ("skip" if not _summary_alnum(line) else "quote" if line.startswith(">")
+                else "heading" if _SUMMARY_HEADING.match(line) else "text")
+        opens = kind in ("skip", "heading")
+        yield kind, line
 
 
 def _summary_label(kind, line):
-    """``(key, value)`` of a label's line (``value`` None for a label alone: `결론:`, `## 결론`, `**결론**`, `결론`, `- 결론`,
-    `결론: **`), or None. A label alone is exactly a label word once its heading mark, number or list mark, the emphasis
-    around the whole line and a closing colon are off (`## 결론 (요약)` and `## 최종 결론` are none)."""
+    """``(key, value)`` of a label's line, or None: ``value`` None for a label alone (`결론:`, `## 결론`, `**결론**`,
+    `결론`, `- 결론`, `결론: **`), ``"-"`` for one that says none (`결론: -`). A label alone is exactly a label word once its
+    heading mark, number or list mark, the emphasis around the whole line and a closing colon are off (`## 결론 (요약)` is none)."""
     if kind not in ("text", "heading"):
         return None
-    words, labelled, _lead = _summary_words()
-    bare = _SUMMARY_MARK.sub("", _SUMMARY_HEADING.sub("", line, count=1), count=1).strip()
-    alone = bare.rstrip(":：").strip()
-    for mark in _SUMMARY_EMPHASIS:
-        if len(alone) > 2 * len(mark) and alone.startswith(mark) and alone.endswith(mark):
-            alone = alone[len(mark):-len(mark)].strip()
-            break
-    if key := words.get(" ".join(alone.rstrip(":：").split()).casefold()):
+    words, _synthesis, labelled, _lead = _summary_words()
+    if key := words.get(_summary_word(line)):
         return key, None
-    match = labelled.match(bare)
+    match = labelled.match(_SUMMARY_MARK.sub("", _SUMMARY_HEADING.sub("", line, count=1), count=1).strip())
     if not match or (match["close"] and match["close"] != match["open"]):
         return None
     rest = match["rest"].strip()
@@ -800,55 +808,51 @@ def _summary_label(kind, line):
         elif rest.endswith(match["open"]):
             rest = rest[:-len(match["open"])].strip()
     rest = _summary_unwrap(rest)
-    return words[" ".join(match["word"].split()).casefold()], (rest if _summary_alnum(rest) else None)
+    key = words[" ".join(match["word"].split()).casefold()]
+    return key, ("-" if _SUMMARY_NONE.fullmatch(rest) else rest if _summary_alnum(rest) else None)
 
 
 def _summary_parts(summary):
     """``{"result", "remaining", "evidence", "synthesis"}`` of a written summary (``peer_request.discussion_summary``'s three
-    lines, or the opener's own synthesis in any form), the one reading the box, the timeline and the popup share.
+    lines, or the opener's own synthesis in any form), the one reading the box, the timeline and the popup share; a part
+    whose value is ``"-"`` says it has none.
 
-    12-16 (the supervisor's rule, the second review of #2537): only the head of a synthesis is read, never its body. From
-    its top, past its title (a heading that is no label), blank lines and lines without a letter or a digit, the label
-    lines that follow one another are its head: `라벨: 값`, or a label alone with the text line under it (another label, a
-    heading, a quote or a code fence first leaves it without a value; one list mark comes off that line). The head ends
-    at its first other line (a sentence, a heading, a quote, a fence, a list item without a label); a `결론:` or
-    `## 결론` below it is the body's and never read. With no conclusion in the head, the writer's own first text line
-    stands as ``synthesis`` (`종합: …`; not a heading, a quote, a line in a fence, or one the head took; a leading `종합:` off);
-    with none, nothing."""
+    12-16 (the supervisor's rule, the third review of #2537): only what a synthesis begins with is read; nothing is looked
+    for further down. Its beginning is its first line past blank lines, lines without a letter or a digit and a line
+    that is `종합` alone (`## 종합`, `**종합**`, `종합:`). There, label lines that follow one another are read (`라벨: 값`;
+    a label alone with the text line under it, one list mark off, unless another label, a heading, a quote or a fence
+    comes first; a dash says none and takes nothing) up to the first other line. A sentence there stands as ``synthesis``
+    (`종합: …`, a leading `종합:` off); anything else (a heading, a quote, a fence, indented code) gives nothing."""
+    _words, synthesis, _labelled, lead = _summary_words()
     lines = list(_summary_lines(summary))
-    found, taken, at, started = {}, set(), 0, False
+    at = 0
+    while at < len(lines) and (lines[at][0] == "skip" or lines[at][0] in ("text", "heading")
+                               and _summary_word(lines[at][1], marks=False) in synthesis):
+        at += 1
+    if at == len(lines):
+        return {}
+    if _summary_label(*lines[at]) is None:
+        if lines[at][0] != "text":
+            return {}
+        first = _summary_unwrap(lead.sub("", _summary_unwrap(lines[at][1]), count=1))
+        return {"synthesis": first} if _summary_alnum(first) else {}
+    found = {}
     while at < len(lines):
         kind, line = lines[at]
+        at += 1
         if kind == "skip":
-            at += 1
             continue
-        label = _summary_label(kind, line)
-        if label is None:
-            if not started and kind == "heading":
-                at += 1                           # its title
-                continue
+        if (label := _summary_label(kind, line)) is None:
             break
-        started = True
         key, value = label
-        taken.add(at)
+        if value is None:                         # a label alone: the text line under it
+            under = at
+            while under < len(lines) and lines[under][0] == "skip":
+                under += 1
+            if under < len(lines) and lines[under][0] == "text" and _summary_label(*lines[under]) is None:
+                value, at = _summary_unwrap(_SUMMARY_BULLET.sub("", lines[under][1], count=1)), under + 1
         if value is not None:
             found.setdefault(key, value)
-            at += 1
-            continue
-        under = at + 1
-        while under < len(lines) and lines[under][0] == "skip":
-            under += 1
-        if under < len(lines) and lines[under][0] == "text" and _summary_label("text", lines[under][1]) is None:
-            found.setdefault(key, _summary_unwrap(_SUMMARY_BULLET.sub("", lines[under][1], count=1)))
-            taken.add(under)
-            under += 1
-        at = under
-    if "result" not in found:
-        lead = _summary_words()[2]
-        for index, (kind, line) in enumerate(lines):
-            if kind == "text" and index not in taken and _summary_alnum(first := lead.sub("", line, count=1)):
-                found["synthesis"] = _summary_unwrap(first)
-                break
     return found
 
 
@@ -1048,15 +1052,18 @@ def discussion_rows(views, now, tag_of, own=None):
                 evidence.extend(str(r["artifact"]) for r in replies if r.get("artifact"))
             parts = {key: " · ".join(value) for key, value in
                      (("result", results), ("remaining", remaining), ("evidence", evidence)) if value}
-        # (12-16: a synthesis that labels no conclusion reads `종합: <its first body line>` in the conclusion's place, never `결론:`.)
+        # (12-16: a synthesis that begins with a sentence reads `종합: <it>` in the conclusion's place, never `결론:`; a part that
+        # says none, `-`, stands as no line.)
         label = lambda key: word("discussion_synthesis") + ":" if key == "synthesis" else word("discussion_" + key)  # noqa: E731
         lines = [{"label": label(key), "text": tagged(parts[key]), **({"evidence": True} if key == "evidence" else {})}
-                 for key in ("synthesis", *_SUMMARY_KEYS) if parts.get(key)]
+                 for key in ("synthesis", *_SUMMARY_KEYS) if parts.get(key) and parts[key] != "-"]
         left = max(0, int(-(-(deadline - now) // 60))) if not done else 0
         note = word("discussion_done") if done else word("discussion_left", n=left)
-        # (12-16: a synthesis the opener wrote ended it whatever its form: `✕` is for an automatic summary without a conclusion.)
+        # (12-16: a synthesis the opener wrote ended it whatever its form: `✕` is for an automatic summary without a conclusion,
+        # and for one that says its conclusion is none, `결론: -`, as the automatic one does.)
         written = summary is not None and not _summary_automatic(summary)
-        mark = "⇄" if not done else ("✕" if not parts.get("result") and not written else "✓")
+        result = parts.get("result") if parts.get("result") != "-" else None
+        mark = "⇄" if not done else ("✕" if parts.get("result") == "-" or not result and not written else "✓")
         # The popup's steps by time: the opening, each answer, the follow-ups, a cancel.
         steps = []
         opened = min((float(r.get("created") or 0) for r in records), default=0)
@@ -1089,8 +1096,8 @@ def discussion_rows(views, now, tag_of, own=None):
                                                              "key": "lvl_r", "to": [entry(endpoint)]}))
         # 12-16: the synthesis is a step too (written then, or written by the new revision that ended it), with what the box reads
         # from it (its conclusion, else its first body line); an automatic summary without a conclusion, which nobody wrote, is none.
-        headline = parts.get("result") or parts.get("synthesis") if summary is not None else None
-        if summary is not None and (written or parts.get("result")):
+        headline = result or parts.get("synthesis") if summary is not None else None
+        if summary is not None and (written or result):
             # (A new revision wrote it, the first of them: a later write to the root, a cancel of that ordinary request, does not move it.)
             at = min(revised.values()) if revised else float(root.get("updated") or 0)
             steps.append((at, {"who": opener, "text": " · ".join([word("discussion_synthesis"), *(
