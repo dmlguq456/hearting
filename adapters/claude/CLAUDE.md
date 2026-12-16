@@ -119,8 +119,8 @@ record pointer; keep requested output.
 
 A main prompt may carry memory candidates (headline and ID): ignore unrelated
 ones; read a relevant record or pending obligation in full first.
-Run the `session-tidy` Skill when context is filling, before compact or handoff to
-another session, and after a large task. Context pressure never lowers intensity,
+Run the `session-tidy` Skill when context is filling, before compact or handoff,
+and after a large task. Context pressure never lowers intensity,
 dispatch depth, model role, tests, safety, or validation.
 
 ## Where to look
@@ -136,9 +136,9 @@ dispatch depth, model role, tests, safety, or validation.
 - Compute hosts: `compute-hosts`, `~/.config/hearting/compute-hosts.yaml`; receipts show GPU headroom
 - Runtime commands, edge cases: adapter `README.md`, `ADAPTATION.md`
 
-Linked worktrees use the primary checkout's artifact root.
+Linked worktrees use the primary checkout's canonical artifact root.
 For runtime-surface or parity changes, check current
-official documentation, then local realization and its fallback; never
+official documentation, then the local realization and its fallback; never
 infer support from another adapter.
 
 ## Response Policy
