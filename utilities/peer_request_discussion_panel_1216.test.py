@@ -23,6 +23,7 @@ import re
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
@@ -89,12 +90,60 @@ class DiscussionShown(requests.Fixture):
             "fleet.session_panel.request_state_partial")))
         self.assertEqual([m.get("me", False) for m in box["members"]], [True, False])
         # The opener's window: its two records, one box.
-        mine, _ = session_shell._request_views(A[0], A[1], time.time())
+        with mock.patch.object(pr, "discussion_records", wraps=pr.discussion_records) as read_pair:
+            mine, watched = session_shell._request_views(A[0], A[1], time.time())
+        read_pair.assert_called_once()
+        self.assertEqual(set(read_pair.call_args.kwargs["known"]), {root, second})
+        self.assertEqual(len(watched), len(set(watched)), watched)
         self.assertEqual(len([v for v in mine if v["record"]["id"] in (root, second)]), 2)
         box, = session_panel.discussion_rows(mine, time.time(), tag_of, own=A)
         self.assertTrue(box["opener"].get("me"))
         rows = session_panel.request_rows(mine, time.time(), tag_of)
         self.assertEqual({r["discussion"] for r in rows}, {root})
+
+    def test_closed_pairs_stop_reading_after_afterglow_and_unseen_replies(self):
+        root, second = self.open_pair()
+        for rq, who in ((root, B), (second, D)):
+            self.partial(rq, who)
+        finals = []
+        for rq, who in ((root, B), (second, D)):
+            rc, out = self.request(A, rq, "Does that also work after interruption?")
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(self.ack(pc._field(out, "ref"), who))
+            rc, out = self.report(who, rq, rev=1, result="Use one retry")
+            self.assertEqual(rc, 0, out)
+            finals.append(pc._field(out, "ref"))
+        record = pr.load(root)
+        now = record["discussion_deadline"] + 16 * 60
+        summary = "결론: Use one retry\n남은 이견: Crash\n근거: final reports"
+        rc, out = self.cli(A, "request", root, summary, "--synthesis")
+        self.assertEqual(rc, 0, out)
+
+        # The opener still sees the pair while a final reply is unseen, even outside the time window.
+        views, _ = session_shell._request_views(*A, now)
+        box, = session_panel.discussion_rows(views, now, tag_of, own=A)
+        self.assertTrue(box["done"])
+        for ref in finals:
+            self.assertTrue(self.ack(ref, A))
+        for who in (A, B, D):
+            with self.subTest(who=who), mock.patch.object(pr, "discussion_records", wraps=pr.discussion_records) as read_pair:
+                views, watched = session_shell._request_views(*who, now)
+                self.assertTrue(views)
+                self.assertEqual(len(watched), len(set(watched)), watched)
+                read_pair.assert_not_called()
+                self.assertFalse(session_panel.discussion_rows(views, now, tag_of, own=who))
+
+        # A fresh write to the root keeps the synthesis visible in the second member's window.
+        # Its own record and the original deadline are still outside the afterglow.
+        record = pr.load(root)
+        record["updated"] = now - 60
+        path = pr._record_path(root)
+        pr._atomic_write(path, record)
+        os.utime(path, (record["updated"], record["updated"]))
+        views, watched = session_shell._request_views(*D, now)
+        box, = session_panel.discussion_rows(views, now, tag_of, own=D)
+        self.assertEqual([r["text"] for r in box["lines"]], ["Use one retry", "Crash", "final reports"])
+        self.assertEqual(watched.count(str(path)), 1)
 
     def test_2_the_notice_line_says_discussion_and_deadline(self):
         root, _second = self.open_pair()
@@ -117,17 +166,26 @@ class DiscussionShown(requests.Fixture):
         self.assertIn(cmds["reject"], opening)
         self.assertNotIn(cmds["final"] + " ", opening.replace(cmds["partial"], ""))
         self.assertNotIn(cmds["final"] + "`", opening.replace(cmds["partial"], ""))
-        followup = pm._discussion_turn_guidance(pr, root, {"revision": 1, "role": "followup"}, cmds)
-        self.assertIn(cmds["final"] + ' --remaining "<remaining dissent>" --artifact "<evidence>"', followup)
-        self.assertIn(cmds["reject"], followup)
-        self.assertNotIn(cmds["partial"], followup)
         rc, out = self.cli(A, "request", "bee", "two of us", "--discussion")
         self.assertEqual(rc, 0, out)
         two = pc._field(out, "request")
         cmds2 = pr.report_commands(two, 1)
-        both = pm._discussion_turn_guidance(pr, two, {"revision": 1, "role": "request"}, cmds2)
-        for kind in ("partial", "final", "reject"):
-            self.assertIn(cmds2[kind], both)
+        self.assertTrue(self.ack(pr.load(two)["revisions"][0]["transfer_ref"], B))
+        for lang, fields in (("en", ' --remaining "<remaining dissent>" --artifact "<evidence>"'),
+                             ("ko", ' --remaining "<남은 이견>" --artifact "<근거>"')):
+            with self.subTest(lang=lang), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": lang}):
+                followup = pm._discussion_turn_guidance(pr, root, {"revision": 1, "role": "followup"}, cmds)
+                self.assertIn(cmds["final"] + fields, followup)
+                self.assertIn(cmds["reject"], followup)
+                self.assertNotIn(cmds["partial"], followup)
+                both = pm._discussion_turn_guidance(pr, two, {"revision": 1, "role": "request"}, cmds2)
+                for kind in ("partial", "reject"):
+                    self.assertIn(cmds2[kind], both)
+                rc, shown = self.show(B, two)
+                self.assertEqual(rc, 0, shown)
+                final = cmds2["final"] + fields
+                self.assertIn("report-final: " + final, shown)
+                self.assertIn(final, both)
         rc, out = self.request(A, "bee", "an ordinary request")
         plain = pc._field(out, "request")
         self.assertEqual(pm._discussion_turn_guidance(pr, plain, {"revision": 1, "role": "request"}, pr.report_commands(plain, 1)), "")
