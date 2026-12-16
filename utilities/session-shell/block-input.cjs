@@ -347,7 +347,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const selected=picked.map(v=>{if(row.question.secret)return '•'.repeat([...String(v)].length);const n=choices(row).findIndex(c=>value(c)===v);return (n>=0?String(n+1)+' · ':'')+v;});
       tail.push(chosenRow([span('▶ '+selected.join(', ').replace(/\s+/g,' '),'loc_repo')],active(row)));
     }
-    const notice=row!==viewing&&local.notice?[span(local.notice===ANSWER_FULL?text('full','answer is full · 4,096 bytes'):local.notice,stale?'lvl_r':'dim')]:null;
+    const notice=row!==viewing&&local.notice?[span(local.notice===ANSWER_FULL?text('full','answer is full · 4,096 bytes'):local.notice,stale?'lvl_r':'lvl_y')]:null;
     if(notice)tail.push(notice);
     if(focused){
       const ready=complete(row,formValues(row));
@@ -549,7 +549,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     try{
       const result=await answer({question_id:row.item.id,revision:row.item.revision,...(row.item.answer_kind==='decision'?{decision:values[id][0]}:{answers:values})});
       if(['submitted','received','applied'].includes(result.state)){local.answers=values;local.drafts={};local.typing={};local.caret={};local.state=result.state;sent=true;local.sentAt=Date.now();}
-      else{local.state=null;local.notice=result.reason||text('unknown','unknown · check receipt');}
+      else{local.state=null;local.notice=result.reason==='action-pending'?text('action_pending','not sent · another action is running · Enter again'):result.reason==='question-changed'?text('changed','question changed · Tab next'):result.reason||text('unknown','unknown · check receipt');}
     }catch{local.state='unknown';local.notice=text('unknown','unknown · check receipt');}
     finally{
       busy=false;local.sending=false;

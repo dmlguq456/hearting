@@ -434,6 +434,84 @@ class MessageQuestionTest(unittest.TestCase):
         self.assertIn("claimed-elsewhere", out)
         self.assertNotIn("already answered", out)
 
+    def _record_from(self, signal, env, *extra):
+        """``questions answer`` as run under this environment's caller identity."""
+        board = {"items": [{"id": signal["id"], "owner": {
+            "harness": signal["harness"], "session_id": signal["session_id"]}}]}
+        with mock.patch.object(questions, "load_board", return_value=board), mock.patch.dict(os.environ, env):
+            return _run("answer", signal["id"], *(extra or ("--text", "typed here")))
+
+    def test_answer_recorded_by_the_asking_session_is_not_delivered_back(self):
+        import peer_obligations
+        own = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID",
+               "opencode": "OPENCODE_SESSION_ID"}
+        private = self.f.root / "answer.txt"
+        private.write_text("typed in the conversation\n")
+        for harness, variable in own.items():
+            with self.subTest(harness=harness):
+                signal, _ = self.f.ask(harness=harness, sid="asker-" + harness)
+                code, out, err = self._record_from(signal, {variable: signal["session_id"]},
+                                                   "--text-file", str(private))
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("applied", out)
+                self.assertIsNone(self.f.record(signal))
+                source = state._find_message(signal["id"])
+                self.assertEqual((source["lifecycle"], source["completion"]["actor"],
+                                  source["completion"]["answer"]),
+                                 ("answered", "session", "typed in the conversation\n"))
+                self.assertEqual(state.closed_question(signal["id"])["status"], "answered")
+                self.assertNotIn(signal["id"], [row["id"] for row in state.read_signals()
+                                                if row.get("lifecycle") == "open"])
+                envelope = state.read_selected_request(
+                    {"id": signal["id"], "harness": harness, "session_id": signal["session_id"]})
+                self.assertEqual(envelope["state"], "applied")
+        self.assertEqual(peer_obligations.ObligationStore(self.f.root).list(kinds={"run-notice"}), [])
+
+    def test_self_recorded_several_choices_close_with_every_chosen_one(self):
+        signal, _ = self.f.ask(choices=["one", "two", "three"], multi=True)
+        code, _out, err = self._record_from(signal, {"CLAUDE_CODE_SESSION_ID": signal["session_id"]},
+                                            "--choice", "3", "--choice", "1")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIsNone(self.f.record(signal))
+        self.assertEqual(state._find_message(signal["id"])["completion"]["answers"], ["one", "three"])
+
+    def test_answer_recorded_by_another_or_unknown_caller_is_still_delivered(self):
+        sid = "native-question-session"
+        callers = {"plain shell": {},
+                   "another session": {"CLAUDE_CODE_SESSION_ID": "some-other-session"},
+                   "another harness": {"CODEX_THREAD_ID": sid},
+                   "ambiguous": {"CLAUDE_CODE_SESSION_ID": sid, "CODEX_THREAD_ID": "other"},
+                   "worker": {"CLAUDE_CODE_SESSION_ID": sid, "AGENT_DISPATCH_CHILD": "1"}}
+        for label, env in callers.items():
+            with self.subTest(label=label):
+                signal, _ = self.f.ask(text=label)
+                code, out, _err = self._record_from(signal, env)
+                self.assertEqual(code, 0)
+                self.assertIn("submitted", out)
+                binding = self.f.record(signal)["receipt"]["answer_binding"]
+                self.assertEqual(state.message_answer_body(binding), "typed here")
+                self.assertEqual(state._find_message(signal["id"])["lifecycle"], "open")
+
+    def test_fleet_and_panel_picks_are_delivered_from_inside_the_asking_session(self):
+        import session_shell
+        identity = {"CLAUDE_CODE_SESSION_ID": "native-question-session"}
+        with mock.patch.dict(os.environ, identity):
+            signal, envelope = self.f.ask(text="picked in Fleet")
+            self.assertEqual(self.f.submit(envelope)["state"], "submitted")
+            self.assertIsNotNone(self.f.record(signal))
+
+            signal, envelope = self.f.ask(text="picked in the panel")
+            board = {"complete": True, "items": [{"id": signal["id"], "owner": {
+                "harness": signal["harness"], "session_id": signal["session_id"]}}]}
+            with mock.patch.object(state, "cached_view", return_value=board), \
+                 mock.patch.object(questions, "load_board", return_value=board):
+                result = session_shell._block_answer(
+                    {"harness": "claude", "sid": signal["session_id"]},
+                    {"question_id": signal["id"], "revision": questions.request_revision(envelope),
+                     "answers": {"message-response": ["from the panel"]}})
+            self.assertEqual((result["ok"], result["state"]), (True, "submitted"))
+            self.assertIsNotNone(self.f.record(signal))
+
     def test_invalid_asks_write_nothing_and_worker_cannot_register(self):
         import session_tidy as tidy
         seat = self.f.seat()

@@ -26,6 +26,8 @@ same selected-request path Fleet uses (``human_wait_state.submit_selected_respon
 S2 releases the route gate, S3 continues the blocked owner with a correction, S1 Codex
 and OpenCode questions use their native reply. A wait without a reply surface (a Claude
 native question, a legacy S4 marker) is reported with its reason and left for that session.
+A registered question answered by the session that asked it (the person answered in that
+conversation) just closes: the answer is not delivered back to that session.
 """
 from __future__ import annotations
 
@@ -63,14 +65,36 @@ def _age(seconds):
     return "%dd %dh" % (seconds // 86400, seconds % 86400 // 3600)
 
 
-def load_board(*, wait=None):
+def _late_board():
+    """The last publication while a live producer's pass runs long, else None.
+
+    Same rule as the panel's route rows (``late_route_view``): up to 600 seconds old, the
+    producer's own idle cut. It only finds a question; an id it lacks may be newer than it,
+    so it never counts as a complete observation."""
+    view = HWS.cached_view(request=False, max_age=600.0)
+    if view is None or not HWS._producer_running():
+        return None
+    return dict(view, complete=False)
+
+
+def load_board(*, wait=None, wanted=None):
     """The shared projection Fleet reads, or None while it is unobserved.
 
     A missing or expired projection asks the existing producer for one pass and
-    waits a bounded moment for its publication; it never computes a second view."""
+    waits a bounded moment for its publication; it never computes a second view.
+    ``wanted`` is the one id being answered: a marked question's (S4) own file says
+    whether it is still open, so a late publication finds it at once. The other
+    sources are read from the fresh projection, so they wait for it."""
     wait = _CACHE_WAIT_SECONDS if wait is None else wait
     deadline = time.monotonic() + max(0.0, wait)
     view = HWS.cached_view(request=True)
+    if view is None and str(wanted or "").startswith("S4:"):
+        # Only a question the late publication lists: one asked after it waits for the next
+        # publication as before, instead of reading as a question that does not exist.
+        late = _late_board()
+        if late is not None and any(isinstance(item, dict) and item.get("id") == wanted
+                                    for item in late.get("items") or ()):
+            view = late
     while view is None and time.monotonic() < deadline:
         time.sleep(0.5)
         view = HWS.cached_view(request=False)
@@ -401,7 +425,7 @@ def build_response(envelope, *, choices=(), text=None, decision=None, answers=No
 
 
 def _answer(args):
-    board = load_board()
+    board = load_board(wanted=args.id)
     if board is None:
         print("questions: unknown · the shared answer-wait observation is not available yet",
               file=sys.stderr)
@@ -460,6 +484,10 @@ def _answer(args):
     action_id = uuid.uuid4().hex
     attachment = getattr(args, "answer_attachment", None)
     options = {"answer_attachment": attachment} if attachment is not None else {}
+    # Only the command line names who records it; the panel calls here without one (a person's pick).
+    recorder = getattr(args, "recorder", None)
+    if recorder is not None:
+        options["recorded_by"] = recorder
     result = HWS.submit_selected_response(ref, response, action_id=action_id, **options)
     result = result if isinstance(result, dict) else {}
     state = result.get("state") or "unknown"
@@ -520,6 +548,15 @@ def _caller():
     if not seat.key:
         raise ValueError("question-seat-unproven")
     return harness, sid, seat
+
+
+def _recorder():
+    """The interactive session running this command, or None when that cannot be told (a plain
+    shell, a worker, an ambiguous caller): its answer is then delivered as any other."""
+    try:
+        return _caller()[:2]
+    except Exception:  # noqa: BLE001 - not knowing who records only keeps the delivery
+        return None
 
 
 def _close(args):
@@ -620,6 +657,7 @@ def main(argv=None):
     if args.command == "ask":
         return _ask(args)
     if args.command == "answer":
+        args.recorder = _recorder()
         return _answer(args)
     if args.command == "close":
         return _close(args)
