@@ -681,12 +681,18 @@ content after newer ones arrive. Nothing is decided on the laptop until the
 control part of the transfer arrived whole (its last member is there and the
 file list hashes to the bundle hash), and the state file is replaced only when
 written whole; an unreadable one is kept beside it. A failed or cut-off copy
-changes nothing that opens. A copy cut off continues next time with only the
-files whose sha256 does not match yet. A version the laptop already holds is
-not sent again: it is checked where it is, files changed there since are
-recorded, never written over, and the alias does not move to it. When the
-laptop cannot say in time whether the version is there, nothing is sent. No
-version folder is removed. The same IDs with other content are kept as a conflict and nothing is
+changes nothing that opens, and a version is published only when the end of
+the transfer arrived too; a copy cut after its last file waits in `incoming/`
+and the next send publishes it without sending a file. A copy cut off earlier
+continues next time with only the files whose sha256 does not match yet. A
+version the laptop already holds is not sent again: it is checked where it is,
+and files changed there since are recorded, never written over. A version
+opens only while every file its list names is on the laptop (changed content
+opens as an edited copy): each send marks every version `openable` or not, and
+`verified` and the alias follow the version just sent when it is whole, else
+the one that opened, else the newest whole one, or nothing. When the laptop
+cannot say in time whether the version is there, nothing is sent. No version
+folder is removed. The same IDs with other content are kept as a conflict and nothing is
 rewritten. A folder of the earlier format (a plain `<dir>/<name>/` with this
 hand-over's mark) still opens until a checked version replaces it, and is then
 kept as a version of its own. `<dir>/cairn` belongs to Cairn and is never

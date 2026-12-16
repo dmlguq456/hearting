@@ -1116,6 +1116,15 @@ CHECK = ('check() { : > "$ctl/l.missing"; : > "$ctl/l.mismatched"; : > "$ctl/l.e
          f'{{ (cd "$1" && {FILES}); (cd "$1" && {ODD}); }} | sed "s|^\\./||" | grep -Fxv -f "$ctl/paths" '
          '''| LC_ALL=C grep -v '[[:cntrl:]]' > "$ctl/l.extra"; '''
          'clean=0; [ "$ok" = "$total" ] && [ "$have" = "$total" ] && [ "$odd" = 0 ] && clean=1; }')
+# `avail <folder> <list> <entry>`: `true` when every file the version's list names
+# is in its folder as a regular file (changed content still opens), `false`
+# otherwise. A folder of the earlier format has no list: its entry page decides.
+AVAIL = (r'''avail() { if [ ! -d "$1" ] || [ -L "$1" ]; then echo false; return; fi; '''
+         r'''if [ -n "$2" ] && [ -f "$2" ]; then '''
+         r'''sed -n 's/^   "path": "\(.*\)",$/\1/p' "$2" | sed 's/\\"/"/g; s/\\\\/\\/g' > "$ctl/av"; '''
+         r'''[ -s "$ctl/av" ] || { echo false; return; }; '''
+         r'''while IFS= read -r p; do if [ ! -f "$1/$p" ] || [ -L "$1/$p" ]; then echo false; return; fi; done < "$ctl/av"; '''
+         r'''echo true; elif [ -f "$1/$3" ]; then echo true; else echo false; fi; }''')
 # Shell that prints each value only the laptop knows, for the state templates.
 FILL = {
     'state': 'printf \'"%s"\' "$st"',
@@ -1177,8 +1186,8 @@ def _choose_script(laptop: dict, bundle: dict, version_id: str, listing: bool) -
 
 
 def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bundle_sha256: str, nonce: str, *,
-                    mode: str, drop: list[str], receiving: str | None, fill: list[str], fill_changed: list[str],
-                    unreadable: bool, place_index: bool) -> str:
+                    mode: str, drop: list[str], receiving: str | None, templates: dict[str, list[str]],
+                    fills: dict[str, str], order: list[str], entry: str, pages: list[str], unreadable: bool) -> str:
     """Receive, check, and publish a version only when every file passes.
 
     Nothing is decided before the control members are all there (`ready`) and
@@ -1186,20 +1195,30 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
     state it had (`receiving` for a new version, unchanged otherwise). `new`
     receives into `incoming/<version>/` and checks each file's sha256, the
     file count and anything extra; only a copy that passes becomes
-    `v/<version>/` (a folder never written again) and the `<name>` alias moves
-    to it in one rename. A version already published (`same`, or found there
-    now) is checked where it is: when it still matches, the alias follows it;
-    when files there were changed or removed, they are recorded and the alias
-    stays. `conflict` changes no file and records the conflict. A state file
-    replaces `delivery.json` only when written whole; an unreadable one is
-    kept beside it. A dropped connection does not stop the state from being
-    written.
+    `v/<version>/` (a folder never written again), and only when the end
+    member came too: a copy cut after its last file is kept in `incoming/`
+    and published by the next attempt without sending anything. A version
+    already published (`same`, or found there now) is checked where it is;
+    files changed or removed there are recorded, never written over.
+    `conflict` changes no file and records the conflict. Then every version
+    is read for whether all its listed files are there (`openable`), and the
+    one to open is picked in `order` (the one sent, the one that opened, the
+    newest): `verified` and the `<name>` alias follow it, or `verified` is
+    null when none is whole. A state file replaces `delivery.json` only when
+    written whole; an unreadable one is kept beside it. A dropped connection
+    does not stop the state from being written.
     """
     q = shlex.quote
 
-    def assemble(prefix: str, keys: list[str]) -> str:
-        parts = [f'cat "$ctl/{prefix}.{i}" && {FILL[key]}' for i, key in enumerate(keys)]
-        return ' && '.join(parts + [f'cat "$ctl/{prefix}.{len(keys)}"'])
+    def assemble(prefix: str) -> str:
+        keys = templates[prefix]
+        parts = [f'cat "$ctl/{prefix}.{i}" && {fills[key]}' for i, key in enumerate(keys)]
+        return '{ ' + ' && '.join(parts + [f'cat "$ctl/{prefix}.{len(keys)}"']) + '; } > "$store/.delivery-$n.tmp" && w=1'
+
+    def where(key: str) -> str:     # a version's folder and list, as `avail` arguments
+        if key == 'legacy':
+            return f'"$name" "" {q(entry)}'
+        return f'"$store/v/{key}" "$store/manifests/{key}.json" {q(entry)}'
 
     list_path = q(posixpath.join(base_dir, 'index.html'))
     lines = [
@@ -1245,7 +1264,8 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         '  else kind=new; fi',
         '  if [ "$kind" = new ]; then',
         '    check "$stage"',
-        f'    if [ "$clean" = 1 ] && printf "%s\\n" {marker} > "$stage/.hearting-show" && mv "$stage" "$store/v/$ver"; then',
+        # published only with the end member too; otherwise the checked files wait in incoming/ for the next attempt
+        f'    if [ "$clean" = 1 ] && [ "$torn" = 0 ] && printf "%s\\n" {marker} > "$stage/.hearting-show" && mv "$stage" "$store/v/$ver"; then',
         # another hand-over published it first and ours moved inside it: take ours back out, check theirs
         '      if [ -f "$store/v/$ver/$ver/.hearting-show" ]; then mv "$store/v/$ver/$ver" "$store/.raced-$n"; kind=same',
         '      else publish=1; fi',
@@ -1262,26 +1282,42 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         '  [ "$torn" = 0 ] || add interrupted; [ -s "$ctl/l.missing" ] || [ "$kind" = gone ] && add missing-files',
         '  [ -s "$ctl/l.mismatched" ] && add hash-mismatch; [ "$extra" = 0 ] || add extra-files',
         'fi',
-        'want="$store/v/$ver"',
-        'if [ "$mode" = conflict ]; then',
-        '  cat "$ctl/conflict.json" > "$store/.delivery-$n.tmp" && w=1; echo @@conflict; i="$ctl/index-bad.html"',
-        'elif [ "$publish" = 1 ]; then',
+        # what opens now: every version whose listed files are all there; the one just checked as checked
+        AVAIL,
+    ] + [
+        (f'if [ "$kind" = new ]; then op{i}=false; [ "$publish" = 1 ] && op{i}=true; '
+         f'elif [ "$kind" = same ]; then op{i}=true; [ -s "$ctl/l.missing" ] && op{i}=false; '
+         f'else op{i}=$(avail {where(key)}); fi') if key == version_id and mode != 'conflict'
+        else f'op{i}=$(avail {where(key)})'
+        for i, key in enumerate(order)
+    ] + [
+        'pick=none; pk=',
+    ] + [f'[ "$pick" = none ] && [ "$op{i}" = true ] && {{ pick={i}; pk={q(key)}; }}' for i, key in enumerate(order)] + [
+        'printf "@@pick\\t%s\\n" "$pk"',
+        'if [ -n "$pk" ] && [ "$pk" != legacy ]; then want="$store/v/$pk"',
         '  if [ -L "$name" ]; then',
         '    if [ "$(readlink "$name")" != "$want" ]; then ln -s "$want" ".hearting-link-$n" && '
         '{ mv -Tf ".hearting-link-$n" "$name" 2>/dev/null || mv -hf ".hearting-link-$n" "$name"; }; fi',
+        # an earlier-format folder gives way only to the version published now
         '  elif [ -d "$name" ]; then',
-        '    mv "$name" "$store/v/legacy-$n" && { ln -s "$want" "$name" || mv "$store/v/legacy-$n" "$name"; }',
+        '    if [ "$publish" = 1 ] && [ "$pk" = "$ver" ]; then mv "$name" "$store/v/legacy-$n" && '
+        '{ ln -s "$want" "$name" || mv "$store/v/legacy-$n" "$name"; }; fi',
         '  else ln -s "$want" "$name"; fi',
-        '  cat "$ctl/ok.json" > "$store/.delivery-$n.tmp" && w=1; echo @@placed; i="$ctl/index-ok.html"',
+        'fi',
+        'if [ "$mode" = conflict ]; then',
+        f'  {assemble("cfl")}; echo @@conflict',
+        'elif [ "$publish" = 1 ]; then',
+        f'  {assemble("ok")}; echo @@placed',
         'elif [ "$changed" = 1 ]; then',
-        f'  {{ {assemble("chg", fill_changed)}; }} > "$store/.delivery-$n.tmp" && w=1; echo @@changed; i="$ctl/index-bad.html"',
+        f'  {assemble("chg")}; echo @@changed',
         'else',
-        f'  {{ {assemble("bad", fill)}; }} > "$store/.delivery-$n.tmp" && w=1; echo @@failed; i="$ctl/index-bad.html"',
+        f'  {assemble("bad")}; echo @@failed',
         'fi',
         '[ "$w" = 1 ] && mv -f "$store/.delivery-$n.tmp" "$store/delivery.json"',
         'rmdir "$stage" "$store/incoming" 2>/dev/null',
     ]
-    if place_index:     # the list follows the outcome: it never links a copy that did not pass
+    if pages:     # the list follows the outcome: it never links a copy that is not whole
+        lines.append('i="$ctl/index-$pick.html"; [ -f "$i" ] || i="$ctl/index-none.html"')
         lines.append(f'if [ -f "$i" ]; then '
                      f'if [ -L {list_path} ] || {{ [ -e {list_path} ] && ! head -c 4096 {list_path} 2>/dev/null '
                      f'| grep -q {index_page.MARK}; }}; then echo @@index-taken; '
@@ -1290,9 +1326,9 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
     return '\n'.join(lines)
 
 
-def _template(text: str, nonce: str) -> tuple[list[str], list[str]]:
+def _template(text: str, nonce: str, fills: dict[str, str] = FILL) -> tuple[list[str], list[str]]:
     """Split a state at the placeholders only the laptop can fill: (parts, keys in order)."""
-    found = sorted((text.find(json.dumps(f'\0{key}-{nonce}')), key) for key in FILL
+    found = sorted((text.find(json.dumps(f'\0{key}-{nonce}')), key) for key in fills
                    if json.dumps(f'\0{key}-{nonce}') in text)
     parts, keys, pos = [], [], 0
     for at, key in found:
@@ -1479,28 +1515,63 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         published[f'legacy-{nonce}'] = {'state': 'verified', 'path': f'v/legacy-{nonce}',
                                         'open': fixed(f'legacy-{nonce}'), 'legacy': True}
         published.pop('legacy', None)
+    # Which version opens: the one sent (when it is there whole), the one that opened, then the newest.
+    order = [] if mode == 'conflict' else [version_id]
+    if verified and verified['version_id'] not in order:
+        order.append(verified['version_id'])
+    order += sorted((k for k in versions if k not in order),
+                    key=lambda k: _obj(versions[k]).get('verified_at') or _obj(versions[k]).get('created_at') or '',
+                    reverse=True)
+    known_all = {**versions, **published}
+
+    def open_of(key: str) -> str:
+        return f'{name}/{entry}' if key == 'legacy' else _obj(known_all.get(key)).get('open') or fixed(key)
+
+    def block(key: str) -> dict:
+        found = _obj(known_all.get(key))
+        return {'artifact_id': found.get('artifact_id'), 'version_id': key, 'verified_at': found.get('verified_at'),
+                'open': open_of(key)}
+
+    def tok(key: str) -> str:
+        return f'\0{key}-{nonce}'
+
+    op_of = {key: f'op{i}' for i, key in enumerate(order)}
+    fills = {**FILL, 'verified': 'cat "$ctl/vb.$pick"', **{f'op{i}': f'printf %s "$op{i}"' for i in range(len(order))}}
+
+    def opened(vmap: dict) -> dict:
+        """Each version with `openable` as the laptop finds it now (legacy-<n> is the earlier-format folder moved)."""
+        out = {}
+        for key, entry_ in vmap.items():
+            which = op_of.get('legacy' if key == f'legacy-{nonce}' else key)
+            out[key] = {**entry_, 'openable': tok(which)} if which else entry_
+        return out
+
+    def split(value: dict) -> tuple[list[str], list[str]]:
+        return _template(_dump(value), nonce, fills)
+
     arrived = state({**target, 'state': 'verified', 'received': len(expected), 'missing': [],
-                     'checked_at': _utc(now)},
-                    {'artifact_id': artifact['artifact_id'], 'version_id': version_id,
-                     'verified_at': record['verified_at'], 'open': fixed(version_id)}, published, _utc(now))
-    tokens = {key: f'\0{key}-{nonce}' for key in FILL}
-    failed = state({**target, **{k: tokens[k] for k in ('state', 'received', 'missing', 'mismatched', 'extra',
-                                                       'extra_count', 'reasons')}, 'checked_at': _utc(now)},
-                   verified, versions, succeeded)
-    failed_parts, fill = _template(_dump(failed), nonce)
-    # The version is there but files in it were changed or removed: recorded, and the alias stays.
-    changed = state({**target, 'state': 'verified', 'received': tokens['received'], 'missing': [],
-                     'checked_at': _utc(now)}, verified,
-                    {**versions, version_id: {**record, 'device_changes': {
-                        'changed': tokens['dc_changed'], 'missing': tokens['dc_missing'], 'extra': tokens['dc_extra']}}},
+                     'checked_at': _utc(now)}, tok('verified'), opened(published), _utc(now))
+    failed = state({**target, **{k: tok(k) for k in ('state', 'received', 'missing', 'mismatched', 'extra',
+                                                     'extra_count', 'reasons')}, 'checked_at': _utc(now)},
+                   tok('verified'), opened(versions), succeeded)
+    # The version is there but files in it were changed or removed there: recorded, never written over.
+    changed = state({**target, 'state': 'verified', 'received': tok('received'), 'missing': [],
+                     'checked_at': _utc(now)}, tok('verified'),
+                    opened({**versions, version_id: {**record, 'device_changes': {
+                        'changed': tok('dc_changed'), 'missing': tok('dc_missing'), 'extra': tok('dc_extra')}}}),
                     succeeded)
-    changed_parts, fill_changed = _template(_dump(changed), nonce)
     conflicted = state({**target, 'state': 'conflict', 'missing': [], 'reasons': ['conflict'], 'checked_at': _utc(now)},
-                       verified, versions, succeeded)
+                       tok('verified'), opened(versions), succeeded)
     conflicted['conflicts'] = (conflicted['conflicts'] + [{
         'artifact_id': artifact['artifact_id'], 'version_id': version_id, 'attempt_id': attempt_id, 'at': _utc(now),
         'recorded_bundle_sha256': recorded[0] if recorded else None,
         'sent_bundle_sha256': content['bundle_sha256']}])[-LIST_CAP:]
+    templates, parts = {}, {}
+    for prefix, value in (('ok', arrived), ('bad', failed), ('chg', changed), ('cfl', conflicted)):
+        pieces, templates[prefix] = split(value)
+        parts.update({f'{prefix}.{i}': piece for i, piece in enumerate(pieces)})
+    blocks = {f'vb.{i}': json.dumps(block(key), ensure_ascii=False) for i, key in enumerate(order)}
+    blocks['vb.none'] = 'null'
     receiving = None if mode != 'new' else _dump(state(target, verified, versions, succeeded)).rstrip('\n')
     manifest = {'schema': MANIFEST_SCHEMA, 'artifact_id': artifact['artifact_id'], 'version_id': version_id,
                 'bundle_sha256': content['bundle_sha256'], 'bundle_rule': BUNDLE_RULE, 'entry': entry,
@@ -1515,22 +1586,21 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
             others = [f for f in folders if f['dir'] != name]
             mine = {'dir': name, 'mtime': int(now), 'marker': marker, 'marked': True, 'files': None, 'bytes': None}
             try:
-                pages['index-ok.html'] = index(others + [mine], base_dir, {
-                    'laptop': {'state': 'arrived', 't': now},
-                    'laptop_current': {'version_id': version_id, 'open': fixed(version_id)}})
-                pages['index-bad.html'] = index(folders if verified else others, base_dir, {
-                    'laptop': {'state': 'mismatch', 't': now},
-                    'laptop_current': {'version_id': verified['version_id'], 'open': verified['open']} if verified else None})
+                # One list per version the laptop may pick (the first few), and one for none whole.
+                for i, key in enumerate(order[:3]):
+                    pages[f'index-{i}.html'] = index(others + [mine], base_dir, {
+                        'laptop': {'state': 'arrived' if key == version_id and mode != 'conflict' else 'mismatch', 't': now},
+                        'laptop_current': {'version_id': key, 'open': open_of(key)}})
+                pages['index-none.html'] = index(others, base_dir, {
+                    'laptop': {'state': 'mismatch', 't': now}, 'laptop_current': None})
             except Exception:       # a list that cannot be made never stops the copy
                 pages, index_state = {}, {'state': 'unwritten', 'reason': 'error'}
     control = {'manifest.tsv': ''.join(f"{row['sha256']}\t{row['bytes']}\t{row['path']}\n" for row in content['files']),
-               'manifest.json': _dump(manifest), 'ok.json': _dump(arrived), 'conflict.json': _dump(conflicted),
-               **{f'bad.{i}': part for i, part in enumerate(failed_parts)},
-               **{f'chg.{i}': part for i, part in enumerate(changed_parts)}, **pages,
+               'manifest.json': _dump(manifest), **parts, **blocks, **pages,
                'ready': ''}         # last control member: everything before it arrived whole
     receive = _receive_script(base_dir, name, marker, version_id, content['bundle_sha256'], nonce, mode=mode,
-                              drop=drop if mode == 'new' else [], receiving=receiving, fill=fill,
-                              fill_changed=fill_changed, unreadable=unreadable, place_index=bool(pages))
+                              drop=drop if mode == 'new' else [], receiving=receiving, templates=templates,
+                              fills=fills, order=order, entry=entry, pages=list(pages), unreadable=unreadable)
     process = subprocess.Popen(_ssh(laptop) + ['/bin/sh -c ' + shlex.quote(receive)],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     output: dict[str, bytes] = {}
@@ -1581,9 +1651,11 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         return _with_index({'state': 'missing', 'reason': 'unsafe', **facts, **kept}, index_state)
     if process.returncode != 0:
         return _with_index({'state': 'missing', 'reason': 'copy-failed', **facts, **kept}, index_state)
-    checked, found, outcome = None, {'missing': [], 'mismatched': [], 'extra': []}, None
+    checked, found, outcome, pick = None, {'missing': [], 'mismatched': [], 'extra': []}, None, None
     for line in output.get('out', b'').decode('utf-8', 'replace').splitlines():
-        if pages and line.startswith('@@index-'):
+        if line.startswith('@@pick\t'):
+            pick = line[len('@@pick\t'):] or ''
+        elif pages and line.startswith('@@index-'):
             placed = line[len('@@index-'):]
             index_state = ({'state': 'written', 'url': url('index.html')} if placed == 'ok'
                            else {'state': 'unwritten', 'reason': 'taken' if placed == 'taken' else 'failed'})
@@ -1593,6 +1665,8 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
             found[line.split('\t', 1)[0][2:]].append(line.split('\t', 1)[1])
         elif line in ('@@placed', '@@failed', '@@conflict', '@@changed'):
             outcome = line
+    if pick is not None:        # what the laptop found whole and opens now (none: nothing whole)
+        kept = {'current': {'version_id': pick, 'url': url(open_of(pick)), 'open': open_of(pick)} if pick else None}
     if outcome == '@@conflict':
         return _with_index({'state': 'missing', 'reason': 'conflict', **facts, **kept}, index_state)
     if outcome is None:
@@ -1601,8 +1675,7 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     result = {'dir': remote_dir, 'matched': matched, 'expected': len(expected), 'bytes': total, 'extra': extra,
               't': time.time(), **facts}
     if outcome == '@@placed':
-        result.update(state='arrived', url=url(fixed(version_id)),
-                      current={'version_id': version_id, 'url': url(fixed(version_id)), 'open': fixed(version_id)})
+        result.update(state='arrived', url=url(fixed(version_id)), **kept)
     elif outcome == '@@changed':
         result.update(state='mismatch', device_changes={
             'changed': found['mismatched'][:10], 'missing': found['missing'][:10], 'extra': found['extra'][:10]}, **kept)
