@@ -1633,8 +1633,10 @@ A copy from before the digest is read as an older delivery only in the section t
 work request the copy carries, whose end the route's own request text proves, and before the first assignment
 heading. Otherwise it stays unknown.
 `workflow-supervisor.py status --memory` and the resume assembly judge a kept input the same way
-(`worker_bootstrap.kept_input_evidence`). A copy the panel leaves unknown is unknown there too, and it never
-becomes the baseline of a correction notice.
+(`worker_bootstrap.kept_input_evidence`). A copy that judgement leaves unknown is unknown in all three, and it
+never becomes the baseline of a correction notice. The panel alone also shows as unknown a copy without the
+digest whose closed block holds no record the reader may see, so a hidden block looks like none; the status
+and the resume assembly still read that block.
 The evidence is read from one committed state of the store. When a checkpoint or WAL restart moves the files
 during the read, it reads again. A store that never settles is reported as unreadable rather than as two states
 mixed. The store is checked even when no record is named, so a hidden notice and an empty input look the same.

@@ -447,9 +447,102 @@ class SourceHistoryTest(unittest.TestCase):
                 path.write_bytes(line + b"\n")
                 self.assertEqual(self.listed(rid), expected)
 
+    def test_a_whole_entry_followed_by_damage_on_its_line_is_listed(self):
+        rid = self.written_id(self.add("body number 0 " + "x" * 20, "test:tail"))
+        path = self.store / HISTORY_NAME
+        entry = json.dumps({"v": 1, "id": rid, "scope": "project", "cwd_origin": self.project_key(),
+                            "prev_body": "body number 1 x{", "replaced_at": "2026-12-15T01:00:00",
+                            "source": "test:tail"}, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        for name, line in {"garbage": entry + b"garbage", "NULs": entry + b"\x00" * 40}.items():
+            with self.subTest(name):
+                path.write_bytes(line + b"\n")
+                self.assertEqual(self.listed(rid), ["1"])
+
     def project_key(self):
         done = self.driver(f"from pathlib import Path\nprint(mem.project_key(Path({str(self.project)!r})))")
         return done.stdout.strip()
+
+    # -- generations and the write order ------------------------------------
+
+    def test_a_rotation_numbers_its_generation_after_older_clock_names_and_takes_no_used_name(self):
+        """A generation is named by the next rotation number, never by the clock, and is read after every
+        generation an older release named by its local time. A writer without the lock whose number another
+        writer took at the same moment moves to the next one instead of replacing that generation."""
+        rid = self.written_id(self.add("body number 0 " + "x" * 20, "test:gen"))
+        self.add("body number 1 " + "x" * 20, "test:gen")          # body 0 is kept in the active file
+
+        def legacy(n):
+            return json.dumps({"v": 1, "id": rid, "scope": "project", "cwd_origin": self.project_key(),
+                               "prev_body": f"body number {n} x", "replaced_at": "2026-12-01T00:00:00",
+                               "source": "test:gen"}, sort_keys=True, ensure_ascii=False)
+        # an older release rotated when the clock read far later than now
+        older = self.store / "source-history.20991231T235959000000.jsonl"
+        older.write_text(legacy(9) + "\n")
+        racer = legacy(8)
+        code = ("import contextlib, os\n"
+                "@contextlib.contextmanager\n"
+                "def busy(wait=0):\n"
+                "    yield False\n"
+                "mem._source_history_lock = busy\n"
+                "real_open = os.open\n"
+                "def racing(path, flags, *args, **kwargs):\n"
+                "    if str(path).endswith('.g000001.jsonl') and flags & os.O_EXCL and not racing.done:\n"
+                "        racing.done = True\n"
+                f"        open(path, 'w').write({racer!r} + '\\n')    # another writer took this number\n"
+                "    return real_open(path, flags, *args, **kwargs)\n"
+                "racing.done = False\n"
+                "os.open = racing\n"
+                "os.environ['MEM_SOURCE_HISTORY_MAX_BYTES'] = '1'\n"
+                f"print(mem._source_history_append({json.loads(legacy(7))!r}))\n"
+                "print(json.dumps([path.name for path in mem._source_history_files()]))\n")
+        done = self.driver("import json\n" + code)
+        self.assertEqual(done.stdout.splitlines()[0], "True", done.stderr)
+        self.assertEqual(json.loads(done.stdout.splitlines()[1]),
+                         [older.name, "source-history.g000001.jsonl", "source-history.g000002.jsonl", HISTORY_NAME])
+        self.assertEqual(json.loads((self.store / "source-history.g000001.jsonl").read_text())["prev_body"],
+                         "body number 8 x")                            # the other writer's generation is whole
+        self.assertEqual(json.loads((self.store / "source-history.g000002.jsonl").read_text())["prev_body"]
+                         .split()[2], "0")
+        self.assertEqual(self.listed(rid), ["7", "0", "8", "9"])
+        # numbers order the generations, not their names' letters
+        elsewhere = self.root / "generations"
+        elsewhere.mkdir()
+        for middle in ("g000010.", "g000002.", "g1000000.", "20261216T030000000000.", "20261216T120000000000.", ""):
+            (elsewhere / f"source-history.{middle}jsonl").write_text("")
+        order = self.driver("import json, pathlib\n"
+                            f"mem.SOURCE_HISTORY = pathlib.Path({str(elsewhere)!r}) / {HISTORY_NAME!r}\n"
+                            "print(json.dumps([path.name[15:-6] for path in mem._source_history_files()]))\n")
+        self.assertEqual(json.loads(order.stdout), ["20261216T030000000000", "20261216T120000000000", "g000002",
+                                                    "g000010", "g1000000", ""], order.stderr)
+
+    @staticmethod
+    def copy_db(source, target):
+        src, dst = sqlite3.connect(source), sqlite3.connect(target)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+
+    def test_counters_used_again_after_the_database_went_back_keep_the_append_order(self):
+        """Putting ``memory.db`` back to an older copy hands its counters out again, so they prove no order:
+        that replica's entries are listed in the order they were appended and ``--restore 1`` brings back
+        the body replaced last."""
+        rid = self.written_id(self.add("body number 0 " + "x" * 20, "test:back"))
+        for n in (1, 2, 3):
+            self.add(f"body number {n} " + "x" * 20, "test:back")
+        backup = self.root / "backup.db"
+        self.copy_db(self.store / "memory.db", backup)
+        for n in (4, 5, 6):
+            self.add(f"body number {n} " + "x" * 20, "test:back")
+        self.copy_db(backup, self.store / "memory.db")
+        for n in (7, 8):
+            self.add(f"body number {n} " + "x" * 20, "test:back")
+        counters = [json.loads(line)["write_counter"] for line in self.history_lines()]
+        self.assertLess(len(set(counters)), len(counters))            # the counters were used again
+        self.assertEqual(self.listed(rid), ["7", "3", "5", "4", "3", "2", "1", "0"])
+        self.mem("history", rid, "--restore", "1")
+        self.assertEqual(self.row(rid)[0].split()[2], "7")
 
     def test_history_stays_out_of_the_dump(self):
         rid = self.written_id(self.add(FIRST, "test:dump"))

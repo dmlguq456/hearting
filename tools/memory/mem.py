@@ -1259,12 +1259,54 @@ def find_dup(tier, scope, body, cwd_origin, con=None):
 
 
 SOURCE_HISTORY = STORE / "source-history.jsonl"
+_HISTORY_GENERATION = re.compile(r"source-history\.g(\d+)\.jsonl")
+
+
+def _source_history_generation(path):
+    """The rotation number a generation's name carries, or None (a name from before the numbering)."""
+    match = _HISTORY_GENERATION.fullmatch(path.name)
+    return int(match.group(1)) if match else None
 
 
 def _source_history_files():
-    """Rotated generations oldest first, then the active file."""
-    rotated = sorted(SOURCE_HISTORY.parent.glob("source-history.*.jsonl"))
+    """Rotated generations oldest first, then the active file.
+
+    A rotation names its generation by number (``source-history.g000001.jsonl``), one past the highest
+    already there, so the numbers follow the rotations whatever the clock said. A generation from before
+    the numbering is named by its rotation's local time, which proves no order against another clock name;
+    those come first, in name order as before."""
+    def place(path):
+        number = _source_history_generation(path)
+        return (0, 0, path.name) if number is None else (1, number, path.name)
+    rotated = sorted(SOURCE_HISTORY.parent.glob("source-history.*.jsonl"), key=place)
     return rotated + ([SOURCE_HISTORY] if SOURCE_HISTORY.is_file() else [])
+
+
+def _rotate_source_history():
+    """Move the active history file to the next numbered generation, never over an existing name.
+
+    The number is one past the highest generation there. The name is taken with ``O_EXCL`` first, so a
+    writer that rotates without the lock at the same moment gets the next number instead of replacing a
+    generation; the rename then lands on that empty placeholder. If another writer already moved the
+    active file, there is nothing left to rotate."""
+    number = max((n for n in map(_source_history_generation,
+                                 SOURCE_HISTORY.parent.glob("source-history.g*.jsonl")) if n is not None),
+                 default=0)
+    while True:
+        number += 1
+        target = SOURCE_HISTORY.with_name(f"source-history.g{number:06d}.jsonl")
+        try:
+            os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600))
+        except FileExistsError:
+            continue
+        break
+    try:
+        SOURCE_HISTORY.rename(target)
+    except FileNotFoundError:
+        target.unlink(missing_ok=True)
+    except OSError:
+        target.unlink(missing_ok=True)
+        raise
 
 
 @contextlib.contextmanager
@@ -1304,11 +1346,12 @@ def _source_history_append(entry):
     """Keep a replaced body after its overwrite committed; never fail the write.
 
     The local, append-only file is a recovery aid: it is not part of the dump
-    or of the v2 exchange.  When it grows past the size cap it is renamed to a
-    timestamped generation, so no body is ever dropped.  The size check, the
-    rotation and the append happen under one short file lock so two writers
-    cannot rotate over each other; if the lock cannot be taken the body is still
-    appended without it.  Returns True when the entry is on disk.
+    or of the v2 exchange.  When it grows past the size cap it is renamed to the
+    next numbered generation (``_rotate_source_history``), so no body is ever
+    dropped.  The size check, the rotation and the append happen under one short
+    file lock so two writers cannot rotate over each other; if the lock cannot be
+    taken the body is still appended without it, and the rotation still takes a
+    name no one has.  Returns True when the entry is on disk.
     """
     line = (json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     try:
@@ -1319,9 +1362,7 @@ def _source_history_append(entry):
             except OSError:
                 size = 0
             if size and size + len(line) > _source_history_max_bytes():
-                stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S%f")
-                SOURCE_HISTORY.rename(
-                    SOURCE_HISTORY.with_name(f"source-history.{stamp}.jsonl"))
+                _rotate_source_history()
             # Read-write so the last byte can be checked: a line an interrupted writer left
             # without its newline is closed first, so this entry never joins that line.
             fd = os.open(SOURCE_HISTORY,
@@ -1346,25 +1387,28 @@ def _history_entry(raw):
     """One kept entry from strict UTF-8 JSON bytes, or None."""
     try:
         entry = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     return entry if isinstance(entry, dict) and isinstance(entry.get("id"), str) else None
 
 
 _UNDECODABLE = re.compile("[\udc80-\udcff]")
+_HISTORY_DECODER = json.JSONDecoder()
 
 
 def _history_line_entries(raw):
     """Every whole entry one physical history line holds; a damaged part costs only itself.
 
     A line is normally one entry. A writer interrupted mid-line (a torn multibyte tail) and an older
-    writer that appended without closing that line leave pieces and whole entries joined on one line.
-    Each entry is ``json.dumps(sort_keys=True)`` on one line, so a quote inside a string is escaped and
-    ``{"`` starts an entry, or ends a string value with ``{`` (then the piece cut there is an open
-    string, and reading fails at the next key). From each such start, the shortest piece up to a later
-    start or the line end that reads as an entry holding only strict UTF-8 is kept; a longer piece is
-    tried only while the shorter one ended inside a string, so a long damaged line costs about its own
-    length. The line is decoded once, bytes that are not UTF-8 kept apart as lone surrogates."""
+    writer that appended without closing that line leave pieces and whole entries joined on one line,
+    and damage can follow a whole entry (stray bytes, NULs). Each entry is ``json.dumps(sort_keys=True)``
+    on one line, so a quote inside a string is escaped and ``{"`` starts an entry, or ends a string value
+    with ``{`` (then the piece cut there is an open string, and reading fails at the next key). From each
+    such start, one whole JSON object is read from the piece up to a later start or the line end, whatever
+    follows it in that piece; a longer piece is tried only while the shorter one ended inside a string, so
+    a long damaged line costs about its own length. An object that is a ``dict`` with a string ``id`` and
+    holds only strict UTF-8 is kept, and the next start tried is the first one after it. The line is
+    decoded once, bytes that are not UTF-8 kept apart as lone surrogates."""
     whole = _history_entry(raw)
     if whole is not None:
         return [whole]
@@ -1380,14 +1424,17 @@ def _history_line_entries(raw):
         for k in range(n + 1, len(marks) + 1):
             piece = text[marks[n]:marks[k] if k < len(marks) else len(text)]
             try:
-                entry = json.loads(piece)
+                entry, end = _HISTORY_DECODER.raw_decode(piece)
             except ValueError as exc:
                 if str(getattr(exc, "msg", "")).startswith("Unterminated string"):
                     continue    # cut inside a string: the entry may go on past this start
                 break
-            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and not _UNDECODABLE.search(piece):
+            except RecursionError:
+                break
+            if (isinstance(entry, dict) and isinstance(entry.get("id"), str)
+                    and not _UNDECODABLE.search(piece, 0, end)):
                 found.append(entry)
-                taken = k
+                taken = k       # the object ended past every start before this piece's end
             break
         n = taken if taken is not None else n + 1
     return found
@@ -1401,7 +1448,10 @@ def _in_write_order(entries):
     ``BEGIN IMMEDIATE`` transaction, so one replica's counters follow its commits; memory-system PRD
     D-62). Within the places one replica's entries hold in file order, they are put in counter order.
     An entry without a dot (kept before it existed) keeps its file place: an append can land late, and
-    ``replaced_at`` is the writer's local time, which a time zone or clock change can move backwards."""
+    ``replaced_at`` is the writer's local time, which a time zone or clock change can move backwards.
+    A counter one replica's entries hold twice means its dots were used again (the database went back to
+    an older copy and kept writing), so its counters prove no order: that replica's entries keep their
+    file places, which are the order of the appends."""
     entries = list(entries)
     places = {}
     for at, entry in enumerate(entries):
@@ -1409,6 +1459,8 @@ def _in_write_order(entries):
         if isinstance(replica, str) and replica and type(counter) is int and counter > 0:
             places.setdefault(replica, []).append(at)
     for slots in places.values():
+        if len({entries[at]["write_counter"] for at in slots}) < len(slots):
+            continue
         ordered = sorted((entries[at] for at in slots), key=lambda entry: entry["write_counter"])
         for at, entry in zip(slots, ordered):
             entries[at] = entry
@@ -9098,8 +9150,9 @@ def _store_files_state(value=None):
 
     ``db`` is the database file's ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` (None when
     absent); ``wal`` its WAL's ``(st_ino, st_size)`` and ``header`` the WAL's first 32 bytes (checkpoint
-    sequence and salts, new at every WAL restart, TRUNCATE or re-creation). An absent and an empty WAL
-    are the same state (None, b""): neither holds a commit the database file lacks."""
+    sequence and salts, new at every WAL restart, TRUNCATE or re-creation). An absent WAL, an empty one
+    and one shorter than its 32-byte header (a header write cut short) are the same state (None, b""):
+    none holds a commit the database file lacks, since every commit frame follows a whole header."""
     path = _migration_store_db(value)
     try:
         st = os.stat(path)
@@ -9112,7 +9165,7 @@ def _store_files_state(value=None):
             header = handle.read(_WAL_HEADER_BYTES)
     except FileNotFoundError:
         return db, None, b""
-    if not st.st_size:
+    if st.st_size < _WAL_HEADER_BYTES:
         return db, None, b""
     return db, (st.st_ino, st.st_size), header
 
@@ -9131,9 +9184,9 @@ def _same_committed_files(before, after):
 def _migration_read_connection(value=None):
     """Open an existing migration store with a zero-write SQLite URI.
 
-    Without a WAL (or with an empty one) the database file itself is opened ``immutable``. With a WAL,
-    opening the live store read-only may create or rewrite ``-shm``, so a private DB+WAL clone is read
-    instead and the serving store stays byte-for-byte untouched. The clone is kept only when the files
+    Without a WAL (or with one shorter than its header) the database file itself is opened ``immutable``.
+    With a WAL, opening the live store read-only may create or rewrite ``-shm``, so a private DB+WAL clone
+    is read instead and the serving store stays byte-for-byte untouched. The clone is kept only when the files
     did not move while they were copied (``_store_files_state`` before and after, and the copied WAL's
     header equal to the one seen first): then the copied WAL holds every frame committed after the
     copied database, and SQLite's recovery on the clone stops at its last whole commit, one committed

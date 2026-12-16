@@ -72,7 +72,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `show <id> [--all] [--include-superseded]` | Show one visible record with capsule, temporal metadata, and full body. An ID a merge took out of the table prints where it went and the command for its earlier body; `--include-superseded` prints that body as merged, with `merged_into` (and `current_id` after a later merge). |
 | `consume <id>` | Move a pending handoff/thread to consumed. Retrieval and injection never consume records implicitly. |
 | `restore <id>` | Restore one deleted record. A v2 merge stays in effect. Use `show <id> --include-superseded` to read the retired source. |
-| `history <id> [--show N \| --restore N]` | A `--source` write with a different body replaces the record's body in place (same ID); the replaced body, headline, tags and metadata are kept in the local, append-only `<STORE>/source-history.jsonl` (mode 0600, not part of the dump or the exchange; rotated to `source-history.<timestamp>.jsonl` past 1 MiB, never trimmed). `history <id>` lists them newest first in the store's write order (the write's replica counter; entries kept before that order existed keep their file order; a damaged line costs only that line), `--show N` prints one, `--restore N` writes it back — that write keeps the body it displaces, so the change can be undone the same way. A repeated identical body keeps nothing. Only global records and the current project's own are visible. |
+| `history <id> [--show N \| --restore N]` | A `--source` write with a different body replaces the record's body in place (same ID); the replaced body, headline, tags and metadata are kept in the local, append-only `<STORE>/source-history.jsonl` (mode 0600, not part of the dump or the exchange; rotated past 1 MiB to the next numbered generation `source-history.g000001.jsonl`, `…g000002…`, never trimmed; generations an older release named by the local time of the rotation are read first, in name order). `history <id>` lists them newest first in the store's write order (the write's replica counter; entries kept before that order existed keep their file order, and so do a replica's entries once one of its counters appears twice, as after the database was put back to an older copy; a damaged line costs only that line), `--show N` prints one, `--restore N` writes it back — that write keeps the body it displaces, so the change can be undone the same way. A repeated identical body keeps nothing. Only global records and the current project's own are visible. |
 | `profile` / `profile-append` | Retired: user profiles moved to durable preferences. Both print one guidance line and exit 2; find preferences with `recall` or receive them through `bootstrap-context`. |
 | `index [--rebuild]` | Rebuild the FTS5 tables embedded in `memory.db`. |
 | `export [--target dump]` | Export `dump.jsonl`. (`--target profile` is retired and prints guidance, exit 2.) |
@@ -344,9 +344,12 @@ record's date. `<recipient>` says whether the record's conditions still hold for
 attempt's labels and worktree project (`still` / `no longer qualifies for this
 recipient`, or `unknown` once the worktree is gone). The kept prompt is read and judged
 the way the routes popup's work basis and the resume assembly do
-(`worker_bootstrap.read_kept_input` and `kept_input_evidence`), so the three never
-disagree. Evidence levels: `current` is the block the assembly closed with that
-attempt's id, which no task text can carry, so a quoted copy is never read as delivered;
+(`worker_bootstrap.read_kept_input` and `kept_input_evidence`), so the three agree on
+every copy but one: the popup alone also shows as unknown a copy without the launcher's
+digest whose closed block holds no record its reader may see (a hidden block looks like
+none there), while `status --memory` and the resume read that block. Evidence levels:
+`current` is the block the assembly closed with that attempt's id, which no task text
+can carry, so a quoted copy is never read as delivered;
 `none` appears only when the launcher's digest (`input_sha256`) proves the whole copy held
 no block, or for an attempt that never started; `older-format` is a prompt from before
 that closing line whose launcher section (after the work request the prompt carries,

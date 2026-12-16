@@ -1,6 +1,8 @@
 """The work basis reads the same way everywhere: one committed store state, one kept-input judgement for the
 panel, ``status --memory`` and the resume assembly, earlier bodies in write order, a damaged history line
-costing only itself. Each class names the review finding it fixes (R1-R6 of the panel's second review).
+costing only itself. Each test names the review finding it fixes: R1-R6 of the panel's second review, and the
+implementation reviews of that fix (history generations, a WAL shorter than its header, damage after a whole
+entry).
 
 Synthetic store, registry and prompts only. Only behaviour the reviewed head already had is used, so this
 module run against that head fails on each finding."""
@@ -17,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -587,6 +590,40 @@ class StoreUntouchedTest(Base):
                 self.assertIn(rid, block)
                 writer.close()
 
+    def test_a_wal_shorter_than_its_header_reads_as_no_wal(self):
+        """Impl review 🟡1: a WAL cut inside its 32-byte header holds no commit, yet the store read as one that
+        kept changing (unreadable) until the next write."""
+        rid = self.prefer(FIRST)
+        self.attempt("att-first", self.prompt_text("att-first"), session="fresh")
+        writer = Writer(self.store / "memory.db")
+        writer.sql("UPDATE records SET expires='2999-12-31' WHERE id=?", rid)
+        header = (self.store / "memory.db-wal").read_bytes()[:32]
+        self.assertEqual(len(header), 32)
+        writer.checkpoint()
+        writer.close()
+        wal = self.store / "memory.db-wal"
+
+        def files():
+            return {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in self.store.iterdir() if path.is_file()}
+
+        for size in (1, 10, 31):
+            with self.subTest(size=size):
+                wal.write_bytes(header[:size])
+                before = files()
+                try:
+                    evidence = mem.record_evidence([rid], project=mem.project_key(self.work))
+                except mem.StoreReadUnsettled as exc:
+                    self.fail(f"a {size}-byte WAL made the store unreadable: {exc}")
+                self.assertEqual(evidence[rid]["state"], "active")
+                shown = subprocess.run([sys.executable, str(ROOT / "tools" / "memory" / "mem.py"), "show", rid,
+                                        "--no-touch"], cwd=self.work, env=os.environ.copy(), capture_output=True,
+                                       text=True)
+                self.assertEqual(shown.returncode, 0, shown.stderr)
+                self.assertIn(FIRST, shown.stdout)
+                self.assertIs(self.collect()["readable"], True)
+                self.assertEqual(files(), before)
+
 
 class WriteOrderTest(Base):
     @staticmethod
@@ -661,6 +698,40 @@ class WriteOrderTest(Base):
         self.assertEqual(self.earlier(rid), "BYXA")
         self.assertEqual(self.listed(rid), list("BYXA"))
 
+    def rotated_after(self, older_name, zone):
+        """X kept before the write order, in a generation an older release named by its clock
+        (``older_name``); then A and B replaced by a writer whose local time is in ``zone``, the history so
+        small that A's generation is rotated by that writer."""
+        rid = self.prefer(self.body("A"))
+        legacy = json.dumps({"v": 1, "id": rid, "scope": "project", "cwd_origin": mem.project_key(self.work),
+                             "prev_body": self.body("X"), "replaced_at": "2026-12-01T00:00:00", "source": "x",
+                             "tier": "durable", "type": "preference"}, sort_keys=True, ensure_ascii=False)
+        (self.store / f"source-history.{older_name}.jsonl").write_text(legacy + "\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"TZ": zone, "MEM_SOURCE_HISTORY_MAX_BYTES": "1"}):
+            for letter in "BC":
+                self.prefer(self.body(letter), turn=f"turn-{letter}")
+        self.attempt("att-a", self.prompt_text("att-a"))
+        generations = sorted(path.name for path in self.store.glob("source-history.*.jsonl"))
+        self.assertEqual(len(generations), 2)
+        self.assertIn(f"source-history.{older_name}.jsonl", generations)
+        return rid
+
+    def test_a_generation_rotated_after_a_time_zone_change_follows_the_older_one(self):
+        """Alt review 🔴1: a generation was named by the rotating writer's local time, so one rotated after a
+        move from UTC+14 to UTC-12 sorted before the older one and X, kept before the write order, read as
+        the newest earlier body."""
+        older = datetime.now(timezone(timedelta(hours=14))).strftime("%Y%m%dT%H%M%S%f")
+        rid = self.rotated_after(older, "<-12>12")      # POSIX form of UTC-12, no zone data needed
+        self.assertEqual(self.earlier(rid), "BAX")
+        self.assertEqual(self.listed(rid), list("BAX"))
+
+    def test_a_generation_rotated_after_the_clock_went_back_follows_the_older_one(self):
+        """Alt review 🔴1: the same when the clock was a day ahead at the older rotation and then set back."""
+        older = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y%m%dT%H%M%S%f")
+        rid = self.rotated_after(older, "UTC")
+        self.assertEqual(self.earlier(rid), "BAX")
+        self.assertEqual(self.listed(rid), list("BAX"))
+
 
 class DamagedHistoryTest(Base):
     def entry(self, rid, body):
@@ -705,6 +776,20 @@ class DamagedHistoryTest(Base):
                   "A+frag": self.entry(rid, "A-BODY x{") + self.torn(rid)}
         expected = {"A+B": ["B-BODY{", "A-BODY"], "frag+B": ["B-BODY"], "A+frag": ["A-BODY x{"]}
         for name, line in joined.items():
+            with self.subTest(name):
+                path.write_bytes(line + b"\n")
+                self.assertEqual(self.earlier(rid), expected[name])
+
+    def test_a_whole_entry_followed_by_damage_is_kept(self):
+        """Impl review 🟡4: a whole entry with stray bytes or NULs after it on its line was dropped."""
+        rid = self.prefer(FIRST)
+        self.attempt("att-b1", self.prompt_text("att-b1"))
+        path = self.store / "source-history.jsonl"
+        damaged = {"A+garbage": self.entry(rid, "A-BODY") + b"garbage",
+                   "A+NUL x40": self.entry(rid, "A-BODY") + b"\x00" * 40,
+                   "A+garbage+B": self.entry(rid, "A-BODY x{") + b"zz" + self.entry(rid, "B-BODY")}
+        expected = {"A+garbage": ["A-BODY"], "A+NUL x40": ["A-BODY"], "A+garbage+B": ["B-BODY", "A-BODY x{"]}
+        for name, line in damaged.items():
             with self.subTest(name):
                 path.write_bytes(line + b"\n")
                 self.assertEqual(self.earlier(rid), expected[name])
