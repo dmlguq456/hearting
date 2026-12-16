@@ -3916,16 +3916,8 @@ class _Takeover:
                          (('c70', 'successor'), [True, True, True, True]))
 
 
-class ClaudeToCodexTakeoverTest(_Takeover, f.GrantFixture):
-    harness, stewards = 'opencode', (('claude', 'sa'), ('codex', 'sb'))
-
-
-class CodexToOpenCodeTakeoverTest(_Takeover, f.GrantFixture):
-    harness, stewards = 'claude', (('codex', 'sa'), ('opencode', 'sb'))
-
-
-class OpenCodeToClaudeTakeoverTest(_Takeover, f.GrantFixture):
-    harness, stewards = 'codex', (('opencode', 'sa'), ('claude', 'sb'))
+# The three takeover classes live in peer_steward_takeover.test.py (split so
+# each file fits the suite timeout); _Takeover above is their shared scene.
 
 
 class ClaudeTargetClearTest(_TargetClear, f.GrantFixture):
