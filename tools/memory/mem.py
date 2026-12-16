@@ -10824,6 +10824,10 @@ def _cli_main():
     ta.add_argument("--cwd", default=None, help="project folder (default: input cwd or current)")
     tu = sub.add_parser("tidy-undo", help="Undo one tidy-apply batch without deleting anything")
     tu.add_argument("batch")
+    du = sub.add_parser("duplicates",
+                        help="Current-project duplicate candidates with their evidence (read-only)")
+    du.add_argument("--out", help="New private review page (default: user state folder)")
+    du.add_argument("--summary", action="store_true", help="Print counts only; write no page")
     sub.add_parser("curate-artifacts",
                    help="Read-only current-project git, plan, and spec artifact state")
     sub.add_parser("promote-candidates",
@@ -10898,7 +10902,8 @@ def _cli_main():
     # and the runtime's worker-start read (bootstrap-context) stay silent:
     # nobody sees their stderr, so they must not use the notice up.
     no_touch_read = args.cmd in ("show", "recall") and getattr(args, "no_touch", False)
-    if not no_touch_read and args.cmd not in ("candidates", "inject", "recall-gate", "bootstrap-context"):
+    if not no_touch_read and args.cmd not in (
+            "candidates", "inject", "recall-gate", "bootstrap-context", "duplicates"):
         _exchange_consume_notice()
     probe_deadline = None
     if args.cmd == "candidates":
@@ -11053,6 +11058,9 @@ def _cli_main():
     elif args.cmd == "tidy-undo":
         import tidy_apply
         sys.exit(tidy_apply.undo_command(sys.modules[__name__], args))
+    elif args.cmd == "duplicates":
+        import duplicate_candidates
+        sys.exit(duplicate_candidates.run(sys.modules[__name__], out=args.out, summary_only=args.summary))
     elif args.cmd == "curate-snapshot":
         curate_snapshot()
     elif args.cmd == "curate-artifacts":

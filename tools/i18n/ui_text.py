@@ -25,6 +25,7 @@ CATALOG = HERE / "messages.json"
 DEFAULT_LANGUAGE = "en"
 LANGUAGES = ("en", "ko")
 _KOREAN_NAMES = {"ko", "kor", "korean", "한국어", "한글"}
+_ENGLISH_NAMES = {"en", "eng", "english", "영어"}
 
 
 def _declared_language() -> str:
@@ -49,6 +50,20 @@ def normalize(declared: str | None) -> str:
 def language(declared: str | None = None) -> str:
     """`en` or `ko`; resolves the declared preference unless one is passed."""
     return normalize(_declared_language() if declared is None else declared)
+
+
+def reply_line(message: str, declared: str | None = None) -> str:
+    """One `reply.*` line naming the declared reply language; '' for none or English.
+
+    Unlike screen text, any declared language counts: the line names it, in
+    Korean for Korean and in English for the others.
+    """
+    name = (_declared_language() if declared is None else declared or "").strip()
+    key = name.lower().replace("_", "-").replace(" ", "-")
+    if not name or key in _ENGLISH_NAMES or key.startswith(("en-", "english-")):
+        return ""
+    lang = normalize(name)
+    return text(message, lang, language="한국어" if lang == "ko" else name)
 
 
 @functools.lru_cache(maxsize=1)

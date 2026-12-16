@@ -371,7 +371,9 @@ console.log(JSON.stringify(result))
         with mock.patch.object(clear, "_start_helper") as helper:
             for harness in ("claude", "codex", "opencode"):
                 sid = "private-" + harness
-                self.assertEqual(st.run_hook(harness, "compact", sid, phase="before", cwd=str(self.cwd)), "")
+                # The declared language (Korean here) is the only instruction; no card text.
+                self.assertEqual(st.run_hook(harness, "compact", sid, phase="before", cwd=str(self.cwd)),
+                                 "요약을 한국어로 써 주세요. 코드와 식별자는 그대로 둡니다.")
                 self.assertEqual(st.run_hook(harness, "compact", sid, phase="after", cwd=str(self.cwd),
                                             compact_summary="runtime summary",
                                             compact_context={"trigger":"auto"}), "")
@@ -382,13 +384,44 @@ console.log(JSON.stringify(result))
         self.enqueue_mock.assert_not_called()
         helper.assert_not_called()
 
+    def test_compaction_asks_only_for_the_declared_reply_language(self):
+        bridge = ROOT / "hooks/worker-state-compact.py"
+        base = {key: value for key, value in os.environ.items()
+                if not key.startswith(("AGENT_", "MEM_", "CODEX_", "OPENCODE_", "FLEET_"))}
+        base.update({"AGENT_HOME": str(ROOT), "XDG_STATE_HOME": str(self.state),
+                     "PYTHONDONTWRITEBYTECODE": "1"})
+        line = "요약을 한국어로 써 주세요. 코드와 식별자는 그대로 둡니다."
+
+        def before(language, harness="claude", payload=None, **extra):
+            env = {**base, "FLEET_NOW_LANG": language, **extra}
+            result = subprocess.run(
+                [sys.executable, str(bridge), "compact-before", "--harness", harness],
+                input=json.dumps({"session_id": "sid-lang", "cwd": str(self.cwd), **(payload or {})}),
+                cwd=self.cwd, env=env, text=True, capture_output=True, timeout=8)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        self.assertEqual(before("ko"), line + "\n")
+        self.assertEqual(before("korean", "opencode"), line + "\n")
+        self.assertEqual(before("japanese"),
+                         "Write the summary in japanese; keep code and identifiers as written.\n")
+        for language in ("", "en", "English"):
+            self.assertEqual(before(language), "", language)
+        self.assertEqual(before("ko", AGENT_SESSION_ROLE="worker"), "")
+        self.assertEqual(before("ko", AGENT_DISPATCH_DEPTH="1"), "")
+        self.assertEqual(before("ko", payload={"agent_id": "agent-1"}), "")
+
     def test_opencode_preserves_native_prompt_and_observes_without_a_second_summary_read(self):
         data, hooks = self._opencode_fixture("main")
-        self.assertEqual(data["output"], {"context": [], "prompt": "keep this prompt"})
+        # Only what the shared hook prints is appended, to the main session alone (the
+        # fixture's stand-in output is the instructions file).
+        self.assertEqual(data["output"], {"context": [st.COMPACT_CARD_INSTRUCTIONS],
+                                          "prompt": "keep this prompt"})
         self.assertFalse(any(c[0] == "messages" for c in data["calls"]))
         calls = [h for h in hooks if h[0] == "worker-state-hook.py"]
-        self.assertEqual([h[1] for h in calls], [["compact-after", "--harness", "opencode"]])
-        payload = json.loads(calls[0][2])
+        self.assertEqual([h[1] for h in calls], [["compact-before", "--harness", "opencode"],
+                                                 ["compact-after", "--harness", "opencode"]])
+        payload = json.loads(calls[1][2])
         self.assertEqual(payload["sessionID"], "ses_fixture")
         self.assertNotIn("summary", payload)
         self.assertEqual(data["childOutput"], {"context": [], "prompt": "child prompt"})
