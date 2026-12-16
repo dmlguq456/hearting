@@ -374,7 +374,7 @@ class FrameAlternativeSelectionTest(unittest.TestCase):
                      mock.patch.object(OWNER.os, "access", return_value=True), \
                      mock.patch.object(OWNER, "select_launch_lifecycle", return_value="detached"), \
                      mock.patch.object(OWNER.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as launch, \
-                     contextlib.redirect_stdout(io.StringIO()):
+                     contextlib.redirect_stdout(io.StringIO()) as printed:
                     self.assertEqual(OWNER.main([]), 0)
                     with mock.patch.object(OWNER, "_parse", return_value=(
                             None, values, ["--start"], str(route_file), [])), \
@@ -382,6 +382,8 @@ class FrameAlternativeSelectionTest(unittest.TestCase):
                         self.assertEqual(OWNER.main([]), 0)
                         record.assert_not_called()
                 self.assertEqual(Path(launch.call_args.args[0][0]).parts[-3], other)
+                # The first leg's harness led on usage; the alternative moved to the other harness.
+                self.assertIn("allocation_reason=frame-other-harness\n", printed.getvalue())
 
     def test_single_harness_top_frame_pair_forwards_only_the_alternative_profile_hint(self):
         import artifact_producer
@@ -494,6 +496,7 @@ class FrameAlternativeSelectionTest(unittest.TestCase):
                     self.assertEqual(OWNER.main([]), launch_result)
                 lines = out.getvalue().splitlines()
                 self.assertIn("reason=frame-other-harness-unusable", lines)
+                self.assertIn("allocation_reason=only-one", lines)  # claude is held: codex is all there is
                 self.assertIn("capacity_headroom.claude=80.0", lines)
                 self.assertEqual([line for line in lines if line.startswith("capacity_raw_headroom.")],
                                  ["capacity_raw_headroom.claude=10.0"])
@@ -586,6 +589,9 @@ class FrameTopDeclarationTest(unittest.TestCase):
                     declared=set(rank), predecessor=predecessor, owner_order=rank)
                 self.assertEqual(code, 0, out)
                 self.assertEqual(Path(launch.call_args.args[0][0]).parts[-3], expected)
+                # The receipt says why: the refused harness was left out, then the owner order decided.
+                self.assertIn("allocation_reason=" + ("retry-without-refused+owner-order" if expected == "claude"
+                                                      else "owner-order") + "\n", out)
 
     def test_only_rejected_candidate_reports_why_it_cannot_be_replayed(self):
         code, out, launch, _probe = self.run_selector(

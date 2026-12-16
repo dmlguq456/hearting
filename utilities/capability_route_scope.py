@@ -717,8 +717,9 @@ def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
     changed = work_intent.owner_change_line(route, launches, t=t)
     if changed:
         card += "\n  " + changed
-    # Only an unclear harness setup adds a line: a named harness automatic allocation would not
-    # pick now, or a review that would run one profile down (WORKFLOW §0.4).
+    # The harness lines: the owner automatic allocation places and why (planned until the start's
+    # receipt says what ran), a named harness automatic allocation would not pick now, or a review
+    # that would run one profile down (WORKFLOW §0.4).
     for line in work_intent.harness_choice_lines(route, t=t, launches=launches):
         card += "\n  " + line
     owner_harness = work_intent.launched_owner(launches).get("harness") or owner_harness

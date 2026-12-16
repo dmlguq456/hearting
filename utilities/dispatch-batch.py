@@ -880,6 +880,12 @@ def _persist_leg_allocations(
         selection = (diagnostics.get("allocation_by_node") or {}).get(str(leg.get("node")))
         if selection is None:
             selection = diagnostics.get("allocation") or {}
+        # The placement's reason holds for a leg only on the harness that placement gave it.
+        reason = diagnostics.get("allocation_reason")
+        harness = leg.get("adapter") or leg.get("harness")
+        if not isinstance(reason, dict) or ((reason.get("facts") or {}).get("legs") or {}).get(
+                str(leg.get("node"))) != harness:
+            reason = None
         receipt = record_allocation_receipt(
             route_id=route.get("route_id"), route_node=leg.get("node"),
             route_hash=route.get("route_hash"), dispatch_depth=2,
@@ -898,6 +904,7 @@ def _persist_leg_allocations(
             parallel_leg_count=leg.get("parallel_leg_count") or len(results),
             field=route.get("field"),
             agent_home=agent_home,
+            reason=reason,
         )
         if receipt:
             paths.append(receipt["path"])
@@ -1317,6 +1324,7 @@ def assign_harnesses(
     # and then prefers combinations that include it.
     selection_by_profile = {}
     deficits = {}
+    deficit_terms = {}
     for profile, profile_counts in counts.items():
         applied = allocation_for_profile(allocation, profile)
         preferred = CAPACITY.preferred_for_depth(applied, 2) if isinstance(applied, dict) else None
@@ -1324,12 +1332,13 @@ def assign_harnesses(
             "policy": applied, "preferred": preferred, "counts": profile_counts,
         }
         if isinstance(applied, dict) and applied.get("strategy") == "balanced":
-            deficits[profile] = CAPACITY.allocation_deficit(
+            deficit_terms[profile] = CAPACITY.deficit_parts(
                 capacity, profile_counts, usable, preferred=preferred,
                 affinity_weight=applied.get("depth_affinity_weight", 0.5),
                 headroom_exponent=applied.get("usage_headroom_exponent", 1),
                 harness_weights=effective_harness_weights(applied),
             )
+            deficits[profile] = deficit_terms[profile]["deficit"]
     depth_preferred = selection_by_profile[profiles[0]]["preferred"]
     depth_affinity_active = (
         isinstance(allocation, dict)
@@ -1341,6 +1350,10 @@ def assign_harnesses(
     )
 
     def score(rows: tuple[tuple[str, str, int], ...]) -> tuple:
+        return tuple(value for _label, value in score_parts(rows))
+
+    def score_parts(rows: tuple[tuple[str, str, int], ...]) -> list[tuple[str, object]]:
+        """`score`'s terms, each named, in the order `min` compares them."""
         recent = sum(counts[profile].get(row[0], 0) for profile, row in zip(profiles, rows))
         affinity_misses = sum(
             1
@@ -1375,6 +1388,7 @@ def assign_harnesses(
                     float(recent),
                     0.0,
                 )
+                allocation_labels = ("recent", "none")
             else:
                 # Maximize total deficit over the whole usable family pool,
                 # using each leg's own profile and window.
@@ -1382,12 +1396,14 @@ def assign_harnesses(
                               for profile, row in zip(profiles, rows))
                 gate_order = (gated_legs, 0.0)
                 allocation_order = (0.0, round(-deficit, 9))
+                allocation_labels = ("none", "deficit")
         else:
             gate_order = (0, 0.0)
             allocation_order = (
                 -sum(CAPACITY.ordering_score(capacity, row[0]) for row in rows),
                 recent,
             )
+            allocation_labels = ("usage", "recent")
         # A soft depth preference stays inside usage and quality gates and
         # never overrides an explicit per-stage affinity. Harness diversity
         # is descriptive, not a ranking dimension (SD-160).
@@ -1411,33 +1427,35 @@ def assign_harnesses(
         # A leg closing its own blocking review goes back to that reviewer's harness (CONVENTIONS §1.1).
         closure_misses = sum(1 for node, row in zip(nodes, rows)
                              if (closure_harnesses or {}).get(str(node.get("id")), row[0]) != row[0])
+        gate_parts = [("gate-legs", gate_order[0]), ("gate-headroom", gate_order[1])]
+        band_parts = [("band", sum(band_rank(node, row[0]) for node, row in zip(nodes, rows))),
+                      ("band-gate-legs", within_band_gate[0]), ("band-gate-headroom", within_band_gate[1])]
+        allocation_parts = list(zip(allocation_labels, allocation_order))
+        tail = [("ordinal", sum(row[2] for row in rows)),
+                ("declared", tuple(order.get(row[0], len(order)) for row in rows))]
         if review_group:
             # Independent review needs another model, not another harness: a second harness only
             # breaks a tie the usage share left, and `_pair_model_proposals` turns the model.
-            return (
-                *gate_order,  # B-1: the balanced usage gate precedes quality band
-                sum(band_rank(node, row[0]) for node, row in zip(nodes, rows)),
-                *within_band_gate,
-                closure_misses,  # inside the usage gate and band
-                affinity_misses,
-                depth_affinity_miss,
-                *allocation_order,
-                diversity_order,
-                sum(row[2] for row in rows),
-                tuple(order.get(row[0], len(order)) for row in rows),
-            )
-        return (
-            *gate_order,  # B-1: the balanced usage gate precedes quality band
-            sum(band_rank(node, row[0]) for node, row in zip(nodes, rows)),
-            *within_band_gate,
-            closure_misses,  # inside the usage gate and band, ahead of diversity
-            diversity_order,
-            affinity_misses,
-            depth_affinity_miss,
-            *allocation_order,
-            sum(row[2] for row in rows),
-            tuple(order.get(row[0], len(order)) for row in rows),
-        )
+            return [
+                *gate_parts,  # B-1: the balanced usage gate precedes quality band
+                *band_parts,
+                ("closure", closure_misses),  # inside the usage gate and band
+                ("stage-affinity", affinity_misses),
+                ("kind-preference", depth_affinity_miss),
+                *allocation_parts,
+                ("diversity", diversity_order),
+                *tail,
+            ]
+        return [
+            *gate_parts,  # B-1: the balanced usage gate precedes quality band
+            *band_parts,
+            ("closure", closure_misses),  # inside the usage gate and band, ahead of diversity
+            ("diversity", diversity_order),
+            ("stage-affinity", affinity_misses),
+            ("kind-preference", depth_affinity_miss),
+            *allocation_parts,
+            *tail,
+        ]
 
     diagnostics = {
         "families_considered": list(SUPPORTED_BATCH_HARNESSES),
@@ -1473,6 +1491,12 @@ def assign_harnesses(
         diagnostics["degradation_detail"] = detail[:512]
 
     chosen = min(combinations, key=score)
+    try:
+        diagnostics["allocation_reason"] = _group_reason(
+            chosen, combinations, score, score_parts, nodes=nodes, profiles=profiles, pinned_legs=pinned_legs,
+            capacity=capacity, deficit_terms=deficit_terms, allocation=allocation)
+    except Exception:  # noqa: BLE001 -- a reason never changes or stops the placement
+        diagnostics["allocation_reason"] = None
     if len(nodes) == 2:
         if pinned_legs:
             diagnostics["harness_diversity"] = {"reason": "explicit-worker-pin"}
@@ -1487,6 +1511,70 @@ def assign_harnesses(
         (node, adapter, hop, ordinal)
         for node, (adapter, hop, ordinal) in zip(nodes, chosen)
     ], independence, diagnostics
+
+
+_GATE_TERMS = ("gate-legs", "gate-headroom", "band-gate-legs", "band-gate-headroom")
+_GROUP_STEP_CODES = {
+    "gate-legs": ["others-near-limit"], "gate-headroom": ["all-near-limit", "more-usage-left"],
+    "band": ["first-in-order"], "band-gate-legs": ["others-near-limit"],
+    "band-gate-headroom": ["all-near-limit", "more-usage-left"], "closure": ["closure-reviewer"],
+    "diversity": ["spread-legs"], "stage-affinity": ["stage-affinity"], "kind-preference": ["kind-preference"],
+    "recent": ["fewer-recent"], "ordinal": ["tie-order"], "declared": ["tie-order"],
+}
+
+
+def _group_reason(chosen, combinations, score, score_parts, *, nodes, profiles, pinned_legs, capacity,
+                  deficit_terms, allocation):
+    """Why `assign_harnesses` placed the legs as `chosen`: the first of `score`'s terms on which
+    `chosen` beats the next-best placement, read from the same terms `min` compared.
+
+    `{"codes", "facts"}`; facts name each leg's harness (`legs`) and the runner-up's
+    (`against_legs`), so a leg that ends on another harness drops the reason."""
+    legs = {str(node.get("id")): row[0] for node, row in zip(nodes, chosen)}
+    facts = {"chosen": sorted(set(legs.values())), "legs": legs}
+    if pinned_legs and len(pinned_legs) == len(nodes):
+        return {"codes": ["named"], "facts": {**facts, "step": "named"}}
+    others = [rows for rows in combinations if rows != chosen]
+    if not others:
+        return {"codes": ["only-one"], "facts": {**facts, "step": "only"}}
+    runner = min(others, key=score)
+    facts["against_legs"] = {str(node.get("id")): row[0] for node, row in zip(nodes, runner)}
+    mine, theirs = score_parts(chosen), score_parts(runner)
+    step = next((label for (label, a), (_l, b) in zip(mine, theirs) if a != b), None)
+    if step in ("gate-legs", "band-gate-legs"):
+        # The usage gate is the reason only when the runner-up would have won without it.
+        rest = lambda parts: [(label, value) for label, value in parts if label not in _GATE_TERMS]
+        mine_rest, theirs_rest = rest(mine), rest(theirs)
+        if ([label for label, _v in mine_rest] == [label for label, _v in theirs_rest]
+                and tuple(v for _l, v in theirs_rest) > tuple(v for _l, v in mine_rest)):
+            step = next(label for (label, a), (_l, b) in zip(mine_rest, theirs_rest) if a != b)
+    facts["step"] = step or "equal"
+    if step is None:
+        return {"codes": ["tie-order"], "facts": facts}
+    all_gated = dict(mine).get("gate-legs") == len(nodes) and step not in ("gate-legs", "gate-headroom") \
+        and isinstance(allocation, dict) and allocation.get("strategy") == "balanced"
+    prefix = ["all-near-limit"] if all_gated else []
+    if step in _GROUP_STEP_CODES:
+        return {"codes": prefix + _GROUP_STEP_CODES[step], "facts": facts}
+    codes = []
+    light = False
+    for node, profile, mine_row, their_row in zip(nodes, profiles, chosen, runner):
+        head, other = mine_row[0], their_row[0]
+        if head == other:
+            continue
+        if step == "deficit":
+            parts = deficit_terms.get(profile)
+            if not parts or parts["deficit"].get(head, 0.0) <= parts["deficit"].get(other, 0.0):
+                continue
+            light = light or (isinstance(allocation, dict) and bool(allocation.get("split_light_history"))
+                              and profile == "light")
+            found = CAPACITY.share_codes(parts, head, other, capacity)
+        else:  # "usage": the capacity-aware ordering score
+            if CAPACITY.ordering_score(capacity, head) <= CAPACITY.ordering_score(capacity, other):
+                continue
+            found = CAPACITY.usage_codes(capacity, head, other)
+        codes += [code for code in found if code not in codes]
+    return {"codes": prefix + (["light-even"] if light and codes else []) + codes, "facts": facts}
 
 
 def stable_attempt_id(

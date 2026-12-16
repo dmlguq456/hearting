@@ -518,7 +518,9 @@ def launched_owner(launches) -> dict:
     """What the last owner launch receipt says ran; `{}` when no owner harness was selected.
 
     Reads the receipt lines the selector and the wrapper already print: `adapter`/`owner_harness`,
-    `model`, `model_profile`, `explicit_adapter` and each `rejected.<n>=<harness>:<state>`."""
+    `model`, `model_profile`, `explicit_adapter`, each `rejected.<n>=<harness>:<state>`, and the
+    selector's `allocation_reason`/`allocation_reason_against` with the usage it saw
+    (`capacity_raw_headroom.<h>`, else `capacity_headroom.<h>`)."""
     for launch in reversed(list(launches or [])):
         receipt = str((launch or {}).get("receipt") or "") if isinstance(launch, dict) else ""
         lines = receipt.splitlines()
@@ -543,6 +545,18 @@ def launched_owner(launches) -> dict:
                 found[name] = last[key]
         if first.get("explicit_adapter") not in (None, "", "none"):
             found["requested"] = first["explicit_adapter"]
+        if "allocation_reason" in first:
+            found["reason"] = first["allocation_reason"]
+            if first.get("allocation_reason_against"):
+                found["against"] = first["allocation_reason_against"]
+            usage = {}
+            for name in _HARNESSES:
+                value = first.get(f"capacity_raw_headroom.{name}", first.get(f"capacity_headroom.{name}"))
+                try:
+                    usage[name] = None if value in (None, "", "unknown") else float(value)
+                except ValueError:
+                    usage[name] = None
+            found["usage"] = usage
         return found
     return {}
 
@@ -617,7 +631,7 @@ _HARNESSES = ("claude", "codex", "opencode")
 NEAR_EQUAL_USAGE_POINTS = 10
 
 
-def harness_choice_lines(route, *, t=None, scores=None, launches=None, enabled=None) -> list[str]:
+def harness_choice_lines(route, *, t=None, scores=None, launches=None, enabled=None, counts=None) -> list[str]:
     """`[경로]` lines for the two unclear harness setups, and nothing else:
 
     (a) a harness the person named (`--owner`, `--pin owner|frame|worker|review=`) that automatic
@@ -627,12 +641,16 @@ def harness_choice_lines(route, *, t=None, scores=None, launches=None, enabled=N
         it would run one profile down there (`model_profile.review_model_choice`), when another
         harness outside the usage gate keeps the tier on another model.
 
+    and (c) the owner automatic allocation places when none is named: which harness and why, as
+        the selection itself said (`harness-capacity.choose`), "(planned)" until the start's
+        owner receipt names the harness that ran (`_automatic_owner_line`).
+
     Only harnesses the user enabled are candidates. Gauges are read from what is already cached
-    (`harness-capacity.cached_scores`); a gauge that is unknown leaves its line out. [] when
-    everything is clear. Never raises and never asks: the session folds a line into the §0.4
-    card, and its answer goes back through the existing flags."""
+    (`harness-capacity.cached_scores`); a gauge that is unknown leaves (a)'s line out. Never
+    raises and never asks: the session folds a line into the §0.4 card, and its answer goes back
+    through the existing flags."""
     try:
-        return _harness_choice_lines(route, t or ui_translator(), scores, launches, enabled)
+        return _harness_choice_lines(route, t or ui_translator(), scores, launches, enabled, counts)
     except Exception:  # noqa: BLE001 -- a notice line never stops or changes the route
         return []
 
@@ -655,18 +673,27 @@ def _automatic_order(route, policy, depth, scores, *, enabled, profile=None,
     """`(band, harness)` in the order automatic allocation would take now for a launch under
     ``policy`` at ``depth``, over the enabled harnesses only, from the given gauges and no recent
     attempts; [] when it cannot be told."""
+    choice = automatic_choice(route, policy, depth, scores, enabled=enabled, profile=profile,
+                               owner_like=owner_like)
+    return choice[1] if choice else []
+
+
+def automatic_choice(route, policy, depth, scores, *, enabled, profile=None, owner_like=False, counts=None):
+    """`(choice, order)`: the shared selection (`harness-capacity.choose`, with its reason) and the
+    `(band, harness)` order automatic allocation would take now, over the enabled harnesses, from
+    the given gauges and `counts` recent attempts (none when not given); None when it cannot be told."""
     allocation = route.get("dispatch_allocation")
     if (not isinstance(allocation, dict) or allocation.get("strategy") not in ("capacity-aware", "balanced")
             or not isinstance(policy, dict)):
-        return []
-    from dispatch_allocation import allocation_for_profile, effective_harness_weights
+        return None
+    from dispatch_allocation import allocation_for_profile, effective_harness_weights, light_reason
     capacity = _capacity()
     policy = {**policy, **{band: [name for name in policy.get(band) or () if name in enabled]
                            for band in ("primary", "relief", "last_resort")}}
     applied = allocation_for_profile(allocation, profile) if profile else allocation
     gate = applied.get("usage_gate_used_percent", 90)
-    _selected, _band, ranks, promote = capacity.select(
-        policy, dict.fromkeys(_HARNESSES, "available"), dict.fromkeys(_HARNESSES, 0),
+    choice = capacity.choose(
+        policy, dict.fromkeys(_HARNESSES, "available"), counts or dict.fromkeys(_HARNESSES, 0),
         applied.get("harness_order") or list(_HARNESSES), scores,
         strategy=applied["strategy"], usage_gate_used_percent=gate,
         preferred=capacity.preferred_for_depth(applied, depth),
@@ -674,9 +701,54 @@ def _automatic_order(route, policy, depth, scores, *, enabled, profile=None,
         headroom_exponent=applied.get("usage_headroom_exponent", 1),
         harness_weights=effective_harness_weights(applied),
         preference_order=applied.get("owner_order") if owner_like else None)
-    band_order = ("relief", "primary", "last_resort") if promote else ("primary", "relief", "last_resort")
-    return list(capacity.ordered_candidates(ranks, band_order, scores, strategy=applied["strategy"],
-                                            usage_gate_used_percent=gate))
+    band_order = ("relief", "primary", "last_resort") if choice.promote else ("primary", "relief", "last_resort")
+    order = list(capacity.ordered_candidates(choice.ranks, band_order, scores, strategy=applied["strategy"],
+                                             usage_gate_used_percent=gate))
+    reason = light_reason(choice.reason, applied, profile)
+    return (type(choice)(choice.name, choice.band, choice.ranks, choice.promote, reason), order)
+
+
+def _recent_counts(route, profile):
+    """The registry's recent attempts the owner selection reads (`dispatch_allocation.attempt_counts`),
+    or None when the registry cannot be read."""
+    try:
+        from dispatch_allocation import allocation_for_profile, attempt_counts
+        from dispatch_contract import resolve_agent_home, resolve_dispatch_state_root
+        allocation = allocation_for_profile(route["dispatch_allocation"], profile)
+        jobs = resolve_dispatch_state_root(resolve_agent_home(), None) / "jobs.log"
+        return attempt_counts(jobs, window=int(allocation["window"]), allocation=allocation, profile=profile)
+    except Exception:  # noqa: BLE001 -- a notice line never stops the route
+        return None
+
+
+def _automatic_owner_line(route, t, scores, launches, enabled, counts) -> str | None:
+    """`하네스: owner <harness> · <why> — 남은 사용량 …` for an owner automatic allocation places.
+
+    After the start, the owner receipt's own reason (the harness that ran, and why the selector
+    chose it, after any limit recheck); before it, the selection on today's gauges and recent
+    attempts, marked as planned. None for a named owner (its own line above), a route with no
+    launched owner, or when nothing can be told."""
+    if requested_owner(route) or route.get("capability") == "unit" or route.get("owner_dispatch_depth") == 0:
+        return None
+    from dispatch_allocation import automatic_line, parse_reason_value
+    launched = launched_owner(launches)
+    if launched.get("harness"):
+        if launched.get("source") in ("explicit", "route-pin") or "reason" not in launched:
+            return None
+        harness, against = launched["harness"], launched.get("against")
+        reason = parse_reason_value(launched["reason"]) or {"codes": []}
+        reason["facts"] = {"against": against,
+                           "usage": {name: (launched.get("usage") or {}).get(name) for name in (harness, against)
+                                     if name}}
+        return automatic_line("owner", harness, reason, t)
+    profile = route.get("owner_model_profile")
+    if counts is None:
+        counts = _recent_counts(route, profile)
+    choice = automatic_choice(route, route.get("owner_harness_policy"), 1, scores, enabled=enabled,
+                               profile=profile, owner_like=True, counts=counts)
+    if not choice or not choice[0].name:
+        return None
+    return automatic_line("owner", choice[0].name, choice[0].reason, t, planned=True)
 
 
 def _target_policy(route, target):
@@ -700,7 +772,7 @@ def _usage_words(names, scores) -> str:
                       for name in dict.fromkeys(names))
 
 
-def _harness_choice_lines(route, t, scores, launches, enabled) -> list[str]:
+def _harness_choice_lines(route, t, scores, launches, enabled, counts=None) -> list[str]:
     if not isinstance(route, dict) or not isinstance(route.get("dispatch_allocation"), dict):
         return []
     from route_authority import selection_pin_rows
@@ -715,6 +787,12 @@ def _harness_choice_lines(route, t, scores, launches, enabled) -> list[str]:
     named = {"owner": requested_owner(route),
              **{target: (pins.get(target) or {}).get("harness") for target in ("frame", "worker", "review")}}
     lines = []
+    try:
+        automatic = _automatic_owner_line(route, t, scores, launches, enabled, counts)
+    except Exception:  # noqa: BLE001 -- the reason line never takes the other lines with it
+        automatic = None
+    if automatic:
+        lines.append(automatic)
     for target, harness in named.items():
         if not harness or left(harness) is None:
             continue

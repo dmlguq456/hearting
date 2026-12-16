@@ -173,18 +173,124 @@ def rank_harnesses(
     *,
     declared_order: list[str] | tuple[str, ...] = HARNESSES,
 ) -> list[str]:
+    return rank_harnesses_with_reason(candidates, counts, declared_order=declared_order)[0]
+
+
+def rank_harnesses_with_reason(candidates, counts, *, declared_order=HARNESSES):
+    """`rank_harnesses` and why its head leads: fewer recent attempts, else the set order."""
     unique = list(dict.fromkeys(candidates))
     if any(harness not in HARNESSES for harness in unique):
         raise ValueError("unknown allocation candidate")
     order = {harness: index for index, harness in enumerate(declared_order)}
     tail = len(order)
-    return sorted(
-        unique,
-        key=lambda harness: (
-            int(counts.get(harness, 0)),
-            order.get(harness, tail + HARNESSES.index(harness)),
-        ),
+    key = lambda harness: (
+        int(counts.get(harness, 0)),
+        order.get(harness, tail + HARNESSES.index(harness)),
     )
+    ranked = sorted(unique, key=key)
+    if not ranked:
+        return ranked, None
+    facts = {"chosen": ranked[0], "counts": {name: int(counts.get(name, 0)) for name in ranked[:2]}}
+    if len(ranked) == 1:
+        return ranked, {"codes": ["only-one"], "facts": {**facts, "step": "only"}}
+    facts["against"] = ranked[1]
+    if key(ranked[0])[0] != key(ranked[1])[0]:
+        return ranked, {"codes": ["fewer-recent"], "facts": {**facts, "step": "count"}}
+    return ranked, {"codes": ["tie-order"], "facts": {**facts, "step": "order"}}
+
+
+# ---------------------------------------------------------------------------
+# Why a harness was chosen: one closed code list, shared by every selecting path
+# ---------------------------------------------------------------------------
+# The selection that chooses also names its reason (`harness-capacity.choose`, and
+# each path's own step where it reorders after it); nothing recomputes a reason
+# afterwards. A code is shown through `allocation.reason.<code>` in the user's
+# language. A path that cannot name its reason carries none and reads "automatic
+# allocation". A new fact (for example a sentence of the user's own allocation
+# text) is a new code here plus its own key in `facts`.
+REASON_CODES = (
+    # the shared selector (`harness-capacity.choose`)
+    "only-one", "others-near-limit", "all-near-limit", "more-usage-left", "resets-soon",
+    "other-resets-later", "usage-unknown", "set-share", "fewer-recent", "tie-order",
+    "first-in-order", "first-choice-low", "owner-order", "kind-preference", "env-bias",
+    # the paths around it
+    "light-even", "named", "frame-other-harness", "retry-without-refused", "fallback-outside-set",
+    "closure-reviewer", "unsandboxed-checks", "stage-affinity", "quality-peer", "review-other-model",
+    "next-after-start-failure", "spread-legs",
+)
+REASON_NONE = "none"
+
+
+def reason_codes(reason) -> list[str]:
+    """The known codes of a reason (`{"codes": [...]}`), in order; [] for none."""
+    codes = reason.get("codes") if isinstance(reason, dict) else None
+    return [code for code in codes if code in REASON_CODES] if isinstance(codes, list) else []
+
+
+def reason_value(reason) -> str:
+    """The receipt/ledger form: `code+code`, or `none`."""
+    return "+".join(reason_codes(reason)) or REASON_NONE
+
+
+def parse_reason_value(value) -> dict | None:
+    """A reason from `reason_value`'s form; None for `none`, empty or unknown codes."""
+    codes = [code for code in str(value or "").split("+") if code in REASON_CODES]
+    return {"codes": codes, "facts": {}} if codes else None
+
+
+def reason_words(reason, t) -> str:
+    """The reason in the user's language: its codes joined, or "automatic allocation"."""
+    codes = reason_codes(reason)
+    if not codes:
+        return t("allocation.reason." + REASON_NONE)
+    return " · ".join(t("allocation.reason." + code) for code in codes)
+
+
+def replaced_reason(reason, code, chosen, **facts) -> dict:
+    """The reason of a step that moved the head after the shared selection: its own code,
+    with the selection's codes kept as `facts["before"]`."""
+    kept = {"chosen": chosen, "step": code, **facts}
+    before = reason_codes(reason)
+    if before:
+        kept["before"] = before
+    return {"codes": [code], "facts": kept}
+
+
+def prefixed_reason(reason, code, **facts) -> dict | None:
+    """`reason` with a leading `code` that qualifies the same choice (light work, a retry)."""
+    if not isinstance(reason, dict):
+        return reason
+    return {"codes": [code, *[c for c in reason_codes(reason) if c != code]],
+            "facts": {**(reason.get("facts") or {}), **facts}}
+
+
+def light_reason(reason, allocation, profile):
+    """Mark a light-work choice whose usage share decided it: light work is counted only
+    against light work and without the set shares (`allocation_for_profile`)."""
+    if (_history_partition(allocation, profile) == "light" and isinstance(reason, dict)
+            and (reason.get("facts") or {}).get("step") == "share"):
+        return prefixed_reason(reason, "light-even", light=True)
+    return reason
+
+
+def usage_words(names, usage, t) -> str:
+    """`claude 60% · codex 40%` from `{name: percent or None}`, an unknown gauge named as such."""
+    cells = []
+    for name in dict.fromkeys(names):
+        value = usage.get(name) if isinstance(usage, dict) else None
+        cells.append(f"{name} {round(float(value))}%" if value is not None
+                     else f"{name} {t('allocation.usage_unknown')}")
+    return " · ".join(cells)
+
+
+def automatic_line(target, harness, reason, t, *, planned=False) -> str:
+    """`[경로]`'s line for an automatically chosen harness: the harness, why, and usage left."""
+    facts = (reason.get("facts") or {}) if isinstance(reason, dict) else {}
+    usage = facts.get("usage") or {}
+    names = [harness] + ([facts["against"]] if facts.get("against") else [])
+    key = "route.card.harness_auto_planned" if planned else "route.card.harness_auto"
+    return t(key, target=target, harness=harness, reason=reason_words(reason, t),
+             usage=usage_words(names, usage, t))
 
 
 def main(argv=None) -> int:

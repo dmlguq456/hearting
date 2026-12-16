@@ -778,10 +778,13 @@ class CompletionSummaryTest(unittest.TestCase):
 
 
 class HarnessChoiceLineTest(unittest.TestCase):
-    """`[경로]` shows the harness setup only where it is unclear (WORKFLOW §0.4): a named harness that
-    automatic allocation would not pick now, or a review that would run one profile down."""
+    """`[경로]` shows the harness setup where it is unclear (WORKFLOW §0.4): a named harness that
+    automatic allocation would not pick now, or a review that would run one profile down. The owner
+    automatic allocation places carries its own line (`allocation_reason.test.py`); `lines` leaves
+    it out here unless asked."""
 
     PEERS = {"primary": ["claude", "codex"], "relief": [], "last_resort": [], "promote_relief_below": 0}
+    AUTOMATIC = re.compile(r"^하네스: owner [a-z]+(?:\(예정\))? · ")
 
     def setUp(self):
         declared_language(self, "ko")
@@ -800,8 +803,10 @@ class HarnessChoiceLineTest(unittest.TestCase):
                           {"id": "one-shot", "kind": "capability-owner", "worker_type": "owner",
                            "dispatch_depth": 1, "depends_on": ["impl-review"]}]}
 
-    def lines(self, route, scores, launches=None, enabled=("claude", "codex", "opencode")):
-        return WI.harness_choice_lines(route, scores=scores, launches=launches, enabled=enabled)
+    def lines(self, route, scores, launches=None, enabled=("claude", "codex", "opencode"), automatic=False):
+        found = WI.harness_choice_lines(route, scores=scores, launches=launches, enabled=enabled,
+                                        counts={"claude": 0, "codex": 0, "opencode": 0})
+        return found if automatic else [line for line in found if not self.AUTOMATIC.match(line)]
 
     def test_a_named_harness_shows_a_line_only_when_automatic_allocation_differs(self):
         named = self.route(owner="codex", review_profile="light")
@@ -862,6 +867,10 @@ class HarnessChoiceLineTest(unittest.TestCase):
         self.assertFalse([line for line in self.lines(pinned, scores) if line.startswith("검토:")])
         self.assertEqual(self.lines(self.route(), {"claude": None, "codex": None, "opencode": None}), [])
         self.assertEqual(self.lines({"route_id": "rt-none", "nodes": []}, scores), [])
+        # what stays is the owner automatic allocation places, and why
+        self.assertEqual(self.lines(self.route(owner_profile="balanced"), scores, automatic=True),
+                         ["하네스: owner claude(예정) · 남은 사용량이 더 많음 · 설정에서 더 많이 맡기는 쪽 — "
+                          "남은 사용량 claude 94% · codex 30%"])
 
     def test_the_completion_summary_names_a_review_on_its_producers_model(self):
         root = Path(tempfile.mkdtemp())

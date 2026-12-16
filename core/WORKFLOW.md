@@ -933,6 +933,14 @@ to this request only. A unit route prints the line in `[경로]` and asks nothin
 No line, no extra choice: a clear setup is not asked about. A review pair's legs
 are placed together at launch and get no `검토:` line.
 
+When no owner harness was named, `[경로]` also prints one
+`하네스: owner <harness> · <reason> — 남은 사용량 …` line: the harness automatic
+allocation chose and the reason the selection itself gave (a closed code from
+`utilities/dispatch_allocation.py` `REASON_CODES`, in the user's language; a
+path without one reads `자동 배분`). It reads `(예정)` until the start's owner
+receipt (`allocation_reason=`) names the harness that ran. It is information
+only: copy it and ask nothing.
+
 **Small-work confirmation (SD-136).** User-authored turns receive the card even
 for `direct` or `solo` (`quick`). A received peer envelope (the existing
 `(peer-from: …)` trailer or notice path) uses one non-blocking `[경로]` line

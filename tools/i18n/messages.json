@@ -2,6 +2,182 @@
  "schema": 1,
  "note": "User-facing text. Korean entries match the pre-catalog strings byte for byte. {name} fields are filled by str.format.",
  "messages": {
+  "allocation.preview.all_near_limit": {
+   "en": "All near their usage limit",
+   "ko": "모두 사용량 한도에 가까울 때"
+  },
+  "allocation.preview.head": {
+   "en": "Preview: made-up facts run through today's selector (no real allocation, usage or registry read) · owner {owner_profile} candidates {owners} · light work {light_profile} candidates {light}",
+   "ko": "미리보기: 지어낸 사실을 지금 선택기에 넣은 결과(실제 배정·사용량·기록과 무관) · owner {owner_profile} 등급 후보 {owners} · 가벼운 일 {light_profile} 등급 후보 {light}"
+  },
+  "allocation.preview.hours": {
+   "en": "{hours}h",
+   "ko": "{hours}시간"
+  },
+  "allocation.preview.light": {
+   "en": "Light work",
+   "ko": "가벼운 일"
+  },
+  "allocation.preview.line": {
+   "en": "{scene} — {facts} → {line}",
+   "ko": "{scene} — {facts} → {line}"
+  },
+  "allocation.preview.named": {
+   "en": "A person named {harness}",
+   "ko": "사람이 {harness}로 지정했을 때"
+  },
+  "allocation.preview.near_limit": {
+   "en": "{harness} near its usage limit",
+   "ko": "{harness} 사용량이 한도에 가까울 때"
+  },
+  "allocation.preview.no_line": {
+   "en": "(no card line: automatic allocation would pick the same harness)",
+   "ko": "(카드 줄 없음: 자동 배분도 같은 하네스)"
+  },
+  "allocation.preview.recent": {
+   "en": "recent assignments {counts}",
+   "ko": "최근 맡긴 수 {counts}"
+  },
+  "allocation.preview.reset_soon": {
+   "en": "{harness} resets soon",
+   "ko": "{harness} 초기화가 곧일 때"
+  },
+  "allocation.preview.reset_unknown": {
+   "en": "{harness} reset time unknown",
+   "ko": "{harness} 초기화 시각을 모를 때"
+  },
+  "allocation.preview.resets": {
+   "en": "time to reset {resets}",
+   "ko": "초기화까지 {resets}"
+  },
+  "allocation.preview.same": {
+   "en": "Equal conditions",
+   "ko": "조건이 같을 때"
+  },
+  "allocation.preview.unsupported": {
+   "en": "No preview: strategy {strategy} does not choose by usage",
+   "ko": "미리보기 없음: 배분 방식 {strategy}는 사용량으로 고르지 않음"
+  },
+  "allocation.preview.usage": {
+   "en": "usage left {usage}",
+   "ko": "남은 사용량 {usage}"
+  },
+  "allocation.reason.all-near-limit": {
+   "en": "all are near their usage limit",
+   "ko": "모두 사용량 한도에 가까움"
+  },
+  "allocation.reason.closure-reviewer": {
+   "en": "the harness whose review blocked checks again",
+   "ko": "막은 검토를 맡았던 하네스가 다시 확인"
+  },
+  "allocation.reason.env-bias": {
+   "en": "the environment puts this harness first",
+   "ko": "실행 환경이 이 하네스를 앞세움"
+  },
+  "allocation.reason.fallback-outside-set": {
+   "en": "no set candidate could run",
+   "ko": "정해 둔 후보를 모두 쓸 수 없어 다른 하네스"
+  },
+  "allocation.reason.fewer-recent": {
+   "en": "fewer recent assignments",
+   "ko": "최근에 덜 맡긴 쪽"
+  },
+  "allocation.reason.first-choice-low": {
+   "en": "the first-choice harness is below its set usage floor",
+   "ko": "먼저 쓰는 하네스의 남은 사용량이 정해 둔 기준 아래"
+  },
+  "allocation.reason.first-in-order": {
+   "en": "the harness this tier uses first",
+   "ko": "이 등급에서 먼저 쓰는 하네스"
+  },
+  "allocation.reason.frame-other-harness": {
+   "en": "a different harness from the first leg",
+   "ko": "첫 갈래와 다른 하네스"
+  },
+  "allocation.reason.kind-preference": {
+   "en": "set to go first for this kind of work",
+   "ko": "이런 일에 먼저 쓰도록 정해 둔 하네스"
+  },
+  "allocation.reason.light-even": {
+   "en": "light work spread evenly",
+   "ko": "가벼운 일끼리 골고루"
+  },
+  "allocation.reason.more-usage-left": {
+   "en": "more usage left",
+   "ko": "남은 사용량이 더 많음"
+  },
+  "allocation.reason.named": {
+   "en": "named by a person",
+   "ko": "사람이 지정"
+  },
+  "allocation.reason.next-after-start-failure": {
+   "en": "the first choice could not start, so the next in line",
+   "ko": "먼저 고른 하네스가 시작하지 못해 다음 후보"
+  },
+  "allocation.reason.none": {
+   "en": "automatic allocation",
+   "ko": "자동 배분"
+  },
+  "allocation.reason.only-one": {
+   "en": "the only usable harness",
+   "ko": "쓸 수 있는 하네스가 이것뿐"
+  },
+  "allocation.reason.other-resets-later": {
+   "en": "the other resets later, so it is saved",
+   "ko": "다른 쪽은 초기화까지 멀어 아껴 씀"
+  },
+  "allocation.reason.others-near-limit": {
+   "en": "the other is near its usage limit",
+   "ko": "다른 쪽은 사용량 한도에 가까움"
+  },
+  "allocation.reason.owner-order": {
+   "en": "first in the set owner order",
+   "ko": "정해 둔 owner 순서에서 앞섬"
+  },
+  "allocation.reason.quality-peer": {
+   "en": "a harness that keeps the review tier",
+   "ko": "검토 등급을 지킬 수 있는 하네스"
+  },
+  "allocation.reason.resets-soon": {
+   "en": "its usage resets soon, so it goes first",
+   "ko": "초기화가 가까워 남은 사용량을 먼저 씀"
+  },
+  "allocation.reason.retry-without-refused": {
+   "en": "leaving out the harness that refused the last attempt",
+   "ko": "앞 시도를 거절한 하네스는 빼고"
+  },
+  "allocation.reason.review-other-model": {
+   "en": "to review with a model other than the producer's",
+   "ko": "만든 쪽과 다른 모델로 검토"
+  },
+  "allocation.reason.set-share": {
+   "en": "set to take a larger share",
+   "ko": "설정에서 더 많이 맡기는 쪽"
+  },
+  "allocation.reason.spread-legs": {
+   "en": "the two legs on different harnesses",
+   "ko": "두 갈래를 서로 다른 하네스에"
+  },
+  "allocation.reason.stage-affinity": {
+   "en": "the harness set for this stage",
+   "ko": "이 단계에 정해 둔 하네스"
+  },
+  "allocation.reason.tie-order": {
+   "en": "conditions equal, so the set order decides",
+   "ko": "조건이 같아 설정 순서로"
+  },
+  "allocation.reason.unsandboxed-checks": {
+   "en": "checks that must run without a sandbox",
+   "ko": "격리 없이 돌릴 확인이 있어 그런 하네스로"
+  },
+  "allocation.reason.usage-unknown": {
+   "en": "usage unknown on one side, counted as half left",
+   "ko": "사용량을 모르는 쪽은 절반 남은 것으로 봄"
+  },
+  "allocation.usage_unknown": {
+   "en": "unknown",
+   "ko": "모름"
+  },
   "backlog.notice.ambiguous": {
    "en": "this title does not select a single item; close it manually in {path}",
    "ko": "이 제목으로는 한 항목만 고를 수 없어 {path}에서 직접 닫기"
@@ -4297,6 +4473,14 @@
   "route.card.frame_proposes": {
    "en": "frame assembles and proposes the direction and route",
    "ko": "frame이 방향과 경로를 조립해 제안합니다"
+  },
+  "route.card.harness_auto": {
+   "en": "Harness: {target} {harness} · {reason} — usage left {usage}",
+   "ko": "하네스: {target} {harness} · {reason} — 남은 사용량 {usage}"
+  },
+  "route.card.harness_auto_planned": {
+   "en": "Harness: {target} {harness} (planned) · {reason} — usage left {usage}",
+   "ko": "하네스: {target} {harness}(예정) · {reason} — 남은 사용량 {usage}"
   },
   "route.card.harness_choice": {
    "en": "Harness: {target} {named} (named) · automatic allocation would pick {automatic} now — usage left {usage}",
