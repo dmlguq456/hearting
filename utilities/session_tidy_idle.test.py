@@ -1875,7 +1875,9 @@ class UnifiedIdleTests(unittest.TestCase):
                 mock.patch.object(clear,"_start_helper") as helper:
             for harness in ("claude","codex","opencode"):
                 sid="native-"+harness
-                self.assertEqual(st.run_hook(harness,"compact",sid,cwd=str(self.cwd),phase="before"), "")
+                # At most the declared reply language; never card instructions.
+                self.assertEqual(st.run_hook(harness,"compact",sid,cwd=str(self.cwd),phase="before"),
+                                 st._reply_summary_line())
                 self.assertEqual(st.run_hook(harness,"compact",sid,cwd=str(self.cwd),phase="after",
                                             compact_summary="native summary",compact_context={"trigger":"auto"}), "")
                 seat=st.resolve_seat(harness,str(self.cwd),sid=sid)
