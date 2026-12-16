@@ -1465,6 +1465,7 @@ def allocation_warnings(config, config_path=None):
 
 
 PREVIEW_OWNER_PROFILE = "deep"
+PREVIEW_WIDE_PROFILE = "balanced"
 PREVIEW_LIGHT_PROFILE = "light"
 
 
@@ -1514,15 +1515,24 @@ def allocation_preview(config, *, t=None, now=None) -> list[str]:
                          capacity.windows_score([(100.0 - left, now + hours * hour, week)], now))
         return out
 
+    def later(policy):
+        """Candidates in a band after the first band that has any: ranked after the others."""
+        first = next((band for band in QUALITY_BANDS if policy[band]), None)
+        return {h for band in QUALITY_BANDS if band != first for h in policy[band]} if first else set()
+
     def scene(key, label, scores, counts, *, policy=owner_policy, profile=PREVIEW_OWNER_PROFILE, depth=1,
-              target="owner", resets=None):
+              target="owner", resets=None, tier=PREVIEW_OWNER_PROFILE):
+        names = members(policy)
+        scores = {name: scores.get(name) for name in names}
         choice = work_intent.automatic_choice(
             {**route, "dispatch_allocation": allocation}, policy, depth, scores, enabled=enabled,
-            profile=profile, owner_like=depth == 1, counts=counts)
-        names = [name for name in scores]
+            profile=profile, owner_like=depth == 1, counts={name: counts.get(name, 0) for name in names})
+        behind = later(policy)
         facts = [t("allocation.preview.usage", usage=usage_words(
                      names, {name: capacity.raw_headroom(scores, name) for name in names}, t)),
-                 t("allocation.preview.recent", counts=" · ".join(f"{name} {counts.get(name, 0)}" for name in names))]
+                 t("allocation.preview.recent", counts=" · ".join(
+                     f"{name} {counts.get(name, 0)}" + (t("allocation.preview.later") if name in behind else "")
+                     for name in names))]
         if resets:
             facts.append(t("allocation.preview.resets", resets=" · ".join(
                 f"{name} " + (t("allocation.preview.hours", hours=f"{hours:g}") if hours is not None
@@ -1530,7 +1540,8 @@ def allocation_preview(config, *, t=None, now=None) -> list[str]:
         if not choice or not choice[0].name:
             return None
         line = automatic_line(target, choice[0].name, choice[0].reason, t)
-        lines.append(f"preview.{key}=" + t("allocation.preview.line", scene=label, facts=" · ".join(facts), line=line))
+        title = t("allocation.preview.tier", scene=label, tier=tier) if target == "owner" else label
+        lines.append(f"preview.{key}=" + t("allocation.preview.line", scene=title, facts=" · ".join(facts), line=line))
         return choice[0].name
 
     if len(owners) == 1:
@@ -1542,8 +1553,14 @@ def allocation_preview(config, *, t=None, now=None) -> list[str]:
     loser = b if winner == a else a
     scene("near_limit", t("allocation.preview.near_limit", harness=winner),
           {winner: max(gate - 3, 1.0), loser: gate + 10}, even)
-    scene("all_near_limit", t("allocation.preview.all_near_limit"),
-          {winner: max(gate - 8, 1.0), loser: max(gate - 3, 2.0)}, even)
+    low = {winner: max(gate - 8, 1.0), loser: max(gate - 3, 2.0)}
+    scene("all_near_limit", t("allocation.preview.all_near_limit"), low, even)
+    wide_policy = restrict_harness_policy(query_profile_policy(config, PREVIEW_WIDE_PROFILE), enabled)
+    if set(members(wide_policy)) - set(owners):
+        # The tier most code work runs its owner in may have a later candidate the deep tier has not:
+        # the same scarce gauges can pick it there, and the card shows that tier's answer.
+        scene("all_near_limit_" + PREVIEW_WIDE_PROFILE, t("allocation.preview.all_near_limit"), low, even,
+              policy=wide_policy, profile=PREVIEW_WIDE_PROFILE, tier=PREVIEW_WIDE_PROFILE)
     soon = {loser: (45.0, 2.0), winner: (45.0, 96.0)}
     scene("reset_soon", t("allocation.preview.reset_soon", harness=loser), scored(soon), even,
           resets={loser: 2.0, winner: 96.0})
@@ -1563,8 +1580,9 @@ def allocation_preview(config, *, t=None, now=None) -> list[str]:
     facts = " · ".join([t("allocation.preview.usage", usage=usage_words([loser, winner], named_scores, t)),
                         t("allocation.preview.recent", counts=f"{loser} 5 · {winner} 5")])
     for line in named[:1] or [t("allocation.preview.no_line")]:
-        lines.append("preview.named=" + t("allocation.preview.line", scene=t("allocation.preview.named", harness=loser),
-                                          facts=facts, line=line))
+        lines.append("preview.named=" + t("allocation.preview.line", scene=t(
+            "allocation.preview.tier", scene=t("allocation.preview.named", harness=loser), tier=PREVIEW_OWNER_PROFILE),
+            facts=facts, line=line))
     return lines
 
 

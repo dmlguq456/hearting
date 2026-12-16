@@ -589,9 +589,10 @@ class FrameTopDeclarationTest(unittest.TestCase):
                     declared=set(rank), predecessor=predecessor, owner_order=rank)
                 self.assertEqual(code, 0, out)
                 self.assertEqual(Path(launch.call_args.args[0][0]).parts[-3], expected)
-                # The receipt says why: the refused harness was left out, then the owner order decided.
-                self.assertIn("allocation_reason=" + ("retry-without-refused+owner-order" if expected == "claude"
-                                                      else "owner-order") + "\n", out)
+                # The receipt says why: the owner order puts codex first; with codex left out for its
+                # refusal, claude over opencode takes the order and its usage left together.
+                self.assertIn("allocation_reason=" + ("retry-without-refused+owner-order+more-usage-left"
+                                                      if expected == "claude" else "owner-order") + "\n", out)
 
     def test_only_rejected_candidate_reports_why_it_cannot_be_replayed(self):
         code, out, launch, _probe = self.run_selector(

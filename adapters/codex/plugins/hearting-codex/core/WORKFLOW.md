@@ -935,11 +935,15 @@ are placed together at launch and get no `검토:` line.
 
 When no owner harness was named, `[경로]` also prints one
 `하네스: owner <harness> · <reason> — 남은 사용량 …` line: the harness automatic
-allocation chose and the reason the selection itself gave (a closed code from
-`utilities/dispatch_allocation.py` `REASON_CODES`, in the user's language; a
-path without one reads `자동 배분`). It reads `(예정)` until the start's owner
-receipt (`allocation_reason=`) names the harness that ran. It is information
-only: copy it and ask nothing.
+allocation chose and why, as closed codes from `utilities/dispatch_allocation.py`
+`REASON_CODES` in the user's language. A reason is a fact that, set equal
+between that harness and the one it was compared with, would change the pick
+(`harness-capacity.choose`); a rule that outranks the automatic order (a pin, a
+closure check) names itself. A reason about a reset adds that side's time to
+reset. Without what decides (recent attempts unread) the line reads
+`자동 배분`. It reads `(예정)` until the start's owner receipt
+(`allocation_reason=`) names the harness that ran. It is information only:
+copy it and ask nothing.
 
 **Small-work confirmation (SD-136).** User-authored turns receive the card even
 for `direct` or `solo` (`quick`). A received peer envelope (the existing

@@ -204,13 +204,14 @@ def _batch_route(allocation, *, review=False, pin=None, policy=None, second_poli
 
 
 @contextlib.contextmanager
-def batch_patches(batch, scores, counts, limited=(), enabled=HARNESSES):
+def batch_patches(batch, scores, counts, limited=(), enabled=HARNESSES, ordinal=None):
     def resolve(route, node, adapter, parent_identity=None):
         if adapter not in HARNESSES:
             raise batch.DISPATCH_NODE.DispatchNodeError("dispatch-evidence-no-eligible-fallback", adapter=adapter)
         return batch.DISPATCH_NODE.CheckedSelection({"status": "supported", "child_harness": adapter},
                                                     {"child_harness": adapter, "status": "supported"},
-                                                    "same-harness-headless", 1 + HARNESSES.index(adapter))
+                                                    "same-harness-headless",
+                                                    1 + HARNESSES.index(adapter) if ordinal is None else ordinal)
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(batch.DISPATCH_NODE, "current_launch_defaults",
                                               return_value={"schema_version": 4}))
@@ -309,6 +310,16 @@ DA = load(ROOT, "dispatch_allocation.py", "reason_allocation")
 TWO = POLICIES["two"]
 EVEN = {"claude": 0, "codex": 0, "opencode": 0}
 OK = dict.fromkeys(HARNESSES, "ok")
+WEEK = 7 * 24 * 3600.0
+NOW = 1_000_000.0
+# The user's owner settings: claude preferred at 0.85, codex weight 0.5, exponent 2, gate 85.
+USER_OWNER = {"preferred": "claude", "affinity_weight": 0.85, "headroom_exponent": 2,
+              "harness_weights": {"codex": 0.5, "opencode": 0.2}}
+
+
+def reset(left, hours):
+    """A gauge with `left` % left whose one-week window resets in `hours`."""
+    return CAP.windows_score([(100.0 - left, NOW + hours * 3600, WEEK)], NOW)
 
 
 def choose(scores, *, policy=TWO, counts=EVEN, states=OK, strategy="balanced", gate=85, order=HARNESSES, **extra):
@@ -316,17 +327,129 @@ def choose(scores, *, policy=TWO, counts=EVEN, states=OK, strategy="balanced", g
                       usage_gate_used_percent=gate, **extra)
 
 
-class ReasonIsTheDecidingFactTest(unittest.TestCase):
-    """For each code: an input that yields it, and the same input with only that fact changed
-    picks another harness."""
+# ---------------------------------------------------------------------------
+# The rule, written out here on its own so the tests do not read it back from the code:
+# set each named term equal between the chosen harness and the one it was compared with,
+# put the chosen harness last in the set order (ties go against it), and select again.
+# ---------------------------------------------------------------------------
 
-    def assertReason(self, choice, name, codes):
+def _factor(value):
+    raw = getattr(value, "raw_headroom", value)
+    if value is None or raw is None or float(raw) == 0 or float(value) == float(raw):
+        return 1.0
+    return float(value) / float(raw)
+
+
+def _plain(raw, factor):
+    if raw is None:
+        return None
+    adjusted = float(raw) * factor
+    return CAP._CapacityScore(adjusted, float(raw)) if adjusted != float(raw) else float(raw)
+
+
+def _raw(value):
+    return getattr(value, "raw_headroom", value)
+
+
+def _multiplier(name, members, preferred, weight):
+    if preferred is None or preferred not in members or weight == 0.5 or len(members) == 1:
+        return 1.0
+    return weight if name == preferred else (1.0 - weight) / (len(members) - 1)
+
+
+def equalized(kw, head, steps):
+    """`kw` (the shared selector's inputs) with every term in `steps` set equal; see above."""
+    kw = {**kw, "policy": {key: (list(value) if isinstance(value, list) else value)
+                           for key, value in kw["policy"].items()},
+          "scores": dict(kw["scores"]), "counts": dict(kw["counts"]),
+          "harness_weights": dict(kw.get("harness_weights") or {})}
+    kw["declared_order"] = [name for name in kw["declared_order"] if name != head] + [head]
+    names = {step.partition(":")[0] for step in steps}
+    original = dict(kw["scores"])
+    bands = ("primary", "relief", "last_resort")
+    band_of = {name: band for band in bands for name in kw["policy"].get(band, [])}
+    bias = None
+    for step in steps:
+        name, _sep, other = step.partition(":")
+        if name == "unknown":
+            source, target = (other, head) if original.get(head) is None else (head, other)
+            kw["scores"][target] = original.get(source)
+        elif name == "raw":
+            kw["scores"][head] = _plain(_raw(original[other]), 1.0 if "reset-own" in names else _factor(original[head]))
+        elif name == "reset-own" and "raw" not in names:
+            kw["scores"][head] = _plain(_raw(original[head]), 1.0)
+        elif name == "reset-other":
+            kw["scores"][other] = _plain(_raw(original[other]), 1.0)
+        elif name == "count":
+            kw["counts"][head] = kw["counts"].get(other, 0)
+        elif name == "share":
+            members = [n for n in kw["policy"][band_of[head]]
+                       if not str(kw["states"].get(n, "unknown")).startswith("limited")]
+            pref, weight = kw.get("preferred"), kw.get("affinity_weight", 0.5)
+            mine = _multiplier(head, members, pref, weight)
+            kw["harness_weights"][head] = (_multiplier(other, members, pref, weight)
+                                           * kw["harness_weights"].get(other, 1.0) / mine)
+        elif name in ("gate", "all-gated"):
+            kw["usage_gate_used_percent"] = 101
+        elif name == "band":
+            for band in bands:
+                kw["policy"][band] = [n for n in kw["policy"].get(band, []) if n != other]
+            kw["policy"][band_of[head]] = kw["policy"][band_of[head]] + [other]
+        elif name == "promote":
+            kw["policy"]["promote_relief_below"] = 0
+        elif name == "owner-order":
+            kw["preference_order"] = None
+        elif name == "preference":
+            kw["preferred"] = None
+        elif name == "bias":
+            bias = ""
+    return kw, bias
+
+
+def reselect(kw, head, steps):
+    kw, bias = equalized(kw, head, steps)
+    env = {"HARNESS_CAPACITY_BIAS": bias} if bias is not None else {}
+    with mock.patch.dict(os.environ, env):
+        return CAP.select(kw.pop("policy"), kw.pop("states"), kw.pop("counts"), kw.pop("declared_order"),
+                          kw.pop("scores"), **kw)[0]
+
+
+def stated_terms_decide(test, kw, choice):
+    """The rule's check: each stated term alone changes the pick, or (two terms) both together do."""
+    steps = choice.reason["facts"]["step"]
+    head = choice.name
+    alone = [reselect(kw, head, (step,)) != head for step in steps]
+    if all(alone):
+        return
+    test.assertEqual(len(steps), 2, (kw, choice.reason))
+    test.assertNotEqual(reselect(kw, head, tuple(steps)), head, (kw, choice.reason))
+
+
+def inputs(scores, *, policy=TWO, counts=EVEN, states=OK, strategy="balanced", gate=85, order=HARNESSES, **extra):
+    return {"policy": policy, "states": states, "counts": counts, "declared_order": list(order), "scores": scores,
+            "strategy": strategy, "usage_gate_used_percent": gate, **extra}
+
+
+class ReasonIsTheDecidingFactTest(unittest.TestCase):
+    """Each code: an input that yields it, the same input with only that fact set equal picks another
+    harness, and an input where the fact is true but did not decide, where the code must not appear."""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ, {"HARNESS_CAPACITY_BIAS": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def check(self, kw, name, codes, *, absent=()):
+        choice = CAP.choose(kw["policy"], kw["states"], kw["counts"], kw["declared_order"], kw["scores"],
+                            **{k: v for k, v in kw.items()
+                               if k not in ("policy", "states", "counts", "declared_order", "scores")})
         self.assertEqual(choice.name, name, choice.reason)
         self.assertEqual(choice.reason["codes"], codes, choice.reason)
-        self.assertEqual(choice.reason["facts"]["chosen"], name)
-
-    def flips(self, before, after):
-        self.assertNotEqual(before.name, after.name, (before.reason, after.reason))
+        for code in absent:
+            self.assertNotIn(code, choice.reason["codes"])
+        if codes and codes != ["only-one"]:
+            stated_terms_decide(self, kw, choice)
+        return choice
 
     def test_select_returns_the_same_four_values_as_choose(self):
         scores = {"claude": 60.0, "codex": 40.0, "opencode": 10.0}
@@ -336,117 +459,120 @@ class ReasonIsTheDecidingFactTest(unittest.TestCase):
 
     def test_only_one(self):
         limited = {**OK, "codex": "limited(test)"}
-        scores = {"claude": 40.0, "codex": 80.0}
-        self.assertReason(choose(scores, states=limited), "claude", ["only-one"])
-        self.assertEqual(choose(scores, states=limited).reason["facts"]["excluded"], {"codex": "limited(test)"})
-        self.flips(choose(scores, states=limited), choose(scores))
-
-    def test_a_gated_harness_that_would_lose_anyway_is_not_the_reason(self):
-        # codex leads on usage with or without the gate: usage is what decided
-        far = choose({"claude": 10.0, "codex": 60.0})
-        self.assertReason(far, "codex", ["more-usage-left"])
-        self.flips(far, choose({"claude": 60.0, "codex": 10.0}))
-
-    def test_others_near_limit(self):
-        # claude would win on recent attempts once it is outside the gate
-        counts = {"claude": 0, "codex": 9}
-        near = choose({"claude": 10.0, "codex": 60.0}, counts=counts)
-        self.assertReason(near, "codex", ["others-near-limit"])
-        self.assertEqual(near.reason["facts"]["against"], "claude")
-        self.flips(near, choose({"claude": 20.0, "codex": 60.0}, counts=counts))
-
-    def test_others_near_limit_when_the_gate_passes_the_harness_this_tier_uses_first(self):
-        first = {**POLICIES["relief"], "promote_relief_below": 0}   # claude first, codex after it
-        near = choose({"claude": 10.0, "codex": 60.0}, policy=first)
-        self.assertReason(near, "codex", ["others-near-limit"])
-        self.flips(near, choose({"claude": 20.0, "codex": 60.0}, policy=first))
-
-    def test_all_near_limit_takes_the_most_usage_left(self):
-        low = choose({"claude": 12.0, "codex": 8.0})
-        self.assertReason(low, "claude", ["all-near-limit", "more-usage-left"])
-        self.flips(low, choose({"claude": 12.0, "codex": 14.0}))
+        choice = self.check(inputs({"claude": 40.0, "codex": 80.0}, states=limited), "claude", ["only-one"])
+        self.assertEqual(choice.reason["facts"]["excluded"], {"codex": "limited(test)"})
+        self.assertEqual(choose({"claude": 40.0, "codex": 80.0}).name, "codex")
 
     def test_more_usage_left(self):
-        more = choose({"claude": 80.0, "codex": 40.0})
-        self.assertReason(more, "claude", ["more-usage-left"])
-        self.flips(more, choose({"claude": 40.0, "codex": 80.0}))
-        capacity_aware = choose({"claude": 80.0, "codex": 40.0}, strategy="capacity-aware")
-        self.assertReason(capacity_aware, "claude", ["more-usage-left"])
-        self.flips(capacity_aware, choose({"claude": 40.0, "codex": 80.0}, strategy="capacity-aware"))
+        self.check(inputs({"claude": 80.0, "codex": 40.0}), "claude", ["more-usage-left"])
+        self.check(inputs({"claude": 80.0, "codex": 40.0}, strategy="capacity-aware"), "claude", ["more-usage-left"])
+
+    def test_more_usage_left_is_not_said_when_a_reset_decided(self):
+        # R1: codex 46% · claude 45% resetting in 150h. The 1-point gap does not decide: with the
+        # same quota left codex still goes first; without claude's long reset claude would.
+        choice = self.check(inputs({"claude": reset(45.0, 150), "codex": 46.0}, **USER_OWNER), "codex",
+                            ["other-resets-later"], absent=["more-usage-left"])
+        self.assertEqual(choice.reason["facts"]["reset_hours"], {"claude": 150})
+        self.check(inputs({"claude": reset(45.0, 150), "codex": 44.0}, **USER_OWNER), "codex",
+                   ["other-resets-later"], absent=["more-usage-left"])
+
+    def test_others_near_limit(self):
+        # claude would win on recent attempts once it is outside the gate; codex also has more left
+        # (set equal at 10% both are past the gate and the order goes to claude), so both are said.
+        self.check(inputs({"claude": 10.0, "codex": 60.0}, counts={"claude": 0, "codex": 9}), "codex",
+                   ["others-near-limit", "more-usage-left"])
+        first = {**POLICIES["relief"], "promote_relief_below": 0}   # claude first, codex after it
+        self.check(inputs({"claude": 10.0, "codex": 60.0}, policy=first), "codex",
+                   ["others-near-limit", "more-usage-left"])
+
+    def test_the_gate_is_not_said_when_the_other_would_lose_anyway(self):
+        # Without the gate codex still wins on usage: the gate is true of claude but did not decide.
+        self.check(inputs({"claude": 10.0, "codex": 60.0}, **USER_OWNER), "codex", ["more-usage-left"],
+                   absent=["others-near-limit"])
+
+    def test_a_limit_lifted_by_a_near_reset_is_said_beside_the_gate(self):
+        # R2: codex 10% left but resetting in 24h is outside the gate, claude 14% is past it.
+        choice = self.check(inputs({"claude": 14.0, "codex": reset(10.0, 24)}, **USER_OWNER), "codex",
+                            ["others-near-limit", "limit-lifted-by-reset"], absent=["more-usage-left"])
+        self.assertEqual(choice.reason["facts"]["against"], ["claude"])
+        self.assertEqual(choice.reason["facts"]["reset_hours"], {"codex": 24})
+
+    def test_every_gated_harness_is_named(self):
+        # Two of three past the gate: both are named; the gate-free order is the real order, which
+        # puts claude (the preferred) first, not the one with more left.
+        policy = POLICIES["tail"]
+        choice = self.check(inputs({"claude": 7.0, "codex": 12.0, "opencode": 50.0}, policy=policy, **USER_OWNER),
+                            "opencode", ["others-near-limit", "more-usage-left"])
+        self.assertEqual(sorted(choice.reason["facts"]["against"]), ["claude", "codex"])
+        self.assertEqual(reselect(inputs({"claude": 7.0, "codex": 12.0, "opencode": 50.0}, policy=policy,
+                                         **USER_OWNER), "opencode", ("gate",)), "claude")
+
+    def test_all_near_limit(self):
+        self.check(inputs({"claude": 12.0, "codex": 8.0}), "claude", ["more-usage-left"])
+        self.check(inputs({"claude": 12.0, "codex": 8.0}, counts={"claude": 6, "codex": 0}), "claude",
+                   ["all-near-limit", "more-usage-left"])
 
     def test_resets_soon(self):
-        now = 1_000_000.0
-        soon = CAP.windows_score([(55.0, now + 2 * 3600, 7 * 24 * 3600.0)], now)   # 45 left, resets in 2h
-        resetting = choose({"claude": soon, "codex": 50.0})
-        self.assertReason(resetting, "claude", ["resets-soon"])
-        self.assertEqual(resetting.reason["facts"]["usage"], {"claude": 45.0, "codex": 50.0})
-        self.flips(resetting, choose({"claude": 45.0, "codex": 50.0}))   # the same gauge without its reset time
+        choice = self.check(inputs({"claude": reset(45.0, 2), "codex": 50.0}), "claude", ["resets-soon"],
+                            absent=["more-usage-left"])
+        self.assertEqual(choice.reason["facts"]["reset_hours"], {"claude": 2})
 
     def test_other_resets_later(self):
-        now = 1_000_000.0
-        late = CAP.windows_score([(45.0, now + 150 * 3600, 7 * 24 * 3600.0)], now)  # 55 left, resets in 150h
-        saved = choose({"claude": 50.0, "codex": late})
-        self.assertReason(saved, "claude", ["other-resets-later"])
-        self.flips(saved, choose({"claude": 50.0, "codex": 55.0}))
+        self.check(inputs({"claude": 50.0, "codex": reset(55.0, 150)}), "claude", ["other-resets-later"],
+                   absent=["more-usage-left"])
 
     def test_usage_unknown_counts_as_half(self):
-        unknown = choose({"claude": None, "codex": 30.0})
-        self.assertReason(unknown, "claude", ["usage-unknown"])
-        self.flips(unknown, choose({"claude": 20.0, "codex": 30.0}))
+        self.check(inputs({"claude": None, "codex": 30.0}, order=("codex", "claude", "opencode")), "claude",
+                   ["usage-unknown"])
 
     def test_set_share(self):
-        weighted = choose({"claude": 60.0, "codex": 60.0}, harness_weights={"codex": 0.5})
-        self.assertReason(weighted, "claude", ["set-share"])
-        self.flips(weighted, choose({"claude": 60.0, "codex": 60.0}, harness_weights={"claude": 0.5}))
-        preferred = choose({"claude": 60.0, "codex": 60.0}, preferred="codex", affinity_weight=0.85)
-        self.assertReason(preferred, "codex", ["set-share"])
-        self.flips(preferred, choose({"claude": 60.0, "codex": 60.0}, preferred="claude", affinity_weight=0.85))
+        self.check(inputs({"claude": 60.0, "codex": 60.0}, harness_weights={"codex": 0.5}), "claude", ["set-share"])
+        self.check(inputs({"claude": 60.0, "codex": 60.0}, preferred="codex", affinity_weight=0.85), "codex",
+                   ["set-share"])
 
     def test_fewer_recent(self):
-        recent = choose({"claude": 60.0, "codex": 60.0}, counts={"claude": 3, "codex": 1})
-        self.assertReason(recent, "codex", ["fewer-recent"])
-        self.flips(recent, choose({"claude": 60.0, "codex": 60.0}, counts={"claude": 1, "codex": 3}))
+        self.check(inputs({"claude": 60.0, "codex": 60.0}, counts={"claude": 3, "codex": 1}), "codex",
+                   ["fewer-recent"])
 
-    def test_two_facts_together(self):
-        both = choose({"claude": 80.0, "codex": 40.0}, counts={"claude": 0, "codex": 2})
-        self.assertReason(both, "claude", ["more-usage-left", "fewer-recent"])
-        self.flips(both, choose({"claude": 40.0, "codex": 80.0}, counts={"claude": 2, "codex": 0}))
+    def test_two_facts_each_deciding(self):
+        self.check(inputs({"claude": 80.0, "codex": 40.0}, counts={"claude": 0, "codex": 9}), "claude",
+                   ["more-usage-left", "fewer-recent"])
 
     def test_tie_order(self):
-        tie = choose({"claude": 60.0, "codex": 60.0})
-        self.assertReason(tie, "claude", ["tie-order"])
-        self.flips(tie, choose({"claude": 60.0, "codex": 60.0}, order=("codex", "claude", "opencode")))
+        self.check(inputs({"claude": 60.0, "codex": 60.0}), "claude", ["tie-order"])
+        self.check(inputs({"claude": 60.0, "codex": 60.0}, order=("codex", "claude", "opencode")), "codex",
+                   ["tie-order"])
+
+    def test_a_tie_is_only_the_order(self):
+        # Already tied: no other term is said, though each "set equal" would leave the tie to the order.
+        self.check(inputs({"claude": 60.0, "codex": 60.0}, counts={"claude": 2, "codex": 2}), "claude", ["tie-order"],
+                   absent=["fewer-recent", "more-usage-left"])
 
     def test_first_in_order(self):
         policy = {"primary": ["claude"], "relief": [], "last_resort": ["opencode"], "promote_relief_below": 0}
-        first = choose({"claude": 40.0, "opencode": 90.0}, policy=policy)
-        self.assertReason(first, "claude", ["first-in-order"])
-        self.flips(first, choose({"claude": 40.0, "opencode": 90.0}, policy={**policy, "primary": ["claude", "opencode"],
-                                                                              "last_resort": []}))
+        self.check(inputs({"claude": 40.0, "opencode": 90.0}, policy=policy), "claude", ["first-in-order"])
 
     def test_first_choice_low(self):
-        low = choose({"claude": 20.0, "codex": 60.0}, policy=POLICIES["relief"])
-        self.assertReason(low, "codex", ["first-choice-low"])
-        self.flips(low, choose({"claude": 40.0, "codex": 60.0}, policy=POLICIES["relief"]))
+        # codex at claude's 20% would still go first: claude is below the floor either way
+        self.check(inputs({"claude": 20.0, "codex": 60.0}, policy=POLICIES["relief"]), "codex",
+                   ["first-choice-low"], absent=["more-usage-left"])
 
     def test_owner_order(self):
-        ordered = choose({"claude": 60.0, "codex": 60.0}, preference_order=["codex", "claude"])
-        self.assertReason(ordered, "codex", ["owner-order"])
-        self.flips(ordered, choose({"claude": 60.0, "codex": 60.0}, preference_order=["claude", "codex"]))
+        self.check(inputs({"claude": 60.0, "codex": 60.0}, preference_order=["codex", "claude"]), "codex",
+                   ["owner-order"])
 
-    def test_kind_preference(self):
-        hoisted = choose({"claude": 80.0, "codex": 60.0}, strategy="capacity-aware", preferred="codex",
-                         affinity_weight=0.65)
-        self.assertReason(hoisted, "codex", ["kind-preference"])
-        self.flips(hoisted, choose({"claude": 80.0, "codex": 40.0}, strategy="capacity-aware", preferred="codex",
-                                   affinity_weight=0.65))
+    def test_owner_and_worker_preference(self):
+        kw = inputs({"claude": 80.0, "codex": 60.0}, strategy="capacity-aware", preferred="codex", affinity_weight=0.65)
+        choice = CAP.choose(TWO, OK, EVEN, list(HARNESSES), kw["scores"], strategy="capacity-aware",
+                            usage_gate_used_percent=85, preferred="codex", affinity_weight=0.65, preferred_for="owner")
+        self.assertEqual((choice.name, choice.reason["codes"]), ("codex", ["owner-preference"]))
+        self.check(kw, "codex", ["worker-preference"])
 
     def test_env_bias(self):
         with mock.patch.dict(os.environ, {"HARNESS_CAPACITY_BIAS": "codex"}):
             biased = choose({"claude": 80.0, "codex": 60.0})
-        self.assertReason(biased, "codex", ["env-bias"])
-        with mock.patch.dict(os.environ, {"HARNESS_CAPACITY_BIAS": ""}):
-            self.flips(biased, choose({"claude": 80.0, "codex": 60.0}))
+        self.assertEqual((biased.name, biased.reason["codes"]), ("codex", ["env-bias"]))
+        self.assertEqual(choose({"claude": 80.0, "codex": 60.0}).name, "claude")
 
     def test_light_work(self):
         import work_intent as WI
@@ -456,14 +582,22 @@ class ReasonIsTheDecidingFactTest(unittest.TestCase):
         route = {"dispatch_allocation": allocation}
         scores = {"claude": 60.0, "codex": 60.0, "opencode": None}
         light, _order = WI.automatic_choice(route, TWO, 2, scores, enabled=HARNESSES, profile="light",
-                                             counts={"claude": 3, "codex": 1})
-        self.assertReason(light, "codex", ["light-even", "fewer-recent"])
-        self.flips(light, WI.automatic_choice(route, TWO, 2, scores, enabled=HARNESSES, profile="light",
-                                               counts={"claude": 1, "codex": 3})[0])
-        # the same facts outside light work keep the set shares, which then decide
-        deep, _order = WI.automatic_choice(route, TWO, 2, scores, enabled=HARNESSES, profile="deep",
                                             counts={"claude": 3, "codex": 1})
-        self.assertReason(deep, "claude", ["set-share"])
+        # The set share (codex 0.2) would have picked claude: leaving it out decided, so it is said.
+        self.assertEqual((light.name, light.reason["codes"]), ("codex", ["light-even", "fewer-recent"]))
+        self.assertEqual(light.reason["facts"]["light_shares_pick"], "claude")
+        allocation["harness_weights"] = {"claude": 0.2}
+        light, _order = WI.automatic_choice(route, TWO, 2, scores, enabled=HARNESSES, profile="light",
+                                            counts={"claude": 3, "codex": 1})
+        # With the shares kept codex would go first anyway: light work changed nothing, so not said.
+        self.assertEqual((light.name, light.reason["codes"]), ("codex", ["fewer-recent"]))
+
+    def test_without_recent_counts_nothing_is_said(self):
+        import work_intent as WI
+        route = {"dispatch_allocation": {"strategy": "balanced", "window": 30, "usage_gate_used_percent": 85,
+                                         "harness_order": list(HARNESSES)}}
+        choice, _order = WI.automatic_choice(route, TWO, 1, {"claude": 80.0, "codex": 40.0}, enabled=HARNESSES)
+        self.assertEqual((choice.name, choice.reason), ("claude", None))
 
     def test_least_recent_attempts_ranking(self):
         ranked, reason = DA.rank_harnesses_with_reason(["claude", "codex"], {"claude": 2, "codex": 0})
@@ -476,8 +610,184 @@ class ReasonIsTheDecidingFactTest(unittest.TestCase):
         self.assertIsNone(choose({"claude": 60.0, "codex": 60.0}, states=dict.fromkeys(HARNESSES, "limited(x)")).reason)
 
 
+def random_select_inputs(rng):
+    values = [None, 0.0, 5.0, 12.0, 14.0, 15.0, 16.0, 25.0, 40.0, 45.0, 50.0, 60.0, 80.0, 100.0]
+
+    def gauge():
+        roll = rng.random()
+        if roll < 0.25:
+            return reset(rng.choice([5.0, 10.0, 14.0, 30.0, 45.0, 60.0]), rng.choice([1, 2, 24, 80, 150]))
+        return rng.choice(values)
+
+    bands = {"primary": [], "relief": [], "last_resort": []}
+    for name in rng.sample(HARNESSES, rng.randint(1, 3)):
+        bands[rng.choice(["primary", "primary", "relief", "last_resort"])].append(name)
+    bands["promote_relief_below"] = rng.choice([0, 0, 30, 60])
+    return inputs({name: gauge() for name in HARNESSES}, policy=bands,
+                  counts={name: rng.choice([0, 0, 1, 2, 5, 9]) for name in HARNESSES},
+                  states={name: rng.choice(["ok"] * 8 + ["limited(x)"]) for name in HARNESSES},
+                  strategy=rng.choice(["balanced", "balanced", "capacity-aware"]),
+                  gate=rng.choice([85, 85, 90, 50]), order=rng.sample(HARNESSES, 3),
+                  preferred=rng.choice([None, "claude", "codex"]), affinity_weight=rng.choice([0.5, 0.65, 0.85]),
+                  headroom_exponent=rng.choice([1, 2]),
+                  harness_weights=rng.choice([None, {"codex": 0.5}, {"codex": 0.5, "opencode": 0.2}]),
+                  preference_order=rng.choice([None, None, rng.sample(HARNESSES, 3)]))
+
+
+class StatedTermsDecideTest(unittest.TestCase):
+    """The rule over thousands of random inputs: set what the line says equal, select again, and
+    another harness must win (the shared selector, the stage order, the batch placement)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"FLEET_USAGE_STATE_DIR": str(Path(tmp.name) / "usage"),
+                                           "AGENT_DISPATCH_JOBS": str(Path(tmp.name) / "jobs.log"),
+                                           "HARNESS_CAPACITY_BIAS": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_the_shared_selector(self):
+        import random
+        rng = random.Random(1217)
+        checked = 0
+        for _case in range(3000):
+            kw = random_select_inputs(rng)
+            choice = CAP.choose(kw["policy"], kw["states"], kw["counts"], kw["declared_order"], kw["scores"],
+                                **{k: v for k, v in kw.items()
+                                   if k not in ("policy", "states", "counts", "declared_order", "scores")})
+            if choice.name is None or not choice.reason["codes"] or choice.reason["codes"] == ["only-one"]:
+                continue
+            stated_terms_decide(self, kw, choice)
+            checked += 1
+        self.assertGreater(checked, 1000)
+
+    def test_the_stage_order(self):
+        import random
+        stage = load(ROOT, "stage-dispatch-fallback.py", "reason_property_stage")
+        rng = random.Random(1218)
+        checked = 0
+        for _case in range(1500):
+            kw = random_select_inputs(rng)
+            allocation = {"strategy": kw["strategy"], "window": 30, "usage_gate_used_percent": kw["usage_gate_used_percent"],
+                          "harness_order": kw["declared_order"], "depth_affinity_weight": kw["affinity_weight"],
+                          "usage_headroom_exponent": kw["headroom_exponent"]}
+            if kw["preferred"]:
+                allocation["depth_affinity"] = {"worker": kw["preferred"]}
+            if kw["harness_weights"]:
+                allocation["harness_weights"] = dict(kw["harness_weights"])
+            node = _stage_node(kw["policy"])
+            states = {name: ("limited(x)" if str(state).startswith("limited") else "ok")
+                      for name, state in kw["states"].items()}
+
+            def head(allocation, policy, scores, counts):
+                with stage_patches(stage, scores, counts, states):
+                    ordered, context = stage.ordered_fallback_hops(
+                        _stage_route(allocation), {**node, "harness_policy": policy}, Path(os.devnull))
+                return (ordered[0]["candidates"][0]["child_harness"] if ordered else None), context
+
+            chosen, context = head(allocation, kw["policy"], kw["scores"], kw["counts"])
+            reason = (context or {}).get("reason")
+            if not reason or not reason["codes"] or reason["codes"] == ["only-one"]:
+                continue
+            self.assertEqual(reason["facts"]["chosen"], chosen)
+            steps = reason["facts"]["step"]
+
+            def again(steps):
+                cf, _bias = equalized({**kw, "states": states}, chosen, steps)
+                changed = {**allocation, "usage_gate_used_percent": cf["usage_gate_used_percent"],
+                           "harness_order": cf["declared_order"]}
+                if cf["harness_weights"]:
+                    changed["harness_weights"] = cf["harness_weights"]
+                if cf["preferred"] is None:
+                    changed.pop("depth_affinity", None)
+                return head(changed, cf["policy"], cf["scores"], cf["counts"])[0]
+
+            if not all(again((step,)) != chosen for step in steps):
+                self.assertEqual(len(steps), 2, reason)
+                self.assertNotEqual(again(tuple(steps)), chosen, reason)
+            checked += 1
+        self.assertGreater(checked, 600)
+
+    def test_the_batch_placement(self):
+        import random
+        batch = load(ROOT, "dispatch-batch.py", "reason_property_batch")
+        rng = random.Random(1219)
+        checked = 0
+        for _case in range(1000):
+            kw = random_select_inputs(rng)
+            allocation = {"strategy": kw["strategy"], "window": 30, "usage_gate_used_percent": kw["usage_gate_used_percent"],
+                          "harness_order": kw["declared_order"], "depth_affinity_weight": kw["affinity_weight"],
+                          "usage_headroom_exponent": kw["headroom_exponent"]}
+            if kw["preferred"]:
+                allocation["depth_affinity"] = {"worker": kw["preferred"]}
+            if kw["harness_weights"]:
+                allocation["harness_weights"] = dict(kw["harness_weights"])
+            review = rng.random() < 0.5
+            limited = tuple(name for name, state in kw["states"].items() if str(state).startswith("limited"))
+
+            def place(allocation, policy, scores, counts):
+                route = _batch_route(allocation, review=review, policy=policy)
+                for node in route["nodes"]:
+                    node["model_profile"] = "balanced-deep"
+                with batch_patches(batch, scores, counts, limited, ordinal=1):
+                    try:
+                        placed, _i, diagnostics = batch.assign_harnesses(
+                            route, route["nodes"], allow_degraded=True, jobs=Path(os.devnull))
+                    except batch.BatchError:
+                        return None, None
+                return tuple(adapter for _n, adapter, _h, _o in placed), diagnostics
+
+            chosen, diagnostics = place(allocation, kw["policy"], kw["scores"], kw["counts"])
+            reason = (diagnostics or {}).get("allocation_reason")
+            if not reason or reason["codes"] in ([], ["only-one"], ["named"]):
+                continue
+            steps = reason["facts"]["step"]
+            if any(step.split(":")[0] == "diversity" for step in steps):
+                continue  # not an input: the score's own term, checked in BatchPathReasonTest
+            runner = tuple(reason["facts"]["against_legs"].values())
+
+            def again(steps):
+                policy = {key: (list(value) if isinstance(value, list) else value)
+                          for key, value in kw["policy"].items()}
+                scores, counts = dict(kw["scores"]), dict(kw["counts"])
+                changed = dict(allocation)
+                weights = dict(allocation.get("harness_weights") or {})
+                for step in steps:
+                    name, _sep, pair = step.partition(":")
+                    head, _sep, other = pair.partition(">")
+                    if name in ("raw", "reset-own", "reset-other", "unknown"):
+                        scores = CAP.equalized_scores(scores, head, other, name)
+                    elif name == "count":
+                        counts[head] = counts.get(other, 0)
+                    elif name == "share":
+                        usable = [n for n in HARNESSES if n not in limited
+                                  and any(n in (policy.get(b) or []) for b in ("primary", "relief", "last_resort"))]
+                        pref, weight = kw["preferred"], kw["affinity_weight"]
+                        weights[head] = (_multiplier(other, usable, pref, weight) * weights.get(other, 1.0)
+                                         / _multiplier(head, usable, pref, weight))
+                        changed["harness_weights"] = weights
+                    elif name == "gate":
+                        changed["usage_gate_used_percent"] = 101
+                    elif name == "band":
+                        everyone = [n for b in ("primary", "relief", "last_resort") for n in policy.get(b) or []]
+                        policy = {"primary": everyone, "relief": [], "last_resort": [], "promote_relief_below": 0}
+                    elif name == "depth":
+                        changed.pop("depth_affinity", None)
+                # ties go to the next-best placement: its first differing harness first in the order
+                first = next(theirs for mine, theirs in zip(chosen, runner) if mine != theirs)
+                changed["harness_order"] = [first] + [n for n in allocation["harness_order"] if n != first]
+                return place(changed, policy, scores, counts)[0]
+
+            if not all(again((step,)) != chosen for step in steps):
+                self.assertEqual(len(steps), 2, reason)
+                self.assertNotEqual(again(tuple(steps)), chosen, reason)
+            checked += 1
+        self.assertGreater(checked, 300)
+
+
 class StagePathReasonTest(unittest.TestCase):
-    """A step after the shared selection that moves the head names itself."""
+    """A rule that outranks the automatic order names itself when it placed the head."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -490,31 +800,42 @@ class StagePathReasonTest(unittest.TestCase):
         self.stage = load(ROOT, "stage-dispatch-fallback.py", "reason_stage")
         self.allocation = _stage_allocations()["balanced"]
 
-    def order(self, *, node=None, scores=None, counts=EVEN, states=OK, pin=None, **kwargs):
+    def order(self, *, node=None, scores=None, counts=EVEN, states=OK, pin=None, allocation=None, **kwargs):
         node = node or _stage_node(TWO)
         with stage_patches(self.stage, scores or {"claude": 80.0, "codex": 40.0, "opencode": None}, counts, states):
-            ordered, context = self.stage.ordered_fallback_hops(_stage_route(self.allocation, pin=pin), node,
-                                                                Path(os.devnull), **kwargs)
+            ordered, context = self.stage.ordered_fallback_hops(_stage_route(allocation or self.allocation, pin=pin),
+                                                                node, Path(os.devnull), **kwargs)
         return [hop["candidates"][0]["child_harness"] for hop in ordered], context
 
     def test_the_selection_reason_reaches_the_stage_context(self):
         rank, context = self.order()
         self.assertEqual((rank[0], context["reason"]["codes"]), ("claude", ["more-usage-left"]))
 
-    def test_a_person_named_harness(self):
+    def test_a_person_named_harness_is_named_even_when_the_order_agrees(self):
         rank, context = self.order(pin="codex")
         self.assertEqual((rank[0], context["reason"]["codes"]), ("codex", ["named"]))
         self.assertEqual(context["reason"]["facts"]["before"], ["more-usage-left"])
-        self.assertEqual(self.order()[0][0], "claude")
+        rank, context = self.order(pin="claude")   # R3: the automatic head is claude too
+        self.assertEqual((rank[0], context["reason"]["codes"]), ("claude", ["named"]))
+        self.assertEqual(context["reason"]["facts"]["against"], [])
 
-    def test_the_stage_set_harness(self):
+    def test_the_stage_set_harness_even_when_the_order_agrees(self):
         rank, context = self.order(node=_stage_node(TWO, affinity="codex"))
         self.assertEqual((rank[0], context["reason"]["codes"]), ("codex", ["stage-affinity"]))
-        self.assertEqual(self.order(node=_stage_node(TWO))[0][0], "claude")
+        rank, context = self.order(node=_stage_node(TWO, affinity="claude"))
+        self.assertEqual((rank[0], context["reason"]["codes"]), ("claude", ["stage-affinity"]))
 
-    def test_the_closure_check_returns_to_the_blocking_reviewer(self):
+    def test_a_stage_set_harness_the_gate_holds_back_names_nothing(self):
+        # balanced: the gate keeps a gated set harness behind an open one; the rule did not apply.
+        rank, context = self.order(node=_stage_node(TWO, affinity="codex"), scores={"claude": 80.0, "codex": 10.0})
+        self.assertEqual(rank[0], "claude")
+        self.assertNotIn("stage-affinity", context["reason"]["codes"])
+
+    def test_the_closure_check_even_when_the_order_agrees(self):
         rank, context = self.order(closure_harness="codex")
         self.assertEqual((rank[0], context["reason"]["codes"]), ("codex", ["closure-reviewer"]))
+        rank, context = self.order(closure_harness="claude")
+        self.assertEqual((rank[0], context["reason"]["codes"]), ("claude", ["closure-reviewer"]))
 
     def test_checks_that_need_no_sandbox(self):
         with mock.patch.object(self.stage, "unsandboxed_harness", side_effect=lambda h: h == "codex"):
@@ -544,7 +865,16 @@ class StagePathReasonTest(unittest.TestCase):
                     parent_identity=parent)
         self.assertEqual(ordered[0]["candidates"][0]["child_harness"], "claude")
         self.assertEqual(context["reason"]["codes"], ["quality-peer"])
-        self.assertEqual(context["reason"]["facts"]["before"], ["more-usage-left"])
+
+    def test_light_work_on_the_stage(self):
+        allocation = {**_stage_allocations()["balanced-user"]}
+        node = _stage_node(TWO, profile="light")
+        rank, context = self.order(node=node, allocation=allocation, scores={"claude": 60.0, "codex": 60.0},
+                                   counts={"claude": 1, "codex": 3})
+        # light work drops codex's 0.5 weight and worker preference; claude has fewer light attempts
+        self.assertEqual(rank[0], "claude")
+        self.assertIn("fewer-recent", context["reason"]["codes"])
+        self.assertIn("light-even", context["reason"]["codes"])
 
     def test_a_later_hop_that_started_says_so(self):
         _rank, context = self.order()
@@ -553,12 +883,13 @@ class StagePathReasonTest(unittest.TestCase):
         self.assertEqual(launched["reason"]["facts"]["planned"], "claude")
         self.assertEqual(self.stage._recompute_verdicts_for_child(context, "claude")["reason"], context["reason"])
 
-    def test_the_stage_receipt_line(self):
-        _rank, context = self.order()
+    def test_the_stage_receipt_lines(self):
+        _rank, context = self.order(scores={"claude": 50.0, "codex": reset(55.0, 150)})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.stage.emit_allocation(context)
-        self.assertIn("allocation_reason=more-usage-left\nallocation_reason_against=codex\n", out.getvalue())
+        self.assertIn("allocation_reason=other-resets-later\nallocation_reason_against=codex\n"
+                      "allocation_reason_reset_hours=codex:150\n", out.getvalue())
 
 
 class BatchPathReasonTest(unittest.TestCase):
@@ -577,53 +908,64 @@ class BatchPathReasonTest(unittest.TestCase):
         with batch_patches(self.batch, scores, counts, limited):
             placed, _independence, diagnostics = self.batch.assign_harnesses(
                 route, route["nodes"], allow_degraded=True, jobs=Path(os.devnull))
-        return [adapter for _node, adapter, _hop, _ordinal in placed], diagnostics["allocation_reason"]
+        return ([adapter for _node, adapter, _hop, _ordinal in placed], diagnostics["allocation_reason"],
+                diagnostics["allocation_reason_by_node"])
+
+    ONLY_CLAUDE = {"primary": ["claude"], "relief": [], "last_resort": [], "promote_relief_below": 0}
 
     def test_two_legs_on_different_harnesses(self):
         # the second leg can run only on claude; usage favours claude for the first leg as well
-        only_claude = {"primary": ["claude"], "relief": [], "last_resort": [], "promote_relief_below": 0}
-        legs, reason = self.place(_batch_route(self.allocation, policy=TWO, second_policy=only_claude),
-                                  {"claude": 90.0, "codex": 30.0})
+        legs, reason, by_node = self.place(_batch_route(self.allocation, policy=TWO, second_policy=self.ONLY_CLAUDE),
+                                           {"claude": 90.0, "codex": 30.0})
         self.assertEqual((legs, reason["codes"]), (["codex", "claude"], ["spread-legs"]))
         self.assertEqual(reason["facts"]["against_legs"], {"plan": "claude", "plan-alt": "claude"})
+        # 🟡6: the leg that had one candidate records that, not the spread; the other records the spread
+        self.assertEqual(by_node["plan-alt"]["codes"], ["only-one"])
+        self.assertEqual(by_node["plan"]["codes"], ["spread-legs"])
         # a review pair weighs the usage share first: the same facts put both legs on claude
-        legs, reason = self.place(_batch_route(self.allocation, policy=TWO, second_policy=only_claude, review=True),
-                                  {"claude": 90.0, "codex": 30.0})
+        legs, reason, by_node = self.place(_batch_route(self.allocation, policy=TWO, second_policy=self.ONLY_CLAUDE,
+                                                        review=True), {"claude": 90.0, "codex": 30.0})
         self.assertEqual((legs, reason["codes"]), (["claude", "claude"], ["more-usage-left"]))
-        # two legs that may go either way and tie on everything else: the set order
-        legs, reason = self.place(_batch_route(self.allocation, policy=TWO), {"claude": 90.0, "codex": 30.0})
+        # two legs that may go either way and tie on everything else: the set order, and nothing else
+        legs, reason, by_node = self.place(_batch_route(self.allocation, policy=TWO), {"claude": 90.0, "codex": 30.0})
         self.assertEqual((sorted(legs), reason["codes"]), (["claude", "codex"], ["tie-order"]))
 
     def test_a_leg_near_its_limit(self):
         # claude leads on recent attempts; at 10% it is past the 85% gate, so both legs go to codex
         review = _batch_route(self.allocation, policy=TWO, review=True)
         busy = {"claude": 0, "codex": 9, "opencode": 0}
-        legs, reason = self.place(review, {"claude": 10.0, "codex": 30.0}, busy)
-        self.assertEqual((legs, reason["codes"]), (["codex", "codex"], ["others-near-limit"]))
+        legs, reason, _by_node = self.place(review, {"claude": 10.0, "codex": 30.0}, busy)
+        self.assertEqual(legs, ["codex", "codex"])
+        self.assertIn("others-near-limit", reason["codes"])
         self.assertEqual(self.place(review, {"claude": 20.0, "codex": 30.0}, busy)[0], ["claude", "claude"])
-        # without those attempts codex leads on usage anyway: the usage is the reason
-        legs, reason = self.place(review, {"claude": 10.0, "codex": 30.0})
+        # without those attempts codex leads on usage anyway: the gate did not decide, usage did
+        legs, reason, _by_node = self.place(review, {"claude": 10.0, "codex": 30.0})
         self.assertEqual((legs, reason["codes"]), (["codex", "codex"], ["more-usage-left"]))
 
     def test_a_pinned_group_is_named(self):
-        legs, reason = self.place(_batch_route(self.allocation, policy=TWO, pin="codex"), {"claude": 90.0, "codex": 30.0})
+        legs, reason, by_node = self.place(_batch_route(self.allocation, policy=TWO, pin="codex"),
+                                           {"claude": 90.0, "codex": 30.0})
         self.assertEqual((legs, reason["codes"]), (["codex", "codex"], ["named"]))
+        self.assertEqual({node: value["codes"] for node, value in by_node.items()},
+                         {"plan": ["named"], "plan-alt": ["named"]})
 
-    def test_the_ledger_keeps_the_reason_only_for_the_placed_harness(self):
-        legs, reason = self.place(_batch_route(self.allocation, policy=TWO, review=True), {"claude": 90.0, "codex": 30.0})
+    def test_the_ledger_writes_each_legs_own_reason(self):
+        legs, reason, by_node = self.place(_batch_route(self.allocation, policy=TWO, second_policy=self.ONLY_CLAUDE),
+                                           {"claude": 90.0, "codex": 30.0})
         with tempfile.TemporaryDirectory() as home, \
                 mock.patch.object(self.batch, "record_allocation_receipt", return_value=None) as record:
             self.batch._persist_leg_allocations(
-                Path(home), {"route_id": "rt-x", "nodes": []}, {"allocation_reason": reason},
-                [{"launch_state": "started", "node": "plan", "adapter": "claude"},
-                 {"launch_state": "started", "node": "plan-alt", "adapter": "codex"}])
-        self.assertEqual(record.call_args_list[0].kwargs["reason"], reason)
-        self.assertIsNone(record.call_args_list[1].kwargs["reason"])  # placed on claude, started on codex
+                Path(home), {"route_id": "rt-x", "nodes": []},
+                {"allocation_reason": reason, "allocation_reason_by_node": by_node},
+                [{"launch_state": "started", "node": "plan", "adapter": "codex"},
+                 {"launch_state": "started", "node": "plan-alt", "adapter": "claude"}])
+            self.batch._persist_leg_allocations(
+                Path(home), {"route_id": "rt-x", "nodes": []},
+                {"allocation_reason": reason, "allocation_reason_by_node": by_node},
+                [{"launch_state": "started", "node": "plan", "adapter": "opencode"}])
+        written = [call.kwargs["reason"] for call in record.call_args_list]
+        self.assertEqual([value and value["codes"] for value in written], [["spread-legs"], ["only-one"], None])
 
-
-# ---------------------------------------------------------------------------
-# 3. Where the reason is shown and recorded
-# ---------------------------------------------------------------------------
 
 def translator(lang):
     spec = importlib.util.spec_from_file_location("reason_ui_text", ROOT / "tools" / "i18n" / "ui_text.py")
@@ -686,9 +1028,31 @@ class CardLineTest(unittest.TestCase):
         self.assertEqual(self.lines(self.route(), scores, self.en),
                          ["Harness: owner claude (planned) · set to take a larger share — usage left claude 60% · codex 60%"])
         self.assertEqual(self.lines(self.route(), {"claude": 12.0, "codex": 16.0}, self.ko),
-                         ["하네스: owner codex(예정) · 다른 쪽은 사용량 한도에 가까움 — 남은 사용량 codex 16% · claude 12%"])
+                         ["하네스: owner codex(예정) · 다른 쪽은 사용량 한도에 가까움 · 남은 사용량이 더 많음"
+                          " — 남은 사용량 codex 16% · claude 12%"])
         self.assertEqual(self.lines(self.route(), {"claude": 10.0, "codex": 60.0}, self.ko),
                          ["하네스: owner codex(예정) · 남은 사용량이 더 많음 — 남은 사용량 codex 60% · claude 10%"])
+
+    def test_a_reset_reason_shows_the_time_to_reset(self):
+        scores = {"claude": reset(45.0, 150), "codex": 46.0}
+        self.assertEqual(self.lines(self.route(), scores, self.ko),
+                         ["하네스: owner codex(예정) · 다른 쪽은 초기화까지 멀어 아껴 씀"
+                          " — 남은 사용량 codex 46% · claude 45%(초기화까지 150시간)"])
+        self.assertEqual(self.lines(self.route(), scores, self.en),
+                         ["Harness: owner codex (planned) · the other resets later, so it is saved"
+                          " — usage left codex 46% · claude 45% (resets in 150h)"])
+        # claude has fewer recent attempts and would go without the gate; codex at 10% resets in 24h
+        lifted = {"claude": 14.0, "codex": reset(10.0, 24)}
+        self.assertEqual(self.lines(self.route(), lifted, self.ko, counts={"claude": 0, "codex": 5}),
+                         ["하네스: owner codex(예정) · 다른 쪽은 사용량 한도에 가까움 · 이쪽은 초기화가 가까워 한도로 보지 않음"
+                          " — 남은 사용량 codex 10%(초기화까지 24시간) · claude 14%"])
+
+    def test_a_card_without_recent_counts_says_no_reason(self):
+        route = self.route()
+        with mock.patch.object(self.WI, "_recent_counts", return_value=None):
+            lines = self.WI.harness_choice_lines(route, t=self.ko, scores={"claude": 60.0, "codex": 60.0},
+                                                 enabled=HARNESSES)
+        self.assertEqual(lines, ["하네스: owner claude(예정) · 자동 배분 — 남은 사용량 claude 60%"])
 
     def test_after_the_start_the_line_is_what_ran_and_why(self):
         receipt = ("worker_type=owner\nstatus=eligible\nadapter=codex\nselection_source=configured-balanced\n"
@@ -701,6 +1065,13 @@ class CardLineTest(unittest.TestCase):
                                        "allocation_reason=none\n")
         self.assertEqual(self.lines(self.route(), {}, self.ko, launches=[{"receipt": unattributed}]),
                          ["하네스: owner codex · 자동 배분 — 남은 사용량 codex 60%"])
+        several = receipt.replace("allocation_reason_against=claude\n",
+                                  "allocation_reason_against=claude,opencode\n"
+                                  "allocation_reason_reset_hours=claude:150\n").replace(
+            "allocation_reason=others-near-limit", "allocation_reason=other-resets-later")
+        self.assertEqual(self.lines(self.route(), {}, self.ko, launches=[{"receipt": several}]),
+                         ["하네스: owner codex · 다른 쪽은 초기화까지 멀어 아껴 씀"
+                          " — 남은 사용량 codex 60% · claude 10%(초기화까지 150시간) · opencode 모름"])
 
     def test_a_named_owner_keeps_todays_line(self):
         scores = {"claude": 94.0, "codex": 16.0, "opencode": None}
@@ -740,12 +1111,15 @@ class OwnerReceiptTest(unittest.TestCase):
         return result
 
     def test_the_owner_receipt_names_its_reason(self):
-        # the user's settings favour claude; at 12% it is past the 85% gate, so codex goes
+        # the user's settings favour claude; at 12% it is past the 85% gate, so codex goes; with the
+        # same 12% codex would be past it as well and claude would go: both facts decided
         result = self.run_owner("claude:12,codex:25,opencode:80")
         self.assertIn("adapter=codex\n", result.stdout, result.stderr)
-        self.assertIn("allocation_reason=others-near-limit\nallocation_reason_against=claude\n", result.stdout)
+        self.assertIn("allocation_reason=others-near-limit+more-usage-left\nallocation_reason_against=claude\n",
+                      result.stdout)
         named = self.run_owner("claude:12,codex:25,opencode:80", ("--adapter", "claude"))
         self.assertIn("allocation_reason=named\n", named.stdout, named.stderr)
+        self.assertNotIn("allocation_reason_against=", named.stdout)
 
     def test_the_legacy_owner_order_names_no_reason_and_its_fallback_does(self):
         legacy = "schema_version: 1\ndepth1_owner: [claude]\nopencode:\n  relief_only: true\ncapabilities:\n"
@@ -844,28 +1218,43 @@ class PreviewTest(unittest.TestCase):
     def test_every_scene_is_the_selector_on_made_up_facts(self):
         scenes = dict(line.split("=", 1) for line in self.run_allocation("ko")[8:])
         self.assertEqual(set(scenes), {"preview", "preview.same", "preview.near_limit", "preview.all_near_limit",
-                                       "preview.reset_soon", "preview.reset_unknown", "preview.light",
-                                       "preview.named"})
-        # live gauges (HARNESS_CAPACITY_SCORES above) are not read: the scenes use their own facts
-        self.assertTrue(scenes["preview.same"].endswith(
-            "→ 하네스: owner claude · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 60% · codex 60%"))
+                                       "preview.all_near_limit_balanced", "preview.reset_soon",
+                                       "preview.reset_unknown", "preview.light", "preview.named"})
+        # live gauges (HARNESS_CAPACITY_SCORES above) are not read: the scenes use their own facts;
+        # each owner scene names its tier
+        self.assertEqual(scenes["preview.same"],
+                         "조건이 같을 때(owner deep 등급) — 남은 사용량 claude 60% · codex 60% · 최근 맡긴 수 claude 5 · codex 5"
+                         " → 하네스: owner claude · 설정에서 더 많이 맡기는 쪽 — 남은 사용량 claude 60% · codex 60%")
         self.assertTrue(scenes["preview.near_limit"].endswith(
-            "→ 하네스: owner codex · 다른 쪽은 사용량 한도에 가까움 — 남은 사용량 codex 25% · claude 12%"))
+            "→ 하네스: owner codex · 다른 쪽은 사용량 한도에 가까움 · 남은 사용량이 더 많음 — 남은 사용량 codex 25% · claude 12%"))
         self.assertTrue(scenes["preview.all_near_limit"].endswith(
             "→ 하네스: owner codex · 모두 사용량 한도에 가까움 · 남은 사용량이 더 많음 — 남은 사용량 codex 12% · claude 7%"))
-        self.assertIn("→ 하네스: worker codex · 가벼운 일끼리 골고루 · 최근에 덜 맡긴 쪽", scenes["preview.light"])
+        # the balanced tier (the owner of most code work) has opencode after the others: the same
+        # scarce gauges pick it there, which is why a card can answer otherwise than the deep scene
+        self.assertEqual(scenes["preview.all_near_limit_balanced"],
+                         "모두 사용량 한도에 가까울 때(owner balanced 등급) — 남은 사용량 claude 7% · codex 12% · opencode 모름"
+                         " · 최근 맡긴 수 claude 5 · codex 5 · opencode 0(나중 순서 후보) → 하네스: owner opencode"
+                         " · 다른 쪽은 사용량 한도에 가까움 · 사용량을 모르는 쪽은 절반 남은 것으로 봄"
+                         " — 남은 사용량 opencode 모름 · codex 12% · claude 7%")
+        # light work: opencode had fewer attempts but sits after the others, and the line says what
+        # did decide (the order of the tier against opencode, recent attempts against claude)
+        self.assertIn("opencode 0(나중 순서 후보) → 하네스: worker codex · 이 등급에서 먼저 쓰는 하네스 · 최근에 덜 맡긴 쪽",
+                      scenes["preview.light"])
+        self.assertNotIn("골고루", scenes["preview.light"])
+        self.assertTrue(scenes["preview.named"].startswith("사람이 codex로 지정했을 때(owner deep 등급)"))
         self.assertTrue(scenes["preview.named"].endswith(
             "→ 하네스: owner codex(지정) · 지금 자동 배분이면 claude — 남은 사용량 codex 40% · claude 80%"))
         # the same facts through `choose` directly give the same harness the scene names
-        user = EXTRAS["user"]
         direct = CAP.choose(TWO, OK, {"claude": 5, "codex": 5}, list(HARNESSES), {"claude": 12.0, "codex": 25.0},
-                            strategy="balanced", usage_gate_used_percent=85, **{**user, "preference_order": None})
+                            strategy="balanced", usage_gate_used_percent=85, **USER_OWNER)
         self.assertIn(f"owner {direct.name} ·", scenes["preview.near_limit"])
 
     def test_english_scenes_and_a_strategy_without_usage(self):
         scenes = dict(line.split("=", 1) for line in self.run_allocation("en")[8:])
-        self.assertTrue(scenes["preview.same"].startswith("Equal conditions — usage left claude 60% · codex 60%"))
+        self.assertTrue(scenes["preview.same"].startswith(
+            "Equal conditions (owner deep tier) — usage left claude 60% · codex 60%"))
         self.assertIn("→ Harness: owner codex · the other is near its usage limit", scenes["preview.near_limit"])
+        self.assertIn("opencode 0 (later-order candidate)", scenes["preview.light"])
         legacy = PREVIEW_CONFIG.replace("strategy: balanced", "strategy: least-recent-attempts")
         self.assertEqual(self.run_allocation("en", legacy)[-1],
                          "preview=No preview: strategy least-recent-attempts does not choose by usage")

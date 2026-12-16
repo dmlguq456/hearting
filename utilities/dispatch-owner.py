@@ -837,11 +837,8 @@ def _audit(
     lines.append(f"relief_promoted={int(relief_promoted)}")
     if adapter:
         # Why this harness, as the selection that chose it said (`harness-capacity.choose`, or the
-        # step after it that moved the head); `none` when the path names no reason.
-        lines.append(f"allocation_reason={_allocation.reason_value(allocation_reason)}")
-        against = ((allocation_reason or {}).get("facts") or {}).get("against")
-        if against:
-            lines.append(f"allocation_reason_against={against}")
+        # rule that placed it); `none` when the path names no reason.
+        lines += _allocation.reason_receipt_lines(allocation_reason)
     for n, item in enumerate(rejected, 1):
         lines.append(f"rejected.{n}={item}:usage-{states[item]}")
     if fallback:
@@ -1041,6 +1038,7 @@ def main(argv):
             if sealed_context and isinstance(sealed_context.get("allocation"), dict)
             else _allocation.with_light_history(_defaults.query_allocation(config))
         )
+        full_allocation = allocation
         allocation = _allocation.allocation_for_profile(allocation, profile)
         counts = (
             timed_start_call("allocation-registry", _allocation.attempt_counts,
@@ -1098,8 +1096,21 @@ def main(argv):
                 harness_weights=_allocation.effective_harness_weights(allocation),
                 preference_order=(allocation.get("owner_order")
                                   if values["--worker-type"] in {"owner", "frame"} else None),
+                preferred_for="owner",
             )
-            allocation_reason = _allocation.light_reason(allocation_reason, allocation, profile)
+
+            def with_shares(full):
+                # The same selection with the set shares light work leaves out.
+                return _capacity.select(
+                    policy, states, counts, full["harness_order"], capacity, strategy=full["strategy"],
+                    usage_gate_used_percent=full.get("usage_gate_used_percent", 90),
+                    preferred=_capacity.preferred_for_depth(full, 1),
+                    affinity_weight=full.get("depth_affinity_weight", 0.5),
+                    headroom_exponent=full.get("usage_headroom_exponent", 1),
+                    harness_weights=_allocation.effective_harness_weights(full),
+                    preference_order=(full.get("owner_order")
+                                      if values["--worker-type"] in {"owner", "frame"} else None))[0]
+            allocation_reason = _allocation.light_reason(allocation_reason, full_allocation, profile, with_shares)
             if selected and refused_removed:
                 allocation_reason = _allocation.prefixed_reason(
                     allocation_reason, "retry-without-refused", refused=refused_harness)

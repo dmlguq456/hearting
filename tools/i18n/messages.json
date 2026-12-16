@@ -14,6 +14,10 @@
    "en": "{hours}h",
    "ko": "{hours}시간"
   },
+  "allocation.preview.later": {
+   "en": " (later-order candidate)",
+   "ko": "(나중 순서 후보)"
+  },
   "allocation.preview.light": {
    "en": "Light work",
    "ko": "가벼운 일"
@@ -53,6 +57,10 @@
   "allocation.preview.same": {
    "en": "Equal conditions",
    "ko": "조건이 같을 때"
+  },
+  "allocation.preview.tier": {
+   "en": "{scene} (owner {tier} tier)",
+   "ko": "{scene}(owner {tier} 등급)"
   },
   "allocation.preview.unsupported": {
    "en": "No preview: strategy {strategy} does not choose by usage",
@@ -94,13 +102,13 @@
    "en": "a different harness from the first leg",
    "ko": "첫 갈래와 다른 하네스"
   },
-  "allocation.reason.kind-preference": {
-   "en": "set to go first for this kind of work",
-   "ko": "이런 일에 먼저 쓰도록 정해 둔 하네스"
-  },
   "allocation.reason.light-even": {
    "en": "light work spread evenly",
    "ko": "가벼운 일끼리 골고루"
+  },
+  "allocation.reason.limit-lifted-by-reset": {
+   "en": "this one resets soon, so its limit is not counted",
+   "ko": "이쪽은 초기화가 가까워 한도로 보지 않음"
   },
   "allocation.reason.more-usage-left": {
    "en": "more usage left",
@@ -134,13 +142,17 @@
    "en": "first in the set owner order",
    "ko": "정해 둔 owner 순서에서 앞섬"
   },
+  "allocation.reason.owner-preference": {
+   "en": "set to go first for owner work",
+   "ko": "owner 일에 먼저 쓰도록 정해 둔 하네스"
+  },
   "allocation.reason.quality-peer": {
    "en": "a harness that keeps the review tier",
    "ko": "검토 등급을 지킬 수 있는 하네스"
   },
   "allocation.reason.resets-soon": {
-   "en": "its usage resets soon, so it goes first",
-   "ko": "초기화가 가까워 남은 사용량을 먼저 씀"
+   "en": "uses its usage left before it resets",
+   "ko": "초기화 전에 남은 사용량을 먼저 씀"
   },
   "allocation.reason.retry-without-refused": {
    "en": "leaving out the harness that refused the last attempt",
@@ -173,6 +185,18 @@
   "allocation.reason.usage-unknown": {
    "en": "usage unknown on one side, counted as half left",
    "ko": "사용량을 모르는 쪽은 절반 남은 것으로 봄"
+  },
+  "allocation.reason.worker-preference": {
+   "en": "set to go first for worker work",
+   "ko": "worker 일에 먼저 쓰도록 정해 둔 하네스"
+  },
+  "allocation.reset_in": {
+   "en": " (resets in {hours}h)",
+   "ko": "(초기화까지 {hours}시간)"
+  },
+  "allocation.reset_unknown": {
+   "en": " (reset time unknown)",
+   "ko": "(초기화 시각 모름)"
   },
   "allocation.usage_unknown": {
    "en": "unknown",

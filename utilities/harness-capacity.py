@@ -61,15 +61,17 @@ def _manual_scores() -> dict[str, float]:
 
 
 class _CapacityScore(float):
-    """A numeric allocation score carrying its raw quota for policy checks."""
+    """A numeric allocation score carrying its raw quota for policy checks, and the seconds
+    until the window that set it resets (`reset_in`, None when unknown), for the reason line."""
 
-    def __new__(cls, adjusted, raw):
+    def __new__(cls, adjusted, raw, reset_in=None):
         score = super().__new__(cls, adjusted)
         score.raw_headroom = raw
+        score.reset_in = reset_in
         return score
 
     def __getnewargs__(self):
-        return float(self), self.raw_headroom
+        return float(self), self.raw_headroom, self.reset_in
 
 
 def raw_headroom(scores, harness):
@@ -98,6 +100,7 @@ def _headroom(windows, now) -> float | None:
     """Reduce (used, reset epoch, duration seconds) windows by their tightest score."""
     raw = []
     adjusted = []
+    resets = []
     for used, reset, duration in windows:
         if not _finite_number(used):
             continue
@@ -107,10 +110,12 @@ def _headroom(windows, now) -> float | None:
         left = max(0.0, min(100.0, 100.0 - used))
         raw.append(left)
         adjusted.append(_window_score(left, remaining, duration))
+        resets.append(remaining)
     if not raw:
         return None
     score, unadjusted = min(adjusted), min(raw)
-    return _CapacityScore(score, unadjusted) if score != unadjusted else score
+    reset_in = resets[adjusted.index(score)]
+    return _CapacityScore(score, unadjusted, reset_in) if score != unadjusted else score
 
 
 def windows_score(windows, now) -> float | None:
@@ -866,7 +871,8 @@ def gate_release_epoch(harness, source, *, usage_gate_used_percent=90, now=None,
 
 
 def rank_band(candidates, states, counts, declared_order, scores, *, strategy="capacity-aware", usage_gate_used_percent=90,
-              preferred=None, affinity_weight=0.5, headroom_exponent=1, harness_weights=None, detail=None):
+              preferred=None, affinity_weight=0.5, headroom_exponent=1, harness_weights=None, detail=None,
+              bias_override=None):
     """Rank eligible quality peers by headroom, then recent attempts and config order.
 
     Answers *eligibility*, not ordering: see `ordering_score` for the batch's
@@ -890,7 +896,8 @@ def rank_band(candidates, states, counts, declared_order, scores, *, strategy="c
 
     `detail`, when given a dict, receives what this ranking used (branch,
     excluded candidates, the sort keys and deficit terms, a depth-preference or
-    env-bias move) so `choose` names the reason without ranking a second time.
+    env-bias move). `bias_override` replaces `HARNESS_CAPACITY_BIAS` (None reads it as before);
+    the reason's counterfactual runs pass "" to see the order without it.
     """
     record = detail if isinstance(detail, dict) else {}
     if strategy == "balanced":
@@ -925,7 +932,7 @@ def rank_band(candidates, states, counts, declared_order, scores, *, strategy="c
             )
         ranked = sorted(candidates, key=key)
         record["keys"] = {name: key(name) for name in ranked}
-        bias = os.environ.get("HARNESS_CAPACITY_BIAS", "").strip().lower()
+        bias = _bias_value(bias_override)
         if bias in ranked:
             record["unbiased_head"] = ranked[0]
             record["bias"] = bias
@@ -980,7 +987,7 @@ def rank_band(candidates, states, counts, declared_order, scores, *, strategy="c
         record["unhoisted_head"] = ranked[0]
         record["hoisted"] = preferred
         ranked = [preferred] + [name for name in ranked if name != preferred]
-    bias = os.environ.get("HARNESS_CAPACITY_BIAS", "").strip().lower()
+    bias = _bias_value(bias_override)
     if bias in ranked:
         record["unbiased_head"] = ranked[0]
         record["bias"] = bias
@@ -1011,59 +1018,36 @@ def ordered_candidates(ranks, band_order, scores, *, strategy="capacity-aware", 
     return ungated + gated
 
 
-def select(policy, states, counts, declared_order, scores, *, strategy="capacity-aware", usage_gate_used_percent=90,
-           preferred=None, affinity_weight=0.5, headroom_exponent=1, harness_weights=None,
-           preference_order=None):
-    """Select one harness without allowing capacity to erase quality boundaries.
-
-    `(name, band, ranks, promote)`; `choose` is the same selection with its reason."""
-    choice = choose(policy, states, counts, declared_order, scores, strategy=strategy,
-                    usage_gate_used_percent=usage_gate_used_percent, preferred=preferred,
-                    affinity_weight=affinity_weight, headroom_exponent=headroom_exponent,
-                    harness_weights=harness_weights, preference_order=preference_order)
-    return choice.name, choice.band, choice.ranks, choice.promote
+def _bias_value(bias_override=None):
+    """`HARNESS_CAPACITY_BIAS` as every ranking reads it, unless a caller passes its own value."""
+    if bias_override is None:
+        return os.environ.get("HARNESS_CAPACITY_BIAS", "").strip().lower()
+    return bias_override
 
 
-class Choice(tuple):
-    """`select`'s four values plus `reason`, built by the selection that chose (`choose`)."""
-
-    __slots__ = ()
-
-    def __new__(cls, name, band, ranks, promote, reason):
-        return super().__new__(cls, (name, band, ranks, promote, reason))
-
-    name = property(lambda self: self[0])
-    band = property(lambda self: self[1])
-    ranks = property(lambda self: self[2])
-    promote = property(lambda self: self[3])
-    reason = property(lambda self: self[4])
+_BANDS = ("primary", "relief", "last_resort")
 
 
-def choose(policy, states, counts, declared_order, scores, *, strategy="capacity-aware", usage_gate_used_percent=90,
-           preferred=None, affinity_weight=0.5, headroom_exponent=1, harness_weights=None,
-           preference_order=None):
-    """The shared selection, returning a `Choice` whose `reason` says why its head won.
-
-    The ranking below is `select`'s, unchanged; each band's `rank_band` records the
-    keys and terms it sorted by, and `_choice_reason` reads them to name the step
-    that put the head before the runner-up. Nothing is ranked a second time.
-    """
-    details = {band: {} for band in ("primary", "relief", "last_resort")}
+def _rank(policy, states, counts, declared_order, scores, *, strategy="capacity-aware", usage_gate_used_percent=90,
+          preferred=None, affinity_weight=0.5, headroom_exponent=1, harness_weights=None,
+          preference_order=None, bias_override=None):
+    """The selection: `(flat, ranks, promote, details, preference)`, quality bands kept."""
+    details = {band: {} for band in _BANDS}
     ranks = {
         band: rank_band(
             policy.get(band, []), states, counts, declared_order, scores,
             strategy=strategy, usage_gate_used_percent=usage_gate_used_percent,
             preferred=preferred, affinity_weight=affinity_weight,
             headroom_exponent=headroom_exponent, harness_weights=harness_weights,
-            detail=details[band],
+            detail=details[band], bias_override=bias_override,
         )
-        for band in ("primary", "relief", "last_resort")
+        for band in _BANDS
     }
     # A caller may supply an owner-only order. Eligibility was already checked
     # above; the existing cross-band ordering below still owns usage gates,
     # quality bands and all-gated recovery. An explicit env bias retains priority.
     preference = None
-    if preference_order and os.environ.get("HARNESS_CAPACITY_BIAS", "").strip().lower() not in HARNESSES:
+    if preference_order and _bias_value(bias_override) not in HARNESSES:
         order = {name: i for i, name in enumerate(preference_order)}
         preference = order
         for band, rows in ranks.items():
@@ -1084,10 +1068,55 @@ def choose(policy, states, counts, declared_order, scores, *, strategy="capacity
     flat = ordered_candidates(
         ranks, band_order, scores, strategy=strategy, usage_gate_used_percent=usage_gate_used_percent,
     )
-    reason = None
+    return flat, ranks, promote, details, preference
+
+
+def select(policy, states, counts, declared_order, scores, *, strategy="capacity-aware", usage_gate_used_percent=90,
+           preferred=None, affinity_weight=0.5, headroom_exponent=1, harness_weights=None,
+           preference_order=None):
+    """Select one harness without allowing capacity to erase quality boundaries.
+
+    `(name, band, ranks, promote)`; `choose` is the same selection with its reason."""
+    flat, ranks, promote, _details, _preference = _rank(
+        policy, states, counts, declared_order, scores, strategy=strategy,
+        usage_gate_used_percent=usage_gate_used_percent, preferred=preferred,
+        affinity_weight=affinity_weight, headroom_exponent=headroom_exponent,
+        harness_weights=harness_weights, preference_order=preference_order)
+    if flat:
+        band, name = flat[0]
+        return name, band, ranks, promote
+    return None, None, ranks, promote
+
+
+class Choice(tuple):
+    """`select`'s four values plus `reason`, built by the selection that chose (`choose`)."""
+
+    __slots__ = ()
+
+    def __new__(cls, name, band, ranks, promote, reason):
+        return super().__new__(cls, (name, band, ranks, promote, reason))
+
+    name = property(lambda self: self[0])
+    band = property(lambda self: self[1])
+    ranks = property(lambda self: self[2])
+    promote = property(lambda self: self[3])
+    reason = property(lambda self: self[4])
+
+
+def choose(policy, states, counts, declared_order, scores, *, strategy="capacity-aware", usage_gate_used_percent=90,
+           preferred=None, affinity_weight=0.5, headroom_exponent=1, harness_weights=None,
+           preference_order=None, preferred_for=None):
+    """The shared selection (`select`'s ranking, unchanged) with the reason its head won.
+
+    `preferred_for` ("owner" or "worker") only names which preference `preferred` is,
+    for the reason line. The reason never changes or stops the selection."""
+    inputs = dict(policy=policy, states=states, counts=counts, declared_order=list(declared_order),
+                  scores=scores, strategy=strategy, usage_gate_used_percent=usage_gate_used_percent,
+                  preferred=preferred, affinity_weight=affinity_weight, headroom_exponent=headroom_exponent,
+                  harness_weights=harness_weights, preference_order=preference_order)
+    flat, ranks, promote, details, preference = _rank(**inputs)
     try:
-        reason = _choice_reason(flat, ranks, band_order, promote, details, scores, strategy=strategy,
-                                usage_gate_used_percent=usage_gate_used_percent, preference=preference)
+        reason = _choice_reason(inputs, flat, promote, details, preferred_for)
     except Exception:  # noqa: BLE001 -- a reason never changes or stops the selection
         reason = None
     if flat:
@@ -1097,12 +1126,265 @@ def choose(policy, states, counts, declared_order, scores, *, strategy="capacity
 
 
 # ---------------------------------------------------------------------------
-# Why the head won: closed reason codes read from the selection's own keys
+# Why the head won: a fact the line names is one that, set equal, changes the pick
 # ---------------------------------------------------------------------------
-# Each code names one fact the ranking compared. `dispatch_allocation.REASON_CODES`
-# lists them with their screen text (`allocation.reason.<code>`); callers that
-# reorder after this selection (a pin, a review model, a later hop) replace the
-# reason with their own code at the place they reorder.
+# Each term the selection used is tried on its own: that one fact (or that one
+# input inside the blended usage score) is set equal between the head and the
+# harness it is compared with, the same ranking runs again with ties going
+# against the head, and the term is a reason when another harness then wins.
+# When no term does it alone, the pair that does it together and moved the
+# difference most is named, at most two. `dispatch_allocation.REASON_CODES` lists
+# the codes with their screen text; batch placement uses the same judgement
+# (`decisive_terms`) over its own score, and a rule that outranks the automatic
+# order (a pin, a closure check) names itself where it is applied.
+
+_TERM_CODES = {
+    "bias": "env-bias", "gate": "others-near-limit", "all-gated": "all-near-limit",
+    "band": "first-in-order", "promote": "first-choice-low", "owner-order": "owner-order",
+    "preference": "worker-preference", "raw": "more-usage-left", "reset-own": "resets-soon",
+    "reset-other": "other-resets-later", "unknown": "usage-unknown", "share": "set-share",
+    "count": "fewer-recent", "order": "tie-order",
+}
+
+
+def decisive_terms(terms, flips, lead=None, *, limit=2, tie=None):
+    """The terms that decided a choice: every term that alone `flips` it; else the pair
+    (at most `limit` terms) that flips it together and moved the difference most by
+    `lead` (each term's own reduction of the head's lead); else none.
+
+    `flips(names)` re-runs the same ordering with those terms set equal and says whether
+    another candidate wins. `tie` is the term that changes nothing but the tie-break: when
+    it alone flips, the choice was a tie broken by the set order and that is the reason.
+    Shared by the single selection and the batch placement."""
+    if tie is not None and tie in terms and flips((tie,)):
+        return [tie]
+    singles = [term for term in terms if flips((term,))]
+    if singles:
+        return singles
+    if limit < 2 or len(terms) < 2:
+        return []
+    reduction = {term: (lead(term) if lead else 0.0) for term in terms}
+    pairs = []
+    for i, first in enumerate(terms):
+        for second in terms[i + 1:]:
+            if flips((first, second)):
+                pairs.append((-(reduction[first] + reduction[second]), i, (first, second)))
+    if not pairs:
+        return []
+    best = min(pairs)[2]
+    return sorted(best, key=lambda term: (-reduction[term], terms.index(term)))
+
+
+def _factor(scores, name):
+    """The time-to-reset factor of `name`'s score (adjusted / raw), 1.0 when unadjusted."""
+    value = scores.get(name)
+    raw = raw_headroom(scores, name)
+    if value is None or raw is None or float(raw) == 0 or float(value) == float(raw):
+        return 1.0
+    return float(value) / float(raw)
+
+
+def _rebuilt(raw, factor, reset_in=None):
+    if raw is None:
+        return None
+    adjusted = float(raw) * factor
+    return _CapacityScore(adjusted, float(raw), reset_in) if adjusted != float(raw) else float(raw)
+
+
+def _hours(scores, name):
+    reset_in = getattr(scores.get(name), "reset_in", None)
+    return None if reset_in is None else round(float(reset_in) / 3600.0)
+
+
+def _choice_reason(inputs, flat, promote, details, preferred_for=None):
+    """`{"codes": [...], "facts": {...}}` for `flat[0]`, or None when nothing was chosen."""
+    if not flat:
+        return None
+    head_band, head = flat[0]
+    scores = inputs["scores"]
+    strategy = inputs["strategy"]
+    gate = inputs["usage_gate_used_percent"]
+    facts = {"chosen": head, "band": head_band, "strategy": strategy}
+    excluded = {}
+    for band in _BANDS:
+        for name, state in (details[band].get("excluded") or {}).items():
+            excluded.setdefault(name, state)
+    excluded.pop(head, None)
+    if excluded:
+        facts["excluded"] = excluded
+    if strategy == "balanced":
+        facts["usage_gate_used_percent"] = gate
+
+    def done(codes, against, annotate=()):
+        facts["against"] = [name for name in dict.fromkeys(against) if name and name != head]
+        names = [head] + facts["against"]
+        facts["usage"] = {name: _usage_value(scores, name) for name in names}
+        adjusted = {name: _score_value(scores, name) for name in names
+                    if _score_value(scores, name) != _usage_value(scores, name)}
+        if adjusted:
+            facts["usage_score"] = adjusted
+        if annotate:
+            facts["reset_hours"] = {name: _hours(scores, name) for name in dict.fromkeys(annotate)}
+        return {"codes": list(dict.fromkeys(codes)), "facts": facts}
+
+    if len(flat) == 1:
+        facts["step"] = ["only"]
+        return done(["only-one"], ())
+    balanced = strategy == "balanced"
+    gated = lambda name: balanced and is_gated(scores, name, usage_gate_used_percent=gate)
+    all_gated = balanced and all(gated(name) for _band, name in flat)
+    # Every other candidate is compared with the head on its own; the usage gate is one more
+    # term, against all the gated ones together.
+    partners = [name for _band, name in flat[1:]]
+    gated_names = [name for _band, name in flat if gated(name)] if balanced and not all_gated else []
+    band_of = {name: band for band, name in flat}
+    known = lambda name: scores.get(name) is not None
+    cutoff = gate_cutoff(gate)
+    preference = inputs["preference_order"]
+    pref = {name: i for i, name in enumerate(preference or ())}
+    head_parts = details[head_band].get("parts")
+
+    terms = []
+    if _bias_value() == head and details[head_band].get("unbiased_head") not in (None, head):
+        terms.append(("bias", None))
+    if gated_names:
+        terms.append(("gate", None))
+    if _factor(scores, head) != 1.0:
+        terms.append(("reset-own", None))
+    if all_gated:
+        terms.append(("all-gated", None))
+    if details[head_band].get("hoisted") == head and details[head_band].get("unhoisted_head") != head:
+        terms.append(("preference", None))
+    for other in partners:
+        if band_of.get(other) != head_band:
+            terms.append(("promote" if promote and head_band == "relief" and band_of.get(other) == "primary"
+                          else "band", other))
+        elif (preference and _bias_value() not in HARNESSES
+              and pref.get(head, len(pref)) != pref.get(other, len(pref))):
+            terms.append(("owner-order", other))
+        if known(head) and known(other):
+            if float(raw_headroom(scores, head)) != float(raw_headroom(scores, other)):
+                terms.append(("raw", other))
+            if _factor(scores, other) != 1.0:
+                terms.append(("reset-other", other))
+        elif known(head) != known(other):
+            terms.append(("unknown", other))
+        if (balanced and head_parts and band_of.get(other) == head_band
+                and head in head_parts["multipliers"] and other in head_parts["multipliers"]
+                and head_parts["multipliers"][head] > 0
+                and head_parts["multipliers"][head] * head_parts["weights"][head]
+                != head_parts["multipliers"][other] * head_parts["weights"][other]):
+            terms.append(("share", other))
+        if int(inputs["counts"].get(head, 0)) != int(inputs["counts"].get(other, 0)):
+            terms.append(("count", other))
+    terms.append(("order", None))
+
+    def variant(chosen_terms):
+        kw = dict(inputs)
+        kw["declared_order"] = [name for name in inputs["declared_order"] if name != head] + [head]
+        new_scores = dict(scores)
+        counts = dict(inputs["counts"])
+        weights = dict(inputs["harness_weights"] or {})
+        policy = dict(inputs["policy"])
+        names = {name for name, _other in chosen_terms}
+        for name, other in chosen_terms:
+            if name == "unknown":
+                source, target = (other, head) if not known(head) else (head, other)
+                new_scores[target] = scores.get(source)
+            elif name == "raw":
+                new_scores[head] = _rebuilt(raw_headroom(scores, other),
+                                            1.0 if "reset-own" in names else _factor(scores, head),
+                                            getattr(scores.get(head), "reset_in", None))
+            elif name == "reset-other":
+                new_scores[other] = _rebuilt(raw_headroom(scores, other), 1.0)
+            elif name == "count":
+                counts[head] = int(inputs["counts"].get(other, 0))
+            elif name == "share":
+                weights[head] = (head_parts["multipliers"][other] * head_parts["weights"][other]
+                                 / head_parts["multipliers"][head])
+            elif name == "band":
+                for band in _BANDS:
+                    policy[band] = [n for n in policy.get(band, []) if n != other]
+                policy[head_band] = policy[head_band] + [other]
+        if "reset-own" in names and "raw" not in names:
+            new_scores[head] = _rebuilt(raw_headroom(scores, head), 1.0)
+        kw.update(scores=new_scores, counts=counts, policy=policy,
+                  harness_weights=weights if ("share" in names or inputs["harness_weights"]) else None)
+        if "gate" in names or "all-gated" in names:
+            kw["usage_gate_used_percent"] = 101
+        if "bias" in names:
+            kw["bias_override"] = ""
+        if "promote" in names:
+            kw["policy"] = {**kw["policy"], "promote_relief_below": 0}
+        if "owner-order" in names:
+            kw["preference_order"] = None
+        if "preference" in names:
+            kw["preferred"] = None
+        return kw
+
+    runs = {}
+
+    def run(chosen_terms):
+        key = tuple(sorted(chosen_terms, key=str))
+        if key not in runs:
+            runs[key] = _rank(**variant(chosen_terms))
+        return runs[key]
+
+    def flips(chosen_terms):
+        others = {other for _name, other in chosen_terms if other is not None}
+        if len(others) > 1:
+            return False  # one comparison at a time: terms against two harnesses are not combined
+        flat2 = run(chosen_terms)[0]
+        return bool(flat2) and flat2[0][1] != head
+
+    def lead(term):
+        other = term[1]
+        if other is None:
+            return 0.0
+        return _lead(details, head_band, head, other) - _lead(run((term,))[3], head_band, head, other)
+
+    decided = decisive_terms(terms, flips, lead, tie=("order", None))
+    facts["step"] = [name if other is None else f"{name}:{other}" for name, other in decided]
+    codes, against, annotate = [], [], []
+    for name, other in decided:
+        code = _TERM_CODES[name]
+        if name == "reset-own":
+            raw = raw_headroom(scores, head)
+            if balanced and raw is not None and float(raw) <= cutoff and not gated(head):
+                code = "limit-lifted-by-reset"
+                against += gated_names
+            annotate.append(head)
+        elif name == "reset-other":
+            annotate.append(other)
+        elif name == "gate":
+            against += gated_names
+        elif name == "all-gated":
+            against += [n for _band, n in flat[1:]]
+        elif name == "preference":
+            code = {"owner": "owner-preference"}.get(preferred_for, "worker-preference")
+            against.append(details[head_band].get("unhoisted_head"))
+        elif name == "bias":
+            against.append(details[head_band].get("unbiased_head"))
+        if other is not None:
+            against.append(other)
+        codes.append(code)
+    order = ("env-bias", "others-near-limit", "limit-lifted-by-reset", "all-near-limit", "first-choice-low",
+             "first-in-order", "owner-order", "owner-preference", "worker-preference", "more-usage-left",
+             "usage-unknown", "resets-soon", "other-resets-later", "set-share", "fewer-recent", "tie-order")
+    codes = sorted(dict.fromkeys(codes), key=lambda code: order.index(code) if code in order else len(order))
+    return done(codes, against, annotate)
+
+
+def _lead(details, band, head, partner):
+    """How far `head` is ahead of `partner` in `band`'s recorded ranking key (0 when unknown)."""
+    detail = details.get(band) or {}
+    parts = detail.get("parts")
+    if parts and head in parts["deficit"] and partner in parts["deficit"]:
+        return float(parts["deficit"][head]) - float(parts["deficit"][partner])
+    keys = detail.get("keys") or {}
+    if head in keys and partner in keys and detail.get("branch") in ("capacity", "all-gated"):
+        return float(keys[partner][0]) - float(keys[head][0])
+    return 0.0
 
 
 def _usage_value(scores, name):
@@ -1115,153 +1397,37 @@ def _score_value(scores, name):
     return None if value is None else round(float(value), 1)
 
 
-def _usage_codes(scores, head, other):
-    """Which usage fact made `head`'s headroom term larger than `other`'s."""
+def equalized_scores(scores, head, other, term):
+    """`scores` with one usage input of `head` set equal to `other`'s, for batch placement's
+    counterfactual: "raw" (actual quota left, keeping each side's reset factor), "reset-own"
+    (`head` without its reset adjustment), "reset-other" (`other` without its own) and
+    "unknown" (the unknown side takes the known side's reading)."""
+    new = dict(scores)
+    if term == "unknown":
+        source, target = (other, head) if scores.get(head) is None else (head, other)
+        new[target] = scores.get(source)
+    elif term == "raw" and raw_headroom(scores, head) is not None and raw_headroom(scores, other) is not None:
+        new[head] = _rebuilt(raw_headroom(scores, other), _factor(scores, head),
+                             getattr(scores.get(head), "reset_in", None))
+    elif term == "reset-own" and raw_headroom(scores, head) is not None:
+        new[head] = _rebuilt(raw_headroom(scores, head), 1.0)
+    elif term == "reset-other" and raw_headroom(scores, other) is not None:
+        new[other] = _rebuilt(raw_headroom(scores, other), 1.0)
+    return new
+
+
+def usage_terms(scores, head, other):
+    """The usage inputs that differ between `head` and `other` (see `equalized_scores`)."""
+    terms = []
     if scores.get(head) is None or scores.get(other) is None:
-        return ["usage-unknown"]
-    if float(raw_headroom(scores, head)) > float(raw_headroom(scores, other)):
-        return ["more-usage-left"]
-    # The raw gauges do not favour `head`: the time-to-reset adjustment did.
-    if float(scores[head]) > float(raw_headroom(scores, head)):
-        return ["resets-soon"]
-    return ["other-resets-later"]
-
-
-def _share_codes(parts, head, other, scores):
-    """The deficit's terms that favoured `head` over `other` (both in the same band)."""
-    codes = []
-    total = parts["total"]
-    if total > 0 and parts["shares"][head] > parts["shares"][other]:
-        if parts["usage"][head] > parts["usage"][other]:
-            codes += _usage_codes(scores, head, other)
-        if (parts["multipliers"][head] * parts["weights"][head]
-                > parts["multipliers"][other] * parts["weights"][other]):
-            codes.append("set-share")
-    if parts["consumed"][head] < parts["consumed"][other]:
-        codes.append("fewer-recent")
-    return codes
-
-
-def _within_band_codes(detail, head, other, scores):
-    """Codes for `head` ahead of `other` inside one band, from that band's recorded keys.
-
-    The balanced usage gate is not read here: `_choice_reason` has already compared
-    the gate-free order (`_gate_free_order`), so two candidates reaching this point are
-    told apart by the terms after the gate."""
-    if detail.get("bias") == head and detail.get("unbiased_head") != head:
-        return ["env-bias"], "bias"
-    if detail.get("hoisted") == head and detail.get("unhoisted_head") != head:
-        return ["kind-preference"], "preference"
-    keys = detail.get("keys") or {}
-    mine, theirs = keys.get(head), keys.get(other)
-    if mine is None or theirs is None:
-        return [], "unknown"
-    branch = detail.get("branch")
-    if branch == "deficit":
-        if mine[1] != theirs[1]:
-            return _share_codes(detail["parts"], head, other, scores), "share"
-        return ["tie-order"], "order"
-    # capacity (-score, count, order) and all-gated (-raw, count, order) keys
-    if mine[0] != theirs[0]:
-        return (["more-usage-left"] if branch == "all-gated" else _usage_codes(scores, head, other)), "usage"
-    if mine[1] != theirs[1]:
-        return ["fewer-recent"], "count"
-    return ["tie-order"], "order"
-
-
-def usage_codes(scores, head, other):
-    """Public `_usage_codes`: the usage fact that put `head`'s gauge ahead of `other`'s."""
-    return _usage_codes(scores, head, other)
-
-
-def share_codes(parts, head, other, scores):
-    """Public `_share_codes`: the `deficit_parts` terms that favoured `head` over `other`."""
-    return _share_codes(parts, head, other, scores)
-
-
-def _gate_free_order(ranks, band_order, details, preference):
-    """`(band, name)` in the order the selection's own keys give without the balanced usage
-    gate: the bands, then the owner order, then each band's recorded key after its gate term."""
-    order = []
-    for band in band_order:
-        keys = details[band].get("keys") or {}
-        deficit = details[band].get("branch") == "deficit"
-
-        def key(name):
-            recorded = tuple(keys.get(name, ()))
-            own = recorded[1:] if deficit else recorded
-            return ((preference.get(name, len(preference)),) if preference is not None else ()) + own
-        order += [(band, name) for name in sorted(ranks[band], key=key)]
-    return order
-
-
-def _choice_reason(flat, ranks, band_order, promote, details, scores, *, strategy, usage_gate_used_percent,
-                   preference):
-    """`{"codes": [...], "facts": {...}}` for `flat[0]`, or None when nothing was chosen.
-
-    Reads the keys the selection sorted by. Under `balanced` the usage gate comes
-    first: when the harness the order would otherwise lead with is gated, that is the
-    reason; when every candidate is gated, the most usage left is. Otherwise the head
-    is compared with the next harness of that same gate-free order through the quality
-    band, the owner order, then the band's own ranking. Facts are plain values so a
-    later step (a reason from the user's own policy text) can add its own fact beside
-    them."""
-    if not flat:
-        return None
-    head_band, head = flat[0]
-    facts = {"chosen": head, "band": head_band, "strategy": strategy}
-    excluded = {}
-    for band in band_order:
-        for name, state in (details[band].get("excluded") or {}).items():
-            excluded.setdefault(name, state)
-    excluded.pop(head, None)
-    if excluded:
-        facts["excluded"] = excluded
-    if strategy == "balanced":
-        facts["usage_gate_used_percent"] = usage_gate_used_percent
-
-    def done(codes, against, step):
-        facts["step"] = step
-        if against is not None:
-            facts["against"] = against
-        names = [head] + ([against] if against is not None else [])
-        facts["usage"] = {name: _usage_value(scores, name) for name in names}
-        adjusted = {name: _score_value(scores, name) for name in names
-                    if _score_value(scores, name) != _usage_value(scores, name)}
-        if adjusted:
-            facts["usage_score"] = adjusted
-        return {"codes": list(codes), "facts": facts}
-
-    if len(flat) == 1:
-        return done(["only-one"], None, "only")
-    own = details[head_band]
-    if own.get("bias") == head and own.get("unbiased_head") != head:
-        return done(["env-bias"], own.get("unbiased_head"), "bias")
-    gated = lambda name: is_gated(scores, name, usage_gate_used_percent=usage_gate_used_percent)
-    prefix = []
-    order = flat
-    if strategy == "balanced":
-        if all(gated(name) for _band, name in flat):
-            runner = flat[1][1]
-            if float(raw_headroom(scores, head)) > float(raw_headroom(scores, runner)):
-                return done(["all-near-limit", "more-usage-left"], runner, "all-gated")
-            prefix = ["all-near-limit"]
-        else:
-            order = _gate_free_order(ranks, band_order, details, preference)
-            if order[0][1] != head:
-                # Without the usage gate this harness would lead: the gate moved past it.
-                return done(["others-near-limit"], order[0][1], "gate")
-    runner_band, runner = order[1]
-    if runner_band != head_band:
-        if promote and head_band == "relief":
-            return done(prefix + ["first-choice-low"], runner, "promote")
-        return done(prefix + ["first-in-order"], runner, "band")
-    if preference is not None and preference.get(head, len(preference)) != preference.get(runner, len(preference)):
-        return done(prefix + ["owner-order"], runner, "owner-order")
-    codes, step = _within_band_codes(details[head_band], head, runner, scores)
-    if step == "unknown" or not codes:
-        return done(prefix, runner, step)
-    return done(prefix + codes, runner, step)
+        return ["unknown"] if (scores.get(head) is None) != (scores.get(other) is None) else []
+    if float(raw_headroom(scores, head)) != float(raw_headroom(scores, other)):
+        terms.append("raw")
+    if _factor(scores, head) != 1.0:
+        terms.append("reset-own")
+    if _factor(scores, other) != 1.0:
+        terms.append("reset-other")
+    return terms
 
 
 if __name__ == "__main__":
