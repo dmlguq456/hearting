@@ -719,6 +719,139 @@ class CapacityResumeTest(unittest.TestCase):
         self.assertEqual((len(self.calls), len(self.claims())), (1, 1))
         self.assertEqual(self.rows()[self.replacement_id()][1]["automatic_retry_of"], "att-owner")
 
+    # -- 5b: a kept answer behind an owner whose exit cleanup is still being confirmed ---------
+    def _arm_for_real(self, spawned, chain):
+        return mock.patch("capacity_auto_resume.arm", side_effect=lambda result, route, jobs: ARM(
+            result, route, jobs, environ={CA.CHAIN_ENV: str(chain)} if chain else {},
+            now=lambda: 1700000000 + chain * 120,
+            spawn=lambda argv, **kw: spawned.append(kw["env"][CA.CHAIN_ENV])))
+
+    def _answer_while_settling(self, process_reason, *, ended="FAIL", answer=True):
+        """An owner that ended FAIL or BLOCKED; its post-exit scan is still `unverifiable` for
+        `process_reason` and start's own one-shot cleanup proof cannot seal yet; then the answer."""
+        import dispatch_owner_input as I
+        import shutil
+        for leftover in self.root.iterdir():   # one case's kept answer, resume record and receipts
+            if leftover != self.path:
+                shutil.rmtree(leftover) if leftover.is_dir() else leftover.unlink()
+        self.calls, self.cleanup_settles = [], True
+        note, failure = ("dead-worker-fail", "fail") if ended == "FAIL" else ("dead-worker-blocked", "blocked")
+        self.reseed(note=note, failure_class=failure)
+        self.statuses["att-owner"] = dict(verdict=ended, completion_proven=False, marker=None, marker_digest=None)
+        self.set_status("att-owner", "open")
+        I.initialize_owner_input(self.jobs, "att-owner", "claude-next-turn")
+        self.set_status("att-owner", "done")
+        if ended == "FAIL":
+            # A BLOCKED owner's unanswered start would launch its observation continuation instead.
+            self.assertEqual(self.start()["reason"], "owner-failed")
+        self.quiet["att-owner"] = ("unverifiable", process_reason, None)
+        self.cleanup_settles = False
+        if answer:
+            self.assertTrue(I.submit(self.jobs, "att-owner", "fix the path", "a1").get("retained"))
+
+    def _fire(self, record, spawned, sent):
+        """What one armed record does: the next `start` of its chain, then its one notice."""
+        receipts = []
+
+        def call(argv, **kw):
+            with self._arm_for_real(spawned, json.loads(Path(record).read_text())["chain"]):
+                receipts.append(self.start())
+            return subprocess.CompletedProcess(argv, 0, json.dumps(receipts[-1], default=str) + "\n", "")
+        with mock.patch("session_identity.identity", return_value=SimpleNamespace(known=True, session_id="s", harness="claude")), \
+                mock.patch("session_notice.notify", side_effect=lambda *a, **kw: sent.append(kw)):
+            CA.run(Path(record), sleep=lambda seconds: None, now=lambda: 1800000000, call=call, follow=lambda path: None)
+        return receipts[-1]
+
+    def _assert_waits_for_auto_resume(self, receipt, spawned):
+        from start_receipt import next_line
+        self.assertEqual((receipt["state"], receipt["reason"], receipt["required_action"], receipt["parent_next"],
+                          receipt["auto_resume"]["state"]),
+                         ("waiting-capacity", "replacement-process-unverifiable", "wait-for-auto-resume", "end-turn",
+                          "armed"), receipt)
+        self.assertEqual((spawned, self.calls, self.claims()), (["1"], [], []))
+        self.assertTrue(receipt["next_step"].startswith(
+            "The answer is kept; the owner's exit cleanup is still being confirmed, so no replacement started. "
+            f"The runtime runs resume_command itself at {receipt['auto_resume']['resume_at']}"), receipt["next_step"])
+        self.assertNotIn("Nothing failed", receipt["next_step"])
+        self.assertEqual(next_line(receipt), "next: end this turn; nothing to run - the runtime starts this route "
+                         f"again at {receipt['auto_resume']['resume_at']} and leaves one notice (the answer is kept; "
+                         "the owner's exit cleanup is still being confirmed)")
+
+    def test_a_kept_answer_while_the_owner_exit_settles_resumes_itself_and_launches_once_confirmed(self):
+        import dispatch_owner_input as I
+        for ended, reason in (("FAIL", "attempt-descendant-unverifiable"), ("FAIL", "post-exit-receipt-incomplete"),
+                              ("BLOCKED", "attempt-descendant-unverifiable")):
+            with self.subTest(ended=ended, reason=reason):
+                self._answer_while_settling(reason, ended=ended)
+                spawned, sent = [], []
+                with self._arm_for_real(spawned, 0):
+                    first = self.start()   # what `correct` runs once the answer is kept
+                self._assert_waits_for_auto_resume(first, spawned)
+                # The cleanup is confirmed before the armed start runs: it launches the one corrected owner.
+                self.quiet["att-owner"] = ("quiescent", "cleanup-proven", None)
+                self.cleanup_settles = True
+                resumed = self._fire(first["auto_resume"]["record"], spawned, sent)
+                self.assertEqual((resumed["state"], len(self.calls), len(self.claims()), spawned),
+                                 ("running", 1, 1, ["1"]), resumed)
+                self.assertEqual(self.rows()[self.replacement_id()][1]["automatic_retry_of"], "att-owner")
+                kept = I.retained(self.jobs, "att-owner")
+                self.assertEqual(R._read(self.claims()[0])["proof"]["corrections"],
+                                 [{"id": "a1", "digest": kept[0]["digest"]}])
+                self.assertEqual(len(sent), 1)
+
+    def test_a_settling_exit_that_stays_unconfirmed_ends_in_one_notice_with_the_command(self):
+        import session_notice as notice
+        self._answer_while_settling("attempt-descendant-unverifiable")
+        spawned, sent = [], []
+        with self._arm_for_real(spawned, 0):
+            first = self.start()
+        self._assert_waits_for_auto_resume(first, spawned)
+        middle1 = self._fire(first["auto_resume"]["record"], spawned, sent)
+        middle2 = self._fire(middle1["auto_resume"]["record"], spawned, sent)
+        last = self._fire(middle2["auto_resume"]["record"], spawned, sent)
+        self.assertEqual((middle1["required_action"], middle2["required_action"], spawned),
+                         ("wait-for-auto-resume", "wait-for-auto-resume", ["1", "2", "3"]))
+        self.assertEqual((last["state"], last["reason"], last["required_action"], self.calls),
+                         ("needs-attention", "replacement-process-unverifiable", "resume-later", []))
+        self.assertEqual(len(sent), 3)
+        self.assertEqual([(item["subject"], item["required_action"]) for item in sent[:2]],
+                         [("capacity resume: exit cleanup waiting", "read-notice")] * 2)
+        self.assertEqual((sent[2]["subject"], sent[2]["required_action"]),
+                         ("capacity resume: report unconfirmed exit cleanup", "report-to-user"))
+        self.assertTrue(sent[2]["text"].startswith("Report this to the user now and end this turn. route rt-cap "
+                        "started again while the owner's exit cleanup was still being confirmed"), sent[2]["text"])
+        self.assertIn("no replacement started: the owner's exit cleanup is still being confirmed; "
+                      f"once it is confirmed, run: ", sent[2]["text"])
+        self.assertIn(f"start --route {self.path}", sent[2]["text"])
+        for item in sent:
+            self.assertNotIn("is still alive", item["text"])
+        records = [{"receipt": {"schema_version": 1, "kind": "notice", **{k: item[k] for k in
+                   ("key", "subject", "text", "required_action")}}} for item in sent]
+        self.assertEqual([notice.classify(r["receipt"]) for r in records],
+                         [notice.PROGRESS, notice.PROGRESS, notice.ATTENTION])
+        for harness in ("claude", "codex", "opencode"):
+            self.assertEqual([notice.waits_for_next_delivery(r, harness, "s") for r in records], [True, True, False])
+
+    def test_an_unverifiable_owner_or_an_unanswered_one_keeps_its_inspection(self):
+        for reason, ended in (("observer-namespace-mismatch", "FAIL"), ("owner-process-unverifiable", "FAIL"),
+                              ("process-boot-unverifiable", "BLOCKED"), ("attempt-descendant-unverifiable", None)):
+            with self.subTest(reason=reason, answered=ended):
+                if ended:
+                    self._answer_while_settling(reason, ended=ended)
+                else:
+                    # A silent death has no answer to keep: its replacement waits on the same settling exit.
+                    self._answer_while_settling(reason, answer=False)
+                    self.reseed(note="dead-capacity", failure_class="capacity", result=FREE)
+                    self.quiet["att-owner"], self.cleanup_settles = ("unverifiable", reason, None), False
+                spawned = []
+                with self._arm_for_real(spawned, 0):
+                    result = self.start()
+                self.assertEqual((result["state"], result["reason"], result["required_action"]),
+                                 ("needs-attention", "replacement-process-unverifiable", "inspect-preparation"), result)
+                self.assertNotIn("auto_resume", result)
+                self.assertNotIn("exit cleanup", result["next_step"])
+                self.assertEqual((spawned, self.calls, self.claims()), ([], [], []))
+
     def seed_unit(self, harness="claude", **extra):
         self.jobs.write_text("")
         if self.route["capability"] != "unit":

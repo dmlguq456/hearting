@@ -313,9 +313,16 @@ def in_answered_order(items: list, record=lambda item: item) -> list:
     return [next(answers) if _is_answer(record(item)) else item for item in items]
 
 
+# The same kept-answer wait when the ended owner's exit cleanup is still being confirmed rather
+# than its process alive (`capacity_auto_resume._notify`): one delivery policy for both.
+CAPACITY_SETTLING_SUBJECT = {"capacity resume: live process waiting": "capacity resume: exit cleanup waiting",
+                             "capacity resume: report live process": "capacity resume: report unconfirmed exit cleanup"}
+
+
 def capacity_live_notice(receipt: dict, subject: str, action: str) -> bool:
     return (isinstance(receipt, dict) and str(receipt.get("key", "")).startswith("capacity-resume:")
-            and receipt.get("subject") == subject and receipt.get("required_action") == action)
+            and receipt.get("subject") in {subject, CAPACITY_SETTLING_SUBJECT.get(subject)}
+            and receipt.get("required_action") == action)
 
 
 def classify(receipt: dict) -> str:
