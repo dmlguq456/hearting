@@ -66,12 +66,12 @@ Modes are `정리` (default: compact this session and continue), `정리만` (ke
 this window as it is), `취소` (cancel this window's booked compaction and its
 continue), and `인계 <받을 세션>` (pass the card to an
 already-running peer; only this window may compact). Use
-`python3 $AGENT_HOME/utilities/session_tidy.py tidy`; add `--no-clear` for
+`hearting run session_tidy tidy`; add `--no-clear` for
 `정리만`, `--no-continue` when asked to stop after tidying, and
 `--handoff <받을 세션>` for a peer handoff. Card writing, queueing and optional
 handoff keep their existing one-call behavior. Reply with the command's `say=`
 line; report its `prompted=` line for handoff and do not retry an uncertain send.
-`취소` is `python3 $AGENT_HOME/utilities/session_tidy.py cancel` alone: no card is
+`취소` is `hearting run session_tidy cancel` alone: no card is
 written; reply with its `say=` line.
 
 `정리만` / `--no-clear` saves the card and queues the existing memory work while
@@ -81,7 +81,7 @@ A tidy started because of the 500K/700K notice is the default `정리` unless th
 person asked for `정리만`.
 
 A supervisor or user may run the same transfer for a session it names:
-`python3 $AGENT_HOME/utilities/session_tidy.py handoff --from <세션> --kind <하네스>`.
+`hearting run session_tidy handoff --from <세션> --kind <하네스>`.
 It names only the source session and the successor harness; the runtime starts
 the successor beside the source, delivers the current card (or, when the card is
 older or missing, the source conversation's transcript location), and records

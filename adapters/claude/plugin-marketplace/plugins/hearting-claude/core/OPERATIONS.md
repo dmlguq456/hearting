@@ -3947,6 +3947,8 @@ cancel notice, the panel request line and `show`, so where the remaining work li
 findable — there is no separate handover state or flag. Its answer is
 `report [<rq-id>] [--partial | --reject <why>] --result <line>`, and
 `show [<rq-id>]` prints the sealed body (no id: this session's open requests).
+Request lines print these as `hearting run peer-steward …`; where `hearting` is not on
+`PATH`, run `~/.local/bin/hearting run …`.
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes
 the sender holds to that session: their completions, attention notices and
 `start`/`correct`/`close` move to the receiver, the sender keeps its questions, requests,
@@ -4011,6 +4013,12 @@ conclusion, remaining disagreement and evidence with
 either ID. Cancelling either opening revision stops both attached opening
 revisions. A deadline, stop or new revision preserves a synthesis of the replies
 already secured.
+
+People see a discussion apart from ordinary requests (display only): the shell
+panel's `소통` (`Talk`) tab draws one `DISCUSSION` box for it (a three-session one's
+two records together) with each session's turns, whose turn is next and, once it
+ended, the conclusion, remaining disagreement and evidence; the receiving window's
+notice line adds `토론 · 마감 HH:MM`; Fleet's LINKS reads `DISCUSSION`.
 
 A lost native response is reconciled from exact persisted history before continuing
 the same ref. Duplicate or ambiguous matches are left pending without resubmitting

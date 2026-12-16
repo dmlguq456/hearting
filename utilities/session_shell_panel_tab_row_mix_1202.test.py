@@ -52,7 +52,7 @@ const request=(side,i)=>({id:'rq-'+side+i,side,state:'open',who:'[b2]',title:(si
   kind:'request-'+side,paint:paint('codex','GPT')});
 const doc=word=>({word,has_doc:true,total:3,counts:{topics:3},items:['one','two','three'].map((text,i)=>({key:'i:'+i,mark:'·',text,kind:'task',state:'discuss',date:'2026-11-30'}))});
 const DATA={A:{routes:5,owed:2,sent:2,fresh:2,questions:1},B:{routes:1,owed:0,sent:0,fresh:0,questions:0}};
-const ENGLISH={tab_work:'Work',tab_requests:'Requests',tab_records:'Records'};
+const ENGLISH={tab_work:'Work',tab_requests:'Talk',tab_records:'Records'};
 const model=(c,d,styles)=>({styles,colors:c.colors||256,no_color:c.colors===0,labels:c.english?ENGLISH:{},tag:'[e9]',repo_side:[P('hearting')],
   repo:[P('hearting')],selected:[P('Opus high')],context_side:[P('52%')],session_title:'Tab row',now:'Comparing the tab row',
   route_count:d.routes,route_total:d.routes,routes:Array.from({length:d.routes},(_,i)=>route(i)),
@@ -82,8 +82,10 @@ process.stdout.write(JSON.stringify(out));
 """
 
 TABS = ("work", "requests", "records")
-WORDS = {False: ("작업", "요청", "기록"), True: ("Work", "Requests", "Records")}
-TAB_ROW = re.compile(r"│ +(작업|Work)( \d+)? │ (요청|Requests)")
+WORDS = {False: ("작업", "소통", "기록"), True: ("Work", "Talk", "Records")}
+# (12-16: the second tab is `소통`; the before renderer's tab row block still says `요청`.)
+NAMES = WORDS[False] + WORDS[True] + ("요청",)
+TAB_ROW = re.compile(r"│ +(작업|Work)( \d+)? │ (소통|요청|Talk)")
 EMPTY, BAR = re.compile(r"│ +│"), re.compile(r"│ [━─]+ *│")
 STYLES = {}
 
@@ -135,7 +137,7 @@ def tab_parts(view):
     for part in inner:
         if part["text"].strip() == "│":
             continue
-        if part["text"].strip() in WORDS[False] + WORDS[True] or part["text"].split(" ")[0] in WORDS[False] + WORDS[True]:
+        if part["text"].strip() in NAMES or part["text"].split(" ")[0] in NAMES:
             i += 1
         out.setdefault(TABS[i], []).append(part)
     return out
@@ -218,9 +220,9 @@ class Marks(Scratch):
             self.assertEqual(count.get("foreground"), question.get("foreground"), tab)
             others = [p for name in TABS for p in parts[name] if p is not count]
             self.assertFalse([p for p in others if p.get("role") == "accent" or p.get("foreground") == count.get("foreground")], tab)
-            self.assertIn("작업 5 │ 요청 2• │ 기록", view["rows"][tab_row(view)])
+            self.assertIn("작업 5 │ 소통 2• │ 기록", view["rows"][tab_row(view)])
         for tab, view in zip(TABS, views[3:]):
-            self.assertIn("│ 요청• │ 기록", view["rows"][tab_row(view)], tab)
+            self.assertIn("│ 소통• │ 기록", view["rows"][tab_row(view)], tab)
             self.assertFalse([p for p in view["parts"][tab_row(view)] if p.get("role") == "accent"], tab)
 
     def test_4_new_messages_put_a_dot_after_the_requests_tab(self):
@@ -237,7 +239,7 @@ class Marks(Scratch):
                 self.assertEqual(dot["text"], "•", case)
                 self.assertEqual(dot.get("foreground"), view["dot"].get("foreground"), case)
                 self.assertFalse(dot.get("dim"), case)
-                self.assertRegex(row, r"│ 요청( 2)?• │ 기록•? ", case)
+                self.assertRegex(row, r"│ 소통( 2)?• │ 기록•? ", case)
             # 12-14: a `memory_new` puts the same green dot after the records tab's name
             records = "".join(p["text"] for p in parts["records"])
             self.assertEqual(records.endswith("•"), memory, case)

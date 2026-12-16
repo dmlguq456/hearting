@@ -1,7 +1,7 @@
-"""12-01: the side panel's middle is one of three tabs, `작업 N │ 요청 N │ 기록`.
+"""12-01: the side panel's middle is one of three tabs, `작업 N │ 소통 N │ 기록`.
 
 * the tab row stands under NOW: the shown tab bright and bold, the others not dim (12-02: before, dim; the rule under the row,
-  `session_shell_panel_tab_row_mix_1202.test.py`); `요청`'s `N` counts the received requests still open or partial (12-02: `작업`'s the
+  `session_shell_panel_tab_row_mix_1202.test.py`); `소통`'s `N` counts the received requests still open or partial (12-02: `작업`'s the
   route box head's, `session_shell_records_room_1202.test.py`);
 * the frame stands alike in every tab: every row from the head to QUESTIONS' end (to the rule under the tab row without a question),
   and the rule over RESOURCES or USAGE, RESOURCES, USAGE and the last row on the same rows (widths 36, 50, 69; heights 14 to 60; NOW and
@@ -15,7 +15,7 @@
 * the work tab shows no request (12-02; before: its request zone folded to one request and `+N`); the requests tab shows every request in one
   `N REQUESTS` box that scrolls to the last; the records tab shows STATUS, BACKLOG and MEM under QUESTIONS; the head lists neither part;
 * a press on a tab's name carries `tab:<name>`, and the host holds the tab and changes it on that press alone; on an English screen
-  (`Work 2 │ Requests 2 │ Records`) the row stands where it does and reads and presses alike;
+  (`Work 2 │ Talk 2 │ Records`) the row stands where it does and reads and presses alike;
 * the bottom layout, the folded strip and the settings screen take no tab: the same bytes with any tab, and the tabs' before's
   (the settings screen's bytes only with any tab: Fleet's allocation/steward rows joined it after the tabs-before baseline).
 """
@@ -59,7 +59,7 @@ const model=c=>({styles,colors:256,tag:'[e9]',repo_side:[P('hearting')],repo:[P(
   status_doc:doc('STATUS'),backlog_doc:doc('BACKLOG'),
   memory_items:['first rule','second rule','third rule','fourth rule'].map((text,i)=>({text,kind:'decision',scope:'project',tier:'durable',age:i+'h'})),
   warning:'FAILED · check the review',resources:[{host:[P('atlas')],brief:[[P('CPU 34%')],[P('MEM 61%')]]}],
-  ...(c.en?{labels:{tab_work:'Work',tab_requests:'Requests',tab_records:'Records'}}:{}),
+  ...(c.en?{labels:{tab_work:'Work',tab_requests:'Talk',tab_records:'Records'}}:{}),
   ...(c.usage===false?{quota:[P('5h 12%'),P(' │ '),P('7d 52%')]}:{usage:['claude','codex','opencode'].map(harness=>({harness,parts:[P('7d 52%')]}))})});
 const briefOf=c=>()=>(c.questions??1)?{count:c.questions??1,answerable:true,label:'QUESTIONS',
   waits:Array.from({length:c.questions??1},(_,i)=>({word:'answer wait',answerable:true,open:'S4:'+i,line:[P(i?'Which order '+i+'?':'Which order?')]}))}:null;
@@ -122,10 +122,10 @@ class TabRow(unittest.TestCase):
             at, parts = tab_row(view)
             self.assertGreater(at, find(view["rows"], "NOW"), tab)
             self.assertLess(at, find(view["rows"], "QUESTIONS"), tab)
-            self.assertEqual(view["rows"][at].strip("│ "), "작업 2 │ 요청 2 │ 기록")
-            # (12-02: each tab's name leads its parts, `요청 ` before its count's `2`; no tab is dim)
-            shown = [p for p in parts if p["text"].split(" ")[0] in ("작업", "요청", "기록")]
-            self.assertEqual([p["text"].strip() for p in shown], ["작업 2", "요청", "기록"])
+            self.assertEqual(view["rows"][at].strip("│ "), "작업 2 │ 소통 2 │ 기록")
+            # (12-02: each tab's name leads its parts, `소통 ` before its count's `2`; no tab is dim)
+            shown = [p for p in parts if p["text"].split(" ")[0] in ("작업", "소통", "기록")]
+            self.assertEqual([p["text"].strip() for p in shown], ["작업 2", "소통", "기록"])
             for name, part in zip(TABS, shown):
                 self.assertFalse(part.get("dim"), (tab, name))
                 self.assertEqual(bool(part.get("bold")), name == tab, (tab, name))
@@ -134,12 +134,12 @@ class TabRow(unittest.TestCase):
         # two received (one open, one partial), one received and answered: the answered one is not counted; none to answer: no number.
         views = render({"n": 3, "states": ["open", "partial", "open"]}, {"n": 3, "states": ["answered", "answered", "open"]},
                        {"n": 0})
-        self.assertIn("요청 2 │", views[0]["rows"][tab_row(views[0])[0]])
+        self.assertIn("소통 2 │", views[0]["rows"][tab_row(views[0])[0]])
         for view in views[1:]:
-            self.assertIn("│ 요청 │", view["rows"][tab_row(view)[0]])
+            self.assertIn("│ 소통 │", view["rows"][tab_row(view)[0]])
 
     def test_english_names_read_and_press_alike(self):
-        # (12-02, the review of the work tab's boxes: on an English screen the backend's labels name the tabs, `Work 2 │ Requests 2 │ Records`;
+        # (12-02, the review of the work tab's boxes: on an English screen the backend's labels name the tabs, `Work 2 │ Talk 2 │ Records`;
         # this test's `find` and `TAB_ROW` find that row too, it stands where the Korean one does, the shown tab bold, and a press on each name
         # carries its tab.)
         korean = render(*({"tab": tab} for tab in TABS))
@@ -147,13 +147,13 @@ class TabRow(unittest.TestCase):
             at, parts = tab_row(view)
             self.assertEqual(at, tab_row(ko)[0], tab)
             row = view["rows"][at]
-            self.assertEqual(row.strip("│ "), "Work 2 │ Requests 2 │ Records")
-            shown = [p for p in parts if p["text"].split(" ")[0] in ("Work", "Requests", "Records")]
-            self.assertEqual([p["text"].strip() for p in shown], ["Work 2", "Requests", "Records"])
+            self.assertEqual(row.strip("│ "), "Work 2 │ Talk 2 │ Records")
+            shown = [p for p in parts if p["text"].split(" ")[0] in ("Work", "Talk", "Records")]
+            self.assertEqual([p["text"].strip() for p in shown], ["Work 2", "Talk", "Records"])
             for name, part in zip(TABS, shown):
                 self.assertEqual(bool(part.get("bold")), name == tab, (tab, name))
             hits = [h for h in view["hits"] if h["row"] == at]
-            for name, word in zip(TABS, ("Work", "Requests", "Records")):
+            for name, word in zip(TABS, ("Work", "Talk", "Records")):
                 self.assertIn("tab:" + name, {h["action"] for h in hits if h["left"] <= row.index(word) <= h["right"]}, (tab, name))
 
     def test_new_window_shows_work(self):
@@ -263,7 +263,7 @@ class Presses(unittest.TestCase):
         at, _ = tab_row(view)
         row = view["rows"][at]
         hits = [h for h in view["hits"] if h["row"] == at]
-        for name, word in zip(TABS, ("작업", "요청", "기록")):
+        for name, word in zip(TABS, ("작업", "소통", "기록")):
             # the word's first cell (a Hangul syllable is two cells wide)
             col = sum(2 if "가" <= c <= "힣" else 1 for c in row[:row.index(word)])
             self.assertIn("tab:" + name, {h["action"] for h in hits if h["left"] <= col <= h["right"]})

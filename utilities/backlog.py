@@ -12,6 +12,7 @@ import datetime
 import fcntl
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -28,8 +29,8 @@ NAME, TITLE_COLUMNS, TRIES = "backlog.md", 60, 3
 LOCK_WAIT = 10.0      # seconds a write waits for another write's lock (a test may shorten it)
 
 
-def _root():
-    done = subprocess.run(["sh", str(HERE / "artifact-root.sh"), os.getcwd()], capture_output=True, text=True)
+def _root(timeout=None):
+    done = subprocess.run(["sh", str(HERE / "artifact-root.sh"), os.getcwd()], capture_output=True, text=True, timeout=timeout)
     if done.returncode:
         raise SystemExit(done.stderr.strip() or "backlog: no artifact root here")
     return Path(done.stdout.strip())
@@ -419,6 +420,54 @@ def _block_op(args):
     else:
         said = f'Added a note to "{title}" in {path}.'
     return said + warning, parsed
+
+
+def _notice_translator():
+    sys.path.insert(0, str(HERE.parent / "tools" / "i18n"))
+    import ui_text
+    return ui_text.translator()
+
+
+def close_notices(refs, text, root=None, *, translator=None):
+    """One line per open job whose last memo names one of ``refs``, with the command that closes it.  It only reads.
+
+    ``refs`` maps what to look for to how the line says it; ``text`` is the ``closed:`` text the command offers."""
+    path = Path(root if root is not None else _root(timeout=20)) / NAME
+    if not path.is_file():
+        return []
+    t = translator or _notice_translator()
+    body = path.read_bytes().decode("utf-8", "surrogateescape")
+    lines = body.splitlines(keepends=True)
+    out = []
+    for title, ref in B.noting(body.splitlines(), refs):
+        said = t("backlog.notice.named", title=title, ref=refs[ref])
+        try:
+            _find_one(lines, title, path)       # (the command is offered only where ``close`` finds this one job by it)
+        except SystemExit:
+            out.append(said + t("backlog.notice.ambiguous", path=path))
+            continue
+        command = f"hearting run backlog close {shlex.quote(title)} --text {shlex.quote(text)}"
+        out.append(said + t("backlog.notice.close", command=command))
+    return out
+
+
+def pr_close_notices(pr):
+    t = _notice_translator()
+    return close_notices({f"#{pr}": t("backlog.notice.pr_ref", pr=pr)},
+                         t("backlog.notice.pr_text", pr=pr), translator=t)
+
+
+def route_close_notices(route):
+    """``close_notices`` for a finished route: its id, and its source branch unless that is a default branch."""
+    route_id, cwd = route["route_id"], route.get("cwd")
+    t = _notice_translator()
+    refs = {route_id: t("backlog.notice.route_ref", route=route_id)}
+    if route.get("source_commit") not in (None, "", "unversioned") and cwd:
+        branch = subprocess.run(["git", "-C", str(cwd), "symbolic-ref", "-q", "--short", "HEAD"],
+                                capture_output=True, text=True, timeout=10).stdout.strip()
+        if branch not in ("", "main", "master"):
+            refs[branch] = t("backlog.notice.branch_ref", branch=branch)
+    return close_notices(refs, t("backlog.notice.route_text", route=route_id), root=route["artifact_root"], translator=t)
 
 
 def _rank(value):

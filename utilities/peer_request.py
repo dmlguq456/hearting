@@ -73,9 +73,12 @@ INDEX_SCHEMA = "peer-request-index-v2"
 _TITLE_LIMIT = 80
 _RESULT_LIMIT = 120
 _LOCK_WAIT_S = 10.0
-SHOW_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" show'
-REPORT_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" report'
-REQUEST_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" request'
+# The receiving window's shell may carry no AGENT_HOME (OpenCode's service), so
+# every printed command goes through the PATH launcher, which keeps a caller's
+# AGENT_HOME (a worker's sealed release) and otherwise runs the installed one.
+SHOW_COMMAND = "hearting run peer-steward show"
+REPORT_COMMAND = "hearting run peer-steward report"
+REQUEST_COMMAND = "hearting run peer-steward request"
 
 
 def report_commands(request_id, revision):
@@ -87,6 +90,14 @@ def report_commands(request_id, revision):
     return {"final": base + ' --result "<one line>"',
             "partial": base + ' --partial --result "<one line>"',
             "reject": base + ' --reject "<reason>"'}
+
+
+def discussion_final_command(command):
+    """The final-answer command shared by receiver guidance and show."""
+    remaining = _ui_text("peer.discussion.placeholder_remaining")
+    evidence = _ui_text("peer.discussion.placeholder_evidence")
+    return '%s --remaining "<%s>" --artifact "<%s>"' % (command, remaining, evidence)
+
 
 # One table for the three places that read a message's kind. A sealed request
 # role wins over the first line; the first line is the fallback for messages
@@ -864,11 +875,14 @@ def discussion_lock(record):
     return request_lock("discussion-" + anchor) if anchor else contextlib.nullcontext()
 
 
-def discussion_records(record):
-    root = load(discussion_parent(record))
+def discussion_records(record, *, known=None):
+    """Read the linked records, reusing validated snapshots supplied by a display read."""
+    known = known or {}
+    anchor = discussion_parent(record)
+    root = known.get(anchor) or load(anchor)
     if not root or not (pair := root.get("discussion_pair")):
         return []
-    peer = load(pair["id"])
+    peer = known.get(pair["id"]) or load(pair["id"])
     if (peer and peer.get("discussion_parent") == root["id"] and record["id"] in (root["id"], peer["id"])
             and peer["requester"] == root["requester"] and peer["recipient"] == pair["recipient"]
             and peer.get("discussion_deadline") == root["discussion_deadline"]):
@@ -1605,6 +1619,10 @@ def render_line(record, role, *, revision=None, label="", report=None, body_line
     requester, recipient = _name(record["requester"]), _name(record["recipient"])
     if role in ("request", "followup"):
         parts = ["[요청 %s] [%s] → [%s]" % (request_id, requester, recipient), title]
+        # 12-16: a discussion says so, with its deadline (the head stays `[요청 `: the kind is read from it).
+        if discussion_revision(record, revision or 1):
+            with contextlib.suppress(OverflowError, OSError, ValueError):
+                parts.append("토론 · 마감 %s" % time.strftime("%H:%M", time.localtime(record["discussion_deadline"])))
         if revision and (label or revision > 1):
             parts.append(("판 %d %s" % (revision, clean(label, 80))).strip())
         if role == "followup":
