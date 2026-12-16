@@ -9,8 +9,10 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(__file__), "../tools/run-tests.py"),
                             "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import itertools
 import json
 from pathlib import Path
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -80,11 +82,47 @@ else:
 """)
         runtime.write_text(body)
 
+    def dialogue_command(self, request, timeout="280"):
+        return [sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
+                "--route", str(self.path), "--node", "impl-review", "--jobs", str(self.jobs),
+                "--start", "--review-dialogue", str(request), "--foreground-timeout", timeout]
+
+    def hold_replies(self):
+        """The fake provider's dialogue replies wait while the hold file exists."""
+        self.hold = self.base / "hold-replies"
+        runtime = self.base / "bin/claude"
+        body = runtime.read_text()
+        self.assertEqual(body.count("if node['id']=='unit':"), 1)
+        runtime.write_text(body.replace("if node['id']=='unit':", (
+            "if node['id']=='unit':\n    import time\n"
+            f"    while pathlib.Path({str(self.hold)!r}).exists(): time.sleep(0.2)")))
+        self.hold.touch()
+
+    def start_held(self, brief):
+        """Start a dialogue call in the background; return once it holds the dialogue with a reply reserved."""
+        request = self.base / "first.json"
+        request.write_text(json.dumps(brief))
+        first = subprocess.Popen(self.dialogue_command(request), env=self.env, text=True, start_new_session=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: first.poll() is None and first.kill())
+        record = self.output / dialogue.DIRECTORY / "impl-review.json"
+        limit = time.monotonic() + 90
+        while time.monotonic() < limit and first.poll() is None:
+            if record.exists() and json.loads(record.read_text()).get("turns"):
+                return first, record
+            time.sleep(0.2)
+        first.kill()
+        self.fail("the first call never reserved a reply: " + "".join(first.communicate()))
+
+    def assert_waits(self, line):
+        """Branch 2: what to wait for, then the same command again; never "do not send" or BLOCKED."""
+        self.assertIn("run the same command", line.lower())
+        for absent in ("did not open", "do not send it again", "BLOCKED"):
+            self.assertNotIn(absent, line)
+
     def exchange(self, brief, *, timeout="280"):
         self.request_path.write_text(json.dumps(brief))
-        command = [sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
-                   "--route", str(self.path), "--node", "impl-review", "--jobs", str(self.jobs),
-                   "--start", "--review-dialogue", str(self.request_path), "--foreground-timeout", timeout]
+        command = self.dialogue_command(self.request_path, timeout)
         # Keep the fixture's retry and atomicity checks, with a longer wait for dialogue calls.
         for retry in range(3):
             before = self.atomic_state()
@@ -149,8 +187,16 @@ class RouteDialogueTest(DialogueRuntime, RevisionBatchFixture):
         return first, primary, peer
 
     def test_first_reviewer_can_answer_with_another_blocking_reviewer(self):
-        _, primary, _ = self.blocking_group()
-        result, report = self.exchange({"issues": [self.issue(primary, BLOCKER)]})
+        _, primary, peer = self.blocking_group()
+        brief = {"issues": [self.issue(primary, BLOCKER)]}
+        # While the group's other leg still runs, the dialogue waits for it; the same command then goes on.
+        settled = exact_attempt_row(self.jobs, peer["attempt_id"]).status
+        self.fixture_row(peer["attempt_id"], status="running")  # a seeded observation, not a live leg
+        self.assertEqual(self.exchange(brief),
+                         ({"state": "skipped", "reason": "independent-review-group-still-running"}, None))
+        self.assert_waits(self.last_next)
+        self.fixture_row(peer["attempt_id"], status=settled)
+        result, report = self.exchange(brief)
         self.assertEqual(result["state"], "answered", (result, report))
         self.assertEqual(report["participants"]["reviewer"], primary["attempt_id"])
         answer = exact_attempt_row(self.jobs, report["answers"]["reviewer"]["attempt"])
@@ -318,6 +364,11 @@ class MiddleCellDialogueTest(DialogueRuntime, RevisionBatchFixture):
         self.assertTrue(row.metadata.get("review_artifact_sha256"))
         return leg
 
+    def brief(self, leg):
+        return {"issues": [self.issue(leg, BLOCKER)],
+                "maker": {"reproduction": "Two concurrent replays after restore write two results.",
+                          "correction_scope": "Hold one result lock across restore and replay."}}
+
     def test_the_one_shot_owner_opens_the_dialogue_and_gets_the_reviewers_answer(self):
         leg = self.blocking_review()
         owner = exact_attempt_row(self.jobs, self.owner).metadata
@@ -330,10 +381,23 @@ class MiddleCellDialogueTest(DialogueRuntime, RevisionBatchFixture):
         self.assertEqual(missing, {"state": "skipped", "reason": "owner-maker-reply-missing"})
         self.assertIn("add `maker`", self.last_next)
         self.assertFalse((self.output / dialogue.DIRECTORY / "impl-review.json").exists())  # nothing reserved
-        brief = {"issues": [self.issue(leg, BLOCKER)],
-                 "maker": {"reproduction": "Two concurrent replays after restore write two results.",
-                           "correction_scope": "Hold one result lock across restore and replay."}}
-        result, report = self.exchange(brief)
+        brief = self.brief(leg)
+        # A second call while the first still waits for the reviewer is told to wait and send the same again.
+        self.hold_replies()
+        first, _ = self.start_held(brief)
+        try:
+            waiting, _ = self.exchange(brief)
+        finally:
+            self.hold.unlink()
+        self.assertEqual(waiting, {"state": "skipped", "reason": "dialogue-already-running"})
+        self.assert_waits(self.last_next)
+        self.assertIn("already running this dialogue", self.last_next)
+        out, err = first.communicate(timeout=300)
+        self.assertEqual(first.returncode, 0, out + err)
+        receipt = json.loads(out.splitlines()[-1])
+        result = receipt["review_dialogue"]
+        self.assertEqual(receipt["next"], dialogue.next_step(result))
+        report = json.loads(Path(result["report"]).read_text())
         self.assertEqual(result["state"], "answered", (result, report))
         self.assertEqual(report["participants"], {"maker": self.owner, "reviewer": leg["attempt_id"]})
         self.assertEqual(report["answers"]["maker"]["origin"], self.owner)
@@ -342,8 +406,28 @@ class MiddleCellDialogueTest(DialogueRuntime, RevisionBatchFixture):
         self.assertEqual((reply.metadata["continues_attempt_id"], reply.metadata["worker_type"]),
                          (leg["attempt_id"], "support"))
         self.assertIn("Closure criteria", report["answers"]["reviewer"]["text"])
-        self.assertEqual(self.last_next, f"Continue the existing correction. The replies are in {result['report']}.")
+        # The same command again, as the waiting line said, gets those replies.
         self.assertEqual(self.exchange(brief), (result, report))
+        self.assertEqual(self.last_next, f"Continue the existing correction. The replies are in {result['report']}.")
+
+    def test_a_call_cut_short_goes_on_when_its_first_request_is_sent_again(self):
+        leg = self.blocking_review()
+        brief = self.brief(leg)
+        self.hold_replies()
+        first, record = self.start_held(brief)
+        os.killpg(first.pid, signal.SIGKILL)  # a tool call's time limit: nothing of the call cleans up
+        first.communicate(timeout=60)
+        self.hold.unlink()
+        self.assertEqual(json.loads(record.read_text())["state"], "running")
+        edited = dict(brief, maker=dict(brief["maker"], reproduction="Two replays write twice."))
+        self.assertEqual(self.exchange(edited),
+                         ({"state": "skipped", "reason": "another-dialogue-was-already-reserved"}, None))
+        self.assert_waits(self.last_next)
+        self.assertIn("first request file unchanged", self.last_next)
+        result, report = self.exchange(brief)
+        self.assertIn(result["state"], {"answered", "partial"}, (result, report))
+        self.assertEqual(report["answers"]["maker"]["origin"], self.owner)
+        self.assertIn(result["report"], self.last_next)
 
 
 class OneShotOwnerCheckTest(unittest.TestCase):
@@ -376,45 +460,97 @@ class OneShotOwnerCheckTest(unittest.TestCase):
 
 
 class NextStepTest(unittest.TestCase):
-    """The line after a dialogue result: why (a), whether resending can help (b), and what to do (c)."""
+    """The line after a dialogue result says why (a), which branch that is (b) and what to do (c). Branches:
+    1, fixing the request or the command opens it; 2, the same command again goes on once something ends;
+    3, sending it again cannot help. A closed route only says so; an unlisted reason makes no claim."""
 
-    RUNTIME = ["owner-route-default-outside-owner", "owner-route-jobs-unreadable", "maker-no-answer",
-               "reviewer-model-unavailable", "reviewer-answer-missing", "maker-reply-did-not-register",
-               *dialogue.RUNTIME_REASONS]
+    FINAL = ["owner-route-default-outside-owner", "owner-route-jobs-unreadable", "maker-no-answer",
+             "reviewer-model-unavailable", "reviewer-answer-missing", "maker-reply-did-not-register",
+             *[reason for reason in dialogue.RUNTIME_REASONS if reason != dialogue.CLOSED_REASON]]
+    NO_RESEND = "so do not send it again"
 
-    def test_a_request_fault_names_the_field_and_the_fix(self):
-        for reason, (why, fix) in dialogue.REQUEST_REASONS.items():
+    @staticmethod
+    def line(reason, state="skipped"):
+        return dialogue.next_step({"state": state, "reason": reason, "report": "/r/impl-review.json"})
+
+    def test_each_reason_is_in_exactly_one_branch(self):
+        tables = (dialogue.REQUEST_REASONS, dialogue.COMMAND_REASONS, dialogue.RESEND_REASONS,
+                  dialogue.RUNTIME_REASONS)
+        for one, other in itertools.combinations(tables, 2):
+            self.assertFalse(set(one) & set(other))
+        self.assertEqual(set(dialogue.RESEND_REASONS), {
+            "dialogue-already-running", "independent-review-group-still-running",
+            "independent-review-group-not-settled", "another-dialogue-was-already-reserved"})
+        self.assertIn("deadline", dialogue.RUNTIME_REASONS)  # it ends an opened dialogue, whose record stays
+
+    def test_branch_1_names_what_to_fix_in_the_request_or_the_command(self):
+        for subject, table, again in (
+                ("request", dialogue.REQUEST_REASONS, "Fix it and run the same command again"),
+                ("command", dialogue.COMMAND_REASONS, "Fix it and run it again")):
+            for reason, (why, fix) in table.items():
+                with self.subTest(reason=reason):
+                    line = self.line(reason)
+                    self.assertIn(f"did not open because of the {subject}: {why}.", line)
+                    self.assertIn(f"It opens once you {fix}.", line)
+                    self.assertIn(again + ", or continue the existing correction as it is.", line)
+                    for absent in (reason, self.NO_RESEND, "BLOCKED"):
+                        self.assertNotIn(absent, line)
+        self.assertIn("with `--start` and that review's `--node`",
+                      self.line("dialogue-needs-implementation-review-start"))
+
+    def test_branch_2_says_what_to_wait_for_and_to_send_the_same_command_again(self):
+        for reason, (why, then) in dialogue.RESEND_REASONS.items():
             with self.subTest(reason=reason):
-                line = dialogue.next_step({"state": "skipped", "reason": reason})
-                self.assertIn(f"did not open because of the request: {why}.", line)
-                self.assertIn(f"It opens once you {fix}.", line)
-                self.assertIn("Fix it and run the same command again, or continue the existing correction", line)
-                self.assertNotIn(reason, line)
+                line = self.line(reason)
+                self.assertEqual(line, f"{why[0].upper()}{why[1:]}. {then}.")
+                self.assertIn("run the same command", line.lower())
+                for absent in (reason, "did not open", self.NO_RESEND, "BLOCKED"):
+                    self.assertNotIn(absent, line)
+        self.assertIn("already running this dialogue and keeps its result", self.line("dialogue-already-running"))
+        self.assertIn("once every leg has its verdict", self.line("independent-review-group-not-settled"))
+        self.assertIn("first request file unchanged", self.line("another-dialogue-was-already-reserved"))
 
-    def test_a_runtime_fault_says_resending_cannot_help_and_how_to_settle_a_conflict(self):
-        for state, head in (("skipped", "did not open: "), ("interrupted", "was cut off: ")):
-            for reason in [*self.RUNTIME, *dialogue.REQUEST_REASONS]:
-                if state == "skipped" and reason in dialogue.REQUEST_REASONS:
-                    continue
-                with self.subTest(state=state, reason=reason):
-                    line = dialogue.next_step({"state": state, "reason": reason, "report": "/r/impl-review.json"})
-                    cause = line.split(head, 1)[1].split(". ", 1)[0]
-                    self.assertTrue(cause and f"`{reason}`" not in cause and "unexpected" not in cause, line)
-                    self.assertIn("so do not send it again. Continue the existing correction as the review found.",
-                                  line)
-                    self.assertIn("record the conflict and the side you chose in your correction report", line)
-                    self.assertIn("put that choice on the blocker line and end BLOCKED.", line)
+    def test_branch_3_says_sending_again_cannot_help_and_how_to_settle_a_conflict(self):
+        # A cut-off dialogue is branch 3 whatever stopped it: `run` returns its ended record to every later call.
+        cases = [("skipped", reason) for reason in self.FINAL] + [
+            ("interrupted", reason) for reason in
+            (*self.FINAL, *dialogue.REQUEST_REASONS, *dialogue.RESEND_REASONS, "launch-refused:capacity")]
+        for state, reason in cases:
+            head = "did not open: " if state == "skipped" else "was cut off: "
+            with self.subTest(state=state, reason=reason):
+                line = self.line(reason, state)
+                cause = line.split(head, 1)[1].split(". ", 1)[0]
+                self.assertTrue(cause and "unexpected" not in cause, line)
+                self.assertIn(self.NO_RESEND + ". Continue the existing correction as the review found.", line)
+                self.assertIn("record the conflict and the side you chose in your correction report", line)
+                self.assertIn("put that choice on the blocker line and end BLOCKED.", line)
+                self.assertNotIn("run the same command", line)
+                if reason != "launch-refused:capacity":
                     self.assertNotIn(reason, line)
+        self.assertIn("cut off: the dialogue's time limit ran out. Sending it again cannot reopen it",
+                      self.line("deadline", "interrupted"))
 
-    def test_an_unlisted_reason_is_named_by_its_code_and_never_by_exception_text(self):
-        line = dialogue.next_step({"state": "skipped", "reason": "launch-refused:capacity"})
-        self.assertIn("did not open: `launch-refused:capacity`. This is not caused by the request", line)
+    def test_a_closed_or_cancelled_route_only_says_so(self):
+        closed = "this route is closed or cancelled, or this owner is being stopped."
+        self.assertEqual(self.line(dialogue.CLOSED_REASON), "The dialogue did not open: " + closed)
+        self.assertEqual(self.line(dialogue.CLOSED_REASON, "interrupted"), "The dialogue was cut off: " + closed)
+        self.assertEqual(self.line(dialogue.CLOSED_REASON, "partial"),
+                         "The dialogue was cut off: " + closed + " The replies it got are in /r/impl-review.json.")
+
+    def test_an_unlisted_reason_is_named_by_its_code_with_no_claim_about_sending_again(self):
+        cases = {"launch-refused:capacity": "`launch-refused:capacity`"}
         for text in ("[Errno 11] Resource temporarily unavailable", "'route_id'", "Expecting value: line 1", ""):
-            with self.subTest(text=text):
-                line = dialogue.next_step({"state": "skipped", "reason": text})
-                self.assertIn("did not open: an unexpected runtime error (see `reason`).", line)
-                if text:
-                    self.assertNotIn(text, line)
+            cases[text] = "an unexpected runtime error (see `reason`)"
+        for reason, cause in cases.items():
+            with self.subTest(reason=reason):
+                line = self.line(reason)
+                self.assertTrue(line.startswith(f"The dialogue did not open: {cause}. Continue the existing "
+                                                "correction as the review found."), line)
+                self.assertIn("end BLOCKED.", line)
+                for absent in (self.NO_RESEND, "not caused by the request", "run the same command"):
+                    self.assertNotIn(absent, line)
+                if reason and cause.startswith("an unexpected"):
+                    self.assertNotIn(reason, line)
 
     def test_replies_point_at_their_report(self):
         report = "/cycle/artifacts/_internal/review-dialogue/impl-review.json"

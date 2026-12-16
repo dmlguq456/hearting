@@ -72,7 +72,8 @@ supply your reproduction and proposed correction scope in the request.
 Otherwise the exact producing worker may
 answer. Use the available replies for the ordinary correction, including when
 the dialogue is skipped, incomplete or cancelled; the command's `next` line
-says why, and whether a corrected request would open it.
+says why, and whether to fix the request, wait and run the same command again,
+or go on without it.
 
 ### Rules carried by the owner
 
