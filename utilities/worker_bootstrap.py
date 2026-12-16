@@ -9,7 +9,6 @@ import json
 import os
 import re
 import shlex
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -3247,6 +3246,8 @@ _DELIVERED_HEAD = re.compile(
 _DELIVERED_TITLE = re.compile(r"^- \[(?P<kind>[^\]]+)\] (?P<id>\S+)(?: .*?)?(?: · (?P<why>matched: .*))?$")
 
 
+# The launcher's request block opens with these words (``work_intent.REQUEST_PREFIX``, and its first form).
+_REQUEST_OPENING = "Work request as written"
 _MEMORY_CLOSE = "# End of saved preferences for attempt "
 _CHANGES_HEAD = ("# Saved preferences changed since your earlier turn "
                  "(read-only; open a full record with mem show <id> --no-touch)")
@@ -3254,7 +3255,7 @@ _CHANGES_CLOSE = "# End of memory changes for attempt "
 # The first complete heading after dispatch facts delimits the part written by the resume assembler.
 _RESUME_INPUT = re.compile(
     r"^(?:Previous turn's result \(turn [0-9]+\):|Request for (?:this turn(?:, [^\n]+)?|the interrupted turn):"
-    r"|## Verified recovery context|## Batch leg / retry brief)\n", re.M)
+    r"|Earlier requests for this turn, in order:|## Verified recovery context|## Batch leg / retry brief)\n", re.M)
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CHANGE_REF = re.compile(r"([^\s=]+)=([0-9a-f]{64})")
 _UPDATED_REF = re.compile(r"^- (\S+) \[이후 갱신\] ")
@@ -3277,7 +3278,7 @@ def _delivered_line(line: str):
     return None
 
 
-def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
+def parse_delivered_memory(text: str, attempt_id: str | None = None, request: str | None = None) -> dict:
     """What one stored worker prompt's saved-preferences block carried, for the attempt that owns it.
 
     Returns ``{"evidence": ..., "records": [...]}``; each record has ``id``, ``form`` (body or title),
@@ -3286,10 +3287,14 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
     - ``current``: the block the assembly closed with this attempt's id (``# End of saved preferences for
       attempt <id>``), read exactly. The id exists only once the launch has begun, so no task text can carry
       it; any other block in the prompt is not evidence.
-    - ``older-format``: a prompt from before that closing line, whose one bootstrap section (heading up to
-      the empty line before the assignment or a frame's goal) holds record headers of the older renderer.
-      Its bodies were not indented and could hold look-alike lines, so the ids are unconfirmed.
-    - ``ambiguous``: such an older prompt with more than one candidate section; nothing is claimed.
+    - ``older-format``: a prompt from before that closing line, whose bootstrap section the launcher wrote
+      (heading up to the empty line before the assignment or a frame's goal) holds record headers of the
+      older renderer. Its bodies were not indented and could hold look-alike lines, so the ids are
+      unconfirmed. That section is the one after the work request the prompt carries and before the first
+      assignment heading; the request's end is proven only by ``request``, the route's sealed text, since
+      the request may quote anything, its closing line included.
+    - ``ambiguous``: such an older prompt where that is not the only candidate section, a section stands
+      elsewhere, or the request it carries cannot be bounded; nothing is claimed.
     - ``none``: no block for this attempt (a block in the current format without this attempt's closing
       line is a quotation, not a delivery).
     """
@@ -3316,9 +3321,23 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
         return {"evidence": "current", "records": records}
     # Older prompts: the bootstrap section by its structure, record headers of the older renderer only.
     # A section whose block is in the current format but lacks this attempt's closing line is a quotation.
+    # The launcher writes its section after the work request (``work_intent.request_block``) and before the
+    # first assignment heading; the request's span is skipped only where the route's own text proves it.
+    ambiguous = {"evidence": "ambiguous", "records": []}
+    opening = next((n for n, line in enumerate(lines) if line.startswith(_REQUEST_OPENING)), None)
+    start = skip = 0
+    if opening is not None:
+        if not isinstance(request, str) or not request.strip():
+            return ambiguous
+        import work_intent
+        sealed = (request if request.endswith("\n") else request + "\n") + work_intent.REQUEST_END
+        if not "\n".join(lines[opening + 1:]).startswith(sealed + "\n"):
+            return ambiguous
+        skip, start = opening + 1, opening + 1 + sealed.count("\n") + 1
+    stop = next((n for n in range(start, len(lines)) if lines[n] in _BOOTSTRAP_NEXT_HEADS), len(lines))
     older_blocks = []
     for n, line in enumerate(lines):
-        if line != BOOTSTRAP_SECTION_HEAD:
+        if line != BOOTSTRAP_SECTION_HEAD or skip <= n < start:
             continue
         end = next((e for e in range(n + 1, len(lines) - 1)
                     if lines[e] == "" and lines[e + 1] in _BOOTSTRAP_NEXT_HEADS), None)
@@ -3340,33 +3359,207 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
             if m:
                 ids.append((m.group("id"), m.group("why")))
         if ids and not quotation:
-            older_blocks.append(ids)
-    if len(older_blocks) > 1:
-        return {"evidence": "ambiguous", "records": []}
+            older_blocks.append((n, end, ids))
     if not older_blocks:
         return {"evidence": "none", "records": []}
+    if len(older_blocks) > 1:
+        return ambiguous
+    head, end, ids = older_blocks[0]
+    if not (start <= head < stop and end == stop - 1):
+        return ambiguous   # a section outside the launcher's own place is a quotation, not a delivery
     return {"evidence": "older-format",
-            "records": [{"id": rid, "form": "body", "why": why, "body": None} for rid, why in older_blocks[0]]}
+            "records": [{"id": rid, "form": "body", "why": why, "body": None} for rid, why in ids]}
 
 
-def _archived_attempt_prompt(jobs, row) -> str:
+def fresh_memory_input(text: str, attempt_id: str, whole: bool, request: str | None = None) -> dict | None:
+    """What a fresh session was handed; None for a block this attempt closed that cannot be read.
+
+    Quoted text can carry any heading this file writes, so headings prove nothing about where a copy was
+    cut. A block closed with this attempt's own line is read as it stands. Without that line, only a copy
+    that still matches the digest the launcher recorded (``whole``) proves no block was supplied; an older
+    copy is read only in the launcher's own section (``request``: the route's sealed request text)."""
+    if f"{_MEMORY_CLOSE}{attempt_id}" in text.split("\n"):
+        block = parse_delivered_memory(text, attempt_id)
+        return block if block["evidence"] == "current" else None
+    if whole:   # this launcher closes every block it supplies
+        return {"evidence": "none", "records": []}
+    # An older form lists ids at most; it never says that an id was not supplied.
+    block = parse_delivered_memory(text, attempt_id, request)
+    return block if block["evidence"] == "older-format" else {"evidence": "ambiguous", "records": []}
+
+
+KEPT_INPUT_LIMIT = 4 * 1024 * 1024
+
+
+def read_kept_input(jobs, meta, slug=None):
+    """``(bytes, state, mtime)`` of the input the launcher kept for one attempt; ``state`` is ``kept``,
+    ``missing`` or ``unreadable`` (bytes and mtime None). Only the registered adapter's own sibling of the
+    attempt's log is opened, inside that registry's state root (``jobs``), never through a link or a path
+    from a request; with ``slug`` the log must carry the row's own name. ``mtime`` is the opened file's."""
     from dispatch_contract_roots import validate_dispatch_log_dir
     from dispatch_log_retention import _prompt_name_for_log_name
-
-    meta = row.metadata
-    log = Path(meta["log_file"])
+    log = Path(str(meta.get("log_file") or ""))
     harness = meta.get("harness")
-    # Use only the registered adapter's canonical sibling, never a path from the request.
-    if not log.is_absolute() or validate_dispatch_log_dir(jobs, log.parent) != log.parent:
-        raise ValueError("attempt log directory mismatch")
-    if log.name not in {f"{row.slug}.{row.attempt_id}.{harness}.jsonl", f"{row.slug}.{harness}.jsonl"}:
-        raise ValueError("attempt log name mismatch")
-    path = log.with_name(_prompt_name_for_log_name(log.name, harness))
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "r", encoding="utf-8", newline="") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise ValueError("attempt prompt is not a regular file")
-        return handle.read()
+    name = _prompt_name_for_log_name(log.name, harness) if log.name else None
+    if not name:
+        return None, "missing", None
+    try:
+        if jobs is None or not log.is_absolute() or validate_dispatch_log_dir(jobs, log.parent) != log.parent:
+            return None, "unreadable", None
+        if slug is not None and log.name not in {f"{slug}.{meta.get('attempt_id')}.{harness}.jsonl",
+                                                 f"{slug}.{harness}.jsonl"}:
+            return None, "unreadable", None
+        fd = os.open(log.with_name(name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            status = os.fstat(handle.fileno())
+            if not stat.S_ISREG(status.st_mode):
+                return None, "unreadable", None
+            data = handle.read(KEPT_INPUT_LIMIT + 1)
+    except FileNotFoundError:
+        return None, "missing", None
+    except Exception:  # noqa: BLE001 -- one unreadable attempt never costs the others
+        return None, "unreadable", None
+    if len(data) > KEPT_INPUT_LIMIT:
+        return None, "unreadable", None
+    return data, "kept", status.st_mtime
+
+
+def kept_input_evidence(data, kept, meta, attempt_id, *, request=None) -> dict:
+    """What one attempt's kept input proves; the one judgement the work basis panel, ``status --memory``
+    and the resume assembly share. ``data``/``kept`` come from ``read_kept_input``; ``request`` is the
+    route's sealed request text (``_route_request_of``), which bounds an older copy's launcher section.
+
+    ``state`` (``evidence`` in parentheses):
+
+    - ``not-started`` (``none``): the registry says the native start never happened.
+    - ``unknown-copy`` / ``unknown-unreadable``: no kept copy, or one that cannot be opened, is too large
+      or is not strict UTF-8. ``unknown-start``: a copy, but no start evidence on the row.
+      ``unknown-torn``: the copy differs from the digest the launcher recorded, its own block cannot be
+      read, or a resumed turn lost its turn heading. ``unknown-format``: an older or digest-less copy
+      whose delivery cannot be bounded. The ``evidence`` is the same word; nothing is claimed.
+    - ``confirmed``: a fresh session's input. ``current`` (its own closed block, read exactly),
+      ``none`` (the digest proves the whole copy held no block) or ``older-format`` (the launcher's own
+      section of an older copy; ids unconfirmed).
+    - ``resumed`` (``resumed``): a later turn of a session; it carries only its own corrections
+      (``changes``), the baselines its footer handed on (``carried``) and, when it has one, its own closed
+      block. ``delivered_evidence`` says which (``current``, ``none`` or ``older-format``).
+
+    Records (``id``, ``form``, ``why``, ``body``) come only with ``confirmed`` and ``resumed``; a failed
+    state has none, which means unknown, never zero. ``whole``: the copy matched the launcher's digest.
+    ``head``: the text judged (a resumed turn's part before its first turn heading)."""
+    result = {"state": "unknown-copy", "evidence": "unknown-copy", "whole": False, "older": False,
+              "records": [], "changes": [], "carried": None, "head": None}
+
+    def failed(state):
+        return dict(result, state=state, evidence="none" if state == "not-started" else state)
+
+    launched = attempt_launch_evidence(meta)
+    if launched is False:
+        return failed("not-started")
+    if data is None:
+        return failed("unknown-copy" if kept == "missing" else "unknown-unreadable")
+    if launched is None:
+        return failed("unknown-start")
+    digest = meta.get("input_sha256")
+    if digest and hashlib.sha256(data).hexdigest() != digest:
+        return failed("unknown-torn")       # cut or changed since the launcher wrote it
+    try:
+        text = data.decode("utf-8")         # damaged bytes are never compared as if they were delivered text
+    except UnicodeDecodeError:
+        return failed("unknown-unreadable")
+    resumed = meta.get("session") == "resumed"
+    head = memory_turn_head(text, resumed)
+    if head is None:
+        return failed("unknown-torn")
+    delivered = (parse_delivered_memory(head, attempt_id, request) if resumed
+                 else fresh_memory_input(head, attempt_id, bool(digest), request))
+    if delivered is None:
+        return failed("unknown-torn")
+    if delivered["evidence"] == "ambiguous":
+        return failed("unknown-format")
+    changes = parse_memory_changes(head, attempt_id)
+    carried = _carried_memory_baselines(head, attempt_id) if resumed else None
+    if resumed and not changes and delivered["evidence"] == "none" and carried is None:
+        return failed("unknown-torn")
+    return dict(result, state="resumed" if resumed else "confirmed",
+                evidence="resumed" if resumed else delivered["evidence"], whole=bool(digest),
+                older=delivered["evidence"] == "older-format", records=delivered["records"], changes=changes,
+                carried=carried, head=head, delivered_evidence=delivered["evidence"])
+
+
+def _route_request_of(meta):
+    """The sealed request text of the route an attempt ran under, or None. Read from the route file its
+    row names (``route_file``, else ``owner_route_file``, as the launcher chose), only when that file is
+    the row's own route (``route_id``, else ``owner_route_id``)."""
+    path = meta.get("route_file") or meta.get("owner_route_file")
+    expected = meta.get("route_id") or meta.get("owner_route_id")
+    if not path or not expected:
+        return None
+    try:
+        route = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(route, dict) or route.get("route_id") != expected:
+        return None
+    request = route.get("work_request")
+    text = request.get("text") if isinstance(request, dict) else None
+    return text if isinstance(text, str) and text.strip() else None
+
+
+def memory_reader_refusal(env=None):
+    """Why the caller may not read the memory delivery detail, or None. The detail is for the person
+    and the main session (the adopted direction); a registered worker keeps the ordinary status."""
+    import session_tidy
+    env = os.environ if env is None else env
+    if session_tidy.is_worker(env) or env.get("AGENT_SESSION_ROLE", "").lower() in {
+            "owner", "worker", "auxiliary", "reviewer"}:
+        return ("memory-detail-main-session-only: the memory delivery detail is read by the person and "
+                "the main session; a worker reads status without --memory/--attempt")
+    return None
+
+
+def attempt_launch_evidence(meta):
+    """What the registry says about the native start: ``True`` once the launch fence attested it
+    (``launch_started=1``, written right before the payload runs), ``False`` for a typed never-started
+    outcome, else ``None``. A log or prompt file on disk is not start evidence: both exist before launch."""
+    if meta.get("launch_started") == "1":
+        return True
+    if meta.get("launch_outcome") in {"never-launched", "reaped-before-publish"}:
+        return False
+    return None
+
+
+def memory_turn_head(text: str, resumed: bool) -> str | None:
+    """The part of a stored prompt the assembly wrote before quoted turn text: the whole prompt for a
+    fresh session, the part before the first turn heading for a resumed one (None when that heading is
+    gone, so a torn prompt never reads as a turn without memory)."""
+    if not resumed:
+        return text
+    boundary = _RESUME_INPUT.search(text)
+    return text[:boundary.start()] if boundary else None
+
+
+def parse_memory_changes(text: str, attempt_id: str) -> list[dict]:
+    """The corrections one resumed prompt carried: ``{"id", "to", "kind", "text"}`` (``to`` only for a
+    replacement), from the block this attempt's closing line ends. Anything malformed is no evidence."""
+    if not attempt_id or not _carried_memory_baselines(text, attempt_id):
+        return []
+    lines = text.split("\n")
+    start = lines.index(_CHANGES_HEAD)
+    end = next(n for n in range(start, len(lines)) if lines[n].startswith(_CHANGES_CLOSE))
+    changes = []
+    for line in lines[start + 1:end]:
+        replaced, updated = _REPLACED_REF.match(line), _UPDATED_REF.match(line)
+        match = replaced or updated
+        if not match:
+            continue
+        said = line[match.end():]
+        target = match[2] if replaced else None
+        pointer = f" (mem show {target or match[1]} --no-touch)"
+        changes.append({"id": match[1], "to": target, "kind": "replaced" if replaced else "updated",
+                        "text": said[:-len(pointer)] if said.endswith(pointer) else said,
+                        "title_only": said.endswith(pointer)})
+    return changes
 
 
 def _carried_memory_baselines(text, attempt_id) -> dict[str, str | None] | None:
@@ -3404,6 +3597,13 @@ def _carried_memory_baselines(text, attempt_id) -> dict[str, str | None] | None:
     return refs
 
 
+def memory_predecessor(meta):
+    """The session an attempt resumed. A retried owner can still name the original follow-up."""
+    if meta.get("worker_type") == "owner" and meta.get("automatic_retry_of"):
+        return meta["automatic_retry_of"]
+    return meta.get("continues_attempt_id")
+
+
 def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field_only, mem):
     """Walk the retained chain newest first. A missing ID in a footer may have been hidden then."""
     from dispatch_completion_join import JoinContractError, exact_attempt_row
@@ -3433,37 +3633,31 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
             if lineage is not None and lineage != binding:
                 return {}
             lineage = binding
-            try:
-                text = _archived_attempt_prompt(jobs, row)
-            except (OSError, ValueError):
+            data, kept, _mtime = read_kept_input(jobs, meta, slug=row.slug)
+            if data is None:
                 break  # Keep newer confirmed deliveries, but never bridge a gap in the archive.
             recorded_session = session_id_of(meta)
             if recorded_session:
                 if session_id and session_id != recorded_session:
                     break
                 session_id = recorded_session
-            resumed = meta.get("session") == "resumed"
-            if resumed:
-                boundary = _RESUME_INPUT.search(text)
-                if boundary is None:
-                    break  # A torn prefix can look exactly like a turn without changes.
-                text = text[:boundary.start()]
-            delivered = parse_delivered_memory(text, previous)
-            if delivered["evidence"] == "current":
-                for record in delivered["records"]:
+            # The panel's and the status's own judgement: a copy they leave unknown is no baseline here.
+            judged = kept_input_evidence(data, kept, meta, previous, request=_route_request_of(meta))
+            if judged["state"] not in ("confirmed", "resumed"):
+                break
+            if judged["delivered_evidence"] == "current":
+                for record in judged["records"]:
                     rid, body = record["id"], record["body"]
                     if (record["form"] == "body" and body is not None and "=" not in rid
                             and not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX)):
                         baselines.setdefault(rid, hashlib.sha256(body.encode("utf-8")).hexdigest())
                 break
-            if not resumed or delivered["evidence"] != "none" or _MEMORY_HEAD in text:
+            if (judged["state"] != "resumed" or judged["delivered_evidence"] != "none"
+                    or _MEMORY_HEAD in judged["head"] or judged["carried"] is None):
                 break
-            carried = _carried_memory_baselines(text, previous)
-            if carried is None:
-                break
-            for rid, digest in carried.items():
+            for rid, digest in judged["carried"].items():
                 baselines.setdefault(rid, digest)
-            previous = (meta.get("automatic_retry_of") if worker_type == "owner" else None) or meta.get("continues_attempt_id")
+            previous = memory_predecessor(meta)
     return {rid: digest for rid, digest in baselines.items() if digest is not None}
 
 
@@ -3532,8 +3726,8 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
             return states
         ids = list(dict.fromkeys(item["id"] for item in items))
         project = (_mem.project_key(Path(worktree)) if worktree and Path(str(worktree)).is_dir() else None)
-        con = sqlite3.connect(_mem.DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-        try:
+
+        def read(con):   # one committed state, no file created or changed beside the store
             con.execute("BEGIN")
             placeholders = ",".join("?" * len(ids))
             found = {row[0]: row for row in con.execute(
@@ -3547,8 +3741,9 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
                     f"AND record_id IN ({placeholders}) GROUP BY record_id", [project, *ids]))
             merged = {rid: _mem.merge_trail(con, rid, project=project)
                       for rid in ids if rid not in found and rid not in conflicts}
-        finally:
-            con.close()
+            return found, conflicts, merged
+
+        found, conflicts, merged = _mem._one_committed_state(read)
         today = datetime.now().date().isoformat()
         for item in items:
             row = found.get(item["id"])
