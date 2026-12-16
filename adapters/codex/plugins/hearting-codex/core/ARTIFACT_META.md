@@ -668,7 +668,9 @@ or page again keeps its address.
 ..., "dir": "~/<folder>"}` in the same file, the folder is delivered over ssh
 as a **version**. Three IDs stay apart: the artifact ID (the producer cycle
 manifest's `artifact_id` when it lists the page, otherwise one derived from the
-artifact-root or source path), the version ID (the first 16 lowercase hex
+artifact-root or source path; fixed the first time the page is handed over and
+kept by every later hand-over, a producer ID listed later riding beside it as
+`producer_artifact_id` in new versions' lists), the version ID (the first 16 lowercase hex
 digits of the bundle hash: sha256 over one `<sha256>\t<bytes>\t<path>` line
 per sent file, sorted by path), and one attempt ID per transfer; sending the
 same version again keeps the first two. Each transfer receives into a hidden
@@ -692,21 +694,37 @@ and files changed there since are recorded, never written over. A version
 opens only while every file its list names is on the laptop (changed content
 opens as an edited copy): `openable` is read for every version, and `verified`
 and the alias follow, of the whole versions, the one handed over last among
-those that arrived (the sender's order, never the laptop's clock), else the
-newest, or nothing. **Sends may overlap and none waits**: no two write the
+those that arrived, else the newest, or nothing. The order of hand-overs is the
+sender's own: each hand-over of a page gets a value strictly above the one
+before it, whatever the clocks say. **Sends may overlap and none waits**: no two write the
 same place. A send writes only into its own folder and records; a version is
 published by one rename of a folder checked whole, and when another send
 published it first (ours lands inside it) only ours is taken out and theirs is
-checked. `delivery.json`, the alias and the list are not edited but worked out
-again from what is on the disk (the version folders, their lists, the records
-of each hand-over) and replaced whole, then read again and rewritten if the
-disk changed meanwhile (at most three times), so whichever send writes last
-the same disk gives the same state, and a version handed over earlier that
-ends later never takes back what opens. Nothing looks at processes on the
-laptop: a folder left by a send that is gone is cleared by age only (a day, or
-ten minutes once its version is published), and a send whose folder was
-cleared while it ran fails or finds the version published; it never publishes
-wrongly or loses a file there. The stream is unpacked only inside the send's
+checked; that copy is never counted as a file of the version. `delivery.json`,
+the alias and the list are not edited but worked out again from what is on
+the disk (the version folders, their lists, the records of each hand-over) and
+replaced whole, then read again and rewritten if the disk changed meanwhile
+(at most three times), so whichever send writes last the same disk gives the
+same state, and a version handed over earlier that ends later never takes back
+what opens. Every file there that sends share changes only by one rename of a
+copy written in full; a send that could not write the state, the alias or its
+own record did not arrive (what it published stays, and the next send finds
+it there). Nothing looks at processes on the laptop: whenever a send ends,
+arrived or not, it clears, by age only and never failing for it, the folders
+left by sends that are gone (a day old, or ten minutes once their version is
+published, and nothing in them changed in the last ten minutes) and a send's
+own copy left inside a version (named `<version>.<attempt>` and holding that
+attempt's own mark; a person's copy there is never cleared and reads as a
+change there), never the one it copied from nor a folder others share; a send
+whose folder was cleared while it ran fails or finds the version published;
+it never publishes wrongly or loses a file there. On this computer, what a
+send handed over earlier ends with never replaces the record of one handed
+over later (handing a page over again starts its record afresh). What opens
+there (`laptop_current`) is as new as what the laptop had seen when it
+answered, the latest hand-over among the checked records there: an answer
+given before another send published never replaces a later one, whichever
+is recorded last, and one that saw every publish may go back to an earlier
+version, or to none, when a version broke there. The stream is unpacked only inside the send's
 own folder, never in the laptop folder itself; the command's size does not grow with the versions
 kept. A file whose name holds a backslash cannot be opened here and is left
 out, named in the output; an entry page named so is not sent, and the output
