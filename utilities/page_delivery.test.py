@@ -1717,6 +1717,11 @@ class ShowTests(unittest.TestCase):
         self.assertIn('Last verified copy', row)
         self.assertNotIn('On laptop ✓', row)
         self.assertIn(f'href="{D.STORE}/abcdef12/v/{one}/', row)
+        (published.parent / 'style.css').unlink()          # now nothing whole is there: no link, copy incomplete
+        result, row = deliver('flip')
+        self.assertEqual((result['state'], result['current']), ('mismatch', None))
+        self.assertIn('Copy incomplete', row)
+        self.assertNotIn('href=', row)
 
     def test_user_config_is_validated_and_reported(self):
         with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}):

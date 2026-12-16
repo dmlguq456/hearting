@@ -1717,7 +1717,8 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
                         pages[f'index-{i}x.html'] = index(others + [mine], base_dir, {
                             'laptop': {'state': 'mismatch', 't': now},
                             'laptop_current': {'version_id': key, 'open': open_of(key)}})
-                pages['index-none.html'] = index(others, base_dir, {
+                # None whole: its folder there (if any) stays listed, as another hand-over's list shows it.
+                pages['index-none.html'] = index(folders, base_dir, {
                     'laptop': {'state': 'mismatch', 't': now}, 'laptop_current': None})
             except Exception:       # a list that cannot be made never stops the copy
                 pages, index_state = {}, {'state': 'unwritten', 'reason': 'error'}
