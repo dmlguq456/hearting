@@ -1680,10 +1680,10 @@ def reopened_output_path(route, node, jobs, output_dir) -> str | None:
                 evidence = json.loads(path.read_text(encoding="utf-8")).get("evidence") or {}
                 recorded.add(Path(str(evidence.get("path") or "")).resolve(strict=False))
         blocking_reports = set()
-        if jobs and node.get("kind") == "review-worker":
-            # A blocking judgment records its report on the settled attempt. It has no successful
-            # completion marker. Every review node's next round writes beside it, so the report a
-            # verdict and its review-ledger name keeps its bytes (review convergence reads them).
+        if jobs and node.get("kind") == "review-worker" and held.suffix.lower() == ".md":
+            # A blocked Markdown review has no completion marker. Preserve its ledger beside
+            # the next round. Consumers of structured verdicts (e.g. smoke attestations)
+            # still read the declared path. Superseded completion markers above are separate.
             generations = {item["route_id"]: item["route_hash"] for item in lineage}
             try:
                 lines = Path(jobs).read_text(encoding="utf-8", errors="replace").splitlines()

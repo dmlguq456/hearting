@@ -441,6 +441,7 @@ class LedgerContractCoverage(unittest.TestCase):
         for unit in sorted(units):
             with self.subTest(unit=unit):
                 text = W.render_worker_bootstrap(HERE.parent, "review", unit=unit)
+                self.assertIn("Keep structured results", text)
                 self.assertIn("```review-ledger", text)
                 self.assertIn("`regressed`", text)
 

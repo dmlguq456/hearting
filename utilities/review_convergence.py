@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Review convergence: judge a review lineage by what its findings did, not by how many rounds ran.
 
-CONVENTIONS §1.1 and the stage-dispatch PRD "검토 수렴" section (2026-12-16). Every review
+CONVENTIONS §1.1 and the stage-dispatch PRD "검토 수렴" section (2026-12-16). Each Markdown review
 report ends with one ``review-ledger`` JSON fence (``roles/worker-types/review.md``)::
 
     {"prior": {"<qualified id>": "closed" | "open" | "regressed"},
@@ -419,7 +419,7 @@ def reviewer_text(conv: Convergence | None, round_kind: str) -> str:
                      + (f" (+{more} more in the prior reports)" if more > 0 else ""))
     elif conv.open_list:
         lines.append("- The prior blocking report has no readable review-ledger: name each of its 🔴 items with "
-                     "its status in your report and list your own blockers in the ledger.")
+                     "its status in your report and, for Markdown, list your own blockers in the ledger.")
     if conv.closed_findings:
         shown = conv.closed_findings[-RENDER_LIMIT:]
         lines.append("- Findings closed earlier in this lineage (add one to `prior` as `regressed` only if it came "

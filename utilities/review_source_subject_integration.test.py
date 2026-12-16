@@ -1290,29 +1290,32 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.assertEqual((blocked.budget.round_kind, blocked.closure_harness), ("closure-check", "codex"))
         self.assertIsNone(passed.closure_harness)
 
-    def test_a_blocked_review_of_any_kind_writes_its_next_round_beside_its_report(self):
-        # A plan review keeps one sealed report file. Its blocking round has no completion marker, so before
-        # the next round wrote over the report the earlier verdict's ledger names (independent review F1);
-        # now every review node's next round gets the file's next revision path.
+    def test_blocked_review_preserves_markdown_but_keeps_structured_output_paths(self):
+        for output in ("_internal/plan_reviews/round_1.md", "reviews/eval-verdict.json", "reviews/verdict.yaml"):
+            with self.subTest(output=output):
+                self._check_blocked_review_path(output)
+
+    def _check_blocked_review_path(self, output):
         import base64
         import hashlib
         node = {"id": "plan-check", "kind": "review-worker", "unit": "qa/plan-review", "dispatch_depth": 2,
-                "completion_gate": "plan-check", "write_scope": ["_internal/plan_reviews/**"],
-                "outputs": ["_internal/plan_reviews/round_1.md"], "depends_on": []}
+                "completion_gate": "plan-check", "write_scope": [str(Path(output).parent / "**")],
+                "outputs": [output], "depends_on": []}
         self.route["nodes"] = [node]
         self.route["route_hash"] = route_hash(self.route)
         self.route["route_id"] = route_id_from_hash(self.route["route_hash"])
         self.route_file.write_text(json.dumps(self.route, sort_keys=True), encoding="utf-8")
-        report = self.artifact_root / "_internal" / "plan_reviews" / "round_1.md"
+        report = self.artifact_root / output
         report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text("## Plan Review Results\nblocking\n", encoding="utf-8")
+        report.write_text("## Plan Review Results\nblocking\n" if report.suffix == ".md"
+                          else '{"verdict":"FAIL"}\n', encoding="utf-8")
         self.assertIsNone(DC.reopened_output_path(self.route, node, self.jobs, self.artifact_root))
-        self._row(self._metadata(node, "att-plan-blocked-1", "review"), note="completed-review-blocking",
+        self._row(self._metadata(node, f"att-plan-blocked-{report.suffix[1:]}", "review"), note="completed-review-blocking",
                   extra={"failure_class": "fail",
                          "review_artifact_b64": base64.urlsafe_b64encode(str(report).encode()).decode().rstrip("="),
                          "review_artifact_sha256": hashlib.sha256(report.read_bytes()).hexdigest()})
         self.assertEqual(DC.reopened_output_path(self.route, node, self.jobs, self.artifact_root),
-                         str(report.with_name("round_1.r2.md")))
+                         str(report.with_name("round_1.r2.md")) if report.suffix == ".md" else None)
 
     def test_review_convergence_reads_each_legs_reports_through_the_registry(self):
         # Cairn's 12 -> 2 on the middle cell with a restarted primary leg and an unreadable, unrelated

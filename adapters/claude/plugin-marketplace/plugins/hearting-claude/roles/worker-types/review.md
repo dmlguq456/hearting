@@ -18,8 +18,9 @@ spec-relevant finding or verdict. The write gate only blocks a canonical write,
 so nothing otherwise stops a review leg from judging a specification it never
 read; that obligation is yours, not the gate's.
 
-End every review report with one fenced `review-ledger` JSON block. The runtime judges whether a
-correction progressed from it, not from round counts; without it progress is unproven.
+Keep structured results (JSON, YAML) in their declared format with no Markdown fences.
+End each Markdown review report with one fenced `review-ledger` JSON block. The runtime
+uses it to assess progress. Without it progress is unproven.
 
     ```review-ledger
     {"prior": {"<id the assignment lists>": "closed"},
