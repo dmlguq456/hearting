@@ -15,6 +15,7 @@ wrapper module keep reaching the code they patch.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import signal
 import subprocess
@@ -240,7 +241,20 @@ def carry_session(h, args, home, *, jobs: Path, prompt_path: Path, fresh_prompt:
         pass
     args.session_plan = unit_continue.SessionPlan("fresh", "session-missing", "", "")
     h.annotate_attempt_row(jobs, args.attempt_id, {"session": args.session_plan.row_value})
-    Path(h.frame_repository.execution_path(prompt_path)).write_text(fresh_prompt(), encoding="utf-8")
+    text = fresh_prompt()
+    Path(h.frame_repository.execution_path(prompt_path)).write_text(text, encoding="utf-8")
+    record_input_digest(h, args, jobs, text)
+
+
+def record_input_digest(h, args, jobs: Path, text: str) -> None:
+    """Record the digest of the input just written, which later proves a kept copy is that input.
+
+    A digest that cannot be recorded costs only that proof, never the launch."""
+    try:
+        h.annotate_attempt_row(jobs, args.attempt_id,
+                               {"input_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()})
+    except (h.DispatchContractError, OSError):
+        pass
 
 
 def assignment_prompt_tail(h, args, task: str, *, heartbeat: str, commit_clause: str) -> str:
@@ -945,6 +959,7 @@ def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: P
                     detail=str(exc), child_spawned="0",
                 )
                 return claim
+            record_input_digest(h, args, jobs, prompt_text)
             if action == "start":
                 try:
                     timed_start_call("artifact-owner-binding", h.bind_owner_launch, args, jobs)

@@ -917,14 +917,14 @@ function popupShown(){return (block.focused||!!table||!!settings)&&activated&&!r
 function sections(){
   const m=panelModel,list=v=>Array.isArray(v)&&v.length>0;
   const has={STATUS:!!statusDoc(),BOARD:!!boardDoc(),BACKLOG:!!backlogDoc(),NOW:!!m.now,QUESTIONS:!!block.summary()||!!m.wait||!!m.wait_guide,ROUTE:list(m.routes)||!!m.route_label,
-    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list(m.requests),MEM:list(m.memory_items)};
+    SHELL:list(m.shells),SCHEDULED:list(m.scheduled),MESSAGES:list(m.messages)||list(m.requests)||list(m.discussions),MEM:list(m.memory_items)};
   const current=table?table.kind:'QUESTIONS';
   return SECTIONS.filter(name=>has[name]||name===current);
 }
 function label(name,fallback){return panelModel.labels?.[name]||fallback;}
 // The popup's own words: its keys, for this kind (the panel fold key says which way it goes).
 function tableGuide(kind){
-  const own=kind==='ROUTE'?label(table?.page?'popup_route_page':'popup_route','↑↓ route · Enter open')
+  const own=kind==='ROUTE'?label(table?.page?table.basis?'popup_basis':'popup_route_page':'popup_route','↑↓ route · Enter open')
     :kind==='NOW'?label(table?.page?'popup_now_page':'popup_now',table?.page?'Enter back to the list':'↑↓ · Enter read that part')
     // 11-21: the status popup with a list screen names its keys; one without (a hand-written page, none) keeps the keys it had.
     // (the document read whole has the keys every popup has: its Esc goes back to the list, and Enter does too)
@@ -938,7 +938,23 @@ function tableGuide(kind){
   if(kind==='BOARD')return [...(table?.screen==='link'?[]:[...(statusListing(table)?[label('popup_status','↑↓ · Enter open')]:[]),label('popup_board','a add · c change · x done · e whole board · q questions')]),
     label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel'))];
   const fold=label(expanded?'popup_fold':'popup_unfold',expanded?'p fold panel':'p open panel');
-  return [own,label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',fold)].filter(Boolean);
+  return [own,basisOffered(table)?basisWords():'',label('popup_keys','←→ section · PgUp/PgDn').replace('{panel}',fold)].filter(Boolean);
+}
+// A route's page offers its work basis on the key line (`e`, or a press on those words), so the page itself stays as the
+// backend sends it, and nothing of the basis is read until then.
+function basisOffered(t){return !!t&&t.kind==='ROUTE'&&!!t.page&&!t.basis&&!!t.open;}
+function basisWords(){return label('popup_basis_open','e work basis');}
+// Where those words stand among the key rows, as one press target.
+function basisHit(t,guide,top,left){
+  if(!basisOffered(t))return [];
+  const words=basisWords();
+  for(let i=0;i<guide.length;i++){
+    const text=guide[i].map(part=>part.text).join(''),at=text.indexOf(words);
+    if(at<0)continue;
+    const from=left+cellWidth(text.slice(0,at));
+    return [{row:top+i,left:from,right:from+cellWidth(words)-1,action:['basis',t.open]}];
+  }
+  return [];
 }
 // Key words packed into rows of `inner` cells, broken only between their ` · ` pieces (the one
 // rule of every popup's key line, `panelView.keyRows`); short of `rows` the closing key stays.
@@ -1179,6 +1195,7 @@ function popupNow(){
     const first=view.frame.top+1+note.length,left=view.frame.left+2;
     view.tableHits=(table.hits||[]).filter(h=>h.row>=table.scroll&&h.row<table.scroll+space)
       .map(h=>({row:first+h.row-table.scroll,left:left+h.left,right:left+Math.min(h.right,inner-1),action:h.action}));
+    view.tableHits.push(...basisHit(table,guide,first+body.length-note.length-guide.length,left));
     // 12-10 (sian 1209 §3.6): while the memo board's input line stands on screen the terminal's cursor stands at its caret and shows, so
     // what an input method composes is drawn there (with no input line a table popup keeps the cursor hidden, as before).
     const at=table.line?table.lineAt-table.scroll:-1;
@@ -1238,18 +1255,18 @@ function askTable(){
   const room=now?Math.max(3,Math.min(200,panelView.popupRoom(rows,expanded?0:height())-3)):Math.max(6,Math.min(200,panelView.popupRoom(rows,expanded?0:height())-2));
   const status=listed(t.kind);
   // (`framedAsked`: the first screen this route's page showed was its frame (`routeFirst` noted it), so the reading stands that frame first where it fits)
-  const routeTable=t.kind==='ROUTE',pageAsked=!!t.page,framedAsked=routeTable&&!!t.page&&!!t.framed;
+  const routeTable=t.kind==='ROUTE',pageAsked=!!t.page,basisAsked=routeTable&&!!t.page&&!!t.basis,framedAsked=routeTable&&!!t.page&&!!t.framed&&!basisAsked;
   // The routes popup's held backend draws a route unfolded or its page from the collection it already made while the
   // panel's route rows are the ones that collection was read for (`reuse`); else it collects (a first read, a changed key).
   const collect=!!t.collect;t.collect=false;
   const reuse=routeTable&&!collect&&t.readKey!==undefined&&t.readKey===(popupKeys.ROUTE??null);
   const ask=extra=>{
-    const asked={kind:POPUP_KIND[t.kind],columns,open:now?t.sel||'':t.open||'',page:!!t.page,rows:room,...(framedAsked?{framed:true}:{}),
+    const asked={kind:POPUP_KIND[t.kind],columns,open:now?t.sel||'':t.open||'',page:!!t.page,rows:room,...(framedAsked?{framed:true}:{}),...(basisAsked?{basis:true,cwd:process.cwd(),basis_columns:width-4}:{}),
       ...(status?{cwd:process.cwd(),routes:statusRoutes(),status:statusHeld(),own:ownFolder(),...extra}:{}),...(reuse?{reuse:true}:{})};
     if(!(now||routeTable)||t.noWorker)return readAction(asked,'popup',true);
     // The popup's own backend answers. A read it did not answer is made the one-shot way (and the popup reads
     // that way from then on); a popup that is gone by then starts nothing.
-    return heldRead(t.kind,asked,now?undefined:(reuse?4000:12000)).then(result=>{
+    return heldRead(t.kind,asked,now?undefined:(reuse&&!basisAsked?4000:12000)).then(result=>{
       if(result)return result;
       t.noWorker=true;
       return table===t?readAction(asked,'popup',true):{ok:false,reason:'action-unavailable'};
@@ -1270,7 +1287,7 @@ function askTable(){
       // A collected view is reusable on either screen, even if its rows are for the screen just left.
       if(result?.ok){t.readKey=keyAsked??null;t.readAt=Number(result.read_at)||atAsked;}
       // (and one asked for a first screen this popup no longer shows: a page opened again since on another first screen)
-      if(pageAsked!==t.page||framedAsked!==(!!t.page&&!!t.framed)){tableAgain=true;return;}
+      if(pageAsked!==t.page||basisAsked!==(!!t.page&&!!t.basis)||framedAsked!==(!!t.page&&!!t.framed&&!t.basis)){tableAgain=true;return;}
     }
     if(now){
       // A part that could not be asked for goes back to the list; a list that could not be read says so.
@@ -1297,7 +1314,8 @@ function askTable(){
       // A held collection (`reuse`) that this answer says was made over a minute ago is drawn with the words (its time is when it was
       // collected) and collected again behind them. Judged by the answer's own `read_at`: a read made afresh (no held backend, the
       // 12 s cut, a backend that died) is new, and is not read a second time.
-      if(reuse&&Date.now()/1000-t.readAt>=HELD_READ_AGE){t.stale={at:t.readAt,failed:false};t.collect=true;tableAgain=true;}
+      // Basis rows are always read on demand. readAt dates the route collection behind them.
+      if(reuse&&!basisAsked&&Date.now()/1000-t.readAt>=HELD_READ_AGE){t.stale={at:t.readAt,failed:false};t.collect=true;tableAgain=true;}
     }
     if(status){
       // The first screen is `part: 'list'`: for a generated campaign page the page's list screen (what was chosen and opened is kept by
@@ -1338,11 +1356,11 @@ function askTable(){
       }else followOpen(t);
     }
     if(Array.isArray(result.routes))t.routes=result.routes;
-    if(t.kind==='ROUTE'&&t.page&&pageAsked&&result.page!==true)t.page=false;
+    if(t.kind==='ROUTE'&&t.page&&pageAsked&&result.page!==true){t.page=false;t.basis=false;}
     // A page asked for while the table was being read opens at its top, not where the table's own scroll followed the row to.
     if(t.kind==='ROUTE'&&result.page===true&&t.pageTop){t.scroll=0;t.pageTop=false;}
     // Kept for the next opening: a table, or a route's page (the key says which; one place, the last read).
-    if(route||t.kind==='ROUTE'&&pageAsked&&result.page===true)routePopup={sid,width,open:openAsked,key:keyAsked,page:result.page===true,rows:t.rows,hits:t.hits,routes:t.routes,at:t.readAt};
+    if(route||t.kind==='ROUTE'&&pageAsked&&!basisAsked&&result.page===true)routePopup={sid,width,open:openAsked,key:keyAsked,page:result.page===true,rows:t.rows,hits:t.hits,routes:t.routes,at:t.readAt};
     queueDisplay();
   }).finally(()=>{
     tableAsking=false;
@@ -1593,7 +1611,13 @@ function openPopup(name,open='',page=false){
     fleetGeneration:statusPopup.fleetGeneration,fleetWidth:statusPopup.fleetWidth});
   if(name==='ROUTE'&&!table.loaded)Object.assign(table,routeFirst(table)||{});
   if(block.focused)block.leave();
-  if(name==='MESSAGES')blockAction('r');
+  if(name==='MESSAGES'){
+    blockAction('r');
+    // 12-16: the popup reads the discussions first; it opens on the requests after them where there are any (a request to answer is
+    // never read after their long texts), and a press on a discussion's box opens it on that discussion (`popup:MESSAGES:discussion:<id>`).
+    const at=(panelView.messagesBody({model:panelModel,columns:Math.max(1,table.width-4),cellWidth}).starts||{})[open||'requests'];
+    if(Number.isInteger(at)&&at>0)table.scroll=at;
+  }
   else if(name==='SHELL'||name==='SCHEDULED'){}
   else if(name==='MEM'){
     // The popup opens on the record pressed (`popup:MEM:<n>`): its head is the first row on screen.
@@ -1659,6 +1683,7 @@ function enterRow(){
   if(t.kind==='NOW'){enterNow(t);return;}
   if(listed(t.kind)&&t.listing){if(t.screen==='full'||t.screen==='link')statusBack(t);else statusActivate(t,statusList.layout(t.listing,t).sel);return;}
   // (A popup opened on a route's page has not followed the unfolded row yet: back at the table it does.)
+  if(t.kind==='ROUTE'&&t.page&&t.basis){leaveBasis(t);return;}
   if(t.kind==='ROUTE'&&t.open){
     t.page=!t.page;t.scroll=0;t.pageTop=t.page;t.follow=!t.page;
     if(t.page){
@@ -1667,6 +1692,19 @@ function enterRow(){
     }
     askTable();
   }
+}
+// A route page's work basis (`e`, or a press on its line) and back: what each worker's kept input held, beside what memory
+// says now. Read only when opened (never kept for the next opening); the page comes back as it stood.
+function enterBasis(t){
+  if(t.kind!=='ROUTE'||!t.page||t.basis)return;
+  t.kept={rows:t.rows,hits:t.hits,routes:t.routes,loaded:t.loaded,stale:t.stale,framed:t.framed,scroll:t.scroll};
+  Object.assign(t,{basis:true,rows:[],hits:[],loaded:false,stale:null,error:false,scroll:0});
+  queueDisplay();askTable();
+}
+function leaveBasis(t){
+  const kept=t.kept||{};t.kept=null;t.basis=false;
+  Object.assign(t,{rows:kept.rows||[],hits:kept.hits||[],routes:kept.routes||t.routes,loaded:kept.loaded===true,stale:kept.stale||null,framed:kept.framed===true,error:false,scroll:kept.scroll||0});
+  queueDisplay();askTable();
 }
 // 11-21: Enter or a press on a line of the status popup's list screen. A heading or `all N ▸` opens or closes its group, an item
 // its whole text, and `full document ›` the document read whole (Fleet's lines are asked for then, not before); Esc or Enter there
@@ -1716,6 +1754,8 @@ function popupBack(){
   if(t&&t.kind==='BOARD'&&(t.line||typeof t.opening==='string')){t.line=null;t.opening=null;queueDisplay();return true;}
   // 11-26: on the backlog's board Esc first undoes the board's own state (what is being typed, the opened items, what was found, the state shown).
   if(boardOn(t)&&backlogBoard.back(t.board,t.boardState,t)){boardChanged(t);return true;}
+  // Esc on a route's work basis is the way back to that route's page; the next one closes.
+  if(t&&t.kind==='ROUTE'&&t.page&&t.basis){leaveBasis(t);return true;}
   if(!t||!listed(t.kind)||!t.listing||t.screen!=='full'&&t.screen!=='link')return false;
   statusBack(t);return true;
 }
@@ -2662,6 +2702,7 @@ function popupMouse(code,x,y,release){
   if(target){
     const [verb,second]=target.action;
     if(table.kind==='ROUTE'&&verb==='route'&&second){if(table.open===second)enterRow();else{table.open=second;table.page=false;table.follow=true;askTable();}}
+    else if(verb==='basis'&&second===table.open)enterBasis(table);
     else if(verb==='status'&&second&&statusListing(table))statusActivate(table,second);
     else if(verb==='steward')stewardPress(table,second);
   }
@@ -2914,6 +2955,7 @@ function tableInput(data){
     if(c==='\t')moveRow(1);
     else if(c==='\r'||c==='\n')enterRow();
     else if(c==='p'||c==='f'||c==='r')blockAction(c);
+    else if(table.kind==='ROUTE'&&table.page&&c==='e'){if(table.basis)leaveBasis(table);else enterBasis(table);}
     // `w` (this repository's open work) reads in the question popup, as it always did.
     else if(c==='w'){openPopup('QUESTIONS');blockAction('w');}
     // 12-08: the memo board's `e` (edit it) and `q` (the questions board, the summary's shortcut).

@@ -5,6 +5,7 @@ later request on a closed one-shot route (`correct` after PASS).
 The unit route's own turns are `unit_continue.test.py`; the three-harness runs with a fake model are
 `harness_behavior_cases_owner_continue.py`. These cases pin the decisions one by one.
 """
+import hashlib
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
@@ -737,7 +738,9 @@ class CarrySessionTest(unittest.TestCase):
         self.assertEqual(self.carry(args), ["fresh:session-missing"])
         self.assertEqual(args.session_plan.row_value, "fresh:session-missing")
         self.assertEqual(self.prompt.read_text(), "FULL PROMPT")
-        self.assertEqual(self.annotated, [(args.attempt_id, {"session": "fresh:session-missing"})])
+        self.assertEqual(self.annotated, [                              # and the rewritten input's digest
+            (args.attempt_id, {"session": "fresh:session-missing"}),
+            (args.attempt_id, {"input_sha256": hashlib.sha256(b"FULL PROMPT").hexdigest()})])
         import dispatch_headless_main as DHM
         self.assertEqual(DHM.owner_session_arguments(args), [])       # no --resume-session for the supervisor
 

@@ -481,6 +481,11 @@ def prompt_block(route) -> str:
     return "\n".join(lines) + "\n\n" + frame_corrections_text(route)
 
 
+# The request block's own first words and closing line; a reader of a kept input finds the request by them.
+REQUEST_PREFIX = "Work request as written, for reference: the whole task, including steps that belong to other stages "
+REQUEST_END = "(End of the work request.)"
+
+
 def request_block(route, node=None) -> str:
     """The sealed request exactly as written, as the owner's assignment carries it, for another worker."""
     request = route.get("work_request") if isinstance(route, dict) else None
@@ -488,10 +493,9 @@ def request_block(route, node=None) -> str:
     if not isinstance(text, str) or not text.strip():
         return ""
     part = f"node `{node}`'s part" if node else "this node's part"
-    return ("Work request as written, for reference: the whole task, including steps that belong to other stages "
-            f"or to the owner (publishing, merging, the final report). Do only {part}, as its assignment and "
-            f"declared scope below give it:\n{text}" + ("" if text.endswith("\n") else "\n")
-            + "(End of the work request.)\n\n" + frame_corrections_text(route))
+    return (REQUEST_PREFIX + f"or to the owner (publishing, merging, the final report). Do only {part}, as its "
+            f"assignment and declared scope below give it:\n{text}" + ("" if text.endswith("\n") else "\n")
+            + REQUEST_END + "\n\n" + frame_corrections_text(route))
 
 
 # ---------------------------------------------------------------------------
