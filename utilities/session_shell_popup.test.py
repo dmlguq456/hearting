@@ -276,7 +276,7 @@ const frameLooks=()=>{const all=looks(),out=[];for(let y=0;y<rows;y++){const c=c
   s=await until(s=>!!box(s),'the popup by a press on QUESTIONS');
   frames.pressed=s;
   // 11-15 ("질문 선지 선택 효과를 틴트로 해 명확하게"): the chosen choice's row stands on the chosen ground (palette
-  // 52, the dark face's: the fixture's face is unknown) across the popup's inside, the cell between it and
+  // 239, the dark face's: the fixture's face is unknown) across the popup's inside, the cell between it and
   // each side line on the popup's ground (235); ↓ moves it to the next choice; the cell each side of the
   // frame stands on the popup's ground too.
   const tint=async()=>{const b=box(await screen());if(!b)return null;const c=cells(b.top),left=c.indexOf('╭'),right=c.indexOf('╮'),out=[];
@@ -284,11 +284,11 @@ const frameLooks=()=>{const all=looks(),out=[];for(let y=0;y<rows;y++){const c=c
       const inside=[];for(let x=left+2;x<=right-2;x++){const cell=line?.getCell(x);if(cell&&cell.getWidth()===0)continue;inside.push(bg(x));}
       out.push({text:cells(y).slice(left,right+1).join(''),inside,beside:[bg(left+1),bg(right-1)],margin:[bg(left-1),bg(right+1)]});}
     return out;};
-  {const t=await tint(),chosen=t.filter(r=>r.inside.every(b=>b===52));
+  {const t=await tint(),chosen=t.filter(r=>r.inside.every(b=>b===239));
    checks.tint_rows=chosen.map(r=>r.text);checks.tint_beside=chosen.length>0&&chosen.every(r=>r.beside.every(b=>b===235));
    checks.tint_others=t.filter(r=>!chosen.includes(r)).every(r=>r.inside.every(b=>b===235));
    checks.margins=t.every(r=>r.margin.every(b=>b===235));
-   await key('\x1b[B',250);checks.tint_moved=(await tint()).filter(r=>r.inside.every(b=>b===52)).map(r=>r.text);}
+   await key('\x1b[B',250);checks.tint_moved=(await tint()).filter(r=>r.inside.every(b=>b===239)).map(r=>r.text);}
   await key('abc');await key('\t');
   s=await until(s=>box(s)&&s[box(s).top].includes('2/2'),'Tab to 2/2');frames.tab=s;
   await key('\x1b[Z');s=await until(s=>box(s)&&s[box(s).top].includes('1/2'),'Shift+Tab back to 1/2');
@@ -301,7 +301,7 @@ const frameLooks=()=>{const all=looks(),out=[];for(let y=0;y<rows;y++){const c=c
   frames.answered=s;
   // Closed, no popup ground or chosen ground is left anywhere.
   await whole();{let n=0;for(let y=0;y<rows;y++){const line=term.buffer.active.getLine(y);for(let x=0;x<cols;x++){const c=line?.getCell(x);
-    if(c&&c.isBgPalette()&&[52,235].includes(c.getBgColor()))n++;}}checks.grounds_left=n;}
+    if(c&&c.isBgPalette()&&[239,235].includes(c.getBgColor()))n++;}}checks.grounds_left=n;}
   await key('\r',400);checks.enter_swallowed=!(await screen()).some(l=>l.includes('DONE_draft1'));
   await key('more\r',300);s=await until(has('DONE_draft1more'),'the native draft submitted whole');
   // 11-28 (the person: "답 보냄의 내용을 누르면 그것과 관련된게 여전히 뜨게끔"): a press on the sent line opens that answer's question
@@ -624,12 +624,12 @@ class SessionShellPopupTest(unittest.TestCase):
         self.plain(term='xterm')
 
     def ground(self, harness):
-        # 11-17: the popup's ground is Hearting's earth tone, in 24-bit color where the terminal says it takes it and the
-        # 256-color step beside it where not, the same under each harness: the frame's rows on it, the cell each side of
+        # 12-16: the popup's ground is one step off the terminal's own, in 24-bit color where the terminal says it takes it
+        # and the 256-color step beside it where not, the same under each harness: the frame's rows on it, the cell each side of
         # it too, the chosen choice's rows on the chosen ground; the face is the terminal's (COLORFGBG; unknown is dark).
         for fgbg, colorterm, ground, chosen in (
-                ('', 'truecolor', '#29221e', '#5a3a1e'), ('0;15', 'truecolor', '#f1e7dc', '#fecca4'),
-                ('0;15', None, 254, 223), ('', None, 235, 52)):
+                ('', 'truecolor', '#262626', '#3a4560'), ('0;15', 'truecolor', '#eeeeee', '#dbe1fa'),
+                ('0;15', None, 255, 189), ('', None, 235, 239)):
             rows = self.popup(harness, 'ground', colorterm=colorterm, colorfgbg=fgbg)['checks']
             label = repr((harness, fgbg, colorterm, rows['rows'][:2]))
             for row in rows['rows']:
@@ -663,8 +663,10 @@ class SessionShellPopupTest(unittest.TestCase):
         # OpenCode paints its own (light) background while COLORFGBG says dark:
         # the popup face follows the painted native ground for opencode only.
         # Claude keeps the terminal's word in the same paint.
-        for harness, ground, chosen in (('opencode', '#f1e7dc', '#fecca4'),
-                                        ('claude', '#29221e', '#5a3a1e')):
+        # 12-16: OpenCode's popup stands a step off the color OpenCode painted (#f5f3ee here: a little darker, the
+        # chosen row toward blue); Claude's stays the terminal's (dark).
+        for harness, ground, chosen in (('opencode', '#e9e7e2', '#d4d7f1'),
+                                        ('claude', '#262626', '#3a4560')):
             rows = self.popup(harness, 'ground', colorterm='truecolor', colorfgbg='0;0',
                               paint_bg='245;243;238')['checks']['rows']
             label = repr((harness, rows[:2]))
@@ -673,6 +675,15 @@ class SessionShellPopupTest(unittest.TestCase):
                 self.assertEqual(row['margin'], [ground, ground], label)
                 self.assertTrue(all(c in (ground, chosen) for c in row['inside']), label)
             self.assertTrue(any(all(c == chosen for c in row['inside']) for row in rows), label)
+
+    def test_ground_opencode_native_dark_bg_keeps_its_hue(self):
+        # 12-16: a painted dark ground with its own hue (#1e1e2e): the popup stands a step lighter in the same hue.
+        rows = self.popup('opencode', 'ground', colorterm='truecolor', colorfgbg='0;0',
+                          paint_bg='30;30;46')['checks']['rows']
+        for row in rows:
+            self.assertEqual(row['side'], ['#30303f', '#30303f'], rows[:2])
+            self.assertTrue(all(c in ('#30303f', '#3a4264') for c in row['inside']), rows[:2])
+        self.assertTrue(any(all(c == '#3a4264' for c in row['inside']) for row in rows), rows)
 
     def test_claude(self):
         self.check('claude')

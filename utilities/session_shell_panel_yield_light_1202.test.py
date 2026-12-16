@@ -169,9 +169,10 @@ HEIGHTS = range(14, 61)
 # The forms without tabs: the bottom layout, the folded strip, the settings screen.
 FORMS = [{"side": False, "height": h} for h in (6, 8, 12, 20)] + [{"folded": True, "height": 40}, {"side": False, "folded": True, "height": 10},
                                                                   {"height": 30, "settings": 2}]
-# Pin the centered settings popup separately from the old in-panel editor.
-PINNED_SETTINGS_DIGESTS = {36: "65f94da388e3f979ed184cd8f9e52f3769e0d2ae1bd61b89e26e9c25fe71f282",
-                           90: "df1f9eb64e5c2a3edc6772e95e27fbf12f0beba79b3811efd2cf1a7bc78e6262"}
+# Pin the centered settings popup separately from the old in-panel editor (12-16: its new popup colors; with the colors left
+# out these screens are the ones before).
+PINNED_SETTINGS_DIGESTS = {36: "53cc3502cec8e6e81a65e8e67815edb4f3ca3cd05dba6c3a7baf6fcd2a76c605",
+                           90: "27e6bd8ad2a4db8a1a24fee132a114ca076191bc420382974f9bf123f8ad902a"}
 _DRAWS = {}
 
 
