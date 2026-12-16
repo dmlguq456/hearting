@@ -147,7 +147,9 @@ const cases={
  const marks=s=>s.replace(/^\[\[\{"text":"› "/,'[[{"text":"▶ "').replace(/\{"text":"▸"/g,'{"text":"▶"');
  for(const columns of [96,56,17])for(const budget of [24]){const draw=create=>JSON.stringify(setup(create,{free_text:false}).rows(columns,budget),(k,v)=>k==='choiceIndex'?undefined:v).replace(' · t text','');assert.equal(draw(current),marks(draw(previous.exports)));}
  for(const columns of [96,56,17])for(const budget of [24])for(const keys of ['', '\r']){
-  const draw=create=>{const x=setup(create);x.b.leave();x.b.update([{id:'decision',revision:'one',answerable:true,answer_kind:'decision',questions:[{id:'q',question:'Decision'}]}],'',{});x.b.enter();x.b.input(Buffer.from(keys));return JSON.stringify(x.rows(columns,budget),(k,v)=>k==='choiceIndex'?undefined:v).replace(' · t text','');};assert.equal(draw(current),marks(draw(previous.exports)));
+  const draw=create=>{const x=setup(create);x.b.leave();x.b.update([{id:'decision',revision:'one',answerable:true,answer_kind:'decision',questions:[{id:'q',question:'Decision'}]}],'',{});x.b.enter();x.b.input(Buffer.from(keys));return JSON.stringify(x.rows(columns,budget),(k,v)=>k==='choiceIndex'?undefined:v).replace(' · t text','');};
+  // 12-16: the line under the choices that says why nothing was sent is no longer dim.
+  assert.equal(draw(current),marks(draw(previous.exports)).replace('"text":"answer every field · Tab next","dim":true','"text":"answer every field · Tab next","dim":false'));
  }
  const x=setup(current);assert.deepEqual((await x.send('2\r')).answers.q,['v2']);
  const y=setup(current);y.b.input(Buffer.from('a'.repeat(4096)+'한\x7fZ'));assert.equal((await y.send('\r')).answers.q[0],'a'.repeat(4095)+'Z');

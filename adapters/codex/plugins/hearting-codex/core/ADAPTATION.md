@@ -708,7 +708,9 @@ stamp path in `core/HOOKS.md`.
   (`rewake-arms/<attempt_id>.json`: flock, holder process identity, state
   `waiting`/`gate-wake-sent`/`lapsed`/`ended` — `ended` sealed only after
   the receipt went out or another carrier took the completion; at most eight
-  arms; `ended` records pruned after seven days, lapsed or provably-dead
+  consecutive arms with short waits, with the count reset on re-arm after a
+  wait at least as long as the ten-minute default arm window; `ended` records
+  pruned after seven days, lapsed or provably-dead
   holders after thirty, a holder that is alive or unobservable from this PID
   namespace never) makes arming exactly-once within one PID namespace: every
   `PostToolUse(Bash)` of the session — an ordinary `git status` included — may

@@ -1013,7 +1013,7 @@ def _prepare_peer_message(body, sender, recipient, *, include_trailer=True,
     normalized = body.rstrip("\n")
     source_sha256 = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
     command = handoff_accept_command(ref) if handoff is not None else ""
-    wire_body = normalized + ("\n\nRead the complete card and referenced documents, then accept with:\n" + command if command else "")
+    wire_body = normalized + (_HANDOFF_INTRO + command if command else "")
     inline_body = wire_body
     trailer = peer_trailer(
         sender.get("harness"), sender.get("session_id"), sender.get("name"),
@@ -1198,8 +1198,18 @@ def _truncate_utf8(text, limit):
     return ""
 
 
+_HANDOFF_ACCEPT = "hearting run session_tidy handoff accept"  # unsealed guidance only
+# The command inside a sealed card is part of the row every installed release re-checks, and a
+# release reading a form it does not know quarantines the waiting card. Readers take both forms;
+# the writer keeps the old one until the releases that only know it are gone.
+_HANDOFF_ACCEPT_SEALED = 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept'
+_HANDOFF_ACCEPT_READ = (_HANDOFF_ACCEPT_SEALED, _HANDOFF_ACCEPT)
+_HANDOFF_INTRO = "\n\nRead the complete card and referenced documents, then accept with:\n"
+
+
 def handoff_accept_command(ref):
-    return 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept ' + ref
+    """The command as a new card seals it."""
+    return _HANDOFF_ACCEPT_SEALED + " " + ref
 
 
 
@@ -2116,10 +2126,13 @@ def _read_pending(ref, *, roots=None, state_root=None):
             if not sep:
                 raise ValueError("peer-pending-source-invalid")
         if transfer.get("handoff") is not None:
-            suffix = "\n\nRead the complete card and referenced documents, then accept with:\n" + handoff_accept_command(ref)
-            if not source.endswith(suffix):
+            for form in _HANDOFF_ACCEPT_READ:
+                suffix = _HANDOFF_INTRO + form + " " + ref
+                if source.endswith(suffix):
+                    source = source[:-len(suffix)]
+                    break
+            else:
                 raise ValueError("peer-pending-handoff-invalid")
-            source = source[:-len(suffix)]
         if hashlib.sha256(source.encode("utf-8")).hexdigest() != row.get("source_sha256"):
             raise ValueError("peer-pending-source-invalid")
     def valid_dispatch_binding(binding, batch_duties=None):
@@ -5281,6 +5294,31 @@ def _body_reference_guidance(text, recipient):
             "confer session takeover authority.")
 
 
+def _discussion_turn_guidance(peer_request, request_id, seal, cmds):
+    """The report commands a discussion takes at this message (12-16), or ``""`` for an ordinary request.
+
+    The turns are ``peer_request``'s (``discussion_report_kinds``): the opening of a three-session discussion is
+    answered in part (or refused), never finally; a two-session one may be answered either way; the opener's one
+    follow-up is answered finally (with what remains disputed and the evidence) or refused."""
+    try:
+        record = peer_request.load(request_id)
+        if not record or not peer_request.discussion_revision(record, seal["revision"]):
+            return ""
+        deadline = time.strftime("%H:%M", time.localtime(record["discussion_deadline"]))
+        final = cmds["final"] + ' --remaining "<remaining dissent>" --artifact "<evidence>"'
+        if seal["role"] == "followup":
+            kinds = "Answer this follow-up with `%s` or `%s`." % (final, cmds["reject"])
+        elif peer_request.discussion_parent(record):
+            kinds = ("Answer first in part with `%s` (a final answer comes after the opener's follow-up) or `%s`."
+                     % (cmds["partial"], cmds["reject"]))
+        else:
+            kinds = ("Answer in part with `%s` (the opener may follow up once), or finally with `%s`, or `%s`."
+                     % (cmds["partial"], final, cmds["reject"]))
+        return "It closes at %s. %s" % (deadline, kinds)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return ""
+
+
 def _request_receiver_guidance(text, recipient):
     """Guidance for a sealed peer request or its report: commands, never the body.
 
@@ -5299,6 +5337,13 @@ def _request_receiver_guidance(text, recipient):
     show = '%s %s' % (peer_request.SHOW_COMMAND, request_id)
     if seal["role"] in ("request", "followup"):
         cmds = peer_request.report_commands(request_id, seal["revision"])
+        turn = _discussion_turn_guidance(peer_request, request_id, seal, cmds)
+        if turn:
+            return ("Peer discussion %s (revision %d) from another session. Open its sealed body with this shell "
+                    "command (the line above is only a notice):\n`%s`\n"
+                    "Start at your next natural pause; do not interrupt current work or the user's draft. %s "
+                    "A report is not approval, release or an answer to a user question."
+                    % (request_id, seal["revision"], show, turn))
         return ("Peer request %s (revision %d) from another session. Open its sealed body with this shell "
                 "command (the line above is only a notice):\n`%s`\n"
                 "Start at your next natural pause; do not interrupt current work or the user's draft. "
@@ -5465,7 +5510,7 @@ def _plain_receiver_guidance(text, recipient, *, cwd=None, name_sender=False):
         import session_tidy_runner
         session_tidy_runner.validate_handoff_receiver(row, caller)
         command = " ".join((
-            'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept',
+            _HANDOFF_ACCEPT,
             shlex.quote(ref), "--harness", shlex.quote(recipient["harness"]),
             "--session-id", shlex.quote(recipient["session_id"]),
             "--cwd", shlex.quote(current_cwd),
@@ -6048,7 +6093,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
     body_boundary = claude or (
         recipient["harness"] == "opencode" and native_delivery and event == "PostToolUse")
     if body_boundary:
-        candidates = sorted(rows, key=_peer_order_key) if claude else rows
+        candidates = sorted(rows, key=_peer_order_key)
         batch_refs = set()
         waiting_senders = set()
         for row in candidates:
@@ -6058,6 +6103,17 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 continue
             if recipient["harness"] == "claude" and _runtime_completion_copy(row):
                 continue
+            # A stale registered notice cannot spend a claim ahead of live
+            # messages. Ordinary peers keep their sender order and prompt-miss
+            # diagnostics. The write still checks the reserved row under lock.
+            if row.get("producer_binding") or row.get("dispatch_notice") or row.get("dispatch_notices"):
+                try:
+                    if not _registered_submission_current(row):
+                        continue
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                    continue  # Leave uncertain notices pending for another boundary.
+                if expired():
+                    break
             # The sole no-trailer context is the booked session-tidy continue;
             # ordinary peer bodies still require their exact sealed trailer.
             if row.get("no_trailer"):
