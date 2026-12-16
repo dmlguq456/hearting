@@ -815,7 +815,7 @@ it (`deferred`). `--status` shows, with its label, the version the page's last
 recorded hand-over names (`cairn/pages/<token>.json`, identity only; an
 earlier hand-over ending late never replaces a later one's, by the page's
 strictly rising `order`) and says so when the page's last hand-over is not
-noted there. That pointer is a side note, never a condition of registering:
+noted there (the line is then from the hand-over before it). That pointer is a side note, never a condition of registering:
 one that cannot be read counts as none (overwritten by the next hand-over, and
 `--status` shows nothing for the page meanwhile), and one that cannot be
 written (or whose lock cannot be had) does not stop the registration.

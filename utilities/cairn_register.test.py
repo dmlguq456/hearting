@@ -1787,7 +1787,7 @@ class RoundThreeFixTests(CairnRegisterTests):
                 (self.base / 'flags' / 'b-done').touch()
                 slow.communicate(timeout=120)
                 status = self.run_show('--status').stdout
-                self.assertNotIn('left no Cairn record', status)
+                self.assertNotIn('not noted here', status)
                 self.assertIn('Received by the Cairn server', [x for x in self.block_lines(status) if 'Cairn' in x][0])
                 self.assertIn('Received by the Cairn server', later.stdout)
                 for name in ('a-at-pointer', 'b-done'):
@@ -2000,10 +2000,10 @@ class PointerSideNoteTests(CairnRegisterTests):
         self.assertNotIn('v1 · v1', done.stdout)
         status = self.run_show('--status').stdout          # the note still names v1, and says it is behind
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)', status)
-        self.assertIn("The page's last hand-over is not noted here, so the line above is an earlier version; hand the "
-                      'page over again to see the current one', status)
+        self.assertIn("The page's last hand-over is not noted here, so the line above is from the hand-over before it; "
+                      'hand the page over again to see the current one', status)
         ko = self.run_show('--status', extra={'FLEET_NOW_LANG': 'ko'}).stdout
-        self.assertIn('이 페이지의 마지막 건넴이 여기 적히지 않아 위 줄은 앞서 기록된 판입니다. 다시 건네면 지금 판으로 확인', ko)
+        self.assertIn('이 페이지의 마지막 건넴이 여기 적히지 않아 위 줄은 그 앞 건넴의 것입니다. 다시 건네면 지금 판으로 확인', ko)
         pages.chmod(0o700)
         self.assertIn('Already received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 2)', self.show_page().stdout)
         status = self.run_show('--status').stdout
