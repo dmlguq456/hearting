@@ -1,5 +1,6 @@
 """Bounded shell presentation of Fleet-owned facts, never input authority."""
 import functools
+import json
 import re
 from pathlib import Path
 from .config import ui_text
@@ -1458,6 +1459,79 @@ def _retry_label(value, now=None):
     return when_text(value, time.time() if now is None else now)
 
 
+_DIRECTION_BOXES = 3
+
+
+def _direction_entries(raw, routes, since, now):
+    """Every direction-check box this session's route records carry, in the order they stand (the open ones first,
+    then the ended ones from the newest); :func:`direction_rows` takes the first of them."""
+    from .explorer.live import _short_capability
+    from .palette import route_form
+    word = lambda key, **fields: ui_text("fleet.session_panel." + key, **fields)  # noqa: E731
+    clean = lambda value: sanitize_title(str(value or ""))[:320]
+    shown = {route["id"]: route for route in routes if route.get("id")}
+    found = []
+    for row in raw if isinstance(raw, list) else ():
+        facts = row.get("direction") if isinstance(row, dict) else None
+        if not isinstance(facts, dict) or facts.get("state") not in ("open", "done"):
+            continue
+        rid, route = clean(row.get("id")), shown.get(clean(row.get("id")))
+        done = facts["state"] == "done"
+        at = row.get("result_at") if type(row.get("result_at")) in (int, float) else None
+        if row.get("direction_only") is True:
+            if not done or (now is not None and (at is None or not at > since or not 0 <= now - at <= RESULT_SECONDS)):
+                continue
+        elif route is None or route.get("kind") == "dead" or (not done and route.get("state") == "done"):
+            continue
+        entry = {"id": rid, "kind": "direction", "done": done, "mark": "✓" if done else "⇄",
+                 "title": clean(row.get("title")) or word("direction_untitled"),
+                 "note": word("discussion_done") if done else ""}
+        lines = []
+        if not done:
+            count = facts.get("questions")
+            entry["need"] = word("direction_need")
+            entry["meta"] = {"text": word("direction_meta", n=count if type(count) is int and count >= 0 else "?"),
+                             "elapsed": clean((route or {}).get("elapsed"))[:16]}
+            entry["ask"] = {"label": word("direction_need_line"), "text": clean(facts.get("ask"))}
+        else:
+            # (an option named only "no" was chosen: said as 제안 거절, the supervisor's rule 라; `frame_discussion._conclusion`)
+            result = word("direction_declined") if facts.get("declined") is True else clean(facts.get("result"))
+            if result:
+                lines.append({"field": "result", "label": word("discussion_result"), "text": result})
+            decided = facts.get("decided")
+            lines.append({"field": "decided", "label": word("direction_decided", n=decided if type(decided) is int else "?"),
+                          "text": word("direction_on_behalf") if facts.get("on_behalf") is True else ""})
+            if clean(facts.get("remaining")):
+                lines.append({"field": "remaining", "label": word("direction_remaining"), "text": clean(facts["remaining"])})
+            upcoming = facts.get("next") if isinstance(facts.get("next"), dict) else {}
+            if clean(upcoming.get("route_id")):
+                kind = _short_capability(clean(upcoming.get("capability"))) or "·"
+                form = route_form(upcoming.get("capability"), upcoming.get("shape"), upcoming.get("field"))
+                inner = "·".join(part for part in (form, clean(upcoming.get("intensity"))) if part)
+                # `open`: the ROUTE popup opens that work (Fleet knows it for this session, or its row stands here).
+                lines.append({"field": "next", "label": word("direction_next"), "route": clean(upcoming["route_id"]),
+                              "open": upcoming.get("open") is True or clean(upcoming["route_id"]) in shown,
+                              "text": kind + ("(" + inner + ")" if inner else "")})
+        entry["lines"] = lines
+        try:
+            json.dumps(entry, ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError):
+            continue                # a string the projection could not write: this box only, the route line stays
+        found.append((done, -(at or 0), entry))
+    return [entry for _done, _at, entry in sorted(found, key=lambda item: item[:2])]
+
+
+def direction_rows(raw, routes, since, now):
+    """The work tab's direction-check boxes (12-16): one dict a framed route whose record carries ``direction``
+    (``frame_discussion.facts``), worded for the panel; :func:`presentation` hands it as ``directions``, at most
+    three, and ``directions_open`` counts every open one (the tab row's `⇄N`, whatever the boxes shown).
+
+    While the check is open its route row must still stand (the box takes that row's place). Once it ended the box
+    follows the route results' rule (``RESULT_SECONDS`` after the route closed, or until the person's next input);
+    a route still settling keeps it, a stopped one keeps its own route line. ``routes`` are the rows already shown."""
+    return _direction_entries(raw, routes, since, now)[:_DIRECTION_BOXES]
+
+
 def presentation(values, view, harness, sid, columns, *, native_owned=(), display=None, now=None):
     """``display`` and ``now`` (the session's prompt display and the clock) let a finished
     route's result leave the ROUTE box after the person's next input or ten minutes."""
@@ -1465,7 +1539,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     raw = (view.get("route_panels") or {}).get(key)
     routes = []
     for row in raw if isinstance(raw, list) else ():
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or row.get("direction_only") is True:     # its box only (``direction_rows``)
             continue
         clean = lambda value: sanitize_title(str(value or ""))[:320]
         stages = []
@@ -1508,12 +1582,14 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
                         # A resume-later route's wake time rides the ROUTE row (12-14); a
                         # record that carries none leaves the row unchanged.
                         "retry_at": _retry_label(row.get("retry_at"), now)})
+    since = 0
     if now is not None:
         human = (display or {}).get("human") or {}
         since = human.get("at") if type(human.get("at")) in (int, float) else 0
         routes = [route for route in routes if not (route["state"] == "done" and route["outcome"])
                   or route["result_at"] is not None and route["result_at"] > since
                   and 0 <= now - route["result_at"] <= RESULT_SECONDS]
+    directions = _direction_entries(raw, routes, since, now)
     for route in routes:
         if route["state"] == "done" and route["outcome"]:
             passed = PASSED.fullmatch(route["outcome"].strip()) is not None
@@ -1630,6 +1706,9 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
             "model": model_line, "model_value": model, "effort_value": values.get("effort"),
             "warning": ui_text("fleet.context.compaction_imminent") if compaction_imminent(values.get("compaction_pressure")) else "",
             "routes": routes, "routes_known": raw is not None,
+            # 12-16: the direction checks of this session's framed routes, one box each at the top of the work tab.
+            "directions": directions[:_DIRECTION_BOXES],
+            "directions_open": sum(1 for entry in directions if entry["done"] is not True),
             "shells": shell_rows((view.get("session_shells") or {}).get(key), now),
             "scheduled": scheduled_rows((view.get("session_scheduled") or {}).get(key), now),
             "route_label": route_text(values.get("route_label") or ""),

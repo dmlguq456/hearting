@@ -828,7 +828,8 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
         .map(line=>line.replace(/[\p{White_Space}\x1f]+/gu,' ').replace(/^ | $/g,'')
           .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu,''))
         .find(line=>/[^ ]/.test(line))||'?';
-      return {word:status==='open'?waiting:text(status,status),answerable:active(row),open:key(item),
+      // (`route`: the route a `human gate` wait belongs to; the panel's direction box finds its own question by it, 12-16.)
+      return {word:status==='open'?waiting:text(status,status),answerable:active(row),open:key(item),route:item.route_id||'',
         line:view.brief_line||[span(first,'loc_repo')]};
     });
     return {count:listed.length,label:text('questions','QUESTIONS'),waits,answerable:waits.some(w=>w.answerable)};
