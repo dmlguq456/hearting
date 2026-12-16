@@ -99,6 +99,12 @@ def discussion_final_command(command):
     return '%s --remaining "<%s>" --artifact "<%s>"' % (command, remaining, evidence)
 
 
+def discussion_synthesis_command(request_id):
+    """The synthesis command show prints for the opener (12-16: its placeholder says the first line is `결론: …`, the line
+    the panel's discussion box reads as the conclusion; a guide only, any form is still taken)."""
+    return '%s %s "<%s>" --synthesis' % (REQUEST_COMMAND, request_id, _ui_text("peer.discussion.placeholder_synthesis"))
+
+
 # One table for the three places that read a message's kind. A sealed request
 # role wins over the first line; the first line is the fallback for messages
 # that carry no request field. (kind, read_only)

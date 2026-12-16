@@ -629,15 +629,26 @@ def _same_model_reviews(request, route) -> list:
     that search); [] when unreadable."""
     try:
         from dispatch_registry_cache import registry_view
+        import review_round_cap as ROUND
         records = registry_view(Path(request.jobs)).completion_related(
             request.owner_attempt_id, str(route.get("route_id") or ""), str(route.get("route_hash") or ""))
         latest = {}
         for record in records:
             meta = record.completion_metadata()
             if meta.get("route_node") and meta.get("launch_started") == "1":
-                latest[meta["route_node"]] = meta
-        return [(node, str(meta.get("model") or "-"), meta["model_diversity"]) for node, meta in latest.items()
-                if meta.get("model_diversity") in ("same-model", "same-model-selected", "same-model-unchecked")]
+                latest[meta["route_node"]] = (record, meta)
+        notes = []
+        for node, (record, meta) in latest.items():
+            if meta.get("model_diversity") not in ("same-model", "same-model-selected", "same-model-unchecked"):
+                continue
+            try:
+                judged = ROUND.classify_round_row(
+                    record.status, meta, worker_type=meta.get("worker_type") or "review") == "verdict"
+            except Exception:  # noqa: BLE001 -- this candidate alone stays unnamed
+                judged = False
+            if judged:
+                notes.append((node, str(meta.get("model") or "-"), meta["model_diversity"]))
+        return notes
     except Exception:  # noqa: BLE001 -- an unreadable record leaves the summary without the line
         return []
 
