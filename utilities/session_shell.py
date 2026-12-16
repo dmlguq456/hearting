@@ -3244,9 +3244,25 @@ def _input_readiness(binding, request):
         # Only this delivery reading counts it so; tidy and Fleet read the record themselves.
         idle = bool(record and record.get("pid") == binding["native_pid"]
                     and process_row.same_start(str(record.get("procStart")), binding["native_start"])
-                    and record.get("sessionId") == binding["sid"] and record.get("status") in ("idle", "shell"))
+                    and record.get("sessionId") == binding["sid"]
+                    and (record.get("status") in ("idle", "shell") or _busy_from_before_the_stop(record, request)))
     return {"ok": True, "idle": idle, "ready": idle and reason is None and valid_binding(binding),
             "reason": reason or (None if idle else "native-idle-unobserved")}
+
+
+def _busy_from_before_the_stop(record, request):
+    """Claude's `busy` that the host has since seen a turn end after: the turn is over.
+
+    While dynamic workflows it started still run, Claude keeps its record at `busy` past the end
+    of every turn and writes it again only when its status changes (12-15: written at a turn's
+    start at 10:52, then nine turns ended with it unchanged, and every message and answer to the
+    window waited for hours though its composer took the person's prompts as usual). The host's
+    ``stoppedAt`` is when its stop callback came; the host drops it once anything may have begun
+    another turn (a prompt event, the person's Enter, a delivery). A `busy` written after it, as
+    a turn that starts from `idle` writes it, still keeps the message out."""
+    stopped, changed = request.get("stoppedAt"), record.get("statusUpdatedAt")
+    return (record.get("status") == "busy" and request.get("state") == "idle"
+            and type(stopped) is int and type(changed) is int and 0 < changed < stopped)
 
 
 def _backend_operation(request: dict) -> dict:

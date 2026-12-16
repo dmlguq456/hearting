@@ -1446,6 +1446,45 @@ class RegistryConfirmArmTest(unittest.TestCase):
         self.assertIsNone(self.arm())
         self.assertEqual(rewake.claim_arm(self.jobs, "att-owner-1", "session-1", fresh=True).reason, "unreadable")
 
+    def test_a_long_wait_can_rearm_at_the_limit(self) -> None:
+        now = datetime.now(timezone.utc)
+        self.jobs.write_text(self.row(age_seconds=86_400), encoding="utf-8")
+        path = rewake.arm_path(self.jobs, "att-owner-1")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for state, elapsed, event in (
+            ("waiting", 21_600, "SessionStart"),  # Native hook timeout killed the holder.
+            ("lapsed", 20_760, "Stop"),          # A sibling took the boundary wake.
+            ("lapsed", 601, "PostToolUse"),
+        ):
+            with self.subTest(state=state, elapsed=elapsed, event=event):
+                record = {"schema": 1, "attempt_id": "att-owner-1", "session_id": "session-1",
+                          "holder": DEAD_HOLDER, "state": state, "arms": rewake.ARM_LIMIT,
+                          "armed_at": (now - timedelta(seconds=elapsed)).isoformat()}
+                if state == "lapsed":
+                    record["settled_at"] = now.isoformat()
+                path.write_text(json.dumps(record), encoding="utf-8")
+                launch = self.arm(self.payload(hook_event_name=event))
+                self.assertIsNotNone(launch)
+                self.assertEqual(launch.armed, "registry-rearm")
+                self.assertEqual(self.ledger("att-owner-1")["arms"], 1)
+                self.assertIsNone(self.arm())  # The new holder owns this wait.
+
+    def test_rapid_rearms_exhaust_the_budget(self) -> None:
+        for arms in range(1, rewake.ARM_LIMIT + 1):
+            claim = rewake.claim_arm(self.jobs, "att-owner-1", "session-1", fresh=True)
+            self.assertIsInstance(claim, rewake.ArmClaim)
+            self.assertEqual(claim.arms, arms)
+            self.assertTrue(rewake.settle_arm(claim, "lapsed"))
+        # Even if the next call is delayed, the previous settled wait was short.
+        record = self.ledger("att-owner-1")
+        now = datetime.now(timezone.utc)
+        record.update(armed_at=(now - timedelta(seconds=900)).isoformat(),
+                      settled_at=(now - timedelta(seconds=301)).isoformat())
+        claim.path.write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(rewake.registry_launch(self.payload()).reason, "exhausted")
+        self.assertEqual(rewake.boundary_launch(self.payload(hook_event_name="Stop")).reason, "exhausted")
+        self.assertEqual(rewake.claim_arm(self.jobs, "att-owner-1", "session-1", fresh=True).reason, "exhausted")
+
     def test_a_live_pid_whose_identity_cannot_be_read_counts_as_alive(self) -> None:
         # Review R1 M1: a transient /proc read failure is not a death.
         claim = rewake.claim_arm(self.jobs, "att-owner-1", "session-1", fresh=True)
