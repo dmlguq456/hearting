@@ -11,17 +11,19 @@ in an unresolved sync conflict). Global and other-project records are not read.
 Pairs stay inside one tier.
 
 Stdout carries counts only. Record IDs and headlines go to a private review
-file (0600) outside the repository; bodies go nowhere.
+file (0600) outside the repository. The body field is never printed, but a
+headline nobody wrote is the body's first line, so the page marks those.
 """
 from collections import Counter, defaultdict
 from contextlib import closing
+import datetime
 import hashlib
 import itertools
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import sys
-import time
 
 # A shared key held by more records than this is listed as one group instead of
 # every combination.
@@ -85,6 +87,7 @@ def load(mem, db_file, project, *, authorizer=None):
         item["words"] = tuple(item["body"].split())
         item["norm_headline"] = mem.norm_body(item["headline"] or "")
         item["headline_words"] = frozenset(item["norm_headline"].split())
+        item["headline_from_body"] = item["headline"] == mem._default_headline(item["body"])
     return records, excluded
 
 
@@ -117,6 +120,30 @@ def _words_overlap(a, b):
     return (shared, every) if shared and 2 * shared >= every else None
 
 
+def _headline_families(records):
+    """Records linked, directly or in a chain, by half-shared headline words inside one tier."""
+    root = {rid: rid for rid in records}
+
+    def find(rid):
+        while root[rid] != rid:
+            root[rid] = root[root[rid]]
+            rid = root[rid]
+        return rid
+
+    links = []
+    for left, right in itertools.combinations(sorted(records), 2):
+        a, b = records[left], records[right]
+        if a["tier"] == b["tier"] and _words_overlap(a, b):
+            links.append((left, right))
+            root[find(left)] = find(right)
+    families = defaultdict(lambda: (set(), []))
+    for left, right in links:
+        members, pairs = families[find(left)]
+        members.update((left, right))
+        pairs.append((left, right))
+    return families.values()
+
+
 def _first_difference(a, b):
     """Zero-based code point where two strings part, or None when equal."""
     if a == b:
@@ -144,7 +171,7 @@ def _describe(a, b):
         evidence.append(("artifact", f"shared artifacts {len(a['artifacts'] & b['artifacts'])}"))
     words = _words_overlap(a, b)
     if words:
-        evidence.append(("headline-words", f"headline words shared {words[0]} of {words[1]}"))
+        evidence.append(("headline-words", f"headline words shared {words[0]} of {words[1]} distinct"))
     return evidence
 
 
@@ -165,10 +192,12 @@ def analyze(records):
             groups[ids].add(kind)
         else:
             hits.update(itertools.combinations(ids, 2))
-    for left, right in itertools.combinations(sorted(records), 2):
-        a, b = records[left], records[right]
-        if a["tier"] == b["tier"] and _words_overlap(a, b):
-            hits.add((left, right))
+    # Templated headlines would otherwise expand into every combination.
+    for members, linked in _headline_families(records):
+        if len(members) > MAX_BUCKET:
+            groups[tuple(sorted(members))].add("headline-words")
+        else:
+            hits.update(linked)
     pairs = []
     for left, right in sorted(hits):
         a, b = records[left], records[right]
@@ -190,10 +219,10 @@ def analyze(records):
 
 
 def sample(pairs, limit=REVIEW_PAIRS):
-    """Take turns across the evidence strata, in a stable hash order inside each.
+    """Take turns across the strata, in a stable hash order inside each.
 
-    This covers every kind of evidence instead of drowning the rare ones, so a
-    precision figure belongs to a stratum, not to all pairs together.
+    A stratum is a pair's strongest evidence. Turns keep a rare stratum from
+    being drowned, so a precision figure belongs to a stratum, not to all pairs.
     """
     strata = defaultdict(list)
     for pair in pairs:
@@ -215,7 +244,8 @@ def _mechanical(records, exact):
 
 
 def _counts(counter, order):
-    return " ".join(f"{name}={counter[name]}" for name in order if counter[name]) or "none"
+    """Every name with its count: a zero is a measured result, not an omission."""
+    return " ".join(f"{name}={counter[name]}" for name in order) or "none"
 
 
 def summary(records, excluded, pairs, groups, exact, chosen):
@@ -240,16 +270,18 @@ def summary(records, excluded, pairs, groups, exact, chosen):
 
 
 def _title(record):
-    return " ".join((record["headline"] or "(no headline)").split())[:160]
+    title = " ".join((record["headline"] or "(no headline)").split())[:160]
+    return f"(본문 첫 줄) {title}" if record["headline_from_body"] else title
 
 
 def review_document(mem_path, records, pairs, groups, exact, chosen, counts):
     """The private page a person reads and fills in."""
-    show = f"python3 {mem_path} show {{}} --no-touch"
+    show = f"python3 {shlex.quote(str(mem_path))} show"
     lines = [
         "# 중복 후보 검토",
         "",
-        "비공개 파일입니다. 기록 ID와 제목이 들어 있으니 저장소·메시지에 넣지 마세요. 본문은 없습니다.",
+        "비공개 파일입니다. 기록 ID와 제목이 들어 있으니 저장소·메시지·모델 입력에 넣지 마세요.",
+        "본문 칸은 싣지 않습니다. 다만 '(본문 첫 줄)'로 표시한 제목은 본문 일부입니다.",
         "판정 칸은 사람이 적습니다(같음 / 다름 / 모름). 이 도구는 판정하지 않고 기억을 바꾸지 않습니다.",
         "제목이 같아도 본문이 반대 지시일 수 있으니 두 기록을 읽고 정하세요.",
         "",
@@ -271,7 +303,7 @@ def review_document(mem_path, records, pairs, groups, exact, chosen, counts):
         for label, rid in zip("AB", pair["ids"]):
             record = records[rid]
             lines.append(f"- {label} [{record['tier']}/{record['type']}] {_title(record)}")
-            lines.append(f"  `{show.format(rid)}`")
+            lines.append(f"  `{show} {shlex.quote(rid)} --no-touch`")
     if exact:
         lines += ["", "## 공백 말고는 본문이 같은 묶음", ""]
         lines += [f"- {len(ids)}건: {' '.join(f'`{rid}`' for rid in ids)}" for ids in exact]
@@ -308,7 +340,7 @@ def run(mem, *, out=None, summary_only=False):
         return 0
     if out is None:
         state_home = Path(os.environ.get("XDG_STATE_HOME", mem.HOME / ".local" / "state"))
-        out = state_home / "agent-memory" / time.strftime("duplicate-review-%Y%m%d-%H%M%S.md")
+        out = state_home / "agent-memory" / f"duplicate-review-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}.md"
     out = Path(out).expanduser()
     page = review_document(Path(mem.__file__).resolve(), records, pairs, groups, exact, chosen, counts)
     try:

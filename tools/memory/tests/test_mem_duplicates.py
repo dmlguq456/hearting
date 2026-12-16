@@ -18,7 +18,8 @@ import unittest
 TOOLS = Path(__file__).resolve().parents[1]
 MEM = TOOLS / "mem.py"
 PROJECT = "git:fixture/reading-club"
-TABLES = ("records", "record_topics", "sync_conflicts", "sync_objects", "sync_frontier", "outbox")
+TABLES = ("records", "record_topics", "sync_conflicts", "sync_objects", "sync_frontier",
+          "sync_outbox", "sync_applied")
 
 # Runs inside one child process, so the store is created by the real writer.
 SEED = r"""
@@ -108,10 +109,9 @@ class Store(unittest.TestCase):
 
     def fingerprint(self):
         with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as con:
-            present = {row[0] for row in con.execute("SELECT name FROM sqlite_master")}
             return {table: hashlib.sha256(
                 repr(sorted(con.execute("SELECT * FROM " + table), key=repr)).encode()).hexdigest()
-                for table in TABLES if table in present}
+                for table in TABLES}
 
     def duplicates(self, *args):
         return self.child(str(MEM), "duplicates", *args)
@@ -221,7 +221,34 @@ class CandidateTest(Store):
         _, page = self.review()
         sections = pair_sections(page)
         self.assertEqual(list(sections), [frozenset({"near1", "near2"})])
-        self.assertIn("headline words shared 4 of 6", sections[frozenset({"near1", "near2"})])
+        self.assertIn("headline words shared 4 of 6 distinct", sections[frozenset({"near1", "near2"})])
+
+    def test_a_large_family_of_templated_headlines_is_one_group(self):
+        self.seed(*[{"id": f"t{i:02d}", "headline": f"세션 인계 작업 정리 항목 {i}",
+                     "body": f"{i} 번째 서로 다른 가상 본문 문장입니다"} for i in range(13)])
+        stdout, page = self.review()
+        self.assertIn("candidate pairs: 0", stdout)
+        self.assertIn("same-body=0 prefix80=0 headline=0 topic+entity=0 source=0 artifact=0 headline-words=0",
+                      stdout)
+        self.assertIn("groups over 12 records, not expanded into pairs: 1", stdout)
+        self.assertRegex(page, r"- 13건, headline-words: `t00` ")
+
+    def test_a_headline_taken_from_the_body_is_marked(self):
+        self.child("-c", "import sys; sys.path.insert(0, sys.argv[1]); import mem\n"
+                   "for rid, body in (('n1', 'PRIVATEFIRSTLINE 가상 본문 문장\\n둘째 줄 하나'),\n"
+                   "                  ('n2', 'PRIVATEFIRSTLINE 가상 본문 문장\\n둘째 줄 둘')):\n"
+                   "    assert mem.write_record('durable', 'project', 'lesson', body, record_id=rid, quiet=True,\n"
+                   "                            cwd_origin=mem.project_key(), dedup_body=False) == rid", str(TOOLS))
+        stdout, page = self.review()
+        self.assertNotIn("PRIVATEFIRSTLINE", stdout)
+        self.assertEqual(page.count("(본문 첫 줄) PRIVATEFIRSTLINE"), 2)
+        self.assertNotIn("둘째 줄", page)
+
+    def test_a_missing_store_is_an_error_not_an_empty_report(self):
+        result = subprocess.run([sys.executable, str(MEM), "duplicates"], cwd=self.root / "project",
+                                env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("candidate pairs", result.stdout)
 
     def test_prefix_groups_of_the_older_report_are_all_covered(self):
         rows = []
@@ -300,8 +327,10 @@ class CandidateTest(Store):
         self.assertFalse((self.state / "agent-memory").exists() and
                          list((self.state / "agent-memory").glob("duplicate-review-*")))
         self.duplicates()
+        self.duplicates()
         pages = list((self.state / "agent-memory").glob("duplicate-review-*.md"))
-        self.assertEqual(len(pages), 1)
+        self.assertEqual(len(pages), 2)
+        self.assertEqual({stat.S_IMODE(page.stat().st_mode) for page in pages}, {0o600})
         self.assertEqual(state(), before)
 
     def test_a_write_between_the_reads_does_not_mix_states(self):
