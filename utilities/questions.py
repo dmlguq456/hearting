@@ -89,7 +89,12 @@ def load_board(*, wait=None, wanted=None):
     deadline = time.monotonic() + max(0.0, wait)
     view = HWS.cached_view(request=True)
     if view is None and str(wanted or "").startswith("S4:"):
-        view = _late_board()
+        # Only a question the late publication lists: one asked after it waits for the next
+        # publication as before, instead of reading as a question that does not exist.
+        late = _late_board()
+        if late is not None and any(isinstance(item, dict) and item.get("id") == wanted
+                                    for item in late.get("items") or ()):
+            view = late
     while view is None and time.monotonic() < deadline:
         time.sleep(0.5)
         view = HWS.cached_view(request=False)

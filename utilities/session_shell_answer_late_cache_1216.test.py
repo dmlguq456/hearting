@@ -106,6 +106,13 @@ class LateCacheAnswer(unittest.TestCase):
         self.hold_lock()
         self.assert_not_sent(self.enter("S4:not-in-that-publication"), self.waits_unread())
 
+    def test_the_command_waits_for_a_question_asked_after_the_late_publication(self):
+        self.age(self.ask(), 200)
+        self.hold_lock()
+        # The late publication cannot say such a question does not exist: no board, so the command
+        # keeps waiting for the next publication and then says the waits are not available yet.
+        self.assertIsNone(questions.load_board(wait=0, wanted="S4:asked-after-that-publication"))
+
     def test_a_blocked_owner_question_waits_for_a_fresh_publication(self):
         published = self.ask()
         published["items"].append({
