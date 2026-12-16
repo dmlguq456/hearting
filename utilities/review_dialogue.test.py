@@ -18,9 +18,11 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from review_batch_revision_fixture import ROOT, RevisionBatchFixture
+from review_batch_revision_fixture import PRODUCER, ROOT, ROUTE, RevisionBatchFixture
 from dispatch_completion_join import exact_attempt_row
+import owner_route_binding
 import review_dialogue as dialogue
+import route_form
 from unit_continue import SessionPlan, is_review_reply, review_reply_prompt
 
 BLOCKER = "**x:1** — concurrent replay writes a second result after restore."
@@ -29,20 +31,16 @@ PEER_FOLLOWUP = "**x:3** — retry reopens the cancelled result."
 SUGGESTION = "**x:1** — rename this variable for readability."
 
 
-class RouteDialogueTest(RevisionBatchFixture):
+class DialogueRuntime:
+    """The fixture's fake provider, taught the dialogue's replies; and the owner's dialogue command."""
+
     def failure_snapshot(self, command, result):
         pass  # The isolated runner already captures fixture diagnostics.
 
     def tearDown(self):
         pass  # The fixture's registered cleanups run before its private tmp is retired.
 
-    def inline_execute(self, attempt):
-        # The first reviewed source belongs to a real producing-stage attempt.
-        if attempt != "att-inline-execute-1":
-            return super().inline_execute(attempt)
-
-    def setUp(self):
-        super().setUp()
+    def fake_dialogue_runtime(self):
         # Match the registered standard Codex owner's existing network projection.
         # Every child provider command in this fixture is the local executable below.
         self.env["AGENT_NESTED_HEADLESS_NETWORK"] = "1"
@@ -81,17 +79,6 @@ else:
     out.write_text(f'Fixture result: {{verdict}}.\\n')
 """)
         runtime.write_text(body)
-        execute = self.run_cmd([sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
-                                "--route", str(self.path), "--node", "execute", "--jobs", str(self.jobs),
-                                "--start", "--prompt-file", str(self.prompt)])
-        self.maker = next(line.split("=", 1)[1] for line in execute.stdout.splitlines() if line.startswith("attempt_id="))
-        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch_completion_join.py"), "--jobs", str(self.jobs),
-                      "--parent-attempt-id", self.owner, "--timeout", "20", "--interval", "0.1",
-                      "--recover-receiptless", "--attempt-id", self.maker])
-        self.assertEqual(self.marker("execute")["attempt_id"], self.maker)
-        self.env["FIXTURE_FAIL_NODE"] = ",".join(node["id"] for node in self.route["nodes"]
-            if node["id"] == "impl-review" or node.get("parallel_anchor") == "impl-review")
-        self.request_path = self.base / "dialogue.json"
 
     def exchange(self, brief, *, timeout="280"):
         self.request_path.write_text(json.dumps(brief))
@@ -116,9 +103,39 @@ else:
             time.sleep(0.2)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         receipt = json.loads(out.stdout.splitlines()[-1])
-        self.assertEqual(receipt["next"], "Continue the existing correction.")
         result = receipt["review_dialogue"]
+        self.assertEqual(receipt["next"], dialogue.next_step(result))
+        if result["state"] in {"answered", "partial"}:
+            self.assertIn(result["report"], receipt["next"])
+        self.last_next = receipt["next"]
         return result, json.loads(Path(result["report"]).read_text()) if "report" in result else None
+
+    @staticmethod
+    def issue(leg, finding):
+        return {"attempt": leg["attempt_id"], "basis": "counterexample", "finding": finding,
+                "evidence": "Two concurrent retries on source x produce one result locally."}
+
+
+class RouteDialogueTest(DialogueRuntime, RevisionBatchFixture):
+    def inline_execute(self, attempt):
+        # The first reviewed source belongs to a real producing-stage attempt.
+        if attempt != "att-inline-execute-1":
+            return super().inline_execute(attempt)
+
+    def setUp(self):
+        super().setUp()
+        self.fake_dialogue_runtime()
+        execute = self.run_cmd([sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
+                                "--route", str(self.path), "--node", "execute", "--jobs", str(self.jobs),
+                                "--start", "--prompt-file", str(self.prompt)])
+        self.maker = next(line.split("=", 1)[1] for line in execute.stdout.splitlines() if line.startswith("attempt_id="))
+        self.run_cmd([sys.executable, str(ROOT / "utilities/dispatch_completion_join.py"), "--jobs", str(self.jobs),
+                      "--parent-attempt-id", self.owner, "--timeout", "20", "--interval", "0.1",
+                      "--recover-receiptless", "--attempt-id", self.maker])
+        self.assertEqual(self.marker("execute")["attempt_id"], self.maker)
+        self.env["FIXTURE_FAIL_NODE"] = ",".join(node["id"] for node in self.route["nodes"]
+            if node["id"] == "impl-review" or node.get("parallel_anchor") == "impl-review")
+        self.request_path = self.base / "dialogue.json"
 
     def blocking_group(self):
         first = self.launch()
@@ -130,11 +147,6 @@ else:
             row = exact_attempt_row(self.jobs, leg["attempt_id"])
             self.assertEqual(row.metadata["note"], "completed-review-blocking")
         return first, primary, peer
-
-    @staticmethod
-    def issue(leg, finding):
-        return {"attempt": leg["attempt_id"], "basis": "counterexample", "finding": finding,
-                "evidence": "Two concurrent retries on source x produce one result locally."}
 
     def test_first_reviewer_can_answer_with_another_blocking_reviewer(self):
         _, primary, _ = self.blocking_group()
@@ -226,6 +238,216 @@ else:
                               if item["node"]["id"] == peer["node"])
         self.assertNotIn("Post-verdict review dialogue", revised_prompt)
         self.assertNotIn("one result.", revised_prompt)
+
+
+class MiddleCellDialogueTest(DialogueRuntime, RevisionBatchFixture):
+    """The middle cell (`solo` at `standard`): one owner, launched on the route's `one-shot` node, makes the work
+    and starts its one independent review. Its row carries the route by argument only: no launch binding and no
+    attachment. The owner check is the real one; only the provider processes are the fixture's fake."""
+
+    def setUp(self):
+        super().setUp()  # its team route stays aside; this test composes its own middle cell
+        self.fake_dialogue_runtime()
+        tuples = [{"parent_harness": "codex", "parent_transport": "headless",
+                   "parent_sandbox": "workspace-write", "child_harness": "claude",
+                   "launch_authority": "conductor", "status": "supported",
+                   "probe_source": "fixture", "probe_time": "2026-10-12T00:00:00Z",
+                   "failure_class": "", "checked_worktree": str(self.repo),
+                   "failure_scope": "none", "codex_command": "not-applicable",
+                   "retry_on_isolated_worktree": 0}]
+        candidates = {"candidates": [{"harness": harness, "transport": "headless",
+                                      "surface": "registered-headless", "status": "supported",
+                                      "probe_source": "fixture", "probe_time": "2026-10-12T00:00:00Z"}
+                                     for harness in ("codex", "claude")]}
+        self.art = self.base / ".agent_reports_cell"
+        self.art.mkdir()
+        for key in [key for key in self.env if key.startswith("AGENT_ARTIFACT_")]:
+            self.env.pop(key)
+        self.env.update(AGENT_ARTIFACT_ROOT=str(self.art), AGENT_ARTIFACT_CHECKPOINT="off",
+                        AGENT_MODEL_GOVERNOR_ROOT=str(self.art / ".runtime/model-worker-governor"))
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.route = ROUTE.compose_route(
+                capability="autopilot-code", capability_mode="dev", shape="solo", graph=None,
+                intensity="standard", slug="middle-cell-dialogue", cwd=self.repo, artifact_root=self.art,
+                spec_read="fixture", campaign_key="middle-cell-dialogue", parent_harness="codex",
+                registered_headless_evidence=candidates, dispatch_evidence={"tuples": tuples},
+                work_request={"text": "Lock the replayed result", "owner_harness": None})
+        self.assertTrue(route_form.one_shot_review_route(self.route))
+        self.assertEqual(route_form.one_shot_review_node_ids(self.route), ["impl-review"])
+        self.path = self.art / ".runtime/routes" / (self.route["route_id"] + ".json")
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text(json.dumps(self.route))
+        # The owner as `dispatch-owner.py` registers a `one-shot` owner: its node tuple by argument, written on
+        # its row by the wrapper, and no launch binding.
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            bound = owner_route_binding.derive_quick_owner_binding(
+                self.path, worktree=self.repo, capability="autopilot-code", capability_mode="dev",
+                intensity="standard", harness="codex")
+        owner = next(line for line in self.jobs.read_text().splitlines() if f"attempt_id={self.owner}," in line)
+        fields = owner.split("\t")
+        meta = {key: value for key, value in (item.split("=", 1) for item in fields[5].split(","))
+                if not key.startswith("owner_route_")}
+        meta.update(intensity="standard", capability_mode="dev", unit="_kernel/owner",
+                    **{key: getattr(bound, key) for key in ("route_file", "route_id", "route_hash", "route_node",
+                                                            "registry_digest", "write_scope", "completion_gate")})
+        self.jobs.write_text("\t".join(fields[:5] + [",".join(f"{k}={v}" for k, v in meta.items())]) + "\n")
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            issued = PRODUCER.begin(self.art, route_file=self.path, capability="autopilot-code",
+                                    intensity="standard", require_cycle=True)
+        self.route = json.loads(self.path.read_text())
+        self.env.update(issued["env"])
+        self.output = Path(issued["cycle_dir"]) / "artifacts"
+        self.output.mkdir(parents=True, exist_ok=True)
+        # The owner makes the work itself.
+        (self.repo / "x").write_text("replay writes a second result\n")
+        self.run_cmd(["git", "-C", str(self.repo), "commit", "-qam", "owner implementation"])
+        self.env["FIXTURE_FAIL_NODE"] = "impl-review"
+        self.request_path = self.base / "dialogue.json"
+
+    def blocking_review(self):
+        started = self.run_cmd([sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
+                                "--route", str(self.path), "--node", "impl-review", "--slug", "cell-review",
+                                "--parent", self.owner_slug, "--jobs", str(self.jobs),
+                                "--prompt-file", str(self.prompt), "--start"])
+        aid = next(line.split("=", 1)[1] for line in started.stdout.splitlines() if line.startswith("attempt_id="))
+        leg = {"attempt_id": aid, "node": "impl-review"}
+        self.settle({"legs": [leg]})
+        row = exact_attempt_row(self.jobs, aid)
+        self.assertEqual((row.metadata["note"], row.metadata["parent_attempt_id"]),
+                         ("completed-review-blocking", self.owner))
+        self.assertTrue(row.metadata.get("review_artifact_sha256"))
+        return leg
+
+    def test_the_one_shot_owner_opens_the_dialogue_and_gets_the_reviewers_answer(self):
+        leg = self.blocking_review()
+        owner = exact_attempt_row(self.jobs, self.owner).metadata
+        self.assertFalse([key for key in owner if key.startswith("owner_route_")])
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(owner_route_binding.resolve_owner_route_lifecycle(self.jobs, owner_attempt_id=self.owner),
+                             (None, "owner-route-binding-absent"))
+        # The owner made the work, so it answers as the made side in its own request.
+        missing, _ = self.exchange({"issues": [self.issue(leg, BLOCKER)]})
+        self.assertEqual(missing, {"state": "skipped", "reason": "owner-maker-reply-missing"})
+        self.assertIn("add `maker`", self.last_next)
+        self.assertFalse((self.output / dialogue.DIRECTORY / "impl-review.json").exists())  # nothing reserved
+        brief = {"issues": [self.issue(leg, BLOCKER)],
+                 "maker": {"reproduction": "Two concurrent replays after restore write two results.",
+                           "correction_scope": "Hold one result lock across restore and replay."}}
+        result, report = self.exchange(brief)
+        self.assertEqual(result["state"], "answered", (result, report))
+        self.assertEqual(report["participants"], {"maker": self.owner, "reviewer": leg["attempt_id"]})
+        self.assertEqual(report["answers"]["maker"]["origin"], self.owner)
+        self.assertEqual(report["answers"]["maker"]["correction_scope"], brief["maker"]["correction_scope"])
+        reply = exact_attempt_row(self.jobs, report["answers"]["reviewer"]["attempt"])
+        self.assertEqual((reply.metadata["continues_attempt_id"], reply.metadata["worker_type"]),
+                         (leg["attempt_id"], "support"))
+        self.assertIn("Closure criteria", report["answers"]["reviewer"]["text"])
+        self.assertEqual(self.last_next, f"Continue the existing correction. The replies are in {result['report']}.")
+        self.assertEqual(self.exchange(brief), (result, report))
+
+
+class OneShotOwnerCheckTest(unittest.TestCase):
+    """The smallest form of the 12-17 incident: the dialogue's owner check against a `one-shot` owner row."""
+
+    def test_the_owner_check_accepts_the_one_shot_owner_its_row_binds(self):
+        owner = "att-one-shot-owner"
+        with TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            route = {"route_id": "rt-0123456789abcdef", "route_hash": "sha256:" + "1" * 64, "cwd": str(root),
+                     "capability": "autopilot-code", "nodes": [
+                         {"id": "impl-review", "kind": "review-worker", "unit": "qa/code-review",
+                          "worker_type": "review", "dispatch_depth": 2, "completion_gate": "code-impl-review"},
+                         {"id": "one-shot", "unit": "_kernel/owner", "worker_type": "owner", "dispatch_depth": 1,
+                          "depends_on": ["impl-review"], "terminal": True}]}
+            route_file = root / "route.json"
+            route_file.write_text(json.dumps(route))
+            jobs = root / "jobs.log"
+            meta = {"attempt_id": owner, "attempt_schema_version": "2", "worker_type": "owner",
+                    "unit": "_kernel/owner", "dispatch_depth": "1", "registered_worker": "1",
+                    "route_file": str(route_file), "route_id": route["route_id"],
+                    "route_hash": route["route_hash"], "route_node": "one-shot"}
+            jobs.write_text("\t".join(("2026-12-17T00:48:00Z", "running", str(root), str(root), "owner",
+                                       ",".join(f"{k}={v}" for k, v in meta.items()))) + "\n")
+            with mock.patch.dict(os.environ, {"AGENT_DISPATCH_ATTEMPT_ID": owner, "AGENT_DISPATCH_JOBS": str(jobs)}):
+                self.assertEqual(dialogue._current_owner(route, route_file, jobs, owner).attempt_id, owner)
+                # Another route of the same worktree is still not this owner's.
+                with self.assertRaisesRegex(dialogue.Unavailable, "dialogue-owner-mismatch"):
+                    dialogue._current_owner(route, root / "other-route.json", jobs, owner)
+
+
+class NextStepTest(unittest.TestCase):
+    """The line after a dialogue result: why (a), whether resending can help (b), and what to do (c)."""
+
+    RUNTIME = ["owner-route-default-outside-owner", "owner-route-jobs-unreadable", "maker-no-answer",
+               "reviewer-model-unavailable", "reviewer-answer-missing", "maker-reply-did-not-register",
+               *dialogue.RUNTIME_REASONS]
+
+    def test_a_request_fault_names_the_field_and_the_fix(self):
+        for reason, (why, fix) in dialogue.REQUEST_REASONS.items():
+            with self.subTest(reason=reason):
+                line = dialogue.next_step({"state": "skipped", "reason": reason})
+                self.assertIn(f"did not open because of the request: {why}.", line)
+                self.assertIn(f"It opens once you {fix}.", line)
+                self.assertIn("Fix it and run the same command again, or continue the existing correction", line)
+                self.assertNotIn(reason, line)
+
+    def test_a_runtime_fault_says_resending_cannot_help_and_how_to_settle_a_conflict(self):
+        for state, head in (("skipped", "did not open: "), ("interrupted", "was cut off: ")):
+            for reason in [*self.RUNTIME, *dialogue.REQUEST_REASONS]:
+                if state == "skipped" and reason in dialogue.REQUEST_REASONS:
+                    continue
+                with self.subTest(state=state, reason=reason):
+                    line = dialogue.next_step({"state": state, "reason": reason, "report": "/r/impl-review.json"})
+                    cause = line.split(head, 1)[1].split(". ", 1)[0]
+                    self.assertTrue(cause and f"`{reason}`" not in cause and "unexpected" not in cause, line)
+                    self.assertIn("so do not send it again. Continue the existing correction as the review found.",
+                                  line)
+                    self.assertIn("record the conflict and the side you chose in your correction report", line)
+                    self.assertIn("put that choice on the blocker line and end BLOCKED.", line)
+                    self.assertNotIn(reason, line)
+
+    def test_an_unlisted_reason_is_named_by_its_code_and_never_by_exception_text(self):
+        line = dialogue.next_step({"state": "skipped", "reason": "launch-refused:capacity"})
+        self.assertIn("did not open: `launch-refused:capacity`. This is not caused by the request", line)
+        for text in ("[Errno 11] Resource temporarily unavailable", "'route_id'", "Expecting value: line 1", ""):
+            with self.subTest(text=text):
+                line = dialogue.next_step({"state": "skipped", "reason": text})
+                self.assertIn("did not open: an unexpected runtime error (see `reason`).", line)
+                if text:
+                    self.assertNotIn(text, line)
+
+    def test_replies_point_at_their_report(self):
+        report = "/cycle/artifacts/_internal/review-dialogue/impl-review.json"
+        self.assertEqual(dialogue.next_step({"state": "answered", "reason": "both-replied", "report": report}),
+                         f"Continue the existing correction. The replies are in {report}.")
+        partial = dialogue.next_step({"state": "partial", "reason": "deadline", "report": report})
+        self.assertTrue(partial.startswith(f"Continue the existing correction. The replies are in {report}."))
+        self.assertIn("Not every reply is complete (the dialogue's time limit ran out)", partial)
+        empty = dialogue.next_step({"state": "partial", "reason": "dialogue-needs-specific-evidence", "report": report})
+        self.assertIn("Not every reply is complete (a reply was empty or too long to use)", empty)
+
+    def test_an_unreadable_brief_and_a_held_dialogue_are_named(self):
+        with TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            brief = root / "brief.json"
+            brief.write_text("not json")
+            args = SimpleNamespace(action="start", jobs=root / "jobs.log", route=root / "route.json",
+                                   parent_attempt_id="owner", review_dialogue=brief, foreground_timeout=480)
+            node = {"id": "impl-review", "kind": "review-worker", "completion_gate": "code-impl-review"}
+            route = {"route_id": "review-route", "route_hash": "hash", "capability": "autopilot-code",
+                     "artifact_root": str(root)}
+            env = {"AGENT_ARTIFACT_OUTPUT_DIR": str(root), "AGENT_ARTIFACT_CYCLE_ID": "cycle"}
+            with mock.patch.dict(os.environ, env), \
+                 mock.patch.object(dialogue, "_current_owner", return_value=SimpleNamespace(attempt_id="owner")), \
+                 mock.patch.object(dialogue.artifact_producer, "prepare_route_artifact_env", return_value=env), \
+                 mock.patch.object(dialogue.artifact_producer, "read_cycle_record", return_value={"state": "open"}), \
+                 mock.patch.object(dialogue.artifact_producer, "require_cycle_output"):
+                with self.assertRaisesRegex(dialogue.Unavailable, "^dialogue-brief-invalid$"):
+                    dialogue.run(args, route, node)
+                brief.write_text(json.dumps({"issues": [{"attempt": "reviewed"}]}))
+                held = dialogue._path(root, "impl-review")
+                with dialogue._lock(held), self.assertRaisesRegex(dialogue.Unavailable, "^dialogue-already-running$"):
+                    dialogue.run(args, route, node)
 
 
 class AdvisoryBoundaryTest(unittest.TestCase):

@@ -40,6 +40,125 @@ class Unavailable(ValueError):
     """The optional reply path cannot get a trustworthy answer."""
 
 
+# The one line the dialogue command prints after its result (`next_step`). A request reason says what
+# is wrong in the brief and how to fix it; every other reason is the runtime's, and sending the same
+# brief again cannot help. The `reason` field keeps the code itself.
+REQUEST_REASONS = {
+    "dialogue-brief-invalid": (
+        "the request file is not a readable JSON object with an `issues` list",
+        "write the file as a JSON object whose `issues` is a list of objects"),
+    "dialogue-needs-specific-evidence": (
+        "a field the request needs is empty or too long",
+        "give every issue a non-empty `attempt`, `basis`, `finding` and `evidence` (also `previous_finding` "
+        "for `repeated-condition`, and `maker.reproduction` and `maker.correction_scope` when you made the "
+        "work), each within 2400 characters"),
+    "dialogue-reviewer-ambiguous": (
+        "the request's issues name more than one review attempt",
+        "keep the issues of one blocking review in `issues[].attempt` and send another review's in a "
+        "separate request"),
+    "dialogue-requires-current-blocking-finding": (
+        "`issues[].attempt` is not the latest blocking verdict of a review leg, or `issues[].basis` is "
+        "not an accepted basis",
+        "set `issues[].attempt` to the latest blocking review attempt and `issues[].basis` to "
+        "`counterexample`, `incompatible-requirements` or `repeated-condition`"),
+    "finding-is-not-in-original-blocking-section": (
+        "`issues[].finding` is not quoted verbatim, with its file:line, from the review's blocking section",
+        "copy one finding of that section into `issues[].finding` exactly, file:line included"),
+    "preceding-independent-blocking-review-unavailable": (
+        "the basis `repeated-condition` names no earlier blocking review of this node",
+        "set `issues[].basis` to `counterexample` or `incompatible-requirements`"),
+    "preceding-finding-is-not-blocking": (
+        "`issues[].previous_finding` is not quoted verbatim from the earlier review's blocking section",
+        "copy one finding of that section into `issues[].previous_finding` exactly, file:line included"),
+    "owner-maker-reply-missing": (
+        "you made the reviewed work, and the request has no `maker` reply",
+        "add `maker` with your `reproduction` and `correction_scope`"),
+    "reply-must-come-from-the-made-side": (
+        "the request carries a `maker` reply, but another attempt made the reviewed work and answers for itself",
+        "remove `maker`"),
+}
+RUNTIME_REASONS = {
+    "owner-route-default-unresolved:owner-route-binding-absent":
+        "this session has no route binding, so it cannot be confirmed as this route's owner",
+    "dialogue-owner-mismatch": "the command did not come from this route's owner session on its current route",
+    "review-route-closed-or-cancelled": "the route is closed or its owner is being stopped",
+    "dialogue-needs-implementation-review-start": "only a start of an implementation review node opens a dialogue",
+    "dialogue-cycle-not-bound": "this session's artifact cycle is not the route's",
+    "dialogue-cycle-closed": "the route's artifact cycle is closed",
+    "dialogue-output-unavailable": "the route's artifact folder is not available",
+    "dialogue-lock-invalid": "the dialogue's record is not available",
+    "dialogue-already-running": "another call of this dialogue is still running and keeps its result",
+    "another-dialogue-was-already-reserved": "a dialogue on this review was already opened with another request, "
+                                             "and one is allowed per blocking review",
+    "original-maker-reply-already-recorded": "a different reply of yours is already recorded in this dialogue",
+    "independent-review-group-still-running": "a leg of this review group is still running",
+    "independent-review-group-not-settled": "a leg of this review group has no verdict yet",
+    "independent-blocking-review-unavailable": "the named review is not a settled independent blocking verdict",
+    "original-review-bytes-unbound": "the review's report was not bound when its verdict was recorded",
+    "original-review-report-changed": "the review's report changed after its verdict",
+    "reviewed-source-unavailable": "the source the review read can no longer be identified",
+    "made-side-could-not-be-identified": "the attempt that made the reviewed work could not be identified",
+    "dialogue-parties-overlap": "the maker and the reviewer are the same attempt",
+    "dialogue-party-changed": "a participant changed during the dialogue",
+    "dialogue-reply-party-mismatch": "a reply came from another session than the one asked",
+    "dialogue-version-or-party-changed": "the reviewed version or a participant changed during the dialogue",
+    "deadline": "the dialogue's time limit ran out",
+    "cancelled": "the route or this owner was stopped",
+    "owner-correction-received": "a new instruction reached this owner while the dialogue ran",
+    "owner-state-unavailable": "this owner's state could not be read",
+    "partial-reply": "a reply marked itself partial",
+}
+OWNER_ROUTE_CAUSE = "this session could not be confirmed as the owner of this route's current run"
+ROLE_REASONS = {
+    "model-unavailable": "the original {role}'s harness or model is not recorded, so it cannot be asked",
+    "no-answer": "the original {role} gave no answer",
+    "answer-missing": "the original {role}'s answer left no report",
+    "reply-did-not-register": "the reply of the original {role} could not be started",
+}
+_CODE = re.compile(r"[a-z0-9]+(?:[-:_.][a-z0-9]+)*")
+
+
+def _runtime_cause(reason):
+    """A human reading of a runtime reason; an unlisted code is named as itself, other text is not shown."""
+    if reason in RUNTIME_REASONS:
+        return RUNTIME_REASONS[reason]
+    if reason == "dialogue-needs-specific-evidence":  # once open, only a reply's own text fails this check
+        return "a reply was empty or too long to use"
+    if reason in REQUEST_REASONS:  # an opened dialogue whose recheck no longer held
+        return "a recheck while it ran found that " + REQUEST_REASONS[reason][0]
+    if reason.startswith("owner-route-"):
+        return OWNER_ROUTE_CAUSE
+    role, _, rest = reason.partition("-")
+    if role in ("maker", "reviewer") and rest in ROLE_REASONS:
+        return ROLE_REASONS[rest].format(role=role)
+    return f"`{reason}`" if _CODE.fullmatch(reason) else "an unexpected runtime error (see `reason`)"
+
+
+def next_step(result):
+    """The one line after a dialogue result: why it did not answer, whether the brief is at fault, what to do."""
+    state = str(result.get("state") or "")
+    reason = str(result.get("reason") or "")
+    report = result.get("report")
+    if state in {"answered", "partial"} and report:
+        line = f"Continue the existing correction. The replies are in {report}."
+        if state == "partial":
+            line += (f" Not every reply is complete ({_runtime_cause(reason)}); "
+                     "keep what is still open as the review found it.")
+        return line
+    if state == "skipped" and reason in REQUEST_REASONS:
+        why, fix = REQUEST_REASONS[reason]
+        return (f"The dialogue did not open because of the request: {why}. It opens once you {fix}. "
+                "Fix it and run the same command again, or continue the existing correction as it is.")
+    if state == "skipped":
+        head = "The dialogue did not open: {}. This is not caused by the request, so do not send it again."
+    else:
+        head = "The dialogue was cut off: {}. Sending it again cannot reopen it, so do not send it again."
+    return (head.format(_runtime_cause(reason)) + " Continue the existing correction as the review found. If "
+            "two requirements truly conflict, record the conflict and the side you chose in your correction "
+            "report for the next review to judge; if only a person can choose, put that choice on the blocker "
+            "line and end BLOCKED.")
+
+
 def eligible_node(route, node):
     return (route.get("capability") == "autopilot-code" and
             review_source_subject.is_implementation_review(route, node))
@@ -77,7 +196,10 @@ def _lock(path):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise Unavailable("dialogue-lock-invalid")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Unavailable("dialogue-already-running") from None
         yield
     finally:
         os.close(fd)
@@ -421,7 +543,10 @@ def run(args, route, node):
         raise Unavailable("dialogue-cycle-closed")
     path = _path(output, anchor(node))
     artifact_producer.require_cycle_output(root, path, route_id=route["route_id"], cycle_id=cycle_id)
-    request = _read(args.review_dialogue)
+    try:
+        request = _read(args.review_dialogue)
+    except (OSError, ValueError):
+        raise Unavailable("dialogue-brief-invalid") from None
     _brief_attempt(request)
     request_sha = _sha(json.dumps(request, sort_keys=True, ensure_ascii=False).encode())
     with _lock(path):

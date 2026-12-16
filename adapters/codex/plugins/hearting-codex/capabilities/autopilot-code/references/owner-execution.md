@@ -71,7 +71,8 @@ blockers from one original review report together. If you made the work,
 supply your reproduction and proposed correction scope in the request.
 Otherwise the exact producing worker may
 answer. Use the available replies for the ordinary correction, including when
-the dialogue is skipped, incomplete or cancelled.
+the dialogue is skipped, incomplete or cancelled; the command's `next` line
+says why, and whether a corrected request would open it.
 
 ### Rules carried by the owner
 

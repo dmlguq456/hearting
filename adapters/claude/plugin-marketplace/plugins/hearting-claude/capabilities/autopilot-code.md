@@ -183,7 +183,9 @@ remaining counterexample and closure criterion.
 Both replies share up to eight minutes. Keep the original verdict and sources
 referenced in the separate dialogue report. Continue the ordinary correction
 with the evidence available when a reply is missing, time runs out, or the
-user directs the next step. The dialogue has no stage or review authority.
+user directs the next step. The command's `next` line names why a dialogue did
+not open or was cut off: a request fault names the field to fix, and a runtime
+fault is not resent. The dialogue has no stage or review authority.
 
 When continuation would reuse an implementation-review PASS for a different
 source, or reaches a legacy PASS with no source binding, it automatically
