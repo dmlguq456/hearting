@@ -3076,7 +3076,8 @@ neither offered nor counted as remaining work), peer requests still queued for
 delivery to the holder or a live target (an ended target's undeliverable rows are left
 out) — and prints each as a `next=` action (for example
 `next=[e7] waiting 42 min · #1425 review → assign now`); the wait time comes from the
-duty's own earlier observations. `changes=none` does not mean nothing remains: while
+duty's own earlier observations, restarted from the later observation when the
+target's last turn changed between observations. `changes=none` does not mean nothing remains: while
 any next action exists the request names those actions (`assign-next`) and leaves release
 or stop advice out; it repeats each interval while a target is live and unfinished and is
 otherwise sent once per changed state. LAB summary changes mean increases in a group’s
