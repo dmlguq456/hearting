@@ -1805,9 +1805,16 @@ there. Later confirmed deliveries still count, and the session continues even wi
 
 For a later owner request after PASS, when the earlier session ended above the 700K work boundary
 (`context_alert.THRESHOLDS[1]`) and its sealed summary is available, start `fresh:context-boundary`
-with that summary, earlier requests and delivered corrections. Bounded context measurement uses Claude
-transcripts and Codex supervisor logs or rollouts; OpenCode and unmeasurable sessions keep the existing
-resume decision. In-flight recovery and unit turns keep their existing session decisions.
+with that summary. Bounded context measurement uses Claude transcripts and Codex supervisor logs or
+rollouts; OpenCode and unmeasurable sessions keep the existing resume decision. In-flight recovery and unit
+turns keep their existing session decisions.
+
+A fresh owner session on any harness, for a later request or for a replacement of a later turn, gets the
+route's earlier requests and corrections as one oldest-first list in which the later item holds, ahead of
+saved preferences; a later turn's own request comes after it. A correction is listed as one only when an
+owner is recorded to have received it, including an answer a replacement was started with. An uncertain
+delivery is listed apart as not an instruction. A missing registry row, an unreadable record or a size cut
+is named in the prompt rather than silently dropped.
 
 ### §5.11. Commit and Push Policy for `<agent-home>`
 

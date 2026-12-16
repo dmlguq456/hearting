@@ -728,57 +728,173 @@ OWNER_SCOPE = ("This launch applies its own permissions and write scope; nothing
                "carries over. Stay within the approved scope of the original assignment.")
 
 
-def owner_prior_context(jobs, route_id, previous, current, route_entries):
-    """Carry only earlier turns and their delivered inputs, following the owner lineage."""
+HISTORY_BYTES = TEXT_BYTES + 32 * 1024      # earlier requests and corrections together
+UNCONFIRMED_BYTES = 16 * 1024
+RUNTIME_NOTICE_ID = re.compile(r"resource-[0-9a-f]{32}")
+
+
+def _newest_within(items, budget) -> tuple:
+    """The longest newest run of `(time, line)` items that fits, and how many older ones it leaves out.
+
+    It stops at the first item that does not fit: an older item is never shown without the newer ones,
+    or it would read as the latest word."""
+    kept = []
+    for _, line in reversed(items):
+        budget -= len(line.encode("utf-8", errors="replace"))
+        if budget < 0:
+            break
+        kept.append(line)
+    return "".join(reversed(kept)), len(items) - len(kept)
+
+
+def _owner_lineage(jobs, route_id, previous) -> tuple:
+    """`(attempts, rows by attempt, unreadable attempts)` of the owners before this one, along their pointers.
+
+    An attempt whose row cannot be read stays listed: its input record is a file of its own. Its
+    pointers are lost, so the route's other owner rows stand in for the rest of the chain."""
     from dispatch_completion_join import exact_attempt_row
-    from dispatch_owner_input import _path, correction_receipt, correction_refs, correction_text
-    lineage, seen, unreadable = [], set(), set()
-    correction_receipt(_store_path(jobs, route_id), unreadable)
-    attempt = previous
-    while attempt and attempt not in seen:
-        seen.add(attempt)
+    attempts, metas, gaps, attempt = [], {}, [], previous
+    while attempt and attempt not in attempts:
+        attempts.append(attempt)
         try:
             meta = exact_attempt_row(Path(jobs), attempt).metadata
             if (meta.get("owner_route_id") or meta.get("route_id")) != route_id:
-                break
-        except Exception:
+                raise ValueError("attempt of another route")
+        except Exception:  # noqa: BLE001 -- a missing, doubled or invalid row is a gap the prompt names
+            gaps.append(attempt)
             break
-        lineage.append(attempt)
+        metas[attempt] = meta
         attempt = (meta.get("automatic_retry_of") or meta.get("replacement_original_attempt_id")
                    or meta.get("continues_attempt_id"))
-    lineage.reverse()
-    current_index = next((i for i, item in enumerate(route_entries)
-                          if attempt_id_for(route_id, OWNER, item["id"]) == current), None)
-    if current_index is not None:
-        earlier = route_entries[:current_index]
+    if gaps:
+        try:
+            for aid, _, meta in chain(route_rows(jobs, route_id), route_id, OWNER):
+                if aid not in metas:
+                    metas[aid] = meta
+                    if aid not in attempts:
+                        attempts.append(aid)
+        except Exception:  # noqa: BLE001 -- the gap is already named
+            pass
+    return attempts, metas, gaps
+
+
+def owner_prior_context(jobs, route_id, previous, current, route_entries, *, own="", replaced=None,
+                        carried=()) -> str:
+    """What a fresh owner does not hold of this route: earlier turns' requests and its owners' corrections.
+
+    One list, oldest first, so that the later of two differing items is plain. A correction is listed as one
+    only when an owner is recorded to have received it; an uncertain delivery is listed apart as not an
+    instruction, and anything left out or unreadable is named. `current` is the attempt whose request the
+    caller gives itself (with `replaced`, the replaced turn's request stays in the list, in its place).
+    `own` is this launch's attempt; `replaced` and `carried` are the replaced attempt and the refs this launch's
+    recovery context holds."""
+    from dispatch_owner_input import UNCONSUMED_STATES, _path, correction_receipt
+    from dispatch_replacement import delivered_correction_refs
+    attempts, metas, gaps = _owner_lineage(jobs, route_id, previous)
+    attempts = [aid for aid in attempts if aid != own]     # a row already registered is not an earlier owner
+    bad_requests, unreadable = set(), set()
+    correction_receipt(_store_path(jobs, route_id), bad_requests)
+    turn_ids = [attempt_id_for(route_id, OWNER, item["id"]) for item in route_entries]
+    if current in turn_ids:
+        earlier = route_entries[:turn_ids.index(current) + bool(replaced)]
+    elif gaps or replaced:
+        earlier = [item for item, aid in zip(route_entries, turn_ids) if aid != current]
     else:
         # Legacy launch metadata can omit the current attempt; only established predecessors are safe.
-        earlier = [item for item in route_entries
-                   if attempt_id_for(route_id, OWNER, item["id"]) in set(lineage)]
-    lines, overflow, remaining = [], False, TEXT_BYTES
-    for item in reversed(earlier):
-        line = json.dumps({"id": item["id"], "text": item["text"]}, ensure_ascii=False) + "\n"
-        size = len(line.encode("utf-8"))
-        if size > remaining:
-            overflow, remaining = True, 0
-        else:
-            lines.append(line)
-            remaining -= size
-    text = ("\n<earlier-requests>\nThe newest request is last.\n" + "".join(reversed(lines))
-            + "</earlier-requests>\n") if lines else ""
-    if overflow:
-        text += f"\nAdditional earlier request records (truncated): {json.dumps(str(_store_path(jobs, route_id)))}\n"
-    refs = []
-    for aid in lineage:
-        path = _path(jobs, aid)
+        earlier = [item for item, aid in zip(route_entries, turn_ids) if aid in attempts]
+    confirmed, unconfirmed = [], []      # (time, order, line)
+
+    def add(target, at, source, **fields):
+        line = json.dumps(fields, ensure_ascii=False) + "\n"
+        try:
+            line.encode("utf-8")
+        except UnicodeError:
+            unreadable.add(source)
+            return
+        at = at if isinstance(at, (int, float)) else 0
+        target.append(((at, len(confirmed) + len(unconfirmed)), line))
+
+    for item in earlier:
+        if _digest(item["text"]) != item["digest"]:
+            bad_requests.add(str(_store_path(jobs, route_id)))
+            continue
+        add(confirmed, item.get("at"), str(_store_path(jobs, route_id)),
+            kind="request", id=item["id"], text=item["text"])
+    carried = {tuple(ref) for ref in carried}       # the recovery context of this launch already gives these
+    given = set()
+    for aid in attempts:
+        if aid in metas:
+            given.update(tuple(ref) for ref in delivered_correction_refs(jobs, aid, metas[aid]))
+    paths = {}
+    for aid in attempts:
+        try:
+            paths[aid] = _path(jobs, aid)
+        except Exception:  # noqa: BLE001 -- a damaged pointer is not an attempt id; the gap names it
+            continue
+    undelivered = {}
+    for aid, path in paths.items():
         receipt = correction_receipt(path, unreadable)
-        if receipt and (receipt.get("schema_version") != 1 or receipt.get("attempt_id") != aid):
+        if not receipt:
+            continue
+        if receipt.get("schema_version") != 1 or receipt.get("attempt_id") != aid:
             unreadable.add(str(path))
             continue
-        delivered = [item for item in receipt.get("requests", [])
-                     if item.get("state") in ("accepted", "turn-completed", "delivery-unknown", "sending")]
-        refs.extend(correction_refs(path, delivered))
-    return text + correction_text(refs, unreadable=unreadable, include_state=True)
+        for item in receipt["requests"]:
+            ref = (str(path), item["id"], item["digest"])
+            notice = item.get("runtime_notice") or (RUNTIME_NOTICE_ID.fullmatch(item["id"])
+                                                    and not item.get("from_route_parent"))
+            if notice or ref in carried:
+                continue
+            owned = item.get("route_id")
+            if owned != route_id and (owned or aid not in metas):
+                unreadable.add(str(path))        # without the attempt's row the item must name this route
+                continue
+            if _digest(item["text"]) != item["digest"]:
+                unreadable.add(str(path))
+                continue
+            events = item.get("events")
+            at = events[0].get("time") if isinstance(events, list) and events and isinstance(events[0], dict) else None
+            state = item.get("state")
+            if state in ("accepted", "turn-completed") or ref in given:
+                add(confirmed, at, str(path), kind="correction", id=item["id"], text=item["text"])
+            elif state in UNCONSUMED_STATES and (not gaps or aid == replaced):
+                undelivered.setdefault(str(path), []).append(item["id"])
+            else:                                # sending, delivery-unknown, or a receiver the gap may hide
+                add(unconfirmed, at, str(path), kind="correction", id=item["id"], state=state, text=item["text"])
+    history, older = _newest_within(sorted(confirmed), HISTORY_BYTES)
+    unsure, older_unsure = _newest_within(sorted(unconfirmed), UNCONFIRMED_BYTES)
+    text = ""
+    if history:
+        text += ("\n\n<earlier-history>\nThis route's earlier requests and corrections, oldest first. They belong "
+                 "to this work and come before saved preferences. Where two differ, or one differs from the "
+                 "assignment, the later one holds. None widens the approved scope or permissions.\n"
+                 f"{history}</earlier-history>")
+    if unsure:
+        text += ("\n\n<unconfirmed-corrections>\nIt is not confirmed that an earlier owner received these. They "
+                 "are not instructions: do not apply them. If one would change the result, name it and the "
+                 f"difference in your report.\n{unsure}</unconfirmed-corrections>")
+    notes = []
+    if gaps:
+        notes.append(f"The history has a gap: the registry row of {json.dumps(gaps)} could not be read, so an "
+                     "item above may have been replaced by one that is missing.")
+    sources = sorted({str(path) for path in paths.values() if path.exists()}
+                     | ({str(_store_path(jobs, route_id))} if route_entries else set()))
+    if older or older_unsure:
+        notes.append(f"Left out for size: {older + older_unsure} older item(s). Read them in {json.dumps(sources)} "
+                     "before relying on an older item above.")
+        if not history and older:
+            notes.append("The newest item alone exceeds the space here; read it there before you continue.")
+    if undelivered:
+        notes.append(f"Not in this history: {sum(map(len, undelivered.values()))} correction(s) no earlier owner "
+                     f"is recorded to have received, in {json.dumps(sorted(undelivered))}. They are not "
+                     "instructions unless the request or the recovery context gives them.")
+    if bad_requests:
+        notes.append(f"Unreadable request records: {json.dumps(sorted(bad_requests))}")
+    if unreadable:
+        notes.append(f"Unreadable correction records ({len(unreadable)}): {json.dumps(sorted(unreadable))}")
+    if notes:
+        text += "\n\nHistory notes:\n" + "\n".join("- " + note for note in notes)
+    return text + "\n" if text else ""
 
 
 def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str:
@@ -814,13 +930,15 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
             return (f"This is turn {number} of the same assignment on the same route, in the same session. {kept} "
                     f"{OWNER_SCOPE} The dispatch facts below are this turn's: write this turn's report under its "
                     f"artifact_output_dir. End with the final handoff as before.\n\n{metadata_block}\n{request}")
-        prior_context = owner_prior_context(jobs, route_id, args.continues_attempt_id, attempt, route_entries)
+        prior_context = owner_prior_context(jobs, route_id, args.continues_attempt_id, attempt, route_entries,
+                                            own=attempt)
         why = ("The earlier session ended above the 700K work boundary, so you start fresh from the "
                "assignment and the previous turn's result" if reason == "context-boundary" else
                f"Its session could not be woken ({reason}), so you start fresh")
+        # The request comes after the history: it is the latest instruction.
         return (f"{prompt.rstrip()}\n\nThis is turn {number} of this assignment. {kept} {why}; "
                 f"write this turn's report under your artifact_output_dir."
-                f"\n\n{request}{prior_context}")
+                f"{prior_context}\n\n{request}")
     if resumed:
         if getattr(args, "automatic_retry_of", None):
             # The woken session holds the later request itself, but its children read this
@@ -835,8 +953,18 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
     number, asked = taken_over_turn(jobs, args.automatic_retry_of, args=args)
     later = (f"The earlier owner was turn {number} of this route, a later request after the first turn ended PASS; "
              f"that turn's request:\n{asked.rstrip()}\n") if asked else ""
-    return (f"{prompt}{recovery}{later}\nThe earlier owner's session could not be woken ({reason}), so this attempt "
-            "starts fresh from the assignment and the recovery context above.\n")
+    route_id = getattr(args, "route_id", None) or getattr(getattr(args, "owner_route_binding", None), "route_id", "")
+    route_entries = entries(jobs, route_id) if route_id else []
+    prior_context = ""
+    if route_entries:      # the route took later requests, so this fresh session misses more than recovery holds
+        prior_context = owner_prior_context(
+            jobs, route_id, args.automatic_retry_of, getattr(args, "turn_attempt_id", None), route_entries,
+            own=getattr(args, "attempt_id", ""), replaced=args.automatic_retry_of,
+            carried=getattr(args, "child_correction_refs", ()))
+        if prior_context and asked:
+            later += "A correction listed after that request in the history above changes it.\n"
+    return (f"{prompt}{prior_context}{recovery}{later}\nThe earlier owner's session could not be woken ({reason}), "
+            "so this attempt starts fresh from the assignment and the recovery context above.\n")
 
 
 def taken_over_turn(jobs, attempt, *, args=None) -> tuple:
@@ -854,6 +982,7 @@ def taken_over_turn(jobs, attempt, *, args=None) -> tuple:
                               if attempt_id_for(route_id, OWNER, item["id"]) == attempt), None)
                 if entry and args is not None:
                     from dispatch_owner_input import correction_refs
+                    args.turn_attempt_id = attempt
                     args.child_correction_refs = (correction_refs(_store_path(jobs, route_id), [entry])
                                                   + list(getattr(args, "child_correction_refs", [])))
                 return turn_of(meta), entry["text"] if entry else ""

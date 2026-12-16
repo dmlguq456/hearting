@@ -1316,6 +1316,33 @@ def unit_correction_attempts(jobs, turns):
     return consumed
 
 
+def delivered_correction_refs(jobs, attempt, meta):
+    """The `[source, id, digest]` corrections a launched replacement's first prompt carried.
+
+    Its sealed launch refs, plus the answers its claim pinned from the replaced owner (their receipt
+    keeps them `retained`, so the state alone does not say they reached anyone). Missing or unproven
+    evidence adds nothing."""
+    if meta.get('launch_started') != '1':
+        return []
+    refs = []
+    if meta.get('replacement_input_digest'):
+        try:
+            refs.extend(launch_input(jobs, attempt, meta).get('correction_refs') or [])
+        except (OSError, ValueError, DC.DispatchContractError):
+            pass
+    family, prior = meta.get('replacement_family_id', ''), meta.get('replacement_original_attempt_id')
+    if prior and re.fullmatch(r'[0-9a-f]{64}', family):
+        try:
+            from dispatch_owner_input import _path
+            claim = _check_record(_read(_record_path(jobs, family)), family)
+            if claim['replacement_attempt_id'] == attempt:
+                refs.extend([str(_path(jobs, prior)), item['id'], item['digest']]
+                            for item in (claim.get('proof') or {}).get('corrections') or [])
+        except (OSError, ValueError, KeyError, TypeError, DC.DispatchContractError):
+            pass
+    return refs
+
+
 def pending_unit_correction(jobs, source, *, lines=None):
     from unit_continue import entries, pending_requests, route_rows
     route_id, node = source['route_id'], source['route_node']

@@ -96,6 +96,237 @@ class OwnerMemoryResumeTest(unittest.TestCase):
                 self.assertIn("- visible [이후 갱신] new", text.splitlines())
 
 
+def registry_row(worktree, meta):
+    """One canonical registry line for an owner attempt."""
+    values = {**meta, "attempt_schema_version": "2", "route_hash": "h", "launch_started": "1"}
+    return (f"2026-12-01T00:00:00Z\tdone\t1\t{worktree}\tfixture\t"
+            + ",".join(f"{key}={value}" for key, value in values.items()) + "\n")
+
+
+class OwnerHistoryTest(unittest.TestCase):
+    """What a fresh owner is told of earlier turns, against a real registry and real input records."""
+
+    def setUp(self):
+        import dispatch_owner_input as DOI
+        self.DOI = DOI
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name).resolve()
+        self.jobs = self.root / "jobs.log"
+        self.jobs.write_text("")
+        self.clock = 0
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def request(self, text, request_id):
+        self.clock += 10
+        with mock.patch.object(UC.time, "time", return_value=float(self.clock)):
+            entry = UC.submit(self.jobs, ROUTE_ID, text, request_id)["entry"]
+        return entry, UC.attempt_id_for(ROUTE_ID, UC.OWNER, entry["id"])
+
+    def row(self, attempt, **extra):
+        with self.jobs.open("a") as stream:
+            stream.write(registry_row(self.root, owner(attempt, **extra)))
+
+    def correction(self, attempt, text, state="turn-completed", request_id=None, route_id=ROUTE_ID, **extra):
+        self.clock += 10
+        path = self.DOI._path(self.jobs, attempt)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        value = (json.loads(path.read_text()) if path.exists()
+                 else {"schema_version": 1, "attempt_id": attempt, "requests": []})
+        item = {"id": request_id or f"c{self.clock}", "digest": self.DOI._digest(text), "text": text,
+                "state": state, "events": [{"state": "queued", "time": float(self.clock)}], **extra}
+        if route_id:
+            item["route_id"] = route_id
+        value["requests"].append(item)
+        path.write_text(json.dumps(value))
+        return path, item
+
+    def prompt(self, previous, current, text="finish the report", plan=None, **extra):
+        args = launch(continues_attempt_id=previous, attempt_id=current, route_id=ROUTE_ID, turn=4,
+                      continuation_text=text, **extra)
+        return UC.owner_turn_prompt(args, plan or UC.SessionPlan("fresh", "context-boundary", "", ""),
+                                    "META", "FULL", "", self.jobs)
+
+    @staticmethod
+    def block(prompt, name):
+        if f"<{name}>" not in prompt:
+            return []
+        body = prompt.split(f"<{name}>", 1)[1].split(f"</{name}>", 1)[0]
+        return [json.loads(line) for line in body.splitlines() if line.startswith("{")]
+
+    def three_turns(self):
+        _, second = self.request("write the table", "two")
+        _, third = self.request("add the totals", "three")
+        _, current = self.request("finish the report", "four")
+        return second, third, current
+
+    def test_the_real_summary_omits_what_the_history_carries_as_separate_items(self):
+        import work_intent
+        _, second = self.request("the report format is a table", "format")
+        _, current = self.request("finish the report", "finish")
+        self.row(FIRST)
+        self.row(second, continues_attempt_id=FIRST)
+        self.correction(second, "the region is seoul, not busan")
+        summary = work_intent.completion_summary(ROUTE, None, corrections={"undelivered": 0, "unknown": 0})
+        with mock.patch.object(UC, "previous_result", return_value=summary):
+            text = self.prompt(second, current)
+        for value in ("format is a table", "region is seoul"):
+            self.assertNotIn(value, summary)
+        self.assertEqual([(item["kind"], item["text"]) for item in self.block(text, "earlier-history")],
+                         [("request", "the report format is a table"),
+                          ("correction", "the region is seoul, not busan")])
+        # The request for this turn is the latest instruction, so it comes last.
+        self.assertLess(text.index("</earlier-history>"), text.index("Request for this turn"))
+        self.assertNotIn("History notes", text)
+
+    def test_history_is_one_list_in_the_order_the_person_spoke(self):
+        second, third, current = self.three_turns()
+        self.row(FIRST)
+        self.row(second, continues_attempt_id=FIRST)
+        self.row(third, continues_attempt_id=second)
+        self.correction(third, "totals go on the left")
+        history = self.block(self.prompt(third, current), "earlier-history")
+        self.assertEqual([item["text"] for item in history],
+                         ["write the table", "add the totals", "totals go on the left"])
+
+    def test_a_missing_middle_row_neither_hides_the_earlier_corrections_nor_stays_silent(self):
+        second, third, current = self.three_turns()
+        self.row(FIRST)                                   # the second turn's row is gone
+        self.row(third, continues_attempt_id=second)
+        self.correction(FIRST, "never publish")
+        self.correction(second, "use mode dry-run")
+        self.row(current, continues_attempt_id=third)     # this launch's own row may already be registered
+        self.correction(current, "sent to this launch")
+        text = self.prompt(third, current)
+        self.assertNotIn("sent to this launch", text)
+        self.assertEqual([item["text"] for item in self.block(text, "earlier-history")
+                          if item["kind"] == "correction"], ["never publish", "use mode dry-run"])
+        self.assertIn("The history has a gap", text)
+        self.assertIn(second, text.split("History notes:", 1)[1])
+
+    def test_an_item_that_does_not_name_this_route_is_not_taken_from_an_unreadable_attempt(self):
+        _, second = self.request("write the table", "two")
+        _, current = self.request("finish the report", "three")
+        self.row(FIRST)
+        self.correction(second, "another route's words", route_id="rt-ffffffffffffffff")
+        self.correction(second, "no route on record", route_id="")
+        text = self.prompt(second, current)
+        self.assertEqual([item["kind"] for item in self.block(text, "earlier-history")], ["request"])
+        self.assertNotIn("another route's words", text)
+        self.assertNotIn("no route on record", text)
+        self.assertIn("Unreadable correction records", text)
+
+    def test_damaged_records_and_pointers_are_named_and_never_stop_the_launch(self):
+        _, second = self.request("write the table", "two")
+        _, current = self.request("finish the report", "three")
+        self.row(second, continues_attempt_id="not/an/attempt")
+        path, _ = self.correction(second, "kept words")
+        value = json.loads(path.read_text())
+        value["requests"][0]["text"] = "changed words"      # no longer the digested text
+        path.write_text(json.dumps(value))
+        text = self.prompt(second, current)
+        self.assertNotIn("changed words", text)
+        self.assertIn("Unreadable correction records", text)
+        self.assertIn("The history has a gap", text)
+
+    def test_only_a_recorded_delivery_is_a_correction_and_a_runtime_notice_never_is(self):
+        _, second = self.request("write the table", "two")
+        _, current = self.request("finish the report", "three")
+        self.row(FIRST)
+        self.row(second, continues_attempt_id=FIRST)
+        self.correction(second, "delivered words", "accepted")
+        self.correction(second, "maybe delivered", "delivery-unknown")
+        self.correction(second, "still sending", "sending")
+        for state in ("queued", "undelivered", "retained"):
+            self.correction(second, f"never delivered {state}", state)
+        self.correction(second, "resource watch finished", runtime_notice=True)
+        self.correction(second, "legacy resource watch", request_id="resource-" + "a" * 32)
+        text = self.prompt(second, current)
+        self.assertEqual([item["text"] for item in self.block(text, "earlier-history")
+                          if item["kind"] == "correction"], ["delivered words"])
+        self.assertEqual([item["text"] for item in self.block(text, "unconfirmed-corrections")],
+                         ["maybe delivered", "still sending"])
+        self.assertIn("are not instructions: do not apply them", text)
+        self.assertIn("Not in this history: 3 correction(s)", text)
+        self.assertNotIn("never delivered", text)
+        self.assertNotIn("resource watch", text)
+
+    def test_an_answer_a_replacement_was_given_is_part_of_the_history(self):
+        # A BLOCKED owner's answer stays `retained` in its record; the replacement's sealed input shows
+        # it was given, so a later fresh turn is told it too.
+        import dispatch_replacement as DR
+        _, current = self.request("finish the report", "later")
+        replacement = "att-" + "b" * 32
+        path, item = self.correction(FIRST, "choose option B", "retained", from_route_parent=True)
+        payload = {"schema": DR.SCHEMA, "attempt_id": replacement, "jobs": str(self.jobs),
+                   "correction_refs": [[str(path), item["id"], item["digest"]]]}
+        sealed = DR._directory(self.jobs) / "inputs" / (replacement + ".json")
+        sealed.parent.mkdir(parents=True)
+        sealed.write_text(json.dumps(payload))
+        self.row(FIRST)
+        self.row(replacement, automatic_retry_of=FIRST, replacement_input_digest=DR._digest(payload))
+        text = self.prompt(replacement, current)
+        self.assertEqual([item["text"] for item in self.block(text, "earlier-history")], ["choose option B"])
+        self.assertNotIn("Not in this history", text)
+        # A replacement that never launched was given nothing.
+        self.jobs.write_text(registry_row(self.root, owner()) + registry_row(
+            self.root, owner(replacement, automatic_retry_of=FIRST,
+                             replacement_input_digest=DR._digest(payload))).replace("launch_started=1",
+                                                                                    "launch_started=0"))
+        text = self.prompt(replacement, current)
+        self.assertEqual(self.block(text, "earlier-history"), [])
+        self.assertIn("Not in this history: 1 correction(s)", text)
+
+    def test_the_size_limit_keeps_a_newest_run_and_names_what_it_left_out(self):
+        _, second = self.request("write the table", "two")
+        _, current = self.request("finish the report", "three")
+        self.row(FIRST)
+        self.row(second, continues_attempt_id=FIRST)
+        self.correction(second, "old short words")
+        self.correction(second, "x" * 400)
+        self.correction(second, "new short words")
+        with mock.patch.object(UC, "HISTORY_BYTES", 300):
+            text = self.prompt(second, current)
+        # The oldest items would fit, but an item is not shown without the newer ones.
+        self.assertEqual([item["text"] for item in self.block(text, "earlier-history")], ["new short words"])
+        self.assertIn("Left out for size: 3 older item(s)", text)
+        self.assertNotIn("old short words", text)
+        with mock.patch.object(UC, "HISTORY_BYTES", 10):
+            text = self.prompt(second, current)
+        self.assertIn("The newest item alone exceeds", text)
+
+    def test_a_fresh_replacement_of_a_later_turn_keeps_that_turns_order(self):
+        self.row(FIRST)
+        self.correction(FIRST, "keep the old title")
+        _, second = self.request("use format X", "two")
+        self.row(second, continues_attempt_id=FIRST)
+        self.correction(second, "use format Y instead")
+        args = launch(automatic_retry_of=second, route_id=ROUTE_ID, attempt_id="att-" + "c" * 32)
+        text = UC.owner_turn_prompt(args, UC.SessionPlan("fresh", "resume-refused", "", ""), "META", "FULL",
+                                    "\n\nRECOVERY\n", self.jobs)
+        self.assertEqual([item["text"] for item in self.block(text, "earlier-history")],
+                         ["keep the old title", "use format X", "use format Y instead"])
+        self.assertIn("A correction listed after that request", text)
+        self.assertLess(text.index("</earlier-history>"), text.index("RECOVERY"))
+        # What the recovery context already gives this launch is not listed a second time.
+        args = launch(automatic_retry_of=second, route_id=ROUTE_ID, attempt_id="att-" + "c" * 32)
+        path = self.DOI._path(self.jobs, second)
+        item = json.loads(path.read_text())["requests"][0]
+        args.child_correction_refs = [[str(path), item["id"], item["digest"]]]
+        text = UC.owner_turn_prompt(args, UC.SessionPlan("fresh", "resume-refused", "", ""), "META", "FULL",
+                                    "", self.jobs)
+        self.assertNotIn("use format Y instead", text)
+
+    def test_the_boundary_measure_differs_by_harness_and_opencode_keeps_its_session(self):
+        plan = UC.SessionPlan("resumed", "", SESSION, "file")
+        with mock.patch.object(UC, "claude_usage", return_value=700001), \
+                mock.patch.object(UC, "codex_usage", return_value=700001):
+            self.assertEqual(UC.owner_last_context(self.jobs, FIRST, plan, "claude"), 700001)
+            self.assertEqual(UC.owner_last_context(self.jobs, FIRST, plan, "codex"), 700001)
+            self.assertIsNone(UC.owner_last_context(self.jobs, FIRST, plan, "opencode"))
+
+
 class OwnerSessionPlanTest(unittest.TestCase):
     """The same decision a unit turn uses, read from the owner it takes over from."""
 
@@ -284,68 +515,15 @@ class OwnerTurnPromptTest(unittest.TestCase):
     FRESH = UC.SessionPlan("fresh", "harness-changed", "", "")
     RECOVERY = "\n\n## Verified recovery context\nThe previous owner ended BLOCKED and a person has answered it.\n"
 
-    def test_fresh_carries_history_receipts_and_bounded_diagnostics(self):
-        import dispatch_owner_input as DOI
-        import work_intent
+    def test_a_route_without_earlier_input_keeps_the_fresh_prompt(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            jobs = root / "jobs"
-            with mock.patch.object(UC, "dispatch_state_root", return_value=root), \
-                    mock.patch.object(DOI, "_path", side_effect=lambda jobs, aid: root / (aid + ".json")):
-                earlier = UC.submit(jobs, ROUTE_ID, "withdraw mode=apply; never apply or publish", "previous")["entry"]
-                prior = UC.attempt_id_for(ROUTE_ID, UC.OWNER, earlier["id"])
-                current = UC.submit(jobs, ROUTE_ID, "finish the report", "current")["entry"]
-                current_id = UC.attempt_id_for(ROUTE_ID, UC.OWNER, current["id"])
-                replacement = "att-replacement"
-                metas = {FIRST: owner(), prior: owner(prior, continues_attempt_id=FIRST),
-                         replacement: owner(replacement, automatic_retry_of=prior)}
-                correction = "use the revised evidence only"
-                row = {"id": "correction", "digest": DOI._digest(correction), "text": correction,
-                       "state": "turn-completed"}
-                (root / (replacement + ".json")).write_text(json.dumps({"schema_version": 1,
-                    "attempt_id": replacement, "requests": [row]}))
-                summary = work_intent.completion_summary(ROUTE, None, corrections={"undelivered": 0, "unknown": 0})
-                self.assertNotIn(correction, summary)
-                args = launch(continues_attempt_id=replacement, attempt_id=current_id, route_id=ROUTE_ID,
-                              turn=3, continuation_text=current["text"])
-                def lookup(jobs, aid):
-                    return types.SimpleNamespace(metadata=metas[aid])
-                with mock.patch("dispatch_completion_join.exact_attempt_row", side_effect=lookup), \
-                        mock.patch.object(UC, "previous_result", return_value=summary):
-                    fresh = UC.owner_turn_prompt(args, UC.SessionPlan("fresh", "context-boundary", "", ""),
-                                                 "META", "FULL", "", jobs)
-                    self.assertIn(earlier["text"], fresh)
-                    self.assertIn(correction, fresh)
-                    self.assertIn('"state": "turn-completed"', fresh)
-                    row["state"] = "delivery-unknown"
-                    (root / (replacement + ".json")).write_text(json.dumps({"schema_version": 1,
-                        "attempt_id": replacement, "requests": [row]}))
-                    self.assertIn('"state": "delivery-unknown"', UC.owner_turn_prompt(args, self.FRESH,
-                                  "META", "FULL", "", jobs))
-                    resumed = UC.owner_turn_prompt(args, self.RESUMED, "META", "FULL", "", jobs)
-                    self.assertNotIn(earlier["text"], resumed)
-                    self.assertNotIn(correction, resumed)
-                    (root / (FIRST + ".json")).write_text("invalid")
-                    self.assertIn("Unreadable correction records", UC.owner_turn_prompt(args, self.FRESH,
-                                  "META", "FULL", "", jobs))
-                    row["text"] = "x" * 33000
-                    row["digest"] = DOI._digest(row["text"])
-                    (root / (replacement + ".json")).write_text(json.dumps({"schema_version": 1,
-                        "attempt_id": replacement, "requests": [row]}))
-                    with mock.patch.object(UC, "TEXT_BYTES", 10):
-                        bounded = UC.owner_turn_prompt(args, self.FRESH, "META", "FULL", "", jobs)
-                    self.assertIn("Additional correction records", bounded)
-                    self.assertIn("Additional earlier request records (truncated)", bounded)
-
-    def test_empty_history_does_not_change_fresh_prompt(self):
-        args = launch(continues_attempt_id=FIRST, turn=2, continuation_text="later request")
-        with mock.patch.object(UC, "previous_result", return_value="sealed"), \
-                mock.patch.object(UC, "entries", return_value=[]), \
-                mock.patch.object(UC, "owner_prior_context", return_value="") as history:
-            expected = UC.owner_turn_prompt(args, self.FRESH, "META", "FULL", "", "jobs.log")
-        with mock.patch.object(UC, "previous_result", return_value="sealed"), \
-                mock.patch.object(UC, "entries", return_value=[]):
-            actual = UC.owner_turn_prompt(args, self.FRESH, "META", "FULL", "", "jobs.log")
+            jobs = Path(directory) / "jobs.log"
+            jobs.write_text(registry_row(Path(directory), owner()))
+            args = launch(continues_attempt_id=FIRST, route_id=ROUTE_ID, turn=2, continuation_text="later request")
+            with mock.patch.object(UC, "previous_result", return_value="sealed"):
+                actual = UC.owner_turn_prompt(args, self.FRESH, "META", "FULL", "", jobs)
+                with mock.patch.object(UC, "owner_prior_context", return_value=""):
+                    expected = UC.owner_turn_prompt(args, self.FRESH, "META", "FULL", "", jobs)
         self.assertEqual(expected, actual)
 
     def test_boundary_fresh_prompt_carries_assignment_summary_and_request(self):
