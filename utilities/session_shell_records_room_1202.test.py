@@ -4,7 +4,7 @@
 1. a tall records tab shows five BACKLOG items and five MEM records, a long record on two rows (before: three, three, one row each);
 2. the BACKLOG head reads `BACKLOG 39 · 128 ›` (topics · jobs, the backend's `counts.items`); without that count it is the head as before, byte
    for byte, and short of cells it falls back to it;
-3. the tab row reads `작업 4 │ 요청 2 │ 기록` (four routes, two requests to answer), `작업` alone with no route, the same text in all three tabs; short of
+3. the tab row reads `작업 4 │ 소통 2 │ 기록` (four routes, two requests to answer), `작업` alone with no route, the same text in all three tabs; short of
    cells the work count goes first, and the presses do not overlap;
 4. the frame stands on the same rows in every tab with records on two rows;
 5. in a low window (18 to 30 rows) the middle does not overflow and gives way in its order (the second rows, the oldest first; MEM's fifth and
@@ -71,7 +71,7 @@ process.stdout.write(JSON.stringify(out));
 """
 
 TABS = ("work", "requests", "records")
-TAB_ROW = re.compile(r"작업( \d+)? │ 요청")
+TAB_ROW = re.compile(r"작업( \d+)? │ 소통")
 # The panel before this change (v4.89.10), the same data: from this height up it showed BACKLOG 3 and MEM 3, below it MEM 2 (down to 18).
 BEFORE_THREE = {(0, 36): 23, (0, 60): 22, (1, 36): 26, (1, 60): 25}
 # Its BACKLOG head at 36 cells (`counts.topics` 39, no job count): every part as it was.
@@ -174,7 +174,7 @@ class RecordsRoom(unittest.TestCase):
                        {"width": 32, "routes": 12, "requests": 12})
         for tab, view in zip(TABS, views[:3]):
             at = find(view["rows"], TAB_ROW)
-            self.assertEqual(view["rows"][at].strip("│ "), "작업 4 │ 요청 2 │ 기록", tab)
+            self.assertEqual(view["rows"][at].strip("│ "), "작업 4 │ 소통 2 │ 기록", tab)
             hits = sorted((h["left"], h["right"], h["action"]) for h in view["hits"] if h["row"] == at)
             self.assertEqual([a for _l, _r, a in hits], ["tab:work", "tab:requests", "tab:records"])
             self.assertTrue(all(hits[k][1] < hits[k + 1][0] for k in range(2)), hits)
@@ -183,10 +183,10 @@ class RecordsRoom(unittest.TestCase):
             digit = sum(2 if "가" <= c <= "힣" else 1 for c in row[:row.index("4")])
             self.assertTrue(hits[0][0] <= digit <= hits[0][1], hits)
         none, label, narrow, wide = views[3:]
-        self.assertEqual(none["rows"][find(none["rows"], TAB_ROW)].strip("│ "), "작업 │ 요청 2 │ 기록")
-        self.assertEqual(label["rows"][find(label["rows"], TAB_ROW)].strip("│ "), "작업 3 │ 요청 2 │ 기록")
-        self.assertEqual(narrow["rows"][find(narrow["rows"], TAB_ROW)].strip("│ "), "작업 │ 요청 2 │ 기록")    # short of cells the count goes
-        self.assertEqual(wide["rows"][find(wide["rows"], TAB_ROW)].strip("│ "), "작업 12 │ 요청 12 │ 기록")
+        self.assertEqual(none["rows"][find(none["rows"], TAB_ROW)].strip("│ "), "작업 │ 소통 2 │ 기록")
+        self.assertEqual(label["rows"][find(label["rows"], TAB_ROW)].strip("│ "), "작업 3 │ 소통 2 │ 기록")
+        self.assertEqual(narrow["rows"][find(narrow["rows"], TAB_ROW)].strip("│ "), "작업 │ 소통 2 │ 기록")    # short of cells the count goes
+        self.assertEqual(wide["rows"][find(wide["rows"], TAB_ROW)].strip("│ "), "작업 12 │ 소통 12 │ 기록")
         for view in views:
             self.assertEqual(sum(1 for r in view["rows"] if TAB_ROW.search(r)), 1)
 

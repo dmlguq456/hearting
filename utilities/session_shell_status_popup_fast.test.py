@@ -334,9 +334,9 @@ const rename=async title=>{const cache=JSON.parse(fs.readFileSync(cfg.cache,'utf
   cache.route_panels[cfg.key][0].title=title;write(cfg.cache,JSON.stringify(cache));};
 // 11-21: the press that opens the popup stands on the STATUS head under the REPO group.
 // 12-01: STATUS, BACKLOG and MEM live in the records tab, MESSAGES in the requests tab: a press on the tab's name, on the tab row under NOW.
-// 12-02: the names follow the screen language (`Work │ Requests │ Records` on an English one): the press finds the name in either.
-const TAB_EN={'작업':'Work','요청':'Requests','기록':'Records'};
-const tab=async name=>{await until(has(/(작업|Work)( \d+)? │ (요청|Requests).*│ (기록|Records)/),'the tab row');const spot=name==='작업'?await stillAt(/(작업|Work)( \d+)? │/):await stillAt(new RegExp('│ ('+name+'|'+TAB_EN[name]+')'));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
+// 12-02: the names follow the screen language (`Work │ Talk │ Records` on an English one): the press finds the name in either.
+const TAB_EN={'작업':'Work','소통':'Talk','기록':'Records'};
+const tab=async name=>{await until(has(/(작업|Work)( \d+)? │ (소통|Talk).*│ (기록|Records)/),'the tab row');const spot=name==='작업'?await stillAt(/(작업|Work)( \d+)? │/):await stillAt(new RegExp('│ ('+name+'|'+TAB_EN[name]+')'));await press(spot.x+(name==='작업'?1:2),spot.y,0);};
 const opened=async()=>{const spot=await stillAt('STATUS');await press(spot.x+2,spot.y,0);};
 // (closed: the popup's top line is gone; a box whose bottom line went first is not closed yet)
 const close=async()=>{await key('\x1b',300);await until(s=>!s.some(l=>l.includes('╭─')&&l.includes('✕ ─╮')),'closed');};
@@ -505,7 +505,7 @@ const checks={};
     {const spot=await at(/BACKLOG \d+ · \d+/);await press(spot.x+2,spot.y,0);r=await until(popupHas('BL_ITEM_ONE'),'the board from the BACKLOG head');
      checks.backlog_head=box(r.s).rows[0].includes('BACKLOG');await close();}
     // 12-01: MESSAGES stands in the requests tab, beneath the requests box.
-    await tab('요청');
+    await tab('소통');
     await until(has('BL_MSG_ONE'),'the message in the requests tab');
     {const s=await screen();checks.message_row=s.find(l=>l.includes('BL_MSG_ONE'))||'';}
     {const spot=await at(/MESSAGES( \+\d+)? +›/);await press(spot.x+2,spot.y,0);r=await until(s=>{const x=box(s);return !!x&&x.rows[0].includes('MESSAGES');},'the MESSAGES popup from its head');

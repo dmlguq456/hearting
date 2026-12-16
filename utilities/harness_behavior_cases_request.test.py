@@ -327,7 +327,7 @@ const route=(state,glyph)=>({id:'rt-a',title,state,kind:state,shape:'one-shot',k
   paint:{glyph:t(glyph),harness:t('claude')}});
 const opus={harness:t('claude'),model_text:t('claude-opus-5-5'),effort:t('xhigh')};
 const done=(name,repo,age,pt=paint)=>({id:'rq-dddddd',way:'→',glyph:'✓',who:'[c2]',...(repo?{repo}:{}),title:name,status:'final answer',age,kind:'request-done',paint:pt,details:[],body:[]});
-const english={tab_work:'Work',tab_requests:'Requests',tab_records:'Records'};
+const english={tab_work:'Work',tab_requests:'Talk',tab_records:'Records'};
 const message={way:'←',who:'[b2]',harness:'codex',when:'09:01',kind:'reply',text:title+' · open'};
 // A received message whose three lines quote a route box with the request in it (the review's screen, 72 cells).
 const quoting=['│ ╭─ ROUTE ─────────── ›─╮ │','│ │ ← [b2] '+title+' · open │ │','│ ╰────────────────────╯ │']
@@ -337,7 +337,7 @@ const cases={
  'message-quotes-a-box':[72,40,true,[],quoting,[],'requests'],
  'request-and-message':[44,40,true,[req('←','request-in','open')],[message],[],'requests'],
  'request-and-message-work':[44,40,true,[req('←','request-in','open')],[message],[],'work'],
- // (12-02: on an English screen the tab row reads `Work │ Requests │ Records`, the backend's labels.)
+ // (12-02: on an English screen the tab row reads `Work │ Talk │ Records`, the backend's labels.)
  'request-and-message-en':[44,40,true,[req('←','request-in','open')],[message],[],'requests',english],
  'request-and-message-work-en':[44,40,true,[req('←','request-in','open')],[message],[],'work',english],
  'request-40':[40,40,true,[req('←','request-in','open')],[message],[],'requests'],
@@ -583,11 +583,11 @@ class PanelRequestLinesTest(unittest.TestCase):
 
     def test_the_scenario_shows_the_requests_tab_before_it_reads(self):
         # 12-02: a window with the session shell is pressed on the requests tab's name in its tab row (an SGR press and release where the
-        # name's first cell stands), in the screen language (Korean `요청`, English `Requests`: the catalog's names), and the screen read after
+        # name's first cell stands), in the screen language (Korean `소통`, English `Talk`: the catalog's names), and the screen read after
         # it; with no tab row (a window without a panel beside it) nothing is pressed.
         from unittest import mock
-        for work_name, shown_name, word in (("request-and-message-work", "request-and-message", "│ 요청"),
-                                            ("request-and-message-work-en", "request-and-message-en", "│ Requests")):
+        for work_name, shown_name, word in (("request-and-message-work", "request-and-message", "│ 소통"),
+                                            ("request-and-message-work-en", "request-and-message-en", "│ Talk")):
             with self.subTest(word=word):
                 work, shown, pressed = on_screen(self.panels[work_name]), on_screen(self.panels[shown_name]), []
                 self.assertFalse(any("[b2]" in row for row in self.panels[work_name]), "\n".join(self.panels[work_name]))
@@ -610,11 +610,11 @@ class PanelRequestLinesTest(unittest.TestCase):
 
     def test_the_scenario_presses_the_tab_row_in_the_panel_alone(self):
         # 12-02 (the review of the work tab's boxes): the tab row is looked for in the panel's cells where its host placed it, so a
-        # conversation row that reads the same words (`작업 1 │ 요청 1 │ 기록`, `Work 1 │ Requests 1 │ Records`), on every row beside the panel
+        # conversation row that reads the same words (`작업 1 │ 소통 1 │ 기록`, `Work 1 │ Talk 1 │ Records`), on every row beside the panel
         # and above its tab row, is never pressed: the press is the panel's tab row's, on either side of the conversation; under the
         # native area and folded the panel has no tab row and nothing is pressed.
         from unittest import mock
-        for work_name, word in (("request-and-message-work", "│ 요청"), ("request-and-message-work-en", "│ Requests")):
+        for work_name, word in (("request-and-message-work", "│ 소통"), ("request-and-message-work-en", "│ Talk")):
             panel = self.panels[work_name]
             width, at = cells(panel[0]), next(i for i, row in enumerate(panel) if word in row)
             said = "  " + panel[at].strip("│ ")
