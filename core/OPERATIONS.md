@@ -1929,6 +1929,14 @@ included in a published stable release. A version occupied by another commit
 is replanned from the current version without moving tags or asking the caller
 to repair the release queue. The release policy owns the version rules.
 
+**GitHub releases in any repository.** Connector tools may only read releases. Create, upload and
+check with the installed `gh`, on the repository the user approved for this release:
+`gh release view <tag> -R <owner>/<repo>`;
+`gh release create <tag> -R <owner>/<repo> --verify-tag --notes-file <file> [<asset>…]`;
+`gh release upload <tag> <asset>… -R <owner>/<repo>`;
+then `gh release view <tag> -R <owner>/<repo> --json url,assets` and compare names and sizes.
+Mail and messenger read-only rules are unchanged.
+
 After validating changes to instructions, rules, hooks, preflight, or runtime status surfaces under `<agent-home>`, commit and push them in the same turn without a separate user signal. A work repository's push is separate and remains subject to its deployment gate.
 
 ### §5.12. Continuation Supervisor and Tracked-Workflow Completion
@@ -3490,6 +3498,9 @@ ordinary peer notice closes neither kind of wait. Direct input closes a message
 question with choices only as one in-range choice number or a choice's own
 wording; other input stays an ordinary prompt with the question open, and a
 claimed Fleet answer awaiting delivery stays the answer over later direct input.
+When the asking session itself records the answer with `questions answer`, the question
+closes and nothing is delivered back to that session; an answer picked in Fleet or the
+panel, or recorded by another session or an unidentified caller, is delivered.
 
 **S6** ledger — every message sent or received is a typed record in the `peer-messages/`
 ledger under the dispatch state root. Its content is limited to a bounded summary

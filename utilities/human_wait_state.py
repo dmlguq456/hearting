@@ -1593,7 +1593,7 @@ def flush_message_decisions():
             _queue_message_decision(signal)
 
 
-def _submit_message(envelope, portable, action_id, *, answer_attachment=None):
+def _submit_message(envelope, portable, action_id, *, answer_attachment=None, recorded_by=None):
     import session_tidy as tidy
     import session_notice as notice
     questions = (envelope.get("detail") or {}).get("questions") if isinstance(envelope.get("detail"), dict) else None
@@ -1618,6 +1618,19 @@ def _submit_message(envelope, portable, action_id, *, answer_attachment=None):
         claimed, entry = _claim_selected_action(envelope, action_id, portable, **options)
         if not claimed:
             return read_selected_request(envelope)
+        # The asking session recorded this answer itself (the person answered in that conversation):
+        # the question closes here and nothing is delivered back to it. A failed write falls through
+        # to the delivery below, which completes the same claim on receipt.
+        if recorded_by == (signal["harness"], signal["session_id"]):
+            try:
+                closed = _complete_message_locked(signal, text, "session", sequence=signal["sequence"],
+                    action_id=action_id, verified=True, answer_values=_message_answer_values(portable),
+                    chosen=len(_message_picked(portable) or ()))
+            except (OSError, ValueError, TypeError, RuntimeError):
+                closed = False
+            if closed:
+                return {**envelope, "state": "applied", "action_id": action_id, "draft": "", "actions": [],
+                        "result": {"status": "applied", "completion": "session", "progress": "unknown"}}
     # No source/selected locks across carrier/pending writes or native calls.
     binding = entry["message_binding"]
     try:
@@ -5876,8 +5889,12 @@ def _codex_submit(envelope, portable, action_id, *, answer_attachment=None):
     return state, response_result
 
 
-def submit_selected_response(ref, response, *, action_id=None, answer_attachment=None):
-    """Submit one explicit response to the exact live request; ambiguous delivery never retries."""
+def submit_selected_response(ref, response, *, action_id=None, answer_attachment=None, recorded_by=None):
+    """Submit one explicit response to the exact live request; ambiguous delivery never retries.
+
+    ``recorded_by`` is the ``(harness, session_id)`` whose own command records this answer, or None
+    when unknown or a person picked it (Fleet, the panel). A message question recorded by the session
+    that asked it is not delivered back to that session."""
     base, reason = _selected_base(ref)
     if base is None:
         return _selected_fallback(ref if _selected_identity(ref) is not None else None, reason)
@@ -5948,6 +5965,8 @@ def submit_selected_response(ref, response, *, action_id=None, answer_attachment
         return _selected_invalid_response(current, response_error)
     if message_request:
         options = {"answer_attachment": answer_attachment} if answer_attachment is not None else {}
+        if recorded_by is not None:
+            options["recorded_by"] = recorded_by
         return _submit_message(current, portable, action_id, **options)
     options = {"answer_attachment": answer_attachment} if answer_attachment is not None else {}
     claimed, entry = _claim_selected_action(current, action_id, portable, **options)
