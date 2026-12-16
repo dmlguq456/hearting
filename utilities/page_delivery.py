@@ -1081,23 +1081,42 @@ def provenance(source: str, entry: str, entry_sha256: str | None, about: dict) -
 
 # ---- the laptop side: shell text run there
 
-# `$H`: the laptop's sha256 command; its output starts with the hex digest.
+# `$H`: the laptop's sha256 command. One run hashes many files and prints
+# `<sha256>  <path>` per file (`\` first when the path is escaped).
 HASHER = ('if command -v sha256sum >/dev/null 2>&1; then H=sha256sum; '
           'elif command -v shasum >/dev/null 2>&1; then H="shasum -a 256"; else H="openssl dgst -sha256 -r"; fi; ')
 # Regular files (and anything else that is not a folder) below `.`, hidden names
 # left out: the hand-over mark, a stale control folder, Finder's .DS_Store.
 FILES = "find . -path '*/.*' -prune -o -type f -print"
 ODD = "find . -path '*/.*' -prune -o ! -type d ! -type f -print"
-# What the version folder and the folder being received already hold, as
-# `@@have\t<where>\t<sha256>\t<path>` and `@@odd\t<where>\t<count>` rows.
-INVENTORY = ('for w in incoming v; do d="$store/$w/$ver"; [ -d "$d" ] && [ ! -L "$d" ] || continue; '
-             '( cd "$d" && ' + FILES + ' | while IFS= read -r f; do '
-             'printf "@@have\\t%s\\t%s\\t%s\\n" "$w" "$($H < "$f" | cut -c1-64)" "${f#./}"; done; '
-             'printf "@@odd\\t%s\\t%s\\n" "$w" "$(' + ODD + ' | wc -l | tr -d " ")" ); done; ')
+# `top <key> <file>`: a top-level string field of a JSON file this command wrote (indent 1).
+TOP = r'''top() { sed -n "s/^ \"$1\": \"\([^\"]*\)\".*/\1/p" "$2" | head -n 1; }; '''
 # `jl <file>`: up to LIST_CAP lines of the file as a JSON list of strings.
 JSON_LIST = (r'''jl() { printf '['; c=; head -n %d "$1" | while IFS= read -r p; do '''
              r'''printf '%%s"%%s"' "$c" "$(printf '%%s' "$p" | sed 's/\\/\\\\/g; s/"/\\"/g')"; c=,; done; printf ']'; }''' % LIST_CAP)
-# Shell that prints each value only the laptop knows, for the failed-state template.
+# `check <folder>`: the folder against `manifest.tsv`, all files hashed in one
+# run. Sets ok (files whose sha256 matches), have (regular files), odd (other
+# entries), extra and clean, and writes the missing, mismatched and extra paths.
+# A path is looked up by the name the list gives, so a laptop that stores names
+# in another Unicode form still finds them.
+CHECK_AWK = r'''FILENAME == ARGV[1] { l = $0; e = 0; if (substr(l, 1, 1) == "\\") { e = 1; l = substr(l, 2) }
+ h = substr(l, 1, 64); r = substr(l, 65); t = substr(r, 1, 2)
+ if (t == "  " || t == " *") p = substr(r, 3); else p = substr(r, 2)
+ if (e) { gsub(/\\\\/, "\001", p); gsub(/\\n/, "\n", p); gsub(/\001/, "\\", p) }
+ if (substr(p, 1, 2) == "./") p = substr(p, 3)
+ got[p] = h; next }
+{ if (!($3 in got)) print $3 > (out "/l.missing"); else if (got[$3] != $1) print $3 > (out "/l.mismatched"); else ok++ }
+END { print ok + 0 }'''
+CHECK = ('check() { : > "$ctl/l.missing"; : > "$ctl/l.mismatched"; : > "$ctl/l.extra"; '
+         '( cd "$1" && sed "s|^|./|" "$ctl/paths" | tr "\\n" "\\000" | xargs -0 $H 2>/dev/null ) > "$ctl/sums"; '
+         "ok=$(awk -F \"$T\" -v out=\"$ctl\" '" + CHECK_AWK + "' \"$ctl/sums\" \"$ctl/manifest.tsv\"); "
+         f'have=$(cd "$1" && {FILES} | wc -l | tr -d " "); odd=$(cd "$1" && {ODD} | wc -l | tr -d " "); '
+         'present=$((total - $(wc -l < "$ctl/l.missing"))); extra=$((have - present)); [ "$extra" -ge 0 ] || extra=0; '
+         'extra=$((extra + odd)); '
+         f'{{ (cd "$1" && {FILES}); (cd "$1" && {ODD}); }} | sed "s|^\\./||" | grep -Fxv -f "$ctl/paths" '
+         '''| LC_ALL=C grep -v '[[:cntrl:]]' > "$ctl/l.extra"; '''
+         'clean=0; [ "$ok" = "$total" ] && [ "$have" = "$total" ] && [ "$odd" = 0 ] && clean=1; }')
+# Shell that prints each value only the laptop knows, for the state templates.
 FILL = {
     'state': 'printf \'"%s"\' "$st"',
     'received': 'printf %s "$ok"',
@@ -1106,7 +1125,12 @@ FILL = {
     'extra': 'jl "$ctl/l.extra"',
     'extra_count': 'printf %s "$extra"',
     'reasons': 'printf "[%s]" "$reasons"',
+    'dc_changed': 'jl "$ctl/l.mismatched"',
+    'dc_missing': 'jl "$ctl/l.missing"',
+    'dc_extra': 'jl "$ctl/l.extra"',
 }
+# The choosing call reads at most this long; what it did not report is not known.
+CHOOSE_SECONDS = 30
 
 
 def _laptop_names(bundle: dict) -> list[str]:
@@ -1120,89 +1144,127 @@ def _choose_script(laptop: dict, bundle: dict, version_id: str, listing: bool) -
     `<name>` is ours when it is our link into `.hearting-delivery/<id>/`, or a
     folder of the earlier format whose hand-over mark is ours; anything else
     (and `cairn`, which belongs to Cairn) is left alone and `<name>-<id>` is
-    tried.
+    tried. Whether the version is already published is reported (`@@scan`)
+    before anything slow; only a copy cut off earlier (`incoming/<version>`)
+    is hashed, in one run, and `@@inventoried` says that list is whole.
     """
     marker, own = bundle['id'], f'{STORE}/{bundle["id"]}'
     names = ' '.join(shlex.quote(n) for n in _laptop_names(bundle))
-    top = lambda key: f"""sed -n 's/^ "{key}": "\\([^"]*\\)".*/\\1/p' "$m" | head -n 1"""   # noqa: E731
-    return (f'set -e; base={_remote_base(laptop)}; mkdir -p "$base"; cd "$base"; base=$(pwd -P); '
+    return (f'set -e; base={_remote_base(laptop)}; mkdir -p "$base"; cd "$base"; base=$(pwd -P); T=$(printf "\\t"); '
+            + TOP + HASHER +
             f'for name in {names}; do '
             f'if [ -L "$name" ]; then case $(readlink "$name") in {own}/*) ;; *) continue;; esac; '
             f'elif [ -e "$name" ]; then {{ [ -d "$name" ] && [ "$(head -n 1 "$name/.hearting-show" 2>/dev/null)" = {marker} ]; }} || continue; fi; '
-            f'store={own}; ver={version_id}; mkdir -p "$store"; '
+            f'store={own}; ver={version_id}; '
+            f'if [ -L {STORE} ] || [ -L "$store" ]; then exit 5; fi; mkdir -p "$store"; '
             'printf "@@dir\\t%s/%s\\n" "$base" "$name"; '
             'if [ -L "$name" ]; then if [ -d "$name" ]; then printf "@@link\\t%s\\n" "$(readlink "$name")"; fi; '
             'elif [ -d "$name" ]; then printf "@@link\\tlegacy\\n"; fi; '
             'if [ -f "$store/delivery.json" ]; then printf "@@state\\t%s\\n" "$(tr -d "\\n" < "$store/delivery.json")"; fi; '
             'm="$store/manifests/$ver.json"; if [ -f "$m" ]; then '
-            f'printf "@@manifest\\t%s\\t%s\\t%s\\n" "$({top("bundle_sha256")})" "$({top("artifact_id")})" "$({top("created_at")})"; fi; '
-            + HASHER + INVENTORY + (index_page.LISTING if listing else '') + 'exit 0; done; exit 3')
+            'printf "@@manifest\\t%s\\t%s\\t%s\\n" "$(top bundle_sha256 "$m")" "$(top artifact_id "$m")" "$(top created_at "$m")"; fi; '
+            'for d in "$store"/v/*; do [ -d "$d" ] && [ ! -L "$d" ] || continue; k=${d##*/}; mm="$store/manifests/$k.json"; '
+            'if [ -f "$mm" ]; then printf "@@kept\\t%s\\t%s\\t%s\\t%s\\n" "$k" "$(top bundle_sha256 "$mm")" '
+            '"$(top artifact_id "$mm")" "$(top created_at "$mm")"; else printf "@@kept\\t%s\\t\\t\\t\\n" "$k"; fi; done; '
+            'v=0; i=0; [ -d "$store/v/$ver" ] && [ ! -L "$store/v/$ver" ] && v=1; '
+            '[ -d "$store/incoming/$ver" ] && [ ! -L "$store/incoming/$ver" ] && i=1; '
+            'printf "@@scan\\t%s\\t%s\\n" "$v" "$i"; '
+            'if [ "$i" = 1 ] && [ "$v" = 0 ]; then '
+            "( cd \"$store/incoming/$ver\" && find . -path '*/.*' -prune -o -type f -exec $H {} + ) | sed \"s/^/@@sum$T/\"; "
+            f'printf "@@odd\\t%s\\n" "$(cd "$store/incoming/$ver" && {ODD} | wc -l | tr -d " ")"; fi; '
+            'printf "@@inventoried\\n"; '
+            + (index_page.LISTING if listing else '') + 'exit 0; done; exit 3')
 
 
-def _receive_script(base_dir: str, name: str, marker: str, version_id: str, nonce: str, *, mode: str,
-                    drop: list[str], receiving: str | None, fill: list[str], place_index: bool) -> str:
+def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bundle_sha256: str, nonce: str, *,
+                    mode: str, drop: list[str], receiving: str | None, fill: list[str], fill_changed: list[str],
+                    unreadable: bool, place_index: bool) -> str:
     """Receive, check, and publish a version only when every file passes.
 
-    `mode`: `new` receives into `incoming/<version>/` and checks each file's
-    sha256, the file count and anything extra; only a copy that passes becomes
+    Nothing is decided before the control members are all there (`ready`) and
+    `manifest.tsv` hashes to the bundle hash: a copy cut there stops with the
+    state it had (`receiving` for a new version, unchanged otherwise). `new`
+    receives into `incoming/<version>/` and checks each file's sha256, the
+    file count and anything extra; only a copy that passes becomes
     `v/<version>/` (a folder never written again) and the `<name>` alias moves
-    to it in one rename. `same` publishes nothing new: the version is already
-    there and only the alias and the state follow it. `conflict` changes no
-    file and records the conflict. On failure nothing that opens changes; the
-    state names the missing, mismatched and extra paths. A dropped connection
-    does not stop the state from being written.
+    to it in one rename. A version already published (`same`, or found there
+    now) is checked where it is: when it still matches, the alias follows it;
+    when files there were changed or removed, they are recorded and the alias
+    stays. `conflict` changes no file and records the conflict. A state file
+    replaces `delivery.json` only when written whole; an unreadable one is
+    kept beside it. A dropped connection does not stop the state from being
+    written.
     """
     q = shlex.quote
+
+    def assemble(prefix: str, keys: list[str]) -> str:
+        parts = [f'cat "$ctl/{prefix}.{i}" && {FILL[key]}' for i, key in enumerate(keys)]
+        return ' && '.join(parts + [f'cat "$ctl/{prefix}.{len(keys)}"'])
+
     list_path = q(posixpath.join(base_dir, 'index.html'))
-    failed = ' '.join([f'cat "$ctl/bad.{i}"; {FILL[key]};' for i, key in enumerate(fill)] + [f'cat "$ctl/bad.{len(fill)}";'])
     lines = [
-        'set -e', f'cd {q(base_dir)}', 'B=$(pwd -P)',
+        'set -e', f'cd {q(base_dir)}', 'B=$(pwd -P)', 'T=$(printf "\\t")',
         f'store={STORE}/{marker}', f'ver={version_id}', f'n={nonce}', f'name={q(name)}', f'mode={mode}',
         'ctl="$B/$store/.ctl-$n"', 'stage="$store/incoming/$ver"',
-        """trap 'rm -rf "$ctl" "$B/$store/.delivery-$n.tmp" "$B/.hearting-link-$n"' EXIT""",
+        # a new version unpacks where it is received; anything else only brings control members
+        'if [ "$mode" = new ]; then rx="$stage"; else rx="$store/.rx-$n"; fi',
+        """trap 'rm -rf "$ctl" "$B/$store/.delivery-$n.tmp" "$B/.hearting-link-$n" "$B/$store/.raced-$n" "$B/$store/.rx-$n"' EXIT""",
         "trap '' HUP PIPE",
-        'mkdir -p "$stage" "$store/v" "$store/manifests"',
-    ] + ([f'printf "%s\\n" {q(receiving)} > "$store/.delivery-$n.tmp"',
-          'mv -f "$store/.delivery-$n.tmp" "$store/delivery.json"'] if receiving is not None else []) + [
+        # never follow a link out of the delivery folder
+        f'[ ! -L {STORE} ] && [ ! -L "$store" ] || exit 5',
+        'mkdir -p "$store/incoming" "$store/v" "$store/manifests"',
+        '[ ! -L "$store/incoming" ] && [ ! -L "$store/v" ] && [ ! -L "$store/manifests" ] || exit 5',
+        'mkdir -p "$rx"', '[ ! -L "$rx" ] || exit 5',
+        HASHER.rstrip('; '),
+    ]
+    if unreadable:      # a state this command cannot read is kept, never thrown away
+        lines += ['if [ -f "$store/delivery.json" ]; then h=$($H < "$store/delivery.json" | cut -c1-16); '
+                  '[ -f "$store/delivery.unreadable-$h.json" ] || cp "$store/delivery.json" "$store/delivery.unreadable-$h.json"; fi']
+    if receiving is not None:
+        lines += [f'printf "%s\\n" {q(receiving)} > "$store/.delivery-$n.tmp"',
+                  'mv -f "$store/.delivery-$n.tmp" "$store/delivery.json"']
+    lines += [
         # what a cut copy left: its control folder, and anything that is not a file or folder
-        'rm -rf "$stage"/.hearting-ctl-*', 'find "$stage" ! -type d ! -type f -exec rm -f {} +',
+        'rm -rf "$rx"/.hearting-ctl-*', 'find "$rx" ! -type d ! -type f -exec rm -f {} +',
     ] + [f'rm -f "$stage"/{q(rel)}' for rel in drop] + [
-        'set +e', 'cd "$stage"', 'tar -xf -;', 'torn=$?', 'cd "$B"',
-        '[ -d "$stage/.hearting-ctl-$n" ] && mv "$stage/.hearting-ctl-$n" "$ctl"',
-        '[ -f "$ctl/manifest.tsv" ] || exit 3',      # cut before the control members: still "receiving"
+        'set +e', 'cd "$rx"', 'tar -xf -;', 'torn=$?', 'cd "$B"',
+        '[ -d "$rx/.hearting-ctl-$n" ] && mv "$rx/.hearting-ctl-$n" "$ctl"',
+        # the control members are whole only when the last of them came and the list is the one sent
+        'whole=0; [ -f "$ctl/ready" ] && [ "$($H < "$ctl/manifest.tsv" | cut -c1-64)" = ' + bundle_sha256 + ' ] && whole=1',
+        '[ "$whole" = 1 ] || { rmdir "$stage" "$store/incoming" 2>/dev/null; exit 3; }',
         '[ -f "$ctl/end" ] || torn=1',                # tar may end quietly at a member boundary: the end member says
-        HASHER.rstrip('; '), JSON_LIST,
-        # defaults for a version that vanished between the two calls
-        """publish=0; ok=0; extra=0; st=failed; reasons='"missing-files"'""",
+        JSON_LIST, CHECK,
+        'cut -f3 "$ctl/manifest.tsv" > "$ctl/paths"; total=$(wc -l < "$ctl/paths" | tr -d " ")',
+        """publish=0; changed=0; w=0; ok=0; extra=0; clean=0; kind=; st=failed; reasons='"missing-files"'""",
         ': > "$ctl/l.missing"; : > "$ctl/l.mismatched"; : > "$ctl/l.extra"',
-        'if [ "$mode" = new ]; then',
-        '  src="$stage"; T=$(printf "\\t"); ok=0; seen=0; total=0; : > "$ctl/l.missing"; : > "$ctl/l.mismatched"',
-        '  while IFS="$T" read -r sum size rel; do total=$((total+1)); f="$src/$rel"; '
-        'if [ -f "$f" ] && [ ! -L "$f" ]; then seen=$((seen+1)); '
-        'if [ "$($H < "$f" | cut -c1-64)" = "$sum" ]; then ok=$((ok+1)); else printf "%s\\n" "$rel" >> "$ctl/l.mismatched"; fi; '
-        'else printf "%s\\n" "$rel" >> "$ctl/l.missing"; fi; done < "$ctl/manifest.tsv"',
-        f'  have=$(cd "$src" && {FILES} | wc -l | tr -d " "); odd=$(cd "$src" && {ODD} | wc -l | tr -d " ")',
-        '  extra=$((have - seen + odd))',
-        '  cut -f3 "$ctl/manifest.tsv" > "$ctl/paths"',
-        f'''  {{ (cd "$src" && {FILES}); (cd "$src" && {ODD}); }} | sed 's|^\\./||' | grep -Fxv -f "$ctl/paths" '''
-        '''| LC_ALL=C grep -v '[[:cntrl:]]' > "$ctl/l.extra"''',
-        '  printf "@@checked\\t%s\\t%s\\t%s\\n" "$ok" "$total" "$extra"',
-        '  sed "s/^/@@missing\\t/" "$ctl/l.missing"; sed "s/^/@@mismatched\\t/" "$ctl/l.mismatched"; '
-        'sed "s/^/@@extra\\t/" "$ctl/l.extra"',
+        'if [ "$mode" != conflict ]; then',
         '  [ -f "$store/manifests/$ver.json" ] || mv -f "$ctl/manifest.json" "$store/manifests/$ver.json"',
-        '  if [ "$ok" = "$total" ] && [ "$extra" = 0 ]; then',
-        '    if [ -e "$store/v/$ver" ] || [ -L "$store/v/$ver" ]; then publish=1',     # published meanwhile: never rewritten
-        f'    elif printf "%s\\n" {marker} > "$stage/.hearting-show" && mv "$stage" "$store/v/$ver"; then publish=1; fi',
+        # already published (or published meanwhile): check it there; our copy of it is not kept
+        '  if [ -d "$store/v/$ver" ] && [ ! -L "$store/v/$ver" ]; then kind=same; rm -rf "$stage"',
+        '  elif [ "$mode" = same ]; then kind=gone',
+        '  else kind=new; fi',
+        '  if [ "$kind" = new ]; then',
+        '    check "$stage"',
+        f'    if [ "$clean" = 1 ] && printf "%s\\n" {marker} > "$stage/.hearting-show" && mv "$stage" "$store/v/$ver"; then',
+        # another hand-over published it first and ours moved inside it: take ours back out, check theirs
+        '      if [ -f "$store/v/$ver/$ver/.hearting-show" ]; then mv "$store/v/$ver/$ver" "$store/.raced-$n"; kind=same',
+        '      else publish=1; fi',
+        '    fi',
+        '  fi',
+        '  if [ "$kind" = same ]; then check "$store/v/$ver"; if [ "$clean" = 1 ]; then publish=1; else changed=1; fi; fi',
+        '  if [ -n "$kind" ] && [ "$kind" != gone ]; then',
+        '    printf "@@checked\\t%s\\t%s\\t%s\\n" "$ok" "$total" "$extra"',
+        '    sed "s/^/@@missing$T/" "$ctl/l.missing"; sed "s/^/@@mismatched$T/" "$ctl/l.mismatched"; '
+        'sed "s/^/@@extra$T/" "$ctl/l.extra"',
         '  fi',
         '  st=failed; [ "$torn" = 0 ] || st=interrupted',
         '  reasons=; add() { reasons="$reasons${reasons:+,}\\"$1\\""; }',
-        '  [ "$torn" = 0 ] || add interrupted; [ -s "$ctl/l.missing" ] && add missing-files',
+        '  [ "$torn" = 0 ] || add interrupted; [ -s "$ctl/l.missing" ] || [ "$kind" = gone ] && add missing-files',
         '  [ -s "$ctl/l.mismatched" ] && add hash-mismatch; [ "$extra" = 0 ] || add extra-files',
-        'elif [ "$mode" = same ] && [ -d "$store/v/$ver" ]; then publish=1',
         'fi',
         'want="$store/v/$ver"',
         'if [ "$mode" = conflict ]; then',
-        '  cat "$ctl/conflict.json" > "$store/.delivery-$n.tmp"; echo @@conflict; i="$ctl/index-bad.html"',
+        '  cat "$ctl/conflict.json" > "$store/.delivery-$n.tmp" && w=1; echo @@conflict; i="$ctl/index-bad.html"',
         'elif [ "$publish" = 1 ]; then',
         '  if [ -L "$name" ]; then',
         '    if [ "$(readlink "$name")" != "$want" ]; then ln -s "$want" ".hearting-link-$n" && '
@@ -1210,11 +1272,13 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, nonc
         '  elif [ -d "$name" ]; then',
         '    mv "$name" "$store/v/legacy-$n" && { ln -s "$want" "$name" || mv "$store/v/legacy-$n" "$name"; }',
         '  else ln -s "$want" "$name"; fi',
-        '  cat "$ctl/ok.json" > "$store/.delivery-$n.tmp"; echo @@placed; i="$ctl/index-ok.html"',
+        '  cat "$ctl/ok.json" > "$store/.delivery-$n.tmp" && w=1; echo @@placed; i="$ctl/index-ok.html"',
+        'elif [ "$changed" = 1 ]; then',
+        f'  {{ {assemble("chg", fill_changed)}; }} > "$store/.delivery-$n.tmp" && w=1; echo @@changed; i="$ctl/index-bad.html"',
         'else',
-        f'  {{ {failed} }} > "$store/.delivery-$n.tmp"; echo @@failed; i="$ctl/index-bad.html"',
+        f'  {{ {assemble("bad", fill)}; }} > "$store/.delivery-$n.tmp" && w=1; echo @@failed; i="$ctl/index-bad.html"',
         'fi',
-        'mv -f "$store/.delivery-$n.tmp" "$store/delivery.json"',
+        '[ "$w" = 1 ] && mv -f "$store/.delivery-$n.tmp" "$store/delivery.json"',
         'rmdir "$stage" "$store/incoming" 2>/dev/null',
     ]
     if place_index:     # the list follows the outcome: it never links a copy that did not pass
@@ -1222,7 +1286,7 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, nonc
                      f'if [ -L {list_path} ] || {{ [ -e {list_path} ] && ! head -c 4096 {list_path} 2>/dev/null '
                      f'| grep -q {index_page.MARK}; }}; then echo @@index-taken; '
                      f'elif mv -f "$i" {list_path}; then echo @@index-ok; else echo @@index-failed; fi; fi')
-    lines.append('[ "$publish" = 1 ] || [ "$mode" = conflict ] || [ "$torn" = 0 ] || exit 4')
+    lines.append('[ "$publish" = 1 ] || [ "$changed" = 1 ] || [ "$mode" = conflict ] || [ "$torn" = 0 ] || exit 4')
     return '\n'.join(lines)
 
 
@@ -1242,6 +1306,19 @@ def _dump(value) -> str:
     return json.dumps(value, ensure_ascii=False, indent=1) + '\n'
 
 
+def _hashed(line: str) -> tuple[str, str] | None:
+    """(sha256, path) from one line of the laptop's sha256 tool, or None."""
+    escaped = line.startswith('\\')
+    line = line[1:] if escaped else line
+    digest, rest = line[:64], line[64:]
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        return None
+    path = rest[2:] if rest[:2] in ('  ', ' *') else rest[1:]
+    if escaped:
+        path = re.sub(r'\\(.)', lambda m: '\n' if m.group(1) == 'n' else m.group(1), path)
+    return digest, path[2:] if path.startswith('./') else path
+
+
 def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int], index=None) -> dict:
     """Deliver the folder to the laptop as a version checked file by file there.
 
@@ -1254,11 +1331,12 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     rename. Otherwise every copy that opened before still opens. A copy cut
     off is continued next time with only the files that did not arrive; a
     version the laptop already holds is not sent again, and its files are
-    never rewritten: changes made there are recorded, not undone. No version
-    is removed. `delivery.json` beside the versions records the attempted and
-    the verified version for other programs on the laptop. A name this
-    command did not create (and `cairn`) is left alone and `<name>-<id>` is
-    used instead.
+    never rewritten: changes made there are recorded, not undone, and the
+    alias does not move to it. No version is removed. When the laptop could
+    not say in time whether the version is there, nothing is sent.
+    `delivery.json` beside the versions records the attempted and the verified
+    version for other programs on the laptop. A name this command did not
+    create (and `cairn`) is left alone and `<name>-<id>` is used instead.
 
     With `index(folders, laptop_dir, outcome) -> text`, the call that chooses
     the folder also lists the laptop folder, and the copy carries the list for
@@ -1286,9 +1364,9 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     choose = _choose_script(laptop, bundle, version_id, bool(index))
     try:
         if index:   # stopped (None) once the time is up: the folder may be chosen with the listing cut short
-            stdout, code = _remote_listing(laptop, choose)
+            stdout, code = _remote_listing(laptop, choose, timeout=CHOOSE_SECONDS)
         else:
-            chosen = _remote(laptop, choose)
+            chosen = _remote(laptop, choose, timeout=CHOOSE_SECONDS)
             stdout, code = chosen.stdout, chosen.returncode
     except subprocess.TimeoutExpired as exc:
         stdout, code = exc.stdout or b'', None
@@ -1296,12 +1374,19 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         return {'state': 'missing', 'reason': 'unreachable', **facts}
     if code == 3:
         return {'state': 'missing', 'reason': 'name-taken', **facts}
+    if code == 5:
+        return {'state': 'missing', 'reason': 'unsafe', **facts}
     text = stdout.decode('utf-8', 'replace')
-    rows = {key: [line.split('\t')[1:] for line in text.splitlines() if line.startswith(key + '\t')]
-            for key in ('@@dir', '@@link', '@@state', '@@manifest', '@@have', '@@odd')}
+    lines = text.splitlines()
+    rows = {key: [line.split('\t')[1:] for line in lines if line.startswith(key + '\t')]
+            for key in ('@@dir', '@@link', '@@manifest', '@@kept', '@@scan', '@@odd')}
     remote_dir = [r[0] for r in rows['@@dir'] if r][-1:]
     if code not in (0, None) or not remote_dir or not remote_dir[0].startswith('/'):
         return {'state': 'missing', 'reason': 'unreachable', **facts}
+    scan = rows['@@scan'][-1] if rows['@@scan'] else None
+    if not scan or len(scan) != 2:      # not known whether the version is there: send nothing
+        return {'state': 'missing', 'reason': 'slow', **facts}
+    published_there, inventoried = scan[0] == '1', '@@inventoried' in lines
     remote_dir = remote_dir[0]
     name, base_dir = posixpath.basename(remote_dir), posixpath.dirname(remote_dir)
     entry = bundle['entry']
@@ -1312,12 +1397,27 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     def url(rel: str) -> str:
         return 'file://' + quote(posixpath.join(base_dir, rel), safe='/')
 
-    try:
-        earlier = json.loads(rows['@@state'][-1][0]) if rows['@@state'] else {}
-    except (ValueError, IndexError):
-        earlier = {}
-    earlier = earlier if isinstance(earlier, dict) and earlier.get('delivery_id') == marker else {}
+    raw_state = [line.partition('\t')[2] for line in lines if line.startswith('@@state\t')]
+    earlier, unreadable = {}, False
+    if raw_state:
+        try:
+            earlier = json.loads(raw_state[-1])
+        except ValueError:
+            earlier = None
+        if not isinstance(earlier, dict) or earlier.get('delivery_id') != marker:
+            # Kept on the laptop as it is; what it recorded is rebuilt from the versions there.
+            earlier, unreadable = {}, True
+            found = re.search(r'"last_success_at": "([0-9TZ:-]{20})"', raw_state[-1])
+            if found:
+                earlier['last_success_at'] = found.group(1)
     versions = {k: v for k, v in _obj(earlier.get('versions')).items() if isinstance(v, dict)}
+    for row in rows['@@kept']:          # every published version folder stays in the record
+        if len(row) == 4 and re.fullmatch(r'[0-9a-f]{16}|legacy-[0-9a-f]{8}', row[0]) and row[0] not in versions:
+            k, sha, art, made = row
+            versions[k] = {k2: v2 for k2, v2 in {
+                'artifact_id': art or None, 'state': 'verified', 'verified_at': None, 'path': f'v/{k}', 'open': fixed(k),
+                'manifest': f'manifests/{k}.json' if sha else None, 'bundle_sha256': sha or None,
+                'created_at': made or None, 'legacy': True if k.startswith('legacy-') else None}.items() if v2 is not None}
     # What opens now: the version the alias points to, or a folder of the earlier format.
     link = (rows['@@link'][-1] or [''])[0] if rows['@@link'] else ''
     if link == 'legacy':
@@ -1338,25 +1438,18 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         facts['artifact'] = artifact
     now = time.time()
     created = (recorded[2] if recorded and len(recorded) > 2 and recorded[2] and not conflict else None) or _utc(now)
-    # What the laptop already holds, by NFC name: the published version, and files a cut copy left.
+    mode = 'conflict' if conflict else 'same' if published_there else 'new'
+    # Files a cut copy left, by NFC name; only a whole list says what can be skipped or dropped.
     expected = {unicodedata.normalize('NFC', rel): digest for rel, digest in sums.items()}
-    held: dict[str, dict[str, tuple[str, str]]] = {'incoming': {}, 'v': {}}
-    for row in rows['@@have']:
-        if len(row) == 3 and row[0] in held:
-            held[row[0]][unicodedata.normalize('NFC', row[2])] = (row[1], row[2])
-    odd = {row[0]: row[1] for row in rows['@@odd'] if len(row) == 2}
-    mode = 'conflict' if conflict else 'same' if 'v' in odd else 'new'
-    changes = {}
-    if mode == 'same':          # published before: changes made on the laptop are recorded, never undone
-        whole = held['v']
-        changes = {'changed': sorted(p for p in expected if p in whole and whole[p][0] != expected[p]),
-                   'missing': sorted(p for p in expected if p not in whole),
-                   'extra': sorted(raw for p, (_, raw) in whole.items() if p not in expected)}
-        changes = {k: v[:LIST_CAP] for k, v in changes.items() if v}
-        if odd.get('v') not in (None, '0'):
-            changes['other_entries'] = int(odd['v']) if odd['v'].isdigit() else 1
-    have = {rel for rel, (digest, _) in held['incoming'].items() if expected.get(rel) == digest}
-    drop = [raw for rel, (_, raw) in held['incoming'].items()     # files a stray left there, never outside it
+    held: dict[str, tuple[str, str]] = {}
+    if inventoried:
+        for line in lines:
+            if line.startswith('@@sum\t'):
+                pair = _hashed(line[len('@@sum\t'):])
+                if pair:
+                    held[unicodedata.normalize('NFC', pair[1])] = (pair[0], pair[1])
+    have = {rel for rel, (digest, _) in held.items() if expected.get(rel) == digest}
+    drop = [raw for rel, (_, raw) in held.items()     # files a stray left there, never outside it
             if rel not in expected and all(part not in ('', '.', '..') for part in raw.split('/'))]
     send = [rel for rel in files if unicodedata.normalize('NFC', rel) not in have] if mode == 'new' else []
     pending = sorted(unicodedata.normalize('NFC', rel) for rel in send)
@@ -1365,11 +1458,9 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
               'bundle_sha256': content['bundle_sha256'], 'files': len(expected), 'bytes': content['bytes'],
               'created_at': created, 'checked_at': _utc(now)}
     if mode == 'same':
-        record = {**record, **{k: v for k, v in _obj(versions.get(version_id)).items() if k in ('verified_at', 'created_at')}}
-        if changes:
-            record['device_changes'] = changes
-        else:
-            record.pop('device_changes', None)
+        record = {**record, **{k: v for k, v in _obj(versions.get(version_id)).items()
+                               if k in ('verified_at', 'created_at') and v}}
+    record.pop('device_changes', None)
     target = {'artifact_id': artifact['artifact_id'], 'version_id': version_id, 'attempt_id': attempt_id,
               'state': 'receiving', 'files': len(expected), 'received': len(expected) - len(pending),
               'missing': pending[:LIST_CAP], 'mismatched': [], 'extra': [], 'extra_count': 0, 'reasons': [],
@@ -1392,9 +1483,18 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
                      'checked_at': _utc(now)},
                     {'artifact_id': artifact['artifact_id'], 'version_id': version_id,
                      'verified_at': record['verified_at'], 'open': fixed(version_id)}, published, _utc(now))
-    placeholders = {key: f'\0{key}-{nonce}' for key in FILL}
-    failed = state({**target, **placeholders, 'checked_at': _utc(now)}, verified, versions, succeeded)
+    tokens = {key: f'\0{key}-{nonce}' for key in FILL}
+    failed = state({**target, **{k: tokens[k] for k in ('state', 'received', 'missing', 'mismatched', 'extra',
+                                                       'extra_count', 'reasons')}, 'checked_at': _utc(now)},
+                   verified, versions, succeeded)
     failed_parts, fill = _template(_dump(failed), nonce)
+    # The version is there but files in it were changed or removed: recorded, and the alias stays.
+    changed = state({**target, 'state': 'verified', 'received': tokens['received'], 'missing': [],
+                     'checked_at': _utc(now)}, verified,
+                    {**versions, version_id: {**record, 'device_changes': {
+                        'changed': tokens['dc_changed'], 'missing': tokens['dc_missing'], 'extra': tokens['dc_extra']}}},
+                    succeeded)
+    changed_parts, fill_changed = _template(_dump(changed), nonce)
     conflicted = state({**target, 'state': 'conflict', 'missing': [], 'reasons': ['conflict'], 'checked_at': _utc(now)},
                        verified, versions, succeeded)
     conflicted['conflicts'] = (conflicted['conflicts'] + [{
@@ -1425,9 +1525,12 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
                 pages, index_state = {}, {'state': 'unwritten', 'reason': 'error'}
     control = {'manifest.tsv': ''.join(f"{row['sha256']}\t{row['bytes']}\t{row['path']}\n" for row in content['files']),
                'manifest.json': _dump(manifest), 'ok.json': _dump(arrived), 'conflict.json': _dump(conflicted),
-               **{f'bad.{i}': part for i, part in enumerate(failed_parts)}, **pages}
-    receive = _receive_script(base_dir, name, marker, version_id, nonce, mode=mode, drop=drop if mode == 'new' else [],
-                              receiving=receiving, fill=fill, place_index=bool(pages))
+               **{f'bad.{i}': part for i, part in enumerate(failed_parts)},
+               **{f'chg.{i}': part for i, part in enumerate(changed_parts)}, **pages,
+               'ready': ''}         # last control member: everything before it arrived whole
+    receive = _receive_script(base_dir, name, marker, version_id, content['bundle_sha256'], nonce, mode=mode,
+                              drop=drop if mode == 'new' else [], receiving=receiving, fill=fill,
+                              fill_changed=fill_changed, unreadable=unreadable, place_index=bool(pages))
     process = subprocess.Popen(_ssh(laptop) + ['/bin/sh -c ' + shlex.quote(receive)],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     output: dict[str, bytes] = {}
@@ -1474,6 +1577,8 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         process.kill(); process.wait()
         return _with_index({'state': 'missing', 'reason': 'timeout', **facts, **kept}, index_state)
     for reader in readers: reader.join(timeout=5)
+    if process.returncode == 5:
+        return _with_index({'state': 'missing', 'reason': 'unsafe', **facts, **kept}, index_state)
     if process.returncode != 0:
         return _with_index({'state': 'missing', 'reason': 'copy-failed', **facts, **kept}, index_state)
     checked, found, outcome = None, {'missing': [], 'mismatched': [], 'extra': []}, None
@@ -1486,20 +1591,21 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
             checked = [int(v) if v.strip().isdigit() else 0 for v in line.split('\t')[1:4]]
         elif line.split('\t', 1)[0] in ('@@missing', '@@mismatched', '@@extra'):
             found[line.split('\t', 1)[0][2:]].append(line.split('\t', 1)[1])
-        elif line in ('@@placed', '@@failed', '@@conflict'):
+        elif line in ('@@placed', '@@failed', '@@conflict', '@@changed'):
             outcome = line
     if outcome == '@@conflict':
         return _with_index({'state': 'missing', 'reason': 'conflict', **facts, **kept}, index_state)
-    if outcome is None or (mode == 'new' and (checked is None or len(checked) != 3)):
+    if outcome is None:
         return _with_index({'state': 'missing', 'reason': 'copy-failed', **facts, **kept}, index_state)
-    matched, _total, extra = checked if mode == 'new' else (len(expected), len(expected), 0)
+    matched, _total, extra = checked if checked and len(checked) == 3 else (0, len(expected), 0)
     result = {'dir': remote_dir, 'matched': matched, 'expected': len(expected), 'bytes': total, 'extra': extra,
               't': time.time(), **facts}
     if outcome == '@@placed':
         result.update(state='arrived', url=url(fixed(version_id)),
                       current={'version_id': version_id, 'url': url(fixed(version_id)), 'open': fixed(version_id)})
-        if changes:
-            result['device_changes'] = changes
+    elif outcome == '@@changed':
+        result.update(state='mismatch', device_changes={
+            'changed': found['mismatched'][:10], 'missing': found['missing'][:10], 'extra': found['extra'][:10]}, **kept)
     else:
         result.update(state='mismatch', **{f'{k}_paths': v[:10] for k, v in found.items()}, **kept)
     return _with_index(result, index_state)
@@ -1578,10 +1684,9 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
             lines.append('  ' + t('show.laptop.arrived', files=laptop['matched'], size=_size(laptop['bytes'])))
             if isinstance(laptop.get('sent'), int) and laptop['sent'] < laptop['matched']:
                 lines.append('  ' + t('show.laptop.resumed', sent=laptop['sent'], total=laptop['matched']))
-            changed = _obj(laptop.get('device_changes'))
-            if changed:
-                count = sum(len(v) if isinstance(v, list) else 1 for v in changed.values())
-                lines.append('  ' + t('show.laptop.edited', count=count))
+        elif laptop.get('state') == 'mismatch' and laptop.get('device_changes'):
+            # The version is there but files in it were changed or removed there: sending again would not help.
+            lines.append('  ' + t('show.laptop.edited', matched=laptop['matched'], total=laptop['expected']))
         elif laptop.get('state') == 'mismatch':
             lines.append('  ' + t('show.laptop.mismatch', matched=laptop['matched'], total=laptop['expected']))
             if laptop.get('extra'):

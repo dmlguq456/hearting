@@ -33,11 +33,14 @@ HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Geck
 # tunnel), hang (the copy never finishes), partial (one file lost on the way),
 # flip (one byte of FAKE_SSH_FLIP, default style.css, changed on the way, same
 # size), extra (a file that was not sent appears beside the received ones), cut
-# (the connection drops in the middle of the file FAKE_SSH_CUT_AT, or just before
-# it with `<file>@start`), index-fail (the list cannot be renamed
-# into place), listing-cut (the laptop folder listing never reaches its end),
-# slow-walk (counting a folder from outside Hearting takes 25 seconds).
-# FAKE_SSH_TAR_LOG: a folder that keeps every tar stream sent, before any cut.
+# (the connection drops in the middle of the member FAKE_SSH_CUT_AT, matched by
+# its name or the end of it, or just before it with `<name>@start`), race
+# (another hand-over publishes the same version just before this one does),
+# index-fail (the list cannot be renamed into place), listing-cut (the laptop
+# folder listing never reaches its end), slow-walk (counting a folder from
+# outside Hearting takes 25 seconds). FAKE_SSH_SLOW_AT and FAKE_SSH_SLOW: the
+# choosing call pauses that many seconds before that text. FAKE_SSH_TAR_LOG: a
+# folder that keeps every tar stream sent, before any cut.
 FAKE_SSH = r'''#!/usr/bin/env python3
 import io, os, subprocess, sys, tarfile, time
 mode = os.environ.get('FAKE_SSH_MODE')
@@ -64,6 +67,12 @@ if mode == 'listing-cut':
     command = command.replace('@@end', '@@cut')
 if mode == 'slow-walk':
     command = command.replace('du -sk', 'sleep 25; du -sk')
+if mode == 'race':
+    command = command.replace('&& mv "$stage" "$store/v/$ver"; then',
+                              '&& cp -R "$stage" "$store/v/$ver" && mv "$stage" "$store/v/$ver"; then')
+slow_at = os.environ.get('FAKE_SSH_SLOW_AT')
+if slow_at and '@@scan' in command:
+    command = command.replace(slow_at, 'sleep %s; %s' % (os.environ.get('FAKE_SSH_SLOW', '5'), slow_at), 1)
 os.environ['HOME'] = os.environ['FAKE_LAPTOP_HOME']
 log = os.environ.get('FAKE_SSH_TAR_LOG')
 if 'tar -xf' in command and (log or mode == 'cut'):
@@ -74,7 +83,7 @@ if 'tar -xf' in command and (log or mode == 'cut'):
     if mode == 'cut':
         at, _, where = os.environ['FAKE_SSH_CUT_AT'].partition('@')
         with tarfile.open(fileobj=io.BytesIO(data)) as stream:
-            member = next(m for m in stream if m.name == at)
+            member = next(m for m in stream if m.name == at or m.name.endswith('/' + at))
         data = data[:member.offset if where == 'start' else member.offset_data + member.size // 2]
     done = subprocess.run(['sh', '-c', command], input=data)
     sys.exit(255 if mode == 'cut' else done.returncode)
@@ -888,11 +897,14 @@ class ShowTests(unittest.TestCase):
         published = self.store(rid) / 'v' / two / 'index.html'
         published.write_text('edited on the laptop', encoding='utf-8')
         done = self.run_show(str(deck), extra={'FAKE_SSH_TAR_LOG': str(log)})
-        self.assertIn('Laptop: 1 files changed there after the check were left as they are', done.stdout)
+        self.assertIn('Laptop: this version is already there but only 3/4 files match; files changed or removed '
+                      'there are left as they are', done.stdout)
+        self.assertNotIn('Laptop: arrival confirmed', done.stdout)
         self.assertEqual(self.payloads(log)[4], [])
         self.assertEqual(published.read_text(encoding='utf-8'), 'edited on the laptop')
         state = self.delivery(rid)
-        self.assertEqual(state['versions'][two]['device_changes'], {'changed': ['index.html']})
+        self.assertEqual(state['versions'][two]['device_changes'], {'changed': ['index.html'], 'missing': [], 'extra': []})
+        self.assertEqual(state['verified']['version_id'], two)
         self.assertIn(b'version one', self.opened(rid, one, 'index.html'))
         self.assertEqual(sorted(state['versions']), sorted([one, two]))
 
@@ -923,6 +935,166 @@ class ShowTests(unittest.TestCase):
         first = D.artifact_ref(str(page), 'index.html', sha)
         self.assertEqual((first['kind'], first), ('root-path', D.artifact_ref(str(page), 'index.html', None)))
         self.assertRegex(first['artifact_id'], r'^show_[0-9a-f]{32}$')
+
+    CONTROL = ('manifest.tsv', 'manifest.json', 'ok.json', 'bad.0')
+
+    def leftovers(self, rid):
+        """Scratch a receive may leave in the delivery folder: none once it ends."""
+        return sorted(p.name for p in self.store(rid).iterdir() if p.name.startswith(('.ctl-', '.rx-', '.raced-', '.delivery-')))
+
+    def test_a_copy_cut_in_its_control_members_changes_nothing_that_opens(self):
+        self.laptop_config()
+        rid = self.show_json(str(self.page), '--name', 'analysis', extra={'FAKE_SSH_MODE': 'down'})['bundle']['id']
+        base = self.laptop_home / 'agent_delivery'
+        old = base / 'analysis'
+        old.mkdir(parents=True)
+        (old / '.hearting-show').write_text(rid + '\n')
+        (old / '분석 결과.html').write_text('earlier copy', encoding='utf-8')
+
+        def cut(member):
+            done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': member})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout, member)
+            self.assertFalse((self.store(rid) / 'incoming').exists(), member)
+            self.assertEqual(self.leftovers(rid), [], member)
+            return done
+
+        # new, first delivery over an earlier-format folder: nothing is published or moved.
+        for member in self.CONTROL + ('ok.json@start',):
+            cut(member)
+            self.assertFalse(old.is_symlink(), member)
+            self.assertEqual((old / '분석 결과.html').read_text(encoding='utf-8'), 'earlier copy')
+            self.assertEqual(list((self.store(rid) / 'v').iterdir()), [], member)
+            state = self.delivery(rid)                          # whole JSON, earlier record kept
+            self.assertEqual((state['target']['state'], state['verified']['version_id']), ('receiving', 'legacy'))
+            self.assertIn('legacy', state['versions'])
+        one = self.show_json(str(self.page))['bundle']['laptop']['version_id']
+        self.assertEqual(os.readlink(old), f'{D.STORE}/{rid}/v/{one}')
+        # same: the state file and the alias stay byte for byte.
+        before, success = (self.store(rid) / 'delivery.json').read_bytes(), self.delivery(rid)['last_success_at']
+        for member in self.CONTROL:
+            cut(member)
+            self.assertEqual((self.store(rid) / 'delivery.json').read_bytes(), before, member)
+            self.assertEqual(os.readlink(old), f'{D.STORE}/{rid}/v/{one}')
+        # new over a verified version: it keeps opening, and the record keeps it.
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        for member in self.CONTROL:
+            cut(member)
+            state = self.delivery(rid)
+            self.assertEqual((state['target']['state'], state['verified']['version_id'], state['last_success_at']),
+                             ('receiving', one, success), member)
+            self.assertIn(one, state['versions'])
+            self.assertEqual(sorted(p.name for p in (self.store(rid) / 'v').iterdir() if not p.name.startswith('legacy-')),
+                             [one], member)
+            self.assertEqual(os.readlink(old), f'{D.STORE}/{rid}/v/{one}')
+        # conflict: the recorded version is not touched, and no conflict is half-recorded.
+        (self.page / 'notes.txt').write_text('unrelated work beside the page', encoding='utf-8')
+        manifest = self.store(rid) / 'manifests' / f'{one}.json'
+        manifest.write_text(re.sub(r'"bundle_sha256": "[0-9a-f]{64}"', '"bundle_sha256": "' + '0' * 64 + '"',
+                                   manifest.read_text(encoding='utf-8'), count=1), encoding='utf-8')
+        before, recorded = (self.store(rid) / 'delivery.json').read_bytes(), manifest.read_bytes()
+        for member in self.CONTROL:
+            cut(member)
+            self.assertEqual((self.store(rid) / 'delivery.json').read_bytes(), before, member)
+            self.assertEqual(manifest.read_bytes(), recorded)
+
+    def test_a_choosing_call_cut_short_never_reads_as_a_missing_version(self):
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid, one = first['id'], first['laptop']['version_id']
+        published = self.store(rid) / 'v' / one / 'style.css'
+        published.write_text('body { color: red }', encoding='utf-8')      # changed on the laptop
+        before = self.delivery(rid)
+        record = next(iter(json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles'].values()))
+        bundle = {k: record.get(k) for k in ('id', 'name', 'source', 'entry', 'about')}
+        _, _, files = D.check_bundle(self.page, bundle['entry'])
+        laptop = {'ssh_host': 'localhost', 'dir': '~/agent_delivery'}
+
+        def deliver(slow_at):
+            env = {**self.env, 'FAKE_SSH_SLOW_AT': slow_at, 'FAKE_SSH_SLOW': '4'}
+            with mock.patch.dict(os.environ, env), mock.patch.object(D, 'CHOOSE_SECONDS', 1.5):
+                return D.copy_to_laptop(laptop, bundle, self.page, files)
+
+        # The time runs out after the call said the version is there: it is checked there, not sent.
+        result = deliver('printf "@@inventoried')
+        self.assertEqual((result['state'], result['sent'], result['reused'], result['matched']), ('mismatch', 0, True, 5))
+        self.assertEqual(result['device_changes'], {'changed': ['style.css'], 'missing': [], 'extra': []})
+        self.assertFalse((self.store(rid) / 'incoming').exists())
+        state = self.delivery(rid)
+        self.assertEqual(state['versions'][one]['verified_at'], before['versions'][one]['verified_at'])
+        self.assertEqual(state['versions'][one]['device_changes']['changed'], ['style.css'])
+        self.assertEqual(state['last_success_at'], before['last_success_at'])
+        self.assertEqual(published.read_text(encoding='utf-8'), 'body { color: red }')
+        # The time runs out before it said so: nothing is sent and nothing changes there.
+        written = (self.store(rid) / 'delivery.json').read_bytes()
+        result = deliver('printf "@@scan')
+        self.assertEqual((result['state'], result['reason']), ('missing', 'slow'))
+        self.assertNotIn('sent', result)
+        self.assertEqual((self.store(rid) / 'delivery.json').read_bytes(), written)
+        self.assertFalse((self.store(rid) / 'incoming').exists())
+
+    def test_an_unreadable_state_file_is_kept_and_no_version_drops_out(self):
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid, one = first['id'], first['laptop']['version_id']
+        path = self.store(rid) / 'delivery.json'
+        text = path.read_text(encoding='utf-8')
+        success = json.loads(text)['last_success_at']
+        cut_at = text.index('\n', text.index('"last_success_at"')) + 1
+        path.write_text(text[:cut_at], encoding='utf-8')            # as a reader would find a broken file
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'flip'})
+        self.assertIn('Laptop: copy incomplete (5/6 files match)', done.stdout)
+        state = self.delivery(rid)
+        self.assertEqual((state['target']['state'], state['verified']['version_id'], state['last_success_at']),
+                         ('failed', one, success))
+        self.assertEqual(state['versions'][one]['bundle_sha256'], first['laptop']['bundle_sha256'])
+        kept = list(self.store(rid).glob('delivery.unreadable-*.json'))
+        self.assertEqual([p.read_text(encoding='utf-8') for p in kept], [text[:cut_at]])
+        two = self.show_json(str(self.page))['bundle']['laptop']['version_id']
+        self.assertEqual(sorted(self.delivery(rid)['versions']), sorted([one, two]))
+        self.assertEqual(len(list(self.store(rid).glob('delivery.unreadable-*.json'))), 1)
+
+    def test_a_version_published_meanwhile_is_checked_and_never_nested(self):
+        self.laptop_config()
+        bundle = self.show_json(str(self.page), '--name', 'analysis', extra={'FAKE_SSH_MODE': 'race'})['bundle']
+        rid, one = bundle['id'], bundle['laptop']['version_id']
+        self.assertEqual(bundle['laptop']['state'], 'arrived')
+        self.assertFalse((self.store(rid) / 'v' / one / one).exists())
+        self.assertEqual(sorted(p.name for p in (self.store(rid) / 'v').iterdir()), [one])
+        self.assertFalse((self.store(rid) / 'incoming').exists())
+        self.assertEqual(self.leftovers(rid), [])
+        self.assertEqual(self.opened(rid, one, '영상/clip.mp4'), self.video)
+
+    def test_a_delivery_folder_that_is_a_link_is_left_alone(self):
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid, one = first['id'], first['laptop']['version_id']
+        outside = self.base / 'outside'
+        outside.mkdir()
+        (self.store(rid) / 'incoming').symlink_to(outside)
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        done = self.run_show(str(self.page))
+        self.assertIn('Laptop: not delivered (a Hearting folder on the laptop is a link; left alone)', done.stdout)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(os.readlink(self.laptop_home / 'agent_delivery' / 'analysis'), f'{D.STORE}/{rid}/v/{one}')
+
+    def test_awkward_names_are_hashed_in_one_run_and_resumed(self):
+        self.laptop_config()
+        folder = self.base / 'work' / 'names'
+        folder.mkdir(parents=True)
+        (folder / 'index.html').write_text('<p>names</p>', encoding='utf-8')
+        for name in ('-dash.txt', 'quo"te.txt', 'sp ace.txt'):
+            (folder / name).write_text('content of ' + name, encoding='utf-8')
+        log = self.tar_log()
+        done = self.run_show(str(folder), '--name', 'names',
+                             extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': 'sp ace.txt', 'FAKE_SSH_TAR_LOG': str(log)})
+        self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
+        report = self.show_json(str(folder), extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']['laptop']
+        self.assertEqual((report['state'], report['matched'], report['sent']), ('arrived', 4, 1))
+        self.assertEqual(self.payloads(log)[1], ['sp ace.txt'])
+        rid = self.show_json('--status', 'names')['bundles'][0]['id']
+        self.assertEqual(self.opened(rid, report['version_id'], 'quo"te.txt'), b'content of quo"te.txt')
 
     def test_the_list_links_only_a_checked_copy_by_its_fixed_path(self):
         laptop = {'ssh_host': 'localhost', 'dir': '~/agent_delivery'}

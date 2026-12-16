@@ -4575,8 +4575,8 @@
    "ko": "노트북: 도착 확인됨 (파일 {files}개, {size} 일치)"
   },
   "show.laptop.edited": {
-   "en": "Laptop: {count} files changed there after the check were left as they are",
-   "ko": "노트북: 확인 뒤 그곳에서 바뀐 파일 {count}개는 그대로 둠"
+   "en": "Laptop: this version is already there but only {matched}/{total} files match; files changed or removed there are left as they are",
+   "ko": "노트북: 이 판은 이미 있지만 파일 {matched}/{total}개만 일치 — 그곳에서 바뀌거나 없어진 파일은 그대로 둠"
   },
   "show.laptop.extra": {
    "en": "Laptop: {count} files that were not sent are in the new copy; it was not used",
@@ -4662,6 +4662,10 @@
    "en": "this hand-over's copy has not been compared yet",
    "ko": "이번 건네기의 복사가 아직 대조되지 않음"
   },
+  "show.reason.slow": {
+   "en": "the laptop folder could not be read in time; nothing was sent",
+   "ko": "노트북 폴더를 제때 읽지 못해 보내지 않음"
+  },
   "show.reason.timeout": {
    "en": "the copy timed out",
    "ko": "복사 시간 초과"
@@ -4673,6 +4677,10 @@
   "show.reason.unreachable": {
    "en": "no connection to the laptop",
    "ko": "노트북 연결 없음"
+  },
+  "show.reason.unsafe": {
+   "en": "a Hearting folder on the laptop is a link; left alone",
+   "ko": "노트북의 하팅 폴더가 링크라 그대로 둠"
   },
   "show.refused": {
    "en": "Not handed over: fix these {count} problems in {folder}, then run the same command again.",

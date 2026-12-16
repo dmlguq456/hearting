@@ -677,11 +677,16 @@ sha256 matches and nothing extra is there does the folder become
 `v/<version>/`, a fixed path whose files are never written again, and the
 `<dir>/<name>` alias move to it in one rename. The printed laptop link and every
 recorded open link name that fixed path, so a version keeps opening its own
-content after newer ones arrive. A failed or cut-off copy changes nothing that
-opens. A copy cut off continues next time with only the files whose sha256
-does not match yet; a version the laptop already holds is not sent again, and
-files changed there since are recorded, not written over. No version folder is
-removed. The same IDs with other content are kept as a conflict and nothing is
+content after newer ones arrive. Nothing is decided on the laptop until the
+control part of the transfer arrived whole (its last member is there and the
+file list hashes to the bundle hash), and the state file is replaced only when
+written whole; an unreadable one is kept beside it. A failed or cut-off copy
+changes nothing that opens. A copy cut off continues next time with only the
+files whose sha256 does not match yet. A version the laptop already holds is
+not sent again: it is checked where it is, files changed there since are
+recorded, never written over, and the alias does not move to it. When the
+laptop cannot say in time whether the version is there, nothing is sent. No
+version folder is removed. The same IDs with other content are kept as a conflict and nothing is
 rewritten. A folder of the earlier format (a plain `<dir>/<name>/` with this
 hand-over's mark) still opens until a checked version replaces it, and is then
 kept as a version of its own. `<dir>/cairn` belongs to Cairn and is never
