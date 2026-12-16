@@ -559,17 +559,26 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   **Direction check box** (12-16, the person: "사용자와 직접 토론하는 라우팅도 있잖아? 그건 작업에 떠야할거고", "토론은 그냥 프롬프트 창에서 해도 상관없지?"):
   a framed route's direction check (`frame-review`) stands above the route boxes in the discussions' box, `╭─ 1 DISCUSSION ── 답 필요 ›─╮`:
   `⇄ <title>`, `frame · 물을 것 N` with the route's time, and, only while a question of that route is answered in this window, `◑ 답 필요:
-  <first question>` (the box's top line says `답 필요`; a press opens that question, else the route popup). The box takes no answer itself,
-  and the QUESTIONS row above stays. Its route leaves the DISPATCH box meanwhile (no second `frame → ??`), and `작업 2 ⇄1` on the tab row
-  counts the open checks (after `소통`'s `⇄N`, the last mark to go short of cells). Once it ended (`✓ <title>`, `끝`): `결론:`, `정한 것 N`
-  (`· 대신 정함` when the supervisor answered for the person), `남은 쟁점:` and `이어진 작업: code(team·standard) ›` (a press opens that route);
-  it stays as a route result does (10 minutes or the person's next input), and a check the supervisor answered at once shows only this form.
-  The conclusion is the name of the option chosen for the route; where that only says "go on" (`진행`, `예`), or none was chosen, it is the
-  first sentence of the agreed intent's Proposed Outcome. Every word comes from the records the check already writes
-  (`shards/frame/round-N/{interview,answers}.json`, `intent.md`, `route-decision.json`; `frame_discussion`, read only, framed routes only);
-  a record that is missing or cannot be read, or a revision or stop, leaves the route line as before. Short of rows `남은 쟁점` goes first,
-  then `이어진 작업` (an open box's `frame · 물을 것`), then `정한 것`, then the boxes from the last. The bottom layout and the folded strip
-  keep the route lines.
+  <question>` (the question that wait's QUESTIONS row shows; the box's top line says `답 필요`; a press opens that question, else the route
+  popup). The box takes no answer itself, and the QUESTIONS row above stays. A route whose box is drawn leaves the DISPATCH box meanwhile (no
+  second `frame → ??`); a box the rows cannot hold does not stand, and its route keeps its line and its press, so a check is never lost by its
+  box (where those lines do not stand in the route box either, fewer boxes stand, down to none and the layout before them). The ROUTE popup
+  shows every route. `작업 2 ⇄1` on the tab row counts every open check, whatever boxes stand (at most three), and is the first mark to go
+  short of cells. Once it ended (`✓ <title>`, `끝`): `결론:`, `정한 것 N` (`· 대신 정함` when the supervisor answered for the person),
+  `남은 쟁점:` and `이어진 작업: code(team·standard) ›` (a press opens that route); it stays as a route result does (10 minutes or the
+  person's next input), and a check the supervisor answered at once shows only this form. Every word comes from records of that route and
+  that round only (12-16, the review of #2530): `끝` once the route's workflow ledger released that round's `frame-review` to go on (an
+  answer written before its release is still open); who decided is the answer's own source (`actor_kind`; an older answer without one, the
+  release's or the agreed intent's front matter of that route and round), never words in a body; the conclusion is what the person picked:
+  the registered route question's option, where that only says "go on" (`진행`, `예`) the proposal's outcome as it stood when nothing was
+  added (else the person's note or correction), an off-menu answer's own words, and a declined proposal as `제안 거절` (with the option's
+  name where it says more than "no"); the next work only once its start is recorded in the route decision of this route and its intent, and
+  `›` only where the ROUTE popup opens that work (Fleet knows it for this session), else the line has no arrow and opens nothing of its own.
+  The records are `shards/frame/round-N/{interview,answers}.json`, `intent.md`, `route-decision.json` and the ledger's journal
+  (`frame_discussion`, read only, framed routes only, each file opened without waiting and read again only once it changed); a record that is
+  missing, broken or not a file, or a revision or stop, leaves the route line as before. Short of rows `남은 쟁점` goes first, then `이어진
+  작업` (an open box's `frame · 물을 것`), then `정한 것`, then the boxes from the last. The bottom layout and the folded strip keep the route
+  lines.
 - **소통 (requests; `요청` before 12-16)**: first, one box for each discussion between sessions (12-16, the person: "세션간 토론은 … 패널에서도
   독립된 형식으로 띄워여할것 같아", "연 / 나 는 좀 이상한데? PEERS 같은 형식을 참고하자(깃발을 쓰라는 소리는 아니고)", then the picked sketch),
   in the request zone's line, `╭─ 1 DISCUSSION ── 18분 ›─╮` (the count on the first box; the minutes left yellow, `끝` green once it ended):

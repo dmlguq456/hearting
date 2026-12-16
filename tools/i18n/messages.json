@@ -2422,6 +2422,10 @@
    "en": "decided {n}",
    "ko": "정한 것 {n}"
   },
+  "fleet.session_panel.direction_declined": {
+   "en": "proposal declined",
+   "ko": "제안 거절"
+  },
   "fleet.session_panel.direction_meta": {
    "en": "frame · {n} to ask",
    "ko": "frame · 물을 것 {n}"

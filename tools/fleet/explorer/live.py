@@ -4279,11 +4279,15 @@ def _panel_bands(groups):
     return bands
 
 
-def _attach_directions(records, session, snapshot, now):
+def _attach_directions(records, session, collected, now, known_routes=()):
     """12-16 (the panel's work tab): a framed route's direction check as ``direction`` on its record, read from the
     records that check already writes (``frame_discussion``). A framed route the session's route chain closed
     lately and that no row carries any more (its legs have left the list) is added as a ``direction_only``
-    record, so its ended box stands as long as a route result does; it is never a route row or counted."""
+    record, so its ended box stands as long as a route result does; it is never a route row or counted.
+
+    ``collected`` gives the pass's routes (``_collect_routes``, worked out once a pass); ``known_routes`` are the ids of
+    this session's routes Fleet knows, which its ROUTE popup opens: the next work is marked ``open`` where it is one.
+    A check whose records cannot be read costs only its own box (the newest lately closed one gives way to the next)."""
     from .. import frame_discussion
     from .. import route as route_reader
     from ..session_panel import RESULT_SECONDS
@@ -4294,12 +4298,21 @@ def _attach_directions(records, session, snapshot, now):
         node = next((n for n in nodes if n.get("route_id") == rid), None)
         return route_reader.load(_text(node.get("route_file")), None, rid) if node else None
 
-    framed = [record for record in records if record.get("shape") == FRAME_ROUTE_SHAPE]
-    if framed:
-        collected = _collect_routes(snapshot)
-        for record in framed:
-            document = (collected.get(record.get("id")) or {}).get("record") or document_of(record.get("id"))
-            found = frame_discussion.facts(document) if document else None
+    def read(rid, document=None):
+        try:
+            slot = collected().get(rid) or {}
+            document = document or slot.get("record") or document_of(rid)
+            found = frame_discussion.facts(document, tuple(slot.get("jobs") or ())) if document else None
+        except Exception:
+            return None
+        upcoming = (found or {}).get("next")
+        if isinstance(upcoming, dict) and upcoming.get("route_id"):
+            found = {**found, "next": {**upcoming, "open": upcoming["route_id"] in known_routes}}
+        return found
+
+    for record in records:
+        if record.get("shape") == FRAME_ROUTE_SHAPE:
+            found = read(record.get("id"))
             if found:
                 record["direction"] = found
     known = {record.get("id") for record in records}
@@ -4312,13 +4325,13 @@ def _attach_directions(records, session, snapshot, now):
         if at is None or not 0 <= now - at <= RESULT_SECONDS:
             continue
         document = document_of(rid)
-        found = frame_discussion.facts(document) if document else None
+        found = read(rid, document) if document else None
         if found and found["state"] == "done":
             records.append({"id": rid, "title": (_route_subject(rid, document, {}, None, result, nodes) or "")[:320],
                             "state": "done", "shape": FRAME_ROUTE_SHAPE, "capability": FRAME_ROUTE_CAPABILITY,
                             "outcome": _text(result.get("result")) or "success", "result_at": at,
                             "direction": found, "direction_only": True})
-        break                                   # the latest closed direction check only
+            break                               # the latest closed direction check whose records read
 
 
 def session_route_status(snapshot, now=None, *, include_details=False, records_out=None):
@@ -4360,6 +4373,16 @@ def session_route_status(snapshot, now=None, *, include_details=False, records_o
     # Reuse this very interpretation for the shell. No second collection or
     # authority store: bounded display fields in the existing projection.
     details = {}
+    # 12-16: the direction checks' reading, once a pass (``frame_discussion.begin_pass``), with this pass's routes
+    # worked out at most once for every session (``_collect_routes``).
+    from .. import frame_discussion
+    frame_discussion.begin_pass()
+    pass_routes = []
+
+    def collected():
+        if not pass_routes:
+            pass_routes.append(_collect_routes(snapshot))
+        return pass_routes[0]
     for tag, info in index.items():
         selected = [r for r in routes if r.get("session_tag") == tag and r.get("current") is True]
         recent = sorted((r for r in routes if r.get("session_tag") == tag and not r.get("current")
@@ -4370,7 +4393,8 @@ def session_route_status(snapshot, now=None, *, include_details=False, records_o
         # Spec rule 23: every current route (the panel shows them all, scrolling in place).
         for route in selected:
             records.append(_panel_route_record(route, route_nodes))
-        _attach_directions(records, info["session"], snapshot, now)
+        _attach_directions(records, info["session"], collected, now,
+                           {r.get("id") for r in routes if r.get("session_tag") == tag and r.get("id")})
         for sid in info["ids"]:
             details[str(_get(info["session"], "harness")) + "\0" + sid] = records
     return result, details

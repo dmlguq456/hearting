@@ -1,5 +1,6 @@
 """Bounded shell presentation of Fleet-owned facts, never input authority."""
 import functools
+import json
 import re
 from pathlib import Path
 from .config import ui_text
@@ -1422,13 +1423,9 @@ def _retry_label(value, now=None):
 _DIRECTION_BOXES = 3
 
 
-def direction_rows(raw, routes, since, now):
-    """The work tab's direction-check boxes (12-16): one dict a framed route whose record carries ``direction``
-    (``frame_discussion.facts``), worded for the panel; :func:`presentation` hands it as ``directions``.
-
-    While the check is open its route row must still stand (the box takes that row's place). Once it ended the box
-    follows the route results' rule (``RESULT_SECONDS`` after the route closed, or until the person's next input);
-    a route still settling keeps it, a stopped one keeps its own route line. ``routes`` are the rows already shown."""
+def _direction_entries(raw, routes, since, now):
+    """Every direction-check box this session's route records carry, in the order they stand (the open ones first,
+    then the ended ones from the newest); :func:`direction_rows` takes the first of them."""
     from .explorer.live import _short_capability
     from .palette import route_form
     word = lambda key, **fields: ui_text("fleet.session_panel." + key, **fields)  # noqa: E731
@@ -1458,8 +1455,12 @@ def direction_rows(raw, routes, since, now):
                              "elapsed": clean((route or {}).get("elapsed"))[:16]}
             entry["ask"] = {"label": word("direction_need_line"), "text": clean(facts.get("ask"))}
         else:
-            if clean(facts.get("result")):
-                lines.append({"field": "result", "label": word("discussion_result"), "text": clean(facts["result"])})
+            result = clean(facts.get("result"))
+            if facts.get("declined") is True:
+                # (the person declined the proposed route: said as that, with the option's own name where it says more)
+                result = word("direction_declined") + (" · " + result if result else "")
+            if result:
+                lines.append({"field": "result", "label": word("discussion_result"), "text": result})
             decided = facts.get("decided")
             lines.append({"field": "decided", "label": word("direction_decided", n=decided if type(decided) is int else "?"),
                           "text": word("direction_on_behalf") if facts.get("on_behalf") is True else ""})
@@ -1470,11 +1471,28 @@ def direction_rows(raw, routes, since, now):
                 kind = _short_capability(clean(upcoming.get("capability"))) or "·"
                 form = route_form(upcoming.get("capability"), upcoming.get("shape"), upcoming.get("field"))
                 inner = "·".join(part for part in (form, clean(upcoming.get("intensity"))) if part)
+                # `open`: the ROUTE popup opens that work (Fleet knows it for this session, or its row stands here).
                 lines.append({"field": "next", "label": word("direction_next"), "route": clean(upcoming["route_id"]),
+                              "open": upcoming.get("open") is True or clean(upcoming["route_id"]) in shown,
                               "text": kind + ("(" + inner + ")" if inner else "")})
         entry["lines"] = lines
+        try:
+            json.dumps(entry, ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError):
+            continue                # a string the projection could not write: this box only, the route line stays
         found.append((done, -(at or 0), entry))
-    return [entry for _done, _at, entry in sorted(found, key=lambda item: item[:2])][:_DIRECTION_BOXES]
+    return [entry for _done, _at, entry in sorted(found, key=lambda item: item[:2])]
+
+
+def direction_rows(raw, routes, since, now):
+    """The work tab's direction-check boxes (12-16): one dict a framed route whose record carries ``direction``
+    (``frame_discussion.facts``), worded for the panel; :func:`presentation` hands it as ``directions``, at most
+    three, and ``directions_open`` counts every open one (the tab row's `⇄N`, whatever the boxes shown).
+
+    While the check is open its route row must still stand (the box takes that row's place). Once it ended the box
+    follows the route results' rule (``RESULT_SECONDS`` after the route closed, or until the person's next input);
+    a route still settling keeps it, a stopped one keeps its own route line. ``routes`` are the rows already shown."""
+    return _direction_entries(raw, routes, since, now)[:_DIRECTION_BOXES]
 
 
 def presentation(values, view, harness, sid, columns, *, native_owned=(), display=None, now=None):
@@ -1534,6 +1552,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         routes = [route for route in routes if not (route["state"] == "done" and route["outcome"])
                   or route["result_at"] is not None and route["result_at"] > since
                   and 0 <= now - route["result_at"] <= RESULT_SECONDS]
+    directions = _direction_entries(raw, routes, since, now)
     for route in routes:
         if route["state"] == "done" and route["outcome"]:
             passed = PASSED.fullmatch(route["outcome"].strip()) is not None
@@ -1651,7 +1670,8 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
             "warning": ui_text("fleet.context.compaction_imminent") if compaction_imminent(values.get("compaction_pressure")) else "",
             "routes": routes, "routes_known": raw is not None,
             # 12-16: the direction checks of this session's framed routes, one box each at the top of the work tab.
-            "directions": direction_rows(raw, routes, since, now),
+            "directions": directions[:_DIRECTION_BOXES],
+            "directions_open": sum(1 for entry in directions if entry["done"] is not True),
             "shells": shell_rows((view.get("session_shells") or {}).get(key), now),
             "scheduled": scheduled_rows((view.get("session_scheduled") or {}).get(key), now),
             "route_label": route_text(values.get("route_label") or ""),
