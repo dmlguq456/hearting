@@ -324,6 +324,35 @@ class PairModelProposalTest(unittest.TestCase):
         receipt = self._receipt(("opus", "sonnet"))
         self.assertIn("model", receipt["realized_independence_axes"])
 
+    def test_realized_model_axis_uses_model_identity_not_the_raw_name(self):
+        for models, claimed in (
+                (("opus", "opus"), False),
+                (("opencode/muse-x", "opencode-go/muse-x"), False),
+                (("Opus", "opus"), False),
+                (("opus", "sonnet"), True),
+                (("opus", ""), False),
+                (("opus", None), False),
+                (("opus", "-"), False),
+                (("opus", "  "), False)):
+            with self.subTest(models=models):
+                receipt = self._receipt(models)
+                self.assertEqual("model" in receipt["realized_independence_axes"], claimed)
+        # The raw names are preserved verbatim in the realized rows.
+        args = SimpleNamespace(parallel_group="plan")
+        legs = [{"attempt_id": "att-a"}, {"attempt_id": "att-b"}]
+        results = [
+            {"attempt_id": "att-a", "node": "a", "launch_state": "started", "model": "opencode/muse-x"},
+            {"attempt_id": "att-b", "node": "b", "launch_state": "started", "model": "opencode-go/muse-x"},
+        ]
+        diagnostics = {}
+        BATCH.batch_receipt(
+            args=args, lifecycle="detached", independence="persona", required_axes=["model"],
+            realized_axes=[], degradation_reason="", legs=legs, results=results, admitted=2,
+            selection_diagnostics=diagnostics)
+        realized = diagnostics["model_diversity_realized"]
+        self.assertEqual(realized["a"]["model"], "opencode/muse-x")
+        self.assertEqual(realized["b"]["model"], "opencode-go/muse-x")
+
     def test_proposal_diagnostics_are_separate_from_realized_row_fields(self):
         args = SimpleNamespace(parallel_group="plan")
         legs = [{"attempt_id": "att-a"}, {"attempt_id": "att-b"}]
