@@ -567,16 +567,22 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   short of cells. Once it ended (`✓ <title>`, `끝`): `결론:`, `정한 것 N` (`· 대신 정함` when the supervisor answered for the person),
   `남은 쟁점:` and `이어진 작업: code(team·standard) ›` (a press opens that route); it stays as a route result does (10 minutes or the
   person's next input), and a check the supervisor answered at once shows only this form. Every word comes from records of that route and
-  that round only (12-16, the review of #2530): `끝` once the route's workflow ledger released that round's `frame-review` to go on (an
-  answer written before its release is still open); who decided is the answer's own source (`actor_kind`; an older answer without one, the
-  release's or the agreed intent's front matter of that route and round), never words in a body; the conclusion is what the person picked:
-  the registered route question's option, where that only says "go on" (`진행`, `예`) the proposal's outcome as it stood when nothing was
-  added (else the person's note or correction), an off-menu answer's own words, and a declined proposal as `제안 거절` (with the option's
-  name where it says more than "no"); the next work only once its start is recorded in the route decision of this route and its intent, and
+  that round only (12-16, the review of #2530): open only while the route's workflow ledger holds that round's `frame-review` raised,
+  `끝` once it released it to go on (an answer written before its release is still open; a check whose ledger is not read is neither, and
+  `⇄N` does not count it); who decided is the answer's own source (`actor_kind`; an older answer without one, the release's or the agreed
+  intent's front matter of that route and round), never words in a body; `결론:` follows the supervisor's rule (12-16, the second review),
+  the first that holds: (가) words outside the route question's options, those words; (나) the understanding not confirmed and a
+  correction written, that correction; (다) an option named only "go on" (`진행`, `예`, `네`, `yes`, `proceed` and the like, a `(권장)`
+  mark aside), the proposal's first sentence, a note beside it notwithstanding (it says why, not what), and no line where the proposal has
+  none; (라) an option named only "no" (`아니오`, `아니요`, `no`), `제안 거절`; (마) any other option, its name as it is, recommended or
+  not, never with `제안 거절` before it; (바) else no line. The runtime's own "declined" (no route starts on its own from that option) does
+  not pick the words; the "go on" and "no" words stand in one table in the screen-text catalog's languages, and a word not in it is shown as
+  its name. The next work only once its start is recorded in the route decision of this route and its intent, and
   `›` only where the ROUTE popup opens that work (Fleet knows it for this session), else the line has no arrow and opens nothing of its own.
   The records are `shards/frame/round-N/{interview,answers}.json`, `intent.md`, `route-decision.json` and the ledger's journal
-  (`frame_discussion`, read only, framed routes only, each file opened without waiting and read again only once it changed); a record that is
-  missing, broken or not a file, or a revision or stop, leaves the route line as before. Short of rows `남은 쟁점` goes first, then `이어진
+  (`frame_discussion`, read only, framed routes only, each file opened without waiting and read again only once it changed; one not written
+  yet is missing until a later pass finds it in its place, never looked for among the cycle records); a record that is missing, broken or
+  not a file, or a revision or stop, leaves the route line as before. Short of rows `남은 쟁점` goes first, then `이어진
   작업` (an open box's `frame · 물을 것`), then `정한 것`, then the boxes from the last. The bottom layout and the folded strip keep the route
   lines.
 - **소통 (requests; `요청` before 12-16)**: first, one box for each discussion between sessions (12-16, the person: "세션간 토론은 … 패널에서도

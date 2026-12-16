@@ -1455,10 +1455,8 @@ def _direction_entries(raw, routes, since, now):
                              "elapsed": clean((route or {}).get("elapsed"))[:16]}
             entry["ask"] = {"label": word("direction_need_line"), "text": clean(facts.get("ask"))}
         else:
-            result = clean(facts.get("result"))
-            if facts.get("declined") is True:
-                # (the person declined the proposed route: said as that, with the option's own name where it says more)
-                result = word("direction_declined") + (" · " + result if result else "")
+            # (an option named only "no" was chosen: said as 제안 거절, the supervisor's rule 라; `frame_discussion._conclusion`)
+            result = word("direction_declined") if facts.get("declined") is True else clean(facts.get("result"))
             if result:
                 lines.append({"field": "result", "label": word("discussion_result"), "text": result})
             decided = facts.get("decided")

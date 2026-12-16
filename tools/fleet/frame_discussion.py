@@ -8,15 +8,16 @@ and the panel keeps the route line it drew before.
 
 What the box says is only what the records show (the review of #2530):
 
-- ``done`` only once the ledger released this round's ``frame-review`` to go on; until then it is ``open``.
+- ``open`` only while the ledger holds this round's ``frame-review`` raised, ``done`` only once it released it to go on;
+  a check whose ledger is not read says neither (the route line stays).
 - who decided is the answer's own source (``actor_kind``), never words in a document's body.
-- the conclusion is what the person picked (an option, the words of an off-menu answer, a declined proposal); the
-  proposed outcome only where the proposal was taken as it stood.
+- the conclusion is what the person picked, by the supervisor's rule (12-16, :func:`_conclusion`).
 - the next work only once its start is recorded in the route decision, and only from a decision of this route.
 
 Reading stays cheap however many routes stand: a record is read again only when its file changed, the cycle of a
 route is looked for once (again only when the producer's cycle records changed), and what a pass no longer uses is
-let go at the next pass (:func:`begin_pass`). A file is opened without waiting (a FIFO never holds the pass).
+let go at the next pass (:func:`begin_pass`). A file is opened without waiting (a FIFO never holds the pass), and a
+record not yet written is not looked for elsewhere: it is missing until a later pass finds it in its place.
 """
 from __future__ import annotations
 
@@ -35,16 +36,28 @@ _ROUTE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _INTENT_BYTES = 256 * 1024
 _JOURNAL_BYTES = 4 * 1024 * 1024
 _TEXT = 200
-# A route option that only says "go on" (or "no") names no conclusion of its own.
-_BARE_LABEL = re.compile(r"(?i)\A(?:(?:이대로|그대로|제안대로|기존 지시대로) )?(?:진행|예|네|아니오|아니요|yes|no|proceed)\Z")
 _RECOMMENDED = re.compile(r"\s*[(（](?:권장|recommended)[)）]\s*\Z", re.I)
+# The answer words a route option's name may be alone (12-16, the supervisor's rule for 「결론:」): an option named
+# only "go on" stands for the proposal, one named only "no" for 제안 거절, any other name is shown as it is. One table,
+# in the languages of the screen-text catalog (`tools/i18n/messages.json`: en, ko); a word not here is never guessed.
+ANSWER_WORDS = {
+    "en": {"yes": ("yes", "proceed", "go ahead", "ok", "okay"), "lead": ("yes,",), "tail": ("as proposed", "as is"),
+           "no": ("no",)},
+    "ko": {"yes": ("진행", "진행해", "진행한다", "진행합니다", "예", "네"),
+           "lead": ("이대로", "그대로", "제안대로", "권장대로", "권장안대로", "기존 지시대로", "예,", "네,"), "tail": (),
+           "no": ("아니오", "아니요", "아니")},
+}
+_YES = frozenset(" ".join(part for part in (lead, core, tail) if part)
+                 for words in ANSWER_WORDS.values() for core in words["yes"]
+                 for lead in ("", *words["lead"]) for tail in ("", *words["tail"]))
+_NO = frozenset(word for words in ANSWER_WORDS.values() for word in words["no"])
 _EMPTY_OPEN = re.compile(r"(?i)\A(?:none(?: recorded)?|-|없음|해당 없음)[.。]?\Z")
 _KEEP = 4096                    # the most any cache holds, whether passes are marked or not
 
 _pass = 0
 _FILES = OrderedDict()          # (path, reading) -> [generation, parsed value or the error it gave, pass]
 _CYCLES = OrderedDict()         # (root, route id, route hash) -> [artifacts folder | None, producer generation, pass]
-_LISTS = OrderedDict()          # (folder, what) -> [generation, value, pass]: a frame folder's rounds, a missing record's place
+_LISTS = OrderedDict()          # (folder, what) -> [generation, value, pass]: a frame folder's rounds
 _ROOTS = OrderedDict()          # (route id, registries) -> [state roots, pass]
 
 
@@ -233,18 +246,6 @@ def _cycle_output(record):
     return root, output
 
 
-def _placed(path, root):
-    """``path``, or where the cycle recorded it moved to (looked for again only once its folder changed)."""
-    if os.path.lexists(path):
-        return path
-
-    def moved():
-        import artifact_producer
-        found = artifact_producer.resolve_placed_output(path)
-        return found if found != path and found.is_relative_to(root) else path
-    return _listed(path.parent, path.name, moved) or path if path.parent.is_dir() else moved()
-
-
 def _latest_round(frame):
     """``(folder, number)`` of the latest round that asked a question, or ``(None, 0)``."""
     def rounds():
@@ -325,27 +326,43 @@ def _route_answer(interview, questions, answers):
     return {"chosen": "selected"}.get(chosen["state"], chosen["state"]), chosen["label"], FI.ROUTE_QUESTION_ID
 
 
+def answer_word(label):
+    """``"yes"`` or ``"no"`` where an option's name is only an answer word (:data:`ANSWER_WORDS`; a mark such as
+    ``(권장)`` and an end stop aside), else ``None``."""
+    name = " ".join(_RECOMMENDED.sub("", str(label or "")).strip().rstrip(".!。").split()).casefold()
+    return "yes" if name in _YES else "no" if name in _NO else None
+
+
 def _conclusion(interview, questions, answers):
-    """``(text, declined)``: what the person picked. An option's own name; for an option that only says "go on", the
-    proposed outcome where it was taken as it stood (no note, no correction), else the person's own words; an off-menu
-    answer's words; a declined proposal (``declined``, its name where it says more than "no")."""
+    """``(text, declined, rule)``: the 「결론:」 line, by the supervisor's rule (12-16), the first that holds:
+
+    가 ``off-menu``: the person answered the route question in words outside its options: those words.
+    나 ``correction``: the understanding was not confirmed (``understanding_confirmed`` false) and a correction written.
+    다 ``proposal``: the option chosen is named only "go on" (:func:`answer_word`): the proposal's first sentence, a note
+       beside it notwithstanding (it says why, not what); a record without that sentence has no line.
+    라 ``declined``: the option chosen is named only "no": 제안 거절 (``declined``; the panel's word).
+    마 ``name``: any other option chosen: its name as it is, recommended or not, never with 제안 거절 before it.
+    바 ``none``: none of these: no line.
+
+    The runtime's ``declined`` (no route starts on its own from that option) does not pick the words."""
     state, label, qid = _route_answer(interview, questions, answers)
     given = answers.get("answers") if isinstance(answers.get("answers"), dict) else {}
-    entry = given.get(qid) if isinstance(given.get(qid), dict) else {}
+    entry = given.get(qid) if qid and isinstance(given.get(qid), dict) else {}
     note, correction = _first_sentence(entry.get("note")), _first_sentence(answers.get("correction"))
-    own = note or correction
-    brief = interview.get("brief") if isinstance(interview.get("brief"), dict) else {}
-    as_proposed = answers.get("understanding_confirmed") is not False and not own
-    proposed = _first_sentence(brief.get("outcome")) if as_proposed else ""
-    name = _plain(_RECOMMENDED.sub("", str(label or "")))
-    named = name and not _BARE_LABEL.match(name)
-    if state == "declined":
-        return (name if named else ""), True
-    if state == "selected":
-        return (name if named else proposed or own or name), False
-    if state == "off-menu":
-        return own, False
-    return proposed or own, False
+    if state == "off-menu" and note:
+        return note, False, "off-menu"
+    if answers.get("understanding_confirmed") is False and correction:
+        return correction, False, "correction"
+    if state in ("selected", "declined") and label:
+        word = answer_word(label)
+        if word == "yes":
+            brief = interview.get("brief") if isinstance(interview.get("brief"), dict) else {}
+            proposed = _first_sentence(brief.get("outcome"))
+            return proposed, False, "proposal" if proposed else "none"
+        if word == "no":
+            return "", True, "declined"
+        return _plain(_RECOMMENDED.sub("", str(label))), False, "name"
+    return "", False, "none"
 
 
 def _actor(answers, release, folder, frame, root, rid, number):
@@ -355,7 +372,7 @@ def _actor(answers, release, folder, frame, root, rid, number):
     for kind in (answers.get("actor_kind"), (release or {}).get("actor_kind")):
         if kind in FI.ANSWER_ACTOR_KINDS and kind != "unknown":
             return kind
-    for path in (folder / "intent.md", _placed(frame / "intent.md", root)):
+    for path in (folder / "intent.md", frame / "intent.md"):
         found = _cached(path, _INTENT_BYTES, _text_digest)
         if found is None:
             continue
@@ -371,7 +388,7 @@ def _next_work(frame, root, record, interview, answers):
     _utilities()
     import frame_interview as FI
     import route_plan as RP
-    found = _cached(_placed(frame / RP.RECORD_RELATIVE.rsplit("/", 1)[-1], root), RP.MAX_RECORD_BYTES, _json)
+    found = _cached(frame / RP.RECORD_RELATIVE.rsplit("/", 1)[-1], RP.MAX_RECORD_BYTES, _json)
     if found is None:
         return {}
     value = RP.validate_record(found)
@@ -383,7 +400,7 @@ def _next_work(frame, root, record, interview, answers):
     if choice is not None and choice["state"] == "selected" and decision["selected"] != choice["label"]:
         return {}
     intent = decision.get("intent") if isinstance(decision.get("intent"), dict) else {}
-    agreed = _cached(_placed(frame / "intent.md", root), _INTENT_BYTES, _text_digest)
+    agreed = _cached(frame / "intent.md", _INTENT_BYTES, _text_digest)
     if agreed is None or intent.get("sha256") != agreed[1]:
         return {}
     first = value.get("first_leg") if isinstance(value.get("first_leg"), dict) else {}
@@ -406,7 +423,7 @@ def facts(record, jobs=()):
     """The direction check of the framed route ``record`` (its route document), or ``None``. ``jobs``: Fleet's rows of
     that route, which name the registry whose ledger holds its gate.
 
-    ``{"state": "open", "questions": n, "ask": <first question>}`` while this round's gate is not released;
+    ``{"state": "open", "questions": n, "ask": <first question>}`` while the ledger holds this round's gate raised;
     ``{"state": "done", "decided": n, "on_behalf": bool, "result": str, "declined": bool, "remaining": str, "next": {...}}``
     once the ledger released it to go on."""
     try:
@@ -441,12 +458,12 @@ def _facts(record, jobs):
     release = _release(record, jobs)
     status = (release or {}).get("status")
     ours = status not in (None, "not-raised") and _this_round(release, folder, digest)
-    answered = folder / "answers.json"
-    if (ours and status == "blocked") or (status in (None, "not-raised") and not os.path.lexists(answered)):
+    if ours and status == "blocked":
         ask = questions[0].get("question") if questions else interview.get("understanding")
         return {"state": "open", "questions": len(questions), "ask": _first_sentence(ask)}
     if not (ours and status == "proceed"):
-        return None                 # revised or stopped, another round's gate, or answered with no release yet read
+        return None                 # no ledger read, not raised, revised or stopped, or another round's gate
+    answered = folder / "answers.json"
     answers = release.get("answers")
     if not isinstance(answers, dict):
         answers = _cached(answered, FI.MAX_ANSWERS_BYTES, _json)
@@ -454,7 +471,7 @@ def _facts(record, jobs):
         return None
     if answers.get("route_id") not in (None, rid) or answers.get("round") not in (None, number):
         return None
-    result, declined = _conclusion(interview, questions, answers)
+    result, declined, _rule = _conclusion(interview, questions, answers)
     brief = interview.get("brief") if isinstance(interview.get("brief"), dict) else {}
     remaining = _first_sentence(brief.get("open"))
     return {"state": "done", "decided": _decided(questions, answers),

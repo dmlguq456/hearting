@@ -61,18 +61,20 @@ def option(label):
 
 
 def interview(questions=2, *, labels=LABELS, open_="휴대폰 접속은 나중에", outcome=OUTCOME, route=FRAME, qid="route-choice",
-              proposals=False, number=1):
+              proposals=False, both=False, recommended=0, number=1):
     asked = [{"id": qid, "topic": "접속 방식", "question": QUESTION, "kind": "choice",
-              "options": [option(label) for label in labels], "recommended": 0},
+              "options": [option(label) for label in labels], "recommended": recommended},
              {"id": "phone", "topic": "휴대폰", "question": "휴대폰도?", "kind": "yes-no",
               "options": [option("나중에"), option("지금")], "recommended": 0}]
     value = {"schema": "frame_interview_v1", "route_id": route, "round": number, "understanding": "접속 방식을 정한다. 그 뒤.",
              "brief": {"open": open_, "outcome": outcome}, "questions": asked[:questions]}
     if proposals:
-        # The route question the runtime registers: its first option selects a proposal, the second selects none (declined).
-        value["route_proposals"] = {"question": qid, "by_option": {labels[0]: {
-            "summary": labels[0] + " 경로", "execution_scope": "complete",
-            "legs": [{"capability": "autopilot-code", "shape": "staged", "intensity": "standard"}]}}}
+        # The route question the runtime registers: its first option selects a proposal, the second selects none (the
+        # runtime's `declined`) unless ``both`` carry one.
+        value["route_proposals"] = {"question": qid, "by_option": {label: {
+            "summary": label + " 경로", "execution_scope": "complete",
+            "legs": [{"capability": "autopilot-code", "shape": "staged", "intensity": "standard"}]}
+            for label in labels[:2 if both else 1]}}
     return value
 
 
@@ -189,7 +191,7 @@ class Case(unittest.TestCase):
 class FromTheRecords(Case):
     def test_1_open_and_answered_checks(self):
         self.assertEqual(Records(self, None, release="blocked").facts(), {"state": "open", "questions": 2, "ask": QUESTION})
-        self.assertEqual(Records(self, None, release=None).facts()["state"], "open", "no ledger read: open while unanswered")
+        self.assertIsNone(Records(self, None, release=None).facts(), "no ledger read: neither open nor done")
         self.assertEqual(Records(self, None, questions=0, release="blocked").facts(),
                          {"state": "open", "questions": 0, "ask": "접속 방식을 정한다."})
         done = Records(self, "user").facts()
@@ -437,26 +439,102 @@ class R6WhatThePersonPicked(Case):
         self.assertEqual((found["result"], found["declined"]), ("Use mode B", False))
         self.assertEqual(found["next"]["route_id"], CODE)
 
-    def test_r6_an_off_menu_answer_a_correction_and_a_decline(self):
+    def test_r6_off_menu_words_and_a_correction(self):
+        # 가: words outside the route question's options; 나: the understanding corrected, before any option's name.
         self.assertEqual(Records(self, "user", qid="go", labels=("진행", "멈춤"), outcome="mode: A", proposals=True,
                                  choice="none", note="mode: C로 간다. 그 이유.").facts()["result"], "mode: C로 간다.")
-        self.assertEqual(Records(self, "user", choice="none", decision=False).facts()["result"], "", "no words: nothing said")
-        self.assertEqual(Records(self, "user", labels=("진행", "멈춤"), outcome="mode: A",
-                                 correction="모드 B로 바꿔 주세요. 꼭.").facts()["result"], "모드 B로 바꿔 주세요.")
-        self.assertEqual(Records(self, "user", labels=("진행", "멈춤"), outcome="mode: A",
-                                 note="휴대폰은 빼고.").facts()["result"], "휴대폰은 빼고.")
-        declined = Records(self, "user", labels=("진행", "다른 방향으로"), proposals=True, choice=1, decision=False).facts()
-        self.assertEqual((declined["result"], declined["declined"]), ("다른 방향으로", True))
-        bare = Records(self, "user", labels=("진행", "아니오"), proposals=True, choice=1, decision=False).facts()
-        self.assertEqual((bare["result"], bare["declined"]), ("", True))
-        # The panel says a decline as that.
-        box, = panel([frame_row({**DONE, "result": "다른 방향으로", "declined": True, "next": {}}, done=True)])["directions"]
-        self.assertEqual(box["lines"][0]["text"], "제안 거절 · 다른 방향으로")
-        box, = panel([frame_row({**DONE, "result": "", "declined": True, "next": {}}, done=True)])["directions"]
-        self.assertEqual(box["lines"][0]["text"], "제안 거절")
+        self.assertEqual(Records(self, "user", choice="none", decision=False).facts()["result"], "", "no words: no line")
+        for labels in (("진행", "멈춤"), ("사설 접속", "공개")):
+            self.assertEqual(Records(self, "user", labels=labels, outcome="mode: A",
+                                     correction="모드 B로 바꿔 주세요. 꼭.").facts()["result"], "모드 B로 바꿔 주세요.", labels)
+        confirmed = Records(self, "user", labels=("사설 접속", "공개"), answer_extra={"correction": "덧붙임."})
+        self.assertEqual(confirmed.facts()["result"], "사설 접속", "a correction with the understanding confirmed is not 나")
+
+    def test_r6_r2_a_go_on_option_with_a_note_is_the_proposal(self):
+        # The review's 🔴2: a note beside "진행" says why it was approved, not what was decided.
+        for actor, label, note in (("user", "진행", "좋아, 그대로 해."), ("supervisor", "진행", "원문을 마지막 줄까지 읽었다."),
+                                   ("supervisor", "진행 (권장)", "권장안은 감독이 채택."), ("user", "Yes", "go")):
+            found = Records(self, actor, labels=(label, "보류"), note=note, outcome="mode: A로 간다. 그 까닭.").facts()
+            self.assertEqual((found["result"], found["declined"]), ("mode: A로 간다.", False), (actor, label, note))
+        # No proposal sentence: no line, never the note in its place.
+        found = Records(self, "user", labels=("진행", "보류"), note="좋아, 그대로 해.", outcome="").facts()
+        self.assertEqual(found["result"], "")
+        box, = panel([frame_row(found, done=True)])["directions"]
+        self.assertNotIn("result", [line["field"] for line in box["lines"]])
+
+    def test_r6_r3_a_no_is_declined_never_the_proposal(self):
+        # The review's 🔴3: "아니오" chosen, the proposal said the opposite.
+        cases = {"without route_proposals": {}, "both options carry a route": {"proposals": True, "both": True},
+                 "only the first carries one": {"proposals": True}}
+        for name, extra in cases.items():
+            for labels in (("예", "아니오"), ("진행", "아니요 (권장)"), ("Yes", "No")):
+                records = Records(self, "user", labels=labels, choice=1, decision=False,
+                                  outcome="휴대폰 접속까지 지금 만든다.", **extra)
+                found = records.facts()
+                self.assertEqual((found["result"], found["declined"]), ("", True), (name, labels))
+                if extra.get("both"):
+                    self.assertEqual(FI.route_choice(records.interview, records.answers)["state"], "selected")
+                box, = panel([frame_row(found, done=True)])["directions"]
+                self.assertEqual(box["lines"][0]["text"], "제안 거절", (name, labels))
         with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
             box, = panel([frame_row({**DONE, "result": "", "declined": True, "next": {}}, done=True)])["directions"]
             self.assertEqual(box["lines"][0]["text"], "proposal declined")
+
+    def test_r6_r1_a_chosen_name_is_never_said_declined(self):
+        # The review's 🔴1: the recommended option, with no route of its own to start, read 「제안 거절 · 바로 구현」.
+        for labels, recommended in ((("설계 문서 작성", "바로 구현"), 1), (("진행", "Fleet 개편에 합침"), 1),
+                                    (("진행", "다른 방향으로"), 0), (("진행", "보류"), 0), (("진행", "중단"), 0)):
+            records = Records(self, "user", labels=labels, recommended=recommended, proposals=True, choice=1, decision=False)
+            self.assertEqual(FI.route_choice(records.interview, records.answers)["state"], "declined")
+            found = records.facts()
+            self.assertEqual((found["result"], found["declined"]), (labels[1], False), labels)
+            box, = panel([frame_row(found, done=True)])["directions"]
+            self.assertEqual(box["lines"][0]["text"], labels[1], labels)
+
+    def test_r6_the_answer_words_one_table_in_the_catalog_languages(self):
+        catalog = json.loads((ROOT / "tools/i18n/messages.json").read_text(encoding="utf-8"))["messages"]
+        languages = {language for entry in catalog.values() if isinstance(entry, dict) for language in entry}
+        self.assertEqual(set(frame_discussion.ANSWER_WORDS), languages)
+        for label, word in (("진행", "yes"), ("진행 (권장)", "yes"), ("이대로 진행", "yes"), ("네, 진행", "yes"),
+                            ("Proceed as proposed", "yes"), ("OK.", "yes"), ("아니오", "no"), ("No", "no"),
+                            ("아니요 (권장)", "no"), ("보류", None), ("중단", None), ("승인", None), ("Go", None),
+                            ("다른 방향으로", None), ("진행 안 함", None)):
+            self.assertEqual(frame_discussion.answer_word(label), word, label)
+
+
+class R9NoLedgerAndNoRecordYet(Case):
+    """The second review's 🟡1 and 🟡2."""
+
+    def test_r9_a_check_whose_ledger_is_not_read_is_neither_open_nor_done(self):
+        for records in (Records(self, None, release=None),
+                        Records(self, "user", release=None, write_answers=False, intent=False, decision=False),
+                        Records(self, "user", release=None)):
+            found = records.facts()
+            self.assertIsNone(found)
+            model = panel([frame_row(found), code_row()])
+            self.assertEqual((model["directions"], model["directions_open"]), ([], 0), "and not counted in `⇄N`")
+        # Ledger read, gate not raised yet: not open either.
+        records = Records(self, None, release=None)
+        records.ledger = WS.WorkflowLedger(FRAME, HASH, root=records.folder / "ledger")
+        records.ledger.record_event(evidence={"note": "composed"})
+        self.assertIsNone(records.facts())
+
+    def test_r9_a_record_not_written_yet_is_not_looked_for_elsewhere(self):
+        import artifact_producer
+        records = Records(self, "user", decision=False, write_answers=False)
+        (records.frame / "intent.md").unlink()
+        looked = []
+        with mock.patch.object(artifact_producer, "resolve_placed_output", side_effect=lambda path: looked.append(path) or path):
+            begin_pass()
+            found = records.facts()
+            self.assertEqual((found["state"], found["next"]), ("done", {}))
+            self.assertEqual(looked, [], "no search of the cycle records for a moved file")
+            # Written since: the next pass finds it in its place.
+            records.write("intent.md", (records.frame / "round-1/intent.md").read_text(encoding="utf-8"))
+            records.decide()
+            begin_pass()
+            self.assertEqual(records.facts()["next"]["route_id"], CODE)
+            self.assertEqual(looked, [])
 
 
 def frame_row(facts, *, done=False, **extra):
