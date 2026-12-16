@@ -995,7 +995,7 @@ def _show_discussion_next(steward, record, revision, me, *, report=None):
         for kind in kinds:
             command = commands[kind]
             if kind == "final":
-                command += ' --remaining "<남은 이견>" --artifact "<근거>"'
+                command = pr.discussion_final_command(command)
             print("report-%s: %s" % (kind, command))
 
 
