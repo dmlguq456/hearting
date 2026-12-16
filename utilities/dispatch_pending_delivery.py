@@ -1271,6 +1271,47 @@ def _handed_over_recipient(recipient_key: str, storage: str, value: dict,
     return bool(harness) and seat_chain_contains(harness, recipient_key, storage)
 
 
+def _closed_unlaunched_notice(jobs, rows, record, aid, recipient):
+    """An accepted retry can outlive its workflow. Only retire its exact obsolete failure.
+
+    effective_attempts has already checked the claim, successor and parent
+    lineage in this registry read scope. A missing or live target is no proof.
+    """
+    from dispatch_contract import DispatchContractError
+    from dispatch_notice_state import notice_is_current, route_obligation_outcome
+    from dispatch_replacement import _gate_snapshot, never_started, source_binding, source_reservation
+
+    fields, source = rows[aid]
+    if (source.get("workflow_completion") != "runtime-v1" or source.get("parent_sid") != recipient
+            or source.get("delivery_id") != record["delivery_id"]
+            or source.get("delivery_receipt_digest") != record["receipt_digest"]
+            or source.get("route_id") != record.get("route_id")
+            or not never_started(fields[1], source)):
+        return False
+    children = record["receipt"].get("children") or []
+    if (len(children) != 1 or children[0].get("attempt_id") != aid
+            or children[0].get("required_action") != "inspect-done-failure"):
+        return False
+    binding = source_binding(jobs, source)
+    if not binding or (source_reservation(jobs, aid) or {}).get("family_id") != binding[0]:
+        return False
+    target_fields, target = rows[binding[1]]
+    if (not never_started(target_fields[1], target)
+            or any(target.get(k) != source[k] for k in ("route_id", "route_hash"))
+            or any(m.get("terminal_conflict") or m.get("terminal_conflict_pending")
+                   for m in (source, target))):
+        return False
+    outcome = route_obligation_outcome(source, jobs)
+    if (not outcome or outcome.get("terminal_gate_proven") is not False
+            or outcome.get("autoclose") or not outcome.get("closed_at")):
+        return False
+    try:
+        _gate_snapshot(jobs, outcome)
+    except DispatchContractError as exc:
+        return exc.reason == "replacement-workflow-not-open" and not notice_is_current(record, jobs=jobs)
+    return False
+
+
 def _replacement_disposition(root: Path, recipient_key: str, value: dict,
                              jobs: Path | str | None = None) -> str:
     """Original completion is deferred until its proven successor is consumed.
@@ -1335,6 +1376,9 @@ def _replacement_disposition(root: Path, recipient_key: str, value: dict,
             effective, edges = effective_attempts(selected_jobs, selected)
             if not edges:
                 states = [recovery_delivery_state(selected_jobs, aid) for aid in selected]
+                if states == ["accepted"] and _closed_unlaunched_notice(
+                        selected_jobs, rows, value, next(iter(selected)), recipient_key):
+                    return "resolved"
                 if any(state in {"accepted", "unknown"} for state in states):
                     return "defer"
                 return ""
@@ -1355,7 +1399,7 @@ def _replacement_disposition(root: Path, recipient_key: str, value: dict,
                 if target is None or target.get("state") != "acked" or aid not in target.get("attempt_ids", []):
                     consumed = False
             return "consumed" if consumed else "defer"
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
         # An unreadable lineage cannot grant delivery of a stale failure.
         return "defer"
 
@@ -1481,9 +1525,10 @@ def claim(
         retry = dict(retry, base_delay_ns=retry_base_ns)
         disposition = _replacement_disposition(root, recipient_key, value, jobs=jobs)
         if disposition:
-            if disposition in {"consumed", "superseded"}:
-                reason = ("replacement-consumed" if disposition == "consumed"
-                          else "replacement-successor-not-launched")
+            if disposition in {"consumed", "superseded", "resolved"}:
+                reason = {"consumed": "replacement-consumed",
+                          "superseded": "replacement-successor-not-launched",
+                          "resolved": "notice-obligation-resolved"}[disposition]
                 retired = dict(value, state="rejected", expiry_reason=reason)
                 _write_unlocked(path, retired)
             raise PendingDeliveryError("pending-delivery-claim-refused", "replacement-" + disposition)
