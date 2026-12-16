@@ -690,9 +690,16 @@ and files changed there since are recorded, never written over. A version
 opens only while every file its list names is on the laptop (changed content
 opens as an edited copy): each send marks every version `openable` or not, and
 `verified` and the alias follow the version just sent when it is whole, else
-the one that opened, else the newest whole one, or nothing. When the laptop
-cannot say in time whether the version is there, nothing is sent. No version
-folder is removed. The same IDs with other content are kept as a conflict and nothing is
+the one that opened, else the newest whole one, or nothing; what opened is
+what the last state picked, so nothing whole stays nothing whole until a whole
+version arrives. A send that publishes nothing (a same version cut before its
+end included) keeps the alias's version when it is whole, and writes no state
+over one another send wrote meanwhile. The stream is unpacked only inside the
+receiving folder, never in the laptop folder itself; the command's size does
+not grow with the versions kept. A file whose name holds a backslash cannot be
+opened here and is left out. When the laptop cannot say in time whether the
+version is there, nothing is sent. No version folder is removed; scratch an
+attempt killed outright left is cleared two hours later. The same IDs with other content are kept as a conflict and nothing is
 rewritten. A folder of the earlier format (a plain `<dir>/<name>/` with this
 hand-over's mark) still opens until a checked version replaces it, and is then
 kept as a version of its own. `<dir>/cairn` belongs to Cairn and is never

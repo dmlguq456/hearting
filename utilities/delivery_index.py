@@ -303,7 +303,7 @@ def parse_listing(text: str) -> tuple[list[dict], bool]:
     folders: dict[str, dict] = {}
     sizes: dict[str, tuple[int, int]] = {}
     complete = False
-    for line in text.splitlines():
+    for line in text.split('\n'):      # a folder name may hold U+2028 and the like: only a newline ends a row
         if line == '@@end':
             complete = True
         elif line.startswith('@@ent\t'):

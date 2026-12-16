@@ -4586,6 +4586,10 @@
    "en": "Laptop: the last verified copy still opens: {url}",
    "ko": "노트북: 마지막 확인본은 그대로 열립니다: {url}"
   },
+  "show.laptop.left_out": {
+   "en": "Laptop: {count} files with a backslash in the name cannot be opened here and were left out",
+   "ko": "노트북: 이름에 역슬래시가 든 파일 {count}개는 여기서 열 수 없어 빼고 보냄"
+  },
   "show.laptop.mismatch": {
    "en": "Laptop: copy incomplete ({matched}/{total} files match); run the same command again",
    "ko": "노트북: 복사 불완전 (파일 {matched}/{total}개 일치) — 같은 명령을 다시 실행하세요"
@@ -4653,6 +4657,10 @@
   "show.reason.copy-failed": {
    "en": "the copy stopped",
    "ko": "복사가 중간에 멈춤"
+  },
+  "show.reason.launch": {
+   "en": "the copy could not be started on this computer",
+   "ko": "이 컴퓨터에서 복사를 시작하지 못함"
   },
   "show.reason.name-taken": {
    "en": "the laptop folder name is used by other files; pass another --name",

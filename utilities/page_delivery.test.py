@@ -4,6 +4,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import hashlib
 import http.client
+import io
 import json
 import posixpath
 import re
@@ -39,8 +40,10 @@ HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Geck
 # index-fail (the list cannot be renamed into place), listing-cut (the laptop
 # folder listing never reaches its end), slow-walk (counting a folder from
 # outside Hearting takes 25 seconds). FAKE_SSH_SLOW_AT and FAKE_SSH_SLOW: the
-# choosing call pauses that many seconds before that text. FAKE_SSH_TAR_LOG: a
-# folder that keeps every tar stream sent, before any cut.
+# choosing call pauses that many seconds before that text. FAKE_SSH_RECV_FROM and
+# FAKE_SSH_RECV_TO: the receiving call has its first FROM replaced with TO (a pause
+# at one point of it, to run two hand-overs at once). FAKE_SSH_TAR_LOG: a folder
+# that keeps every tar stream sent, before any cut.
 FAKE_SSH = r'''#!/usr/bin/env python3
 import io, os, subprocess, sys, tarfile, time
 mode = os.environ.get('FAKE_SSH_MODE')
@@ -70,6 +73,10 @@ if mode == 'slow-walk':
 if mode == 'race':
     command = command.replace('&& mv "$stage" "$store/v/$ver"; then',
                               '&& cp -R "$stage" "$store/v/$ver" && mv "$stage" "$store/v/$ver"; then')
+recv_from = os.environ.get('FAKE_SSH_RECV_FROM')
+if recv_from and 'tar -xf' in command:
+    assert recv_from in command, recv_from
+    command = command.replace(recv_from, os.environ['FAKE_SSH_RECV_TO'], 1)
 slow_at = os.environ.get('FAKE_SSH_SLOW_AT')
 if slow_at and '@@scan' in command:
     command = command.replace(slow_at, 'sleep %s; %s' % (os.environ.get('FAKE_SSH_SLOW', '5'), slow_at), 1)
@@ -1160,6 +1167,206 @@ class ShowTests(unittest.TestCase):
                 self.assertEqual((state['verified'], state['last_success_at'], sorted(state['versions'])),
                                  (None, success, sorted([older, newer])))
                 self.assertEqual({v['openable'] for v in state['versions'].values()}, {False})
+                # A new version cut short changes none of that: nothing whole is never named as what opens.
+                (deck / 'doc.css').write_text('h1{color:' + gone + '-again}')
+                for member in ('manifest.tsv', 'end@start'):
+                    done = self.run_show(str(deck), extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': member})
+                    self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout, member)
+                    self.assertNotIn('last verified copy', done.stdout, member)
+                    state = self.delivery(rid)
+                    self.assertEqual((state['verified'], state['last_success_at']), (None, success), member)
+                    self.assertIsNone(self.show_json('--status', name)['bundles'][0]['laptop_current'], member)
+
+    def start_show(self, *args, extra=None):
+        """A hand-over left running in the background (two at once)."""
+        process = subprocess.Popen([sys.executable, str(TOOL), *args, '--json'], cwd=self.base,
+                                   env={**self.env, **(extra or {})}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        return process
+
+    def test_a_late_send_that_fails_moves_nothing_back(self):
+        """Two sends of the same new version: the later one fails after the other published it."""
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid, one = first['id'], first['laptop']['version_id']
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        late = self.start_show(str(self.page), extra={'FAKE_SSH_RECV_FROM': '  else kind=new; fi',
+                                                      'FAKE_SSH_RECV_TO': '  else kind=new; fi; sleep 6'})
+        time.sleep(2.5)                                  # the late one has received its files and waits
+        early = self.show_json(str(self.page))['bundle']['laptop']
+        two = early['version_id']
+        self.assertEqual((early['state'], early['sent']), ('arrived', 0))     # the late one's files were there
+        after_early = self.delivery(rid)
+        out, err = late.communicate(timeout=120)
+        self.assertEqual(late.returncode, 0, err)
+        state = self.delivery(rid)
+        self.assertEqual(state, after_early)                                  # nothing written back
+        self.assertEqual(os.readlink(self.laptop_home / 'agent_delivery' / 'analysis'), f'{D.STORE}/{rid}/v/{two}')
+        self.assertEqual((state['verified']['version_id'], sorted(state['versions'])), (two, sorted([one, two])))
+        self.assertEqual(self.show_json('--status', rid)['bundles'][0]['laptop_current']['version_id'], two)
+
+    def test_a_receiving_folder_gone_before_unpacking_unpacks_nothing(self):
+        """The laptop folder's own files are never written by a send whose receiving folder moved away."""
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        base = self.laptop_home / 'agent_delivery'
+        (base / 'style.css').write_text('my own style')
+        (base / 'notes.txt').write_text('my own notes')
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        late = self.start_show(str(self.page), extra={'FAKE_SSH_RECV_FROM': 'set +e\ncd "$rx"',
+                                                      'FAKE_SSH_RECV_TO': 'set +e\nsleep 6; cd "$rx"'})
+        time.sleep(2.5)                                  # the late one made the folder and waits to enter it
+        early = self.show_json(str(self.page))['bundle']['laptop']
+        self.assertEqual(early['state'], 'arrived')
+        out, err = late.communicate(timeout=120)
+        self.assertEqual(json.loads(out)['bundle']['laptop']['state'], 'missing', err)
+        self.assertEqual(((base / 'style.css').read_text(), (base / 'notes.txt').read_text()),
+                         ('my own style', 'my own notes'))
+        self.assertEqual(sorted(p.name for p in base.iterdir()),
+                         ['.hearting-delivery', 'analysis', 'index.html', 'notes.txt', 'style.css'])
+        self.assertEqual(self.leftovers(first['id']), [])
+        # The late one, never answered by the laptop, says nothing about what opens there.
+        self.assertEqual(self.show_json('--status', first['id'])['bundles'][0]['laptop_current']['version_id'],
+                         early['version_id'])
+
+    def test_an_older_version_sent_again_opens_as_its_edited_copy(self):
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid, one = first['id'], first['laptop']['version_id']
+        (self.store(rid) / 'v' / one / 'style.css').write_text('body { color: red }')       # edited on the laptop
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        self.show_json(str(self.page))
+        (self.page / 'notes.txt').write_text('unrelated work beside the page', encoding='utf-8')
+        again = self.show_json(str(self.page))['bundle']
+        self.assertEqual((again['laptop']['state'], again['laptop_current']['version_id']), ('mismatch', one))
+        state = self.delivery(rid)
+        self.assertEqual((state['verified']['version_id'], state['versions'][one]['device_changes']['changed']),
+                         (one, ['style.css']))
+        self.assertEqual(os.readlink(self.laptop_home / 'agent_delivery' / 'analysis'), f'{D.STORE}/{rid}/v/{one}')
+
+    def test_the_same_version_cut_before_its_end_moves_nothing(self):
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid, one = first['id'], first['laptop']['version_id']
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        two = self.show_json(str(self.page))['bundle']['laptop']['version_id']
+        before = self.delivery(rid)
+        (self.page / 'notes.txt').write_text('unrelated work beside the page', encoding='utf-8')     # back to the first
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': 'end@start'})
+        self.assertIn('Laptop: not delivered (the copy stopped)', done.stdout)
+        state = self.delivery(rid)
+        self.assertEqual((state['target']['version_id'], state['target']['state']), (one, 'interrupted'))
+        self.assertEqual((state['verified']['version_id'], state['last_success_at']), (two, before['last_success_at']))
+        self.assertEqual(os.readlink(self.laptop_home / 'agent_delivery' / 'analysis'), f'{D.STORE}/{rid}/v/{two}')
+
+    def test_an_earlier_format_folder_not_whole_is_never_named_as_what_opens(self):
+        self.laptop_config()
+        rid = self.show_json(str(self.page), '--name', 'analysis', extra={'FAKE_SSH_MODE': 'down'})['bundle']['id']
+        old = self.laptop_home / 'agent_delivery' / 'analysis'
+        old.mkdir(parents=True)
+        (old / '.hearting-show').write_text(rid + '\n')
+        (old / 'other.html').write_text('the earlier copy, without its entry page')
+        self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'flip'})
+        state = self.delivery(rid)
+        self.assertEqual((state['verified'], state['versions']['legacy']['openable']), (None, False))
+        done = self.run_show(str(self.page), extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': 'manifest.tsv'})
+        self.assertNotIn('last verified copy', done.stdout)
+        self.assertIsNone(self.delivery(rid)['verified'])
+        self.assertIsNone(self.show_json('--status', rid)['bundles'][0]['laptop_current'])
+
+    def test_three_hundred_versions_keep_the_command_small(self):
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid, one = first['id'], first['laptop']['version_id']
+        store = self.store(rid)
+        state = self.delivery(rid)
+        made = []
+        for i in range(299):        # versions published earlier, as the laptop keeps them
+            vid = f'{i + 1:016x}'
+            shutil.copytree(store / 'v' / one, store / 'v' / vid, symlinks=True)
+            shutil.copy(store / 'manifests' / f'{one}.json', store / 'manifests' / f'{vid}.json')
+            state['versions'][vid] = {**state['versions'][one], 'path': f'v/{vid}',
+                                      'open': f'{D.STORE}/{rid}/v/{vid}/분석 결과.html', 'manifest': f'manifests/{vid}.json'}
+            made.append(vid)
+        (store / 'delivery.json').write_text(D._dump(state), encoding='utf-8')
+        record = next(iter(json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles'].values()))
+        bundle = {k: record.get(k) for k in ('id', 'name', 'source', 'entry', 'about')}
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        _, _, files = D.check_bundle(self.page, bundle['entry'])
+        laptop = {'ssh_host': 'localhost', 'dir': '~/agent_delivery'}
+        sizes, make = [], D._receive_script
+
+        def measured(*args, **kwargs):
+            script = make(*args, **kwargs)
+            sizes.append(len(script.encode('utf-8')))
+            return script
+
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(D, '_receive_script', measured):
+            result = D.copy_to_laptop(laptop, bundle, self.page, files)
+        self.assertEqual(result['state'], 'arrived', result)
+        self.assertLess(sizes[0], 16 << 10)             # not one line per version
+        state = self.delivery(rid)
+        self.assertEqual(len(state['versions']), 301)
+        self.assertTrue(all(v['openable'] for v in state['versions'].values()))
+        self.assertEqual(state['verified']['version_id'], result['version_id'])
+        # A copy that cannot even start says so in one line; the hand-over itself still stands.
+        real = subprocess.Popen
+
+        def popen(command, *args, **kwargs):           # only the receiving call is too long to start
+            if any('tar -xf' in str(part) for part in command):
+                raise OSError(7, 'Argument list too long')
+            return real(command, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(D.subprocess, 'Popen', popen):
+            failed = D.copy_to_laptop(laptop, bundle, self.page, files)
+        self.assertEqual((failed['state'], failed['reason']), ('missing', 'launch'))
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(D, 'copy_to_laptop', side_effect=OSError(7, 'E2BIG')), \
+                mock.patch('sys.stdout', new_callable=io.StringIO) as printed:
+            code = D.cmd_show(str(self.page), None, False)
+        self.assertIn(code, (0, 1))
+        self.assertIn('Link (office PC through VS Code, server screen): http://localhost:', printed.getvalue())
+        self.assertIn('Laptop: not delivered (the copy could not be started on this computer)', printed.getvalue())
+
+    def test_names_that_split_lines_elsewhere_keep_the_state_readable(self):
+        self.laptop_config()
+        folder = self.base / 'work' / 'seps'
+        folder.mkdir(parents=True)
+        (folder / 'index.html').write_text('<p>page</p>', encoding='utf-8')
+        (folder / 'a\u2028b.txt').write_text('odd name sent', encoding='utf-8')
+        report = self.show_json(str(folder), '--name', 'seps')['bundle']
+        rid = report['id']
+        first = self.delivery(rid)
+        # A file placed beside it on the laptop, its name holding them too, goes into the state as it is.
+        (self.store(rid) / 'v' / report['laptop']['version_id'] / 'memo\u2028x\u2029y\u0085z.txt').write_text('mine')
+        for _ in range(2):
+            self.assertEqual(self.show_json(str(folder))['bundle']['laptop']['state'], 'mismatch')
+        self.assertEqual(list(self.store(rid).glob('delivery.unreadable-*.json')), [])
+        version = report['laptop']['version_id']
+        self.assertEqual(self.delivery(rid)['versions'][version]['verified_at'], first['versions'][version]['verified_at'])
+
+    def test_a_backslash_name_is_left_out_and_the_rest_goes(self):
+        self.laptop_config()
+        folder = self.base / 'work' / 'slash'
+        folder.mkdir(parents=True)
+        (folder / 'index.html').write_text('<p>page</p>', encoding='utf-8')
+        (folder / 'back\\slash.txt').write_text('cannot be opened here')
+        done = self.run_show(str(folder), '--name', 'slash')
+        self.assertIn('Laptop: arrival confirmed (1 files', done.stdout)
+        self.assertIn('Laptop: 1 files with a backslash in the name cannot be opened here and were left out', done.stdout)
+
+    def test_scratch_an_attempt_killed_outright_left_is_cleared_later(self):
+        self.laptop_config()
+        rid = self.show_json(str(self.page), '--name', 'analysis')['bundle']['id']
+        store = self.store(rid)
+        old, fresh = store / '.ctl-0badc0de', store / '.rx-1badc0de'
+        for path in (old, fresh):
+            path.mkdir()
+            (path / 'x').write_text('left behind')
+        os.utime(old, (time.time() - 3 * 3600,) * 2)
+        self.show_json(str(self.page))
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())                 # may belong to an attempt still running
 
     def test_awkward_names_are_hashed_in_one_run_and_resumed(self):
         self.laptop_config()
@@ -1207,6 +1414,14 @@ class ShowTests(unittest.TestCase):
         one = result['version_id']
         self.assertEqual(result['state'], 'arrived')
         self.assertIn('On laptop ✓', row)
+        self.assertIn(f'href="{D.STORE}/abcdef12/v/{one}/', row)
+        # Edited there: it still opens, as an edited copy, and the list does not call it arrived.
+        published = self.laptop_home / 'agent_delivery' / D.STORE / 'abcdef12' / 'v' / one / 'notes.txt'
+        published.write_text('edited on the laptop', encoding='utf-8')
+        result, row = deliver()
+        self.assertEqual((result['state'], result['current']['version_id']), ('mismatch', one))
+        self.assertIn('Last verified copy', row)
+        self.assertNotIn('On laptop ✓', row)
         self.assertIn(f'href="{D.STORE}/abcdef12/v/{one}/', row)
         (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
         result, row = deliver('flip')                       # a newer copy failed: the checked one still opens
