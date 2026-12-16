@@ -426,6 +426,32 @@ class Narrow(Case):
         heights = [gone[k] for k in order]
         self.assertEqual(heights, sorted(set(heights), reverse=True), gone)
 
+    def test_8_the_next_turn_outlives_messages_and_request_rows(self):
+        # This window's own turn, five messages and three ordinary requests below the box: while the box can stand whole,
+        # the row that says whose turn it is stays, and MESSAGES and REQUESTS' extra rows give way first.
+        messages = [{"way": "←", "who": "[da]", "harness": "codex", "when": "14:%02d" % n, "kind": "message",
+                     "text": "메시지 %d" % n, "body": "메시지 %d" % n} for n in range(5)]
+        turn = views_for("c2", three(["partial", "followup"], ["partial", "followup"]))
+        for name, model, last in (("messages", model_for("c2", turn, messages=messages), 11),
+                                  ("requests and messages",
+                                   model_for("c2", turn + [plain(), plain(), plain()], messages=messages), None)):
+            gone = {}
+            for height in range(30, 9, -1):
+                view, = render({"model": model, "height": height})
+                text = "\n".join(view["rows"])
+                shown = {"messages": "MESSAGES" in text, "next": "다음:" in text, "discussion": "DISCUSSION" in text}
+                for key, there in shown.items():
+                    if not there:
+                        gone.setdefault(key, height)
+                # (While the box stands, no message row stands in the place of its next turn.)
+                self.assertTrue(shown["next"] or not (shown["messages"] and shown["discussion"]), (name, height, text))
+            with self.subTest(model=name):
+                self.assertGreater(gone["messages"], gone["next"], gone)
+                self.assertGreater(gone["next"], gone["discussion"], gone)
+                if last is not None:
+                    # (12 rows hold the box with its next turn; at 11 only the short box stands.)
+                    self.assertEqual(gone["next"], last, gone)
+
     def test_8_received_discussion_is_visible_at_height_11(self):
         model = model_for("c2", views_for("c2", three(["partial"], ["partial"])))
         for width in (40, 32):

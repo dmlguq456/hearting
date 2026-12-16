@@ -1639,12 +1639,15 @@ def _add_discussion_groups(peer_request, views, watched, now):
                 other_path = peer_request._record_path(other_id)
                 watched[str(other_path)] = None
 
-        closed_at = max(float(r.get("updated") or 0) for r in known.values())
-        if not isinstance(pair.get("summary"), str):
-            # Without the synthesis the pair can still be active until the deadline.
-            closed_at = max(closed_at, record["discussion_deadline"])
-        expired = (all(r["state"] in peer_request._CLOSED_STATES for r in known.values())
-                   and discussion_afterglow_expired(group, now, closed_at))
+        try:
+            closed_at = max(float(r.get("updated") or 0) for r in known.values())
+            if not isinstance(pair.get("summary"), str):
+                # Without the synthesis the pair can still be active until the deadline.
+                closed_at = max(closed_at, record["discussion_deadline"])
+            expired = (all(r["state"] in peer_request._CLOSED_STATES for r in known.values())
+                       and discussion_afterglow_expired(group, now, closed_at))
+        except Exception:  # noqa: BLE001 -- a display read never stops the panel: an odd record is read as before
+            expired = False
         if expired and other_path is not None:
             # A participant may have closed its own record well before a later synthesis.
             # A fresh write on the other file needs a read. Keep watching it either way.

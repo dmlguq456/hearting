@@ -2275,7 +2275,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // Ended: `결론:`, `남은 이견:` (a `[c2]` in them drawn as a number) and `근거:` (dim) under the number row, the turn rows gone; it stays as a
     // request does (the backend's afterglow). Every row is the backend's word; a press opens MESSAGES, whose top reads the discussion by time.
     // Short of rows (after the requests' two-row form) the evidence, turns and numbers go, then boxes from the last (`↓ 1 more` on the last
-    // shown), then the next turn and any delivery warnings. The last box goes after REQUESTS. Short of cells the title, then a line's text
+    // shown). The next turn, then any delivery warnings, stay while the box can stand whole: they go only after the requests' rows, MESSAGES,
+    // MEM, GIT and SHELL have given way, just before REQUESTS' box goes (the row that says whose turn it is never yields to a message row).
+    // The last box goes after REQUESTS. Short of cells the title, then a line's text
     // is cut with `…`, the turn words go before their marks, and the numbers after the first go from the back as PEERS' do (`+1`).
     const discussions=view.requestsBox&&Array.isArray(view.discussions)?view.discussions:[];
     const discKey=()=>zoneHue&&styles.zoned_request?{key:'zoned_request',role:'zone-rule'}:{key:'plain',role:'route'};
@@ -2857,8 +2859,6 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>kept.DISCUSSION&&take.DISC_MEMBERS>0&&discussions.some(d=>discRowsOf(d).some(r=>r.kind==='member')),()=>{take.DISC_MEMBERS=0;},()=>{take.DISC_MEMBERS=1;},'disc');
     give(()=>kept.DISCUSSION&&take.DISC_NUMBERS>0,()=>{take.DISC_NUMBERS=0;},()=>{take.DISC_NUMBERS=1;},'disc');
     give(()=>kept.DISCUSSION&&take.DISC_BOXES>1,()=>{take.DISC_BOXES--;},()=>{take.DISC_BOXES++;},'disc');
-    give(()=>kept.DISCUSSION&&take.DISC_NEXT>0&&discHas('next'),()=>{take.DISC_NEXT=0;},()=>{take.DISC_NEXT=1;},'disc');
-    give(()=>kept.DISCUSSION&&take.DISC_DELIVERY>0&&discHas('delivery'),()=>{take.DISC_DELIVERY=0;},()=>{take.DISC_DELIVERY=1;},'disc');
     // routeLimit in one calculation, not one give() per route: each step's need() re-ran
     // routeWindows over every route, so fitting grew with the square of the route count.
     // need() only shrinks as routeLimit falls (window sums slide), so the limit the loop
@@ -2892,6 +2892,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // (Its head comes back only beside a route box that stands, or with none to stand: never in the place of the route box.)
     give(()=>kept.SHELL,()=>{kept.SHELL=false;},()=>{kept.SHELL=kept.ROUTE||!routeTitle;},'route');
     // (12-16: the discussion boxes go after REQUESTS, and REQUESTS never comes back where they cannot: one family.)
+    give(()=>kept.DISCUSSION&&take.DISC_NEXT>0&&discHas('next'),()=>{take.DISC_NEXT=0;},()=>{take.DISC_NEXT=1;},'disc');
+    give(()=>kept.DISCUSSION&&take.DISC_DELIVERY>0&&discHas('delivery'),()=>{take.DISC_DELIVERY=0;},()=>{take.DISC_DELIVERY=1;},'disc');
     give(()=>kept.ROUTE,()=>{kept.ROUTE=false;},()=>{kept.ROUTE=true;},'boxes');
     give(()=>kept.DISCUSSION,()=>{kept.DISCUSSION=false;},()=>{kept.DISCUSSION=true;},'boxes');
     give(()=>keepOptional,()=>{keepOptional=false;},()=>{keepOptional=true;});
