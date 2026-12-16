@@ -888,7 +888,7 @@ def remind_backlog(pr):
     """After a merge, name on stderr the backlog jobs whose last memo names this PR.  Never changes the result."""
     try:
         import backlog
-        for line in backlog.close_notices({f"#{pr}": f"PR #{pr}을"}, f"PR #{pr} 병합"):
+        for line in backlog.pr_close_notices(pr):
             print(line, file=sys.stderr, flush=True)
     except (Exception, SystemExit, KeyboardInterrupt):
         pass

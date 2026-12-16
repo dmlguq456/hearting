@@ -92,6 +92,7 @@ class Noting(unittest.TestCase):
         self.assertFalse(any("memo" in job for _h, job in B.jobs(B.parse(DOC.splitlines()))))
 
 
+@mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"})
 class Notices(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -124,7 +125,7 @@ class Notices(unittest.TestCase):
     def test_a_title_that_picks_two_jobs_gets_no_command(self):
         (line,) = self.lines("#7")
         self.assertNotIn("hearting run backlog close", line)
-        self.assertIn(str(self.file), line)
+        self.assertIn(f"이 제목으로는 한 항목만 고를 수 없어 {self.file}에서 직접 닫기", line)
         (line,) = self.lines("#9")      # the longer title picks only itself
         self.assertIn("hearting run backlog close 'Prefix of another, longer'", line)
 
@@ -148,6 +149,23 @@ class Notices(unittest.TestCase):
         self.assertIn("fix-the-thing 가지를 적음", said[1])
         self.assertIn("--text 'rt-0123456789abcdef 완료'", said[1])
 
+    def test_english_and_undeclared_route_and_ambiguous_notice(self):
+        git = lambda *args: subprocess.run(["git", "-C", str(self.project), *args], check=True, capture_output=True)
+        git("init", "-q", "-b", "fix-the-thing")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+        route = {"route_id": "rt-0123456789abcdef", "cwd": str(self.project), "source_commit": "abc",
+                 "artifact_root": str(self.root)}
+        for language in ("en", ""):
+            with self.subTest(language=language), mock.patch.dict(os.environ, {
+                    "FLEET_NOW_LANG": language, "HOME": str(self.project),
+                    "XDG_CONFIG_HOME": str(self.project / "config"), "CLAUDE_CONFIG_DIR": str(self.project / "claude")}):
+                lines = backlog.route_close_notices(route)
+                self.assertIn("last memo mentions route rt-0123456789abcdef · close:", lines[0])
+                self.assertIn("last memo mentions branch fix-the-thing · close:", lines[1])
+                self.assertIn("--text 'rt-0123456789abcdef completed'", lines[1])
+                (line,) = backlog.close_notices({"#7": "PR #7"}, "PR #7 merged", root=self.root)
+                self.assertIn(f"this title does not select a single item; close it manually in {self.file}", line)
+
 
 class FakeGitHub:
     base, identity = "main", "github.com/example/notice"
@@ -170,6 +188,7 @@ class FakeGitHub:
         return "merge1"
 
 
+@mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"})
 class MergeLine(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -196,6 +215,19 @@ class MergeLine(unittest.TestCase):
         self.assertEqual(err.splitlines(), [
             'backlog: "Last memo names the PR" — 마지막 메모가 PR #12을 적음 · 닫기: '
             "hearting run backlog close 'Last memo names the PR' --text 'PR #12 병합'"])
+
+    def test_english_and_undeclared_merge_notice(self):
+        (self.root / "backlog.md").write_text(DOC, encoding="utf-8")
+        for language in ("en", ""):
+            with self.subTest(language=language), mock.patch.dict(os.environ, {
+                    "FLEET_NOW_LANG": language, "HOME": str(self.root),
+                    "XDG_CONFIG_HOME": str(self.root / "config"), "CLAUDE_CONFIG_DIR": str(self.root / "claude")}):
+                code, out, err = self.run_main()
+                self.assertEqual(code, 0)
+                self.assertIn("merge-line: merged PR=#12", out)
+                self.assertEqual(err.splitlines(), [
+                    'backlog: "Last memo names the PR" — last memo mentions PR #12 · close: '
+                    "hearting run backlog close 'Last memo names the PR' --text 'PR #12 merged'"])
 
     def test_a_failed_merge_says_nothing_about_the_backlog(self):
         (self.root / "backlog.md").write_text(DOC, encoding="utf-8")
@@ -225,6 +257,7 @@ class MergeLine(unittest.TestCase):
                 self.assertEqual(self.run_main()[0], 0)
 
 
+@mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"})
 class Finish(unittest.TestCase):
     """The public ``finish`` command, over the direct inline fixture of ``inline_finish.test.py``."""
 
@@ -249,6 +282,13 @@ class Finish(unittest.TestCase):
             f"## c\n- Waiting on this route\n  note: {route_id} 진행\n", encoding="utf-8"))
         self.assertIn(f'backlog: "Waiting on this route" — 마지막 메모가 {route_id} route를 적음 · 닫기: '
                       f"hearting run backlog close 'Waiting on this route' --text '{route_id} 완료'", err)
+
+    def test_finish_uses_english(self):
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+            route_id, err = self.finish(lambda path, route_id: path.write_text(
+                f"## c\n- Waiting on this route\n  note: {route_id} 진행\n", encoding="utf-8"))
+        self.assertIn(f'backlog: "Waiting on this route" — last memo mentions route {route_id} · close: '
+                      f"hearting run backlog close 'Waiting on this route' --text '{route_id} completed'", err)
 
     def test_finish_succeeds_without_a_backlog_or_with_a_broken_one(self):
         for name, write in (("missing", lambda path, _id: None), ("folder", lambda path, _id: path.mkdir())):
