@@ -12,8 +12,8 @@
 6. the tab reads `소통` (`Talk`), `⇄N` after its count to answer counting the discussions still open;
 7. the box reads the same in the three harnesses' windows (only the bold number moves to that window's own);
 8. short of cells the tab row gives up the work count, the dots, then `⇄N` (the count to answer stays) and the box cuts its title and texts
-   and drops the turn words before their marks; short of rows the evidence rows, the turn rows, the number rows, then the boxes go, the
-   boxes after REQUESTS;
+   and drops the turn words before their marks; short of rows the evidence, turns, numbers, extra boxes and next turn go, then
+   REQUESTS and the last discussion box. At height 11 the received discussion can keep its title.
 9. the MESSAGES popup reads each discussion by time at its top and does not repeat its request rows.
 """
 import os
@@ -298,6 +298,12 @@ class Ended(Case):
         box, = boxes("74", views_for("74", two(["partial", "followup", "final"])), AT(12))
         self.assertEqual([l["text"] for l in box["lines"]],
                          ["d4-final", "남은-d4", "rq-77aa01 판 1 답 1 · rq-77aa01 판 1 답 2"])
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+            generated, = boxes("74", views_for("74", two(["partial", "followup", "final"])), AT(12))
+            written, = boxes("74", views_for("74", records), AT(12))
+        self.assertEqual((generated["lines"][-1]["label"], generated["lines"][-1]["text"]),
+                         ("basis:", "rq-77aa01 rev 1 report 1 · rq-77aa01 rev 1 report 2"))
+        self.assertEqual(written["lines"][-1]["text"], "rq-1a2b3c · 답 2")
         # Cancelled at its deadline: the automatic summary the record keeps.
         cancel = {"at": AT(30), "reason": "", "notice_ref": "tr-cancel", "deadline": True,
                   "summary": "결론: d4-partial\n남은 이견: [codex] 최종 답\n근거: rq-77aa01 판 1 답 1"}
@@ -406,7 +412,8 @@ class Narrow(Case):
             view, = render({"model": model, "height": height})
             text = "\n".join(view["rows"])
             flags = {"evidence": "근거:" in text, "turns": "일부✓" in text, "numbers": "─ [c2] [d4]" in text,
-                     "second box": text.count("DISCUSSION") >= 2, "requests": "REQUESTS" in text, "discussion": "DISCUSSION" in text}
+                     "second box": text.count("DISCUSSION") >= 2, "next": "다음:" in text,
+                     "requests": "REQUESTS" in text, "discussion": "DISCUSSION" in text}
             for key, shown in flags.items():
                 if not shown:
                     gone.setdefault(key, height)
@@ -414,13 +421,82 @@ class Narrow(Case):
             self.assertTrue(flags["discussion"] or not flags["requests"], (height, text))
             if height == 44:
                 self.assertTrue(all(flags.values()), text)
-        order = ["evidence", "turns", "numbers", "second box", "requests", "discussion"]
-        self.assertEqual([k for k in order if k in gone], order, gone)
+        order = ["evidence", "turns", "numbers", "second box", "next", "requests", "discussion"]
+        self.assertEqual(set(gone), set(order), gone)
         heights = [gone[k] for k in order]
-        self.assertEqual(heights, sorted(heights, reverse=True), gone)
+        self.assertEqual(heights, sorted(set(heights), reverse=True), gone)
+
+    def test_8_the_next_turn_outlives_messages_and_request_rows(self):
+        # This window's own turn, five messages and three ordinary requests below the box: while the box can stand whole,
+        # the row that says whose turn it is stays, and MESSAGES and REQUESTS' extra rows give way first.
+        messages = [{"way": "←", "who": "[da]", "harness": "codex", "when": "14:%02d" % n, "kind": "message",
+                     "text": "메시지 %d" % n, "body": "메시지 %d" % n} for n in range(5)]
+        turn = views_for("c2", three(["partial", "followup"], ["partial", "followup"]))
+        for name, model, last in (("messages", model_for("c2", turn, messages=messages), 11),
+                                  ("requests and messages",
+                                   model_for("c2", turn + [plain(), plain(), plain()], messages=messages), None)):
+            gone = {}
+            for height in range(30, 9, -1):
+                view, = render({"model": model, "height": height})
+                text = "\n".join(view["rows"])
+                shown = {"messages": "MESSAGES" in text, "next": "다음:" in text, "discussion": "DISCUSSION" in text}
+                for key, there in shown.items():
+                    if not there:
+                        gone.setdefault(key, height)
+                # (While the box stands, no message row stands in the place of its next turn.)
+                self.assertTrue(shown["next"] or not (shown["messages"] and shown["discussion"]), (name, height, text))
+            with self.subTest(model=name):
+                self.assertGreater(gone["messages"], gone["next"], gone)
+                self.assertGreater(gone["next"], gone["discussion"], gone)
+                if last is not None:
+                    # (12 rows hold the box with its next turn; at 11 only the short box stands.)
+                    self.assertEqual(gone["next"], last, gone)
+
+    def test_8_received_discussion_is_visible_at_height_11(self):
+        model = model_for("c2", views_for("c2", three(["partial"], ["partial"])))
+        for width in (40, 32):
+            with self.subTest(width=width):
+                short, threshold, taller = render(*({"model": model, "width": width, "height": h} for h in (10, 11, 12)))
+                rows = box_rows(threshold["rows"], "DISCUSSION")
+                self.assertEqual(len(rows), 3, rows)
+                self.assertEqual(inside(rows[1]), "⇄ " + TITLE)
+                self.assertIn("소통 1 ⇄1", tab_row(threshold["rows"]))
+                self.assertNotIn("REQUESTS", "\n".join(threshold["rows"]))
+                self.assertNotIn("DISCUSSION", "\n".join(short["rows"]))
+                self.assertIn("다음: [74] 추가 확인", "\n".join(taller["rows"]))
 
 
 class Popup(Case):
+    def test_delivery_concerns_belong_to_each_member_and_only_the_opener_sees_them(self):
+        records = three()
+        mine = views_for("74", records)
+        root, second = (view["record"]["revisions"][0]["transfer_ref"] for view in mine)
+        mine[0]["rows"][root] = {"state": "pending", "held": {"reason": "draft"}}
+        mine[1]["rows"][second] = {"state": "pending"}
+        mine[1]["gone"] = True
+        received = views_for("c2", records)
+        received[0]["rows"][root] = mine[0]["rows"][root]
+        preparing = views_for("74", two())
+        preparing[0]["record"].update(state="preparing", revisions=[], sending=[{"what": "revision"}])
+        for lang, waiting, gone, reason, prep in (
+            ("ko", "전달 대기", "상대 끝남", "입력창에 글 있음", "확정 안 됨 1"),
+            ("en", "awaiting delivery", "peer ended", "text stands in its input", "not confirmed 1"),
+        ):
+            with self.subTest(lang=lang), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": lang}):
+                opener, member, reserved = render(*({"model": model_for(who, views), "width": 32, "popup": 72}
+                                                    for who, views in (("74", mine), ("c2", received), ("74", preparing))))
+                panel = [inside(r) for r in box_rows(opener["rows"], "DISCUSSION")]
+                self.assertIn("[c2] " + waiting, panel)
+                self.assertIn("[d4] " + gone, panel)
+                self.assertIn("[d4] " + gone, opener["popup"])
+                self.assertTrue(any(row.startswith("[c2] " + waiting + " · " + reason) for row in opener["popup"]),
+                                opener["popup"])
+                self.assertIn("[d4] " + prep, reserved["popup"])
+                self.assertIn("[d4] " + prep, "\n".join(reserved["rows"]))
+                member_text = "\n".join(member["rows"] + member["popup"])
+                self.assertNotIn(waiting, member_text)
+                self.assertNotIn(gone, member_text)
+
     def test_9_the_popup_reads_it_by_time(self):
         views = views_for("74", three(["partial", "followup", "final"], ["partial"])) + [plain()]
         model = model_for("74", views)

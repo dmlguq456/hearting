@@ -1081,11 +1081,11 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
         if(rows.length>kept.length){const last=kept.length-1,fit=clip(kept[last],inner-IND-1);kept[last]=[...fit.parts,text('…',key)];}
         top.push(...kept.map(r=>[pad(IND),...r]));
       }
-      // 12-01 (panel tabs): the tab row, `작업 │ 요청 2 │ 기록`, under NOW; the count after `요청` is the requests this session has to answer
+      // 12-01 (panel tabs): the tab row, `작업 │ 소통 2 │ 기록`, under NOW; the count after `소통` is the requests this session has to answer
       // (none: no number). A press on a name shows that tab.
-      // 12-02: `작업 4 │ 요청 2 │ 기록`, the work tab's routes after `작업` (its press reaches the number); short of cells that count goes first.
+      // 12-02: `작업 4 │ 소통 2 │ 기록`, the work tab's routes after `작업` (its press reaches the number); short of cells that count goes first.
       // 12-02 (the person: "작업 요청 기록 탭이 좀 더 누르고 싶게"; the mixed form): no tab is dim, the shown one bold; the count to answer
-      // in the question's rose, bold, whichever tab shows; a green `•` after `요청` while messages came since the person's last input
+      // in the question's rose, bold, whichever tab shows; a green `•` after `소통` while messages came since the person's last input
       // (`messages_new`; short of cells it goes after the work count, the count to answer stays). The row under it, the empty row before, is
       // a rule as long as the tab row: `━` under the shown tab's press cells, the frame's `─` under the rest; still one of the empty rows
       // (`spacers`, the first to go), and a press on it is the tab row's.
@@ -2299,8 +2299,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     //   `다음: [74] 추가 확인`    whose turn is next and what, yellow, the numbers drawn as above.
     // Ended: `결론:`, `남은 이견:` (a `[c2]` in them drawn as a number) and `근거:` (dim) under the number row, the turn rows gone; it stays as a
     // request does (the backend's afterglow). Every row is the backend's word; a press opens MESSAGES, whose top reads the discussion by time.
-    // Short of rows (after the requests' two-row form) the evidence rows go, then the turn rows, then the number rows, then the boxes from the
-    // last (`↓ 1 more` on the last one shown); the boxes go last of the tab's middle, after REQUESTS. Short of cells the title, then a line's text
+    // Short of rows (after the requests' two-row form) the evidence, turns and numbers go, then boxes from the last (`↓ 1 more` on the last
+    // shown). The next turn, then any delivery warnings, stay while the box can stand whole: they go only after the requests' rows, MESSAGES,
+    // MEM, GIT and SHELL have given way, just before REQUESTS' box goes (the row that says whose turn it is never yields to a message row).
+    // The last box goes after REQUESTS. Short of cells the title, then a line's text
     // is cut with `…`, the turn words go before their marks, and the numbers after the first go from the back as PEERS' do (`+1`).
     const discussions=Array.isArray(view.discussions)?view.discussions:[];
     const discKey=()=>zoneHue&&styles.zoned_request?{key:'zoned_request',role:'zone-rule'}:{key:'plain',role:'route'};
@@ -2382,6 +2384,10 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       if(opener||members.length)out.push({kind:'numbers',parts:discNumbers(opener,members,room)});
       if(!done){
         for(const m of members)out.push({kind:'member',parts:discMember(m,room)});
+        for(const m of members){
+          const delivery=clean(m.delivery?.head).trim();
+          if(delivery)out.push({kind:'delivery',parts:cut([pad(2),peerNumber(m),text(' '+delivery,'lvl_y')],room)});
+        }
         const next=d.next&&typeof d.next==='object'?d.next:null,who=next?(Array.isArray(next.who)?next.who:[]).filter(discEntry):[];
         if(next&&(who.length||clean(next.word).trim()))out.push({kind:'next',parts:cut([pad(2),text(clean(next.label||'').trim()+' ','lvl_y'),
           ...who.flatMap((e,i)=>[...(i?[text(' ')]:[]),peerNumber(e)]),text(' '+clean(next.word).trim(),'lvl_y')],room)});
@@ -2393,7 +2399,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       return out;
     };
     const discShown=()=>Math.min(take.DISC_BOXES,discussions.length);
-    const discBoxRows=d=>discRowsOf(d).filter(r=>!(r.kind==='evidence'&&!take.DISC_EVIDENCE||r.kind==='member'&&!take.DISC_MEMBERS||r.kind==='numbers'&&!take.DISC_NUMBERS));
+    const discOptional={evidence:'DISC_EVIDENCE',member:'DISC_MEMBERS',numbers:'DISC_NUMBERS',next:'DISC_NEXT',delivery:'DISC_DELIVERY'};
+    const discBoxRows=d=>discRowsOf(d).filter(r=>!discOptional[r.kind]||take[discOptional[r.kind]]);
     const discSize=()=>!kept.DISCUSSION?0:discussions.slice(0,discShown()).reduce((n,d)=>n+2+discBoxRows(d).length,0);
     const discBlock=()=>{
       const key=discKey(),act='popup:MESSAGES',n=discShown(),hidden=discussions.length-n,block=[];
@@ -2432,8 +2439,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
       {name:'MESSAGES',on:messageTotal>0,max:side?MESSAGES_TAB:MESSAGES_MAX,head:()=>messagesHead(take.MESSAGES),rows:n=>messageRows(n),action:'popup:MESSAGES'},
       // (11-20: the head and every record open the MEM popup, the record pressed first on screen: `popup:MEM:<n>`.)
       {name:'MEM',on:memItems.length>0,max:MEM_MAX,head:()=>sectionHead([],'MEM',[],[[]],true),rows:n=>memItems.slice(0,n).flatMap(memRows),action:'popup:MEM'}];
-    // (12-16: the discussion boxes shown, and whether their evidence, turn and number rows stand: given up by `give` below.)
-    const take={SHELL_TAIL:1,SHELL_TWO:SHELL_MAX,DISC_BOXES:discussions.length,DISC_EVIDENCE:1,DISC_MEMBERS:1,DISC_NUMBERS:1},kept={};
+    // The discussion box count and optional rows give way in the ladder below.
+    const take={SHELL_TAIL:1,SHELL_TWO:SHELL_MAX,DISC_BOXES:discussions.length,DISC_EVIDENCE:1,DISC_MEMBERS:1,DISC_NUMBERS:1,
+      DISC_NEXT:1,DISC_DELIVERY:1},kept={};
     for(const s of SECTIONS){take[s.name]=s.max;kept[s.name]=s.on;}
     // 12-08 (the memo board; the person: "아냐 패널에 전부 동등한 위치로 뜨게해", and no part pushes another out): the tab is laid out as it is
     // without BOARD, the frame's rows and every other part alike; BOARD then stands on a row left over (below), else not at all.
@@ -2919,8 +2927,9 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     give(()=>anyWorkers&&keepWorkers&&!keepNow,()=>{keepWorkers=false;},()=>{keepWorkers=true;},'route');
     give(()=>keepPlace,()=>{keepPlace=false;},()=>{keepPlace=true;},'route');
     give(()=>twoRows,()=>{twoRows=false;},()=>{twoRows=true;},'route');
-    // 12-16: the discussion boxes' own steps, after the requests' two-row form (above): their evidence rows, their turn rows (the `다음:` row still
-    // says whose turn it is), their number rows, then fewer boxes.
+    // 12-16: after the requests' two-row form, shorten the discussion boxes down to the three rows
+    // the one-row REQUESTS box also needs. The next turn gives way before a delivery warning.
+    const discHas=kind=>discussions.slice(0,discShown()).some(d=>discRowsOf(d).some(r=>r.kind===kind));
     give(()=>kept.DISCUSSION&&take.DISC_EVIDENCE>0&&discussions.some(d=>discRowsOf(d).some(r=>r.kind==='evidence')),()=>{take.DISC_EVIDENCE=0;},()=>{take.DISC_EVIDENCE=1;},'disc');
     give(()=>kept.DISCUSSION&&take.DISC_MEMBERS>0&&discussions.some(d=>discRowsOf(d).some(r=>r.kind==='member')),()=>{take.DISC_MEMBERS=0;},()=>{take.DISC_MEMBERS=1;},'disc');
     give(()=>kept.DISCUSSION&&take.DISC_NUMBERS>0,()=>{take.DISC_NUMBERS=0;},()=>{take.DISC_NUMBERS=1;},'disc');
@@ -2958,6 +2967,8 @@ function render({frame=0,since,width,height,side,fill=side,model={},native={},st
     // (Its head comes back only beside a route box that stands, or with none to stand: never in the place of the route box.)
     give(()=>kept.SHELL,()=>{kept.SHELL=false;},()=>{kept.SHELL=kept.ROUTE||!routeTitle;},'route');
     // (12-16: the discussion boxes go after REQUESTS, and REQUESTS never comes back where they cannot: one family.)
+    give(()=>kept.DISCUSSION&&take.DISC_NEXT>0&&discHas('next'),()=>{take.DISC_NEXT=0;},()=>{take.DISC_NEXT=1;},'disc');
+    give(()=>kept.DISCUSSION&&take.DISC_DELIVERY>0&&discHas('delivery'),()=>{take.DISC_DELIVERY=0;},()=>{take.DISC_DELIVERY=1;},'disc');
     give(()=>kept.ROUTE,()=>{kept.ROUTE=false;},()=>{kept.ROUTE=true;},'boxes');
     give(()=>kept.DISCUSSION,()=>{kept.DISCUSSION=false;},()=>{kept.DISCUSSION=true;},'boxes');
     give(()=>keepOptional,()=>{keepOptional=false;},()=>{keepOptional=true;});
@@ -3659,6 +3670,14 @@ function messagesBody({model={},columns=72,cellWidth}={}){
     if(clean(popup.head).trim())out.push(...wrapText(clean(popup.head).trim(),'dim',columns,''));
     const opener=entry(d.opener),members=(Array.isArray(d.members)?d.members:[]).filter(entry);
     if(opener||members.length)out.push([...(opener?[number(opener),text('  '),text('─','dim'),...(members.length?[text(' ')]:[])]:[]),...numbers(members)]);
+    for(const m of members){
+      const delivery=clean(m.delivery?.text).trim();
+      if(!delivery)continue;
+      const peer=number(m),lead=' '.repeat(measure(peer.text)+1);
+      const rows=wrapText(delivery,'dim',columns,lead);
+      rows[0]=[peer,text(' '),...rows[0].slice(1)];
+      out.push(...rows);
+    }
     for(const step of (Array.isArray(popup.timeline)?popup.timeline:[]).filter(x=>x&&typeof x==='object')){
       const who=entry(step.who),lead=[text((clean(step.when).trim()||'     ')+' ','dim'),...(who?[number(who),text(' ')]:[])];
       const to=Array.isArray(step.to)&&step.to.some(entry)?[text(' → ','dim'),...numbers(step.to)]:[];

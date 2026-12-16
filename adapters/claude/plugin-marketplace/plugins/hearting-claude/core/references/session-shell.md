@@ -1701,7 +1701,10 @@ press are the popup's too; one lone Esc within a second of the Esc that closed i
 the shell's, never the native's; a key that starts with Esc, such as Alt+letter or
 Shift+Enter, reaches the native whole), and a draft stays for the next opening. When the
 question being read is replaced by another with nothing typed, `question changed`
-shows once and the first Enter after only clears it. Ordinary typing, including
+shows once and stays up while Enter alone is pressed, however often and even
+across an empty list in between; only engaging the new question (moving,
+choosing, or text that lands) or reopening the popup releases it, and the
+first Enter after that sends as before. Ordinary typing, including
 digits, Enter, Tab and action letters, remains native while it is closed. The
 popup is one layer over the host's own screen: the native's output under it
 keeps arriving in the host's copy, every paint lays the popup again in the same

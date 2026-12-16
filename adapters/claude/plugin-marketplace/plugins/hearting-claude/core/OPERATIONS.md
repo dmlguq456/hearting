@@ -1803,6 +1803,20 @@ record in that session. A resumed input can show that nothing changed only if it
 start of the previous result, request or recovery context. If the archive ends earlier, comparison stops
 there. Later confirmed deliveries still count, and the session continues even without a comparison.
 
+For a later owner request after PASS, when the earlier session ended above the 700K work boundary
+(`context_alert.THRESHOLDS[1]`) and its sealed summary is available, start `fresh:context-boundary`
+with that summary. Bounded context measurement uses Claude transcripts and Codex supervisor logs or
+rollouts; OpenCode and unmeasurable sessions keep the existing resume decision. In-flight recovery and unit
+turns keep their existing session decisions.
+
+A fresh owner session on any harness, for a later request or for a replacement of a later turn, gets the
+route's earlier requests and corrections as one oldest-first list in which the later item holds and which
+outranks saved preferences; a later turn's own request comes after it. A correction is listed as one only when an
+owner is recorded to have received it, including an answer a replacement was started with. A replacement
+follows the request as written unless the recovery context or later history confirms a correction to it.
+Uncertain deliveries appear separately and carry no instructions. The prompt identifies missing registry
+rows, unreadable records and omissions due to size.
+
 ### §5.11. Commit and Push Policy for `<agent-home>`
 
 Fleet's two-hex session numbers have one shared resolver,
@@ -3076,7 +3090,8 @@ neither offered nor counted as remaining work), peer requests still queued for
 delivery to the holder or a live target (an ended target's undeliverable rows are left
 out) — and prints each as a `next=` action (for example
 `next=[e7] waiting 42 min · #1425 review → assign now`); the wait time comes from the
-duty's own earlier observations. `changes=none` does not mean nothing remains: while
+duty's own earlier observations, restarted from the later observation when the
+target's last turn changed between observations. `changes=none` does not mean nothing remains: while
 any next action exists the request names those actions (`assign-next`) and leaves release
 or stop advice out; it repeats each interval while a target is live and unfinished and is
 otherwise sent once per changed state. LAB summary changes mean increases in a group’s
@@ -3426,6 +3441,9 @@ is live, the current attempt on an open route can still await an answer or
 execution, or a result for the session is still in delivery. An open route with
 a BLOCKED owner can still await an answer after its result is acknowledged.
 Retire waits if it cannot verify the process, route or current delivery records.
+If both attempts failed before launch and the workflow ended, the carrier
+can use the route's explicit close to settle the original failure notice.
+Both failures remain on record without a delivery acknowledgement.
 Once those checks find no live work, historical results need no closure or ACK
 proof. The refusal names the work and the reason it still holds the session.
 

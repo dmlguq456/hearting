@@ -81,49 +81,10 @@ printf '{"hook_event_name":"UserPromptSubmit","prompt":"prompt candidate","cwd":
   | AGENT_SESSION_ROLE=worker "$HOOK" > "$TMP/worker.out"
 [ ! -s "$TMP/worker.out" ]
 
-# The declared non-English reply language leads every main-session input, once,
-# with or without candidates. No declaration or English adds nothing.
-run_hook() { # <language> <prompt> <name> [NAME=VALUE]
-  printf '{"hook_event_name":"UserPromptSubmit","prompt":"%s","cwd":"%s","session_id":"lang-%s","turn_id":"turn-%s"}\n' \
-    "$2" "$TMP/project" "$3" "$3" \
-    | env AGENT_HOME="$ROOT" FLEET_NOW_LANG="$1" "${4:-LANG_CASE=1}" "$HOOK" > "$TMP/$3.out"
-}
-run_hook ko 'prompt candidate' ko-hit
-run_hook korean 'zzqx unrelated words' ko-miss
-run_hook ko 'peer finished (runtime-from: unverified)' ko-runtime
-run_hook japanese 'zzqx unrelated words' ja
-run_hook '' 'prompt candidate' none-hit
-run_hook '' 'zzqx unrelated words' none-miss
-run_hook en 'prompt candidate' en-hit
-run_hook en-US 'zzqx unrelated words' en-miss
-run_hook ko 'prompt candidate' ko-worker AGENT_SESSION_ROLE=worker
-run_hook ko 'prompt candidate' ko-child AGENT_DISPATCH_DEPTH=1
-python3 - "$TMP" <<'PY'
-import json, pathlib, sys
-tmp = pathlib.Path(sys.argv[1])
-def context(name):
-    return json.loads((tmp / f"{name}.out").read_text(encoding="utf-8"))["hookSpecificOutput"]["additionalContext"]
-line = "사람에게 보이는 글은 한국어로 씁니다"
-hit = context("ko-hit")
-assert hit.startswith(line) and hit.count(line) == 1 and "Prompt candidate headline" in hit, hit
-for name in ("ko-miss", "ko-runtime"):
-    only = context(name)
-    assert only.startswith(line) and only.count(line) == 1 and "\n" not in only, (name, only)
-assert context("ja").startswith("Write everything the person sees in japanese"), context("ja")
-for name in ("none-hit", "en-hit"):
-    plain = context(name)
-    assert plain.startswith("# Memory candidates") and "Write everything" not in plain, (name, plain)
-for name in ("none-miss", "en-miss", "ko-worker", "ko-child"):
-    assert (tmp / f"{name}.out").read_bytes() == b"", name
-PY
-FLEET_NOW_LANG=ko AGENT_HOME="$ROOT" "$HOOK" --prompt 'prompt candidate' --cwd "$TMP/project" \
-  --session-id cli-ko --runtime test --format text > "$TMP/cli-ko.out"
-[ "$(grep -c '사람에게 보이는 글은 한국어로' "$TMP/cli-ko.out")" = 1 ]
-grep -q 'Prompt candidate headline' "$TMP/cli-ko.out"
-FLEET_NOW_LANG=ko AGENT_HOME="$ROOT" "$HOOK" --prompt 'prompt candidate' --cwd "$TMP/project" \
-  --session-id cli-sub --runtime opencode --format text --subagent > "$TMP/cli-sub.out"
-grep -q 'Prompt candidate headline' "$TMP/cli-sub.out"
-! grep -q '사람에게 보이는 글' "$TMP/cli-sub.out"
+# A declared non-English language adds nothing: no candidates means no output.
+printf '{"hook_event_name":"UserPromptSubmit","prompt":"zzqx unrelated words","cwd":"%s","session_id":"ko-miss","turn_id":"turn-ko"}\n' \
+  "$TMP/project" | AGENT_HOME="$ROOT" FLEET_NOW_LANG=ko "$HOOK" > "$TMP/ko-miss.out"
+[ ! -s "$TMP/ko-miss.out" ]
 
 "$HOOK" --help | grep -q 'capsule candidates'
 echo 'memory recall prompt bridge: PASS'
