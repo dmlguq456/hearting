@@ -382,7 +382,7 @@ class OwnerHistoryTest(unittest.TestCase):
                                     "\n\nRECOVERY\n", self.jobs)
         self.assertEqual([item["text"] for item in self.block(text, "earlier-history")],
                          ["keep the old title", "use format X", "use format Y instead"])
-        self.assertIn("listed after that request in the history above, changes it", text)
+        self.assertIn("If the recovery context or a later history entry confirms a correction", text)
         self.assertLess(text.index("</earlier-history>"), text.index("RECOVERY"))
         # What the recovery context already gives this launch is not listed a second time.
         args = launch(automatic_retry_of=second, route_id=ROUTE_ID, attempt_id="att-" + "c" * 32)
@@ -632,6 +632,15 @@ class OwnerTurnPromptTest(unittest.TestCase):
                                         "jobs.log")
         self.assertIn("turn 2 of this route", text)
         self.assertIn("also fix the README", text)
+
+    def test_recovery_without_a_correction_keeps_the_followup_request(self):
+        recovery = "\n\nThe previous owner reached a usage limit.\n"
+        with mock.patch.object(UC, "taken_over_turn", return_value=(2, "finish the report")):
+            text = UC.owner_turn_prompt(launch(automatic_retry_of=FIRST), self.FRESH, "META", "FULL", recovery,
+                                        "jobs.log")
+        self.assertIn("finish the report", text)
+        self.assertIn("Otherwise follow the request as written.", text)
+        self.assertNotIn("A correction given in the recovery context", text)
 
     def test_a_later_turn_names_its_number_its_request_and_its_scope(self):
         args = launch(continues_attempt_id=FIRST, turn=2, continuation_text="also fix the README")

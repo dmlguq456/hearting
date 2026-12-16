@@ -969,8 +969,8 @@ def owner_turn_prompt(args, plan, metadata_block, prompt, recovery, jobs) -> str
             own=getattr(args, "attempt_id", ""), replaced=args.automatic_retry_of,
             carried=getattr(args, "child_correction_refs", ()))
     if asked and (prior_context or recovery):
-        later += ("A correction given in the recovery context, or listed after that request in the history "
-                  "above, changes it.\n")
+        later += ("If the recovery context or a later history entry confirms a correction to this request, "
+                  "follow the latest confirmed correction. Otherwise follow the request as written.\n")
     return (f"{prompt}{prior_context}{recovery}{later}\nThe earlier owner's session could not be woken ({reason}), "
             "so this attempt starts fresh from the assignment and the recovery context above.\n")
 

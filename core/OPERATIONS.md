@@ -1812,9 +1812,10 @@ turns keep their existing session decisions.
 A fresh owner session on any harness, for a later request or for a replacement of a later turn, gets the
 route's earlier requests and corrections as one oldest-first list in which the later item holds and which
 outranks saved preferences; a later turn's own request comes after it. A correction is listed as one only when an
-owner is recorded to have received it, including an answer a replacement was started with. An uncertain
-delivery is listed apart as not an instruction. A missing registry row, an unreadable record or a size cut
-is named in the prompt rather than silently dropped.
+owner is recorded to have received it, including an answer a replacement was started with. A replacement
+follows the request as written unless the recovery context or later history confirms a correction to it.
+Uncertain deliveries appear separately and carry no instructions. The prompt identifies missing registry
+rows, unreadable records and omissions due to size.
 
 ### §5.11. Commit and Push Policy for `<agent-home>`
 
