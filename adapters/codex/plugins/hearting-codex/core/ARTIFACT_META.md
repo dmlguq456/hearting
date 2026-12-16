@@ -748,48 +748,66 @@ with a hand-over mark the record lacks is listed apart and not counted.
 
 **Registering on Cairn.** With `~/.config/hearting/cairn-register.json`
 (under `$XDG_CONFIG_HOME/hearting/` when that is absolute, as for `show.json`:
-`{"schema_version": 1, "cli_path": "<Cairn's .mjs>", "server_root": "<its
-server folder>"}`, and `"synthetic": true` only in isolated tests), each
-hand-over registers its version on the Cairn server of the same host with one
-command, `node <cli_path> register --root <server_root> --request <file>`
-(contract `cairn.instant-registration/v1`), and makes no laptop copy over ssh:
-Cairn alone brings files to the laptop, so no laptop line or link is printed.
-The request carries the artifact ID and version ID above; a label (`v1`, `v2`,
-... in the order this host first saw the artifact's versions) and the time it
-first saw the version, both fixed then; the project (the artifact root's
-repository ID and the project name); a provisional work, marked so in its
-title, since Hearting names no work of its own (the campaign, with an ID from
-the project and the campaign, or the project's one unsorted work); the page
-title; `--kind` (a document by default); and what the person is asked, `--ask
-review|select|approve` (a new result by default) with `--reason` (a default
-line per kind otherwise); `synthetic` is always a boolean. The attention ID
-follows (project, work, artifact, kind) and stays across versions; the
-registration ID follows (artifact, version, attention). Only the files this
-hand-over chose go, in `reading/`, with the request beside it; journals,
-reports, reviews, session records, `show.json`, the access log and absolute
-paths never do, and a source under `/tmp`, `/var/tmp` or `/dev/shm` is not
-registered. Before the first call the request and a real copy of the files are
-fixed in `~/.local/state/hearting/show/cairn/pending/<server root key>/
-<registration ID>/` (0700, files 0600) and checked against the manifest before
-every call; a copy that differs is not registered as that version. Exit 0 with
-`ok`, `stored` or `duplicate`, the same registration ID and a positive
-sequence counts as received: the fixed copy is removed and `bundles.json`
-keeps the registration ID, sequence and time. Waiting copies and receipts are
-apart for each server root: a receipt in one is never one in another. Exit 2
-or 4 is kept as refused with Cairn's reason and is not repeated by itself;
-anything else (busy, a failed or missing command, no answer in time, an
-unreadable answer or another ID) waits. A hand-over registers its own version
-first; then it, `--status`, and the entrance refresh worker once its own work
-is done and its ownership released, try what waits once more, within a time
-limit and with the same request (no daemon, no polling; without a setting the
-worker's turn is one file check). The same (artifact, version, attention)
-handed again keeps its first request word for word (once received, nothing is
-called), and the line and `--json` (`not_taken`) name this call's reason, kind
-or title that it does not carry; another `--ask` is another request. Received
-on the server is not arrived on the laptop. Without the file nothing above
+`{"schema_version": 1, "cli_path": "<Cairn's .mjs, an existing file>",
+"server_root": "<its server folder>"}`, and `"synthetic": true` only in
+isolated tests), each hand-over registers its version on the Cairn server of
+the same host with one command, `node <cli_path> register --root <server_root>
+--request <file>` (contract `cairn.instant-registration/v1`; the command gets
+only PATH, HOME, LANG, LC_*, TZ, TMPDIR and, when the caller has it,
+CAIRN_WORK_HOME_ALLOW_SYNTHETIC), and makes no laptop copy over ssh: Cairn
+alone brings files to the laptop, so no laptop line or link is printed.
+**What goes** is what the entry page reaches through its references, the set
+a single page hands over, also when a folder was handed: a folder's other
+files (journals, reports, reviews, notes) stay here, and the output counts
+them. The version ID is that set's bundle hash. The request carries it with
+the artifact ID above; a label (`v1`, `v2`, ... in the order this host first
+saw the artifact's versions) and the time it first saw the version; the
+project (the artifact root's repository ID and the project name); a
+provisional work, marked so in its title, since Hearting names no work of its
+own (the campaign, with an ID from the project and the campaign, or the
+project's one unsorted work); the page title; `--kind` (a document by
+default); and what the person is asked, `--ask review|select|approve` (a new
+result by default) with `--reason` (a default line per kind otherwise);
+`synthetic` is always a boolean. The attention ID follows (project, work,
+artifact, kind) and stays across versions; the registration ID follows
+(artifact, version, attention). No absolute path, `show.json` or access log
+goes in, and an entry page under `/tmp`, `/var/tmp` or `/dev/shm` is not
+registered. **One record per registration** is the only truth about it:
+`~/.local/state/hearting/show/cairn/records/<artifact key>/<server root
+key>/<registration ID>.json`, written whole and moved into place, with the
+request first made (word for word), its label, first-seen time, state and
+sequence; `bundles.json` holds no Cairn state, only each page's pointer to its
+last registration (`cairn/pages/<token>.json`), and the output reads the
+record each time. A state only moves forward: received is never replaced, and
+refused stays until the page is handed over again. Before the first call the
+request and a real copy of the sent files wait in `cairn/pending/<server root
+key>/<registration ID>/` (0700, files 0600), checked against the record before
+every call; only a copy whose contents really differ is not sent as that
+version. Exit 0 with one stdout line of JSON saying `ok`, `stored` or
+`duplicate`, the same registration ID and a positive sequence counts as
+received; the copy goes, the record and its request stay. Exit 2 or 4 is kept
+as refused with Cairn's reason; anything else waits. The time limit holds even
+when the command leaves a child holding its output. Registrations are apart
+for each server root. A hand-over registers its own version first; then it,
+`--status`, and the entrance refresh worker once its own work is done and its
+ownership released, try what waits once more, least recently tried first,
+within a time limit (no daemon, no polling; without a setting the worker's
+turn is one file check). The same (artifact, version, attention) handed again
+keeps its first request (once received, nothing is called), and the line and
+`--json` (`not_taken`) name this call's reason, kind or title it does not
+carry; another `--ask` is another request. A record or copy that cannot be
+read or written now (permissions, a full disk, an I/O error, broken contents)
+is left as it is and the registration waits, in one line; a broken record is
+rebuilt from its waiting copy's request when one is there. Nothing on the
+Cairn side fails `hearting show` or `--status`: the links and the rest of the
+output always come. Refused copies go after seven days and half-made ones
+after one; records stay, and what still waits is never tidied. Received on
+the server is not arrived on the laptop. Without the file nothing above
 changes; a file that cannot be used is one setting-error line, nothing is
 registered or guessed, no laptop copy is made and what waits is left as it is.
-`harness config status` reads the file beside `show.json`.
+`harness config status` reads the file beside `show.json`. An OpenCode v1
+worker sees its own masked XDG folders, not this setting, so a page it hands
+over is not registered.
 
 **After a reboot** the server starts again at the next `hearting show` or
 `--status`, at the same address. No boot unit is installed: that would add an

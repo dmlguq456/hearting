@@ -1579,10 +1579,8 @@ def _retry_cairn_registrations() -> None:
     """
     try:
         import cairn_register
-        if not cairn_register.waiting_here():
-            return
-        import page_delivery
-        page_delivery.retry_cairn_waiting()
+        if cairn_register.waiting_here():
+            cairn_register.retry_waiting()
     except Exception:  # noqa: BLE001 -- never part of the refresh
         pass
 

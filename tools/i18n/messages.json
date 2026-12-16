@@ -4462,6 +4462,10 @@
    "en": "Cairn setting error — {detail} ({path}). Nothing is registered",
    "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않음"
   },
+  "show.cairn.deferred": {
+   "en": "Cairn registration deferred — {count} records or waiting copies could not be read or written; left as they are and tried again at the next `hearting show`",
+   "ko": "케언 등록 미룸 — 기록 · 대기 사본 {count}개를 읽거나 쓰지 못함. 옮기거나 지우지 않고 다음 `hearting show` 때 다시 시도"
+  },
   "show.cairn.field.kind": {
    "en": "kind",
    "ko": "자료 종류"
@@ -4481,6 +4485,10 @@
   "show.cairn.pending": {
    "en": "Cairn registration waiting — {reason}. Tried again at the next `hearting show`",
    "ko": "케언 등록 대기 — {reason}. 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.problem.cli-missing": {
+   "en": "\"cli_path\" is not a file",
+   "ko": "\"cli_path\"가 파일이 아님"
   },
   "show.cairn.problem.json": {
    "en": "not valid JSON",
@@ -4506,6 +4514,10 @@
    "en": "\"synthetic\" must be true or false",
    "ko": "\"synthetic\"은 true 또는 false여야 함"
   },
+  "show.cairn.problem.unreadable": {
+   "en": "cannot be read",
+   "ko": "읽을 수 없음"
+  },
   "show.cairn.project.none": {
    "en": "Outside any project",
    "ko": "프로젝트 밖 자료"
@@ -4513,6 +4525,10 @@
   "show.cairn.refused": {
    "en": "Cairn registration refused — {reason}",
    "ko": "케언 등록 거절 — {reason}"
+  },
+  "show.cairn.skipped": {
+   "en": "Not sent to Cairn: {count} files the entry page does not reach (they still open at the address above)",
+   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 {count}개(위 주소에서는 그대로 열림)"
   },
   "show.cairn.unsent": {
    "en": "Not registered on Cairn — {reason}",
@@ -4525,6 +4541,18 @@
   "show.cairn.why.copy-changed": {
    "en": "the waiting copy no longer matches; hand it over again to fix and register it anew",
    "ko": "대기 사본이 처음과 달라짐 — 다시 건네면 새로 고정해 등록"
+  },
+  "show.cairn.why.deferred-copy": {
+   "en": "the waiting copy could not be read or written, so it waits for now",
+   "ko": "대기 사본을 읽거나 쓰지 못해 이번에는 미룸"
+  },
+  "show.cairn.why.deferred-error": {
+   "en": "the registration step stopped on an error, so it waits for now",
+   "ko": "등록 단계가 오류로 멈춰 이번에는 미룸"
+  },
+  "show.cairn.why.deferred-record": {
+   "en": "the registration record could not be read or written, so it waits for now",
+   "ko": "등록 기록을 읽거나 쓰지 못해 이번에는 미룸"
   },
   "show.cairn.why.error": {
    "en": "the registration command failed",
@@ -4541,6 +4569,14 @@
   "show.cairn.why.mismatch": {
    "en": "the answer named another registration",
    "ko": "응답의 등록 ID가 다름"
+  },
+  "show.cairn.why.no-copy": {
+   "en": "the waiting copy is gone; hand it over again to register it",
+   "ko": "대기 사본이 없음 — 다시 건네면 등록"
+  },
+  "show.cairn.why.no-record": {
+   "en": "no registration record; hand it over again to register it",
+   "ko": "등록 기록이 없음 — 다시 건네면 등록"
   },
   "show.cairn.why.rejected": {
    "en": "the request was refused",

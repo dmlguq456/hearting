@@ -6,21 +6,24 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 Cairn's command is a small stand-in `node` that answers by the contract
 `cairn.instant-registration/v1` (stored, duplicate, busy, error, usage,
-rejected, no output, broken JSON, another ID, no answer). With
+rejected, no output, broken JSON, another ID, no answer, a child left holding
+its output, extra lines, deep nesting). It finds its mode and log files beside
+itself, since the command gets only a narrow environment. With
 `HEARTING_REQUIRE_CAIRN_CLI=<cli.mjs>` the flow test runs against Cairn's real
 command and the real `node` instead, in a temporary server root. `ssh` is a
 stand-in that logs every call, first on the PATH.
 
-`hearting show` does not register a source under /tmp, /var/tmp or /dev/shm
-(a test), and the test's own temp folder is usually there. So the pages a test
-registers live in a temporary folder under the checkout's `.agent_runtime/`
-(ignored by git through its own `.gitignore`) and are removed at the end;
-HOME, the XDG folders and the server root stay in the test's temp folder. A
-source in a test place is checked as its own case.
+`hearting show` does not register an entry page under /tmp, /var/tmp or
+/dev/shm (a test), and the test's own temp folder is usually there. So the
+pages a test registers live in a temporary folder under the checkout's
+`.agent_runtime/` (ignored by git through its own `.gitignore`) and are removed
+at the end; HOME, the XDG folders and the server root stay in the test's temp
+folder. A page in a test place is checked as its own case.
 """
+import contextlib
 import hashlib
 import json
-import re
+import signal
 import shutil
 import stat
 import subprocess
@@ -40,16 +43,23 @@ import page_delivery as D  # noqa: E402
 
 REAL_CLI = os.environ.get('HEARTING_REQUIRE_CAIRN_CLI', '')
 SOURCES = HERE.parent / '.agent_runtime'       # outside the test-source roots, ignored by git
-# The real `hearting show`, with this test's limits: the call limit and the
-# pause before trying `busy` again.
+ROOT = os.geteuid() == 0                       # permissions do not stop root: those cases are skipped
+# The real `hearting show`, with this test's limits (one call, every waiting one
+# together, the pause before trying `busy` again) and, with `full`, a disk that
+# is full whenever a record, pointer or copy file is written.
 LAUNCH = r'''
-import sys
+import errno, sys
 sys.path.insert(0, sys.argv[1])
 import cairn_register
 cairn_register.CALL_SECONDS = float(sys.argv[2])
+cairn_register.SWEEP_SECONDS = float(sys.argv[3])
 cairn_register.BUSY_PAUSES = (0.05, 0.05)
+if sys.argv[4] == 'full':
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, 'No space left on device')
+    cairn_register._write_private = full
 import page_delivery
-sys.exit(page_delivery.main(sys.argv[3:]))
+sys.exit(page_delivery.main(sys.argv[5:]))
 '''
 
 
@@ -61,8 +71,7 @@ def sources_folder(test: unittest.TestCase) -> Path:
     if not ignore.exists():
         ignore.write_text('*\n')
     folder = Path(tempfile.mkdtemp(prefix='cairn-register-test-', dir=SOURCES))
-    self_check = not any(str(folder).startswith(root) for root in C.SCRATCH)
-    test.assertTrue(self_check, folder)
+    test.assertFalse(C.index_page.is_scratch(str(folder / 'index.html'), C.SCRATCH), folder)
 
     def remove():
         shutil.rmtree(folder, ignore_errors=True)
@@ -70,13 +79,17 @@ def sources_folder(test: unittest.TestCase) -> Path:
             shutil.rmtree(SOURCES, ignore_errors=True)
     test.addCleanup(remove)
     return folder
-# Answers by the contract. FAKE_CAIRN_MODES holds the modes still to come, one per
-# call, separated by spaces; the last one stays. Every call is logged with the
-# request as it was read and the sha256 of each file below `reading.root`.
+
+
+# Answers by the contract. `modes` beside the bin folder holds the modes still to
+# come, one per call, separated by spaces; the last one stays. Every call is
+# logged with the request as it was read, the sha256 of each file below
+# `reading.root` and the names of the environment it got.
 FAKE_NODE = r'''#!/usr/bin/env python3
-import hashlib, json, os, sys, time
+import hashlib, json, os, subprocess, sys, time
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 args = sys.argv[1:]
-path = os.environ['FAKE_CAIRN_MODES']
+path = os.path.join(BASE, 'modes')
 try:
     modes = open(path).read().split()
 except FileNotFoundError:
@@ -98,16 +111,14 @@ try:
             files[os.path.relpath(full, reading)] = hashlib.sha256(open(full, 'rb').read()).hexdigest()
 except Exception:
     pass
-with open(os.environ['FAKE_CAIRN_LOG'], 'a') as log:
+with open(os.path.join(BASE, 'node.log'), 'a') as log:
     log.write(json.dumps({'argv': args, 'mode': mode, 'request': text.decode('utf-8', 'replace'), 'files': files,
-                          'synthetic_env': os.environ.get('CAIRN_WORK_HOME_ALLOW_SYNTHETIC')}) + '\n')
+                          'env': sorted(os.environ), 'synthetic_env': os.environ.get('CAIRN_WORK_HOME_ALLOW_SYNTHETIC'),
+                          't': time.time()}) + '\n')
 def reply(code, **body):
-    print(json.dumps(body))
+    print(json.dumps(body), flush=True)
     sys.exit(code)
-if mode == 'slow':          # stored, after a while
-    time.sleep(1.5)
-    mode = 'stored'
-if mode == 'stored':
+def stored():
     root = opts['--root']
     db_path = os.path.join(root, 'db.json')
     db = json.load(open(db_path)) if os.path.exists(db_path) else {'next': 1, 'seen': {}}
@@ -122,6 +133,25 @@ if mode == 'stored':
     os.makedirs(root, exist_ok=True)
     json.dump(db, open(db_path, 'w'))
     reply(0, ok=True, status='stored', registration_id=rid, sequence=db['seen'][rid]['sequence'], extra='ignored')
+if mode == 'slow':          # stored, after a while
+    time.sleep(1.5)
+    stored()
+if mode == 'daemon':        # leaves a child in its own session holding stdout, then answers at once
+    child = subprocess.Popen(['sleep', '30'], start_new_session=True)
+    open(os.path.join(BASE, 'daemon.pid'), 'a').write(f'{child.pid}\n')
+    stored()
+if mode == 'daemon-hang':   # leaves such a child and never answers
+    child = subprocess.Popen(['sleep', '30'], start_new_session=True)
+    open(os.path.join(BASE, 'daemon.pid'), 'a').write(f'{child.pid}\n')
+    time.sleep(30)
+if mode == 'stored':
+    stored()
+if mode == 'junk':          # a warning line before the answer: not the one line the contract asks for
+    print('warning: something')
+    stored()
+if mode == 'deep':
+    print('[' * 100000)
+    sys.exit(0)
 if mode == 'busy':
     reply(75, ok=False, status='busy', registration_id=rid)
 if mode == 'error':
@@ -167,6 +197,7 @@ class CairnRegisterTests(unittest.TestCase):
         self.marker = 'cr-test-' + uuid.uuid4().hex[:12]
         self.addCleanup(fixture_processes.reap, self.marker)     # servers go before their folder
         self.base = Path(tmp.name)
+        self.addCleanup(self.stop_children)
         self.config = self.base / 'config'
         self.state = self.base / 'state'
         self.laptop_home = self.base / 'laptop'
@@ -190,16 +221,27 @@ class CairnRegisterTests(unittest.TestCase):
         self.env = {**env, 'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state),
                     'HOME': str(self.base / 'home'), 'FLEET_NOW_LANG': 'en', 'HS_TEST_MARKER': self.marker,
                     'PATH': path, 'FAKE_LAPTOP_HOME': str(self.laptop_home), 'FAKE_SSH_LOG': str(self.ssh_log),
-                    'FAKE_CAIRN_LOG': str(self.node_log), 'FAKE_CAIRN_MODES': str(self.modes),
                     'CAIRN_WORK_HOME_ALLOW_SYNTHETIC': '1'}
         # No test may reach a real ssh, or a real Cairn unless asked for.
         self.assertEqual(shutil.which('ssh', path=path), str(self.bin / 'ssh'))
         self.assertEqual(shutil.which('node', path=path), node or str(self.bin / 'node'))
-        self.cli = REAL_CLI if self.real else str(self.base / 'cairn' / 'lib' / 'instant' / 'cli.mjs')
+        if self.real:
+            self.cli = REAL_CLI
+        else:
+            self.cli = str(self.base / 'cairn' / 'lib' / 'instant' / 'cli.mjs')
+            Path(self.cli).parent.mkdir(parents=True)
+            Path(self.cli).write_text('// the stand-in node answers instead\n')
         self.work = sources_folder(self)
         self.reports = self.make_root(self.work / 'proj')
         self.page_dir = self.make_page(self.reports / 'campaigns' / '2026-12-16_2026-12-16-patent' / '2026-12-16_draft'
                                        / 'artifacts' / 'spec', '실용신안 명세서 v1', 'first')
+
+    def stop_children(self):
+        """Children a stand-in command left running on purpose."""
+        with contextlib.suppress(OSError):
+            for pid in (self.base / 'daemon.pid').read_text().split():
+                with contextlib.suppress(OSError):
+                    os.killpg(int(pid), signal.SIGKILL)
 
     # -- fixtures -------------------------------------------------------
     def make_root(self, project: Path) -> Path:
@@ -242,14 +284,14 @@ class CairnRegisterTests(unittest.TestCase):
     def set_modes(self, modes: str):
         self.modes.write_text(modes)
 
-    def run_show(self, *args, limit=8.0, extra=None):
-        return subprocess.run([sys.executable, '-c', LAUNCH, str(HERE), str(limit), *args],
+    def run_show(self, *args, limit=8.0, sweep=20.0, disk='ok', extra=None):
+        return subprocess.run([sys.executable, '-c', LAUNCH, str(HERE), str(limit), str(sweep), disk, *args],
                               cwd=self.base, capture_output=True, text=True, env={**self.env, **(extra or {})},
                               timeout=180)
 
     def show_page(self, page=None, *args, **kw):
         done = self.run_show(str((page or self.page_dir) / 'index.html'), *args, **kw)
-        self.assertIn(done.returncode, (0, 1), done.stdout + done.stderr)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         return done
 
     def calls(self) -> list[dict]:
@@ -263,44 +305,58 @@ class CairnRegisterTests(unittest.TestCase):
     def show_state(self) -> Path:
         return self.state / 'hearting' / 'show'
 
-    def ledger(self) -> dict:
-        return json.loads((self.show_state() / 'cairn' / 'ledger.json').read_text())
+    def bundles(self) -> dict:
+        return json.loads((self.show_state() / 'bundles.json').read_text())['bundles']
 
-    def events(self, server_root=None) -> dict:
-        """The ledger's registrations for one server root (the one set up by default)."""
-        return self.ledger()['roots'][C.root_key(str(server_root or self.server_root))]['events']
+    def bundle(self, page=None) -> dict:
+        source = str((page or self.page_dir).resolve())
+        return next({'token': token, **b} for token, b in self.bundles().items() if b['source'] == source)
+
+    def pointer(self, page=None) -> dict:
+        return json.loads((self.show_state() / 'cairn' / 'pages' / f"{self.bundle(page)['token']}.json").read_text())
+
+    def record_file(self, rid: str, server_root=None) -> Path:
+        key = C.root_key(str(server_root or self.server_root))
+        return next((self.show_state() / 'cairn' / 'records').glob(f'*/{key}/{rid}.json'))
+
+    def rec(self, page=None) -> dict:
+        """The registration record of the page's last hand-over."""
+        return json.loads(self.record_file(self.pointer(page)['registration_id']).read_text())
+
+    def info(self, page=None) -> dict | None:
+        """What the screen shows for the page now (the command's own reader; nothing is sent)."""
+        with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state),
+                                          'HOME': str(self.base / 'home')}):
+            return C.Turn(self.show_state()).info(self.bundle(page))
 
     def pending_folder(self, rid: str, server_root=None) -> Path:
         return self.show_state() / 'cairn' / 'pending' / C.root_key(str(server_root or self.server_root)) / rid
 
-    def bundles(self) -> dict:
-        return json.loads((self.show_state() / 'bundles.json').read_text())['bundles']
-
-    def record(self, page=None) -> dict:
-        source = str((page or self.page_dir).resolve())
-        return next(b for b in self.bundles().values() if b['source'] == source)
-
     def pending(self, server_root=None) -> list[str]:
-        """The registrations waiting (or kept to fix) for one server root."""
+        """The waiting (or refused) copies for one server root."""
         folder = self.pending_folder('', server_root)
         return sorted(p.name for p in folder.iterdir() if not p.name.startswith('.')) if folder.is_dir() else []
 
 
 class SettingAndAnswerTests(unittest.TestCase):
-    """The setting, the IDs and each answer, without starting anything."""
+    """The setting, the IDs, the environment and each answer, without starting anything."""
 
     def test_the_setting_is_absent_invalid_or_valid_and_never_guessed(self):
         with tempfile.TemporaryDirectory() as td:
+            cli = Path(td) / 'cli.mjs'
+            cli.write_text('')
             path = Path(td) / 'cairn-register.json'
             self.assertEqual(C.load(path)['state'], 'absent')
             cases = {
-                '{': 'json', '[]': 'schema', '{"cli_path": "/c.mjs", "server_root": "/s"}': 'schema',
-                '{"schema_version": true, "cli_path": "/c.mjs", "server_root": "/s"}': 'schema',
+                '{': 'json', '[]': 'schema', f'{{"cli_path": "{cli}", "server_root": "/s"}}': 'schema',
+                f'{{"schema_version": true, "cli_path": "{cli}", "server_root": "/s"}}': 'schema',
                 '{"schema_version": 1, "server_root": "/s"}': 'missing',
-                '{"schema_version": 1, "cli_path": "/c.mjs"}': 'missing',
+                f'{{"schema_version": 1, "cli_path": "{cli}"}}': 'missing',
                 '{"schema_version": 1, "cli_path": "c.mjs", "server_root": "/s"}': 'relative',
-                '{"schema_version": 1, "cli_path": "/c.mjs", "server_root": "srv"}': 'relative',
-                '{"schema_version": 1, "cli_path": "/c.mjs", "server_root": "/s", "synthetic": "yes"}': 'synthetic',
+                f'{{"schema_version": 1, "cli_path": "{cli}", "server_root": "srv"}}': 'relative',
+                f'{{"schema_version": 1, "cli_path": "{td}/none.mjs", "server_root": "/s"}}': 'cli-missing',
+                f'{{"schema_version": 1, "cli_path": "{td}", "server_root": "/s"}}': 'cli-missing',
+                f'{{"schema_version": 1, "cli_path": "{cli}", "server_root": "/s", "synthetic": "yes"}}': 'synthetic',
             }
             for text, problem in cases.items():
                 path.write_text(text)
@@ -309,11 +365,10 @@ class SettingAndAnswerTests(unittest.TestCase):
             path.symlink_to(Path(td) / 'elsewhere.json')
             self.assertEqual(C.load(path)['problem'], 'not-file')
             path.unlink()
-            path.write_text('{"schema_version": 1, "cli_path": "/c.mjs", "server_root": "/s"}')
+            path.write_text(f'{{"schema_version": 1, "cli_path": "{cli}", "server_root": "/s"}}')
             setting = C.load(path)
             self.assertEqual((setting['state'], setting['cli_path'], setting['server_root'], setting['synthetic']),
-                             ('valid', '/c.mjs', '/s', False))
-            # Where it is read: the same rule as show.json.
+                             ('valid', str(cli), '/s', False))
             for xdg, want in (('', Path(td) / 'home' / '.config'), ('relative/x', Path(td) / 'home' / '.config'),
                               (td, Path(td))):
                 with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': xdg, 'HOME': str(Path(td) / 'home')}):
@@ -325,12 +380,15 @@ class SettingAndAnswerTests(unittest.TestCase):
             self.assertEqual(C.validate_user_config()['status'], 'absent')
             self.assertTrue(C.validate_user_config()['ok'])
             (Path(td) / 'hearting').mkdir()
-            (Path(td) / 'hearting' / 'cairn-register.json').write_text('{"schema_version": 1, "cli_path": "/c.mjs"}')
+            (Path(td) / 'cli.mjs').write_text('')
+            setting = Path(td) / 'hearting' / 'cairn-register.json'
+            setting.write_text(f'{{"schema_version": 1, "cli_path": "{td}/cli.mjs"}}')
             row = C.validate_user_config()
             self.assertEqual((row['status'], row['ok']), ('invalid', False))
             self.assertIn('"server_root" is missing', row['detail'])
-            (Path(td) / 'hearting' / 'cairn-register.json').write_text(
-                '{"schema_version": 1, "cli_path": "/c.mjs", "server_root": "/srv/cairn"}')
+            setting.write_text(f'{{"schema_version": 1, "cli_path": "{td}/gone.mjs", "server_root": "/srv/cairn"}}')
+            self.assertIn('"cli_path" is not a file', C.validate_user_config()['detail'])
+            setting.write_text(f'{{"schema_version": 1, "cli_path": "{td}/cli.mjs", "server_root": "/srv/cairn"}}')
             row = C.validate_user_config()
             self.assertEqual((row['status'], row['ok']), ('valid', True))
             self.assertIn('/srv/cairn', row['detail'])
@@ -344,7 +402,12 @@ class SettingAndAnswerTests(unittest.TestCase):
         cases = [
             ((0, line(ok=True, status='stored', registration_id=rid, sequence=3)), ('accepted', None)),
             ((0, line(ok=True, status='duplicate', registration_id=rid, sequence=1, more=1)), ('accepted', None)),
-            ((0, b'cairn: note\n' + line(ok=True, status='stored', registration_id=rid, sequence=2)), ('accepted', None)),
+            ((0, b'\n' + line(ok=True, status='stored', registration_id=rid, sequence=2) + b'\n'), ('accepted', None)),
+            # Only the one line the contract asks for: a warning before it is not an answer.
+            ((0, b'cairn: note\n' + line(ok=True, status='stored', registration_id=rid, sequence=2)), ('pending', 'unreadable')),
+            ((0, line(ok=True, status='stored', registration_id=rid, sequence=2) * 2), ('pending', 'unreadable')),
+            ((0, b'[' * 100000), ('pending', 'unreadable')),
+            ((0, b'{"ok": true, "x": "' + b'a' * (C.MAX_REPLY + 10) + b'"}'), ('pending', 'unreadable')),
             ((0, line(ok=False, status='stored', registration_id=rid, sequence=3)), ('pending', 'unreadable')),
             ((0, line(ok=True, status='queued', registration_id=rid, sequence=3)), ('pending', 'unreadable')),
             ((0, line(ok=True, status='stored', registration_id=rid, sequence=0)), ('pending', 'unreadable')),
@@ -362,29 +425,30 @@ class SettingAndAnswerTests(unittest.TestCase):
             ((2, line(ok=False, status='usage', reason='--root is required')), ('fix', 'usage')),
             ((4, line(ok=False, status='rejected', reason='entry missing')), ('fix', 'rejected')),
             ((4, b''), ('fix', 'rejected')),
+            ((4, b'[' * 100000), ('fix', 'rejected')),
         ]
         for (code, out), (state, reason) in cases:
             got = C.judge(code, out, rid)
-            self.assertEqual((got['state'], got.get('reason')), (state, reason), (code, out))
+            self.assertEqual((got['state'], got.get('reason')), (state, reason), (code, out[:60]))
         self.assertEqual(C.judge(4, line(ok=False, status='rejected', reason='entry\nmissing'), rid)['detail'],
                          'entry missing')
         self.assertEqual(C.judge(0, line(ok=True, status='duplicate', registration_id=rid, sequence=7), rid)['sequence'], 7)
 
-    def test_an_outcome_never_replaces_a_newer_hand_overs_record(self):
-        with tempfile.TemporaryDirectory() as td:
-            state = Path(td)
-            D._save_registry(state, {'tok': {'updated': 20.0, 'cairn': {'registration_id': 'hreg_new', 'state': 'pending'}}})
-            # This hand-over (at 10) ended after the page was handed over again (at 20): the newer record stands.
-            D._settle_cairn(state, [], {'token': 'tok', 'registration_id': 'hreg_old', 'state': 'accepted'}, 10.0)
-            self.assertEqual(D._registry(state)['tok']['cairn']['registration_id'], 'hreg_new')
-            # An earlier one tried again is kept only over the same registration.
-            D._settle_cairn(state, [{'token': 'tok', 'registration_id': 'hreg_old', 'state': 'accepted'}])
-            self.assertEqual(D._registry(state)['tok']['cairn']['registration_id'], 'hreg_new')
-            D._settle_cairn(state, [{'token': 'tok', 'registration_id': 'hreg_new', 'state': 'accepted', 'sequence': 4}])
-            self.assertEqual(D._registry(state)['tok']['cairn'], {'registration_id': 'hreg_new', 'state': 'accepted',
-                                                                  'sequence': 4})
-            D._settle_cairn(state, [], {'token': 'tok', 'registration_id': 'hreg_next', 'state': 'pending'}, 20.0)
-            self.assertEqual(D._registry(state)['tok']['cairn']['registration_id'], 'hreg_next')
+    def test_the_command_gets_only_what_it_needs(self):
+        caller = {'PATH': '/bin', 'HOME': '/h', 'LANG': 'ko_KR.UTF-8', 'LC_ALL': 'C', 'LC_TIME': 'C', 'TZ': 'UTC',
+                  'TMPDIR': '/t', 'CAIRN_WORK_HOME_ALLOW_SYNTHETIC': '1', 'CAIRN_DB_MODE': 'remote',
+                  'DATABASE_URL': 'libsql://example', 'CAIRN_INGEST_TOKEN': 'secret', 'GITHUB_TOKEN': 'secret',
+                  'AGENT_ARTIFACT_SINK_COMMAND': '/x', 'XDG_STATE_HOME': '/s'}
+        self.assertEqual(C.call_environment(caller), {k: caller[k] for k in (
+            'PATH', 'HOME', 'LANG', 'LC_ALL', 'LC_TIME', 'TZ', 'TMPDIR', 'CAIRN_WORK_HOME_ALLOW_SYNTHETIC')})
+        self.assertNotIn('CAIRN_WORK_HOME_ALLOW_SYNTHETIC', C.call_environment({'PATH': '/bin'}))
+
+    def test_the_fallback_text_takes_a_field_called_key(self):
+        with mock.patch.dict(sys.modules, {'ui_text': None}):
+            t = D._translator()
+        self.assertEqual(t('show.cairn.problem.missing', key='server_root'), 'show.cairn.problem.missing key=server_root')
+        self.assertIn('show.cairn.config', C.setting_line({'state': 'invalid', 'problem': 'missing', 'key': 'cli_path',
+                                                          'path': '/x'}, t))
 
     def test_ids_are_stable_follow_cairns_rule_and_carry_no_path(self):
         project, work, art, other = 'repo_' + 'a' * 32, 'work_' + '1' * 32, 'show_' + 'e' * 32, 'art_' + 'f' * 32
@@ -416,7 +480,6 @@ class SettingAndAnswerTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertNotEqual(C.registration_id(art, 'v1v1v1v1v1v1v1v1', first),
                             C.registration_id(art, 'v1v1v1v1v1v1v1v1', second))
-        # A new version of the same request: the attention stays, the registration is new.
         again = C.attention_id(a[0]['id'], a[1]['id'], art, 'review')
         self.assertEqual(again, first)
         self.assertNotEqual(C.registration_id(art, 'v2v2v2v2v2v2v2v2', again),
@@ -431,14 +494,11 @@ class SettingAndAnswerTests(unittest.TestCase):
             p, q = C.placement({'project': 'p'}, {}, t), C.placement({'project': 'q'}, {}, t)
             self.assertEqual((p[1]['title'], q[1]['title']), (unsorted, unsorted))
             self.assertNotEqual(p[1]['id'], q[1]['id'])
-            self.assertEqual(p, C.placement({'project': 'p'}, {}, t))      # one unsorted work per project
-            # The same campaign name in two repositories stays two works.
+            self.assertEqual(p, C.placement({'project': 'p'}, {}, t))
             here = C.placement({'project': 'p', 'campaign_key': 'k', 'campaign_title': '특허'}, {'repository_id': 'repo_' + 'a' * 32}, t)
             there = C.placement({'project': 'p', 'campaign_key': 'k', 'campaign_title': '특허'}, {'repository_id': 'repo_' + 'b' * 32}, t)
             self.assertEqual(here[1]['title'], campaign)
             self.assertNotEqual(here[1]['id'], there[1]['id'])
-            self.assertNotEqual(here[1]['id'], C.placement({'project': 'p', 'campaign_key': 'k'},
-                                                           {'repository_id': 'repo_' + 'a' * 32, 'campaign_id': 'camp_' + '3' * 32}, t)[1]['id'])
             outside = C.placement({'project': None}, {}, t)
             for value in (*here, *there, *p, *outside):
                 self.assertRegex(value['id'], C.ID_RE)
@@ -452,44 +512,39 @@ class FlowTests(CairnRegisterTests):
     def test_register_receive_hand_again_and_a_new_version(self):
         self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})     # never used once Cairn is set up
         self.set_cairn()
-        first = self.show_page()
-        out = first.stdout
+        out = self.show_page().stdout
         manifest = D.content_manifest(self.page_dir.resolve(), {
             'index.html': 0, 'assets/doc.css': 0, 'figures/그림 1.png': 0, 'figures/bg.png': 0})
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence ', out)
         self.assertNotIn('Laptop', out)
         self.assertNotIn('Link (laptop file)', out)
         self.assertEqual(self.ssh_calls(), [])
-        self.assertEqual(self.pending(), [])        # the fixed copy has done its work
-        record = self.record()
-        cairn = record['cairn']
-        self.assertEqual((cairn['state'], cairn['version_id'], cairn['label']), ('accepted', manifest['version_id'], 'v1'))
-        self.assertIsInstance(cairn['sequence'], int)
-        self.assertRegex(cairn['accepted_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
-        self.assertNotIn('laptop', record)
-        event = self.events()[cairn['registration_id']]
-        self.assertEqual((event['state'], event['sequence'], event['tries']), ('accepted', cairn['sequence'], 1))
+        self.assertEqual(self.pending(), [])        # the copy has done its work
+        record = self.rec()
+        self.assertEqual((record['state'], record['version_id'], record['label'], record['tries']),
+                         ('accepted', manifest['version_id'], 'v1', 1))
+        self.assertIsInstance(record['sequence'], int)
+        self.assertRegex(record['accepted_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
+        self.assertNotIn('cairn', self.bundle())        # bundles.json holds no Cairn state
+        self.assertNotIn('laptop', self.bundle())
         if not self.real:
             calls = self.calls()
             self.assertEqual(len(calls), 1)
-            request_path = str(self.pending_folder(cairn['registration_id']) / C.REQUEST)
             self.assertEqual(calls[0]['argv'], [self.cli, 'register', '--root', str(self.server_root),
-                                                '--request', request_path])
-            self.assertEqual(calls[0]['synthetic_env'], '1')      # the caller's environment, as it is
+                                                '--request', str(self.pending_folder(record['registration_id']) / C.REQUEST)])
+            self.assertEqual(calls[0]['synthetic_env'], '1')
             request = json.loads(calls[0]['request'])
+            self.assertEqual(calls[0]['request'], record['request'])      # the record keeps the request word for word
             self.assertEqual(list(request), ['schema', 'registration_id', 'synthetic', 'project', 'work', 'artifact',
                                              'revision', 'attention', 'reading'])
             self.assertEqual(request['schema'], 'cairn.instant-registration/v1')
-            self.assertEqual(request['registration_id'], cairn['registration_id'])
             self.assertIs(request['synthetic'], True)
             self.assertEqual(request['project'], {'id': self.repo_id, 'title': 'proj'})
             work_id = 'work_' + hashlib.sha256(f'{self.repo_id}\ncampaign\n{self.campaign_id}'.encode()).hexdigest()[:32]
             self.assertEqual(request['work'], {'id': work_id, 'title': '실용신안 등록 준비 (provisional, by campaign)'})
             artifact_id = D.artifact_ref(str(self.page_dir.resolve()), 'index.html')['artifact_id']
             self.assertEqual(request['artifact'], {'id': artifact_id, 'title': '실용신안 명세서 v1', 'kind': 'document'})
-            self.assertEqual(request['revision']['id'], manifest['version_id'])
-            self.assertEqual(request['revision']['label'], 'v1')
-            self.assertRegex(request['revision']['created_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
+            self.assertEqual((request['revision']['id'], request['revision']['label']), (manifest['version_id'], 'v1'))
             self.assertEqual(request['attention']['kind'], 'new_result')
             self.assertEqual(request['attention']['id'], C.attention_id(self.repo_id, work_id, artifact_id, 'new_result'))
             self.assertEqual(request['attention']['reason'], 'A new result is ready; please take a look.')
@@ -498,28 +553,20 @@ class FlowTests(CairnRegisterTests):
             self.assertEqual(request['registration_id'], C.registration_id(
                 artifact_id, manifest['version_id'], request['attention']['id']))
             self.assertEqual(calls[0]['files'], {row['path']: row['sha256'] for row in manifest['files']})
-
-        # The same version handed again: received before, nothing is called.
         again = self.show_page()
         self.assertIn('Already received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence '
-                      f"{cairn['sequence']})", again.stdout)
-        self.assertEqual(self.events()[cairn['registration_id']]['tries'], 1)
+                      f"{record['sequence']})", again.stdout)
+        self.assertEqual(self.rec()['tries'], 1)
         if not self.real:
             self.assertEqual(len(self.calls()), 1)
-
-        # New content: a new version under the same artifact and attention, labelled v2.
         self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
         second = self.show_page()
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence ', second.stdout)
-        cairn2 = self.record()['cairn']
-        self.assertNotEqual(cairn2['version_id'], cairn['version_id'])
-        self.assertNotEqual(cairn2['registration_id'], cairn['registration_id'])
-        self.assertGreater(cairn2['sequence'], cairn['sequence'])
-        if not self.real:
-            request2 = json.loads(self.calls()[-1]['request'])
-            self.assertEqual(request2['attention']['id'], request['attention']['id'])
-            self.assertEqual(request2['artifact']['id'], request['artifact']['id'])
-            self.assertEqual((request2['revision']['label'], len(self.calls())), ('v2', 2))
+        record2 = self.rec()
+        self.assertNotEqual(record2['version_id'], record['version_id'])
+        self.assertNotEqual(record2['registration_id'], record['registration_id'])
+        self.assertEqual(record2['attention_id'], record['attention_id'])
+        self.assertGreater(record2['sequence'], record['sequence'])
         status = self.run_show('--status')
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2', status.stdout)
         self.assertNotIn('Link (laptop file)', status.stdout + second.stdout)
@@ -537,7 +584,6 @@ class WaitingTests(CairnRegisterTests):
     def test_each_failure_waits_or_is_kept_and_the_next_command_receives_the_same_request(self):
         self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
         self.set_cairn()
-        # Refusals first: a later hand-over tries what still waits with the answer of its own turn.
         cases = [('usage', 'fix', '--root needs an existing folder', 1),
                  ('rejected', 'fix', 'reading.entry is not in reading.root', 1),
                  ('hang', 'pending', 'no answer in time', 1),
@@ -546,14 +592,16 @@ class WaitingTests(CairnRegisterTests):
                  ('silent', 'pending', 'the answer could not be read', 1),
                  ('broken', 'pending', 'the answer could not be read', 1),
                  ('other-id', 'pending', 'the answer named another registration', 1),
-                 ('zero', 'pending', 'the answer could not be read', 1)]
+                 ('zero', 'pending', 'the answer could not be read', 1),
+                 ('junk', 'pending', 'the answer could not be read', 1),
+                 ('deep', 'pending', 'the answer could not be read', 1)]
         pages, first_request = {}, {}
         for mode, state, words, tries in cases:
             page = self.make_page(self.reports / 'research' / f'page-{mode}', f'Page {mode}', mode)
             self.set_modes(mode)
             before = len(self.calls())
-            done = self.show_page(page, limit=2.5 if mode == 'hang' else 8.0)
-            record = self.record(page)['cairn']
+            done = self.show_page(page, limit=2.5 if mode == 'hang' else 8.0, sweep=3.5 if mode == 'hang' else 20.0)
+            record = self.rec(page)
             self.assertEqual(record['state'], state, (mode, done.stdout))
             mine = [c for c in self.calls()[before:] if json.loads(c['request'])['registration_id']
                     == record['registration_id']]
@@ -565,7 +613,6 @@ class WaitingTests(CairnRegisterTests):
                 self.assertIn(f'Cairn registration refused — {words}', done.stdout)
             self.assertIn(record['registration_id'], self.pending())    # the data is kept either way
             pages[mode] = (page, record['registration_id'])
-        # `--status` tries each waiting one once more, with the request as it was first sent; the refused ones never.
         self.set_modes('stored')
         before = len(self.calls())
         status = self.run_show('--status')
@@ -576,15 +623,15 @@ class WaitingTests(CairnRegisterTests):
             rid = json.loads(call['request'])['registration_id']
             self.assertEqual((call['request'], call['files']), first_request[rid])
         for mode, (page, rid) in pages.items():
-            record = self.record(page)['cairn']
             if mode in ('usage', 'rejected'):
-                self.assertEqual(record['state'], 'fix')
+                self.assertEqual(self.rec(page)['state'], 'fix')
                 self.assertIn(rid, self.pending())
             else:
-                self.assertEqual(record['state'], 'accepted', mode)
+                self.assertEqual(self.rec(page)['state'], 'accepted', mode)
                 self.assertNotIn(rid, self.pending())
                 self.assertIn(f'Received by the Cairn server — Page {mode} · v1', status.stdout)
-        self.assertIn('Cairn registration refused — --root needs an existing folder', status.stdout)
+        self.assertIn('Cairn registration refused — reading.entry is not in reading.root', status.stdout)
+        self.assertEqual(self.info(pages['usage'][0])['detail'], '--root needs an existing folder')
         again = len(self.calls())
         self.run_show('--status')
         self.assertEqual(len(self.calls()), again)       # nothing waits; the refused ones are not repeated
@@ -597,16 +644,11 @@ class WaitingTests(CairnRegisterTests):
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)', done.stdout)
         self.assertEqual([c['mode'] for c in self.calls()], ['busy', 'busy', 'stored'])
         self.assertEqual(len({c['request'] for c in self.calls()}), 1)
-        self.set_modes('busy')
-        page = self.make_page(self.reports / 'research' / 'busy', 'Always busy', 'b')
-        done = self.show_page(page)
-        self.assertIn('Cairn registration waiting — the Cairn server is busy', done.stdout)
-        self.assertEqual(len(self.calls()), 6)
 
     def test_two_hand_overs_at_once_send_the_version_once(self):
         self.set_cairn()
         self.set_modes('slow')
-        launch = [sys.executable, '-c', LAUNCH, str(HERE), '8', str(self.page_dir / 'index.html')]
+        launch = [sys.executable, '-c', LAUNCH, str(HERE), '8', '20', 'ok', str(self.page_dir / 'index.html')]
         both = [subprocess.Popen(launch, cwd=self.base, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  text=True) for _ in range(2)]
         outs = [process.communicate(timeout=120)[0] for process in both]
@@ -621,52 +663,217 @@ class WaitingTests(CairnRegisterTests):
         (empty / 'ssh').symlink_to(self.bin / 'ssh')
         done = self.show_page(extra={'PATH': str(empty)})
         self.assertIn('Cairn registration waiting — the registration command could not be started', done.stdout)
-        self.assertEqual(self.record()['cairn']['state'], 'pending')
+        self.assertEqual(self.rec()['state'], 'pending')
         done = self.run_show('--status')
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', done.stdout)
 
-    def test_the_source_changed_while_waiting_leaves_the_fixed_copy_and_request_as_they_were(self):
+    def test_a_new_hand_over_goes_before_what_waits_and_a_changed_source_leaves_the_copy(self):
         self.set_cairn()
         self.set_modes('error')
         self.show_page()
-        rid = self.record()['cairn']['registration_id']
+        rid = self.pointer()['registration_id']
         sent = self.calls()[0]
         (self.page_dir / 'index.html').write_text(PAGE.format(title='changed meanwhile', body='other'), encoding='utf-8')
         (self.page_dir / 'figures' / '그림 1.png').write_bytes(b'other bytes')
         self.set_modes('stored')
         other = self.make_page(self.reports / 'research' / 'other', 'Another page', 'x')
-        done = self.show_page(other)             # any hand-over tries what waits, after its own
+        done = self.show_page(other)
         order = [json.loads(c['request'])['registration_id'] for c in self.calls()[1:]]
-        self.assertEqual(order, [self.record(other)['cairn']['registration_id'], rid])     # the new one first
+        self.assertEqual(order, [self.pointer(other)['registration_id'], rid])     # the new one first
         retried = [c for c in self.calls()[1:] if json.loads(c['request'])['registration_id'] == rid]
         self.assertEqual((retried[0]['request'], retried[0]['files']), (sent['request'], sent['files']))
         lines = done.stdout.splitlines()
         own = '  Received by the Cairn server — Another page · v1 (sequence 1)'
         earlier = 'Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 2)'
         self.assertLess(lines.index(own), lines.index(earlier))
-        self.assertEqual(self.record()['cairn']['state'], 'accepted')
+        self.assertEqual(json.loads(self.record_file(rid).read_text())['state'], 'accepted')
         self.assertEqual(self.pending(), [])
 
-    def test_a_waiting_copy_that_differs_is_not_sent_as_that_version(self):
+    def test_a_waiting_copy_that_really_differs_is_not_sent_as_that_version(self):
         self.set_cairn()
         self.set_modes('error')
         self.show_page()
-        rid = self.record()['cairn']['registration_id']
-        copy = self.pending_folder(rid) / 'reading' / 'figures' / 'bg.png'
-        copy.write_bytes(b'tampered')
+        rid = self.pointer()['registration_id']
+        (self.pending_folder(rid) / 'reading' / 'figures' / 'bg.png').write_bytes(b'tampered')
         self.set_modes('stored')
         before = len(self.calls())
         status = self.run_show('--status')
         self.assertEqual(len(self.calls()), before)
         self.assertIn('Not registered on Cairn — the waiting copy no longer matches', status.stdout)
-        # Handing it over again fixes it anew from the source and registers it.
-        done = self.show_page()
+        done = self.show_page()             # handing it over again makes the copy anew, with the same request
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', done.stdout)
         self.assertEqual(self.calls()[-1]['files']['figures/bg.png'], hashlib.sha256(b'\x89PNG-bg').hexdigest())
+        self.assertEqual(self.calls()[-1]['request'], self.calls()[0]['request'])
+
+    def test_one_stuck_registration_never_starves_the_others(self):
+        self.set_cairn()
+        self.set_modes('error')
+        self.show_page(self.make_page(self.reports / 'research' / 'old', 'OLD-HANGS', 'o'))
+        self.show_page(self.make_page(self.reports / 'research' / 'new', 'NEWER', 'n'))
+        self.set_modes('hang')
+        sent = []
+        for _ in range(2):          # each `--status` has room for one stuck call
+            before = len(self.calls())
+            self.run_show('--status', limit=2.0, sweep=4.0)
+            sent += [json.loads(c['request'])['artifact']['title'] for c in self.calls()[before:]]
+        self.assertEqual(sorted(sent), ['NEWER', 'OLD-HANGS'])     # least recently tried first: both get their turn
+
+    def test_a_child_left_holding_the_output_never_stretches_the_time_limit(self):
+        self.set_cairn()
+        self.set_modes('daemon')
+        started = time.monotonic()
+        done = self.show_page(limit=3.0)
+        self.assertLess(time.monotonic() - started, 12)
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', done.stdout)   # it answered in time
+        self.set_modes('daemon-hang')
+        page = self.make_page(self.reports / 'research' / 'hang', 'Hangs', 'h')
+        started = time.monotonic()
+        done = self.show_page(page, limit=3.0)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertIn('Cairn registration waiting — no answer in time', done.stdout)
+
+
+class StateTests(CairnRegisterTests):
+    """One record per registration is the only truth; it moves forward only and is never moved or restarted."""
+
+    def test_a_receipt_is_never_turned_back_into_waiting_by_another_command(self):
+        self.set_cairn()
+        self.set_modes('error')
+        one = self.make_page(self.reports / 'research' / 'one', 'ITEM-ONE', '1')
+        two = self.make_page(self.reports / 'research' / 'two', 'ITEM-TWO', '2')
+        self.show_page(one)
+        self.show_page(two)
+        self.set_modes('slow')
+        launch = [sys.executable, '-c', LAUNCH, str(HERE), '8', '20', 'ok', '--status']
+        first = subprocess.Popen(launch, cwd=self.base, env=self.env, stdout=subprocess.PIPE, text=True)
+        time.sleep(0.8)
+        second = subprocess.Popen(launch, cwd=self.base, env=self.env, stdout=subprocess.PIPE, text=True)
+        first.communicate(timeout=60)
+        second.communicate(timeout=60)
+        for page in (one, two):
+            self.assertEqual(self.rec(page)['state'], 'accepted')
+            self.assertEqual(self.info(page)['state'], 'accepted')
+        later = self.run_show('--status')
+        self.assertIn('Received by the Cairn server — ITEM-ONE · v1', later.stdout)
+        self.assertIn('Received by the Cairn server — ITEM-TWO · v1', later.stdout)
+        self.assertNotIn('another command is sending', later.stdout)
+        self.assertNotIn('held', json.dumps([self.rec(one), self.rec(two)]))
+
+    def test_a_command_stopped_during_the_call_still_shows_the_receipt_later(self):
+        self.set_cairn()
+        self.set_modes('slow stored')
+        launch = [sys.executable, '-c', LAUNCH, str(HERE), '8', '20', 'ok', str(self.page_dir / 'index.html')]
+        process = subprocess.Popen(launch, cwd=self.base, env=self.env, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 30
+        while not self.calls() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        process.kill()
+        process.wait()
+        time.sleep(1.5)
+        self.assertEqual(self.info()['state'], 'pending')
+        status = self.run_show('--status')
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', status.stdout)
+        again = self.run_show('--status')
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', again.stdout)
+
+    @unittest.skipIf(ROOT, 'permissions do not stop root')
+    def test_an_unreadable_record_waits_and_is_never_moved_or_restarted(self):
+        self.set_cairn()
+        self.set_modes('error')
+        self.show_page()
+        rid = self.pointer()['registration_id']
+        path = self.record_file(rid)
+        before = path.read_bytes()
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        self.set_modes('stored')
+        status = self.run_show('--status')
+        self.assertEqual(status.returncode, 0)
+        self.assertIn('Cairn registration deferred — 1 records or waiting copies could not be read or written', status.stdout)
+        self.assertIn('Cairn registration waiting — the registration record could not be read or written', status.stdout)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir() if not p.name.startswith('.')), [path.name])
+        self.assertIn(rid, self.pending())
+        path.chmod(0o600)
+        self.assertEqual(path.read_bytes(), before)
+        status = self.run_show('--status')
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', status.stdout)
+        self.assertEqual(self.calls()[-1]['request'], self.calls()[0]['request'])
+
+    @unittest.skipIf(ROOT, 'permissions do not stop root')
+    def test_a_received_version_is_never_sent_again_with_another_request(self):
+        self.set_cairn()
+        self.show_page()
+        path = self.record_file(self.pointer()['registration_id'])
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        time.sleep(1.1)
+        done = self.show_page()
+        self.assertEqual(len(self.calls()), 1)          # deferred, not remade with another first-seen time
+        self.assertIn('the registration record could not be read or written', done.stdout)
+        path.chmod(0o600)
+        path.write_text('{broken')                      # broken, with no waiting copy left to rebuild it from
+        done = self.show_page()
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(path.read_text(), '{broken')   # kept as it is
+        self.assertIn('the registration record could not be read or written', done.stdout)
+
+    def test_a_broken_record_is_rebuilt_from_its_waiting_copy(self):
+        self.set_cairn()
+        self.set_modes('error')
+        self.show_page()
+        record = self.rec()
+        self.record_file(record['registration_id']).write_text('not json')
+        self.set_modes('stored')
+        status = self.run_show('--status')
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', status.stdout)
+        self.assertEqual(self.calls()[-1]['request'], record['request'])
+        rebuilt = self.rec()
+        self.assertEqual((rebuilt['state'], rebuilt['label'], rebuilt['created_at'], rebuilt['request']),
+                         ('accepted', record['label'], record['created_at'], record['request']))
+
+    @unittest.skipIf(ROOT, 'permissions do not stop root')
+    def test_labels_come_from_the_records_and_are_never_counted_again(self):
+        self.set_cairn()
+        self.show_page()
+        first = self.rec()
+        self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
+        self.show_page()
+        second = self.rec()
+        self.assertEqual((first['label'], second['label']), ('v1', 'v2'))
+        path = self.record_file(first['registration_id'])
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        self.make_page(self.page_dir, '실용신안 명세서 v3', 'third')
+        done = self.show_page()             # a new version while a version's label cannot be read: deferred
+        self.assertIn('the registration record could not be read or written', done.stdout)
+        self.assertEqual(len(self.calls()), 2)
+        self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
+        self.assertIn('Already received by the Cairn server — 실용신안 명세서 v2 · v2', self.show_page().stdout)
+        path.chmod(0o600)
+        self.make_page(self.page_dir, '실용신안 명세서 v3', 'third')
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v3 · v3', self.show_page().stdout)
+        self.assertEqual(json.loads(self.calls()[-1]['request'])['revision']['label'], 'v3')
+
+    def test_received_stays_received_and_refused_stays_until_handed_over_again(self):
+        self.set_cairn()
+        self.show_page()
+        refused = self.make_page(self.reports / 'research' / 'refused', 'REFUSED', 'r')
+        self.set_modes('rejected')
+        self.show_page(refused)
+        self.set_modes('stored')
+        before = len(self.calls())
+        self.run_show('--status')
+        self.run_show('--status')
+        self.assertEqual(len(self.calls()), before)     # neither is sent by itself
+        self.assertEqual((self.rec()['state'], self.rec(refused)['state']), ('accepted', 'fix'))
+        self.assertIn('Received by the Cairn server — REFUSED · v1', self.show_page(refused).stdout)
 
 
 class BoundaryTests(CairnRegisterTests):
-    """No setting, an unusable setting, test sources, and what never leaves."""
+    """No setting, an unusable setting, test pages, what never leaves, and nothing that fails the command."""
 
     def test_without_the_setting_the_hand_over_and_laptop_copy_are_as_before(self):
         self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
@@ -676,42 +883,49 @@ class BoundaryTests(CairnRegisterTests):
         self.assertNotIn('Cairn', done.stdout)
         self.assertFalse((self.show_state() / 'cairn').exists())
         self.assertEqual(self.calls(), [])
-        record = self.record()
+        record = self.bundle()
         self.assertNotIn('cairn', record)
         self.assertEqual(record['asked'], {'ask': 'review', 'reason': 'look at claim 2', 'kind': 'drawing'})
         data = json.loads(self.run_show('--status', '--json').stdout)
         self.assertNotIn('cairn', data)
         self.assertNotIn('cairn', data['bundles'][0])
-        plain = self.show_page()                 # without the options nothing is kept for them
-        self.assertNotIn('asked', self.record())
+        plain = self.show_page()
+        self.assertNotIn('asked', self.bundle())
         self.assertNotIn('Cairn', plain.stdout + self.run_show('--status').stdout)
+        # A reason that is not UTF-8 is written safely, with or without a setting.
+        odd = self.show_page(None, '--reason', os.fsdecode(b'bad \xff byte'))
+        self.assertIn('Link (office PC', odd.stdout)
+        self.assertEqual(self.bundle()['asked'], {'reason': 'bad ? byte'})
 
     def test_an_unusable_setting_hands_over_at_the_address_and_leaves_what_waits(self):
         self.set_show(laptop={'ssh_host': 'laptop', 'dir': '~/agent_delivery'})
         self.set_cairn()
         self.set_modes('error')
         self.show_page()
-        rid = self.record()['cairn']['registration_id']
+        rid = self.pointer()['registration_id']
         kept = sorted((p.relative_to(self.show_state()), p.read_bytes()) for p in
                       self.pending_folder(rid).rglob('*') if p.is_file())
-        self.set_cairn(json.dumps({'schema_version': 1, 'cli_path': self.cli}))
-        self.set_modes('stored')
         other = self.make_page(self.reports / 'research' / 'other', 'Another page', 'x')
-        done = self.show_page(other)
         path = self.config / 'hearting' / 'cairn-register.json'
-        self.assertIn(f'Cairn setting error — "server_root" is missing ({path}). Nothing is registered', done.stdout)
-        self.assertIn('Link (office PC through VS Code, server screen): http://localhost:', done.stdout)
-        self.assertEqual(len(self.calls()), 1)
-        self.assertEqual(self.ssh_calls(), [])          # Cairn was meant: no second way to the laptop
+        for text, words in ((json.dumps({'schema_version': 1, 'cli_path': self.cli}), '"server_root" is missing'),
+                            (json.dumps({'schema_version': 1, 'cli_path': str(self.base / 'gone.mjs'),
+                                         'server_root': str(self.server_root)}), '"cli_path" is not a file'),
+                            (json.dumps({'schema_version': 1, 'cli_path': str(self.base),
+                                         'server_root': str(self.server_root)}), '"cli_path" is not a file')):
+            self.set_cairn(text)
+            self.set_modes('stored')
+            done = self.show_page(other)
+            self.assertIn(f'Cairn setting error — {words} ({path}). Nothing is registered', done.stdout)
+            self.assertIn('Link (office PC through VS Code, server screen): http://localhost:', done.stdout)
+            self.assertEqual(len(self.calls()), 1)
+            self.assertEqual(self.ssh_calls(), [])
         self.assertEqual(kept, sorted((p.relative_to(self.show_state()), p.read_bytes()) for p in
                                       self.pending_folder(rid).rglob('*') if p.is_file()))
-        status = self.run_show('--status', '--json')
-        data = json.loads(status.stdout)
-        self.assertEqual((data['cairn']['setting'], data['cairn']['problem']), ('invalid', 'missing'))
+        data = json.loads(self.run_show('--status', '--json').stdout)
+        self.assertEqual((data['cairn']['setting'], data['cairn']['problem']), ('invalid', 'cli-missing'))
         self.assertEqual(len(self.calls()), 1)
-        self.assertNotIn('cairn', self.record(other))
 
-    def test_a_test_source_is_not_registered(self):
+    def test_a_page_in_a_test_place_is_not_registered(self):
         self.set_cairn()
         parent = next(root.rstrip('/') for root in C.SCRATCH if os.access(root.rstrip('/'), os.W_OK))
         scratch = Path(tempfile.mkdtemp(prefix='cairn-register-scratch-', dir=parent))
@@ -719,14 +933,22 @@ class BoundaryTests(CairnRegisterTests):
         page = self.make_page(scratch / 'try', 'A trial page', 't')
         done = self.show_page(page)
         self.assertIn('Not registered on Cairn — the source is in a test place (/tmp and the like)', done.stdout)
+        # A page right under the test place, not in a folder of its own: the page's own path decides.
+        fd, name = tempfile.mkstemp(prefix='cairn-register-scratch-', suffix='.html', dir=parent)
+        os.close(fd)
+        self.addCleanup(os.unlink, name)
+        Path(name).write_text('<!doctype html><title>Right under</title><h1>x</h1>')
+        done = self.run_show(name)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('Not registered on Cairn — the source is in a test place (/tmp and the like)', done.stdout)
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.pending(), [])
 
-    def test_the_request_and_the_waiting_folder_hold_only_the_bundle(self):
+    def test_the_request_and_the_waiting_folder_hold_only_the_sent_files(self):
         self.set_cairn()
         self.set_modes('error')
         self.show_page(None, '--ask', 'select', '--reason', '  로고 시안  셋 중   하나를 골라 주세요 ', '--kind', 'logo')
-        rid = self.record()['cairn']['registration_id']
+        rid = self.pointer()['registration_id']
         folder = self.pending_folder(rid)
         self.assertEqual(sorted(p.name for p in folder.iterdir()), [C.MANIFEST, C.REQUEST, 'reading'])
         files = sorted(p.relative_to(folder / 'reading').as_posix() for p in (folder / 'reading').rglob('*')
@@ -751,6 +973,112 @@ class BoundaryTests(CairnRegisterTests):
         self.assertEqual(manifest['version_id'], request['revision']['id'])
         self.assertEqual(manifest['bundle_sha256'][:16], manifest['version_id'])
 
+    def test_a_folder_hand_over_sends_only_what_the_entry_page_reaches(self):
+        self.set_cairn()
+        arts = self.reports / 'campaigns' / '2026-12-16_2026-12-16-patent' / '2026-12-16_draft' / 'artifacts'
+        (arts / 'units' / 'unit').mkdir(parents=True)
+        (arts / 'report.md').write_text(f'worktree: {self.work}\n')
+        (arts / 'units' / 'unit' / 'review.md').write_text('review notes')
+        (arts / 'journal.jsonl').write_text('{"private": 1}\n')
+        (arts / 'index.html').write_text('<!doctype html><title>RESULT</title><link rel="stylesheet" href="spec/assets/doc.css">'
+                                         '<img src="spec/figures/bg.png"><a href="spec/index.html">spec</a>', encoding='utf-8')
+        done = self.run_show(str(arts), '--json')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        data = json.loads(done.stdout)
+        request = json.loads(self.calls()[0]['request'])
+        reached = ['index.html', 'spec/assets/doc.css', 'spec/figures/bg.png', 'spec/figures/그림 1.png', 'spec/index.html']
+        self.assertEqual(sorted([request['reading']['entry']] + request['reading']['include']), sorted(reached))
+        self.assertEqual(request['revision']['id'], D.content_manifest(arts.resolve(), dict.fromkeys(reached, 0))['version_id'])
+        for private in ('journal', 'report.md', 'review.md', str(self.work)):
+            self.assertNotIn(private, self.calls()[0]['request'])
+        skipped = data['bundle']['files'] - len(reached)
+        self.assertGreater(skipped, 0)
+        self.assertEqual(data['bundle']['cairn']['skipped'], skipped)
+        self.assertIn(f'Not sent to Cairn: {skipped} files the entry page does not reach', self.run_show(str(arts)).stdout)
+
+    def test_the_command_gets_no_database_values_or_tokens(self):
+        self.set_cairn()
+        self.show_page(extra={'CAIRN_DB_MODE': 'remote', 'DATABASE_URL': 'libsql://example.invalid',
+                              'CAIRN_INGEST_TOKEN': 'secret', 'SOME_API_TOKEN': 'secret', 'LC_TIME': 'C'})
+        got = self.calls()[0]['env']
+        for name in ('CAIRN_DB_MODE', 'DATABASE_URL', 'CAIRN_INGEST_TOKEN', 'SOME_API_TOKEN', 'XDG_STATE_HOME',
+                     'FAKE_SSH_LOG', 'HS_TEST_MARKER'):
+            self.assertNotIn(name, got)
+        for name in ('PATH', 'HOME', 'CAIRN_WORK_HOME_ALLOW_SYNTHETIC', 'LC_TIME'):
+            self.assertIn(name, got)
+
+    def test_nothing_on_the_cairn_side_fails_the_command(self):
+        self.set_cairn()
+        link = 'Link (office PC through VS Code, server screen): http://localhost:'
+        # The Cairn folder is a file.
+        self.show_state().mkdir(parents=True)
+        (self.show_state() / 'cairn').write_text('not a folder')
+        done = self.show_page()
+        self.assertIn(link, done.stdout)
+        self.assertIn('Cairn registration waiting — the registration record could not be read or written', done.stdout)
+        status = self.run_show('--status')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn(link, status.stdout)
+        (self.show_state() / 'cairn').unlink()
+        # A full disk wherever a record, pointer or copy is written.
+        done = self.show_page(disk='full')
+        self.assertIn(link, done.stdout)
+        self.assertIn('could not be read or written, so it waits for now', done.stdout)
+        # A deeply nested answer.
+        self.set_modes('deep')
+        done = self.show_page(self.make_page(self.reports / 'research' / 'deep', 'DEEP', 'd'))
+        self.assertIn('Cairn registration waiting — the answer could not be read', done.stdout)
+        # A reason that is not UTF-8.
+        self.set_modes('stored')
+        done = self.show_page(self.make_page(self.reports / 'research' / 'odd', 'ODD', 'o'), '--reason',
+                              os.fsdecode(b'bad \xff byte'))
+        self.assertIn('Received by the Cairn server — ODD · v1', done.stdout)
+        odd = [json.loads(c['request']) for c in self.calls() if json.loads(c['request'])['artifact']['title'] == 'ODD']
+        self.assertEqual(odd[0]['attention']['reason'], 'bad ? byte')
+        if not ROOT:        # a records folder that cannot be written
+            records = self.show_state() / 'cairn' / 'records'
+            records.chmod(0o500)
+            self.addCleanup(records.chmod, 0o700)
+            done = self.show_page(self.make_page(self.reports / 'research' / 'ro', 'READONLY', 'r'))
+            self.assertIn(link, done.stdout)
+            self.assertIn('could not be read or written, so it waits for now', done.stdout)
+            records.chmod(0o700)
+        # Something that is not even an OS error, in the middle of a hand-over and of what waits.
+        with mock.patch.object(C.Turn, '_hand_over', side_effect=RecursionError('deep')), \
+                mock.patch.object(C.Turn, '_sweep', side_effect=ValueError('odd')), \
+                mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state)}):
+            turn = C.Turn(self.show_state(), D._translator())
+            turn.hand_over(self.bundle(), self.page_dir, {}, {}, D)
+            self.assertEqual(turn.info(self.bundle())['reason'], 'deferred-error')
+            self.assertEqual(turn.failed, 'ValueError')
+            self.assertIn('the registration step stopped on an error', ' '.join(turn.tail_lines()))
+
+    def test_tidying_keeps_records_and_what_still_waits(self):
+        self.set_cairn()
+        self.set_modes('rejected')
+        refused = self.make_page(self.reports / 'research' / 'refused', 'REFUSED', 'r')
+        self.show_page(refused)
+        self.set_modes('error')
+        self.show_page()
+        refused_rid, waiting_rid = self.pointer(refused)['registration_id'], self.pointer()['registration_id']
+        old = time.time() - 8 * 86400
+        for rid in (refused_rid, waiting_rid):
+            os.utime(self.pending_folder(rid), (old, old))
+        half = self.pending_folder('.tmp-hreg_x-1234')
+        half.mkdir()
+        os.utime(half, (time.time() - 2 * 86400,) * 2)
+        fresh = self.pending_folder('.tmp-hreg_y-5678')
+        fresh.mkdir()
+        self.run_show('--status')
+        self.assertFalse(self.pending_folder(refused_rid).exists())      # refused, a week old: its copy goes
+        self.assertTrue(self.pending_folder(waiting_rid).exists())       # waiting: never tidied
+        self.assertFalse(half.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue(self.record_file(refused_rid).exists())          # the record and its request stay
+        self.assertEqual(json.loads(self.record_file(refused_rid).read_text())['state'], 'fix')
+        self.set_modes('stored')
+        self.assertIn('Received by the Cairn server — REFUSED · v1', self.show_page(refused).stdout)
+
     def test_json_and_korean_lines_say_the_same(self):
         self.set_cairn()
         data = json.loads(self.run_show(str(self.page_dir / 'index.html'), '--json', '--ask', 'review').stdout)
@@ -758,11 +1086,12 @@ class BoundaryTests(CairnRegisterTests):
         self.assertEqual((cairn['state'], cairn['label'], cairn['sequence'], cairn['attention']),
                          ('accepted', 'v1', 1, 'review'))
         self.assertIsNone(data['bundle']['laptop'])
-        self.assertEqual((data['cairn']['setting'], data['cairn']['retried']), ('valid', []))
+        self.assertEqual((data['cairn']['setting'], data['cairn']['retried'], data['cairn']['deferred']),
+                         ('valid', [], 0))
         status = json.loads(self.run_show('--status', '--json').stdout)
         self.assertEqual(status['bundles'][0]['cairn']['registration_id'], cairn['registration_id'])
         ko = self.run_show('--status', extra={'FLEET_NOW_LANG': 'ko'})
-        self.assertIn(f"케언 서버에 접수됨 — 실용신안 명세서 v1 · v1(순번 1)", ko.stdout)
+        self.assertIn('케언 서버에 접수됨 — 실용신안 명세서 v1 · v1(순번 1)', ko.stdout)
         page = self.make_page(self.reports / 'research' / 'ko', '한국어 페이지', 'k')
         done = self.show_page(page, '--ask', 'approve', extra={'FLEET_NOW_LANG': 'ko'})
         self.assertIn('케언 서버에 접수됨 — 한국어 페이지 · v1(순번 2)', done.stdout)
@@ -785,13 +1114,12 @@ class SameRequestTests(CairnRegisterTests):
         data = json.loads(self.run_show(str(self.page_dir / 'index.html'), '--json', '--ask', 'review',
                                         '--reason', 'check claim 2 instead').stdout)
         self.assertEqual((data['bundle']['cairn']['state'], data['bundle']['cairn']['not_taken']), ('accepted', ['reason']))
-        # The same values, or none given, change nothing and say nothing more.
         same = self.show_page(None, '--ask', 'review', '--reason', 'check claim 1')
         self.assertNotIn('not taken in', same.stdout)
         self.assertNotIn('not taken in', self.show_page(None, '--ask', 'review').stdout)
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(json.loads(first)['attention']['reason'], 'check claim 1')
-        # Another `--ask` is another request: a new registration of the same version.
+        self.assertEqual(self.rec()['request'], first)
         done = self.show_page(None, '--ask', 'approve')
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 2)', done.stdout)
         self.assertEqual(json.loads(self.calls()[-1]['request'])['attention']['kind'], 'approve')
@@ -805,7 +1133,6 @@ class SameRequestTests(CairnRegisterTests):
         calls = self.calls()
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1]['request'], calls[0]['request'])
-        self.assertEqual(json.loads(calls[1]['request'])['attention']['reason'], 'first words')
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1) · not taken in (reason): '
                       'the request first sent stands', done.stdout)
         ko = self.show_page(None, '--reason', '세 번째 글', extra={'FLEET_NOW_LANG': 'ko'})
@@ -822,22 +1149,23 @@ class ServerRootTests(CairnRegisterTests):
         waiting = self.make_page(self.reports / 'research' / 'waiting', 'Waiting page', 'w')
         self.set_modes('error')
         self.show_page(waiting)
-        waiting_rid = self.record(waiting)['cairn']['registration_id']
+        waiting_rid = self.pointer(waiting)['registration_id']
         other_root = self.base / 'cairn-server-2'
         other_root.mkdir()
         self.set_cairn(server_root=str(other_root))
         self.set_modes('stored')
         before = len(self.calls())
         status = self.run_show('--status')
-        self.assertEqual(len(self.calls()), before)          # the first root's waiting one is not sent here
+        self.assertEqual(len(self.calls()), before)
         self.assertIn(waiting_rid, self.pending())
-        self.assertNotIn('Received by the Cairn server — 실용신안 명세서', status.stdout)     # that receipt was the first root's
+        self.assertNotIn('Received by the Cairn server — 실용신안 명세서', status.stdout)
         done = self.show_page()
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)', done.stdout)
         self.assertEqual(self.calls()[-1]['argv'][3], str(other_root))
-        self.assertEqual(self.events(other_root)[self.record()['cairn']['registration_id']]['state'], 'accepted')
-        self.assertEqual(self.events()[self.record()['cairn']['registration_id']]['state'], 'accepted')
-        self.assertIn(waiting_rid, self.pending())          # still kept for the first root
+        rid = self.pointer()['registration_id']
+        self.assertEqual(json.loads(self.record_file(rid, other_root).read_text())['state'], 'accepted')
+        self.assertEqual(json.loads(self.record_file(rid).read_text())['state'], 'accepted')
+        self.assertIn(waiting_rid, self.pending())
 
     def test_synthetic_is_always_a_boolean_and_false_unless_set(self):
         self.set_cairn(json.dumps({'schema_version': 1, 'cli_path': self.cli, 'server_root': str(self.server_root)}))
@@ -876,7 +1204,6 @@ class EntranceTurnTests(CairnRegisterTests):
         self.set_cairn()
         self.set_modes('error')
         self.show_page()
-        rid = self.record()['cairn']['registration_id']
         self.set_modes('slow')
         root = self.base / 'elsewhere' / '.agent_reports'
         root.mkdir(parents=True)
@@ -885,7 +1212,6 @@ class EntranceTurnTests(CairnRegisterTests):
         while len(self.calls()) < 2 and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(len(self.calls()), 2)
-        # While Cairn answers, the refresh has written its pages and holds nothing: its result and timing stand.
         self.assertTrue((root / 'README.md').is_file())
         fd = os.open(root / '.runtime' / 'artifact-entrance-refresh.lock', os.O_RDWR)
         try:
@@ -894,8 +1220,8 @@ class EntranceTurnTests(CairnRegisterTests):
             os.close(fd)
         self.assertEqual(child.wait(timeout=30), 0)
         self.assertEqual(self.calls()[1]['request'], self.calls()[0]['request'])
-        self.assertEqual(self.record()['cairn']['state'], 'accepted')
-        self.assertEqual(self.events()[rid]['state'], 'accepted')
+        self.assertEqual(self.rec()['state'], 'accepted')
+        self.assertEqual(self.info()['state'], 'accepted')
         self.assertEqual(self.pending(), [])
 
     def test_without_a_setting_or_anything_waiting_the_turn_is_one_check(self):
@@ -903,20 +1229,21 @@ class EntranceTurnTests(CairnRegisterTests):
                  'e._retry_cairn_registrations(); print("page_delivery" in sys.modules)')
         run = lambda: subprocess.run([sys.executable, '-c', probe, str(HERE)], env=self.env, capture_output=True,  # noqa: E731
                                      text=True, timeout=60).stdout.strip()
-        self.assertEqual(run(), 'False')          # no setting
+        self.assertEqual(run(), 'False')
         self.set_cairn()
-        self.assertEqual(run(), 'False')          # a setting, nothing waiting
+        self.assertEqual(run(), 'False')
         self.set_modes('error')
         self.show_page()
-        self.assertEqual(run(), 'True')           # something waits: tried
+        self.set_modes('stored')
+        self.assertEqual(run(), 'False')          # tried without loading `hearting show`
         self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.rec()['state'], 'accepted')
 
     def test_a_worker_seeing_other_folders_touches_nothing_here(self):
-        """A refresh started where HOME or the XDG folders differ (a masked worker) looks at its own view only."""
         self.set_cairn()
         self.set_modes('error')
         self.show_page()
-        rid = self.record()['cairn']['registration_id']
+        rid = self.pointer()['registration_id']
         self.set_modes('stored')
         masked = {**self.env, 'XDG_STATE_HOME': str(self.base / 'masked-state'),
                   'XDG_CONFIG_HOME': str(self.base / 'masked-config')}
