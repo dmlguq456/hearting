@@ -245,6 +245,13 @@ class WrapperCommonTest(unittest.TestCase):
                 args = self._review_args(td, producer_model=same, hint=None)
                 context = C.prepare_pair_model_rotation(args, harness="claude")
             self.assertEqual((context["status"], context["profile"]), ("same-model", "balanced-deep"))
+            # A usage-state read failure after the hint comparison leaves no
+            # hint fact behind: the comparison never completed.
+            with mock.patch("dispatch_capacity_evidence.usage_states", side_effect=OSError("unreadable")):
+                args = self._review_args(td, producer_model=same, hint="light")
+                context = C.prepare_pair_model_rotation(args, harness="claude")
+            self.assertEqual(context["status"], "unverified-kept-sealed")
+            self.assertNotIn("hint_differs", context)
             args = self._review_args(td, producer_model=other, hint=None)
             self.assertEqual(C.prepare_pair_model_rotation(args, harness="claude")["status"], "distinct")
 

@@ -351,6 +351,19 @@ class PairModelProposalTest(unittest.TestCase):
         distinct = next(row for row in realized.values() if row["model"] == "opus")
         self.assertNotIn("model_hint", distinct)
 
+    def test_wrapper_result_keeps_only_the_differs_model_hint_token(self):
+        leg = {"attempt_id": "att-1", "node": "impl-review", "adapter": "claude"}
+
+        def collect(raw):
+            return BATCH.wrapper_result(
+                leg, SimpleNamespace(returncode=0),
+                "check=ok\nadapter=claude\nstatus=start\nattempt_id=att-1\n"
+                f"registered=1\nstarted=1\nchild_spawned=1\nduplicate_attempt=0\n{raw}\n", "")
+
+        self.assertEqual(collect("model_hint=differs").get("model_hint"), "differs")
+        self.assertNotIn("model_hint", collect("model_hint=bogus"))
+        self.assertNotIn("model_hint", collect("model_profile=balanced"))
+
     def test_effort_or_variant_does_not_create_model_axis(self):
         receipt = self._receipt(("opus", "opus"))
         self.assertNotIn("model", receipt["realized_independence_axes"])

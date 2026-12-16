@@ -2262,8 +2262,9 @@ def wrapper_result(
             "review_artifact": completed_review.get("review_artifact", "")}
            if receipt_valid and runtime_failure and completed_review else {}),
         **{key: fields[key] for key in
-           ("model_profile", "model", "model_source", "model_diversity", "model_diversity_from", "model_hint")
+           ("model_profile", "model", "model_source", "model_diversity", "model_diversity_from")
            if fields.get(key)},
+        **({"model_hint": "differs"} if fields.get("model_hint") == "differs" else {}),
         **(_leg_tier_note(node, leg, fields) if receipt_valid else {}),
     }
 

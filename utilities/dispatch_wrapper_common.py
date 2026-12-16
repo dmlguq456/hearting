@@ -1577,6 +1577,8 @@ def _review_model_turn(args, context, *, route, route_path, current, harness, hi
         if context.get("status") != "target-limited":
             context["status"] = "unverified-kept-sealed"
         context["detail"] = str(exc)[:200]
+        # The comparison never completed, so its fact is not recorded.
+        context.pop("hint_differs", None)
 
 
 def _route_guard_refusal(stderr: str, *, returncode: int = 65,
