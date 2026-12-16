@@ -2,6 +2,38 @@
  "schema": 1,
  "note": "User-facing text. Korean entries match the pre-catalog strings byte for byte. {name} fields are filled by str.format.",
  "messages": {
+  "backlog.notice.ambiguous": {
+   "en": "this title does not select a single item; close it manually in {path}",
+   "ko": "이 제목으로는 한 항목만 고를 수 없어 {path}에서 직접 닫기"
+  },
+  "backlog.notice.branch_ref": {
+   "en": "branch {branch}",
+   "ko": "{branch} 가지를"
+  },
+  "backlog.notice.close": {
+   "en": "close: {command}",
+   "ko": "닫기: {command}"
+  },
+  "backlog.notice.named": {
+   "en": "backlog: \"{title}\" — last memo mentions {ref} · ",
+   "ko": "backlog: \"{title}\" — 마지막 메모가 {ref} 적음 · "
+  },
+  "backlog.notice.pr_ref": {
+   "en": "PR #{pr}",
+   "ko": "PR #{pr}을"
+  },
+  "backlog.notice.pr_text": {
+   "en": "PR #{pr} merged",
+   "ko": "PR #{pr} 병합"
+  },
+  "backlog.notice.route_ref": {
+   "en": "route {route}",
+   "ko": "{route} route를"
+  },
+  "backlog.notice.route_text": {
+   "en": "{route} completed",
+   "ko": "{route} 완료"
+  },
   "board.run.added": {
    "en": "Added · {part}",
    "ko": "넣음 · {part}"
@@ -2418,6 +2450,42 @@
    "en": "Session details",
    "ko": "세션 상세"
   },
+  "fleet.session_panel.direction_decided": {
+   "en": "decided {n}",
+   "ko": "정한 것 {n}"
+  },
+  "fleet.session_panel.direction_declined": {
+   "en": "proposal declined",
+   "ko": "제안 거절"
+  },
+  "fleet.session_panel.direction_meta": {
+   "en": "frame · {n} to ask",
+   "ko": "frame · 물을 것 {n}"
+  },
+  "fleet.session_panel.direction_need": {
+   "en": "needs answer",
+   "ko": "답 필요"
+  },
+  "fleet.session_panel.direction_need_line": {
+   "en": "answer:",
+   "ko": "답 필요:"
+  },
+  "fleet.session_panel.direction_next": {
+   "en": "next work:",
+   "ko": "이어진 작업:"
+  },
+  "fleet.session_panel.direction_on_behalf": {
+   "en": "decided for you",
+   "ko": "대신 정함"
+  },
+  "fleet.session_panel.direction_remaining": {
+   "en": "still open:",
+   "ko": "남은 쟁점:"
+  },
+  "fleet.session_panel.direction_untitled": {
+   "en": "direction check",
+   "ko": "방향 확인"
+  },
   "fleet.session_panel.direction_wait": {
    "en": "waiting for direction",
    "ko": "방향 확인 대기"
@@ -3813,10 +3881,6 @@
   "questions.registered_choices": {
    "en": "Waiting for your answer. Reply in Fleet, or in this session with a choice number or the choice's wording.",
    "ko": "질문 대기 중입니다. Fleet에서 답하거나 이 창에 선택지 번호나 선택지 문구로 답해 주세요."
-  },
-  "reply.input_line": {
-   "en": "Write everything the person sees in {language}, including short notes between tool calls; keep code and identifiers as written.",
-   "ko": "사람에게 보이는 글은 {language}로 씁니다(도구 호출 사이의 짧은 글도 포함). 코드와 식별자는 그대로 둡니다."
   },
   "reply.summary_line": {
    "en": "Write the summary in {language}; keep code and identifiers as written.",

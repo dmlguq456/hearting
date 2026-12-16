@@ -884,6 +884,16 @@ def run_turn(client, turn, emit=print, sleep=time.sleep):
     return turn.result["ok"]
 
 
+def remind_backlog(pr):
+    """After a merge, name on stderr the backlog jobs whose last memo names this PR.  Never changes the result."""
+    try:
+        import backlog
+        for line in backlog.pr_close_notices(pr):
+            print(line, file=sys.stderr, flush=True)
+    except (Exception, SystemExit, KeyboardInterrupt):
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pr", type=int, help="PR number in the current GitHub repository")
@@ -900,7 +910,10 @@ def main():
             value = str(line)
             print(value if "\nOriginal Git " in value else one_line(value), flush=True)
         with MergeTurn(state_directory(client.identity), args.pr, emit=emit) as turn:
-            return 0 if run_turn(client, turn, emit=emit) else 1
+            merged = run_turn(client, turn, emit=emit)
+        if merged:          # (outside the turn: the next caller does not wait on the reminder)
+            remind_backlog(args.pr)
+        return 0 if merged else 1
     except KeyboardInterrupt:
         print(f"merge-line: stopped PR=#{args.pr}; turn released", flush=True)
         return 130
