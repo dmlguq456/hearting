@@ -27,7 +27,7 @@ const pv=require(path.join(process.argv[1],'panel-view.cjs'));
 const {cellAttr}=require(path.join(process.argv[1],'succession.cjs'));
 // What each face and color count must paint (named here, not read from FACES): ground, line, title, chosen ground.
 const WANT={
- dark:{256:{popup:235,line:242,title:255,chosen:239},24:{popup:'#262626',line:'#6c6c6c',title:'#eeeeee',chosen:'#3a4560'}},
+ dark:{256:{popup:235,line:242,title:255,chosen:238},24:{popup:'#262626',line:'#6c6c6c',title:'#eeeeee',chosen:'#3a4560'}},
  light:{256:{popup:255,line:245,title:235,chosen:189},24:{popup:'#eeeeee',line:'#8a8a8a',title:'#262626',chosen:'#dbe1fa'}}};
 const FACESET=[[{},'','dark'],[{},'dark','dark'],[{theme:'light'},'','light'],[{},'light','light']];
 // The cells' colors as sRGB: a 256-color step by the xterm palette, a hex as it is.

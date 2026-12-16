@@ -94,7 +94,7 @@ const FACES={
     // whose color is known (OpenCode's painted one): [toward which color, by what share]. A terminal's own color is
     // not known (only dark or light), so Claude and Codex windows stand on the fixed values. Another design is a
     // change of these values (`popup` null is the terminal's own ground).
-    bright:255,popup:235,popupLine:242,popupTitle:255,popupFloor:247,chosen:239,
+    bright:255,popup:235,popupLine:242,popupTitle:255,popupFloor:247,chosen:238,
     rgb:{popup:'#262626',popupLine:'#6c6c6c',popupTitle:'#eeeeee',chosen:'#3a4560'},
     popupOn:{popup:['#ffffff',0.08],popupLine:['#ffffff',0.4],chosen:['#6d86c8',0.35]},
     // 11-15 (the person: "대기 중인건 점멸을 시키자" / "질문만"): what waits for the person's answer (the
