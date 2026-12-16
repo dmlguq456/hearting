@@ -112,10 +112,9 @@ runtime path, and any Claude-specific preview/screenshot/console wiring.
 ## Memory Realization
 
 Claude `UserPromptSubmit` first runs the portable `mem-recall-inject.sh` bridge.
-It emits `hookSpecificOutput.additionalContext` for bounded active
+It emits `hookSpecificOutput.additionalContext` only for bounded active
 current-project/global capsule headline-and-ID candidates (maximum three and
-600 UTF-8 bytes), never record bodies, and, when a non-English language is
-declared, for one leading reply-language line on every main-session input. The bridge is fail-open but publishes
+600 UTF-8 bytes), never record bodies. The bridge is fail-open but publishes
 a same-turn recall-opportunity receipt on a successful probe, including a valid
 zero-hit probe. Main-session material mutation requires that receipt; the
 explicit `recall-gate` path recovers a missing or failed hook. Registered
