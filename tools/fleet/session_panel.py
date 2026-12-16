@@ -646,8 +646,10 @@ def request_rows(views, now, tag_of, doer_of=None, own_repo=None):
             mark = "%d %s" % (report.get("n", 0), kind_word)
             if report.get("late"):
                 rev = next((r for r in revisions if r.get("n") == report.get("revision")), {})
+                # (12-16: a late answer to a revision still current, after its discussion ended or its request closed, is `늦은 답`.)
                 mark += " · %d(%s)" % (report.get("revision", 0), word(
-                    "request_superseded" if rev.get("state") == "superseded" else "request_state_cancelled"))
+                    "request_superseded" if rev.get("state") == "superseded"
+                    else "request_late" if rev.get("state") == "current" else "request_state_cancelled"))
             result = str(report.get("result") or "")
             details.append([word("request_label_reports"), (mark + (" · " + result if result else "")), "dim"])
         body = str(view.get("body") or "")
@@ -688,23 +690,73 @@ def discussion_anchor(record):
     return anchor if isinstance(anchor, str) and anchor else None
 
 
-_SUMMARY_LINES = (("result", "결론:"), ("remaining", "남은 이견:"), ("evidence", "근거:"))
+_SUMMARY_KEYS = ("result", "remaining", "evidence")
+# `peer_request.discussion_summary`'s form: the summary a deadline, a stop, a new revision or a cancel writes itself.
+_AUTOMATIC_SUMMARY = re.compile(r"결론: [^\n]*\n남은 이견: [^\n]*\n근거: [^\n]*")
+# A line's list mark or emphasis around a label or a value (`- `, `> `, `1. `, `**`, `__`, a backquote).
+_SUMMARY_LEAD = re.compile(r"^(?:[-*+>•]\s+|\d+[.)]\s+)*[*_`]*\s*")
+
+
+@functools.lru_cache(maxsize=1)
+def _summary_labels():
+    """``(key, pattern)`` for the three labels in every language the screen's catalog has (12-16: a synthesis is written in
+    its writer's language, read in this window's; the automatic one is always Korean)."""
+    from .config import _ui_catalog
+    words = {"result": {"결론"}, "remaining": {"남은 이견"}, "evidence": {"근거"}}
+    try:
+        catalog = _ui_catalog()
+        for key in _SUMMARY_KEYS:
+            for lang in catalog.LANGUAGES:
+                word = catalog.text("fleet.session_panel.discussion_" + key, lang).strip().rstrip(":：").strip()
+                if word:
+                    words[key].add(word)
+    except Exception:  # noqa: BLE001 - a missing catalog still reads the automatic summary's Korean labels
+        pass
+    return tuple((key, re.compile(r"(?:%s)\s*[*_`]*\s*[:：]\s*(.*)$" % "|".join(
+        r"\s+".join(re.escape(part) for part in word.split()) for word in sorted(words[key], key=len, reverse=True)), re.I))
+        for key in _SUMMARY_KEYS)
+
+
+def _summary_plain(line):
+    """A summary line without its list mark and the emphasis around it."""
+    return re.sub(r"\s*[*_`]+$", "", _SUMMARY_LEAD.sub("", line, count=1)).strip()
 
 
 def _summary_parts(summary):
     """``{"result", "remaining", "evidence"}`` of a written summary (``peer_request.discussion_summary``'s three
-    lines, or the opener's own synthesis: its labelled lines, else its first line as the conclusion)."""
-    found = {}
-    lines = [" ".join(line.split()) for line in str(summary or "").splitlines()]
-    for line in lines:
-        for key, label in _SUMMARY_LINES:
-            if key not in found and line.startswith(label):
-                found[key] = line[len(label):].strip()
-    if "result" not in found:
-        first = next((line for line in lines if line), "")
-        if first:
-            found["result"] = first
+    lines, or the opener's own synthesis in any form).
+
+    12-16: a heading (``#``) and a blank line are not read; each part is its labelled line's value (the label in
+    any language the catalog has, its list mark and emphasis taken off), else the body line after the label;
+    without a conclusion label the first body line that is no label's is the conclusion."""
+    found, waiting, first = {}, None, None
+    for raw in str(summary or "").splitlines():
+        line = " ".join(raw.split())
+        if not line or line.startswith("#"):
+            continue
+        bare = _SUMMARY_LEAD.sub("", line, count=1)
+        key, value = next(((key, match.group(1)) for key, pattern in _summary_labels()
+                           if (match := pattern.match(bare))), (None, None))
+        if key is None:
+            if waiting is not None:
+                found[waiting] = _summary_plain(line)
+            elif first is None:
+                first = _summary_plain(line)
+            waiting = None
+            continue
+        waiting = None
+        if key in found:
+            continue
+        found[key] = _summary_plain(value)
+        if not found[key]:
+            waiting = key
+    if "result" not in found and first:
+        found["result"] = first
     return {key: value for key, value in found.items() if value and value != "-"}
+
+
+def _summary_automatic(summary):
+    return isinstance(summary, str) and _AUTOMATIC_SUMMARY.fullmatch(summary) is not None
 
 
 def _discussion_delivery(view, revision):
@@ -755,22 +807,32 @@ def discussion_rows(views, now, tag_of, own=None):
     answer is not seen). Nothing here changes a record; the rule of turns is ``peer_request``'s, read back:
     each session's first answer (partial), the opener's one follow-up once every partial is in, then each session's
     final answer; with three sessions the opener closes it with a synthesis (or a cancel, whose summary is automatic).
-    ``own`` is this window's ``(harness, session_id)``: its number is drawn bold."""
+    ``own`` is this window's ``(harness, session_id)``: its number is drawn bold. (12-16: so is the number of a session
+    this one took over, as the commands' ``current_requester``/``current_recipient`` follow it: the records this
+    session's views list are its own on their side.) Open boxes whose next turn is this window's come first."""
     from .session_line import when_text
     word = lambda key, **fields: ui_text("fleet.session_panel." + key, **fields)  # noqa: E731
     groups = {}
+    own = tuple(own) if own else None
+    mine = {own} if own else set()
     for view in views or ():
         record = view.get("record") if isinstance(view, dict) else None
         if not isinstance(record, dict) or record.get("state") not in _REQUEST_STATES:
             continue
+        endpoint = record.get("requester" if view.get("side") == "out" else "recipient")
+        if own and isinstance(endpoint, dict):
+            mine.add((endpoint.get("harness"), endpoint.get("session_id")))
         anchor = discussion_anchor(record)
         if anchor is None or view.get("discussion_expired"):
             continue
         group = groups.setdefault(anchor, {"records": {}, "views": []})
         group["views"].append(view)
+        # (12-16: the root stays in its discussion after a new revision made it an ordinary request: its synthesis is there.)
         for item in [record, *(view.get("group") or ())]:
-            if isinstance(item, dict) and isinstance(item.get("id"), str) and discussion_anchor(item) == anchor:
+            if (isinstance(item, dict) and isinstance(item.get("id"), str)
+                    and (item["id"] == anchor or discussion_anchor(item) == anchor)):
                 group["records"].setdefault(item["id"], item)
+    own_tag = tag_of(*own) if own else None
     rows = []
     for anchor, group in groups.items():
         records = sorted(group["records"].values(), key=lambda r: (r["id"] != anchor, r.get("created") or 0))
@@ -780,10 +842,13 @@ def discussion_rows(views, now, tag_of, own=None):
 
         def entry(endpoint):
             endpoint = endpoint if isinstance(endpoint, dict) else {}
+            me = (endpoint.get("harness"), endpoint.get("session_id")) in mine
+            # (A session this one took over reads as this window: its number, its harness.)
+            if me and own_tag:
+                endpoint = {**endpoint, "harness": own[0], "session_id": own[1]}
             harness = endpoint.get("harness") if endpoint.get("harness") in ("claude", "codex", "opencode") else "other"
             tag = tag_of(endpoint.get("harness"), endpoint.get("session_id"))
             name = str(tag).strip("[]") if tag else sanitize_title(str(endpoint.get("name") or ""))[:16] or "?"
-            me = bool(own) and (endpoint.get("harness"), endpoint.get("session_id")) == tuple(own)
             return {"tag": name, "key": "hb_" + harness if tag else "dim", **({"me": True} if me else {})}
         opener = entry(opener_end)
         # The sessions in it, the root's first: each with its own record (a second record not opened yet has none).
@@ -795,12 +860,21 @@ def discussion_rows(views, now, tag_of, own=None):
         summary = pair.get("summary") if pair and isinstance(pair.get("summary"), str) else None
 
         closed = lambda record: (record or {}).get("state") in ("final", "rejected", "cancelled")  # noqa: E731
+        # 12-16: a record a new revision made an ordinary request again ended its part then (`peer_request.settle_discussion`
+        # writes the synthesis of the answers secured the same moment): its later revisions are not this discussion's.
+        revised = {}
+        for record in records:
+            later = [float(v.get("created") or 0) for v in record.get("revisions") or ()
+                     if isinstance(v, dict) and type(v.get("n")) is int and v["n"] > 1]
+            if later:
+                revised[record["id"]] = min(later)
         if three:
-            done = summary is not None or (len(records) == 2 and all(closed(r) for r in records) and now >= deadline)
+            done = (summary is not None or bool(revised)
+                    or (len(records) == 2 and all(closed(r) for r in records) and now >= deadline))
         else:
             done = closed(root)
         # The latest close, including a synthesis written to the root, or the deadline that ended it.
-        closed_at = max(float(r.get("updated") or 0) for r in records)
+        closed_at = max(revised.get(r["id"], float(r.get("updated") or 0)) for r in records)
         if three and summary is None:
             closed_at = max(closed_at, float(deadline))
         if done and discussion_afterglow_expired(group["views"], now, closed_at):
@@ -876,10 +950,12 @@ def discussion_rows(views, now, tag_of, own=None):
             parts = {key: " · ".join(value) for key, value in
                      (("result", results), ("remaining", remaining), ("evidence", evidence)) if value}
         lines = [{"label": word("discussion_" + key), "text": tagged(parts[key]), **({"evidence": True} if key == "evidence" else {})}
-                 for key, _label in _SUMMARY_LINES if parts.get(key)]
+                 for key in _SUMMARY_KEYS if parts.get(key)]
         left = max(0, int(-(-(deadline - now) // 60))) if not done else 0
         note = word("discussion_done") if done else word("discussion_left", n=left)
-        mark = "⇄" if not done else ("✕" if not parts.get("result") else "✓")
+        # (12-16: a synthesis the opener wrote ended it whatever its form: `✕` is for an automatic summary without a conclusion.)
+        written = summary is not None and not _summary_automatic(summary)
+        mark = "⇄" if not done else ("✕" if not parts.get("result") and not written else "✓")
         # The popup's steps by time: the opening, each answer, the follow-ups, a cancel.
         steps = []
         opened = min((float(r.get("created") or 0) for r in records), default=0)
@@ -892,10 +968,12 @@ def discussion_rows(views, now, tag_of, own=None):
                 if isinstance(event, dict) and event.get("event") == "followup" and event.get("revision") == 1:
                     steps.append((float(event.get("at") or 0), {"who": opener, "text": word("discussion_followup"), "key": "dim",
                                                                 "to": [entry(endpoint)]}))
-            for report in _discussion_answers(record):
+            # (12-16: an answer that came after the discussion ended, its new revision or its synthesis, reads `늦은 답` first.)
+            for report in [r for r in record.get("reports") or () if isinstance(r, dict) and r.get("revision") == 1]:
                 kind = report.get("kind")
-                said = [word("request_state_partial" if kind == "partial" else "request_state_final" if kind == "final"
-                             else "request_report_reject")]
+                said = [word("request_late")] if report.get("late") else []
+                said += [word("request_state_partial" if kind == "partial" else "request_state_final" if kind == "final"
+                              else "request_report_reject")]
                 said += [tagged(report[k]) for k in ("result",) if report.get(k)]
                 if report.get("remaining"):
                     said.append(word("discussion_remaining") + " " + tagged(report["remaining"]))
@@ -907,20 +985,34 @@ def discussion_rows(views, now, tag_of, own=None):
                 reason = " ".join(str(cancel.get("reason") or "").split())
                 steps.append((float(cancel.get("at") or 0), {"who": opener, "text": said + (" · " + reason if reason else ""),
                                                              "key": "lvl_r", "to": [entry(endpoint)]}))
+        # 12-16: the synthesis is a step too (written then, or written by the new revision that ended it), with its conclusion.
+        if summary is not None:
+            at = revised.get(root["id"], float(root.get("updated") or 0))
+            steps.append((at, {"who": opener, "text": " · ".join([word("discussion_synthesis"), *(
+                [tagged(parts["result"])] if parts.get("result") else [])]), "key": "loc_repo"}))
         steps.sort(key=lambda item: item[0])
         timeline = [{**step, "when": when_text(at, now)} for at, step in steps]
         body = next((str(view.get("body") or "") for view in group["views"] if view.get("body")), "")
         body_lines = body.splitlines()
         head = word("discussion_head", id=anchor, deadline=when_text(deadline, now))
-        rows.append((done, opened, {
+        # 12-16: the popup carries a written synthesis whole, in place of the lines the box reads from it.
+        synthesis = [line.rstrip() for line in summary.splitlines()] if written else []
+        while synthesis and not synthesis[-1]:
+            synthesis.pop()
+        while synthesis and not synthesis[0]:
+            synthesis.pop(0)
+        mine_next = bool(next_turn) and any(e.get("me") for e in next_turn[0])
+        rows.append((done, not mine_next, opened, {
             "id": anchor, "title": " ".join(str(root.get("title") or "").split()), "done": done, "mark": mark, "note": note,
             "opener": opener, "members": turns,
             "next": ({"label": word("discussion_next"), "who": next_turn[0], "word": next_turn[1]} if next_turn else None),
             "lines": lines,
             "popup": {"head": head + ("" if done else " · " + note), "timeline": timeline, "body": body_lines[:_REQUEST_BODY_LINES],
-                      "body_more": len(body_lines) > _REQUEST_BODY_LINES, "body_label": word("discussion_opening")}}))
-    # Open ones first, then the ended ones; each by when it opened.
-    return [row for _done, _opened, row in sorted(rows, key=lambda item: item[:2])]
+                      "body_more": len(body_lines) > _REQUEST_BODY_LINES, "body_label": word("discussion_opening"),
+                      **({"lines": [], "synthesis": synthesis, "synthesis_label": word("discussion_synthesis")} if synthesis else {})}}))
+    # Open ones first, this window's turn first among them (a low window keeps it when the others fold), then the ended ones;
+    # each by when it opened.
+    return [row for *_key, row in sorted(rows, key=lambda item: item[:3])]
 
 
 def _git_part(part):

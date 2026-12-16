@@ -7,6 +7,12 @@
 3. the receiving model's guidance names only the answers its turn takes: the opening of a three-session discussion a partial answer or a
    refusal (never a final one), a two-session one any, the follow-up a final answer (with what remains and the evidence) or a refusal;
 4. Fleet's LINKS reads `DISCUSSION` for a discussion's records, `REQUEST` for an ordinary request.
+5. (12-16, the review of #2533) the opener ends a three-session discussion with a new revision of the first ID (`--rev`): its box reads ended
+   with the saved summary's conclusion in the opener's window and in the window of the session left on the opening, whose record (still open)
+   is a request row again; that session's answer after it ended is late, and reads so; past the deadline the conclusion still stands;
+6. a synthesis written with `--synthesis --body-file` in another form than `결론: <value>` reads its conclusion, never `✕`, and the popup
+   carries it whole with its step in the timeline;
+7. a window that took over a session in a discussion draws its own number bold, and `다음:` names it when the turn is that session's.
 """
 
 import os
@@ -37,14 +43,14 @@ def load_fixture(name):
 
 
 requests = load_fixture("peer_request")
-A, B, D = requests.A, requests.B, requests.D
+A, B, B2, D = requests.A, requests.B, requests.B2, requests.D
 pr, pm, steward = requests.pr, requests.peer_message, requests.peer_steward
 import peer_request_cmd as pc  # noqa: E402
 import session_shell  # noqa: E402
 from fleet import session_panel  # noqa: E402
 from fleet.explorer import live  # noqa: E402
 
-TAGS = {A[1]: "[aa]", B[1]: "[bb]", D[1]: "[dd]"}
+TAGS = {A[1]: "[aa]", B[1]: "[bb]", B2[1]: "[b2]", D[1]: "[dd]"}
 
 
 def tag_of(harness, sid):
@@ -144,6 +150,85 @@ class DiscussionShown(requests.Fixture):
         box, = session_panel.discussion_rows(views, now, tag_of, own=D)
         self.assertEqual([r["text"] for r in box["lines"]], ["Use one retry", "Crash", "final reports"])
         self.assertEqual(watched.count(str(path)), 1)
+
+    def word(self, key, **fields):
+        return session_panel.ui_text("fleet.session_panel." + key, **fields)
+
+    def boxes(self, who, now):
+        views, _ = session_shell._request_views(who[0], who[1], now)
+        return session_panel.discussion_rows(views, now, tag_of, own=who), session_panel.request_rows(views, now, tag_of)
+
+    def test_5_a_new_revision_ends_the_three_session_discussion(self):
+        root, second = self.open_pair()
+        self.partial(root, B)
+        self.assertTrue(self.ack(pr.load(second)["revisions"][0]["transfer_ref"], D))
+        rc, out = self.cli(A, "request", root, "A new direction for bee", "--rev", "v2")
+        self.assertEqual(rc, 0, out)
+        summary = pr.load(root)["discussion_pair"]["summary"]
+        self.assertTrue(summary.startswith("결론: Keep one retry\n"), summary)
+        self.assertEqual(pr.load(second)["state"], "open")
+        now = time.time()
+        for who in (A, D):
+            (box,), rows = self.boxes(who, now)
+            self.assertEqual((box["id"], box["done"], box["mark"], box["next"]), (root, True, "✓", None), who)
+            self.assertEqual(box["lines"][0], {"label": self.word("discussion_result"), "text": "Keep one retry"}, who)
+            # (The record left on the opening is open: its row is the request row the requests tab draws again, `소통 1` for [dd].)
+            row = next(r for r in rows if r["id"] == second)
+            self.assertEqual((row["discussion"], row["state"]), (root, "open"), who)
+        self.assertEqual(self.boxes(B, now)[0], [])
+        # [dd] answers as it is still asked to: the answer is late, and the opener reads it so.
+        rc, out = self.report(D, second, rev=1, partial=True, result="dd late answer")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([r["late"] for r in pr.load(second)["reports"]], [True])
+        (box,), rows = self.boxes(A, time.time())
+        late = self.word("request_late")
+        self.assertEqual(box["popup"]["timeline"][-1]["text"],
+                         " · ".join([late, self.word("request_state_partial"), "dd late answer"]))
+        self.assertEqual(box["popup"]["timeline"][-2]["text"], self.word("discussion_synthesis") + " · Keep one retry")
+        row = next(r for r in rows if r["id"] == second)
+        self.assertTrue(any("1(%s)" % late in value for _label, value, _tone in row["details"]), row["details"])
+        # Past the deadline: [dd]'s record cancelled at it; the saved conclusion stands.
+        deadline = pr.load(second)["discussion_deadline"]
+        with mock.patch.object(pr.time, "time", return_value=deadline + 5):    # (settled as the deadline passes)
+            pr.settle(second, now=deadline + 5)
+        self.assertEqual(pr.load(second)["state"], "cancelled")
+        for who in (A, D):
+            (box,), _rows = self.boxes(who, deadline + 60)
+            self.assertEqual((box["mark"], box["lines"][0]["text"]), ("✓", "Keep one retry"), who)
+
+    def test_6_a_written_synthesis_in_any_form(self):
+        for body, result in (("결론:\n재시도는 한 번만 한다.\n남은 이견: 없음", "재시도는 한 번만 한다."),
+                             ("## 종합\n\n**결론:** 재시도는 한 번만 한다.", "재시도는 한 번만 한다."),
+                             ("Conclusion: retry once\nDissent: crash path\nBasis: log.md", "retry once")):
+            with self.subTest(body=body):
+                root, second = self.open_pair()
+                for rq, who in ((root, B), (second, D)):
+                    self.partial(rq, who)
+                for rq, who in ((root, B), (second, D)):
+                    rc, out = self.report(who, rq, rev=1, reject="done")
+                    self.assertEqual(rc, 0, out)
+                    self.ack(pc._field(out, "ref"), A)
+                path = Path(os.environ["TMPDIR"]) / "synthesis.txt"
+                path.write_text(body)
+                rc, out = self.cli(A, "request", root, "--body-file", str(path), "--synthesis")
+                self.assertEqual(rc, 0, out)
+                boxes, _rows = self.boxes(A, time.time())
+                box = next(b for b in boxes if b["id"] == root)
+                self.assertEqual((box["mark"], box["lines"][0]["text"]), ("✓", result))
+                self.assertEqual(box["popup"]["synthesis"], body.splitlines())
+                self.assertEqual(box["popup"]["timeline"][-1]["text"], self.word("discussion_synthesis") + " · " + result)
+
+    def test_7_a_window_that_took_over_a_session_in_it(self):
+        root, second = self.open_pair()
+        self.assertTrue(self.ack(pr.load(root)["revisions"][0]["transfer_ref"], B))
+        self.successors[B] = (B2[1], B2[0])
+        (box,), _rows = self.boxes(B2, time.time())
+        self.assertEqual(box["id"], root)
+        self.assertEqual([(m["tag"], m.get("me", False)) for m in box["members"]], [("b2", True), ("dd", False)])
+        self.assertEqual([(e["tag"], e.get("me", False)) for e in box["next"]["who"]], [("b2", True), ("dd", False)])
+        # (The opener's window still names the session it opened it with, as its request row does.)
+        (box,), _rows = self.boxes(A, time.time())
+        self.assertEqual([m["tag"] for m in box["members"]], ["bb", "dd"])
 
     def test_2_the_notice_line_says_discussion_and_deadline(self):
         root, _second = self.open_pair()
