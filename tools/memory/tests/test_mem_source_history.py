@@ -464,10 +464,11 @@ class SourceHistoryTest(unittest.TestCase):
 
     # -- generations and the write order ------------------------------------
 
-    def test_a_rotation_numbers_its_generation_after_older_clock_names_and_takes_no_used_name(self):
-        """A generation is named by the next rotation number, never by the clock, and is read after every
-        generation an older release named by its local time. A writer without the lock whose number another
-        writer took at the same moment moves to the next one instead of replacing that generation."""
+    def test_a_rotation_names_its_generation_after_the_newest_one_and_takes_no_used_name(self):
+        """A rotation's stamp is one microsecond past the newest generation's when that is later than the
+        local time, so a generation an older release named ahead of this clock is read before the new one. A
+        writer without the lock whose name another writer took at the same moment moves one microsecond on
+        instead of replacing that generation."""
         rid = self.written_id(self.add("body number 0 " + "x" * 20, "test:gen"))
         self.add("body number 1 " + "x" * 20, "test:gen")          # body 0 is kept in the active file
 
@@ -486,34 +487,62 @@ class SourceHistoryTest(unittest.TestCase):
                 "mem._source_history_lock = busy\n"
                 "real_open = os.open\n"
                 "def racing(path, flags, *args, **kwargs):\n"
-                "    if str(path).endswith('.g000001.jsonl') and flags & os.O_EXCL and not racing.done:\n"
-                "        racing.done = True\n"
-                f"        open(path, 'w').write({racer!r} + '\\n')    # another writer took this number\n"
+                "    if (os.path.basename(path).startswith('source-history.2') and flags & os.O_EXCL\n"
+                "            and not racing.taken):\n"
+                "        racing.taken = os.path.basename(path)\n"
+                f"        open(path, 'w').write({racer!r} + '\\n')    # another writer took this name\n"
                 "    return real_open(path, flags, *args, **kwargs)\n"
-                "racing.done = False\n"
+                "racing.taken = None\n"
                 "os.open = racing\n"
                 "os.environ['MEM_SOURCE_HISTORY_MAX_BYTES'] = '1'\n"
                 f"print(mem._source_history_append({json.loads(legacy(7))!r}))\n"
+                "print(racing.taken)\n"
                 "print(json.dumps([path.name for path in mem._source_history_files()]))\n")
         done = self.driver("import json\n" + code)
         self.assertEqual(done.stdout.splitlines()[0], "True", done.stderr)
-        self.assertEqual(json.loads(done.stdout.splitlines()[1]),
-                         [older.name, "source-history.g000001.jsonl", "source-history.g000002.jsonl", HISTORY_NAME])
-        self.assertEqual(json.loads((self.store / "source-history.g000001.jsonl").read_text())["prev_body"],
+        racer_name, ours = "source-history.20991231T235959000001.jsonl", "source-history.20991231T235959000002.jsonl"
+        self.assertEqual(done.stdout.splitlines()[1], racer_name)          # the first name tried
+        self.assertEqual(json.loads(done.stdout.splitlines()[2]), [older.name, racer_name, ours, HISTORY_NAME])
+        self.assertEqual(json.loads(older.read_text())["prev_body"], "body number 9 x")
+        self.assertEqual(json.loads((self.store / racer_name).read_text())["prev_body"],
                          "body number 8 x")                            # the other writer's generation is whole
-        self.assertEqual(json.loads((self.store / "source-history.g000002.jsonl").read_text())["prev_body"]
-                         .split()[2], "0")
+        self.assertEqual(json.loads((self.store / ours).read_text())["prev_body"].split()[2], "0")
         self.assertEqual(self.listed(rid), ["7", "0", "8", "9"])
-        # numbers order the generations, not their names' letters
-        elsewhere = self.root / "generations"
-        elsewhere.mkdir()
-        for middle in ("g000010.", "g000002.", "g1000000.", "20261216T030000000000.", "20261216T120000000000.", ""):
-            (elsewhere / f"source-history.{middle}jsonl").write_text("")
-        order = self.driver("import json, pathlib\n"
-                            f"mem.SOURCE_HISTORY = pathlib.Path({str(elsewhere)!r}) / {HISTORY_NAME!r}\n"
-                            "print(json.dumps([path.name[15:-6] for path in mem._source_history_files()]))\n")
-        self.assertEqual(json.loads(order.stdout), ["20261216T030000000000", "20261216T120000000000", "g000002",
-                                                    "g000010", "g1000000", ""], order.stderr)
+
+    def test_generations_are_read_in_name_order_and_a_rotation_follows_them_all(self):
+        """Names order the generations (a name that is no stamp, as a test or a copy may leave, keeps its
+        place in that order); a rotation takes a stamp after all of them. Past the last stamp a datetime holds
+        nothing rotates and the entry is still kept."""
+        entry = {"v": 1, "id": "r1", "prev_body": "kept body"}
+        for case, names, rotates in (
+                ("clock names", ("0000.", "20261216T030000000000.", "20261216T120000000000."), True),
+                ("last stamp", ("99991231T235959999999.",), False)):
+            with self.subTest(case):
+                place = self.root / case.replace(" ", "-")
+                place.mkdir()
+                for middle in names:
+                    (place / f"source-history.{middle}jsonl").write_text("")
+                (place / HISTORY_NAME).write_text(json.dumps(entry) + "\n")
+                done = self.driver("import json, os, pathlib\n"
+                                   f"mem.SOURCE_HISTORY = pathlib.Path({str(place)!r}) / {HISTORY_NAME!r}\n"
+                                   "os.environ['MEM_SOURCE_HISTORY_MAX_BYTES'] = '1'\n"
+                                   "before = [path.name[15:-6] for path in mem._source_history_files()]\n"
+                                   f"kept = mem._source_history_append({entry!r})\n"
+                                   "after = [path.name[15:-6] for path in mem._source_history_files()]\n"
+                                   "print(json.dumps([before, kept, after]))\n")
+                before, kept, after = json.loads(done.stdout)
+                self.assertEqual(before, [middle[:-1] for middle in names] + [""], done.stderr)
+                self.assertIs(kept, True)
+                if rotates:
+                    self.assertEqual(after[:len(names)], before[:-1])
+                    self.assertEqual(len(after), len(names) + 2)
+                    self.assertRegex(after[-2], r"^\d{8}T\d{12}$")
+                    self.assertGreater(after[-2], "20261216T120000000000")
+                    self.assertEqual((place / f"source-history.{after[-2]}.jsonl").read_text(),
+                                     json.dumps(entry) + "\n")
+                else:
+                    self.assertEqual(after, before)
+                self.assertEqual((place / HISTORY_NAME).read_text().count("kept body"), 1 if rotates else 2)
 
     @staticmethod
     def copy_db(source, target):

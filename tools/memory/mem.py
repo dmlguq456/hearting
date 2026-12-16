@@ -1259,47 +1259,61 @@ def find_dup(tier, scope, body, cwd_origin, con=None):
 
 
 SOURCE_HISTORY = STORE / "source-history.jsonl"
-_HISTORY_GENERATION = re.compile(r"source-history\.g(\d+)\.jsonl")
+_HISTORY_STAMP_FORMAT = "%Y%m%dT%H%M%S%f"     # every release names a rotated generation this way
+_HISTORY_STAMP = re.compile(r"source-history\.(\d{8}T\d{12})\.jsonl")
 
 
-def _source_history_generation(path):
-    """The rotation number a generation's name carries, or None (a name from before the numbering)."""
-    match = _HISTORY_GENERATION.fullmatch(path.name)
-    return int(match.group(1)) if match else None
+def _source_history_stamp(path):
+    """The time a generation's name carries (``source-history.<%Y%m%dT%H%M%S%f>.jsonl``), or None."""
+    match = _HISTORY_STAMP.fullmatch(path.name)
+    if match is None:
+        return None
+    try:
+        stamp = datetime.datetime.strptime(match.group(1), _HISTORY_STAMP_FORMAT)
+    except ValueError:
+        return None
+    return stamp if stamp.strftime(_HISTORY_STAMP_FORMAT) == match.group(1) else None
 
 
 def _source_history_files():
-    """Rotated generations oldest first, then the active file.
+    """Rotated generations oldest first (in name order), then the active file.
 
-    A rotation names its generation by number (``source-history.g000001.jsonl``), one past the highest
-    already there, so the numbers follow the rotations whatever the clock said. A generation from before
-    the numbering is named by its rotation's local time, which proves no order against another clock name;
-    those come first, in name order as before."""
-    def place(path):
-        number = _source_history_generation(path)
-        return (0, 0, path.name) if number is None else (1, number, path.name)
-    rotated = sorted(SOURCE_HISTORY.parent.glob("source-history.*.jsonl"), key=place)
+    A generation is named by a time stamp of fixed width, so name order is stamp order. A rotation by
+    this release takes a stamp past the newest one already there (``_rotate_source_history``), so its
+    generation follows every earlier one whatever the clock or time zone said; a release before it took
+    its local time, which still follows the generations before it while the clock does not go back."""
+    rotated = sorted(SOURCE_HISTORY.parent.glob("source-history.*.jsonl"))
     return rotated + ([SOURCE_HISTORY] if SOURCE_HISTORY.is_file() else [])
 
 
 def _rotate_source_history():
-    """Move the active history file to the next numbered generation, never over an existing name.
+    """Move the active history file to a new generation named after every existing one, never over one.
 
-    The number is one past the highest generation there. The name is taken with ``O_EXCL`` first, so a
-    writer that rotates without the lock at the same moment gets the next number instead of replacing a
-    generation; the rename then lands on that empty placeholder. If another writer already moved the
-    active file, there is nothing left to rotate."""
-    number = max((n for n in map(_source_history_generation,
-                                 SOURCE_HISTORY.parent.glob("source-history.g*.jsonl")) if n is not None),
-                 default=0)
-    while True:
-        number += 1
-        target = SOURCE_HISTORY.with_name(f"source-history.g{number:06d}.jsonl")
-        try:
-            os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600))
-        except FileExistsError:
-            continue
-        break
+    The stamp is the local time, or one microsecond past the newest generation's stamp when that is
+    later (a time zone or clock change, or a stamp an older release took ahead of this clock), so the
+    new generation is read after every generation already there. The name is taken with ``O_EXCL``
+    first, a microsecond later while it is taken, so a writer that rotates without the lock at the same
+    moment never replaces a generation; the rename then lands on that empty placeholder. If another
+    writer already moved the active file, there is nothing left to rotate. Past the last stamp a
+    datetime can hold, the active file is kept as it is (no body is lost, it only stops rotating)."""
+    step = datetime.timedelta(microseconds=1)
+    stamp = datetime.datetime.now()
+    stamps = (_source_history_stamp(path) for path in SOURCE_HISTORY.parent.glob("source-history.*.jsonl"))
+    newest = max((taken for taken in stamps if taken is not None), default=None)
+    try:
+        if newest is not None and newest + step > stamp:
+            stamp = newest + step
+        while True:
+            target = SOURCE_HISTORY.with_name(f"source-history.{stamp.strftime(_HISTORY_STAMP_FORMAT)}.jsonl")
+            try:
+                os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                                 0o600))
+            except FileExistsError:
+                stamp += step
+                continue
+            break
+    except OverflowError:
+        return
     try:
         SOURCE_HISTORY.rename(target)
     except FileNotFoundError:
@@ -1346,12 +1360,13 @@ def _source_history_append(entry):
     """Keep a replaced body after its overwrite committed; never fail the write.
 
     The local, append-only file is a recovery aid: it is not part of the dump
-    or of the v2 exchange.  When it grows past the size cap it is renamed to the
-    next numbered generation (``_rotate_source_history``), so no body is ever
-    dropped.  The size check, the rotation and the append happen under one short
-    file lock so two writers cannot rotate over each other; if the lock cannot be
-    taken the body is still appended without it, and the rotation still takes a
-    name no one has.  Returns True when the entry is on disk.
+    or of the v2 exchange.  When it grows past the size cap it is renamed to a
+    generation named after every existing one (``_rotate_source_history``), so
+    no body is ever dropped.  The size check, the rotation and the append happen
+    under one short file lock so two writers cannot rotate over each other; if
+    the lock cannot be taken the body is still appended without it, and the
+    rotation still takes a name no one has.  Returns True when the entry is on
+    disk.
     """
     line = (json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     try:
@@ -1449,9 +1464,11 @@ def _in_write_order(entries):
     D-62). Within the places one replica's entries hold in file order, they are put in counter order.
     An entry without a dot (kept before it existed) keeps its file place: an append can land late, and
     ``replaced_at`` is the writer's local time, which a time zone or clock change can move backwards.
-    A counter one replica's entries hold twice means its dots were used again (the database went back to
-    an older copy and kept writing), so its counters prove no order: that replica's entries keep their
-    file places, which are the order of the appends."""
+    A replica's counters order its entries only when no counter value appears twice among them: one
+    held twice means its dots were used again (the database went back to an older copy and kept writing),
+    so that replica's entries keep their file places, which are the order of the appends. After such a
+    restore, new counters that meet none already in the history look like an ordinary sequence: they are
+    still put in counter order, which then is not proven (memory README, ``history``)."""
     entries = list(entries)
     places = {}
     for at, entry in enumerate(entries):

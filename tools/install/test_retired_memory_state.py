@@ -31,7 +31,8 @@ STALE = (
 KEPT = (
     "memory.db", "memory.db-wal", "memory.db-shm", "memory.db.pre-migrate-v7.bak",
     "dump.jsonl", "deleted-records.jsonl", "write-events.jsonl",
-    "source-history.jsonl", "source-history.20260930T101010123456.jsonl", "source-history.g000001.jsonl",
+    "source-history.jsonl", "source-history.20260930T101010123456.jsonl",
+    "source-history.20260930T101010123457.jsonl",  # a rotation named one microsecond past the newest
     ".exchange-state.json", ".exchange-run.lock", ".exchange-schedule.lock",
     ".sync-v2.lock", ".briefing-2026-09-30", ".postit-roots",
     "README.md", ".gitignore", "notes.txt",

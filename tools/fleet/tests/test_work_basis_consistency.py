@@ -732,6 +732,39 @@ class WriteOrderTest(Base):
         self.assertEqual(self.earlier(rid), "BAX")
         self.assertEqual(self.listed(rid), list("BAX"))
 
+    def older_release_append(self, entry, past_cap):
+        """What a release before the write order does to keep a body (``_source_history_append`` up to
+        fccef9035): past its size cap, rename the active file to the local time; then append. No write order."""
+        active = self.store / "source-history.jsonl"
+        if past_cap and active.is_file() and active.stat().st_size:
+            stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f")
+            active.rename(active.with_name(f"source-history.{stamp}.jsonl"))
+        with active.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
+
+    def test_a_generation_an_older_release_rotated_later_follows_the_new_one(self):
+        """Alt review r2 🔴2: once this release named its generations by number, a generation an older release
+        rotated later, by its clock, was read first, so L (kept by that release, no write order) read as older
+        than A and B. Same store, same clock, the two releases writing in turn."""
+        rid = self.prefer(self.body("A"))
+        with mock.patch.dict(os.environ, {"MEM_SOURCE_HISTORY_MAX_BYTES": "1"}):
+            self.prefer(self.body("B"), turn="turn-B")
+            moment = datetime.now().strftime("%Y%m%dT%H%M%S%f")
+            self.prefer(self.body("C"), turn="turn-C")     # rotates A's generation
+        (newer,) = [path.name for path in self.store.glob("source-history.*.jsonl")]
+
+        def legacy(letter):
+            return {"v": 1, "id": rid, "scope": "project", "cwd_origin": mem.project_key(self.work),
+                    "prev_body": self.body(letter), "replaced_at": datetime.now().isoformat(timespec="seconds"),
+                    "source": "x", "tier": "durable", "type": "preference"}
+        self.older_release_append(legacy("L"), past_cap=False)      # after B, in the active file
+        self.older_release_append(legacy("M"), past_cap=True)       # B and L go to the older release's generation
+        (later,) = [path.name for path in self.store.glob("source-history.*.jsonl") if path.name != newer]
+        self.assertGreater(later[len("source-history."):-len(".jsonl")], moment)    # the clock did not go back
+        self.attempt("att-a", self.prompt_text("att-a"))
+        self.assertEqual(self.earlier(rid), "MLBA")
+        self.assertEqual(self.listed(rid), list("MLBA"))
+
 
 class DamagedHistoryTest(Base):
     def entry(self, rid, body):
