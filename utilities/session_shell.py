@@ -3262,7 +3262,7 @@ def _busy_from_before_the_stop(record, request):
     a turn that starts from `idle` writes it, still keeps the message out."""
     stopped, changed = request.get("stoppedAt"), record.get("statusUpdatedAt")
     return (record.get("status") == "busy" and request.get("state") == "idle"
-            and type(stopped) is int and type(changed) is int and stopped > changed)
+            and type(stopped) is int and type(changed) is int and 0 < changed < stopped)
 
 
 def _backend_operation(request: dict) -> dict:

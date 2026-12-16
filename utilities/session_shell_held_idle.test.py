@@ -501,6 +501,7 @@ class ShellRecordReadinessTest(unittest.TestCase):
 
     def test_a_busy_record_not_followed_by_a_stop_is_a_running_turn(self):
         for case in ({"stopped": None}, {"stopped": 1000}, {"stopped": 999}, {"stopped": 2000, "state": "working"},
+                     {"stopped": 2000, "changed": 0}, {"stopped": 2000, "changed": -1},
                      {"stopped": 2000, "changed": None}, {"stopped": 2000.0}, {"stopped": True}):
             with self.subTest(**case):
                 result = self.readiness("busy", **case)
