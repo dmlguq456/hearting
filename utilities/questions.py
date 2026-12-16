@@ -26,6 +26,8 @@ same selected-request path Fleet uses (``human_wait_state.submit_selected_respon
 S2 releases the route gate, S3 continues the blocked owner with a correction, S1 Codex
 and OpenCode questions use their native reply. A wait without a reply surface (a Claude
 native question, a legacy S4 marker) is reported with its reason and left for that session.
+A registered question answered by the session that asked it (the person answered in that
+conversation) just closes: the answer is not delivered back to that session.
 """
 from __future__ import annotations
 
@@ -477,6 +479,10 @@ def _answer(args):
     action_id = uuid.uuid4().hex
     attachment = getattr(args, "answer_attachment", None)
     options = {"answer_attachment": attachment} if attachment is not None else {}
+    # Only the command line names who records it; the panel calls here without one (a person's pick).
+    recorder = getattr(args, "recorder", None)
+    if recorder is not None:
+        options["recorded_by"] = recorder
     result = HWS.submit_selected_response(ref, response, action_id=action_id, **options)
     result = result if isinstance(result, dict) else {}
     state = result.get("state") or "unknown"
@@ -537,6 +543,15 @@ def _caller():
     if not seat.key:
         raise ValueError("question-seat-unproven")
     return harness, sid, seat
+
+
+def _recorder():
+    """The interactive session running this command, or None when that cannot be told (a plain
+    shell, a worker, an ambiguous caller): its answer is then delivered as any other."""
+    try:
+        return _caller()[:2]
+    except Exception:  # noqa: BLE001 - not knowing who records only keeps the delivery
+        return None
 
 
 def _close(args):
@@ -637,6 +652,7 @@ def main(argv=None):
     if args.command == "ask":
         return _ask(args)
     if args.command == "answer":
+        args.recorder = _recorder()
         return _answer(args)
     if args.command == "close":
         return _close(args)
