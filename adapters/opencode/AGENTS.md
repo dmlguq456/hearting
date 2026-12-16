@@ -136,7 +136,7 @@ dispatch depth, model role, tests, safety, or validation.
 - Memory: `core/MEMORY.md`
 - Capabilities, roles, modes: `capabilities/README.md`, `roles/README.md`, `roles/MODES.md`
 - Route health: `hearting run workflow-supervisor status --route <id> --json`
-- Asked to backlog: `hearting run backlog add` (only `<artifact root>/backlog.md`, no dated or campaign copy); rule: `core/ARTIFACT_META.md` `backlog.md`
+- Asked to backlog: `hearting run backlog add` (only `<artifact root>/backlog.md`, no dated or campaign copy); rule: `core/ARTIFACT_META.md` `backlog.md`; fix merged/installed or job folded: `hearting run backlog close`
 - Compute hosts: `compute-hosts`, `~/.config/hearting/compute-hosts.yaml`; receipts show GPU headroom
 - This runtime's commands and edge cases: the adapter `README.md` and `ADAPTATION.md`
 

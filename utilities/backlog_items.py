@@ -25,6 +25,7 @@ person gave (1 first); a session writes it only where the person said the order.
 (``kind``, ``area``, ``state``, ``date``, ``source``, ``note``) or ``None`` for a line of other text (a ``priority:`` line is one: it stands as written).
 ``counts(parsed)`` is the number of jobs of each kind and state and in all, the number of topics (a topic holding at least one job; the same
 name under another campaign is another topic) and the number of jobs with no topic.
+``noting(lines, refs)`` is the open jobs whose last memo line (``note:`` or ``noteN:``) names one of ``refs``.
 """
 import datetime
 import re
@@ -43,6 +44,7 @@ _TITLE = re.compile(r"^#[ \t]+(.*?)[ \t]*#*[ \t]*$")
 _UPDATED = re.compile(r"^갱신 ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2})$")
 _DAY = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _RANK = re.compile(r"^[0-9]{1,6}$")
+_MEMO = re.compile(r"^note[0-9]*:(.*)$", re.IGNORECASE)
 
 
 def area_key(value):
@@ -86,8 +88,10 @@ def _topic_name(line):
     return " ".join(line.strip()[3:].strip().rstrip("#").split())
 
 
-def parse(lines, detail=True):
-    """The document's title, ``갱신`` time and jobs by the counting rule (core/ARTIFACT_META.md ``backlog.md``)."""
+def parse(lines, detail=True, memo=False):
+    """The document's title, ``갱신`` time and jobs by the counting rule (core/ARTIFACT_META.md ``backlog.md``).
+
+    With ``memo`` a job also carries ``memo``, the text of its last ``note:``/``noteN:`` line ('' for none)."""
     title, updated, updated_text, groups = "", None, "", []
     group, job, topic, fence, seen = None, None, None, None, {}
     count = 0
@@ -152,6 +156,8 @@ def parse(lines, detail=True):
                     job["_values"][name].add(value)
                 elif name in ("source", "note") and not job[name]:
                     job[name] = value
+                if memo and (noted := _MEMO.match(stripped)):
+                    job["memo"] = noted.group(1).strip()
                 if detail and len(job["lines"]) < 4 * DETAIL_LINES:
                     # (a `priority:` line stays a line of text, as written: the board shows it as it did before it was read, and neither sorts by it nor changes it)
                     job["lines"].append((None, stripped) if name == "priority" else (name, value))
@@ -167,6 +173,8 @@ def parse(lines, detail=True):
             job = {"title": raw[2:], "kind": None, "state": None, "topic": topic, "area": None, "area_key": None, "date": None, "priority": None,
                    "source": "", "note": "", "lines": [], "has_detail": False, "at": count,
                    "_values": {"kind": set(), "state": set(), "area": set(), "date": set(), "priority": set()}}
+            if memo:
+                job["memo"] = ""
             count += 1
             if topic and topic not in group["topics"]:
                 group["topics"].append(topic)
@@ -193,3 +201,23 @@ def counts(parsed):
             out["no_topic"] += 1
         out["total"] += 1
     return out
+
+
+def _names(ref):
+    """The pattern that finds ``ref`` written whole: ``#12`` is not ``#123``, a branch or route id is not part of a longer one.
+    Only ASCII ends a name, so a Korean particle may follow it."""
+    if ref.startswith("#"):
+        return re.compile(re.escape(ref) + r"(?![0-9])")
+    return re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(ref) + r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_])")
+
+
+def noting(lines, refs):
+    """The jobs of an open backlog whose last memo line names one of ``refs`` (``#<PR>``, ``rt-<id>``, a branch name):
+    ``[(title, ref)]`` in the document's order, each job once with the first of ``refs`` it names."""
+    patterns = [(ref, _names(ref)) for ref in refs if ref]
+    found = []
+    for _heading, job in jobs(parse(lines, detail=False, memo=True)):
+        ref = next((ref for ref, pattern in patterns if pattern.search(job["memo"])), None)
+        if ref:
+            found.append((job["title"].strip(), ref))
+    return found

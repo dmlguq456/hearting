@@ -12,6 +12,7 @@ import datetime
 import fcntl
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -28,8 +29,8 @@ NAME, TITLE_COLUMNS, TRIES = "backlog.md", 60, 3
 LOCK_WAIT = 10.0      # seconds a write waits for another write's lock (a test may shorten it)
 
 
-def _root():
-    done = subprocess.run(["sh", str(HERE / "artifact-root.sh"), os.getcwd()], capture_output=True, text=True)
+def _root(timeout=None):
+    done = subprocess.run(["sh", str(HERE / "artifact-root.sh"), os.getcwd()], capture_output=True, text=True, timeout=timeout)
     if done.returncode:
         raise SystemExit(done.stderr.strip() or "backlog: no artifact root here")
     return Path(done.stdout.strip())
@@ -419,6 +420,39 @@ def _block_op(args):
     else:
         said = f'Added a note to "{title}" in {path}.'
     return said + warning, parsed
+
+
+def close_notices(refs, text, root=None):
+    """One line per open job whose last memo names one of ``refs``, with the command that closes it.  It only reads.
+
+    ``refs`` maps what to look for to how the line says it; ``text`` is the ``closed:`` text the command offers."""
+    path = Path(root if root is not None else _root(timeout=20)) / NAME
+    if not path.is_file():
+        return []
+    body = path.read_bytes().decode("utf-8", "surrogateescape")
+    lines = body.splitlines(keepends=True)
+    out = []
+    for title, ref in B.noting(body.splitlines(), refs):
+        said = f'backlog: "{title}" — 마지막 메모가 {refs[ref]} 적음 · '
+        try:
+            _find_one(lines, title, path)       # (the command is offered only where ``close`` finds this one job by it)
+        except SystemExit:
+            out.append(said + f"이 제목으로는 한 항목만 고를 수 없어 {path}에서 직접 닫기")
+            continue
+        out.append(said + f"닫기: hearting run backlog close {shlex.quote(title)} --text {shlex.quote(text)}")
+    return out
+
+
+def route_close_notices(route):
+    """``close_notices`` for a finished route: its id, and its source branch unless that is a default branch."""
+    route_id, cwd = route["route_id"], route.get("cwd")
+    refs = {route_id: f"{route_id} route를"}
+    if route.get("source_commit") not in (None, "", "unversioned") and cwd:
+        branch = subprocess.run(["git", "-C", str(cwd), "symbolic-ref", "-q", "--short", "HEAD"],
+                                capture_output=True, text=True, timeout=10).stdout.strip()
+        if branch not in ("", "main", "master"):
+            refs[branch] = f"{branch} 가지를"
+    return close_notices(refs, f"{route_id} 완료", root=route["artifact_root"])
 
 
 def _rank(value):
