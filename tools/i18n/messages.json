@@ -4038,6 +4038,10 @@
    "en": "remaining dissent",
    "ko": "남은 이견"
   },
+  "peer.discussion.placeholder_synthesis": {
+   "en": "synthesis, first line conclusion: …",
+   "ko": "종합, 첫 줄은 결론: …"
+  },
   "peer.steward_panel.count": {
    "en": "{count} session(s)",
    "ko": "세션 {count}개"
