@@ -1921,16 +1921,23 @@ def _server_line(server: dict, t) -> list[str]:
 
 # ---------------------------------------------------------------- Cairn
 
-def _settle_cairn(state: Path, results: list[dict], own: dict | None = None) -> None:
-    """Keep each registration's outcome on its page's record; a newer hand-over's is never replaced."""
+def _settle_cairn(state: Path, results: list[dict], own: dict | None = None, handed: float = 0) -> None:
+    """Keep each registration's outcome on its page's record; a newer hand-over's is never replaced.
+
+    `own` is this hand-over's (handed over at `handed`): kept unless the page
+    was handed over again since. The others are kept only over the same
+    registration.
+    """
     if not results and own is None:
         return
     with _locked(state):
         bundles = _registry(state)
         for result in results + ([own] if own else []):
             record = bundles.get(result.get('token'))
-            if record is not None and (result is own or _obj(record.get('cairn')).get('registration_id')
-                                       == result.get('registration_id')):
+            if record is None:
+                continue
+            same = _obj(record.get('cairn')).get('registration_id') == result.get('registration_id')
+            if same or (result is own and record.get('updated', 0) <= handed):
                 record['cairn'] = {k: v for k, v in result.items() if k != 'token'}
         _save_registry(state, bundles)
 
@@ -1951,7 +1958,7 @@ def _cairn_hand_over(state: Path, setting: dict, bundle: dict, root: Path, files
         cairn_register.Store(state), setting, bundle=bundle, content=content, origin=origin, asked=asked, t=t,
         artifact_id=artifact_ref(bundle['source'], bundle['entry'], entry_sha)['artifact_id'], about=about)
     bundle['cairn'] = own
-    _settle_cairn(state, retried, own)
+    _settle_cairn(state, retried, own, bundle.get('updated', 0))
     return retried
 
 

@@ -336,6 +336,22 @@ class SettingAndAnswerTests(unittest.TestCase):
                          'entry missing')
         self.assertEqual(C.judge(0, line(ok=True, status='duplicate', registration_id=rid, sequence=7), rid)['sequence'], 7)
 
+    def test_an_outcome_never_replaces_a_newer_hand_overs_record(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            D._save_registry(state, {'tok': {'updated': 20.0, 'cairn': {'registration_id': 'hreg_new', 'state': 'pending'}}})
+            # This hand-over (at 10) ended after the page was handed over again (at 20): the newer record stands.
+            D._settle_cairn(state, [], {'token': 'tok', 'registration_id': 'hreg_old', 'state': 'accepted'}, 10.0)
+            self.assertEqual(D._registry(state)['tok']['cairn']['registration_id'], 'hreg_new')
+            # An earlier one tried again is kept only over the same registration.
+            D._settle_cairn(state, [{'token': 'tok', 'registration_id': 'hreg_old', 'state': 'accepted'}])
+            self.assertEqual(D._registry(state)['tok']['cairn']['registration_id'], 'hreg_new')
+            D._settle_cairn(state, [{'token': 'tok', 'registration_id': 'hreg_new', 'state': 'accepted', 'sequence': 4}])
+            self.assertEqual(D._registry(state)['tok']['cairn'], {'registration_id': 'hreg_new', 'state': 'accepted',
+                                                                  'sequence': 4})
+            D._settle_cairn(state, [], {'token': 'tok', 'registration_id': 'hreg_next', 'state': 'pending'}, 20.0)
+            self.assertEqual(D._registry(state)['tok']['cairn']['registration_id'], 'hreg_next')
+
     def test_ids_are_stable_follow_cairns_rule_and_carry_no_path(self):
         art, other = 'show_' + 'e' * 32, 'art_' + 'f' * 32
         review, select = C.attention_id(art, 'review'), C.attention_id(art, 'select')
