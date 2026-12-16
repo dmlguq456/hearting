@@ -213,6 +213,23 @@ class CandidateTest(Store):
         self.assertIn("groups over 12 records, not expanded into pairs: 1", stdout)
         self.assertRegex(page, r"- 13건, topic\+entity: `f00` ")
 
+    def test_source_and_artifact_alone_identify_separate_pairs(self):
+        self.seed({"id": "s1", "body": "다음 주 월요일은 정기 휴관일입니다"},
+                  {"id": "s2", "body": "금요일에 회원 모임을 열기로 했습니다"},
+                  {"id": "a1", "body": "토요일까지 도서관에 책을 반납합니다", "artifact_refs": ["notes.md"]},
+                  {"id": "a2", "body": "다음 여행은 따뜻한 봄으로 정했습니다", "artifact_refs": ["notes.md"]})
+        # A normal same-source write can update an existing record. Model two imported rows.
+        self.sql(("UPDATE records SET source=? WHERE id IN ('s1', 's2')", ("shared-origin",)))
+        before = self.fingerprint()
+        stdout, page = self.review()
+        sections = pair_sections(page)
+        source, artifact = frozenset(("s1", "s2")), frozenset(("a1", "a2"))
+        self.assertEqual(set(sections), {source, artifact})
+        self.assertIn("same source", sections[source])
+        self.assertIn("shared artifacts 1", sections[artifact])
+        self.assertIn("source=1 artifact=1", stdout)
+        self.assertEqual(self.fingerprint(), before)
+
     def test_headline_words_pair_only_when_half_are_shared(self):
         def rec(rid, headline):
             return {"id": rid, "headline": headline, "body": f"{rid} 서로 다른 가상 본문 문장입니다"}
