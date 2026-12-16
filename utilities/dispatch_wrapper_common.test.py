@@ -218,11 +218,24 @@ class WrapperCommonTest(unittest.TestCase):
             self.assertEqual((settings["profile"], args.model_profile), ("balanced", "balanced-deep"))
             self.assertEqual(receipt["model_diversity"], "rotated")
             self.assertEqual(receipt["model_diversity_from"], f"balanced-deep/{same}")
+            self.assertNotIn("model_hint", receipt)
             # A hint is only compared with the launcher's own plan: a different one is noted, not followed.
             args = self._review_args(td, producer_model=same, hint="light")
             context = C.prepare_pair_model_rotation(args, harness="claude")
             self.assertEqual((context["status"], context["profile"]), ("rotated", "balanced"))
             self.assertEqual(context["detail"], "hint-differs-from-plan:light")
+            self.assertTrue(context["hint_differs"])
+            settings = load("claude").resolve_model_settings(args)
+            args.resolved_model_settings = settings
+            receipt = selection_receipt(args)
+            self.assertEqual(receipt["model_hint"], "differs")
+            self.assertEqual(receipt["model_diversity"], "rotated")
+            # The legacy (unversioned) receipt carries the same fixed token.
+            route = json.loads(Path(args.route_file).read_text())
+            route.pop("profile_selection_contract_version", None)
+            Path(args.route_file).write_text(json.dumps(route))
+            legacy = selection_receipt(args)
+            self.assertEqual(legacy["model_hint"], "differs")
             # Without the selector's hint (a later fallback hop, a direct start) the leg takes the
             # same turn itself; with that model out of usage it runs its own and says so.
             args = self._review_args(td, producer_model=same, hint=None)
@@ -232,6 +245,13 @@ class WrapperCommonTest(unittest.TestCase):
                 args = self._review_args(td, producer_model=same, hint=None)
                 context = C.prepare_pair_model_rotation(args, harness="claude")
             self.assertEqual((context["status"], context["profile"]), ("same-model", "balanced-deep"))
+            # A usage-state read failure after the hint comparison leaves no
+            # hint fact behind: the comparison never completed.
+            with mock.patch("dispatch_capacity_evidence.usage_states", side_effect=OSError("unreadable")):
+                args = self._review_args(td, producer_model=same, hint="light")
+                context = C.prepare_pair_model_rotation(args, harness="claude")
+            self.assertEqual(context["status"], "unverified-kept-sealed")
+            self.assertNotIn("hint_differs", context)
             args = self._review_args(td, producer_model=other, hint=None)
             self.assertEqual(C.prepare_pair_model_rotation(args, harness="claude")["status"], "distinct")
 
