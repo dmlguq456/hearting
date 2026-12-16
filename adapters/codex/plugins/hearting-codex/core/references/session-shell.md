@@ -1442,11 +1442,17 @@ stays). A registered question (`questions ask`) the panel already shows has gone
 from this session's waits only when a complete observation of the waits leaves it
 out (11-22): while that observation is missing, past its display time or incomplete
 (the producer's failure record included) and does not list it at all, the question
-stands as its own request says, an open one with its choices and its answer row, and
-an answer sent before the next observation is refused with one line saying why and
+stands as its own request says, an open one with its choices and its answer row.
+A registered question's answer does not wait for a late producer (12-16): while a
+producer still holds its lock, its last publication up to 600 seconds old finds the
+question, whose own file then says whether it can still be answered, so one Enter
+sends it and a closed or answered one is refused. Otherwise an answer sent before
+the next observation is refused with one line saying why and
 what is left (`not sent · reading the waits · Enter again or answer below`,
 `아직 안 보냄 · 대기 목록 읽는 중 · 다시 Enter 또는 아래 입력창에 답`), the typed
-answer kept. Another kind of wait (a native form, a human gate) leaves the panel
+answer kept. The line under the choices that says why nothing was sent is in the
+warning color, not dim, and reads as words (a waiting action or a changed question
+too, never a reason code). Another kind of wait (a native form, a human gate) leaves the panel
 until the next observation. The head carries the short form under 64 columns and the body row the
 whole words. Every count of answer waits (Fleet's head and session rows, the
 `questions list` head, the status line, the panel's `◑ N` and the folded strip) counts every wait a person must answer, wherever

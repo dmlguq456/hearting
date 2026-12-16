@@ -2010,6 +2010,10 @@
    "en": "no seat · {error}",
    "ko": "seat 없음 · {error}"
   },
+  "fleet.session_block.action_pending": {
+   "en": "not sent · another action is running · Enter again",
+   "ko": "아직 안 보냄 · 다른 작업 처리 중 · 다시 Enter"
+  },
   "fleet.session_block.answer_below": {
    "en": "answer below",
    "ko": "아래 입력창에 답"
