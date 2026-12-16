@@ -1125,15 +1125,35 @@ CHECK = ('check() { : > "$ctl/l.missing"; : > "$ctl/l.mismatched"; : > "$ctl/l.e
          f'{{ (cd "$1" && {FILES}); (cd "$1" && {ODD}); }} | sed "s|^\\./||" | grep -Fxv -f "$ctl/paths" '
          '''| LC_ALL=C grep -v '[[:cntrl:]]' > "$ctl/l.extra"; '''
          'clean=0; [ "$ok" = "$total" ] && [ "$have" = "$total" ] && [ "$odd" = 0 ] && clean=1; }')
-# `avail <folder> <list> <entry>`: `true` when every file the version's list names
-# is in its folder as a regular file (changed content still opens), `false`
-# otherwise. A folder of the earlier format has no list: its entry page decides.
-AVAIL = (r'''avail() { if [ ! -d "$1" ] || [ -L "$1" ]; then echo false; return; fi; '''
-         r'''if [ -n "$2" ] && [ -f "$2" ]; then '''
-         r'''sed -n 's/^   "path": "\(.*\)",$/\1/p' "$2" | sed 's/\\"/"/g; s/\\\\/\\/g' > "$ctl/av"; '''
-         r'''[ -s "$ctl/av" ] || { echo false; return; }; '''
-         r'''while IFS= read -r p; do if [ ! -f "$1/$p" ] || [ -L "$1/$p" ]; then echo false; return; fi; done < "$ctl/av"; '''
-         r'''echo true; elif [ -f "$1/$3" ]; then echo true; else echo false; fi; }''')
+# `meta`: one version's lines, from its list (`manifests/<version>.json`, written by `_dump`): the time it was
+# first checked, its artifact ID and open path as JSON values (for `verified`), then its fields in the state.
+META_AWK = r'''function grab(line, key,   v) { v = substr(line, length(key) + 7); sub(/",?$/, "", v); return v }
+index($0, " \"artifact_id\": \"") == 1 && !ha { ha = 1; va = grab($0, "artifact_id") }
+index($0, " \"bundle_sha256\": \"") == 1 && !hs { hs = 1; vs = grab($0, "bundle_sha256") }
+index($0, " \"created_at\": \"") == 1 && !hc { hc = 1; vc = grab($0, "created_at") }
+index($0, " \"entry\": \"") == 1 && !he { he = 1; ve = grab($0, "entry") }
+index($0, "   \"path\": ") == 1 { nf++ }
+index($0, "   \"bytes\": ") == 1 { v = substr($0, 13); sub(/,$/, "", v); nb += v }
+END { k = ENVIRON["k"]; vt = ENVIRON["vt"]
+ va = (va == "") ? "null" : "\"" va "\""
+ vs = (vs ~ /^[0-9a-f]+$/) ? "\"" vs "\"" : "null"
+ vc = (vc ~ /^[0-9TZ:-]+$/) ? "\"" vc "\"" : "null"
+ vp = "\"" ENVIRON["st"] "/v/" k "/" ((ve == "") ? ENVIRON["ei"] : ve) "\""
+ print vt; print va; print vp
+ printf "   \"artifact_id\": %s,\n   \"state\": \"verified\",\n   \"verified_at\": %s,\n   \"path\": \"v/%s\",\n", va, vt, k
+ printf "   \"open\": %s,\n   \"manifest\": \"manifests/%s.json\",\n   \"bundle_sha256\": %s,\n", vp, k, vs
+ printf "   \"files\": %d,\n   \"bytes\": %d,\n   \"created_at\": %s,\n", nf, nb, vc }'''
+# `versions`: each `<version>\t<openable>` line as its entry in the state (its lines, its last check, openable).
+VERSIONS_AWK = r'''{ k = $1; printf "%s\n  \"%s\": {\n", (NR > 1 ? "," : ""), k
+ if (k == "legacy") printf "   \"state\": \"verified\",\n   \"path\": null,\n   \"open\": %s,\n   \"legacy\": true,\n", ENVIRON["jl"]
+ else { f = ENVIRON["st"] "/meta/" k; n = 0; vt = "null"
+  while ((getline l < f) > 0) { n++; if (n == 1) vt = l; else if (n > 3) print l }
+  close(f); f = ENVIRON["st"] "/seen/" k; s = 0
+  while ((getline l < f) > 0) { print l; s++ }
+  close(f); if (!s) printf "   \"checked_at\": %s,\n", vt }
+ printf "   \"openable\": %s\n  }", $2 }'''
+# `conflicts`: each recorded conflict as an entry of the list.
+CONFLICTS_AWK = r'''{ f = ENVIRON["st"] "/conflicts/" $0; printf "%s\n  ", (NR > 1 ? "," : ""); while ((getline l < f) > 0) print l; close(f) }'''
 # Shell that prints each value only the laptop knows, for the state templates.
 FILL = {
     'state': 'printf \'"%s"\' "$st"',
@@ -1163,8 +1183,10 @@ def _choose_script(laptop: dict, bundle: dict, version_id: str, listing: bool) -
     folder of the earlier format whose hand-over mark is ours; anything else
     (and `cairn`, which belongs to Cairn) is left alone and `<name>-<id>` is
     tried. Whether the version is already published is reported (`@@scan`)
-    before anything slow; only a copy cut off earlier (`incoming/<version>`)
-    is hashed, in one run, and `@@inventoried` says that list is whole.
+    before anything slow; of the copies of this version cut off earlier
+    (`incoming/<version>.<attempt>`), only the one holding the most files is
+    hashed, in one run (`@@from` names it), and `@@inventoried` says that list
+    is whole. Nothing is written but the delivery folder itself.
     """
     marker, own = bundle['id'], f'{STORE}/{bundle["id"]}'
     names = ' '.join(shlex.quote(n) for n in _laptop_names(bundle))
@@ -1178,182 +1200,214 @@ def _choose_script(laptop: dict, bundle: dict, version_id: str, listing: bool) -
             'printf "@@dir\\t%s/%s\\n" "$base" "$name"; '
             'if [ -L "$name" ]; then if [ -d "$name" ]; then printf "@@link\\t%s\\n" "$(readlink "$name")"; fi; '
             'elif [ -d "$name" ]; then printf "@@link\\tlegacy\\n"; fi; '
-            'if [ -f "$store/delivery.json" ]; then printf "@@state\\t%s\\n" "$(tr -d "\\n" < "$store/delivery.json")"; '
-            'printf "@@statehash\\t%s\\n" "$($H < "$store/delivery.json" | cut -c1-64)"; fi; '
+            'if [ -f "$store/delivery.json" ]; then printf "@@state\\t%s\\n" "$(tr -d "\\n" < "$store/delivery.json")"; fi; '
             'm="$store/manifests/$ver.json"; if [ -f "$m" ]; then '
             'printf "@@manifest\\t%s\\t%s\\t%s\\n" "$(top bundle_sha256 "$m")" "$(top artifact_id "$m")" "$(top created_at "$m")"; fi; '
-            'for d in "$store"/v/*; do [ -d "$d" ] && [ ! -L "$d" ] || continue; k=${d##*/}; mm="$store/manifests/$k.json"; '
-            'if [ -f "$mm" ]; then printf "@@kept\\t%s\\t%s\\t%s\\t%s\\n" "$k" "$(top bundle_sha256 "$mm")" '
-            '"$(top artifact_id "$mm")" "$(top created_at "$mm")"; else printf "@@kept\\t%s\\t\\t\\t\\n" "$k"; fi; done; '
             'v=0; i=0; [ -d "$store/v/$ver" ] && [ ! -L "$store/v/$ver" ] && v=1; '
-            '[ -d "$store/incoming/$ver" ] && [ ! -L "$store/incoming/$ver" ] && i=1; '
+            # of this version's copies cut off earlier, the one holding the most files of the page (each send has its
+            # own; a control part not yet moved out is not counted)
+            'src=; most=-1; for d in "$store/incoming/$ver".*; do [ -d "$d" ] && [ ! -L "$d" ] || continue; '
+            f'c=$(cd "$d" && {FILES} | wc -l | tr -d " "); if [ "$c" -gt "$most" ]; then most=$c; src=$d; fi; done; '
+            '[ -n "$src" ] && i=1; '
             'printf "@@scan\\t%s\\t%s\\n" "$v" "$i"; '
-            'if [ "$i" = 1 ] && [ "$v" = 0 ]; then '
-            "( cd \"$store/incoming/$ver\" && find . -path '*/.*' -prune -o -type f -exec $H {} + ) | sed \"s/^/@@sum$T/\"; "
-            f'printf "@@odd\\t%s\\n" "$(cd "$store/incoming/$ver" && {ODD} | wc -l | tr -d " ")"; fi; '
+            'if [ "$i" = 1 ] && [ "$v" = 0 ]; then printf "@@from\\t%s\\n" "${src##*.}"; '
+            "( cd \"$src\" && find . -path '*/.*' -prune -o -type f -exec $H {} + ) | sed \"s/^/@@sum$T/\"; fi; "
             'printf "@@inventoried\\n"; '
             + (index_page.LISTING if listing else '') + 'exit 0; done; exit 3')
 
 
 def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bundle_sha256: str, nonce: str, *,
-                    mode: str, receiving: tuple[str, bool] | None, templates: dict[str, list[str]],
-                    fills: dict[str, str], entry: str, pages: list[str], unreadable: bool, chosen: str) -> str:
-    """Receive, check, and publish a version only when every file passes.
+                    mode: str, order: str, now: str, receiving: str | None, templates: dict[str, list[str]],
+                    entry: str, token: str, pages: list[str], unreadable: bool, carried: str | None) -> str:
+    """Receive, check, and publish a version only when every file passes; no lock, no waiting.
 
-    One receive at a time per delivery: everything this script writes on the
-    laptop is written while it holds the delivery's lock (`.lock`, the holder's
-    process group, shell, since when and start time). A send that finds the
-    lock held by a receive still running (any process of its group, read the
-    same way in every locale and time zone) writes nothing and ends `busy`
-    (exit 6), naming the holder; a lock whose holder is gone is taken over (one
-    taker at a time, moved aside and checked again before it is removed), and
-    a lock is released only by its own holder. Holding it, a send whose laptop state
-    changed since its choosing call read it (another send finished first)
-    writes nothing and ends `superseded` (exit 7): its plan is out of date.
-    So no two sends ever share a receiving folder, write into a version
-    folder, or remove each other's files. The command's size does not grow with the versions on the laptop: what
-    does (the versions to read, stray files to drop) comes as control
-    members. Nothing is decided before the control members are all there
-    (`ready`) and `manifest.tsv` hashes to the bundle hash: a copy cut there
-    stops with the state it had (`receiving` for a new version, unchanged
-    otherwise). The stream is unpacked only inside the receiving folder.
-    `new` receives into `incoming/<version>/` and checks each file's sha256,
-    the file count and anything extra; only a copy that passes becomes
-    `v/<version>/` (a folder never written again), and only when the end
-    member came too: a copy cut after its last file is kept in `incoming/`
-    and published by the next attempt without sending anything. A version
-    already published (`same`, or found there now) is checked where it is
-    when the end member came; files changed or removed there are recorded,
-    never written over. `conflict` changes no file and records the conflict.
-    Then every version is read for whether all its listed files are there
-    (`openable`), and the one to open is picked in `order` (the one sent, the
-    one that opened, the newest); a send cut before its end, or whose own
-    version does not open, keeps the alias's version when it is whole, and a
-    send cut before its end never moves the alias. `verified` and the `<name>` alias follow
-    the pick, or `verified` is null when none is whole. A state file replaces `delivery.json` only when written whole;
-    an unreadable one is kept beside it. A dropped connection does not stop
-    the state from being written.
+    Sends of one delivery may overlap; none waits for or looks at another,
+    because no two write to the same place. Each receives into a folder of
+    its own (`incoming/<version>.<attempt>/`); a copy that passes becomes
+    `v/<version>/` in one rename, and a version folder is never written
+    again. When another send published the version first (ours lands inside
+    it), only ours is taken out and theirs is checked. What each send learns
+    stays in files of its own (`tx/<version>/<order>-<attempt>.0|1`, the
+    version's last check `seen/<version>`, a success mark `ok/`, a conflict
+    `conflicts/`), and `delivery.json`, the `<name>` alias and the list are
+    rebuilt from what is on the disk and replaced whole; written, the disk
+    is read again and they are written again if it changed meanwhile (at
+    most three times). Which version opens: of the versions whose listed
+    files are all there, the one most recently handed over (the sender's
+    order) among those that arrived, then the newest checked one; none when
+    none is whole. Nothing is decided before the control members are all
+    there (`ready`) and `manifest.tsv` hashes to the bundle hash, and a
+    version is published only when the end member came too. A copy cut
+    after its last file stays in its folder; the next send copies the files
+    that still match from it and receives only the rest. A version already
+    published (`same`, or found there now) is checked where it is; files
+    changed or removed there are recorded, never written over. `conflict`
+    changes no file and records the conflict. Leftovers are cleared by age
+    only (a day; a copy of a version already published after ten minutes).
+    The stream is unpacked only inside this send's own folder.
     """
     q = shlex.quote
 
-    def assemble(prefix: str) -> str:
+    def assemble(prefix: str, out: str) -> str:
         keys = templates[prefix]
-        parts = [f'cat "$ctl/{prefix}.{i}" && {fills[key]}' for i, key in enumerate(keys)]
-        return ('{ ' + ' && '.join(parts + [f'cat "$ctl/{prefix}.{len(keys)}"']) + '; } > "$store/.state-$n" && '
-                'sed -f "$ctl/op.sed" "$store/.state-$n" > "$store/.delivery-$n.tmp" && w=1')
+        parts = [f'cat "$ctl/{prefix}.{i}" && {FILL[key]}' for i, key in enumerate(keys)]
+        return '{ ' + ' && '.join(parts + [f'cat "$ctl/{prefix}.{len(keys)}"']) + f'; }} > {out}'
 
     list_path = q(posixpath.join(base_dir, 'index.html'))
+    entry_inner = json.dumps(entry, ensure_ascii=False)[1:-1]
+    legacy_open = json.dumps(f'{name}/{entry}', ensure_ascii=False)
     lines = [
         'set -e', f'cd {q(base_dir)}', 'B=$(pwd -P)', 'T=$(printf "\\t")',
         f'store={STORE}/{marker}', f'ver={version_id}', f'n={nonce}', f'name={q(name)}', f'mode={mode}',
-        f'entry={q(entry)}', 'ctl="$B/$store/.ctl-$n"', 'stage="$store/incoming/$ver"',
-        # a new version unpacks where it is received; anything else only brings control members
-        'if [ "$mode" = new ]; then rx="$stage"; else rx="$store/.rx-$n"; fi',
-        'got=0',
-        """trap 'rm -rf "${ctl:?}" "$B/${store:?}/.delivery-$n.tmp" "$B/${store:?}/.state-$n" "$B/.hearting-link-$n" """
-        # released only while it is still this send's own (a lock taken over from it is not its to remove)
-        """"$B/${store:?}/.raced-$n" "$B/${store:?}/.rx-$n"; [ "$got" = 1 ] && """
-        """[ "$(cat "$B/$store/.lock/owner" 2>/dev/null)" = "$me" ] && rm -rf "$B/${store:?}/.lock"' EXIT""",
+        f'entry={q(entry)}', f'ord={order}', f'now={now}', f'ei={q(entry_inner)}', f'jname={q(json.dumps(name, ensure_ascii=False))}',
+        f'jlegacy={q(legacy_open)}', 'ctl="$B/$store/.ctl-$n"', 'wk="$B/$store/.wk-$n"',
+        # a new version is received in a folder of this send's own; anything else only brings control members
+        'if [ "$mode" = new ]; then rx="$store/incoming/$ver.$n"; else rx="$store/.rx-$n"; fi',
+        'tdir=$ver; [ "$mode" = conflict ] && tdir=conflict',
+        """trap 'rm -rf "${ctl:?}" "${wk:?}" "$B/${store:?}/.rx-$n" "$B/${store:?}/.raced-$n" "$B/.hearting-link-$n"; """
+        """rmdir "$B/$store/incoming" 2>/dev/null || true' EXIT""",
         "trap '' HUP PIPE",
-        # never follow a link out of the delivery folder; the lock lives in it, so it must be there first
+        # never follow a link out of the delivery folder
         f'[ ! -L {STORE} ] && [ ! -L "$store" ] || exit 5', 'mkdir -p "$store"', '[ ! -L "$store" ] || exit 5',
-        HASHER.rstrip('; '),
-        # One receive at a time per delivery. The owner line: this receive's process group (its tar and
-        # everything else it started belong to it), its shell, since when, and the group leader's start
-        # time, always read in the C locale and UTC so every reader writes the same characters.
-        'lock="$store/.lock"',
-        'born() { LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null || true; }',
-        # (a group that cannot be read is `-`: then the shell itself is the holder)
-        'pg=$(ps -o pgid= -p $$ 2>/dev/null | tr -d " " || true); case $pg in ""|*[!0-9]*) pg=-;; esac',
-        'lead=$pg; [ "$pg" = - ] && lead=$$',
-        'me="$pg $$ $(date -u +%Y-%m-%dT%H:%M:%SZ) $(born "$lead")"',
-        # a lock that cannot even be made is a failed copy, not another send
-        'take() { if mkdir "$lock" 2>/dev/null; then if printf "%s\\n" "$me" > "$lock/owner"; then got=1; return 0; fi; '
-        'rm -rf "${lock:?}"; exit 1; fi; [ -d "$lock" ] || exit 1; return 1; }',
-        # held while any process of the owner's group lives (a tar outliving its shell included), unless that
-        # group number now belongs to another leader; a lock with no owner line yet is held for a minute
-        'held() { ho=$(cat "$1/owner" 2>/dev/null || true); '
-        'if [ -z "$ho" ]; then [ -z "$(find "$1" -maxdepth 0 -mmin +1 2>/dev/null)" ]; return; fi; '
-        'hg=${ho%% *}; hr=${ho#* }; hp=${hr%% *}; hr=${hr#* }; hr=${hr#* }; '
-        'if [ "$hg" = - ]; then case $hp in ""|*[!0-9]*) return 1;; esac; kill -0 "$hp" 2>/dev/null || return 1; hb=$(born "$hp"); '
-        'else case $hg in ""|*[!0-9]*) return 1;; esac; kill -0 -"$hg" 2>/dev/null || return 1; hb=$(born "$hg"); fi; '
-        '[ -z "$hb" ] || [ "$hb" = "$hr" ]; }',
-        'if ! take; then',
-        '  if held "$lock"; then :',
-        '  elif mkdir "$store/.lock-take" 2>/dev/null; then',
-        # judged gone: move it aside first, then make sure the one moved is the one judged; one taken
-        # by another send in between goes back untouched
-        '    seen=$(cat "$lock/owner" 2>/dev/null || true)',
-        '    if ! held "$lock" && mv "$lock" "$store/.lock-gone-$n" 2>/dev/null; then',
-        '      if [ "$(cat "$store/.lock-gone-$n/owner" 2>/dev/null || true)" = "$seen" ] && ! held "$store/.lock-gone-$n"; then',
-        '        rm -rf "${store:?}/.lock-gone-$n"; take || true',
-        '      else mv "$store/.lock-gone-$n" "$lock" 2>/dev/null || true; fi',
-        '    fi',
-        '    rmdir "$store/.lock-take"',
-        # a taker killed outright between its steps
-        '  elif [ -n "$(find "$store/.lock-take" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rmdir "$store/.lock-take" 2>/dev/null || true',
-        '  fi',
-        '  if [ "$got" != 1 ]; then printf "@@busy\\t%s\\n" "$(cat "$lock/owner" 2>/dev/null || true)"; exit 6; fi',
-        'fi',
-        # the state this send's plan was made from must still be the state: otherwise another send finished first
-        'now=; [ -f "$store/delivery.json" ] && now=$($H < "$store/delivery.json" | cut -c1-64)',
-        f'[ "$now" = "{chosen}" ] || exit 7',
-        # only a send that goes on makes its folders: one that steps aside leaves nothing behind
-        'mkdir -p "$store/incoming" "$store/v" "$store/manifests"',
-        '[ ! -L "$store/incoming" ] && [ ! -L "$store/v" ] && [ ! -L "$store/manifests" ] || exit 5',
-        # holding the lock, nothing else writes here: whatever scratch is left belongs to an attempt that is gone
-        'for f in "$store"/.ctl-* "$store"/.rx-* "$store"/.raced-* "$store"/.state-* "$store"/.delivery-*.tmp; do '
-        '[ -e "$f" ] && rm -rf "${f:?}"; done',
-        # a lock a taker moved aside and was killed before settling (never one moved a moment ago)
-        """find "$store" -maxdepth 1 -name '.lock-gone-*' -mmin +1 -exec rm -rf {} + 2>/dev/null || true""",
+        'for d in incoming v manifests tx seen ok conflicts meta; do [ ! -L "$store/$d" ] || exit 5; done',
+        'mkdir -p "$store/incoming" "$store/v" "$store/manifests" "$store/tx"',
+        HASHER.rstrip('; '), TOP.rstrip('; '),
+        # leftovers, by age only: a day, or ten minutes for a copy of a version published since
+        """find "$store/incoming" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null || true""",
+        'for d in "$store"/incoming/*; do [ -d "$d" ] || continue; k=${d##*/}; k=${k%%.*}; '
+        'if [ -d "$store/v/$k" ] && [ -n "$(find "$d" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then rm -rf "${d:?}"; fi; done',
+        """find "$store" -maxdepth 1 \\( -name '.ctl-*' -o -name '.wk-*' -o -name '.rx-*' -o -name '.raced-*' \\) """
+        """-mmin +1440 -exec rm -rf {} + 2>/dev/null || true""",
         """find . -maxdepth 1 -name '.hearting-link-*' -mmin +120 -exec rm -f {} + 2>/dev/null || true""",
-        'mkdir -p "$rx"', '[ ! -L "$rx" ] || exit 5',
+        'mkdir "$wk"', 'mkdir "$rx"', '[ ! -L "$rx" ] || exit 5',
     ]
     if unreadable:      # a state this command cannot read is kept, never thrown away
         lines += ['if [ -f "$store/delivery.json" ]; then h=$($H < "$store/delivery.json" | cut -c1-16); '
                   '[ -f "$store/delivery.unreadable-$h.json" ] || cp "$store/delivery.json" "$store/delivery.unreadable-$h.json"; fi']
-    if receiving is not None:
-        text, splice = receiving
-        if splice:      # the versions and conflicts already on the laptop follow the new head as they are
-            lines += ['if [ -f "$store/delivery.json" ] && grep -q \'^ "versions": \' "$store/delivery.json"; then '
-                      f'{{ printf "%s" {q(text)}; sed -n \'/^ "versions": /,$p\' "$store/delivery.json"; }} '
-                      '> "$store/.delivery-$n.tmp" && mv -f "$store/.delivery-$n.tmp" "$store/delivery.json"; fi']
-        else:
-            lines += [f'printf "%s\\n" {q(text)} > "$store/.delivery-$n.tmp"',
-                      'mv -f "$store/.delivery-$n.tmp" "$store/delivery.json"']
+        if carried:     # and the last success it recorded stays the last success
+            lines += [f'mkdir -p "$store/ok" && : > "$store/ok/{carried}-$n"']
     lines += [
-        # what a cut copy left: its control folder, and anything that is not a file or folder
-        'rm -rf "${rx:?}"/.hearting-ctl-*', 'find "$rx" ! -type d ! -type f -exec rm -f {} +',
         'set +e',
-        # unpack only inside the receiving folder, never in the laptop folder or anywhere else
+        JSON_LIST, CHECK,
+        # Once per version: its fields and its listed files, from its list and its mark, which never change
+        # (`meta/<version>`: what opens, its artifact, its first-check time, then its lines in the state).
+        'mkmeta() { k=$1; m="$store/manifests/$k.json"; '
+        'vt=null; x=$(sed -n 2p "$store/v/$k/.hearting-show" 2>/dev/null); case $x in ""|*[!0-9TZ:-]*) ;; *) vt="\\"$x\\"";; esac; '
+        'if [ -f "$m" ]; then '
+        """sed -n 's/^   "path": "\\(.*\\)",$/\\1/p' "$m" | sed 's/\\\\"/"/g; s/\\\\\\\\/\\\\/g' > "$wk/p"; """
+        "k=\"$k\" vt=\"$vt\" st=\"$store\" ei=\"$ei\" awk '" + META_AWK + "' \"$m\" > \"$wk/m\"; "
+        """else printf '%s\\n' "$entry" > "$wk/p"; """
+        """printf '%s\\nnull\\n"%s/v/%s/%s"\\n   "artifact_id": null,\\n   "state": "verified",\\n   "verified_at": %s,\\n   """
+        """"path": "v/%s",\\n   "open": "%s/v/%s/%s",\\n   "manifest": null,\\n   "bundle_sha256": null,\\n   "files": null,\\n   """
+        """"bytes": null,\\n   "created_at": null,\\n' "$vt" "$store" "$k" "$ei" "$vt" "$k" "$store" "$k" "$ei" > "$wk/m"; """
+        """case $k in legacy-*) printf '   "legacy": true,\\n' >> "$wk/m";; esac; fi; """
+        'mkdir -p "$store/meta" && mv -f "$wk/p" "$store/meta/$k.paths" && mv -f "$wk/m" "$store/meta/$k"; }',
+        # openable: every file its list names is in its folder as a regular file (changed content still opens)
+        'av() { op=false; [ -d "$1" ] && [ ! -L "$1" ] && [ -s "$2" ] || return 0; '
+        'while IFS= read -r p; do if [ ! -f "$1/$p" ] || [ -L "$1/$p" ]; then return 0; fi; done < "$2"; op=true; }',
+        # The state, from the disk alone: the latest hand-over is the target; every version folder is a
+        # version, openable while every listed file is there; the one that opens is the openable one
+        # most recently handed over among those that arrived, then the newest checked.
+        'build() { : > "$wk/vl"; ops=; '
+        'for d in "$store"/v/*; do [ -d "$d" ] && [ ! -L "$d" ] || continue; k=${d##*/}; '
+        'case $k in ""|*[!0-9a-z-]*) continue;; esac; '
+        '{ [ -f "$store/meta/$k" ] && [ -f "$store/meta/$k.paths" ]; } || mkmeta "$k"; '
+        'av "$d" "$store/meta/$k.paths"; a=; IFS= read -r a < "$store/meta/$k"; '
+        """printf '%s\\t%s\\t%s\\n' "$k" "$op" "$a" >> "$wk/vl"; ops="$ops $k:$op"; done; """
+        """if [ -d "$name" ] && [ ! -L "$name" ]; then op=false; [ -f "$name/$entry" ] && op=true; """
+        """printf 'legacy\\t%s\\t\\n' "$op" >> "$wk/vl"; ops="$ops legacy:$op"; fi; """
+        """pk=; grep -l '^  "state": "verified",$' "$store"/tx/*/*.1 2>/dev/null """
+        """| sed 's|.*/tx/\\([^/]*\\)/\\([0-9]*\\)-.*|\\2 \\1|' | LC_ALL=C sort -r > "$wk/ord"; """
+        'while read -r o k; do case "$ops " in *" $k:true "*) pk=$k; break;; esac; done < "$wk/ord"; '
+        """[ -n "$pk" ] || pk=$(awk -F"$T" '$2 == "true" { print $3 "\\t" $1 }' "$wk/vl" | LC_ALL=C sort -r | head -n 1 | cut -f2); """
+        """tgt=$(for f in "$store"/tx/*/*.[01]; do [ -f "$f" ] && printf '%s %s\\n' "${f##*/}" "$f"; done | LC_ALL=C sort | tail -n 1 | cut -d' ' -f2); """
+        '{ ta=null; ts=null; '
+        """if [ -n "$tgt" ]; then x=$(sed -n 's/^  "artifact_id": \\(.*\\),$/\\1/p' "$tgt" | head -n 1); [ -n "$x" ] && ta=$x; """
+        """x=$(sed -n 's/^  "started_at": \\(.*\\),$/\\1/p' "$tgt" | head -n 1); [ -n "$x" ] && ts=$x; fi; """
+        f"""printf '{{\\n "schema": "{DELIVERY_SCHEMA}",\\n "delivery_id": "{marker}",\\n "artifact_id": %s,\\n "name": %s,\\n """
+        """"entry": "%s",\\n "last_attempt_at": %s,\\n "updated_at": "%s",\\n "target": ' "$ta" "$jname" "$ei" "$ts" "$now"; """
+        """if [ -n "$tgt" ]; then cat "$tgt"; else printf null; fi; printf ',\\n'; """
+        """if [ -z "$pk" ]; then po=; printf ' "verified": null,\\n'; """
+        """elif [ "$pk" = legacy ]; then po=$jlegacy; printf ' "verified": {"artifact_id": null, "version_id": "legacy", "verified_at": null, "open": %s},\\n' "$po"; """
+        """else { IFS= read -r a; IFS= read -r b; IFS= read -r po; } < "$store/meta/$pk"; """
+        """printf ' "verified": {"artifact_id": %s, "version_id": "%s", "verified_at": %s, "open": %s},\\n' "$b" "$pk" "$a" "$po"; fi; """
+        """x=$(ls "$store/ok" 2>/dev/null | LC_ALL=C sort | tail -n 1 | cut -c1-20); case $x in ""|*[!0-9TZ:-]*) x=null;; *) x="\\"$x\\"";; esac; """
+        """printf ' "last_success_at": %s,\\n "versions": {' "$x"; """
+        "LC_ALL=C sort \"$wk/vl\" | jl=\"$jlegacy\" st=\"$store\" awk -F\"$T\" '" + VERSIONS_AWK + "'; "
+        """printf '\\n },\\n "conflicts": ['; """
+        f"""ls "$store/conflicts" 2>/dev/null | LC_ALL=C sort | tail -n {LIST_CAP} | st="$store" awk '""" + CONFLICTS_AWK + "'; "
+        """printf '\\n ]\\n}\\n'; } > "$wk/delivery.json"; }""",
+        # the alias follows what opens; an earlier-format folder gives way to a checked version and is kept as one
+        'place_alias() { [ -n "$pk" ] && [ "$pk" != legacy ] || return 0; want="$store/v/$pk"; '
+        'if [ -L "$name" ]; then [ "$(readlink "$name")" = "$want" ] && return 0; '
+        'elif [ -d "$name" ]; then mv "$name" "$store/v/legacy-$n" || return 0; [ -L "$store/v/legacy-$n" ] && rm -f "$store/v/legacy-$n"; '
+        'elif [ -e "$name" ]; then return 0; fi; '
+        'ln -s "$want" ".hearting-link-$n" && { mv -Tf ".hearting-link-$n" "$name" 2>/dev/null || mv -hf ".hearting-link-$n" "$name"; }; }',
+    ]
+    if pages:     # the list follows what opens: it never links a copy that is not whole, nor says arrived when it did not
+        lines += ['place_list() { if [ -z "$pk" ]; then i=none; elif [ "$pk" = legacy ]; then i=legacy; '
+                  'elif [ "$pk" = "$ver" ] && [ "$publish" = 1 ]; then i=ok; else i=kept; fi; '
+                  '[ -f "$ctl/index-$i.html" ] || i=none; [ -f "$ctl/index-$i.html" ] || return 0; '
+                  f'sed "s/{token}/$pk/g" "$ctl/index-$i.html" > "$wk/index.html" || {{ echo @@index-failed; return 0; }}; '
+                  f'if [ -L {list_path} ] || {{ [ -e {list_path} ] && ! head -c 4096 {list_path} 2>/dev/null '
+                  f'| grep -q {index_page.MARK}; }}; then echo @@index-taken; '
+                  f'elif mv -f "$wk/index.html" {list_path}; then echo @@index-ok; else echo @@index-failed; fi; }}']
+    else:
+        lines += ['place_list() { :; }']
+    lines += [
+        # what the state is built from, read cheaply (names and inode numbers): a change means another send wrote
+        'seen_disk() { ls -i "$store/v" "$store/tx" "$store"/tx/* "$store/seen" "$store/ok" "$store/conflicts" 2>/dev/null '
+        '| $H | cut -c1-64; }',
+        # written whole; if the disk changed while it was built and written, built and written again (at most three times)
+        'settle() { r=0; while [ "$r" -lt "$2" ]; do f0=$(seen_disk); build; '
+        'mv -f "$wk/delivery.json" "$store/delivery.json" || return 1; place_alias; [ "$1" = 1 ] && place_list; '
+        '[ "$(seen_disk)" = "$f0" ] && break; r=$((r + 1)); done; return 0; }',
+        # this send's own leftover records: of its version, the latest and the latest that arrived stay
+        'prune() { d="$store/tx/$tdir"; if [ -d "$d" ]; then ls "$d" | LC_ALL=C sort > "$wk/l"; top=$(tail -n 1 "$wk/l"); '
+        """good=$(grep -l '^  "state": "verified",$' "$d"/*.1 2>/dev/null | LC_ALL=C sort | tail -n 1); good=${good##*/}; """
+        'while IFS= read -r b; do [ "$b" = "$top" ] || [ "$b" = "$good" ] || rm -f "$d/$b"; done < "$wk/l"; fi; '
+        # what was tried of a version never published, a day untouched and no longer the latest hand-over
+        'find "$store/tx" -mindepth 1 -maxdepth 1 -type d -mmin +1440 2>/dev/null | while IFS= read -r d; do '
+        '[ -d "$store/v/${d##*/}" ] && continue; case $tgt in "$d"/*) continue;; esac; rm -rf "${d:?}"; done; '
+        'ls "$store/ok" 2>/dev/null | LC_ALL=C sort > "$wk/l"; top=$(tail -n 1 "$wk/l"); '
+        'while IFS= read -r b; do [ "$b" = "$top" ] || rm -f "$store/ok/$b"; done < "$wk/l"; '
+        f'ls "$store/conflicts" 2>/dev/null | LC_ALL=C sort -r | tail -n +{LIST_CAP + 1} > "$wk/l"; '
+        'while IFS= read -r b; do rm -f "$store/conflicts/$b"; done < "$wk/l"; }',
+        'publish=0',
+    ]
+    if receiving is not None:     # this hand-over is the target from now on: receiving, until it ends
+        lines += [f'{{ printf "%s" {q(receiving)} > "$wk/tx" && mkdir -p "$store/tx/$ver" && '
+                  'mv -f "$wk/tx" "$store/tx/$ver/$ord-$n.0"; } || exit 1', 'settle 0 3']
+    lines += [
+        # unpack only inside this send's own folder, never in the laptop folder or anywhere else
         'cd "$rx" && [ "$(pwd -P)" = "$B/$rx" ] || exit 3',
         'tar -xf -;', 'torn=$?',
-        # moved while unpacking (another attempt published it): take our control members out, use nothing
-        'if [ "$(pwd -P)" != "$B/$rx" ]; then rm -rf "./.hearting-ctl-${n:?}"; cd "$B"; exit 3; fi',
+        'if [ "$(pwd -P 2>/dev/null)" != "$B/$rx" ]; then cd "$B"; exit 3; fi',
         'cd "$B"',
         '[ -d "$rx/.hearting-ctl-$n" ] && mv "$rx/.hearting-ctl-$n" "$ctl"',
         # the control members are whole only when the last of them came and the list is the one sent
         'whole=0; [ -f "$ctl/ready" ] && [ "$($H < "$ctl/manifest.tsv" | cut -c1-64)" = ' + bundle_sha256 + ' ] && whole=1',
-        '[ "$whole" = 1 ] || { rmdir "$stage" "$store/incoming" 2>/dev/null; exit 3; }',
+        'if [ "$whole" != 1 ]; then [ "$mode" = new ] && rm -rf "${rx:?}"; exit 3; fi',
         '[ -f "$ctl/end" ] || torn=1',                # tar may end quietly at a member boundary: the end member says
-        # files a stray left beside a copy cut off earlier (the sender read them; never outside it)
-        'if [ "$mode" = new ] && [ -f "$ctl/drop" ]; then while IFS= read -r p; do rm -f "${stage:?}/${p:?}"; done < "$ctl/drop"; fi',
-        JSON_LIST, CHECK, AVAIL,
+        # files of this version a copy cut off earlier holds: copied (never moved or linked), checked below with the rest
+        'if [ "$mode" = new ] && [ -f "$ctl/reuse" ]; then while IFS="$T" read -r from p; do s="$store/incoming/$ver.$from/$p"; '
+        'if [ -f "$s" ] && [ ! -L "$s" ] && [ ! -e "$rx/$p" ]; then case $p in */*) mkdir -p "$rx/${p%/*}";; esac; cp "$s" "$rx/$p"; fi; '
+        'done < "$ctl/reuse"; fi',
         'cut -f3 "$ctl/manifest.tsv" > "$ctl/paths"; total=$(wc -l < "$ctl/paths" | tr -d " ")',
-        """publish=0; changed=0; w=0; ok=0; extra=0; clean=0; kind=; st=failed; reasons='"missing-files"'""",
+        """changed=0; ok=0; extra=0; clean=0; kind=; st=failed; reasons='"missing-files"'""",
         ': > "$ctl/l.missing"; : > "$ctl/l.mismatched"; : > "$ctl/l.extra"',
         'if [ "$mode" != conflict ]; then',
         '  [ -f "$store/manifests/$ver.json" ] || mv -f "$ctl/manifest.json" "$store/manifests/$ver.json"',
-        # already published (or published meanwhile): check it there; our copy of it is not kept
-        '  if [ -d "$store/v/$ver" ] && [ ! -L "$store/v/$ver" ]; then kind=same; rm -rf "${stage:?}"',
+        # already published (or published meanwhile): check it there; our own copy of it is not kept
+        '  if [ -d "$store/v/$ver" ] && [ ! -L "$store/v/$ver" ]; then kind=same; [ "$mode" = new ] && rm -rf "${rx:?}"',
         '  elif [ "$mode" = same ]; then kind=gone',
         '  else kind=new; fi',
         '  if [ "$kind" = new ]; then',
-        '    check "$stage"',
-        # published only with the end member too; otherwise the checked files wait in incoming/ for the next attempt
-        f'    if [ "$clean" = 1 ] && [ "$torn" = 0 ] && printf "%s\\n" {marker} > "$stage/.hearting-show" && mv "$stage" "$store/v/$ver"; then',
-        # another hand-over published it first and ours moved inside it: take ours back out, check theirs
-        '      if [ -f "$store/v/$ver/$ver/.hearting-show" ]; then mv "$store/v/$ver/$ver" "$store/.raced-$n"; kind=same',
+        '    check "$rx"',
+        # published in one rename, only with the end member too; otherwise the checked files wait for the next send
+        f'    if [ "$clean" = 1 ] && [ "$torn" = 0 ] && printf "%s\\n%s\\n" {marker} "$now" > "$rx/.hearting-show" && mv "$rx" "$store/v/$ver"; then',
+        # another send published it first and ours went inside it: only ours (its own name) is taken out
+        '      if [ -d "$store/v/$ver/$ver.$n" ]; then mv "$store/v/$ver/$ver.$n" "$store/.raced-$n"; rm -rf "$B/${store:?}/.raced-$n"; kind=same',
         '      else publish=1; fi',
         '    fi',
         '  fi',
@@ -1370,56 +1424,25 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         '  [ "$torn" = 0 ] || add interrupted; [ -s "$ctl/l.missing" ] || [ "$kind" = gone ] && add missing-files',
         '  [ -s "$ctl/l.mismatched" ] && add hash-mismatch; [ "$extra" = 0 ] || add extra-files',
         'fi',
-        # what opens now: every version whose listed files are all there; the one just checked as checked
-        ': > "$ctl/op.sed"; pick=none; pk=',
-        'while IFS="$T" read -r i key; do',
-        '  if [ "$key" = "$ver" ] && [ "$mode" != conflict ] && { [ "$kind" = new ] || [ "$publish" = 1 ] || [ "$changed" = 1 ]; }; then',
-        '    op=false; if [ "$publish" = 1 ] || { [ "$changed" = 1 ] && [ ! -s "$ctl/l.missing" ]; }; then op=true; fi',
-        '  elif [ "$key" = legacy ]; then op=$(avail "$name" "" "$entry")',
-        '  else op=$(avail "$store/v/$key" "$store/manifests/$key.json" "$entry"); fi',
-        '''  printf 's/"\\\\\\\\u0000op%s-%s"/%s/\\n' "$i" "$n" "$op" >> "$ctl/op.sed"''',
-        '  printf "%s\\n" "$i" > "$ctl/idx.$key"; printf "%s\\n" "$op" > "$ctl/op.$key"',
-        '  [ "$pick" = none ] && [ "$op" = true ] && { pick=$i; pk=$key; }',
-        'done < "$ctl/order"',
-        # a send cut before its end, or whose own version does not open, keeps the version the alias opens when whole
-        'if [ "$publish" != 1 ] && { [ "$torn" != 0 ] || [ "$(cat "$ctl/op.$ver" 2>/dev/null)" != true ]; }; then cur=',
-        '  if [ -L "$name" ]; then l=$(readlink "$name"); case $l in "$store"/v/*) cur=${l##*/};; esac',
-        '  elif [ -d "$name" ]; then cur=legacy; fi',
-        '  if [ -n "$cur" ] && [ "$(cat "$ctl/op.$cur" 2>/dev/null)" = true ]; then pick=$(cat "$ctl/idx.$cur"); pk=$cur; fi',
-        'fi',
-        'printf "@@pick\\t%s\\n" "$pk"',
-        # a send cut before its end never moves the alias
-        'if [ -n "$pk" ] && [ "$pk" != legacy ] && { [ "$publish" = 1 ] || [ "$torn" = 0 ]; }; then want="$store/v/$pk"',
-        '  if [ -L "$name" ]; then',
-        '    if [ "$(readlink "$name")" != "$want" ]; then ln -s "$want" ".hearting-link-$n" && '
-        '{ mv -Tf ".hearting-link-$n" "$name" 2>/dev/null || mv -hf ".hearting-link-$n" "$name"; }; fi',
-        # an earlier-format folder gives way only to the version published now
-        '  elif [ -d "$name" ]; then',
-        '    if [ "$publish" = 1 ] && [ "$pk" = "$ver" ]; then mv "$name" "$store/v/legacy-$n" && '
-        '{ ln -s "$want" "$name" || mv "$store/v/legacy-$n" "$name"; }; fi',
-        '  else ln -s "$want" "$name"; fi',
-        'fi',
+        # what this send learnt, each in a file of its own
         'if [ "$mode" = conflict ]; then',
-        f'  {assemble("cfl")}; echo @@conflict',
+        '  ' + assemble('tx-cfl', '"$wk/tx"') + '; '
+        'mkdir -p "$store/conflicts" && cp "$ctl/conflict" "$wk/c" && mv -f "$wk/c" "$store/conflicts/$ord-$n"; echo @@conflict',
         'elif [ "$publish" = 1 ]; then',
-        f'  {assemble("ok")}; echo @@placed',
+        '  ' + assemble('tx-ok', '"$wk/tx"') + '; echo @@placed',
         'elif [ "$changed" = 1 ]; then',
-        f'  {assemble("chg")}; echo @@changed',
+        '  ' + assemble('tx-chg', '"$wk/tx"') + '; echo @@changed',
         'else',
-        f'  {assemble("bad")}; echo @@failed',
+        '  ' + assemble('tx-bad', '"$wk/tx"') + '; echo @@failed',
         'fi',
-        '[ "$w" = 1 ] && mv -f "$store/.delivery-$n.tmp" "$store/delivery.json"',
-        'rmdir "$stage" "$store/incoming" 2>/dev/null',
+        'mkdir -p "$store/tx/$tdir" && mv -f "$wk/tx" "$store/tx/$tdir/$ord-$n.1" && rm -f "$store/tx/$tdir/$ord-$n.0"',
+        'if [ "$changed" = 1 ]; then ' + assemble('seen-chg', '"$wk/seen"') + '; elif [ "$publish" = 1 ]; then cp "$ctl/seen-ok" "$wk/seen"; fi',
+        '[ -f "$wk/seen" ] && mkdir -p "$store/seen" && mv -f "$wk/seen" "$store/seen/$ver"',
+        '[ "$publish" = 1 ] && mkdir -p "$store/ok" && : > "$store/ok/$now-$n"',
+        'settle 1 3', 'prune',
+        'printf \'@@pick\\t%s\\t%s\\n\' "$pk" "$po"',
+        '[ "$publish" = 1 ] || [ "$changed" = 1 ] || [ "$mode" = conflict ] || [ "$torn" = 0 ] || exit 4',
     ]
-    if pages:     # the list follows the outcome: it never links a copy that is not whole, nor says arrived when it did not
-        lines += ['if [ "$publish" = 1 ]; then i="$ctl/index-$pick.html"; '
-                  'else i="$ctl/index-${pick}x.html"; [ -f "$i" ] || i="$ctl/index-$pick.html"; fi',
-                  '[ -f "$i" ] || i="$ctl/index-none.html"',
-                  f'if [ -f "$i" ]; then '
-                  f'if [ -L {list_path} ] || {{ [ -e {list_path} ] && ! head -c 4096 {list_path} 2>/dev/null '
-                  f'| grep -q {index_page.MARK}; }}; then echo @@index-taken; '
-                  f'elif mv -f "$i" {list_path}; then echo @@index-ok; else echo @@index-failed; fi; fi']
-    lines.append('[ "$publish" = 1 ] || [ "$changed" = 1 ] || [ "$mode" = conflict ] || [ "$torn" = 0 ] || exit 4')
     return '\n'.join(lines)
 
 
@@ -1467,15 +1490,13 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     the laptop already holds is not sent again, and its files are never
     rewritten: changes made there are recorded, not undone. A version opens
     only while every file its list names is there (changed content opens as
-    an edited copy): what opens, and where the alias points, is the version
-    sent when it is whole, else the one that opened, else the newest whole
-    one, or nothing; a send whose version does not open, or cut before its
-    end, keeps the alias's version when it is whole. One send at a time per
-    delivery: a send that finds another being received there, or whose plan
-    another send overtook, writes nothing and says so (`busy`,
-    `superseded`). No version is
-    removed. When the laptop could not say in time whether the version is
-    there, nothing is sent. `delivery.json` beside the versions records the
+    an edited copy): what opens, and where the alias points, is of the whole
+    versions the one handed over last among those that arrived, else the
+    newest, or nothing. Sends may overlap and none waits: each receives into
+    a folder of its own there, publishing is one rename, and what opens is
+    worked out again from what is on the disk whoever writes last. No
+    version is removed. When the laptop could not say in time whether the
+    version is there, nothing is sent. `delivery.json` beside the versions records the
     attempted and the verified version for other programs on the laptop. A
     name this command did not create (and `cairn`) is left alone and
     `<name>-<id>` is used instead; a file whose name holds a backslash cannot
@@ -1483,7 +1504,7 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
 
     With `index(folders, laptop_dir, outcome) -> text`, the call that chooses
     the folder also lists the laptop folder, and the copy carries the list for
-    both outcomes; the one that matches the check is renamed over
+    each outcome; the one that matches what opens there is renamed over
     `<laptop dir>/index.html` (no other ssh call; two hand-overs at once never
     leave a half-written list). An `index.html` this command did not write is
     left alone. The outcome is `result['index']`; it never changes the copy's
@@ -1546,48 +1567,17 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         return 'file://' + quote(posixpath.join(base_dir, rel), safe='/')
 
     raw_state = [line.partition('\t')[2] for line in lines if line.startswith('@@state\t')]
-    earlier, unreadable = {}, False
+    unreadable, carried = False, None
     if raw_state:
         try:
             earlier = json.loads(raw_state[-1])
         except ValueError:
             earlier = None
         if not isinstance(earlier, dict) or earlier.get('delivery_id') != marker:
-            # Kept on the laptop as it is; what it recorded is rebuilt from the versions there.
-            earlier, unreadable = {}, True
+            # Kept on the laptop as it is; the state is rebuilt from the versions there, its last success kept.
+            unreadable = True
             found = re.search(r'"last_success_at": "([0-9TZ:-]{20})"', raw_state[-1])
-            if found:
-                earlier['last_success_at'] = found.group(1)
-    versions = {k: v for k, v in _obj(earlier.get('versions')).items() if isinstance(v, dict)}
-    for row in rows['@@kept']:          # every published version folder stays in the record
-        if len(row) == 4 and re.fullmatch(r'[0-9a-f]{16}|legacy-[0-9a-f]{8}', row[0]) and row[0] not in versions:
-            k, sha, art, made = row
-            versions[k] = {k2: v2 for k2, v2 in {
-                'artifact_id': art or None, 'state': 'verified', 'verified_at': None, 'path': f'v/{k}', 'open': fixed(k),
-                'manifest': f'manifests/{k}.json' if sha else None, 'bundle_sha256': sha or None,
-                'created_at': made or None, 'legacy': True if k.startswith('legacy-') else None}.items() if v2 is not None}
-    # What opens now is what the last state picked (none whole stays none); only a laptop that never
-    # recorded a pick is read from the alias. A version recorded as not openable is never it.
-    link = (rows['@@link'][-1] or [''])[0] if rows['@@link'] else ''
-    if link == 'legacy':
-        versions['legacy'] = {**_obj(versions.get('legacy')), 'state': 'verified', 'path': None,
-                              'open': f'{name}/{entry}', 'legacy': True}
-    on_laptop = {row[0] for row in rows['@@kept'] if row} | ({'legacy'} if link == 'legacy' else set())
-    if 'verified' in earlier:
-        key = _obj(earlier.get('verified')).get('version_id')
-    elif link == 'legacy':
-        key = 'legacy'
-    elif link.startswith(f'{STORE}/{marker}/v/'):
-        key = posixpath.basename(link)
-    else:
-        key = None
-    if key not in on_laptop or _obj(versions.get(key)).get('openable') is False:
-        key = None
-    verified = None
-    if key:
-        known = _obj(versions.get(key))
-        verified = {'artifact_id': known.get('artifact_id'), 'version_id': key, 'verified_at': known.get('verified_at'),
-                    'open': f'{name}/{entry}' if key == 'legacy' else known.get('open') or fixed(key)}
+            carried = found.group(1) if found else None
     # A version recorded under this ID before: the same IDs never carry other content.
     recorded = rows['@@manifest'][-1] if rows['@@manifest'] else None
     conflict = bool(recorded and recorded[0] and recorded[0] != content['bundle_sha256'])
@@ -1597,117 +1587,64 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     now = time.time()
     created = (recorded[2] if recorded and len(recorded) > 2 and recorded[2] and not conflict else None) or _utc(now)
     mode = 'conflict' if conflict else 'same' if published_there else 'new'
-    # Files a cut copy left, by NFC name; only a whole list says what can be skipped or dropped.
+    # Files a copy of this version cut off earlier holds there, by NFC name; only a whole list says what can be
+    # skipped. They are copied into this send's own folder there, so only names a line can carry are reused.
     expected = {unicodedata.normalize('NFC', rel): digest for rel, digest in sums.items()}
-    held: dict[str, tuple[str, str]] = {}
-    if inventoried:
+    source = next((line.partition('\t')[2] for line in lines if line.startswith('@@from\t')), '')
+    held: dict[str, str] = {}
+    if inventoried and re.fullmatch(r'[0-9a-f]{8}', source):
         for line in lines:
             if line.startswith('@@sum\t'):
                 pair = _hashed(line[len('@@sum\t'):])
                 if pair:
-                    held[unicodedata.normalize('NFC', pair[1])] = (pair[0], pair[1])
-    have = {rel for rel, (digest, _) in held.items() if expected.get(rel) == digest}
-    drop = [raw for rel, (_, raw) in held.items()     # files a stray left there, never outside it
-            if rel not in expected and _printable_name(raw) and all(part not in ('', '.', '..') for part in raw.split('/'))]
-    send = [rel for rel in files if unicodedata.normalize('NFC', rel) not in have] if mode == 'new' else []
+                    held[unicodedata.normalize('NFC', pair[1])] = pair[0]
+    reuse = sorted(rel for rel in files if mode == 'new' and expected.get(unicodedata.normalize('NFC', rel))
+                   and held.get(unicodedata.normalize('NFC', rel)) == expected[unicodedata.normalize('NFC', rel)]
+                   and _printable_name(rel) and '\t' not in rel)
+    send = [rel for rel in files if rel not in set(reuse)] if mode == 'new' else []
     pending = sorted(unicodedata.normalize('NFC', rel) for rel in send)
-    record = {'artifact_id': artifact['artifact_id'], 'state': 'verified', 'verified_at': _utc(now),
-              'path': f'v/{version_id}', 'open': fixed(version_id), 'manifest': f'manifests/{version_id}.json',
-              'bundle_sha256': content['bundle_sha256'], 'files': len(expected), 'bytes': content['bytes'],
-              'created_at': created, 'checked_at': _utc(now)}
-    if mode == 'same':
-        record = {**record, **{k: v for k, v in _obj(versions.get(version_id)).items()
-                               if k in ('verified_at', 'created_at') and v}}
-    record.pop('device_changes', None)
     target = {'artifact_id': artifact['artifact_id'], 'version_id': version_id, 'attempt_id': attempt_id,
               'state': 'receiving', 'files': len(expected), 'received': len(expected) - len(pending),
               'missing': pending[:LIST_CAP], 'mismatched': [], 'extra': [], 'extra_count': 0, 'reasons': [],
               'manifest': f'manifests/{version_id}.json', 'started_at': _utc(now), 'checked_at': None}
-    common = {'schema': DELIVERY_SCHEMA, 'delivery_id': marker, 'artifact_id': artifact['artifact_id'], 'name': name,
-              'entry': entry, 'last_attempt_at': _utc(now), 'updated_at': _utc(now)}
-    succeeded = earlier.get('last_success_at')
-
-    def state(target_now: dict, verified_now, versions_now: dict, success) -> dict:
-        return {**common, 'target': target_now, 'verified': verified_now, 'last_success_at': success,
-                'versions': versions_now,
-                'conflicts': list(earlier['conflicts']) if isinstance(earlier.get('conflicts'), list) else []}
-
-    published = {**versions, version_id: record}
-    if verified and verified['version_id'] == 'legacy':     # publishing moves the earlier-format folder; it is kept
-        published[f'legacy-{nonce}'] = {'state': 'verified', 'path': f'v/legacy-{nonce}',
-                                        'open': fixed(f'legacy-{nonce}'), 'legacy': True}
-        published.pop('legacy', None)
-    # Which version opens: the one sent (when it is there whole), the one that opened, then the newest.
-    order = [] if mode == 'conflict' else [version_id]
-    if verified and verified['version_id'] not in order:
-        order.append(verified['version_id'])
-    order += sorted((k for k in versions if k not in order),
-                    key=lambda k: _obj(versions[k]).get('verified_at') or _obj(versions[k]).get('created_at') or '',
-                    reverse=True)
-    known_all = {**versions, **published}
-
-    def open_of(key: str) -> str:
-        return f'{name}/{entry}' if key == 'legacy' else _obj(known_all.get(key)).get('open') or fixed(key)
-
-    def block(key: str) -> dict:
-        found = _obj(known_all.get(key))
-        return {'artifact_id': found.get('artifact_id'), 'version_id': key, 'verified_at': found.get('verified_at'),
-                'open': open_of(key)}
 
     def tok(key: str) -> str:
         return f'\0{key}-{nonce}'
 
-    op_of = {key: f'op{i}' for i, key in enumerate(order)}      # filled on the laptop from `op.sed`
-    fills = {**FILL, 'verified': 'cat "$ctl/vb.$pick"'}
+    def nested(value: dict) -> str:
+        """A JSON object as it sits one level into `delivery.json` (the laptop puts it there as it is)."""
+        return json.dumps(value, ensure_ascii=False, indent=1).replace('\n', '\n ')
 
-    def opened(vmap: dict) -> dict:
-        """Each version with `openable` as the laptop finds it now (legacy-<n> is the earlier-format folder moved)."""
-        out = {}
-        for key, entry_ in vmap.items():
-            which = op_of.get('legacy' if key == f'legacy-{nonce}' else key)
-            out[key] = {**entry_, 'openable': tok(which)} if which else entry_
-        return out
-
-    def split(value: dict) -> tuple[list[str], list[str]]:
-        return _template(_dump(value), nonce, fills)
-
-    arrived = state({**target, 'state': 'verified', 'received': len(expected), 'missing': [],
-                     'checked_at': _utc(now)}, tok('verified'), opened(published), _utc(now))
-    failed = state({**target, **{k: tok(k) for k in ('state', 'received', 'missing', 'mismatched', 'extra',
-                                                     'extra_count', 'reasons')}, 'checked_at': _utc(now)},
-                   tok('verified'), opened(versions), succeeded)
-    # The version is there but files in it were changed or removed there: recorded, never written over.
-    changed = state({**target, 'state': 'verified', 'received': tok('received'), 'missing': [],
-                     'checked_at': _utc(now)}, tok('verified'),
-                    opened({**versions, version_id: {**record, 'device_changes': {
-                        'changed': tok('dc_changed'), 'missing': tok('dc_missing'), 'extra': tok('dc_extra')}}}),
-                    succeeded)
-    conflicted = state({**target, 'state': 'conflict', 'missing': [], 'reasons': ['conflict'], 'checked_at': _utc(now)},
-                       tok('verified'), opened(versions), succeeded)
-    conflicted['conflicts'] = (conflicted['conflicts'] + [{
-        'artifact_id': artifact['artifact_id'], 'version_id': version_id, 'attempt_id': attempt_id, 'at': _utc(now),
-        'recorded_bundle_sha256': recorded[0] if recorded else None,
-        'sent_bundle_sha256': content['bundle_sha256']}])[-LIST_CAP:]
+    # This send's own record there, one per outcome; the laptop fills what only it knows.
+    checked_now = {'checked_at': _utc(now)}
+    records = {
+        'tx-ok': nested({**target, 'state': 'verified', 'received': len(expected), 'missing': [], **checked_now}),
+        'tx-bad': nested({**target, **{k: tok(k) for k in ('state', 'received', 'missing', 'mismatched', 'extra',
+                                                            'extra_count', 'reasons')}, **checked_now}),
+        # The version is there but files in it were changed or removed there: recorded, never written over.
+        'tx-chg': nested({**target, 'state': 'verified', 'received': tok('received'), 'missing': [], **checked_now}),
+        'tx-cfl': nested({**target, 'state': 'conflict', 'missing': [], 'reasons': ['conflict'], **checked_now}),
+        'seen-chg': (f'   "checked_at": {json.dumps(_utc(now))},\n   "device_changes": '
+                     + json.dumps({'changed': tok('dc_changed'), 'missing': tok('dc_missing'), 'extra': tok('dc_extra')})
+                     + ',\n'),
+    }
     templates, parts = {}, {}
-    for prefix, value in (('ok', arrived), ('bad', failed), ('chg', changed), ('cfl', conflicted)):
-        pieces, templates[prefix] = split(value)
+    for prefix, text_ in records.items():
+        pieces, templates[prefix] = _template(text_, nonce)
         parts.update({f'{prefix}.{i}': piece for i, piece in enumerate(pieces)})
-    blocks = {f'vb.{i}': json.dumps(block(key), ensure_ascii=False) for i, key in enumerate(order)}
-    blocks['vb.none'] = 'null'
-    # The receiving state's size must not grow with the versions on the laptop: when the laptop's state is
-    # ours, only its head is sent and its versions and conflicts follow as they are.
-    receiving = None
-    if mode == 'new':
-        whole = state(target, verified, versions, succeeded)
-        if earlier and not unreadable and isinstance(earlier.get('versions'), dict):
-            head = _dump({k: v for k, v in whole.items() if k not in ('versions', 'conflicts')}).rstrip()
-            receiving = (head[:-1].rstrip() + ',\n', True)
-        elif len(_dump(whole).encode('utf-8')) <= 32 << 10:
-            receiving = (_dump(whole).rstrip('\n'), False)
+    parts['seen-ok'] = f'   "checked_at": {json.dumps(_utc(now))},\n'
+    if mode == 'conflict':
+        parts['conflict'] = nested({
+            'artifact_id': artifact['artifact_id'], 'version_id': version_id, 'attempt_id': attempt_id, 'at': _utc(now),
+            'recorded_bundle_sha256': recorded[0] if recorded else None,
+            'sent_bundle_sha256': content['bundle_sha256']})
     manifest = {'schema': MANIFEST_SCHEMA, 'artifact_id': artifact['artifact_id'], 'version_id': version_id,
                 'bundle_sha256': content['bundle_sha256'], 'bundle_rule': BUNDLE_RULE, 'entry': entry,
                 'files': content['files'], 'created_at': created, 'delivery_id': marker, 'artifact': artifact,
                 **provenance(bundle['source'], entry, sums.get(entry), _obj(bundle.get('about')))}
+    # The list for each thing the laptop may find opens; the version it opens is put in there.
+    token = f'ZZ{nonce}ZZ'
+    link = (rows['@@link'][-1] or [''])[0] if rows['@@link'] else ''
     pages, index_state = {}, None
     if index:
         folders, complete = index_page.parse_listing(text)
@@ -1717,31 +1654,27 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
             others = [f for f in folders if f['dir'] != name]
             mine = {'dir': name, 'mtime': int(now), 'marker': marker, 'marked': True, 'files': None, 'bytes': None}
             try:
-                # One list per version the laptop may pick (the first few), and one for none whole.
-                for i, key in enumerate(order[:3]):
-                    pages[f'index-{i}.html'] = index(others + [mine], base_dir, {
-                        'laptop': {'state': 'arrived' if key == version_id and mode != 'conflict' else 'mismatch', 't': now},
-                        'laptop_current': {'version_id': key, 'open': open_of(key)}})
-                    if key == version_id and mode != 'conflict':     # the version sent opens, but as an edited copy
-                        pages[f'index-{i}x.html'] = index(others + [mine], base_dir, {
-                            'laptop': {'state': 'mismatch', 't': now},
-                            'laptop_current': {'version_id': key, 'open': open_of(key)}})
+                for page, state_, current in (('index-ok.html', 'arrived', {'version_id': token, 'open': fixed(token)}),
+                                              ('index-kept.html', 'mismatch', {'version_id': token, 'open': fixed(token)}),
+                                              ('index-legacy.html', 'mismatch', {'version_id': 'legacy', 'open': f'{name}/{entry}'})):
+                    if page != 'index-legacy.html' or link == 'legacy':
+                        pages[page] = index(others + [mine], base_dir, {'laptop': {'state': state_, 't': now},
+                                                                        'laptop_current': current})
                 # None whole: its folder there (if any) stays listed, as another hand-over's list shows it.
                 pages['index-none.html'] = index(folders, base_dir, {
                     'laptop': {'state': 'mismatch', 't': now}, 'laptop_current': None})
             except Exception:       # a list that cannot be made never stops the copy
                 pages, index_state = {}, {'state': 'unwritten', 'reason': 'error'}
     control = {'manifest.tsv': ''.join(f"{row['sha256']}\t{row['bytes']}\t{row['path']}\n" for row in content['files']),
-               'manifest.json': _dump(manifest), **parts, **blocks, **pages,
-               'order': ''.join(f'{i}\t{key}\n' for i, key in enumerate(order)),
-               **({'drop': ''.join(f'{raw}\n' for raw in drop)} if drop and mode == 'new' else {}),
+               'manifest.json': _dump(manifest), **parts, **pages,
+               **({'reuse': ''.join(f'{source}\t{rel}\n' for rel in reuse)} if reuse else {}),
                'ready': ''}         # last control member: everything before it arrived whole
-    chosen = next((line.partition('\t')[2] for line in lines if line.startswith('@@statehash\t')), '')
-    if not re.fullmatch(r'[0-9a-f]{64}', chosen):
-        chosen = ''
+    # Hand-overs are ordered by the sender's own time for this hand-over, never by the laptop's clock.
+    order = '%017d' % int(float(bundle.get('updated') or now) * 1_000_000)
     receive = _receive_script(base_dir, name, marker, version_id, content['bundle_sha256'], nonce, mode=mode,
-                              receiving=receiving, templates=templates, fills=fills, entry=entry, pages=list(pages),
-                              unreadable=unreadable, chosen=chosen)
+                              order=order, now=_utc(now), receiving=nested(target) if mode == 'new' else None,
+                              templates=templates, entry=entry, token=token, pages=list(pages),
+                              unreadable=unreadable, carried=carried)
     # What opens is said only by a laptop that decided it; until then the last one it said stands
     # (another send may have changed it meanwhile).
     kept: dict = {}
@@ -1792,14 +1725,15 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         process.kill(); process.wait()
         return _with_index({'state': 'missing', 'reason': 'timeout', **facts, **kept}, index_state)
     for reader in readers: reader.join(timeout=5)
-    checked, found, outcome, pick, holder = None, {'missing': [], 'mismatched': [], 'extra': []}, None, None, None
+    checked, found, outcome, pick = None, {'missing': [], 'mismatched': [], 'extra': []}, None, None
     for line in output.get('out', b'').decode('utf-8', 'replace').split('\n'):
-        if line.startswith('@@busy\t'):      # <group> <shell> <since> <leader start>
-            fields = line[len('@@busy\t'):].split(' ', 3)
-            if len(fields) >= 3 and fields[0].isdigit():
-                holder = {'group': int(fields[0]), 'since': fields[2]}
-        elif line.startswith('@@pick\t'):
-            pick = line[len('@@pick\t'):] or ''
+        if line.startswith('@@pick\t'):      # <version that opens>\t<its open path, as JSON>
+            key, _, opens = line[len('@@pick\t'):].partition('\t')
+            try:
+                opens = json.loads(opens) if key else None
+            except ValueError:
+                opens = None
+            pick = (key, opens) if key and isinstance(opens, str) else ('', None)
         elif pages and line.startswith('@@index-'):
             placed = line[len('@@index-'):]
             index_state = ({'state': 'written', 'url': url('index.html')} if placed == 'ok'
@@ -1811,11 +1745,7 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         elif line in ('@@placed', '@@failed', '@@conflict', '@@changed'):
             outcome = line
     if pick is not None:      # what the laptop found whole and opens now (none: nothing whole)
-        kept = {'current': {'version_id': pick, 'url': url(open_of(pick)), 'open': open_of(pick)} if pick else None}
-    if process.returncode in (6, 7):     # another send was receiving, or finished first: nothing was written
-        return _with_index({'state': 'missing', 'reason': 'busy' if process.returncode == 6 else 'superseded',
-                            **facts, **({'holder': holder} if holder and process.returncode == 6 else {})},
-                           index_state)
+        kept = {'current': {'version_id': pick[0], 'url': url(pick[1]), 'open': pick[1]} if pick[0] else None}
     if process.returncode == 5:
         return _with_index({'state': 'missing', 'reason': 'unsafe', **facts, **kept}, index_state)
     if process.returncode != 0:
@@ -1848,7 +1778,7 @@ def _settle_current(record: dict, result: dict) -> None:
 
     None when the laptop said nothing whole opens there (kept apart from never
     having said, so the list links nothing). Left as it was when the laptop did
-    not decide (not reached, cut short, another send in the way), so a later
+    not decide (not reached, cut short in its control part), so a later
     failure never hides the copy that still opens there.
     """
     if 'current' not in result:
@@ -1929,10 +1859,11 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
             if laptop.get('extra'):
                 lines.append('  ' + t('show.laptop.extra', count=laptop['extra']))
         else:
-            lines.append('  ' + t('show.laptop.missing', reason=t('show.reason.' + laptop.get('reason', 'unreachable'))))
-            holder = _obj(laptop.get('holder'))
-            if laptop.get('reason') == 'busy' and holder.get('group'):
-                lines.append('  ' + t('show.laptop.busy_holder', since=holder.get('since', '?'), group=holder['group']))
+            try:
+                because = t('show.reason.' + laptop.get('reason', 'unreachable'))
+            except KeyError:    # a reason this version no longer gives (a record left by another one)
+                because = t('show.reason.copy-failed')
+            lines.append('  ' + t('show.laptop.missing', reason=because))
         if laptop.get('left_out'):
             names = ', '.join(laptop['left_out'][:5]) + (', …' if len(laptop['left_out']) > 5 else '')
             lines.append('  ' + t('show.laptop.left_out', count=len(laptop['left_out']), names=names))
@@ -2001,17 +1932,11 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
             if record is not None:
                 stored = _obj(record.get('laptop'))
                 newer = record.get('updated', 0) > bundle.get('updated', 0)     # handed over again since
-                if result.get('reason') in ('busy', 'superseded'):
-                    # Stepped aside: recorded (with the version it wanted) only over its own placeholder,
-                    # never over an arrival another send recorded meanwhile.
-                    if not newer and stored.get('t', 0) <= bundle.get('updated', 0):
-                        record['laptop'] = result
-                else:
-                    _settle_current(record, result)
-                    # Ending after the page was handed over again: an arrival is recorded only when that
-                    # newer hand-over wanted this same version; otherwise its state stands.
-                    if not newer or (stored.get('version_id') and stored.get('version_id') == result.get('version_id')):
-                        record['laptop'] = result
+                _settle_current(record, result)
+                # Ending after the page was handed over again: an arrival is recorded only when that
+                # newer hand-over wanted this same version; otherwise its state stands.
+                if not newer or (stored.get('version_id') and stored.get('version_id') == result.get('version_id')):
+                    record['laptop'] = result
                 _save_registry(state, bundles)
         _settle_current(bundle, result)
         bundle['laptop'] = result
