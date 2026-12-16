@@ -4587,8 +4587,8 @@
    "ko": "노트북: 마지막 확인본은 그대로 열립니다: {url}"
   },
   "show.laptop.left_out": {
-   "en": "Laptop: {count} files with a backslash in the name cannot be opened here and were left out",
-   "ko": "노트북: 이름에 역슬래시가 든 파일 {count}개는 여기서 열 수 없어 빼고 보냄"
+   "en": "Laptop: left out {count} files whose names hold a backslash (they cannot be opened here): {names}",
+   "ko": "노트북: 이름에 역슬래시가 든 파일 {count}개는 여기서 열 수 없어 빼고 보냄: {names}"
   },
   "show.laptop.mismatch": {
    "en": "Laptop: copy incomplete ({matched}/{total} files match); run the same command again",
@@ -4650,6 +4650,10 @@
    "en": "{file}: \"{ref}\" differs from the file's name only in Unicode form; rename one to match",
    "ko": "{file}: \"{ref}\"와 실제 파일 이름이 유니코드 형태만 다릅니다. 한쪽 이름을 맞추세요"
   },
+  "show.reason.busy": {
+   "en": "another hand-over of this page is being received on the laptop; nothing was written — run the same command again once it ends",
+   "ko": "노트북이 이 페이지의 다른 전달을 받는 중이라 아무것도 쓰지 않음 — 그것이 끝난 뒤 같은 명령을 다시 실행하세요"
+  },
   "show.reason.conflict": {
    "en": "the laptop holds other content under the same version; left as it is",
    "ko": "노트북에 같은 판으로 다른 내용이 있어 그대로 둠"
@@ -4657,6 +4661,10 @@
   "show.reason.copy-failed": {
    "en": "the copy stopped",
    "ko": "복사가 중간에 멈춤"
+  },
+  "show.reason.entry-name": {
+   "en": "the entry page's name holds a backslash, which cannot be opened here; rename it",
+   "ko": "진입 파일 이름에 역슬래시가 있어 여기서 열 수 없음 — 이름을 바꾸세요"
   },
   "show.reason.launch": {
    "en": "the copy could not be started on this computer",
@@ -4673,6 +4681,10 @@
   "show.reason.slow": {
    "en": "the laptop folder could not be read in time; nothing was sent",
    "ko": "노트북 폴더를 제때 읽지 못해 보내지 않음"
+  },
+  "show.reason.superseded": {
+   "en": "another hand-over of this page finished on the laptop first; nothing was written — run the same command again",
+   "ko": "이 페이지의 다른 전달이 노트북에서 먼저 끝나 아무것도 쓰지 않음 — 같은 명령을 다시 실행하세요"
   },
   "show.reason.timeout": {
    "en": "the copy timed out",

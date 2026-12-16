@@ -389,6 +389,8 @@ def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATC
                      'laptop_state': laptop.get('state'),
                      # a checked earlier copy opens there while this hand-over's copy has not passed
                      'laptop_kept': bool(_obj(record.get('laptop_current'))) and laptop.get('state') != 'arrived',
+                     # the laptop said nothing whole opens there: no link, whatever folder is there
+                     'laptop_none': 'laptop_current' in record and record.get('laptop_current') is None,
                      # the checked version's own path: it keeps opening that version after newer ones arrive
                      'laptop_open': _obj(record.get('laptop_current')).get('open')
                      if isinstance(_obj(record.get('laptop_current')).get('open'), str) else None,
@@ -436,8 +438,10 @@ def _row(row: dict, t, now: float, days: list[str]) -> str:
     key, label = _work(row)
     title = row.get('title') or row['name']
     project = row.get('project') or ''
-    folder = row['laptop_dir']
-    if folder and row.get('laptop_kept'):
+    folder = None if row.get('laptop_none') else row['laptop_dir']
+    if row.get('laptop_none') and row['laptop_dir']:
+        badge = '<span class="badge warn">' + _esc(t('show.index.incomplete')) + '</span>'
+    elif folder and row.get('laptop_kept'):
         badge = '<span class="badge warn">' + _esc(t('show.index.kept')) + '</span>'
     elif folder and row.get('laptop_state') == 'mismatch':
         badge = '<span class="badge warn">' + _esc(t('show.index.incomplete')) + '</span>'

@@ -692,14 +692,20 @@ opens as an edited copy): each send marks every version `openable` or not, and
 `verified` and the alias follow the version just sent when it is whole, else
 the one that opened, else the newest whole one, or nothing; what opened is
 what the last state picked, so nothing whole stays nothing whole until a whole
-version arrives. A send that publishes nothing (a same version cut before its
-end included) keeps the alias's version when it is whole, and writes no state
-over one another send wrote meanwhile. The stream is unpacked only inside the
-receiving folder, never in the laptop folder itself; the command's size does
-not grow with the versions kept. A file whose name holds a backslash cannot be
-opened here and is left out. When the laptop cannot say in time whether the
-version is there, nothing is sent. No version folder is removed; scratch an
-attempt killed outright left is cleared two hours later. The same IDs with other content are kept as a conflict and nothing is
+version arrives. A send whose own version does not open, or cut before its
+end, keeps the alias's version when it is whole. **One send at a time per
+delivery**: the laptop side holds the delivery's lock while it writes, so no
+two sends share a receiving folder or touch a version folder. A send that finds
+another being received writes nothing (`busy`); one whose laptop state changed
+after it read it writes nothing (`superseded`, another send finished first);
+both say so in one line, and running the command again is enough. A lock whose
+holder is gone (killed outright) is taken over, and the scratch it left is
+cleared then. The stream is unpacked only inside the receiving folder, never in
+the laptop folder itself; the command's size does not grow with the versions
+kept. A file whose name holds a backslash cannot be opened here and is left
+out, named in the output; an entry page named so is not sent, and the output
+says why. When the laptop cannot say in time whether the version is there,
+nothing is sent. No version folder is removed. The same IDs with other content are kept as a conflict and nothing is
 rewritten. A folder of the earlier format (a plain `<dir>/<name>/` with this
 hand-over's mark) still opens until a checked version replaces it, and is then
 kept as a version of its own. `<dir>/cairn` belongs to Cairn and is never
@@ -716,7 +722,8 @@ laptop's home folder. When the laptop cannot be reached the output says the
 page has not arrived; folders over 1 GB are not copied. Handing a page over
 again clears the earlier arrival: until this hand-over's copy is checked,
 `--status` says it has not arrived, also when that copy was cut off, and names
-the last checked copy that still opens. Within the
+the last checked copy that still opens; when the laptop said none is whole,
+`laptop_current` is null and the list links nothing for that page. Within the
 same ssh calls each copy reads the laptop folder (names, times, file counts,
 sizes, hand-over marks) and rewrites `<dir>/index.html` by rename once the
 check has decided: hand-overs by

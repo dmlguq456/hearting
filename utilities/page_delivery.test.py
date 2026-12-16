@@ -8,6 +8,7 @@ import io
 import json
 import posixpath
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -42,7 +43,10 @@ HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Geck
 # outside Hearting takes 25 seconds). FAKE_SSH_SLOW_AT and FAKE_SSH_SLOW: the
 # choosing call pauses that many seconds before that text. FAKE_SSH_RECV_FROM and
 # FAKE_SSH_RECV_TO: the receiving call has its first FROM replaced with TO (a pause
-# at one point of it, to run two hand-overs at once). FAKE_SSH_TAR_LOG: a folder
+# at one point of it, to run two hand-overs at once). FAKE_SSH_PAUSE_IN
+# (`<member>:<bytes>`) with FAKE_SSH_FLAGS (a folder): the stream stops that far
+# into the member, says so with `paused` there, and goes on once `go` appears
+# (a send still streaming while another starts). FAKE_SSH_TAR_LOG: a folder
 # that keeps every tar stream sent, before any cut.
 FAKE_SSH = r'''#!/usr/bin/env python3
 import io, os, subprocess, sys, tarfile, time
@@ -81,6 +85,21 @@ slow_at = os.environ.get('FAKE_SSH_SLOW_AT')
 if slow_at and '@@scan' in command:
     command = command.replace(slow_at, 'sleep %s; %s' % (os.environ.get('FAKE_SSH_SLOW', '5'), slow_at), 1)
 os.environ['HOME'] = os.environ['FAKE_LAPTOP_HOME']
+pause = os.environ.get('FAKE_SSH_PAUSE_IN')
+if pause and 'tar -xf' in command:
+    data, flags = sys.stdin.buffer.read(), os.environ['FAKE_SSH_FLAGS']
+    name, _, off = pause.rpartition(':')
+    with tarfile.open(fileobj=io.BytesIO(data)) as stream:
+        member = next((m for m in stream if m.name.endswith('/' + name)), None) or next(m for m in stream if m.name == name)
+    at = member.offset_data + int(off)
+    shell = subprocess.Popen(['sh', '-c', command], stdin=subprocess.PIPE)
+    shell.stdin.write(data[:at]); shell.stdin.flush()
+    time.sleep(0.5)
+    open(os.path.join(flags, 'paused'), 'w').close()
+    while not os.path.exists(os.path.join(flags, 'go')):
+        time.sleep(0.1)
+    shell.stdin.write(data[at:]); shell.stdin.close()
+    sys.exit(shell.wait())
 log = os.environ.get('FAKE_SSH_TAR_LOG')
 if 'tar -xf' in command and (log or mode == 'cut'):
     data = sys.stdin.buffer.read()
@@ -126,6 +145,8 @@ class ShowTests(unittest.TestCase):
                     'HOME': str(self.base / 'home'), 'FLEET_NOW_LANG': 'en', 'HS_TEST_MARKER': self.marker,
                     'PATH': f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
                     'FAKE_LAPTOP_HOME': str(self.laptop_home)}
+        # No test may reach a real ssh: the fake one comes first on the PATH every test uses.
+        self.assertEqual(shutil.which('ssh', path=self.env['PATH']), str(bin_dir / 'ssh'))
         self.page = self.make_bundle(self.base / 'work' / 'page')
 
     # -- fixtures -------------------------------------------------------
@@ -1185,50 +1206,165 @@ class ShowTests(unittest.TestCase):
         self.addCleanup(lambda: process.poll() is None and process.kill())
         return process
 
-    def test_a_late_send_that_fails_moves_nothing_back(self):
-        """Two sends of the same new version: the later one fails after the other published it."""
+    def wait_for(self, path, seconds=60):
+        deadline = time.monotonic() + seconds
+        while not path.exists():
+            self.assertLess(time.monotonic(), deadline, f'{path} never appeared')
+            time.sleep(0.1)
+
+    def published_matches(self, rid, version):
+        """Every file of a published version is the one its list names (nothing written into it after the check)."""
+        manifest = json.loads((self.store(rid) / 'manifests' / f'{version}.json').read_text(encoding='utf-8'))
+        folder = self.store(rid) / 'v' / version
+        return all((folder / row['path']).is_file()
+                   and hashlib.sha256((folder / row['path']).read_bytes()).hexdigest() == row['sha256']
+                   for row in manifest['files'])
+
+    def test_a_send_while_another_is_received_writes_nothing(self):
+        """One send at a time per delivery: the one still streaming finishes; the other steps aside."""
+        self.laptop_config()
+        flags = self.base / 'flags'
+        flags.mkdir()
+        late = self.start_show(str(self.page), '--name', 'analysis',
+                               extra={'FAKE_SSH_PAUSE_IN': 'notes.txt:5', 'FAKE_SSH_FLAGS': str(flags)})
+        self.wait_for(flags / 'paused')                 # it holds the delivery and is half way through a file
+        rid = json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())
+        rid = next(iter(rid['bundles'].values()))['id']
+        before = sorted(str(p.relative_to(self.store(rid))) for p in self.store(rid).rglob('*'))
+        done = self.run_show(str(self.page))
+        self.assertIn('Laptop: not delivered (another hand-over of this page is being received on the laptop; '
+                      'nothing was written — run the same command again once it ends)', done.stdout)
+        self.assertNotIn('last verified copy', done.stdout)
+        after = sorted(str(p.relative_to(self.store(rid))) for p in self.store(rid).rglob('*'))
+        self.assertEqual(after, before)                  # not a file added, removed, or moved
+        (flags / 'go').touch()
+        out, err = late.communicate(timeout=120)
+        report = json.loads(out)['bundle']
+        self.assertEqual(report['laptop']['state'], 'arrived', err)
+        self.assertTrue(self.published_matches(rid, report['laptop']['version_id']))
+        self.assertFalse((self.store(rid) / '.lock').exists())
+        self.assertEqual(self.show_json('--status', rid)['bundles'][0]['laptop']['state'], 'arrived')
+
+    def test_nothing_comes_between_the_check_and_the_publication(self):
+        self.laptop_config()
+        flags = self.base / 'flags'
+        flags.mkdir()
+        first = self.start_show(str(self.page), '--name', 'analysis', extra={
+            'FAKE_SSH_RECV_FROM': 'if [ "$clean" = 1 ] && [ "$torn" = 0 ]',
+            'FAKE_SSH_RECV_TO': f'touch {flags}/checked; sleep 4; if [ "$clean" = 1 ] && [ "$torn" = 0 ]'})
+        self.wait_for(flags / 'checked')                 # checked, not yet published
+        done = self.run_show(str(self.page))
+        self.assertIn('is being received on the laptop; nothing was written', done.stdout)
+        out, err = first.communicate(timeout=120)
+        report = json.loads(out)['bundle']
+        self.assertEqual(report['laptop']['state'], 'arrived', err)
+        self.assertTrue(self.published_matches(report['id'], report['laptop']['version_id']))
+
+    def test_a_send_whose_plan_another_send_overtook_writes_nothing(self):
+        """Another send finishes between this one's choosing call and its receiving one."""
         self.laptop_config()
         first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
         rid, one = first['id'], first['laptop']['version_id']
+        flags = self.base / 'flags'
+        flags.mkdir()
         (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
-        late = self.start_show(str(self.page), extra={'FAKE_SSH_RECV_FROM': '  else kind=new; fi',
-                                                      'FAKE_SSH_RECV_TO': '  else kind=new; fi; sleep 6'})
-        time.sleep(2.5)                                  # the late one has received its files and waits
-        early = self.show_json(str(self.page))['bundle']['laptop']
-        two = early['version_id']
-        self.assertEqual((early['state'], early['sent']), ('arrived', 0))     # the late one's files were there
-        after_early = self.delivery(rid)
-        out, err = late.communicate(timeout=120)
-        self.assertEqual(late.returncode, 0, err)
-        state = self.delivery(rid)
-        self.assertEqual(state, after_early)                                  # nothing written back
-        self.assertEqual(os.readlink(self.laptop_home / 'agent_delivery' / 'analysis'), f'{D.STORE}/{rid}/v/{two}')
-        self.assertEqual((state['verified']['version_id'], sorted(state['versions'])), (two, sorted([one, two])))
-        self.assertEqual(self.show_json('--status', rid)['bundles'][0]['laptop_current']['version_id'], two)
-
-    def test_a_receiving_folder_gone_before_unpacking_unpacks_nothing(self):
-        """The laptop folder's own files are never written by a send whose receiving folder moved away."""
-        self.laptop_config()
-        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
-        base = self.laptop_home / 'agent_delivery'
-        (base / 'style.css').write_text('my own style')
-        (base / 'notes.txt').write_text('my own notes')
-        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
-        late = self.start_show(str(self.page), extra={'FAKE_SSH_RECV_FROM': 'set +e\ncd "$rx"',
-                                                      'FAKE_SSH_RECV_TO': 'set +e\nsleep 6; cd "$rx"'})
-        time.sleep(2.5)                                  # the late one made the folder and waits to enter it
+        late = self.start_show(str(self.page), extra={'FAKE_SSH_RECV_FROM': 'B=$(pwd -P)',
+                                                      'FAKE_SSH_RECV_TO': f'touch {flags}/chose; sleep 5; B=$(pwd -P)'})
+        self.wait_for(flags / 'chose')
+        (self.page / 'notes.txt').write_text('changed again', encoding='utf-8')
         early = self.show_json(str(self.page))['bundle']['laptop']
         self.assertEqual(early['state'], 'arrived')
+        published = self.delivery(rid)
         out, err = late.communicate(timeout=120)
-        self.assertEqual(json.loads(out)['bundle']['laptop']['state'], 'missing', err)
-        self.assertEqual(((base / 'style.css').read_text(), (base / 'notes.txt').read_text()),
-                         ('my own style', 'my own notes'))
-        self.assertEqual(sorted(p.name for p in base.iterdir()),
-                         ['.hearting-delivery', 'analysis', 'index.html', 'notes.txt', 'style.css'])
-        self.assertEqual(self.leftovers(first['id']), [])
-        # The late one, never answered by the laptop, says nothing about what opens there.
-        self.assertEqual(self.show_json('--status', first['id'])['bundles'][0]['laptop_current']['version_id'],
-                         early['version_id'])
+        report = json.loads(out)['bundle']
+        self.assertEqual((report['laptop']['state'], report['laptop']['reason']), ('missing', 'superseded'), err)
+        self.assertEqual(self.delivery(rid), published)                       # nothing written back
+        self.assertEqual(os.readlink(self.laptop_home / 'agent_delivery' / 'analysis'),
+                         f'{D.STORE}/{rid}/v/{early["version_id"]}')
+        status = self.show_json('--status', rid)['bundles'][0]
+        self.assertEqual((status['laptop']['state'], status['laptop_current']['version_id']),
+                         ('arrived', early['version_id']))                  # the earlier record stands
+        done = self.run_show(str(self.page))
+        self.assertIn('Laptop: arrival confirmed', done.stdout)              # running it again is enough
+        self.assertNotEqual(one, early['version_id'])
+
+    def test_a_lock_left_by_a_receive_that_is_gone_is_taken_over(self):
+        self.laptop_config()
+        rid = self.show_json(str(self.page), '--name', 'analysis')['bundle']['id']
+        lock = self.store(rid) / '.lock'
+        gone = subprocess.Popen(['true'])
+        gone.wait()
+        lock.mkdir()
+        (lock / 'owner').write_text(f'{gone.pid} Mon Jan  1 00:00:00 2000\n')
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        self.assertEqual(self.show_json(str(self.page))['bundle']['laptop']['state'], 'arrived')
+        self.assertFalse(lock.exists())
+        # A holder still running keeps it; once it is gone, the next send goes on.
+        holder = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: holder.poll() is None and holder.kill())
+        started = subprocess.run(['ps', '-o', 'lstart=', '-p', str(holder.pid)], capture_output=True, text=True).stdout
+        lock.mkdir()
+        (lock / 'owner').write_text(f'{holder.pid} {started.rstrip(chr(10))}\n')
+        (self.page / 'notes.txt').write_text('changed again', encoding='utf-8')
+        self.assertEqual(self.show_json(str(self.page))['bundle']['laptop']['reason'], 'busy')
+        holder.kill()
+        holder.wait()
+        self.assertEqual(self.show_json(str(self.page))['bundle']['laptop']['state'], 'arrived')
+        # A lock without its owner line: being set up while fresh, left behind once a minute old.
+        lock.mkdir()
+        (self.page / 'notes.txt').write_text('changed once more', encoding='utf-8')
+        self.assertEqual(self.show_json(str(self.page))['bundle']['laptop']['reason'], 'busy')
+        os.utime(lock, (time.time() - 120,) * 2)
+        self.assertEqual(self.show_json(str(self.page))['bundle']['laptop']['state'], 'arrived')
+
+    def test_a_page_with_nothing_whole_has_no_link_in_a_list_another_hand_over_writes(self):
+        self.laptop_config()
+        alpha = self.base / 'work' / 'alpha'
+        alpha.mkdir(parents=True)
+        (alpha / 'index.html').write_text('<title>Alpha</title><link rel="stylesheet" href="style.css">', encoding='utf-8')
+        (alpha / 'style.css').write_text('body{}')
+        first = self.show_json(str(alpha), '--name', 'alpha')['bundle']
+        rid, one = first['id'], first['laptop']['version_id']
+        (self.store(rid) / 'v' / one / 'style.css').unlink()
+        self.show_json(str(alpha))                                          # nothing whole there now
+        (alpha / 'style.css').write_text('body{color:red}')
+        self.run_show(str(alpha), extra={'FAKE_SSH_MODE': 'flip'})          # a failed send between
+        self.show_json(str(self.page), '--name', 'beta')                    # another page rewrites the list
+        registry = json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())['bundles']
+        record = next(r for r in registry.values() if r['id'] == rid)
+        self.assertIn('laptop_current', record)
+        self.assertIsNone(record['laptop_current'])                          # said: nothing whole opens
+        self.assertIsNone(self.show_json('--status', rid)['bundles'][0]['laptop_current'])
+        base = self.laptop_home / 'agent_delivery'
+        listing = subprocess.run(['sh', '-c', f'base={shlex.quote(str(base))}' + D.index_page.LISTING],
+                                 capture_output=True, text=True, timeout=30).stdout
+        folders, _ = D.index_page.parse_listing(listing)
+        with mock.patch.dict(os.environ, self.env):
+            page = D.index_page.build(registry, folders, base=str(base), now=time.time(), t=D._translator(), scratch=())
+        start = page.index(f'data-id="{rid}"')
+        row = page[start:min(i for i in (page.find('<div class="row', start), page.find('</section>', start)) if i > 0)]
+        self.assertNotIn('href=', row)
+        self.assertNotIn('On laptop ✓', row)
+        # A whole version again: the link comes back.
+        (alpha / 'style.css').write_text('body{color:blue}')
+        again = self.show_json(str(alpha))['bundle']
+        self.assertEqual((again['laptop']['state'], again['laptop_current']['version_id']),
+                         ('arrived', again['laptop']['version_id']))
+
+    def test_stray_names_holding_a_newline_never_reach_outside_the_receiving_folder(self):
+        self.laptop_config()
+        log = self.tar_log()
+        self.run_show(str(self.page), '--name', 'analysis',
+                      extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': '영상/clip.mp4', 'FAKE_SSH_TAR_LOG': str(log)})
+        rid = self.show_json('--status')['bundles'][0]['id']
+        incoming = next((self.store(rid) / 'incoming').iterdir())
+        crafted = incoming / 'd' / 'z\n..'
+        crafted.mkdir(parents=True)
+        (crafted / 'b').write_text('stray')
+        victim = self.store(rid) / 'incoming' / 'b'
+        victim.write_text('outside the receiving folder')
+        self.run_show(str(self.page))
+        self.assertEqual(victim.read_text(), 'outside the receiving folder')
 
     def test_an_older_version_sent_again_opens_as_its_edited_copy(self):
         self.laptop_config()
@@ -1353,7 +1489,14 @@ class ShowTests(unittest.TestCase):
         (folder / 'back\\slash.txt').write_text('cannot be opened here')
         done = self.run_show(str(folder), '--name', 'slash')
         self.assertIn('Laptop: arrival confirmed (1 files', done.stdout)
-        self.assertIn('Laptop: 1 files with a backslash in the name cannot be opened here and were left out', done.stdout)
+        self.assertIn('Laptop: left out 1 files whose names hold a backslash (they cannot be opened here): '
+                      'back\\slash.txt', done.stdout)
+        # An entry page named so cannot go at all, and the line says why (sending again would not help).
+        page = folder / 'odd\\name.html'
+        page.write_text('<p>entry</p>', encoding='utf-8')
+        done = self.run_show(str(page), '--name', 'slash-entry')
+        self.assertIn("Laptop: not delivered (the entry page's name holds a backslash, which cannot be opened here; "
+                      "rename it)", done.stdout)
 
     def test_scratch_an_attempt_killed_outright_left_is_cleared_later(self):
         self.laptop_config()
@@ -1364,9 +1507,10 @@ class ShowTests(unittest.TestCase):
             path.mkdir()
             (path / 'x').write_text('left behind')
         os.utime(old, (time.time() - 3 * 3600,) * 2)
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
         self.show_json(str(self.page))
         self.assertFalse(old.exists())
-        self.assertTrue(fresh.exists())                 # may belong to an attempt still running
+        self.assertFalse(fresh.exists())                # holding the delivery, nothing else is running there
 
     def test_awkward_names_are_hashed_in_one_run_and_resumed(self):
         self.laptop_config()
