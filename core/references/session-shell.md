@@ -1598,6 +1598,17 @@ table is read again at the events that change it, never on a timer: the routes
 when this session's route rows change (the shared answer-wait cache's existing
 watch); one reading at a time, in its own worker (a
 person's read never takes the answer's action slot; a read past its 12 seconds ends then, an answer's does not).
+Work basis (`fleet.work_basis`): a route's page offers `e` on the key line (also a press there; again, Enter or Esc
+goes back to the page as it stood). It reads only then, and again when the session's routes change while it stands. It
+lists the route's worker attempts (registry and its archive) and, for each memory record their kept inputs carried, what
+each attempt got (`same`, a different or earlier text, title only, a correction notice on resume, kept from an earlier
+turn, not in this input, unknown) beside the record's text in force now, its earlier bodies, ground and `mem show`.
+Evidence is the prompt kept beside the attempt's log, inside that registry's state root; a missing, unreadable, torn or
+ambiguous copy reads unknown and is never filled from today's memory. Records come only through `mem.record_evidence`,
+the default read fence of the panel's own folder (this project or global, never flagged): a record outside it is absent
+from every line, group, count and successor, so it reads like one never delivered. A worker reader gets none. Nothing
+is written. Over the popup's rows, records are left off whole (changed ones first) with their count.
+
 NOW popup (11-17): this session's story, read in its own worker when the popup opens (never per paint, no
 poller, no new file read by the projection): the backend's `popup` reading of kind `now` draws only what
 `tools/fleet/explorer/timeline.py` gives (`rows`, `fold`, `passage`; `scroll_steps` is not called) in the

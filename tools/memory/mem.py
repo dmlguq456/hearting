@@ -1910,6 +1910,125 @@ def merge_trail(con, rid, *, project, all_projects=False):
     return {"visible": True, "chain": chain, "prior": prior}
 
 
+_EVIDENCE_HOPS = 5
+
+
+def record_evidence(ids, *, project, history_limit=5):
+    """What each of ``ids`` is now, for a person reading in ``project``; read-only, one snapshot.
+
+    Only what the default read fence shows is returned (this project or global, never flagged). An ID
+    outside it, deleted, unknown or unprovable is simply absent, so a caller cannot tell it from an ID
+    that never existed; counts, successors and earlier bodies are fenced the same way. An entry is
+    ``{id, type, scope, state, body, successor, history, origin, said, grounds}``. ``state``: ``active``,
+    ``expired``, ``superseded``, ``merged``, ``conflict`` (unresolved; no ``body``) or ``retired``.
+    ``body`` is the text a worker prompt would carry now; ``history`` is newest first, only what this
+    store kept. Reads nothing when the store is missing; raises when it cannot be read."""
+    ids = list(dict.fromkeys(i for i in ids if isinstance(i, str) and i))
+    if not ids or not DB.is_file():
+        return {}
+    today_iso = datetime.date.today().isoformat()
+    columns = ("id", "type", "scope", "cwd_origin", "status", "superseded_by", "expires",
+               "injection_flag", "body", "tags", "links")
+    con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+    try:
+        con.execute("BEGIN")
+        conflicted = has_sync_conflicts(con)
+        disputed = {row[0] for row in con.execute(
+            f"SELECT id FROM ({_disputed_preference_rows(con, serving=True)})")}
+        if conflicted:
+            disputed |= {row[0] for row in con.execute(
+                "SELECT record_id FROM sync_conflicts WHERE resolved_by IS NULL")}
+
+        def row_of(rid):
+            row = con.execute(f"SELECT {','.join(columns)} FROM records WHERE id=?", (rid,)).fetchone()
+            return dict(zip(columns, row)) if row else None
+
+        def shown(rid):
+            state = row_of(rid)
+            return state if state and _state_visible(state, project) else None
+
+        def listed(raw):
+            try:
+                value = json.loads(raw) if raw else []
+            except ValueError:
+                return []
+            return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+        def follow(rid):
+            """The record a replacement chain ends in, only while every hop is visible."""
+            seen = {rid}
+            for _ in range(_EVIDENCE_HOPS):
+                state = shown(rid)
+                if not state:
+                    return None
+                if state["status"] == "superseded" and state["superseded_by"]:
+                    rid = state["superseded_by"]
+                    if rid in seen:
+                        return None
+                    seen.add(rid)
+                    continue
+                if state["status"] != "active" or rid in disputed:
+                    return None
+                expired = bool(state["expires"]) and str(state["expires"]) < today_iso
+                return None if expired else {"id": rid, "body": bootstrap_clean_body(state["body"])}
+            return None
+
+        result = {}
+        for rid in ids:
+            row, successor, prior = row_of(rid), None, None
+            if row is not None:
+                if not _state_visible(row, project):
+                    continue
+                entry = {"type": row["type"], "scope": row["scope"], "body": bootstrap_clean_body(row["body"])}
+                if rid in disputed:
+                    entry.update(state="conflict", body=None)
+                elif row["status"] == "superseded" and row["superseded_by"]:
+                    successor = follow(rid)
+                    entry["state"] = "superseded" if successor else "retired"
+                elif row["status"] != "active":
+                    entry["state"] = "retired"
+                elif row["expires"] and str(row["expires"]) < today_iso:
+                    entry["state"] = "expired"
+                else:
+                    entry["state"] = "active"
+                tags, links = listed(row["tags"]), listed(row["links"])
+            else:
+                if rid in disputed:
+                    continue
+                trail = merge_trail(con, rid, project=project)
+                prior = trail.get("prior") if trail and trail["visible"] else None
+                if not isinstance(prior, dict) or not _state_visible(prior, project):
+                    continue
+                target = trail["chain"][-1][0]
+                successor = follow(target) if target else None
+                entry = {"type": prior.get("type"), "scope": prior.get("scope"), "state": "merged",
+                         "body": bootstrap_clean_body(prior.get("body"))}
+                tags, links = prior.get("tags") or [], prior.get("links") or []
+                tags = listed(tags) if isinstance(tags, str) else tags
+                links = listed(links) if isinstance(links, str) else links
+            history = []
+            for kept in reversed(_source_history_entries(rid)):
+                if len(history) >= history_limit:
+                    break
+                if not (kept.get("scope") == "global" or kept.get("cwd_origin") == project):
+                    continue
+                text = kept.get("prev_body")
+                if not isinstance(text, str):
+                    continue
+                masked, flags = sanitize(text)
+                if "injection-pattern" in flags:
+                    continue
+                history.append({"replaced_at": str(kept.get("replaced_at") or ""),
+                                "body": bootstrap_clean_body(masked)})
+            entry.update(id=rid, successor=successor, history=history, origin=_origin_of(tags),
+                         said=_said_of(tags),
+                         grounds=[l for l in links if isinstance(l, str) and l.startswith(("evidence:", "approval:"))])
+            result[rid] = entry
+        return result
+    finally:
+        con.close()
+
+
 def has_sync_conflicts(con):
     """Read-only consumers can also open stores that predate the v2 tables."""
     return con.execute(

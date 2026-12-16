@@ -103,6 +103,9 @@ itself: the question editor for QUESTIONS (up to 132 cells wide; the window less
 width for ROUTE (up to 196 cells; the other table popups up to 116, text 76) (a route unfolded with its failure reason whole, Enter for its
 page with its paths), the status document for STATUS (a campaign page Hearting generates opens on its list: a folded heading `▸`, an open one `▾`, the chosen line `▶`; BACKLOG's board groups the same way), this session's story for NOW, and the requests and
 messages whole for MESSAGES. A route's page starts at the upper edge of the popup area while it reads.
+On a route's page, **e** (or a press on those words) opens its **work basis**: which saved memory each worker was
+handed in the input kept for it, what that memory says now, and how it changed. A worker with no kept input reads
+unknown. Only records this window's project and global ones can show appear; receiving one does not mean it was followed.
 It grows down to fit its content and scrolls when the page is taller than that area.
 While a popup stands every key and press is its own,
 everything behind it reads in one dark gray (the native's output keeps
@@ -118,6 +121,7 @@ choice leads with `▶` (the place, as the question being answered and the setti
 | **Tab**, **1–9**, **t** | In a question: the next waiting question, an option (**↑/↓** too; **PgUp/PgDn** read a long question), an answer in text, including pasted text; **p**, **f**, **r**, **w** below work while you choose and are letters while you type |
 | **Enter** | In a question: send, once every form field is answered; the popup closes and keys go back to the native CLI. In ROUTE: the unfolded route's page, and again back to the table (a popup opened on a route's page goes to the table first, then back to the page) |
 | **↑/↓** | In ROUTE: unfold the next route; elsewhere read on (**PgUp/PgDn** a page) |
+| **e** | On a route's page: its work basis; again (or **Enter**, **Esc**) back to the page |
 | **↑/↓**, **Enter** | In NOW: choose a line of the story (oldest first, the latest NOW at the bottom; a prompt's own NOW values fold under it and open with it). **Enter** reads that part of the conversation in the popup and again goes back to the list; on a route line it opens that route's page, on a question or message line that section's popup. Nothing is sent to the agent's window. A very long story shows `… N earlier lines` on top where the oldest were left out |
 | **k/a/d/o**, **t**, **/** | On the BACKLOG board: group by kind, area, date or topic (a backlog with a topic opens on topic), show one state, find a title (**Tab** first an area's name, again a topic's) |
 | **p** | Fold the panel into the strip, or open a folded one (the popup closes) |

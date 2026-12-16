@@ -3365,6 +3365,62 @@ def _archived_attempt_prompt(jobs, row) -> str:
         return handle.read()
 
 
+def memory_reader_refusal(env=None):
+    """Why the caller may not read the memory delivery detail, or None. The detail is for the person
+    and the main session (the adopted direction); a registered worker keeps the ordinary status."""
+    import session_tidy
+    env = os.environ if env is None else env
+    if session_tidy.is_worker(env) or env.get("AGENT_SESSION_ROLE", "").lower() in {
+            "owner", "worker", "auxiliary", "reviewer"}:
+        return ("memory-detail-main-session-only: the memory delivery detail is read by the person and "
+                "the main session; a worker reads status without --memory/--attempt")
+    return None
+
+
+def attempt_launch_evidence(meta):
+    """What the registry says about the native start: ``True`` once the launch fence attested it
+    (``launch_started=1``, written right before the payload runs), ``False`` for a typed never-started
+    outcome, else ``None``. A log or prompt file on disk is not start evidence: both exist before launch."""
+    if meta.get("launch_started") == "1":
+        return True
+    if meta.get("launch_outcome") in {"never-launched", "reaped-before-publish"}:
+        return False
+    return None
+
+
+def memory_turn_head(text: str, resumed: bool) -> str | None:
+    """The part of a stored prompt the assembly wrote before quoted turn text: the whole prompt for a
+    fresh session, the part before the first turn heading for a resumed one (None when that heading is
+    gone, so a torn prompt never reads as a turn without memory)."""
+    if not resumed:
+        return text
+    boundary = _RESUME_INPUT.search(text)
+    return text[:boundary.start()] if boundary else None
+
+
+def parse_memory_changes(text: str, attempt_id: str) -> list[dict]:
+    """The corrections one resumed prompt carried: ``{"id", "to", "kind", "text"}`` (``to`` only for a
+    replacement), from the block this attempt's closing line ends. Anything malformed is no evidence."""
+    if not attempt_id or not _carried_memory_baselines(text, attempt_id):
+        return []
+    lines = text.split("\n")
+    start = lines.index(_CHANGES_HEAD)
+    end = next(n for n in range(start, len(lines)) if lines[n].startswith(_CHANGES_CLOSE))
+    changes = []
+    for line in lines[start + 1:end]:
+        replaced, updated = _REPLACED_REF.match(line), _UPDATED_REF.match(line)
+        match = replaced or updated
+        if not match:
+            continue
+        said = line[match.end():]
+        target = match[2] if replaced else None
+        pointer = f" (mem show {target or match[1]} --no-touch)"
+        changes.append({"id": match[1], "to": target, "kind": "replaced" if replaced else "updated",
+                        "text": said[:-len(pointer)] if said.endswith(pointer) else said,
+                        "title_only": said.endswith(pointer)})
+    return changes
+
+
 def _carried_memory_baselines(text, attempt_id) -> dict[str, str | None] | None:
     """Return {} for a quiet turn, None for broken evidence. A retired ID maps to None."""
     lines = text.split("\n")
