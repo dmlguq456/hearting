@@ -498,6 +498,123 @@ class RetireBoundWorkTest(unittest.TestCase):
                         replacement_original_attempt_id=original, replacement_family_id=family,
                         replacement_claim_digest=digest)
 
+    def _closed_case(self, scenario):
+        import dispatch_notice_state as ns
+        source = self.row("original", worker_type="owner", dispatch_depth="1",
+            workflow_completion="runtime-v1", launch_outcome="never-launched",
+            note="dead-opencode-runtime-inspection-failed", failure_class="contract")
+        for k in ["pid", "pid_start"]:
+            source.pop(k)
+        source["parent_completion_delivery"] = "opencode-turn"
+        source["parent_harness"] = "opencode"
+        self.identity["harness"] = "opencode"
+        target = self.replacement_owner(source)
+        for k in ["pid", "pid_start", "launch_started"]:
+            target.pop(k, None)
+        target.update(parent_harness="opencode", parent_completion_delivery="opencode-turn",
+            workflow_completion="runtime-v1", launch_outcome="never-launched",
+            note=source["note"], failure_class="contract", replacement_ordinal="1")
+        if scenario == "conflict":
+            source["terminal_conflict"] = "1"
+        if scenario == "launched":
+            target.update(launch_started="1", launch_outcome="spawned")
+        if scenario == "live":
+            target.pop("launch_outcome")
+        source.update(dispatch._delivery_intent_values(self.fields("done", source), source))
+        target_status = "running" if scenario == "live" else "done"
+        self.write_rows(("done", source), (target_status, target))
+        self.create_delivery(source)
+        path = self.outcome_path
+        outcome = dict(route_id=self.route["route_id"], route_hash=self.route["route_hash"],
+                       terminal_gate_proven=False, closed_at="2026-12-11T06:44:24Z")
+        if scenario == "automatic":
+            outcome["autoclose"] = True
+        if scenario == "bad_hash":
+            outcome["route_hash"] = "sha256:" + "0" * 64
+        if scenario == "proven":
+            outcome["terminal_gate_proven"] = True
+        if scenario != "open":
+            path.write_text(json.dumps(outcome))
+        ledger = WorkflowLedger(self.route["route_id"], self.route["route_hash"], jobs=self.jobs)
+        if scenario != "open":
+            ledger.set_workflow_state("CANCELLED")
+        if scenario == "absent":
+            self.write_rows(("done", source))
+        if scenario == "unknown":
+            att = replacement._directory(self.jobs) / 'attention/by-source' / (source['attempt_id'] + '.json')
+            att.parent.mkdir(exist_ok=True, parents=True)
+            att.write_text('{}')
+        sid = source["parent_sid"]
+        aid = source["attempt_id"]
+        identity = (self.root, sid, source["delivery_id"])
+        d = delivery.read(*identity)
+        self.assertEqual(d["recipient_kind"], "opencode-turn")
+        self.assertEqual(replacement.recovery_delivery_state(self.jobs, aid),
+                         "unknown" if scenario == "unknown" else "accepted")
+
+        def blocks():
+            return obligations._retire_deliveries(self.jobs, [("done", source)])
+
+        try:
+            current = ns.notice_is_current(d, jobs=self.jobs)
+        except (ValueError, OSError):
+            current = "unknown"
+        before = blocks()
+        if scenario == "closed":
+            self.assertFalse(current)
+            self.assertTrue(replacement.never_started('done', source)
+                            and replacement.never_started('done', target))
+        refusal = None
+        try:
+            c = delivery.claim(*identity, claim_owner="fixture", lease_seconds=30, jobs=self.jobs)
+            keep = ns.keep_claim(*identity, c, "fixture", jobs=self.jobs)
+            if keep:
+                delivery.release_claim(*identity, claim_owner="fixture")
+        except delivery.PendingDeliveryError as exc:
+            refusal = str(exc)
+        after = delivery.read(*identity)
+        unread, unknown = blocks()
+        print(scenario, 'current', current, 'before', aid in before[0], refusal,
+              after['state'], after.get('expiry_reason'), 'held', aid in unread | unknown, flush=True)
+        self.assertIsNone(after.get("acked_by"))
+        if scenario == "closed":
+            self.assertEqual(after["state"], "rejected")
+            self.assertEqual(after.get("expiry_reason"), "notice-obligation-resolved")
+            self.assertFalse(unread or unknown)
+        else:
+            self.assertEqual(after["state"], "pending")
+            self.assertIn(aid, unread | unknown)
+
+    def test_closed_unlaunched_owner_settles(self):
+        self._closed_case("closed")
+
+    def test_open_workflow_unlaunched_owner_stays_pending(self):
+        self._closed_case("open")
+
+    def test_terminal_conflict_unlaunched_owner_stays_pending(self):
+        self._closed_case("conflict")
+
+    def test_autoclose_unlaunched_owner_stays_pending(self):
+        self._closed_case("automatic")
+
+    def test_bad_outcome_hash_unlaunched_owner_stays_pending(self):
+        self._closed_case("bad_hash")
+
+    def test_unknown_recovery_unlaunched_owner_stays_pending(self):
+        self._closed_case("unknown")
+
+    def test_launched_successor_stays_pending(self):
+        self._closed_case("launched")
+
+    def test_live_successor_stays_pending(self):
+        self._closed_case("live")
+
+    def test_absent_successor_row_stays_pending(self):
+        self._closed_case("absent")
+
+    def test_proven_terminal_gate_unlaunched_owner_stays_pending(self):
+        self._closed_case("proven")
+
     def test_retire_waits_for_the_replaced_owners_capacity_timer(self):
         import work_start
 

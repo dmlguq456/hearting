@@ -1271,6 +1271,74 @@ def _handed_over_recipient(recipient_key: str, storage: str, value: dict,
     return bool(harness) and seat_chain_contains(harness, recipient_key, storage)
 
 
+def _obligation_resolved_ground(jobs, rows, value, aid):
+    """True only for a sole original that will never be sent: both it and its
+    verified successor ended explicitly without the successor launching, the
+    workflow is closed, and the notice judgement no longer holds the record.
+    Every check reuses evidence already read for this disposition; any doubt
+    keeps the defer."""
+    try:
+        from dispatch_attempt_policy import TERMINAL_STATES
+        from dispatch_contract import DispatchContractError
+        from dispatch_notice_state import notice_is_current
+        from dispatch_replacement import (_check_record, _digest, _gate_snapshot,
+                                          _read, _record_path, source_binding,
+                                          source_reservation)
+        fields, meta = rows.get(aid, (None, None))
+        if meta is None or len(fields) < 2 or fields[1] not in TERMINAL_STATES:
+            return False
+        binding = source_binding(jobs, meta)
+        if not binding or not binding[0]:
+            return False
+        family, replacement_id, digest = binding
+        reservation = source_reservation(jobs, aid)
+        if not reservation or reservation.get("family_id") != family:
+            return False
+        record = _check_record(_read(_record_path(jobs, family)), family)
+        if record.get("original_attempt_id") != aid:
+            return False
+        if replacement_id != record.get("replacement_attempt_id"):
+            return False
+        if digest and digest != _digest(record):
+            return False
+        succ_fields, succ_meta = rows.get(replacement_id, (None, None))
+        if succ_meta is None or len(succ_fields) < 2 or succ_fields[1] not in TERMINAL_STATES:
+            return False
+        if succ_meta.get("launch_started") == "1":
+            return False
+        if succ_meta.get("route_id") != meta.get("route_id") \
+                or succ_meta.get("route_hash") != meta.get("route_hash"):
+            return False
+        route = {"route_id": meta.get("route_id", ""), "route_hash": meta.get("route_hash", "")}
+        if not route["route_id"] or not route["route_hash"]:
+            return False
+        if meta.get("terminal_conflict"):
+            return False
+        route_file = meta.get("route_file")
+        if not route_file:
+            return False
+        try:
+            outcome = json.loads(Path(route_file).with_suffix(".outcome.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(outcome, dict) or outcome.get("route_id") != route["route_id"] \
+                or outcome.get("route_hash") != route["route_hash"]:
+            return False
+        # A proven terminal gate (or an autoclose) has its own settlement path;
+        # this ground is only the explicit, unproven end the supervisor measured.
+        if outcome.get("autoclose") is True or outcome.get("terminal_gate_proven") is True:
+            return False
+        try:
+            _gate_snapshot(jobs, route)
+            return False  # the workflow is still open
+        except DispatchContractError as exc:
+            if exc.reason != "replacement-workflow-not-open":
+                return False
+        return not notice_is_current(value, jobs=jobs)
+    except Exception:
+        return False
+
+
 def _replacement_disposition(root: Path, recipient_key: str, value: dict,
                              jobs: Path | str | None = None) -> str:
     """Original completion is deferred until its proven successor is consumed.
@@ -1335,6 +1403,13 @@ def _replacement_disposition(root: Path, recipient_key: str, value: dict,
             effective, edges = effective_attempts(selected_jobs, selected)
             if not edges:
                 states = [recovery_delivery_state(selected_jobs, aid) for aid in selected]
+                if len(selected) == 1 and states == ["accepted"] and _obligation_resolved_ground(
+                        selected_jobs, rows, value, next(iter(selected))):
+                    # The sole original ended explicitly, its verified successor
+                    # never launched and also ended, and the workflow is closed:
+                    # nothing will ever send this notice, so settle it through
+                    # the existing cancellation path instead of deferring forever.
+                    return "resolved"
                 if any(state in {"accepted", "unknown"} for state in states):
                     return "defer"
                 return ""
@@ -1481,9 +1556,10 @@ def claim(
         retry = dict(retry, base_delay_ns=retry_base_ns)
         disposition = _replacement_disposition(root, recipient_key, value, jobs=jobs)
         if disposition:
-            if disposition in {"consumed", "superseded"}:
-                reason = ("replacement-consumed" if disposition == "consumed"
-                          else "replacement-successor-not-launched")
+            if disposition in {"consumed", "superseded", "resolved"}:
+                reason = {"consumed": "replacement-consumed",
+                          "superseded": "replacement-successor-not-launched",
+                          "resolved": "notice-obligation-resolved"}[disposition]
                 retired = dict(value, state="rejected", expiry_reason=reason)
                 _write_unlocked(path, retired)
             raise PendingDeliveryError("pending-delivery-claim-refused", "replacement-" + disposition)
