@@ -29,6 +29,7 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 
+from parent_next_directive import worker_utility  # noqa: E402
 from route_authority import pinned_launch_harness  # noqa: E402
 from stage_session_contract import (  # noqa: E402
     ADAPTERS,
@@ -548,8 +549,10 @@ SLICE_RULES = (
 
 def single_session_next_action(route_file: Any, node_id: str, slug: str, parent: str) -> str:
     """The one command that runs the stage as an ordinary single session (printed, never run)."""
+    # Only an owner reads this: its AGENT_HOME is always set, the launcher may be on no PATH.
+    utility = worker_utility(os.environ.get("AGENT_HOME") or ROOT, "stage-dispatch-fallback.py")
     return (
-        "run the stage as one session: hearting run stage-dispatch-fallback "
+        f"run the stage as one session: {utility} "
         f"--route {route_file} --node {node_id} --slug {slug} --parent {parent} --start"
     )
 

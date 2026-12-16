@@ -631,8 +631,11 @@ class InstalledHome:
             done = subprocess.run(["bash", str(SOURCE / "tools/install/harness.sh"), "install",
                                    self.harness], cwd=str(SOURCE), env=self.env,
                                   stdout=log, stderr=subprocess.STDOUT, timeout=900)
+        # Which launcher a printed `hearting run` reaches here: a failed install would leave
+        # the operator's answering, and the record shows it.
         return {"exit": done.returncode, "seconds": round(_now() - started, 1),
-                "log": str(self.install_log)}
+                "log": str(self.install_log),
+                "hearting": shutil.which("hearting", path=self.env.get("PATH"))}
 
     def install_herdr_integration(self) -> dict:
         """Install again with the private ``herdr`` on PATH.

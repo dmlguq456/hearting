@@ -3918,6 +3918,8 @@ cancel notice, the panel request line and `show`, so where the remaining work li
 findable — there is no separate handover state or flag. Its answer is
 `report [<rq-id>] [--partial | --reject <why>] --result <line>`, and
 `show [<rq-id>]` prints the sealed body (no id: this session's open requests).
+Request lines print these as `hearting run peer-steward …`; where `hearting` is not on
+`PATH`, run `~/.local/bin/hearting run …`.
 `request <address> --route <route-id>` (repeatable: one stream at a time) also hands routes
 the sender holds to that session: their completions, attention notices and
 `start`/`correct`/`close` move to the receiver, the sender keeps its questions, requests,

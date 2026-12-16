@@ -3495,6 +3495,30 @@ class SealedHandoffCommandTest(_TmpRootMixin, unittest.TestCase):
         text, _ = peer_message.prepare_peer_message("ordinary", sender, recipient, defer=True)
         self.assertNotIn("handoff accept", text)
 
+    def test_a_waiting_card_sealed_with_either_command_is_read_and_reused(self):
+        # A release that reads a command it does not know quarantines the waiting card, so a
+        # new card keeps the command every installed release knows and readers take both.
+        sender = {"harness": "claude", "session_id": "old"}
+        recipient = {"harness": "codex", "session_id": "new"}
+        context = {"card_id": "card", "predecessor": sender, "successor": recipient}
+        old = 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept '
+        launcher = "hearting run session_tidy handoff accept "
+        for form in (old, launcher):
+            with self.subTest(form=form):
+                body = "[handoff] small card sealed with " + form
+                with mock.patch.object(peer_message, "handoff_accept_command", lambda ref: form + ref):
+                    sealed = peer_message.prepare_peer_message(
+                        body, sender, recipient, defer=True, handoff=context)
+                text, ref = sealed
+                self.assertIn(form + ref, text)
+                self.assertEqual(peer_message._read_pending(ref)["ref"], ref)
+                self.assertIn(ref, [row["ref"] for row in peer_message._pending_rows(recipient=recipient)])
+                self.assertEqual(peer_message.prepare_peer_message(
+                    body, sender, recipient, defer=True, handoff=context), sealed)
+        text, ref = peer_message.prepare_peer_message(
+            "[handoff] new card", sender, recipient, defer=True, handoff=context)
+        self.assertIn(old + ref, text)
+
     def test_unresolved_original_is_retained_and_bound_only_once_before_send(self):
         sender = {"harness": "claude", "session_id": "old"}
         original = {"harness": "unknown", "session_id": None, "name": "new peer"}

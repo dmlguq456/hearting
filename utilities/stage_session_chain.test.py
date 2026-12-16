@@ -655,7 +655,7 @@ class PlanSlicesTest(unittest.TestCase):
             receipt = json.loads(result.stdout)
             self.assertEqual(receipt["planned"], "refused"); self.assertEqual(receipt["fallback"], "single-session-required")
             self.assertIn("parallel-fixed-file-overlap", receipt["reason"])
-            self.assertIn("hearting run stage-dispatch-fallback", receipt["next_action"])
+            self.assertIn("utilities/stage-dispatch-fallback.py --route ", receipt["next_action"])
             self.assertIn("--node execute", receipt["next_action"])
 
     @staticmethod
