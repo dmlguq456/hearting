@@ -6830,7 +6830,7 @@ class SlicesOneCommandTest(unittest.TestCase):
         self.assertEqual(receipt["state"], "single-session-required")
         self.assertEqual(receipt["reason"], reason)
         self.assertEqual(receipt["schema_version"], 2)
-        self.assertIn("stage-dispatch-fallback.py", receipt["next_action"])
+        self.assertIn("hearting run stage-dispatch-fallback", receipt["next_action"])
         self.assertIn("--node execute --slug pe --parent owner --start", receipt["next_action"])
         self.admit.assert_not_called()
         self.reserve.assert_not_called()
@@ -6899,7 +6899,7 @@ class SlicesOneCommandTest(unittest.TestCase):
         self.assertEqual(manifest["mode"], "parallel")
         self.assertEqual(manifest["worktree"], str(self.primary.resolve()))
         self.assertEqual(self.admit.call_args.kwargs["manifest_path"], manifest_path)
-        self.assertIn("capability-route.py complete --route", receipt["next_command"])
+        self.assertIn("hearting run capability-route complete --route", receipt["next_command"])
         self.assertIn(f"--subsession-manifest {manifest_path}", receipt["next_command"])
         self.assertIn("--node execute", receipt["next_command"])
 

@@ -396,7 +396,7 @@ class DispatchV20ConformanceTest(unittest.TestCase):
             ROOT / "hooks/stage-dispatch-reminder.sh"
         ).read_text(encoding="utf-8")
         for required in (
-            "stage-dispatch-fallback.py",
+            "hearting run stage-dispatch-fallback",
             "--node ${node} --start",
             "attempt_id",
         ):

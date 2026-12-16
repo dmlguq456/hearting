@@ -549,7 +549,7 @@ SLICE_RULES = (
 def single_session_next_action(route_file: Any, node_id: str, slug: str, parent: str) -> str:
     """The one command that runs the stage as an ordinary single session (printed, never run)."""
     return (
-        "run the stage as one session: python3 $AGENT_HOME/utilities/stage-dispatch-fallback.py "
+        "run the stage as one session: hearting run stage-dispatch-fallback "
         f"--route {route_file} --node {node_id} --slug {slug} --parent {parent} --start"
     )
 

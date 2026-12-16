@@ -60,7 +60,7 @@ print(json.dumps(out, ensure_ascii=False))'
 
 emit_reminder() { # $1=skill
   node=${1#code-}
-  msg="📌 stage-dispatch: this session is a dispatch-depth-1 conductor (intensity=${AGENT_DISPATCH_INTENSITY:-?}). Dispatch ${1} route-bound with python3 \"\$AGENT_HOME/utilities/stage-dispatch-fallback.py\" --node ${node} --start (route, slug, parent and harness come from this owner); capture the emitted attempt_id, then yield for the runtime-owned exact-batch join and harvest the typed receipt before completing that route/node/attempt (dev-pipeline steps 1-7). Use dispatch-wait only when the wrapper reports poll-fallback. Invoke the Skill in-session only for direct inline work, a quick one-shot worker, or a checked runtime fallback."
+  msg="📌 stage-dispatch: this session is a dispatch-depth-1 conductor (intensity=${AGENT_DISPATCH_INTENSITY:-?}). Dispatch ${1} route-bound with hearting run stage-dispatch-fallback --node ${node} --start (route, slug, parent and harness come from this owner); capture the emitted attempt_id, then yield for the runtime-owned exact-batch join and harvest the typed receipt before completing that route/node/attempt (dev-pipeline steps 1-7). Use dispatch-wait only when the wrapper reports poll-fallback. Invoke the Skill in-session only for direct inline work, a quick one-shot worker, or a checked runtime fallback."
   _json_wrap "$msg"
 }
 

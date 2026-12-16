@@ -2849,7 +2849,7 @@ def _run_subdivision_batch_admission(args: argparse.Namespace, route: dict[str, 
     if getattr(args, "slices", None):
         receipt["chain_manifest"] = str(args.subdivision_manifest)
         receipt["next_command"] = (
-            f"python3 $AGENT_HOME/utilities/capability-route.py complete --route {args.route} "
+            f"hearting run capability-route complete --route {args.route} "
             f"--node {args.parallel_group} --jobs {jobs} "
             f"--subsession-manifest {args.subdivision_manifest} --evidence <stage evidence>"
         )

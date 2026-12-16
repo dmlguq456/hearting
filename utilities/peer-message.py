@@ -1198,8 +1198,11 @@ def _truncate_utf8(text, limit):
     return ""
 
 
+_HANDOFF_ACCEPT = "hearting run session_tidy handoff accept"
+
+
 def handoff_accept_command(ref):
-    return 'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept ' + ref
+    return _HANDOFF_ACCEPT + " " + ref
 
 
 
@@ -5465,7 +5468,7 @@ def _plain_receiver_guidance(text, recipient, *, cwd=None, name_sender=False):
         import session_tidy_runner
         session_tidy_runner.validate_handoff_receiver(row, caller)
         command = " ".join((
-            'python3 "$AGENT_HOME/utilities/session_tidy.py" handoff accept',
+            _HANDOFF_ACCEPT,
             shlex.quote(ref), "--harness", shlex.quote(recipient["harness"]),
             "--session-id", shlex.quote(recipient["session_id"]),
             "--cwd", shlex.quote(current_cwd),

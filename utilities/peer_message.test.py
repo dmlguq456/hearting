@@ -3733,8 +3733,8 @@ class HandoffAcceptanceTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual(guidance.count("handoff accept "), 1)
                 command = guidance.split("run exactly:\n`", 1)[1].split("`", 1)[0]
                 tokens = shlex.split(command)
-                self.assertEqual(tokens[:3], ["python3", "$AGENT_HOME/utilities/session_tidy.py", "handoff"])
-                args = session_tidy.build_parser().parse_args(tokens[2:])
+                self.assertEqual(tokens[:4], ["hearting", "run", "session_tidy", "handoff"])
+                args = session_tidy.build_parser().parse_args(tokens[3:])
                 self.assertEqual(args.command, "handoff")
                 self.assertEqual(args.target, "accept")
                 self.assertEqual(args.transfer_ref, ref)

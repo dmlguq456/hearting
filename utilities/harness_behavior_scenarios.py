@@ -567,6 +567,12 @@ def _fixture_env(root: Path) -> dict:
         registry.chmod(0o600)
         env["AGENT_DISPATCH_JOBS"] = str(registry)
     _hide_shared_surfaces(root, env)
+    # Printed commands read `hearting run …`: once this HOME is installed its own launcher
+    # answers them, ahead of any release the operator's PATH carries.
+    parts = env["PATH"].split(os.pathsep)
+    at = next((i for i, part in enumerate(parts) if (Path(part) / "hearting").exists()), len(parts))
+    parts.insert(at, str(Path(env["HOME"]) / ".local" / "bin"))
+    env["PATH"] = os.pathsep.join(parts)
     return env
 
 
