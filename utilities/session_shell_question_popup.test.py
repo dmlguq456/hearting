@@ -453,7 +453,11 @@ const assert=require('node:assert/strict'),path=require('node:path'),create=requ
   {const {b,sent,words}=await gap(1);b.update([ask('B')],'',{});b.update([ask('B')],'',{});
    b.input(Buffer.from('\r\r'));await tick();
    assert.deepEqual(sent,[],'empty gap: Enter x2 sends nothing');
-   assert(words().includes('question changed'),'the word is up after the gap');}
+   assert(words().includes('question changed'),'the word is up after the gap');
+   b.leave();b.enter();
+   assert(!words().includes('question changed'),'a close and reopen leaves no word behind');
+   b.input(Buffer.from('\r'));await tick();
+   assert.deepEqual(sent.map(r=>r.answers),[{qB:['one']}],'after reopening, Enter sends as before');}
   {const {b,sent}=await gap(2);b.update([ask('B')],'',{});
    b.input(Buffer.from('\r'));await tick();
    assert.deepEqual(sent,[],'several empty gaps: still guarded');}

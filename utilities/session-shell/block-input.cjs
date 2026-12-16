@@ -37,7 +37,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // 11-28 (the person: "답 보냄의 내용을 누르면 그것과 관련된게 여전히 뜨게끔"): a sent answer's line pressed on the panel opens its
   // question and answer as they were when pressed, until another press or the popup closes.
   let viewing=null;
-  let decoder=new StringDecoder('utf8'),escape='',pasting=false,escapeTimer,skipTail=false,changeArmed=false,pasteCR=false,gapSeat=null;
+  let decoder=new StringDecoder('utf8'),escape='',pasting=false,escapeTimer,skipTail=false,changeArmed=false,pasteCR=false,gapSeat=null,gapArmed=false;
   // 11-26 (review 1861): a paste whose bytes stop for a second has stalled. It is not over: what comes after is still
   // its text (a line break, a tab, an Esc of its own). Only a key pressed then (`oneKey` with nothing after it for
   // `keyWait`: Enter, Esc; Ctrl+] at any time in a paste) ends it and is that key (`held` waits for it). The rest of
@@ -203,11 +203,11 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       // only the seat (id@revision + question id, never its words): a different question
       // standing there after the gap is guarded the same way, the same one coming back is not.
       if(previous&&focused&&listed.length&&!state(previous.item).sending){
-        state(listed[index].item).notice=text('changed','question changed · Tab next');changeArmed=true;
+        state(listed[index].item).notice=text('changed','question changed · Tab next');changeArmed=true;gapArmed=false;
       }else if(listed.length&&gapSeat!==null){
-        if(seatOf(listed[index])!==gapSeat){
-          state(listed[index].item).notice=text('changed','question changed · Tab next');changeArmed=true;
-        }
+        // Across a gap the word is derived while the guard holds (see layout), never
+        // stored on the item, so closing or engaging leaves nothing behind (12-16 R3).
+        if(seatOf(listed[index])!==gapSeat){changeArmed=true;gapArmed=true;}
         gapSeat=null;
       }
       if(!listed.length&&previous&&focused&&!state(previous.item).sending)gapSeat=seatOf(previous);
@@ -339,7 +339,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       // and the key line stay in sight; taller than that, the rows shown follow the place (one unbroken
       // stretch; only the answer's first row leads with `› `, so a missing one says the start is above).
       const words=body.length+(view?.source||[]).length;
-      const room=Math.max(1,Math.max(2,budget)-1-Math.min(words,2)-(words>2?1:0)-(choices(row).length?marked.length+2:0)-1-(local.notice?1:0));
+      const room=Math.max(1,Math.max(2,budget)-1-Math.min(words,2)-(words>2?1:0)-(choices(row).length?marked.length+2:0)-1-((local.notice||(changeArmed&&gapArmed))?1:0));
       const size=Math.min(rows.length,room),here=seatOf(row);
       if(answerSeat!==here){answerSeat=here;answerTop=0;}
       if(!live)answerTop=0;else if(home<answerTop)answerTop=home;else if(home>=answerTop+size)answerTop=home-size+1;
@@ -355,7 +355,8 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const selected=picked.map(v=>{if(row.question.secret)return '•'.repeat([...String(v)].length);const n=choices(row).findIndex(c=>value(c)===v);return (n>=0?String(n+1)+' · ':'')+v;});
       tail.push(chosenRow([span('▶ '+selected.join(', ').replace(/\s+/g,' '),'loc_repo')],active(row)));
     }
-    const notice=row!==viewing&&local.notice?[span(local.notice===ANSWER_FULL?text('full','answer is full · 4,096 bytes'):local.notice,stale?'lvl_r':'lvl_y')]:null;
+    const shownNotice=local.notice||(changeArmed&&gapArmed?text('changed','question changed · Tab next'):'');
+    const notice=row!==viewing&&shownNotice?[span(shownNotice===ANSWER_FULL?text('full','answer is full · 4,096 bytes'):shownNotice,stale?'lvl_r':'lvl_y')]:null;
     if(notice)tail.push(notice);
     if(focused){
       const ready=complete(row,formValues(row));
@@ -641,8 +642,9 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     if(changeArmed){
       // Stay armed until the person engages the new question (a move, a pick,
       // an arrow choice, or text that landed): a repeated Enter only keeps the
-      // same word up, so it can never send the untouched default (12-16).
-      local.notice=text('changed','question changed · Tab next');changed();return;
+      // same word up, so it can never send the untouched default (12-16). A
+      // gap-armed guard derives its word in layout instead of storing it here.
+      if(!gapArmed)local.notice=text('changed','question changed · Tab next');changed();return;
     }
     // `\` then Enter (the native input's own way): the `\` before the place becomes a line break.
     if(breaks(row)&&local.typing[id]){
