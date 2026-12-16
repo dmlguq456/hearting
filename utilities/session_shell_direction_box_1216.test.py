@@ -432,6 +432,25 @@ class R6WhatThePersonPicked(Case):
             self.assertEqual(Records(self, "user", labels=(label, "멈춤"), outcome="**A를 택한다.** 그 까닭.").facts()["result"],
                              "A를 택한다.", label)
 
+    def test_compound_affirmations_show_the_proposal_in_the_panel(self):
+        for lead in ("예,", "네,"):
+            for plan in ("권장안대로", "제안대로"):
+                for ending in ("", " 진행"):
+                    label = f"{lead} {plan}{ending}"
+                    with self.subTest(label=label):
+                        self.assertEqual(frame_discussion.answer_word(label), "yes")
+                        found = Records(self, labels=(label, "보류"), proposals=True, note="이유는 비용.",
+                                        outcome="목록을 유지한다. 세부 설명.").facts()
+                        box, = panel([frame_row(found, done=True)])["directions"]
+                        self.assertEqual(box["lines"][0]["text"], "목록을 유지한다.")
+
+    def test_compound_affirmations_require_an_exact_label(self):
+        self.assertEqual(frame_discussion.answer_word("네,  제안대로 진행! (권장)"), "yes")
+        for label in ("예, 권장안대로 진행 안 함", "네, 제안대로 진행 후 중단", "예, 확인 후 제안대로",
+                      "네, 제안대로 진행한다면", "권장안대로", "예, 예, 권장안대로"):
+            self.assertIsNone(frame_discussion.answer_word(label), label)
+            self.assertEqual(Records(self, labels=(label, "보류")).facts()["result"], label)
+
     def test_r6_the_registered_question_and_not_the_proposal(self):
         # The review: `route_proposals.question` is "go"; the person picked "Use mode B"; the proposal said "mode: A".
         picked = Records(self, "user", qid="go", labels=("Use mode B", "Use mode C"), outcome="mode: A", proposals=True)
