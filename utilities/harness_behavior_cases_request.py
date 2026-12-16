@@ -51,7 +51,7 @@ from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
 from harness_behavior_cases_d import WatchWakeScenario  # noqa: E402
 from dispatch_contract_roots import stable_state_root  # noqa: E402
 
-STEWARD = 'python3 "$AGENT_HOME/utilities/peer-steward.py"'
+STEWARD = "hearting run peer-steward"  # the form the request lines and `show` print
 REQUEST_LINE = re.compile(r"\[요청 (rq-[0-9a-f]{6})(?: [^\]]*)?\]")
 REPORT_LINE = re.compile(r"\[요청 답 (rq-[0-9a-f]{6})(?: [^\]]*)?\]([^\n]*)")
 CANCEL_LINE = re.compile(r"\[요청 취소 (rq-[0-9a-f]{6})\]")

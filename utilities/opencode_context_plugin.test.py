@@ -84,6 +84,54 @@ hooks.dispose?.({silent: true});
                                     env=env, text=True, capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_a_known_child_session_is_probed_without_the_reply_language_line(self):
+        # The real candidate hook runs; every other helper is stubbed.
+        with ExitStack() as stack:
+            raw = fixture_tempdir(stack, prefix="opencode-reply-language-")
+            script = '''import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { pathToFileURL } from "node:url";
+const spawnSync = childProcess.spawnSync;
+const probes = [];
+childProcess.spawnSync = (command, args, options) => {
+  if (command !== "bash" || !String(args?.[0] || "").endsWith("mem-recall-inject.sh"))
+    return { status: 0, stdout: "", stderr: "" };
+  probes.push(args);
+  return spawnSync(command, args, { ...options, timeout: 15000 });
+};
+childProcess.spawn = () => ({on() {}, unref() {}, stdin: {end() {}}});
+syncBuiltinESMExports();
+const { AgentHarnessGuards } = await import(pathToFileURL(process.env.PLUGIN_PATH));
+const hooks = await AgentHarnessGuards({directory: process.env.HOME, worktree: process.env.HOME,
+  client: {}}, {initialize: false});
+const created = info => hooks.event({event: {type: "session.created", properties: {info}}});
+await created({id: "ses_root"});
+await created({id: "ses_kid", parentID: "ses_root"});
+for (const [sid, child, count] of [["ses_root", false, 1], ["ses_kid", true, 0]]) {
+  await hooks["chat.message"]({sessionID: sid, messageID: "m-" + sid},
+    {parts: [{type: "text", text: "hi"}]});
+  const output = {system: []};
+  await hooks["experimental.chat.system.transform"]({sessionID: sid, model: {}}, output);
+  const probe = probes.filter(args => args.includes(sid));
+  assert.equal(probe.length, 1, sid);
+  assert.equal(probe[0].includes("--subagent"), child, sid);
+  assert.equal(output.system.join("\\n").split("사람에게 보이는 글은 한국어로").length - 1, count, sid);
+}
+hooks.dispose?.({silent: true});
+'''
+            env = {**os.environ, "PLUGIN_PATH": str(ROOT / "adapters/opencode/plugins/hearting-guards.js"),
+                   "HOME": raw, "XDG_CONFIG_HOME": str(Path(raw) / ".config"),
+                   "XDG_DATA_HOME": str(Path(raw) / ".data"), "XDG_STATE_HOME": str(Path(raw) / ".state"),
+                   "CLAUDE_CONFIG_DIR": str(Path(raw) / ".claude"), "MEM_STORE": str(Path(raw) / "mem"),
+                   "FLEET_NOW_LANG": "ko", "AGENT_HOME": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1",
+                   "AGENT_SESSION_ROLE": "", "AGENT_DISPATCH_CHILD": "",
+                   "AGENT_DISPATCH_DEPTH": "", "OPENCODE_DISPATCH_SLUG": "",
+                   "FLEET_TITLE_REFRESH": "", "HERDR_PANE_ID": ""}
+            result = subprocess.run([NODE, "--input-type=module", "-e", script], cwd=ROOT,
+                                    env=env, text=True, capture_output=True, timeout=45)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_runtime_completion_uses_the_existing_opencode_prompt_and_history_path(self):
         if not NODE:
             self.skipTest("node is unavailable")

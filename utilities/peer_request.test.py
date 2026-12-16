@@ -441,7 +441,7 @@ class RevisionAndCancelTest(Fixture):
             texts[name] = guided
             rc, shown = self.show(who, request_id)
             self.assertIn("report %s --rev 2 --result" % request_id, shown)
-            self.assertRegex(shown, r"(?m)^report-final: python3 .* report %s --rev 2 --result" % request_id)
+            self.assertRegex(shown, r"(?m)^report-final: hearting run peer-steward report %s --rev 2 --result" % request_id)
             self.assertRegex(shown, r"(?m)^report-partial: .* --rev 2 --partial --result")
             rc, shown = self.show(who, request_id, rev=1)
             self.assertIn("report %s --rev 1 --partial --result" % request_id, shown)
@@ -792,6 +792,37 @@ class SealedBodyTest(Fixture):
         self.assertIn("BODY-file-v1", shown)
         self.assertIn("line two", shown)
         self.assertEqual(pr.load(request_id)["state"], "open")
+
+    def test_the_printed_commands_open_and_answer_the_request_without_agent_home(self):
+        # 12-14: OpenCode's shell tool carries no AGENT_HOME, so the line's command failed there.
+        rc, out = self.request(A, "dee", "BODY-no-env", title="t")
+        self.assertEqual(rc, 0, out)
+        request_id = out.split()[0].split("=")[1]
+        ref = pr.load(request_id)["revisions"][0]["transfer_ref"]
+        line = pr.render_line(pr.load(request_id), "request", revision=1)
+        command = line.split("열기: ", 1)[1].split(" │ ", 1)[0]
+        self.assertTrue(self.ack(ref, D))
+        launchers = self.root / "bin"
+        launchers.mkdir()
+        (launchers / "hearting").symlink_to(_HERE.parent / "tools/install/harness.sh")  # as install links it
+        env = {key: os.environ[key] for key in (
+            "AGENT_PEER_LEDGER_ROOT", "AGENT_DISPATCH_JOBS", "HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME", "HARNESS_STATE_ROOT", "HARNESS_DATA_ROOT", "AGENT_RUNTIME_ROOT")}
+        env["PATH"] = os.pathsep.join((str(launchers), os.path.dirname(sys.executable), "/usr/bin", "/bin"))
+        env["OPENCODE_SESSION_ID"] = D[1]
+        self.assertNotIn("AGENT_HOME", env)
+
+        def shell(text):
+            done = subprocess.run(["/bin/sh", "-c", text], cwd=self.root, env=env,
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            return done.stdout
+
+        shown = shell(command)
+        self.assertIn("BODY-no-env", shown)
+        final = next(row.split(": ", 1)[1] for row in shown.splitlines() if row.startswith("report-final: "))
+        self.assertIn("kind=final", shell(final.replace("<one line>", "done")))
+        self.assertEqual(pr.load(request_id)["state"], "final")
 
     def test_i_unreadable_body_is_named_and_recorded_once_and_the_request_stays_open(self):
         request_id, _ = self.new_request("sealed body", title="t")
