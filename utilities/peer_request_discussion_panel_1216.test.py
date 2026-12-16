@@ -13,10 +13,12 @@
 6. a synthesis written with `--synthesis --body-file` in another form than `결론: <value>` reads its conclusion, never `✕`, and the popup
    carries it whole with its step in the timeline;
 7. a window that took over a session in a discussion draws its own number bold, and `다음:` names it when the turn is that session's;
-8. (the review of #2537) only what the synthesis's writer labelled is called its conclusion, in the box and in the timeline's synthesis step:
-   a heading or a line that is a label alone takes the body line under it; no conclusion so found reads `synthesis: <first body line>`;
+8. (both reviews of #2537) only the synthesis's head, the label lines at its top, is read, in the box and in the timeline's synthesis step: a
+   heading or a line that is a label alone takes the text line under it; a quote, a code fence and anything below the head are never read;
+   no conclusion in the head reads `synthesis: <the writer's first text line>`;
 9. the timeline of an ended discussion: a cancel or a refusal of a record's later (ordinary) revision is not its step, a record its opener
-   revised keeps the answers its opening took, and with no synthesis written and no conclusion there is no synthesis step;
+   revised keeps the answers its opening took, with no synthesis written and no conclusion there is no synthesis step, and the synthesis a
+   new revision wrote stands at that revision, before a later cancel of the other record;
 10. `show` guides the opener's synthesis with its first line `결론: …` (in the person's language), a guide only.
 """
 
@@ -256,21 +258,34 @@ class DiscussionShown(requests.Fixture):
                                        self.word("discussion_evidence"))
         once = "재시도는 한 번만 한다."
         for body, lines in (
-                # (the review's six forms)
-                ("## 배경\n재시도 정책이 두 갈래였다.\n\n## 결론\n" + once, [(result, once)]),
-                ("## 근거\n- 로그에 충돌 2건\n## 결론\n" + once, [(result, once), (evidence, "- 로그에 충돌 2건")]),
+                # (the first review's six forms: a conclusion further down than the head is the body's)
+                ("## 배경\n재시도 정책이 두 갈래였다.\n\n## 결론\n" + once, [(synthesis, "재시도 정책이 두 갈래였다.")]),
+                ("## 근거\n- 로그에 충돌 2건\n## 결론\n" + once, [(result, once), (evidence, "로그에 충돌 2건")]),
                 ("**결론**\n" + once, [(result, once)]),
                 ("결론\n" + once, [(result, once)]),
                 ("***\n" + once, [(synthesis, once)]),
-                ("```\n" + once + "\n```", [(synthesis, once)]),
+                ("```\n" + once + "\n```", []),
                 ("---\n" + once, [(synthesis, once)]),
                 # (a heading not exactly a label word, an empty conclusion section, two conclusion labels, another language's label)
                 ("## 결론 (요약)\n" + once, [(synthesis, once)]),
                 ("## 최종 결론\n" + once, [(synthesis, once)]),
                 ("## 결론\n## 배경\n재시도 정책이 두 갈래였다.", [(synthesis, "재시도 정책이 두 갈래였다.")]),
-                ("## 결론\n## 배경\n재시도 정책이 두 갈래였다.\n\n## 결론\n" + once, [(result, once)]),
+                ("## 결론\n## 배경\n재시도 정책이 두 갈래였다.\n\n## 결론\n" + once, [(synthesis, "재시도 정책이 두 갈래였다.")]),
                 ("## Conclusion\nretry once", [(result, "retry once")]),
-                ("## 결론", [])):
+                ("## 결론", []),
+                # (the second review's must-fix: a quote's or a code fence's `결론:`, and a `## 결론` under them)
+                ("> 결론: 세 번 재시도한다. (dd의 주장, 채택 안 함)\n\n## 결론\n" + once, [(synthesis, once)]),
+                ("## 배경\n```\n결론: PASS\n```\n## 결론\n합의하지 못했다.", [(synthesis, "합의하지 못했다.")]),
+                ("합의에 이르지 못했다.\n```\n결론: PASS\n```", [(synthesis, "합의에 이르지 못했다.")]),
+                ("합의 못 함. 템플릿:\n```\n## 결론\n<여기에 적기>\n```", [(synthesis, "합의 못 함. 템플릿:")]),
+                # (its smaller points, as the rule reads them)
+                ("## 각 입장\n- 결론: 세 번\n- 근거: bb\n\n## 결론\n" + once, [(result, "세 번"), (evidence, "bb")]),
+                ("## 결론\n\n**참고 자료**\n- log.md", [(result, "참고 자료")]),
+                ("결론: **\n배경 문장", [(result, "배경 문장")]),
+                ("**종합:** " + once, [(synthesis, once)]),
+                ("출력:\n\n    결론: PASS\n\n결론은 아직 없다.", [(synthesis, "출력:")]),
+                # (the form the guide asks for)
+                ("결론: " + once + "\n\n## 배경\n재시도 정책이 두 갈래였다.", [(result, once)])):
             with self.subTest(body=body):
                 root, _second = self.closed_pair()
                 self.synthesize(root, body)
@@ -305,6 +320,23 @@ class DiscussionShown(requests.Fixture):
             box = next(b for b in self.boxes(who, time.time())[0] if b["id"] == root)
             self.assertEqual([s["who"]["tag"] for s in box["popup"]["timeline"]
                               if s["text"].startswith(self.word("request_state_partial"))], ["bb", "dd"], who)
+
+    def test_9_the_synthesis_step_stands_when_a_new_revision_wrote_it(self):
+        # The opener revised the second record (the summary is written then), then cancelled the root: the synthesis, then the cancel.
+        cancelled, synthesis = self.word("request_state_cancelled"), self.word("discussion_synthesis")
+        root, second = self.open_pair()
+        self.partial(root, B)
+        self.partial(second, D)
+        self.assertEqual(self.cli(A, "request", second, "A new direction for dee", "--rev", "v2")[0], 0)
+        time.sleep(0.05)
+        rc, out = self.cli(A, "request", root, "--cancel", "--reason", "drop")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(pr.load(root)["state"], "cancelled")
+        box = next(b for b in self.boxes(A, time.time())[0] if b["id"] == root)
+        words = [s["text"].split(" · ")[0] for s in box["popup"]["timeline"]]
+        self.assertIn(synthesis, words)
+        self.assertIn(cancelled, words)
+        self.assertLess(words.index(synthesis), words.index(cancelled), box["popup"]["timeline"])
 
     def test_9_no_synthesis_step_without_one(self):
         synthesis = self.word("discussion_synthesis")
