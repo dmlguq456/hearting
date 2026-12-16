@@ -3250,7 +3250,7 @@ _CHANGES_CLOSE = "# End of memory changes for attempt "
 # The first complete heading after dispatch facts delimits the part written by the resume assembler.
 _RESUME_INPUT = re.compile(
     r"^(?:Previous turn's result \(turn [0-9]+\):|Request for (?:this turn(?:, [^\n]+)?|the interrupted turn):"
-    r"|## Verified recovery context|## Batch leg / retry brief)\n", re.M)
+    r"|Earlier requests for this turn, in order:|## Verified recovery context|## Batch leg / retry brief)\n", re.M)
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CHANGE_REF = re.compile(r"([^\s=]+)=([0-9a-f]{64})")
 _UPDATED_REF = re.compile(r"^- (\S+) \[이후 갱신\] ")
@@ -3345,34 +3345,20 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
             "records": [{"id": rid, "form": "body", "why": why, "body": None} for rid, why in older_blocks[0]]}
 
 
-def fresh_memory_input(text: str, attempt_id: str) -> dict | None:
-    """Read a fresh delivery or return None when the archive cannot prove what was sent."""
-    from work_intent import REQUEST_END, REQUEST_PREFIX
-    lines = text.split("\n")
-    if f"{_MEMORY_CLOSE}{attempt_id}" in lines:
+def fresh_memory_input(text: str, attempt_id: str, whole: bool) -> dict | None:
+    """What a fresh session was handed; None for a block this attempt closed that cannot be read.
+
+    Quoted text can carry any heading this file writes, so headings prove nothing about where a copy was
+    cut. A block closed with this attempt's own line is read as it stands. Without that line, only a copy
+    that still matches the digest the launcher recorded (``whole``) proves no block was supplied."""
+    if f"{_MEMORY_CLOSE}{attempt_id}" in text.split("\n"):
         block = parse_delivered_memory(text, attempt_id)
         return block if block["evidence"] == "current" else None
-
-    # The sealed request can quote assignment and bootstrap headings. It precedes the real
-    # bootstrap. Conversely, the task after the assignment heading can quote the bootstrap.
-    for index, line in enumerate(lines):
-        if line.startswith(REQUEST_PREFIX):
-            try:
-                lines = lines[lines.index(REQUEST_END, index + 1) + 1:]
-            except ValueError:
-                return None
-            break
-        if line in _BOOTSTRAP_NEXT_HEADS:
-            break
-    boundary = next((i for i, line in enumerate(lines) if line in _BOOTSTRAP_NEXT_HEADS), None)
-    if boundary is None:
-        return None
-    if _MEMORY_HEAD not in lines[:boundary]:
+    if whole:   # this launcher closes every block it supplies
         return {"evidence": "none", "records": []}
-    # The old renderer left no attempt footer. Its limited evidence can never confirm a
-    # current-format block that lost its closing line.
-    block = parse_delivered_memory("\n".join(lines), attempt_id)
-    return block if block["evidence"] in ("older-format", "ambiguous") else None
+    # An older form lists ids at most; it never says that an id was not supplied.
+    block = parse_delivered_memory(text, attempt_id)
+    return block if block["evidence"] == "older-format" else {"evidence": "ambiguous", "records": []}
 
 
 def _archived_attempt_prompt(jobs, row) -> str:

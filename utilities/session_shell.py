@@ -3247,7 +3247,10 @@ def _work_basis_answer(request, route, columns, kind, ids, read_at, colors, no_c
         return {"ok": False, "reason": "invalid-popup"}
     from fleet import work_basis
     from fleet.explorer.grid import cell_width
-    drawn = work_basis.page(str(route.get("id") or ""), cwd=cwd, width=columns, title=str(route.get("title") or ""))
+    # The popup's inside can be narrower than the 20 columns a popup is asked for: the rows fit the inside.
+    inside = request.get("basis_columns")
+    width = min(columns, max(16, inside)) if type(inside) is int else columns
+    drawn = work_basis.page(str(route.get("id") or ""), cwd=cwd, width=width, title=str(route.get("title") or ""))
     styles, index = [], {}
 
     def style(key):

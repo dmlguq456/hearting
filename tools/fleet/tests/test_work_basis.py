@@ -3,6 +3,7 @@ read fence over every record, count and name. Synthetic store, registry and prom
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -20,6 +21,8 @@ for part in (ROOT, ROOT / "tools", ROOT / "utilities", ROOT / "tools" / "memory"
     sys.path.insert(0, str(part))
 
 import mem  # noqa: E402
+import dispatch_contract as DC  # noqa: E402
+import dispatch_headless_main as DH  # noqa: E402
 import worker_bootstrap as WB  # noqa: E402
 import session_shell as shell  # noqa: E402
 from fleet import work_basis  # noqa: E402
@@ -97,11 +100,27 @@ class Fixture(unittest.TestCase):
     def prompt_text(self, attempt, worktree=None):
         return "Intro\n" + self.section(attempt, worktree) + "Assignment:\nreview the change\n"
 
-    def attempt(self, attempt, text, harness="claude", node="impl-review", route=ROUTE, **meta):
+    def kept(self, attempt, harness="claude"):
+        return self.logs / f"slug-{attempt}.{attempt}.{harness}.prompt.txt"
+
+    def rewrite(self, attempt, text):
+        """Another input as the launcher would have written it: the kept copy and its recorded digest."""
+        old = hashlib.sha256(self.kept(attempt).read_bytes()).hexdigest()
+        self.kept(attempt).write_text(text, encoding="utf-8")
+        self.jobs.write_text(self.jobs.read_text(encoding="utf-8").replace(
+            old, hashlib.sha256(text.encode("utf-8")).hexdigest()), encoding="utf-8")
+
+    def attempt(self, attempt, text, harness="claude", node="impl-review", route=ROUTE, recorded=True, kept=None,
+                **meta):
+        """``text`` is the input the launcher wrote (``recorded``: its digest is on the row); ``kept`` is what
+        is left of it on disk when that differs."""
         slug = f"slug-{attempt}"
         log = self.logs / f"{slug}.{attempt}.{harness}.jsonl"
         if text is not None:
-            log.with_name(log.name[:-len(".jsonl")] + ".prompt.txt").write_text(text, encoding="utf-8")
+            left = text if kept is None else kept
+            self.kept(attempt, harness).write_bytes(left if isinstance(left, bytes) else left.encode("utf-8"))
+            if recorded:
+                meta["input_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
         self.clock += timedelta(minutes=10)
         fields = {"attempt_schema_version": "2", "attempt_id": attempt, "route_id": route, "route_node": node, "worker_type": "review",
                   "unit": "qa/code-review", "harness": harness, "log_file": str(log), "launch_started": "1", **meta}
@@ -281,7 +300,7 @@ class ReadFenceTest(Fixture):
         with mock.patch.object(mem, "_source_history_files", wraps=mem._source_history_files) as scan:
             first = self.screen()
             scan.assert_not_called()
-        (self.logs / "slug-att-only.att-only.claude.prompt.txt").write_text("Intro\nAssignment:\nx\n")
+        self.rewrite("att-only", "Intro\nAssignment:\nx\n")
         self.assertEqual(first, self.screen())
         self.assertNotIn(rid, first)
 
@@ -319,14 +338,13 @@ class ReadFenceTest(Fixture):
         for rid in (foreign, flagged, deleted):
             start = next(n for n, line in enumerate(lines) if line.startswith("## [") and rid in line)
             del lines[start:start + 2]
-        prompt = self.logs / "slug-att-mixed.att-mixed.claude.prompt.txt"
-        prompt.write_text("\n".join(lines), encoding="utf-8")
+        self.rewrite("att-mixed", "\n".join(lines))
         self.assertEqual(self.screen(), shown)
 
         # With nothing left to show, a hidden delivery reads exactly like no delivery.
         self.sql("UPDATE records SET injection_flag=1 WHERE id=?", shared)
         emptied = self.screen()
-        prompt.write_text("Intro\nAssignment:\nreview the change\n", encoding="utf-8")
+        self.rewrite("att-mixed", "Intro\nAssignment:\nreview the change\n")
         self.assertEqual(self.screen(), emptied)
         self.assertIn("보여줄 저장된 선호가 없습니다", emptied)
 
@@ -352,6 +370,44 @@ class ReadFenceTest(Fixture):
         shown = self.screen()
         self.assertNotIn("ELSEWHERE-EARLIER", shown)
         self.assertNotIn("INJECTED-EARLIER", shown)
+
+    def test_reading_creates_and_changes_no_file_beside_the_store(self):
+        rid = self.prefer(FIRST)
+        self.attempt("att-a", self.prompt_text("att-a"))
+        def files():
+            return {path.name: path.read_bytes() for path in self.store.iterdir() if path.is_file()}
+        con = sqlite3.connect(self.store / "memory.db")
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.close()
+        before = files()
+        self.assertNotIn("memory.db-wal", before)
+        self.assertIn(rid, self.screen())
+        self.assertEqual(files(), before)
+        writer = sqlite3.connect(self.store / "memory.db")           # a commit that is only in the live WAL
+        self.addCleanup(writer.close)
+        writer.execute("UPDATE records SET expires='2000-01-01' WHERE id=?", (rid,))
+        writer.commit()
+        before = files()
+        self.assertIn("memory.db-wal", before)
+        self.assertEqual(dict(self.collect()["records"])[rid]["state"], "expired")
+        self.assertEqual(files(), before)
+
+    def test_earlier_bodies_follow_commit_order_when_an_append_lands_late(self):
+        rid = self.prefer("A: 문서 표를 만들 때 날짜 열은 표의 첫 열에 둔다.")
+        append, held = mem._source_history_append, []
+        def late(entry):
+            held.append(entry)
+            return True
+        with mock.patch.object(mem, "_source_history_append", late):
+            mem.write_preference("project", "B: 문서 표를 만들 때 날짜 열은 표의 둘째 열에 둔다.", subject="table-date",
+                                 topics=["field:code"], tags=["preference-origin:direct"],
+                                 session_evidence="turn-b", quiet=True, cwd_origin=mem.project_key(self.work))
+        for letter in "CDEFG":
+            self.prefer(f"{letter}: 문서 표를 만들 때 날짜 열은 표의 {letter} 열에 둔다.", turn=f"turn-{letter}")
+        append(held[0])
+        self.attempt("att-a", self.prompt_text("att-a"))
+        history = dict(self.collect()["records"])[rid]["history"]
+        self.assertEqual([kept["body"][0] for kept in history], list("FEDCB"))
 
     def test_a_worker_reader_gets_no_record(self):
         rid = self.prefer(FIRST)
@@ -396,9 +452,39 @@ class ReplacedRecordTest(Fixture):
         self.assertNotIn("NEW-RULE", shown)
         self.assertEqual(self.cells(self.collect(), old)["att-resume"][0], "earlier")
         self.assertIn("이전 입력에서 확인 · 이번 턴 미확인", shown)
-        prompt = self.logs / "slug-att-resume.att-resume.claude.prompt.txt"
-        prompt.write_text(turn.format(""), encoding="utf-8")
+        self.rewrite("att-resume", turn.format(""))
         self.assertEqual(self.screen(), shown)
+
+    def test_a_notice_with_a_hidden_endpoint_reads_no_history_for_the_other_one(self):
+        old = self.add("OLD-RULE 옛 방식으로 말한다.", "old-rule")
+        self.attempt("att-first", self.prompt_text("att-first"), session="fresh")
+        new = self.add("NEW-RULE 새 방식으로 말한다.", "new-rule")
+        self.mem_run("supersede", old, "--by", new)
+        block = WB.memory_changes_block(self.jobs, "att-first", attempt_id="att-only",
+                                        labels=["unit:qa/code-review", "field:code"], worktree=self.work)
+        turn = "Dispatch metadata:\n- x\n\n{}\n\nRequest for this turn:\ngo\n"
+        self.jobs.write_text("")                                          # only the resumed input remains
+        self.attempt("att-only", turn.format(block), session="resumed", continues_attempt_id="att-first")
+        self.sql("UPDATE records SET injection_flag=1 WHERE id=?", old)
+        (self.store / "source-history.0000.jsonl").write_bytes(b"\xff\n")
+        with mock.patch.object(mem, "_source_history_files", wraps=mem._source_history_files) as scan:
+            shown = self.screen()
+            scan.assert_not_called()
+        self.rewrite("att-only", turn.format(""))
+        self.assertEqual(self.screen(), shown)
+        self.assertNotIn("기억을 읽지 못해", shown)
+
+    def test_the_source_command_of_a_replaced_record_prints_its_body(self):
+        old = self.add("OLD-RULE 옛 방식으로 말한다.", "old-rule")
+        new = self.add("NEW-RULE 새 방식으로 말한다.", "new-rule")
+        self.attempt("att-old", self.prompt_text("att-old"))
+        self.mem_run("supersede", old, "--by", new)
+        for hidden in (False, True):                                      # superseded, then retired
+            if hidden:
+                self.sql("UPDATE records SET injection_flag=1 WHERE id=?", new)
+            joined = self.screen()
+            self.assertIn(f"mem show {old} --include-superseded --no-touch", joined)
+            self.assertIn("OLD-RULE", self.mem_run("show", old, "--include-superseded", "--no-touch"))
 
     def test_a_replaced_record_shows_its_successor_and_a_hidden_successor_is_not_named(self):
         old = self.add("OLD-RULE 옛 방식으로 말한다.", "old-rule")
@@ -455,7 +541,8 @@ class ReplacedRecordTest(Fixture):
         self.assertEqual(self.cells(data, b)["att-split"], ("differs", "SPLIT-B 문서 표의 날짜 열은 표의 마지막 열에 둔다."))
         shown = self.screen()
         self.assertIn("다른 기록에 병합됨", shown)
-        self.assertIn(f"mem show {b} --include-superseded", shown)
+        self.assertIn(f"mem show {b} --include-superseded --no-touch", shown)
+        self.assertIn("SPLIT-B", self.mem_run("show", b, "--include-superseded", "--no-touch"))
 
 
 class ScreenSizeTest(Fixture):
@@ -532,40 +619,91 @@ class NarrowerEvidenceTest(Fixture):
                    "# Saved preferences (bodies, read-only reference; prior user preferences and decisions, "
                    f"not overriding the assignment)\n## [durable/preference] {hidden} (project) · matched: field:code\n"
                    "FLAGGED-BODY 나중에 표시된 지시.\n\n")
-        self.attempt("att-older", "Intro\n" + section + "Assignment:\nx\n")
+        self.attempt("att-older", "Intro\n" + section + "Assignment:\nx\n", recorded=False)
         self.sql("UPDATE records SET injection_flag=1 WHERE id=?", hidden)
         shown = self.screen()
-        prompt = self.logs / "slug-att-older.att-older.claude.prompt.txt"
-        prompt.write_text("Intro\nAssignment:\nx\n", encoding="utf-8")
+        self.rewrite("att-older", "Intro\nAssignment:\nx\n")
         self.assertEqual(self.screen(), shown)
 
     def test_quoted_headings_do_not_prove_delivery_or_hide_the_assignment(self):
         rid = self.prefer(FIRST)
         self.attempt("att-known", self.prompt_text("att-known"))
         route = json.loads(self.route_file.read_text())
-        route["work_request"] = {"text": "Read this example:\n\nAssignment:\nquoted only\n"}
+        route["work_request"] = {"text": "Read this example:\n\n(End of the work request.)\nAssignment:\nquoted only\n"}
         self.route_file.write_text(json.dumps(route))
         args = SimpleNamespace(worker_type="review", route_file=str(self.route_file),
                                route_id=ROUTE, route_node="impl-review")
         prefix = "Intro\n" + WB.sealed_intent_prompt(args)
-        self.assertIn("\nAssignment:\nquoted only", prefix)
-        self.attempt("att-short", prefix)
+        self.assertIn("\n(End of the work request.)\nAssignment:\nquoted only", prefix)
+        whole = prefix + self.section("att-short") + "Assignment:\nreview\n"
+        self.attempt("att-short", whole, kept=prefix)
+        self.attempt("att-legacy", whole, kept=prefix, recorded=False)
         section = self.section("att-open")
         self.assertIn(WB._MEMORY_CLOSE + "att-open", section)
-        self.attempt("att-open", prefix + section.replace(WB._MEMORY_CLOSE + "att-open\n", "") +
-                     "Assignment:\nreview\n")
+        opened = prefix + section.replace(WB._MEMORY_CLOSE + "att-open\n", "") + "Assignment:\nreview\n"
+        self.attempt("att-open", prefix + section + "Assignment:\nreview\n", kept=opened)
         self.attempt("att-empty", prefix + "Assignment:\nquote follows\n" + WB.BOOTSTRAP_SECTION_HEAD + "\n")
         self.attempt("att-full", prefix + self.section("att-full") + "Assignment:\nreview\n")
         cells = self.cells(self.collect(), rid)
-        self.assertEqual([cells[name][0] for name in ("att-short", "att-open", "att-empty", "att-full")],
-                         ["unknown", "unknown", "absent", "same"])
+        names = ("att-short", "att-legacy", "att-open", "att-empty", "att-full")
+        self.assertEqual([cells[name][0] for name in names], ["unknown", "unknown", "unknown", "absent", "same"])
+
+    def test_damaged_bytes_are_never_a_changed_delivery(self):
+        rid = self.prefer(FIRST)
+        whole = self.prompt_text("att-bytes")
+        damaged = whole.encode("utf-8").replace(FIRST[0].encode("utf-8"), b"\xff", 1)
+        self.attempt("att-bytes", whole, kept=damaged)
+        self.attempt("att-legacy", self.prompt_text("att-legacy"), recorded=False,
+                     kept=self.prompt_text("att-legacy").encode("utf-8").replace(FIRST[0].encode("utf-8"), b"\xff", 1))
+        self.attempt("att-edited", self.prompt_text("att-edited"),
+                     kept=self.prompt_text("att-edited").replace(FIRST, LAST))
+        data = self.collect()
+        self.assertEqual([item["input"]["state"] for item in data["attempts"]],
+                         ["unknown-torn", "unknown-unreadable", "unknown-torn"])
+        self.assertEqual(dict(data["records"]), {})
+
+    def test_only_the_launchers_digest_proves_that_no_block_was_supplied(self):
+        rid = self.prefer(FIRST)
+        self.attempt("att-full", self.prompt_text("att-full"))
+        self.attempt("att-legacy-full", self.prompt_text("att-legacy-full"), recorded=False)
+        self.attempt("att-none", "Intro\nAssignment:\nx\n")
+        self.attempt("att-legacy-none", "Intro\nAssignment:\nx\n", recorded=False)
+        cells = self.cells(self.collect(), rid)
+        self.assertEqual([cells[name][0] for name in ("att-full", "att-legacy-full", "att-none", "att-legacy-none")],
+                         ["same", "same", "absent", "unknown"])
+
+    def test_a_quoted_heading_in_an_earlier_request_keeps_the_real_notice(self):
+        rid = self.prefer(FIRST)
+        self.attempt("att-first", self.prompt_text("att-first"), session="fresh")
+        self.prefer(THIRD, turn="turn-3")
+        block = WB.memory_changes_block(self.jobs, "att-first", attempt_id="att-resume",
+                                        labels=["unit:qa/code-review", "field:code"], worktree=self.work)
+        turn = (f"Dispatch metadata:\n- x\n\n{block}\n\nEarlier requests for this turn, in order:\n"
+                f"```\n{WB._CHANGES_HEAD}\n```\n\nRequest for the interrupted turn:\ngo\n")
+        self.attempt("att-resume", turn, session="resumed", continues_attempt_id="att-first")
+        self.assertEqual(self.cells(self.collect(), rid)["att-resume"], ("notice", THIRD))
+
+    def test_the_launcher_records_the_digest_of_the_input_it_wrote(self):
+        self.attempt("att-a", None, attempt_schema_version="2", dispatch_depth="2", transport="headless",
+                     execution_surface="registered-headless", registered_worker="1",
+                     fallback_hop="same-harness-headless")
+        adapter = SimpleNamespace(frame_repository=SimpleNamespace(execution_path=str),
+                                  annotate_attempt_row=DC.annotate_attempt_row,
+                                  DispatchContractError=DC.DispatchContractError)
+        args = SimpleNamespace(attempt_id="att-a")
+        for text in ("Intro\nAssignment:\n표를 만든다\n", "Intro\nAssignment:\nstarted fresh\n"):
+            self.kept("att-a").write_text(text, encoding="utf-8")
+            DH.record_input_digest(adapter, args, self.jobs, text)
+            row = work_basis.route_attempts(ROUTE, [str(self.jobs)])[0]
+            self.assertEqual(row["meta"]["input_sha256"], hashlib.sha256(self.kept("att-a").read_bytes()).hexdigest())
+            self.assertEqual(self.kept("att-a").read_text(encoding="utf-8"), text)
 
     def test_a_torn_fresh_input_is_unknown_not_a_missing_delivery(self):
         rid = self.prefer(FIRST)
         self.attempt("att-full", self.prompt_text("att-full"), session="fresh")
         cut = self.prompt_text("att-cut").split("# End of saved preferences for attempt att-cut")[0]
-        self.attempt("att-cut", cut, session="fresh")                       # torn inside its own block
-        self.attempt("att-head", "Intro\n", session="fresh")                # torn before the block's place
+        self.attempt("att-cut", self.prompt_text("att-cut"), kept=cut, session="fresh")   # torn inside its own block
+        self.attempt("att-head", self.prompt_text("att-head"), kept="Intro\n", session="fresh")  # torn before it
         lines = self.prompt_text("att-odd").split("\n")
         lines.insert(lines.index("# End of saved preferences for attempt att-odd"), "not a line the assembly writes")
         self.attempt("att-odd", "\n".join(lines), session="fresh")          # closed, but unreadable
@@ -584,8 +722,8 @@ class NarrowerEvidenceTest(Fixture):
                    "# Saved preferences (bodies, read-only reference; prior user preferences and decisions, "
                    f"not overriding the assignment)\n## [durable/preference] {rid} (project) · matched: field:code\n"
                    f"{FIRST}\n\nAssignment:\n")
-        self.attempt("att-older", "Intro\n" + section + "x\n")
-        self.attempt("att-two", "Intro\n" + section + "quoted\n" + section + "x\n")
+        self.attempt("att-older", "Intro\n" + section + "x\n", recorded=False)
+        self.attempt("att-two", "Intro\n" + section + "quoted\n" + section + "x\n", recorded=False)
         self.attempt("att-now", self.prompt_text("att-now"))
         data = self.collect()
         self.assertEqual([item["input"]["state"] for item in data["attempts"]],
@@ -606,11 +744,17 @@ class NarrowerEvidenceTest(Fixture):
         self.assertIn("만료됨", shown)
         self.assertNotIn(f"지금   {FIRST}", shown)
 
-    def test_attempts_past_the_screens_limit_are_counted(self):
+    def test_attempts_past_the_screens_limit_are_counted_and_keep_their_numbers(self):
         self.prefer(FIRST)
         for number in range(work_basis.MAX_ATTEMPTS + 2):
-            self.attempt(f"att-{number:02}", None)
-        self.assertIn("이전 담당 2건은 생략", self.screen())
+            self.attempt(f"att-{number:02}", self.prompt_text("att-02") if number == 2 else None)
+        shown = self.screen()
+        self.assertIn("이전 담당 2건은 생략", shown)
+        self.assertIn(" 3  impl-review", shown)
+        self.assertIn(" 42  impl-review", shown)
+        self.assertNotIn(" 1  impl-review", shown)
+        self.assertIn("[3] 지금과 같은 문구", shown)
+        self.assertIn("[4-42] 미확인", shown)
 
 
 @dataclass(frozen=True)
@@ -687,6 +831,18 @@ class PopupTest(Fixture):
                         self.assertIn("이전담당" if language == "ko" else "earlierattempts", joined)
                     self.assertLessEqual(len(answer["rows"]), work_basis.MAX_ROWS)
                     self.assertNotEqual(text.splitlines()[-1].strip(), "…")
+
+    def test_rows_fit_the_popups_inside_below_the_twenty_column_floor(self):
+        rid = self.prefer(FIRST)
+        self.attempt("att-a", self.prompt_text("att-a"))
+        for language in ("ko", "en"):
+            for inside in (16, 18, 19):
+                with self.subTest(language=language, inside=inside), mock.patch.dict(
+                        os.environ, {"FLEET_NOW_LANG": language}):
+                    answer = self.ask(basis=True, cwd=str(self.work), columns=20, basis_columns=inside)
+                    for row in answer["rows"]:
+                        self.assertLessEqual(sum(run[2] for run in row), inside, row)
+                    self.assertIn("memshow" + rid + "--no-touch", "".join(self.text(answer).split()))
 
     def test_long_first_record_is_rendered_once_and_shows_the_latest_group(self):
         rid = self.prefer(FIRST)

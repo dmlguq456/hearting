@@ -1481,6 +1481,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     "prev_tags": json.loads(prev[3]) if prev[3] else [],
                     "prev_links": json.loads(prev[4]) if prev[4] else [],
                     "replaced_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                    "replaced_ns": time.time_ns(),
                     "actor": journal_actor if journal_actor in WRITE_ACTORS else _write_actor(),
                 }
             con.execute(
@@ -1569,6 +1570,7 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                                     "prev_tags": json.loads(held[5] or "[]"),
                                     "prev_links": json.loads(held[6] or "[]"), "prev_status": held[1],
                                     "replaced_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                                    "replaced_ns": time.time_ns(),
                                     "actor": journal_actor if journal_actor in WRITE_ACTORS else _write_actor()}
                 break
             taken += 1
@@ -1921,44 +1923,55 @@ def merge_trail(con, rid, *, project, all_projects=False):
 _EVIDENCE_HOPS = 5
 
 
-def record_evidence(ids, *, project, history_limit=5):
+def record_evidence(ids, *, project, history_limit=5, together=()):
     """What each of ``ids`` is now, for a person reading in ``project``; read-only, one snapshot.
+
+    ``together`` holds ID pairs (a correction and its replacement) that are asked for only when both
+    are visible, so a notice with a hidden endpoint reads nothing about the other one. The store is read
+    without creating or rewriting any file beside it.
 
     Only what the default read fence shows is returned (this project or global, never flagged). An ID
     outside it, deleted, unknown or unprovable is simply absent, so a caller cannot tell it from an ID
     that never existed; counts, successors and earlier bodies are fenced the same way. An entry is
-    ``{id, type, scope, state, body, successor, history, origin, said, grounds}``. ``state``: ``active``,
+    ``{id, type, scope, state, body, replaced, successor, history, origin, said, grounds}`` (``replaced``:
+    the record itself is no longer an active row). ``state``: ``active``,
     ``expired``, ``superseded``, ``merged``, ``conflict`` (unresolved; no ``body``) or ``retired``.
     ``body`` is the text a worker prompt would carry now; ``history`` is newest first, only what this
     store kept. Reads nothing when the store is missing; raises when it cannot be read."""
     ids = list(dict.fromkeys(i for i in ids if isinstance(i, str) and i))
-    if not ids or not DB.is_file():
+    together = [tuple(pair) for pair in together]
+    if not (ids or together) or not DB.is_file():
         return {}
     today_iso = datetime.date.today().isoformat()
     columns = ("id", "type", "scope", "cwd_origin", "status", "superseded_by", "expires",
                "injection_flag", "body", "tags", "links")
-    con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+    # Read history only for IDs visible here, including the proven prior state of a merged ID. History is
+    # appended after commit, so the display snapshot is taken after it: a concurrent correction cannot
+    # appear as both the current and previous text of one edit.
+    con = _migration_read_connection()
     try:
-        # Read only history for IDs visible here, including the proven prior state of a merged ID.
-        # History is appended after commit. Take the display snapshot after reading history so a
-        # concurrent correction cannot appear as both the current and previous text of one edit.
-        con.execute("BEGIN")
-        eligible = []
-        for rid in ids:
+        def visible(rid):
             row = con.execute("SELECT scope,cwd_origin,injection_flag FROM records WHERE id=?", (rid,)).fetchone()
             if row is not None:
                 state = dict(zip(("scope", "cwd_origin", "injection_flag"), row))
             else:
                 trail = merge_trail(con, rid, project=project)
                 state = trail.get("prior") if trail and trail["visible"] else None
-            if _state_visible(state, project):
-                eligible.append(rid)
-        if not eligible:
-            return {}
-        con.rollback()
-        histories = _source_histories(eligible)
-        ids = eligible
-        # Recheck visibility on the rows and successors used for display.
+            return _state_visible(state, project)
+
+        eligible = dict.fromkeys(rid for rid in ids if visible(rid))
+        for pair in together:
+            if all(visible(rid) for rid in pair):
+                eligible.update(dict.fromkeys(pair))
+    finally:
+        con.close()
+    if not eligible:
+        return {}
+    ids = list(eligible)
+    histories = _source_histories(ids)
+    # A new connection sees what was committed while history was read; visibility is checked again.
+    con = _migration_read_connection()
+    try:
         con.execute("BEGIN")
         conflicted = has_sync_conflicts(con)
         disputed = {row[0] for row in con.execute(
@@ -2007,7 +2020,8 @@ def record_evidence(ids, *, project, history_limit=5):
             if row is not None:
                 if not _state_visible(row, project):
                     continue
-                entry = {"type": row["type"], "scope": row["scope"], "body": bootstrap_clean_body(row["body"])}
+                entry = {"type": row["type"], "scope": row["scope"], "body": bootstrap_clean_body(row["body"]),
+                         "replaced": row["status"] != "active"}
                 if rid in disputed:
                     entry.update(state="conflict", body=None)
                 elif row["status"] == "superseded" and row["superseded_by"]:
@@ -2030,7 +2044,7 @@ def record_evidence(ids, *, project, history_limit=5):
                 target = trail["chain"][-1][0]
                 successor = follow(target) if target else None
                 entry = {"type": prior.get("type"), "scope": prior.get("scope"), "state": "merged",
-                         "body": bootstrap_clean_body(prior.get("body"))}
+                         "body": bootstrap_clean_body(prior.get("body")), "replaced": True}
                 tags, links = prior.get("tags") or [], prior.get("links") or []
                 tags = listed(tags) if isinstance(tags, str) else tags
                 links = listed(links) if isinstance(links, str) else links
@@ -2040,7 +2054,11 @@ def record_evidence(ids, *, project, history_limit=5):
             result[rid] = entry
         for rid, entry in result.items():
             history = []
-            for kept in reversed(histories[rid]):
+            # Newest version first. Appends can land out of commit order; entries from before
+            # ``replaced_ns`` keep their file order within one second.
+            versions = sorted(histories[rid], key=lambda item: (str(item.get("replaced_at") or ""),
+                                                                item.get("replaced_ns") or 0))
+            for kept in reversed(versions):
                 if len(history) >= history_limit:
                     break
                 if not (kept.get("scope") == "global" or kept.get("cwd_origin") == project):

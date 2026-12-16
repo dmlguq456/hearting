@@ -8,6 +8,7 @@ input, the screen says so and nothing is inferred from what memory holds now.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -76,7 +77,7 @@ def route_attempts(route_id, jobs_paths):
 
 
 def _kept_prompt(item):
-    """``(text, state)`` of the input kept for one attempt; only the registered adapter's own sibling of
+    """``(bytes, state)`` of the input kept for one attempt; only the registered adapter's own sibling of
     its log, inside that registry's state root, never a path from a request."""
     from dispatch_contract_roots import validate_dispatch_log_dir
     from dispatch_log_retention import _prompt_name_for_log_name
@@ -99,7 +100,7 @@ def _kept_prompt(item):
         return None, "unreadable"
     if len(data) > _PROMPT_LIMIT:
         return None, "unreadable"
-    return data.decode("utf-8", "replace"), "kept"
+    return data, "kept"
 
 
 def attempt_input(item):
@@ -107,21 +108,28 @@ def attempt_input(item):
     ``resumed`` (a later turn: only its own corrections are in it), ``not-started``, or an ``unknown-*``."""
     import worker_bootstrap as WB
     meta = item["meta"]
-    result = {"state": "unknown-copy", "older": False, "records": {}, "changes": []}
+    result = {"state": "unknown-copy", "older": False, "whole": False, "records": {}, "changes": []}
     launched = WB.attempt_launch_evidence(meta)
     if launched is False:
         return dict(result, state="not-started")
-    text, kept = _kept_prompt(item)
-    if text is None:
+    data, kept = _kept_prompt(item)
+    if data is None:
         return dict(result, state="unknown-copy" if kept == "missing" else "unknown-unreadable")
     if launched is None:
         return dict(result, state="unknown-start")
+    digest = meta.get("input_sha256")
+    if digest and hashlib.sha256(data).hexdigest() != digest:
+        return dict(result, state="unknown-torn")   # cut or changed since the launcher wrote it
+    try:
+        text = data.decode("utf-8")     # damaged bytes are never compared as if they were delivered text
+    except UnicodeDecodeError:
+        return dict(result, state="unknown-unreadable")
     resumed = meta.get("session") == "resumed"
     head = WB.memory_turn_head(text, resumed)
     if head is None:
         return dict(result, state="unknown-torn")
     delivered = (WB.parse_delivered_memory(head, item["attempt"]) if resumed
-                 else WB.fresh_memory_input(head, item["attempt"]))
+                 else WB.fresh_memory_input(head, item["attempt"], bool(digest)))
     if delivered is None:
         return dict(result, state="unknown-torn")
     if delivered["evidence"] == "ambiguous":
@@ -131,7 +139,7 @@ def attempt_input(item):
         return dict(result, state="unknown-torn")
     records = {record["id"]: record for record in delivered["records"]}
     return dict(result, state="resumed" if resumed else "confirmed", older=delivered["evidence"] == "older-format",
-                records=records, changes=changes)
+                whole=bool(digest), records=records, changes=changes)
 
 
 def _input_ids(attempts):
@@ -156,8 +164,17 @@ def collect(route_id, *, cwd, jobs_paths=None):
     attempts = attempts[dropped:]
     for item in attempts:
         item["input"] = attempt_input(item)
+    # A correction's two ids are read only when both are visible; a delivered record stands on its own.
+    direct = dict.fromkeys(rid for item in attempts for rid in item["input"]["records"])
+    pairs = []
+    for item in attempts:
+        for change in item["input"]["changes"]:
+            if change["to"]:
+                pairs.append((change["id"], change["to"]))
+            else:
+                direct[change["id"]] = None
     try:
-        visible = mem.record_evidence(_input_ids(attempts), project=mem.project_key(Path(cwd)))
+        visible = mem.record_evidence(list(direct), project=mem.project_key(Path(cwd)), together=pairs)
         readable = True
     except Exception:  # noqa: BLE001 -- unreadable memory shows no record at all, and says it could not read
         visible, readable = {}, False
@@ -166,6 +183,10 @@ def collect(route_id, *, cwd, jobs_paths=None):
         data["records"] = {rid: record for rid, record in data["records"].items() if rid in visible}
         data["changes"] = [change for change in data["changes"]
                            if change["id"] in visible and (not change["to"] or change["to"] in visible)]
+        # Without the launcher's digest only a shown delivery says anything about the input, so a block
+        # holding nothing visible reads like no block at all.
+        if data["state"] == "confirmed" and not data["whole"] and not data["records"]:
+            data["state"] = "unknown-format"
         data["older"] = data["older"] and bool(data["records"])
     # A notice with a hidden endpoint must not create or reorder even a visible row.
     records = [(rid, visible[rid]) for rid in _input_ids(attempts)]
@@ -196,16 +217,17 @@ def _mentioned_earlier(item, rid, by_attempt):
     return False
 
 
-def delivery(rid, entry, attempts):
+def delivery(rid, entry, attempts, earlier=0):
     """``[(kind, detail, numbers)]``: how ``rid`` stood in each attempt's input, equal answers grouped.
-    ``detail`` is ``(delivered text or None, earlier version's time or "")``."""
+    ``detail`` is ``(delivered text or None, earlier version's time or "")``. ``earlier`` attempts of the
+    route come before these, so numbers stay the route's own."""
     by_attempt = {item["attempt"]: item for item in attempts}
     current, groups = _current_text(entry), {}
 
     def add(kind, number, text=None, version=""):
         groups.setdefault((kind, text, version), []).append(number)
 
-    for number, item in enumerate(attempts, 1):
+    for number, item in enumerate(attempts, earlier + 1):
         data = item["input"]
         if data["state"] == "not-started":
             add("not-started", number)
@@ -286,7 +308,7 @@ def wrap(text, room, lines=BODY_LINES):
 
 class _Page:
     def __init__(self, width):
-        self.width, self.rows = max(20, width), []
+        self.width, self.rows = max(16, width), []
 
     def blank(self):
         if self.rows and self.rows[-1]:
@@ -342,7 +364,7 @@ def _attempts(page, attempts, earlier):
     edges = [len(page.rows)]
     if earlier:
         page.put(_text("earlier_attempts", count=earlier), "dim", 1)
-    for number, item in enumerate(attempts, 1):
+    for number, item in enumerate(attempts, earlier + 1):
         data = item["input"]
         state = data["state"]
         word = _text("input_" + state.replace("-", "_"))
@@ -361,7 +383,7 @@ _STATE_TONE = {"active": "done", "conflict": "lvl_r", "expired": "lvl_y", "super
                "merged": "lvl_y", "retired": "lvl_y"}
 
 
-def _record(page, rid, entry, attempts):
+def _record(page, rid, entry, attempts, earlier):
     """Draw once and return the row boundaries of the removable delivery groups."""
     page.blank()
     scope = _text("scope_global" if entry["scope"] == "global" else "scope_project")
@@ -379,7 +401,7 @@ def _record(page, rid, entry, attempts):
         page.field("now", _text("now_unknown" if state == "conflict" else "now_none"), "dim")
     first = "given"
     edges = [len(page.rows)]
-    for kind, (text, version), numbers in delivery(rid, entry, attempts):
+    for kind, (text, version), numbers in delivery(rid, entry, attempts, earlier):
         who = _ranges(numbers)
         word = _text("given_" + kind.replace("-", "_"))
         if version:
@@ -398,7 +420,7 @@ def _record(page, rid, entry, attempts):
         ground.append(_text("origin_" + entry["origin"]) + (f" {_when(entry['said'])}" if entry["said"] else ""))
     ground += entry["grounds"][:3]
     page.field("ground", " · ".join(ground) if ground else _text("ground_none"), "dim", 4)
-    command = f"mem show {rid} --no-touch" if state != "merged" else f"mem show {rid} --include-superseded"
+    command = f"mem show {rid}" + (" --include-superseded" if entry["replaced"] else "") + " --no-touch"
     page.field("source", command, "dim", 12)
     if entry["history"]:
         page.field("", f"mem history {rid}", "dim", 12)
@@ -465,7 +487,7 @@ def rows(data, width, title=""):
         before = len(page.rows)
         counted = shown + 1 < len(ordered)
         if shown < MAX_RECORDS:
-            deliveries = _record(page, rid, entry, attempts)
+            deliveries = _record(page, rid, entry, attempts, earlier)
             if not shown:
                 _trim_earliest(page, deliveries, counted)
                 _trim_earliest(page, inputs, counted, earlier)

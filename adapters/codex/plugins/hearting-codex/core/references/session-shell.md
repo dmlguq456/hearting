@@ -1626,12 +1626,17 @@ not trigger a second evidence read. For each attempt it compares saved input wit
 and the `mem show` command. Missing, unreadable, torn or ambiguous copies leave the delivery unknown.
 A quoted heading in the work request cannot prove that the saved input reached the assignment.
 A current preference block needs its own attempt's closing line.
+The launcher records the saved input's digest on the attempt row (`input_sha256`). A copy that no longer
+matches it, or is not valid UTF-8, leaves delivery unknown. Only a matching copy can show that a record was not
+supplied when no block is closed for that attempt; a copy from before the digest shows what its blocks deliver
+and otherwise stays unknown.
 A resumed owner follows its actual retry before any older continuation link, just as the launcher does.
 When only an earlier input mentions a record, the panel shows that earlier mention and leaves the current turn
 unconfirmed. Only a visible correction notice proves a correction on resume.
 The panel uses `mem.record_evidence` for the window's project and global records. It omits flagged records and
 records outside that scope before ordering, grouping or counting them. A notice with a hidden endpoint leaves
-the same display as no notice. Workers cannot open the evidence. The view writes nothing. When space runs out,
+the same display as no notice. Workers cannot open the evidence. The view writes nothing, not even a file
+beside the memory store, and its rows fit the popup's inside on a narrow window. When space runs out,
 it shows changed records first. The first record keeps its state, current text, history and `mem show` command.
 The panel counts omitted records, older attempts and omitted groups of worker inputs. The remaining rows
 keep their original attempt numbers.
