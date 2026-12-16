@@ -46,10 +46,13 @@ SOURCES = HERE.parent / '.agent_runtime'       # outside the test-source roots, 
 ROOT = os.geteuid() == 0                       # permissions do not stop root: those cases are skipped
 # The real `hearting show`, with this test's limits (one call, every waiting one
 # together, the pause before trying `busy` again) and, with `full`, a disk that
-# is full whenever a record, pointer or copy file is written, or with
-# `clock:<ms>` a clock that stands at that millisecond.
+# is full whenever a record, pointer or copy file is written, with
+# `clock:<ms>` a clock that stands at that millisecond, or with `py:<code>` that
+# code run first (`C` the module, `D` `hearting show`, `wait_for(name)` and
+# `touch(name)` for flag files beside the test's bin folder): a fault or a pause
+# put in at one exact place.
 LAUNCH = r'''
-import errno, sys
+import errno, os, sys, time
 sys.path.insert(0, sys.argv[1])
 import cairn_register
 cairn_register.CALL_SECONDS = float(sys.argv[2])
@@ -62,6 +65,17 @@ if sys.argv[4] == 'full':
 if sys.argv[4].startswith('clock:'):
     cairn_register._now_ms = lambda: int(sys.argv[4][6:])
 import page_delivery
+if sys.argv[4].startswith('py:'):
+    flags = os.path.join(os.path.dirname(os.environ['FAKE_SSH_LOG']), 'flags')
+    os.makedirs(flags, exist_ok=True)
+    def touch(name):
+        open(os.path.join(flags, name), 'w').close()
+    def wait_for(name, seconds=30):
+        deadline = time.monotonic() + seconds
+        while not os.path.exists(os.path.join(flags, name)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+    exec(sys.argv[4][3:], {'C': cairn_register, 'D': page_delivery, 'errno': errno, 'os': os, 'time': time,
+                           'sys': sys, 'touch': touch, 'wait_for': wait_for})
 sys.exit(page_delivery.main(sys.argv[5:]))
 '''
 
@@ -163,6 +177,10 @@ if mode == 'usage':
     reply(2, ok=False, status='usage', reason='--root needs an existing folder')
 if mode == 'rejected':
     reply(4, ok=False, status='rejected', registration_id=rid, reason='reading.entry is not in reading.root')
+if mode == 'rejected-code':     # Cairn's code and its own words
+    reply(4, ok=False, status='rejected', reason='reading-file-unavailable', message='figures/x.png is missing\nhere')
+if mode == 'rejected-plain':    # Cairn's code alone, as Cairn's command answers now
+    reply(4, ok=False, status='rejected', reason='reading-file-unavailable')
 if mode == 'silent':
     sys.exit(0)
 if mode == 'broken':
@@ -287,10 +305,27 @@ class CairnRegisterTests(unittest.TestCase):
     def set_modes(self, modes: str):
         self.modes.write_text(modes)
 
-    def run_show(self, *args, limit=8.0, sweep=20.0, disk='ok', extra=None):
+    def run_show(self, *args, limit=8.0, sweep=20.0, disk='ok', extra=None, timeout=180):
         return subprocess.run([sys.executable, '-c', LAUNCH, str(HERE), str(limit), str(sweep), disk, *args],
                               cwd=self.base, capture_output=True, text=True, env={**self.env, **(extra or {})},
-                              timeout=180)
+                              timeout=timeout)
+
+    def start_show(self, *args, disk='ok'):
+        """The real command, started and left running (its output is read with `communicate`)."""
+        return subprocess.Popen([sys.executable, '-c', LAUNCH, str(HERE), '8', '20', disk, *args], cwd=self.base,
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def json_show(self, page=None, *args, **kw) -> dict:
+        done = self.run_show(str((page or self.page_dir) / 'index.html'), '--json', *args, **kw)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return json.loads(done.stdout)
+
+    def records(self, page=None) -> list[dict]:
+        """Every record of the page's artifact, in label order."""
+        artifact = D.artifact_ref(str((page or self.page_dir).resolve()), 'index.html')['artifact_id']
+        rows = [json.loads(p.read_text()) for p in
+                (self.show_state() / 'cairn' / 'records' / C.artifact_key(artifact)).glob('*/*.json')]
+        return sorted(rows, key=lambda r: (int(r['label'][1:]), r['attention']))
 
     def show_page(self, page=None, *args, **kw):
         done = self.run_show(str((page or self.page_dir) / 'index.html'), *args, **kw)
@@ -620,9 +655,10 @@ class WaitingTests(CairnRegisterTests):
             self.assertEqual(len(mine), tries, mode)
             first_request[record['registration_id']] = (mine[0]['request'], mine[0]['files'])
             if state == 'pending':
-                self.assertIn(f'Cairn registration waiting — {words}. Tried again at the next `hearting show`', done.stdout)
+                self.assertIn(f'Cairn registration waiting (v1) — {words}. Tried again at the next `hearting show`', done.stdout)
             else:
-                self.assertIn(f'Cairn registration refused — {words}', done.stdout)
+                self.assertIn(f'Cairn registration refused (v1) — {words}. Fix it, then hand this page over again to register it',
+                              done.stdout)
             self.assertIn(record['registration_id'], self.pending())    # the data is kept either way
             pages[mode] = (page, record['registration_id'])
         self.set_modes('stored')
@@ -642,7 +678,7 @@ class WaitingTests(CairnRegisterTests):
                 self.assertEqual(self.rec(page)['state'], 'accepted', mode)
                 self.assertNotIn(rid, self.pending())
                 self.assertIn(f'Received by the Cairn server — Page {mode} · v1', status.stdout)
-        self.assertIn('Cairn registration refused — reading.entry is not in reading.root', status.stdout)
+        self.assertIn('Cairn registration refused (v1) — reading.entry is not in reading.root. Fix it', status.stdout)
         self.assertEqual(self.info(pages['usage'][0])['detail'], '--root needs an existing folder')
         again = len(self.calls())
         self.run_show('--status')
@@ -674,7 +710,7 @@ class WaitingTests(CairnRegisterTests):
         empty.mkdir()
         (empty / 'ssh').symlink_to(self.bin / 'ssh')
         done = self.show_page(extra={'PATH': str(empty)})
-        self.assertIn('Cairn registration waiting — the registration command could not be started', done.stdout)
+        self.assertIn('Cairn registration waiting (v1) — the registration command could not be started', done.stdout)
         self.assertEqual(self.rec()['state'], 'pending')
         done = self.run_show('--status')
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', done.stdout)
@@ -711,7 +747,7 @@ class WaitingTests(CairnRegisterTests):
         before = len(self.calls())
         status = self.run_show('--status')
         self.assertEqual(len(self.calls()), before)
-        self.assertIn('Not registered on Cairn — the waiting copy no longer matches', status.stdout)
+        self.assertIn('Not registered on Cairn (v1) — the waiting copy no longer matches', status.stdout)
         done = self.show_page()             # handing it over again makes the copy anew, with the same request
         self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', done.stdout)
         self.assertEqual(self.calls()[-1]['files']['figures/bg.png'], hashlib.sha256(b'\x89PNG-bg').hexdigest())
@@ -742,7 +778,7 @@ class WaitingTests(CairnRegisterTests):
         started = time.monotonic()
         done = self.show_page(page, limit=3.0)
         self.assertLess(time.monotonic() - started, 15)
-        self.assertIn('Cairn registration waiting — no answer in time', done.stdout)
+        self.assertIn('Cairn registration waiting (v1) — no answer in time', done.stdout)
 
 
 class StateTests(CairnRegisterTests):
@@ -1075,7 +1111,8 @@ class BoundaryTests(CairnRegisterTests):
         (self.show_state() / 'cairn').write_text('not a folder')
         done = self.show_page()
         self.assertIn(link, done.stdout)
-        self.assertIn('Cairn registration waiting — the registration record could not be read or written', done.stdout)
+        self.assertIn('Cairn registration deferred — the registration record could not be read or written. Hand this '
+                      'page over again to register it', done.stdout)
         status = self.run_show('--status')
         self.assertEqual(status.returncode, 0, status.stderr)
         self.assertIn(link, status.stdout)
@@ -1083,11 +1120,11 @@ class BoundaryTests(CairnRegisterTests):
         # A full disk wherever a record, pointer or copy is written.
         done = self.show_page(disk='full')
         self.assertIn(link, done.stdout)
-        self.assertIn('could not be read or written, so it waits for now', done.stdout)
+        self.assertIn('could not be read or written. Hand this page over again to register it', done.stdout)
         # A deeply nested answer.
         self.set_modes('deep')
         done = self.show_page(self.make_page(self.reports / 'research' / 'deep', 'DEEP', 'd'))
-        self.assertIn('Cairn registration waiting — the answer could not be read', done.stdout)
+        self.assertIn('Cairn registration waiting (v1) — the answer could not be read', done.stdout)
         # A reason that is not UTF-8.
         self.set_modes('stored')
         done = self.show_page(self.make_page(self.reports / 'research' / 'odd', 'ODD', 'o'), '--reason',
@@ -1101,7 +1138,7 @@ class BoundaryTests(CairnRegisterTests):
             self.addCleanup(records.chmod, 0o700)
             done = self.show_page(self.make_page(self.reports / 'research' / 'ro', 'READONLY', 'r'))
             self.assertIn(link, done.stdout)
-            self.assertIn('could not be read or written, so it waits for now', done.stdout)
+            self.assertIn('could not be read or written. Hand this page over again to register it', done.stdout)
             records.chmod(0o700)
         # Something that is not even an OS error, in the middle of a hand-over and of what waits.
         with mock.patch.object(C.Turn, '_hand_over', side_effect=RecursionError('deep')), \
@@ -1313,6 +1350,274 @@ class EntranceTurnTests(CairnRegisterTests):
         self.assertEqual(len(self.calls()), 1)
         self.assertIn(rid, self.pending())
         self.assertFalse((self.base / 'masked-state' / 'hearting' / 'show' / 'cairn').exists())
+
+
+
+class ThisHandOverTests(CairnRegisterTests):
+    """A hand-over's line comes only from the record of its own version and request, never an earlier receipt."""
+
+    RECEIVED = ('Received by the Cairn server', 'Already received by the Cairn server', '케언 서버에')
+
+    def received_v1_then_changed(self):
+        self.set_cairn()
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)', self.show_page().stdout)
+        self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
+
+    def assert_not_received(self, done, data=None):
+        for words in self.RECEIVED:
+            self.assertNotIn(words, done.stdout)
+        if data is not None:
+            self.assertNotEqual(data['bundle']['cairn']['state'], 'accepted')
+            self.assertNotIn('sequence', data['bundle']['cairn'])
+
+    @unittest.skipIf(ROOT, 'permissions do not stop root')
+    def test_v1_received_then_v2_failing_is_never_answered_by_v1(self):
+        self.received_v1_then_changed()
+        pages = self.show_state() / 'cairn' / 'pages'
+        pages.chmod(0o500)          # the page's pointer cannot be written: nothing of v2 is recorded
+        self.addCleanup(pages.chmod, 0o700)
+        done = self.show_page()
+        data = self.json_show()
+        self.assert_not_received(done, data)
+        v2 = D.content_manifest(self.page_dir.resolve(), dict.fromkeys(
+            ['index.html', 'assets/doc.css', 'figures/bg.png', 'figures/그림 1.png'], 0))['version_id']
+        self.assertEqual((data['bundle']['cairn']['state'], data['bundle']['cairn']['version_id']), ('deferred', v2))
+        self.assertIn('  Cairn registration deferred — the registration record could not be read or written. Hand this '
+                      'page over again to register it', done.stdout.splitlines())
+        ko = self.show_page(extra={'FLEET_NOW_LANG': 'ko'})
+        self.assertIn('  케언 등록 미룸 — 등록 기록을 읽거나 쓰지 못함. 이 페이지를 다시 건네면 등록', ko.stdout.splitlines())
+        self.assertEqual(len(self.calls()), 1)
+        # `--status` shows the version last recorded, with its label, and that a later hand-over left none.
+        status = self.run_show('--status').stdout
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 1)', status)
+        self.assertIn("The page's last hand-over left no Cairn record, so the line above is an earlier version; "
+                      'hand it over again to register it', status)
+        pages.chmod(0o700)
+        done = self.show_page()
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 2)', done.stdout)
+        self.assertNotIn('left no Cairn record', self.run_show('--status').stdout)
+
+    def test_any_fault_before_v2_is_recorded_says_hand_it_over_again(self):
+        self.received_v1_then_changed()
+        cases = (
+            ('a full disk on the pointer only', "def point(self, *a):\n    raise C.Deferred('record')\nC.Store.point = point",
+             'the registration record could not be read or written'),
+            ('any error before the version is worked out',
+             "def boom(*a, **k):\n    raise RuntimeError('x')\nC.placement = boom", 'the registration step stopped on an error'),
+            ('a record that cannot be written',
+             "def write(self, record, **kw):\n    raise C.Deferred('record')\nC.Store.write = write",
+             'the registration record could not be read or written'))
+        for name, code, words in cases:
+            with self.subTest(name):
+                done = self.show_page(disk='py:' + code)
+                data = self.json_show(disk='py:' + code)
+                self.assert_not_received(done, data)
+                self.assertIn(f'Cairn registration deferred — {words}. Hand this page over again to register it',
+                              done.stdout)
+                self.assertNotIn('Tried again at the next', done.stdout)
+                self.assertEqual(data['bundle']['cairn']['state'], 'deferred')
+        self.assertEqual(len(self.calls()), 1)
+        # The same v1 with another --ask: another request, never answered by the first one's receipt.
+        self.make_page(self.page_dir, '실용신안 명세서 v1', 'first')
+        point = "def point(self, *a):\n    raise C.Deferred('record')\nC.Store.point = point"
+        done = self.show_page(None, '--ask', 'approve', disk='py:' + point)
+        self.assert_not_received(done, self.json_show(None, '--ask', 'approve', disk='py:' + point))
+        self.assertIn('Cairn registration deferred — the registration record could not be read or written', done.stdout)
+        self.assertEqual(len(self.calls()), 1)
+        done = self.show_page(None, '--ask', 'approve')
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1 (sequence 2)', done.stdout)
+        self.assertEqual(json.loads(self.calls()[-1]['request'])['attention']['kind'], 'approve')
+
+    def test_v2_waiting_in_the_queue_says_the_next_show_tries_again(self):
+        self.received_v1_then_changed()
+        self.set_modes('error')
+        done = self.show_page()
+        self.assert_not_received(done)
+        self.assertIn('Cairn registration waiting (v2) — the registration command failed. Tried again at the next '
+                      '`hearting show`', done.stdout)
+        ko = self.run_show('--status', extra={'FLEET_NOW_LANG': 'ko'})
+        self.assertIn('케언 등록 대기(v2) — 등록 명령이 실패함. 다음 `hearting show` 때 다시 시도', ko.stdout)
+        self.set_modes('stored')
+        status = self.run_show('--status')
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2 (sequence 2)', status.stdout)
+
+    def test_the_line_is_checked_against_this_hand_overs_version_and_request(self):
+        self.set_cairn()
+        self.show_page()
+        record = self.rec()
+        with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state)}):
+            turn = C.Turn(self.show_state(), D._translator())
+        same = {'rid': record['registration_id'], 'artifact_id': record['artifact_id'],
+                'version_id': record['version_id'], 'attention_id': record['attention_id']}
+        self.assertEqual((turn._answer(same)['state'], turn._answer(same)['again']), ('accepted', True))
+        self.assertNotIn('again', turn._answer({**same, 'took': True}))
+        for other in ({**same, 'version_id': 'another'}, {**same, 'attention_id': 'att_other'}, {**same, 'rid': None},
+                      {'reason': 'deferred-error'}, {}):
+            self.assertEqual(turn._answer(other)['state'], 'deferred', other)
+        # A record under this ID that names another version is not this hand-over's either.
+        self.record_file(record['registration_id']).write_text(json.dumps({**record, 'version_id': 'another'}))
+        self.assertEqual(turn._answer(same)['state'], 'deferred')
+
+
+class OneWriterTests(CairnRegisterTests):
+    """Every record is written by one function, under its lock, and received is never turned into anything else."""
+
+    def test_the_one_writer_never_turns_received_into_another_state(self):
+        self.set_cairn()
+        self.show_page()
+        record = self.rec()
+        rid = record['registration_id']
+        path = self.record_file(rid)
+        before = path.read_bytes()
+        store = C.Store(self.show_state(), str(self.server_root))
+        for state in ('pending', 'fixing', 'unsent', 'fix'):
+            self.assertEqual(store.write({**record, 'state': state, 'reason': 'waiting'})['state'], 'accepted')
+            self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(store.write({**record, 'state': 'pending', 'rebuilt': True}, fresh=True)['state'], 'accepted')
+        # A copy left behind makes no record again over the received one.
+        folder = self.pending_folder(rid)
+        (folder / 'reading').mkdir(parents=True)
+        (folder / C.REQUEST).write_text(record['request'])
+        (folder / C.MANIFEST).write_text(json.dumps({'files': []}))
+        self.assertEqual(store.rebuild(rid)['state'], 'accepted')
+        self.assertEqual(store.read(record['artifact_id'], rid)['state'], 'accepted')
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(store.write({**record, 'status': 'duplicate'})['status'], 'duplicate')     # received again
+
+    def test_a_status_rebuilding_a_copy_while_a_hand_over_receives_it_keeps_the_receipt(self):
+        self.set_cairn()
+        old = self.make_page(self.reports / 'research' / 'old', 'Old', 'o')
+        self.show_page(old)
+        new = self.make_page(self.reports / 'research' / 'new', 'New', 'n')
+        # A (--status) lists the records before B's record exists, then waits until B calls.
+        a = self.start_show('--status', disk='py:' + (
+            "real_parse = C._parse_record\nseen = []\n"
+            "def parse(raw, rid):\n    seen.append(rid)\n"
+            "    if len(seen) == 2:\n        wait_for('b-calling')\n    return real_parse(raw, rid)\n"
+            "C._parse_record = parse\n"
+            "real_write = C.Store.write\n"
+            "def write(self, record, **kw):\n"
+            "    if record.get('rebuilt'):\n        touch('a-rebuilding'); wait_for('b-done')\n"
+            "    return real_write(self, record, **kw)\n"
+            "C.Store.write = write"))
+        # B (the hand-over) calls only once A is making the record again from B's copy, and is received meanwhile.
+        b = self.start_show(str(new / 'index.html'), disk='py:' + (
+            "real_call = C.call\n"
+            "def call(*a):\n    touch('b-calling'); wait_for('a-rebuilding', 10); return real_call(*a)\n"
+            "C.call = call\n"
+            "real_attempt = C.Turn._attempt\n"
+            "def attempt(self, *a, **kw):\n    out = real_attempt(self, *a, **kw); touch('b-done'); return out\n"
+            "C.Turn._attempt = attempt"))
+        b_out, a_out = b.communicate(timeout=120)[0], a.communicate(timeout=120)[0]
+        self.assertTrue((self.base / 'flags' / 'a-rebuilding').exists(), a_out)
+        self.assertIn('Received by the Cairn server — New · v1', b_out)
+        self.assertEqual(self.rec(new)['state'], 'accepted', a_out)
+        status = self.run_show('--status').stdout
+        self.assertIn('Received by the Cairn server — New · v1', status)
+        self.assertNotIn('Not registered on Cairn', status)
+
+
+class ReviewFixTests(CairnRegisterTests):
+    """What goes, a held lock, a copy left after a receipt, a missing record, an unlistable folder, a refusal."""
+
+    def test_a_page_that_reaches_nothing_sends_itself_alone_never_the_folder(self):
+        self.set_cairn()
+        arts = self.page_dir.parent
+        (arts / 'journal.jsonl').write_text('{"private": 1}\n')
+        (arts / 'index.html').write_text('<!doctype html><title>RESULT</title><p>result</p>', encoding='utf-8')
+        nothing = ("real = D.check_bundle\n"
+                   "def check_bundle(root, entry, from_page=False):\n"
+                   "    found = real(root, entry, from_page=from_page)\n"
+                   "    return (found[0], found[1], {}) if from_page else found\n"
+                   "D.check_bundle = check_bundle")
+        done = self.run_show(str(arts), disk='py:' + nothing)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        request = json.loads(self.calls()[0]['request'])
+        self.assertEqual((request['reading']['entry'], request['reading']['include']), ('index.html', []))
+        self.assertEqual(list(self.calls()[0]['files']), ['index.html'])
+        self.assertNotIn('journal', self.calls()[0]['request'])
+
+    def test_a_held_artifact_lock_defers_instead_of_waiting(self):
+        import fcntl
+        self.set_cairn()
+        artifact = D.artifact_ref(str(self.page_dir.resolve()), 'index.html')['artifact_id']
+        lock = self.show_state() / 'cairn' / 'records' / C.artifact_key(artifact) / '.lock'
+        lock.parent.mkdir(parents=True)
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        started = time.monotonic()
+        done = self.run_show(str(self.page_dir / 'index.html'), disk='py:C.HOLD_SECONDS = 1.0', timeout=60)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Cairn registration deferred — another command is writing this artifact's records. Hand this "
+                      'page over again to register it', done.stdout)
+        self.assertEqual(self.calls(), [])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', self.show_page().stdout)
+
+    def test_a_copy_left_after_a_receipt_is_tidied_and_does_not_wait(self):
+        self.set_cairn()
+        # Stopped after the receipt was kept and before its copy went (and before this command tidied).
+        self.show_page(disk='py:C.Store.drop_copy = lambda self, record: None\nC.Turn._tidy = lambda self: None')
+        rid = self.pointer()['registration_id']
+        self.assertEqual(self.rec()['state'], 'accepted')
+        self.assertIn(rid, self.pending())
+        with mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config), 'XDG_STATE_HOME': str(self.state)}):
+            self.assertFalse(C.waiting_here(self.show_state()))
+        self.run_show('--status')
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.rec()['state'], 'accepted')
+
+    def test_a_missing_record_comes_back_from_its_waiting_copy_unchanged(self):
+        self.set_cairn()
+        self.set_modes('error')
+        self.show_page()
+        first = self.rec()
+        self.record_file(first['registration_id']).unlink()
+        time.sleep(1.1)             # a record made anew would carry another first-seen time
+        self.set_modes('stored')
+        done = self.show_page()
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v1 · v1', done.stdout)
+        self.assertEqual([c['request'] for c in self.calls()], [first['request']] * 2)
+        again = self.rec()
+        self.assertEqual((again['label'], again['created_at'], again['request']),
+                         (first['label'], first['created_at'], first['request']))
+
+    @unittest.skipIf(ROOT, 'permissions do not stop root')
+    def test_a_records_folder_that_cannot_be_listed_is_never_taken_as_empty(self):
+        self.set_cairn()
+        self.show_page()
+        first = self.rec()
+        other_root = self.base / 'cairn-server-2'
+        other_root.mkdir()
+        self.set_cairn(server_root=str(other_root))
+        hidden = self.record_file(first['registration_id']).parent      # the first server root's records of it
+        hidden.chmod(0)
+        self.addCleanup(hidden.chmod, 0o700)
+        self.make_page(self.page_dir, '실용신안 명세서 v2', 'second')
+        done = self.show_page()
+        self.assertIn('Cairn registration deferred — the registration record could not be read or written', done.stdout)
+        self.assertEqual(len(self.calls()), 1)          # never sent as `v1` again
+        hidden.chmod(0o700)
+        done = self.show_page()
+        self.assertIn('Received by the Cairn server — 실용신안 명세서 v2 · v2', done.stdout)
+        self.assertEqual(json.loads(self.calls()[-1]['request'])['revision']['label'], 'v2')
+
+    def test_a_refusal_names_cairns_code_its_words_and_what_to_do(self):
+        self.set_cairn()
+        self.set_modes('rejected-code')
+        done = self.show_page()
+        self.assertIn('Cairn registration refused (v1) — reading-file-unavailable (figures/x.png is missing here). '
+                      'Fix it, then hand this page over again to register it', done.stdout)
+        ko = self.run_show('--status', extra={'FLEET_NOW_LANG': 'ko'})
+        self.assertIn('케언 등록 거절(v1) — reading-file-unavailable(figures/x.png is missing here). 고친 뒤 이 페이지를 '
+                      '다시 건네면 등록됩니다', ko.stdout)
+        self.set_modes('rejected-plain')
+        page = self.make_page(self.reports / 'research' / 'plain', 'Plain', 'p')
+        self.assertIn('Cairn registration refused (v1) — reading-file-unavailable. Fix it, then hand this page over '
+                      'again to register it', self.show_page(page).stdout)
 
 
 if __name__ == '__main__':

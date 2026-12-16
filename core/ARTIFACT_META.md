@@ -750,16 +750,17 @@ with a hand-over mark the record lacks is listed apart and not counted.
 (under `$XDG_CONFIG_HOME/hearting/` when that is absolute, as for `show.json`:
 `{"schema_version": 1, "cli_path": "<Cairn's .mjs, an existing file>",
 "server_root": "<its server folder>"}`, and `"synthetic": true` only in
-isolated tests), each hand-over registers its version on the Cairn server of
-the same host with one command, `node <cli_path> register --root <server_root>
+isolated tests; `server_root` must be a folder on the server's local disk, since
+Cairn refuses one on a network mount), each hand-over registers its version on
+the Cairn server of the same host with one command, `node <cli_path> register --root <server_root>
 --request <file>` (contract `cairn.instant-registration/v1`; the command gets
 only PATH, HOME, LANG, LC_*, TZ, TMPDIR and, when the caller has it,
 CAIRN_WORK_HOME_ALLOW_SYNTHETIC), and makes no laptop copy over ssh: Cairn
 alone brings files to the laptop, so no laptop line or link is printed.
 **What goes** is what the entry page reaches through its references, the set
-a single page hands over, also when a folder was handed: a folder's other
-files (journals, reports, reviews, notes) stay here, and the output counts
-them. The version ID is that set's bundle hash. The request carries it with
+a single page hands over, also when a folder was handed (when it reaches
+nothing, the page alone): a folder's other files (journals, reports, reviews,
+notes) stay here, and the output counts them. The version ID is that set's bundle hash. The request carries it with
 the artifact ID above; a label (`v1`, `v2`, ... in the order this host first
 saw the artifact's versions) and the time it first saw the version (in
 milliseconds, strictly rising with the label: Cairn takes the latest as the
@@ -778,32 +779,45 @@ registered. **One record per registration** is the only truth about it:
 `~/.local/state/hearting/show/cairn/records/<artifact key>/<server root
 key>/<registration ID>.json`, written whole and moved into place, with the
 request first made (word for word), its label, first-seen time, state and
-sequence; `bundles.json` holds no Cairn state, only each page's pointer to its
-last registration (`cairn/pages/<token>.json`), and the output reads the
-record each time. A state only moves forward: received is never replaced, and
-refused stays until the page is handed over again. Before the first call the
+sequence. One function writes every record: it holds the registration's lock
+and reads the record first, never turns received into another state and
+never replaces a readable record with one made again, so a state only moves
+forward; refused stays until the page is handed over again. `bundles.json`
+holds no Cairn state. A hand-over's line and `--json` come only from the record
+of the version and request that hand-over worked out, never from another
+version's or request's receipt; when it has no record or it cannot be read,
+the line says why and either that the next `hearting show` tries again (only
+when its waiting copy is there) or that handing the page over again registers
+it (`deferred`). `--status` shows, with its label, the version the page's last
+recorded hand-over names (`cairn/pages/<token>.json`, identity only) and says
+so when a later hand-over left no record. Before the first call the
 request and a real copy of the sent files wait in `cairn/pending/<server root
 key>/<registration ID>/` (0700, files 0600), checked against the record before
 every call; only a copy whose contents really differ is not sent as that
 version. Exit 0 with one stdout line of JSON saying `ok`, `stored` or
 `duplicate`, the same registration ID and a positive sequence counts as
 received; the copy goes, the record and its request stay. Exit 2 or 4 is kept
-as refused with Cairn's reason; anything else waits. The time limit holds even
+as refused with Cairn's code (and its words when it gives some), and the line
+says to fix it and hand the page over again; anything else waits. The time limit holds even
 when the command leaves a child holding its output. Registrations are apart
-for each server root. A hand-over registers its own version first; then it,
+for each server root, and moving the server root leaves the earlier root's
+records and waiting copies behind. A hand-over registers its own version first; then it,
 `--status`, and the entrance refresh worker once its own work is done and its
 ownership released, try what waits once more, least recently tried first,
 within a time limit (no daemon, no polling; without a setting the worker's
 turn is one file check). The same (artifact, version, attention) handed again
 keeps its first request (once received, nothing is called), and the line and
 `--json` (`not_taken`) name this call's reason, kind or title it does not
-carry; another `--ask` is another request. A record or copy that cannot be
-read or written now (permissions, a full disk, an I/O error, broken contents)
-is left as it is and the registration waits, in one line; a broken record is
-rebuilt from its waiting copy's request when one is there. Nothing on the
+carry; another `--ask` is another request. A record, copy, folder or lock that
+cannot be had now (permissions, a full disk, an I/O error, broken contents, a
+lock another command holds) is left as it is and the registration waits or is
+deferred, in one line; a folder that cannot be listed is never taken as empty,
+and a missing or broken record is rebuilt from its waiting copy's request
+when one is there, never made anew. Nothing on the
 Cairn side fails `hearting show` or `--status`: the links and the rest of the
-output always come. Refused copies go after seven days and half-made ones
-after one; records stay, and what still waits is never tidied. Received on
+output always come. A received one's copy goes at once, refused copies after
+seven days and half-made ones after one; records stay, and what still waits is
+never tidied. Received on
 the server is not arrived on the laptop. Without the file nothing above
 changes; a file that cannot be used is one setting-error line, nothing is
 registered or guessed, no laptop copy is made and what waits is left as it is.
