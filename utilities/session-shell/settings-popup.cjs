@@ -241,7 +241,7 @@ async function save(s,write){
   return !s.failed.length;
 }
 
-function draw({width,height,settings,model={},configuration,cellWidth,background}){
+function draw({width,height,settings,model={},configuration,cellWidth,background,ground}){
   const s=settings.base?settings:{...create(settings.value,model.labels),...settings};
   s.labels=model.labels||s.labels;
   const t=(k,f)=>text(s,k,f),measure=cellWidth||(str=>[...str].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0));
@@ -348,7 +348,7 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
     }
     body.push(parts(str,{bold:true}));
   }
-  const view=panel.popup({cols:width,rows:height,model,configuration,cellWidth,background,title:[{text:title,bold:true}],body});
+  const view=panel.popup({cols:width,rows:height,model,configuration,cellWidth,background,ground,title:[{text:title,bold:true}],body});
   for(const hit of hits)if(hit.left<inner)view.hits.push({...hit,row:view.frame.top+hit.row+1,
     left:view.frame.left+2+hit.left,right:view.frame.left+2+Math.min(inner-1,hit.right)});
   if(search)view.cursor={row:view.frame.top+2,col:view.frame.left+3+Math.min(inner-1,measure('/ '+s.query))};

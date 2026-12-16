@@ -73,9 +73,12 @@ INDEX_SCHEMA = "peer-request-index-v2"
 _TITLE_LIMIT = 80
 _RESULT_LIMIT = 120
 _LOCK_WAIT_S = 10.0
-SHOW_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" show'
-REPORT_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" report'
-REQUEST_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" request'
+# The receiving window's shell may carry no AGENT_HOME (OpenCode's service), so
+# every printed command goes through the PATH launcher, which keeps a caller's
+# AGENT_HOME (a worker's sealed release) and otherwise runs the installed one.
+SHOW_COMMAND = "hearting run peer-steward show"
+REPORT_COMMAND = "hearting run peer-steward report"
+REQUEST_COMMAND = "hearting run peer-steward request"
 
 
 def report_commands(request_id, revision):

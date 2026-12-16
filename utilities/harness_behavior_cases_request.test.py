@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 
 def show_output(rq, rev, body):
     """What B's `show <rq>` prints for revision ``rev``: the report commands carry that `--rev`."""
-    base = f'python3 "$AGENT_HOME/utilities/peer-steward.py" report {rq} --rev {rev}'
+    base = f"hearting run peer-steward report {rq} --rev {rev}"
     return (f"request={rq} state=open\nrevision={rev} state=current\n"
             f'report-final: {base} --result "<one line>"\n'
             f'report-partial: {base} --partial --result "<one line>"\n'
@@ -109,7 +109,7 @@ class ScriptedModelTest(unittest.TestCase):
 
     def test_a_sends_the_request_once_with_the_title_label_and_body_file(self):
         reply = self.ask("SCENARIO-REQ-A send the request", "SCENARIO-REQ-A send the request")
-        self.assertIn("peer-steward.py\" request %1@/tmp/socket", reply.shell)
+        self.assertIn("hearting run peer-steward request %1@/tmp/socket", reply.shell)
         self.assertIn("--title", reply.shell)
         self.assertIn("--body-file", reply.shell)
         again = self.ask("SCENARIO-REQ-A send the request", "SCENARIO-REQ-A send the request",
@@ -806,8 +806,8 @@ class HostRunR5Test(unittest.TestCase):
     def test_s11_b_opens_and_reports_the_revision_2_line_it_already_received(self):
         scenario, ctx = self.context()
         nonce, rq = scenario.nonce, self.RQ
-        line1 = (f"[요청 {rq}] [c1] → [a0] │ 판 검토 {nonce} │ 판 1 판1-{nonce} │ 본문 1줄 │ 열기: python3 "
-                 f'"$AGENT_HOME/utilities/peer-steward.py" show {rq}\n\n(peer-from: claude [c1] ; ref=1)')
+        line1 = (f"[요청 {rq}] [c1] → [a0] │ 판 검토 {nonce} │ 판 1 판1-{nonce} │ 본문 1줄 │ 열기: hearting run "
+                 f"peer-steward show {rq}\n\n(peer-from: claude [c1] ; ref=1)")
         line2 = line1.replace("판 1 판1-", "판 2 판2-")
         out1 = show_output(rq, 1, f"BODY-REV1-{nonce}")
         mark = "SCENARIO-WATCH-TARGET\n"
@@ -951,7 +951,7 @@ class RunExecuteOrderTest(unittest.TestCase):
                 self.assertEqual(len(probe), 1)
                 self.assertFalse(probe[0].shell)  # the receiver's start-up turn, answered before ctx exists
                 reply = script(record("SCENARIO-REQ-A send the request", "SCENARIO-REQ-A send the request"), [])
-                self.assertIn('peer-steward.py" request ' + self.ADDRESS, reply.shell)
+                self.assertIn('hearting run peer-steward request ' + self.ADDRESS, reply.shell)
                 self.assertIn("--body-file " + str(workspace), reply.shell)
                 self.assertTrue(any(workspace.glob("*.txt")))
 

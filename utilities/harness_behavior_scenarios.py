@@ -567,6 +567,12 @@ def _fixture_env(root: Path) -> dict:
         registry.chmod(0o600)
         env["AGENT_DISPATCH_JOBS"] = str(registry)
     _hide_shared_surfaces(root, env)
+    # Printed commands read `hearting run …`: once this HOME is installed its own launcher
+    # answers them, ahead of any release the operator's PATH carries.
+    parts = env["PATH"].split(os.pathsep)
+    at = next((i for i, part in enumerate(parts) if (Path(part) / "hearting").exists()), len(parts))
+    parts.insert(at, str(Path(env["HOME"]) / ".local" / "bin"))
+    env["PATH"] = os.pathsep.join(parts)
     return env
 
 
@@ -625,8 +631,11 @@ class InstalledHome:
             done = subprocess.run(["bash", str(SOURCE / "tools/install/harness.sh"), "install",
                                    self.harness], cwd=str(SOURCE), env=self.env,
                                   stdout=log, stderr=subprocess.STDOUT, timeout=900)
+        # Which launcher a printed `hearting run` reaches here: a failed install would leave
+        # the operator's answering, and the record shows it.
         return {"exit": done.returncode, "seconds": round(_now() - started, 1),
-                "log": str(self.install_log)}
+                "log": str(self.install_log),
+                "hearting": shutil.which("hearting", path=self.env.get("PATH"))}
 
     def install_herdr_integration(self) -> dict:
         """Install again with the private ``herdr`` on PATH.
