@@ -84,6 +84,7 @@ class CorrectionJobTest(unittest.TestCase):
                          "a refused close writes nothing")
 
     def test_received_interrupted_handed_over_and_closed_once_on_the_latest_verification(self):
+        now = lambda: datetime.datetime.now(datetime.timezone.utc)  # noqa: E731
         first = self.route("rt-" + "a" * 16)
         # Received: one job, with what counts as done and the work that carries it.
         self.run_backlog("add", TITLE, "--campaign", "2026-12-16_incident-recurrence", "--kind", "fix",
@@ -99,11 +100,11 @@ class CorrectionJobTest(unittest.TestCase):
         # Apologies, promises, a received answer or a remembered note are no evidence.
         self.refused("--text", "사과드립니다. 앞으로 그러지 않겠습니다", says="no producer cycle")
         self.refused("--text", "답변 수신 확인(ACK)·기억 저장 완료", says="no producer cycle")
-        # The work starts, then stops: abandoned is not verified.
+        # The work starts, then stops: abandoned is not a completion.
         self.cycle(first, "cyc_first", state="open")
         self.refused(says="still running")
         self.cycle(first, "cyc_first", state="sealed", cycle_state="abandoned")
-        self.refused(says="ended without a verified completion")
+        self.refused(says="ended without a completion")
         # Another owner continues it as a later route; linking it twice is one line.
         time.sleep(1.1)
         second = self.route("rt-" + "b" * 16)
@@ -111,36 +112,77 @@ class CorrectionJobTest(unittest.TestCase):
         self.assertIn("already linked", self.run_backlog("link", TITLE, second).stdout)
         self.cycle(second, "cyc_second", state="open")
         self.refused(says="still running")
-        # A further correction arrives while it runs.
-        self.run_backlog("note", TITLE, "[12-16] 같은 교정을 다시 받음 — 사용자")
-        self.cycle(second, "cyc_second", state="sealed", cycle_state="completed",
-                   completed=datetime.datetime.now(datetime.timezone.utc))
-        self.refused(says="a note came after the last linked work")
-        # An old verified route linked now is earlier evidence, not this correction's.
+        # A progress note while it runs holds nothing; its completion after the link closes the job.
+        self.run_backlog("note", TITLE, "진행: 1단계 구현 완료, 검토 대기")
+        time.sleep(1.1)
+        self.cycle(second, "cyc_second", state="sealed", cycle_state="completed", completed=now())
+        self.assertIn("close: allowed", self.run_backlog("evidence", TITLE).stdout)
+        # The person says it again before it is closed: that correction is written, not dropped.
+        time.sleep(1.1)
+        said = self.run_backlog("add", TITLE, "--note", "사용자: 아직도 원격 호출이 난다", "--route", second)
+        self.assertIn("already open", said.stdout)
+        self.assertRegex(self.file.read_text(encoding="utf-8"),
+                         r"  correction: 사용자: 아직도 원격 호출이 난다 · at [0-9T:-]+Z\n")
+        self.refused(says="before the last correction")
+        # The same correction again adds no second line.
+        self.run_backlog("add", TITLE, "--note", "사용자: 아직도 원격 호출이 난다", "--route", second)
+        self.assertEqual(self.file.read_text(encoding="utf-8").count("correction:"), 1)
+        # An old completed route linked now is earlier evidence, not this correction's.
         old = self.route("rt-" + "c" * 16)
         self.cycle(old, "cyc_old", state="sealed", cycle_state="completed",
-                   completed=datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=30))
+                   completed=now() - datetime.timedelta(days=30))
         self.run_backlog("link", TITLE, old)
         self.refused(says="completed before it was linked")
         shown = self.run_backlog("evidence", TITLE).stdout
         self.assertIn(f"verify: {VERIFY}", shown)
+        self.assertIn("correction at", shown)
         self.assertIn("close: refused", shown)
-        # The work that covers the later correction, verified after it was linked, closes the job once.
+        # The work that covers the correction, completed after it, closes the job once.
         time.sleep(1.1)
         latest = self.route("rt-" + "d" * 16)
         self.run_backlog("link", TITLE, latest)
         self.cycle(latest, "cyc_latest", state="sealed", cycle_state="completed",
-                   completed=datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=1))
+                   completed=now() + datetime.timedelta(seconds=1))
         self.assertIn("close: allowed", self.run_backlog("evidence", TITLE).stdout)
         done = self.run_backlog("close", TITLE, "--text", "실행 경계에서 확인")
         self.assertIn("Closed", done.stdout)
         closed = self.closed.read_text(encoding="utf-8")
-        self.assertRegex(closed, rf"  closed: [0-9-]+ verified: {latest} cycle cyc_latest completed [0-9T:-]+Z 실행 경계에서 확인\n")
+        self.assertRegex(closed, rf"  closed: [0-9-]+ completed by linked work {latest} \(cycle cyc_latest, "
+                                 r"[0-9T:-]+Z\) 실행 경계에서 확인\n")
         self.assertEqual(closed.count(f"- {TITLE}"), 1)
         self.assertEqual(self.job(), [])
         again = self.run_backlog("close", TITLE, ok=False)
         self.assertNotEqual(again.returncode, 0)
         self.assertEqual(self.closed.read_text(encoding="utf-8").count(f"- {TITLE}"), 1, "closed once")
+
+    def test_the_running_work_closes_after_a_correction_it_receives(self):
+        first = self.route("rt-" + "1" * 16)
+        self.run_backlog("add", TITLE, "--verify", VERIFY, "--route", first)
+        self.cycle(first, "cyc_one", state="open")
+        time.sleep(1.1)
+        self.run_backlog("note", TITLE, "사용자: 비밀 답변도 검색하지 마", "--correction")
+        self.refused(says="still running")
+        time.sleep(1.1)
+        self.cycle(first, "cyc_one", state="sealed", cycle_state="completed",
+                   completed=datetime.datetime.now(datetime.timezone.utc))
+        self.assertIn("Closed", self.run_backlog("close", TITLE).stdout)
+
+    def test_re_input_elsewhere_joins_the_one_open_job(self):
+        first = self.route("rt-" + "2" * 16)
+        self.run_backlog("add", TITLE, "--campaign", "c1", "--verify", VERIFY, "--route", first)
+        self.run_backlog("add", TITLE + " 후속 정리", "--campaign", "c1")      # a title sharing the prefix
+        done = self.run_backlog("add", TITLE, "--campaign", "c2", "--topic", "다른 주제", "--route", first)
+        self.assertIn("already open", done.stdout)
+        self.assertEqual(len(self.job()), 1, "no second job in another campaign")
+        self.assertEqual(self.file.read_text(encoding="utf-8").count(f"route: {first}"), 1)
+        # Two hand-written jobs with the one title: nothing is guessed.
+        self.run_backlog("add", "Twice", "--campaign", "c1")
+        self.run_backlog("add", "Twice", "--campaign", "c2")
+        before = self.file.read_bytes()
+        twice = self.run_backlog("add", "Twice", "--verify", VERIFY, ok=False)
+        self.assertNotEqual(twice.returncode, 0)
+        self.assertIn("open 2 times", twice.stderr)
+        self.assertEqual(self.file.read_bytes(), before)
 
     def test_unregistered_route_is_not_linked(self):
         self.run_backlog("add", TITLE, "--verify", VERIFY)
@@ -177,6 +219,35 @@ class CorrectionJobTest(unittest.TestCase):
         self.assertNotIn("verified:", self.closed.read_text(encoding="utf-8"))
         self.assertIn("(none: closes as any job)", self.run_backlog("add", "Other", "--kind", "task") and
                       self.run_backlog("evidence", "Other").stdout)
+
+    def test_a_continuation_is_judged_by_its_own_completion(self):
+        import backlog
+        from unittest import mock
+        first, later = "rt-" + "3" * 16, "rt-" + "4" * 16
+        t1, t2 = "2026-12-16T01:00:00Z", "2026-12-16T03:00:00Z"
+        record = {"cycle_id": "cyc_shared", "route_id": first, "state": "sealed", "cycle_state": "completed",
+                  "completion": {"at": t1}}
+
+        def event(kind, by, at, route=None):
+            return {"event_type": kind, "recorded_at": at, "provenance": {"producer_route_id": by},
+                    "payload": {"route_id": route} if route else {}}
+        closed_again = {"cycle": {"state": "completed"}, "events": [
+            event("cycle.completed", first, t1), event("route.terminal.recorded", first, t1, first),
+            event("cycle.completed", later, t2), event("route.terminal.recorded", later, t2, later)]}
+        with mock.patch.object(backlog, "_cycle_document", return_value=closed_again):
+            self.assertEqual(backlog.route_completion(self.root, record, later), backlog._parse_utc(t2))
+            self.assertEqual(backlog.route_completion(self.root, record, first), backlog._parse_utc(t1))
+        abandoned_first = {"cycle": {"state": "completed"}, "events": [
+            event("cycle.abandoned", first, t1), event("route.terminal.recorded", first, t1, first),
+            event("route.terminal.recorded", later, t2, later)]}
+        with mock.patch.object(backlog, "_cycle_document", return_value=abandoned_first):
+            self.assertIsNone(backlog.route_completion(self.root, record, first),
+                              "the route that abandoned the cycle did not complete it")
+            self.assertEqual(backlog.route_completion(self.root, record, later), backlog._parse_utc(t2))
+        with mock.patch.object(backlog, "_cycle_document", return_value=None):
+            self.assertEqual(backlog.route_completion(self.root, record, first), backlog._parse_utc(t1))
+            self.assertIsNone(backlog.route_completion(self.root, record, later),
+                              "the first completion is not a continuation's")
 
     def test_reader_keeps_the_new_lines_as_text(self):
         first = self.route("rt-" + "f" * 16)

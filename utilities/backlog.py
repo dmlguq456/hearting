@@ -7,10 +7,12 @@ other line keeps its bytes.  A missing file starts with the rule's head, and the
 The write holds ``.backlog.md.lock`` (waiting ``LOCK_WAIT`` at most), keeps the bytes it replaces in ``.backlog.md.bak`` (one copy) and
 swaps the file whole, starting over from the file's new bytes when they changed after it read them (a hand edit is not lost).
 
-A correction the person asked for (artifact-path-contract U11a) carries ``verify:`` (what counts as done) and ``route:``
-lines (the registered work, newest last): ``add --verify --route``, ``link TITLE ROUTE [--verify]``, and ``add`` with the same
-title again joins its criterion and work to the one open job.  Such a job closes only on the last linked route's sealed,
-completed producer cycle, completed after it was linked and with no note after that link; ``evidence TITLE`` shows that.
+A correction the person asked for (artifact-path-contract U11a) carries ``verify:`` (what counts as done), ``route:``
+lines (the registered work, newest last) and stamped ``correction:`` lines (the person saying it again): ``add --verify
+--route``, ``link TITLE ROUTE [--verify]``, ``note TITLE TEXT --correction``, and ``add`` with the same exact title again,
+wherever it is written, joins its criterion, its ``--note`` (as a correction) and its work to the one open job.  Such a job
+closes only when the last linked route itself completed (its own events in a completed producer cycle), after it was linked
+and after the last correction; progress notes do not hold it.  ``evidence TITLE`` shows that.
 """
 import argparse
 import datetime
@@ -104,20 +106,28 @@ def _block(args, today):
 
 
 # A correction job (core/ARTIFACT_META.md `backlog.md`, artifact-path-contract U11a): a `verify:` line names
-# what counts as done, `route:` lines the registered work that carries it, newest last.
+# what counts as done, `route:` lines the registered work that carries it (newest last), and `correction:`
+# lines what the person said again, each stamped with when it was written.
 ROUTE_ID = re.compile(r"rt-[0-9a-f]{8,64}")
 _ROUTE_LINE = re.compile(r"^  route:\s*(rt-[0-9a-f]{8,64})\b(?:.*?·\s*linked\s+(\S+))?")
 _VERIFY_LINE = re.compile(r"^  verify:")
-_NOTE_LINE = re.compile(r"^  note\d*:")
+_CORRECTION_LINE = re.compile(r"^  correction:\s*(.*?)\s*·\s*at\s+(\S+)\s*$")
 
 
 def _utc_now():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+def _stamp_utc(when=None):
+    return f"{(when or _utc_now()):%Y-%m-%dT%H:%M:%SZ}"
+
+
 def _route_line(route_id, when=None):
-    when = when or _utc_now()
-    return f"  route: {route_id} · linked {when:%Y-%m-%dT%H:%M:%SZ}"
+    return f"  route: {route_id} · linked {_stamp_utc(when)}"
+
+
+def _correction_line(text, when=None):
+    return f"  correction: {text} · at {_stamp_utc(when)}"
 
 
 def _check_route(root, route_id):
@@ -137,12 +147,61 @@ def _parse_utc(value):
     return moment if moment.tzinfo else None
 
 
+def _cycle_document(root, record):
+    """The sealed manifest of one producer cycle, or None when it cannot be read."""
+    import json
+    try:
+        import artifact_producer_store as store
+        path = store._record_cycle_manifest_path(root, record)
+        value = json.loads(path.read_text(encoding="utf-8")) if path else None
+    except Exception:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def route_completion(root, record, route_id):
+    """When ``route_id`` itself completed this cycle, or None.
+
+    A cycle another route continues is closed again by that route (§45 D-127) while the record's
+    ``completion.at`` keeps the first completion. So the route's own events decide: its
+    ``cycle.completed`` (by provenance), else its ``route.terminal.recorded`` in a cycle now completed
+    and never abandoned by it. Only when the manifest cannot be read does the record's
+    ``completion.at`` stand, and only for the route that began the cycle."""
+    document = _cycle_document(root, record)
+    if document is None:
+        completion = record.get("completion") if isinstance(record.get("completion"), dict) else {}
+        return _parse_utc(completion.get("at")) if record.get("route_id") == route_id else None
+    completed, terminal, abandoned = [], [], False
+    for event in document.get("events") or ():
+        if not isinstance(event, dict):
+            continue
+        by = (event.get("provenance") or {}).get("producer_route_id")
+        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        at = _parse_utc(event.get("recorded_at"))
+        kind = event.get("event_type")
+        if at is None:
+            continue
+        if kind == "cycle.completed" and by == route_id:
+            completed.append(at)
+        elif kind == "cycle.abandoned" and by == route_id:
+            abandoned = True
+        elif kind == "route.terminal.recorded" and route_id in (payload.get("route_id"), by):
+            terminal.append(at)
+    if completed:
+        return max(completed)
+    state = (document.get("cycle") or {}).get("state") if isinstance(document.get("cycle"), dict) else None
+    if terminal and not abandoned and state == "completed":
+        return max(terminal)
+    return None
+
+
 def route_evidence(root, route_id):
-    """The verified completion of one registered route, read from its producer cycle.
+    """The completion of one registered route, read from its producer cycle.
 
     ``{"route", "cycle", "state", "cycle_state", "completed_at"}`` for the cycle that route writes
     (``artifact_producer_routes.route_cycle_for``: its own, or its verified lineage's), else the
-    cycles it began; ``None`` when there is none. Only reads."""
+    cycles it began; ``completed_at`` is that route's own completion (``route_completion``).
+    ``None`` when there is no cycle. Only reads."""
     import json
     records = []
     try:
@@ -162,15 +221,16 @@ def route_evidence(root, route_id):
     for record in records:
         if not isinstance(record, dict):
             continue
-        completion = record.get("completion") if isinstance(record.get("completion"), dict) else {}
         row = {"route": route_id, "cycle": record.get("cycle_id"), "state": record.get("state"),
-               "cycle_state": record.get("cycle_state"), "completed_at": _parse_utc(completion.get("at"))}
+               "cycle_state": record.get("cycle_state"), "completed_at": None}
         if record.get("state") == "open":
             return row          # the work is still going on: nothing earlier stands for it
-        done = row["state"] == "sealed" and row["cycle_state"] == "completed" and row["completed_at"]
-        if done and (best is None or row["completed_at"] > best["completed_at"]):
+        if row["state"] == "sealed" and row["cycle_state"] == "completed":
+            row["completed_at"] = route_completion(root, record, route_id)
+        done = row["completed_at"] is not None
+        if done and (best is None or best["completed_at"] is None or row["completed_at"] > best["completed_at"]):
             best = row
-        elif best is None and not done:
+        elif best is None:
             best = row
     return best
 
@@ -178,40 +238,44 @@ def route_evidence(root, route_id):
 def correction_evidence(root, block):
     """Whether a job may close, from its own lines and the linked work: ``(True, facts)`` or ``(False, reason)``.
 
-    A job without a ``verify:`` line closes as before. One with it closes only on the last linked
-    route's verified completion, after it was linked, with no note written after that link.
-    Apologies, promises, memory writes or consumption, answer receipts, tool calls and earlier
-    verifications are none of these."""
+    A job without a ``verify:`` line closes as before. One with it closes only when the last linked
+    route itself completed, after it was linked and after the last ``correction:`` the person gave.
+    Progress notes do not hold it. Apologies, promises, memory writes or consumption, answer
+    receipts, tool calls and earlier completions are no evidence."""
     lines = [raw.rstrip("\r\n") for raw in block[1:]]
     if not any(_VERIFY_LINE.match(raw) for raw in lines):
         return True, None
-    routes = [(i, _ROUTE_LINE.match(raw)) for i, raw in enumerate(lines)]
-    routes = [(i, found.group(1), _parse_utc(found.group(2)) if found.group(2) else None)
-              for i, found in routes if found]
+    routes = [found for found in (_ROUTE_LINE.match(raw) for raw in lines) if found]
     if not routes:
         return False, ("it has a verify: line and no registered work is linked: "
                        "run `hearting run backlog link '<title>' <route id>` for the work that carries it")
-    last, route_id, linked = routes[-1]
-    if any(_NOTE_LINE.match(raw) for raw in lines[last + 1:]):
-        return False, (f"a note came after the last linked work ({route_id}): link the work that covers it, "
-                       "then close once that work is verified")
+    route_id = routes[-1].group(1)
+    linked = _parse_utc(routes[-1].group(2)) if routes[-1].group(2) else None
+    said = [_parse_utc(found.group(2)) for found in (_CORRECTION_LINE.match(raw) for raw in lines) if found]
+    corrected = max((when for when in said if when), default=None)
     evidence = route_evidence(root, route_id)
     if evidence is None:
-        return False, f"route {route_id} has no producer cycle, so no verified completion"
+        return False, f"route {route_id} has no producer cycle, so no completion"
     if evidence["state"] == "open":
         return False, f"route {route_id} is still running (cycle {evidence['cycle']} open)"
-    if not (evidence["state"] == "sealed" and evidence["cycle_state"] == "completed" and evidence["completed_at"]):
-        return False, (f"route {route_id} ended without a verified completion "
+    if not (evidence["state"] == "sealed" and evidence["cycle_state"] == "completed"):
+        return False, (f"route {route_id} ended without a completion "
                        f"(cycle {evidence['cycle']} {evidence['cycle_state'] or evidence['state']})")
+    if evidence["completed_at"] is None:
+        return False, (f"route {route_id}'s own completion time could not be read from cycle {evidence['cycle']}: "
+                       "link the work whose completion is recorded")
     if linked is None or evidence["completed_at"] < linked:
         return False, (f"route {route_id} completed before it was linked to this job: "
-                       "an earlier verification is not evidence for it")
+                       "an earlier completion is not evidence for it")
+    if corrected is not None and evidence["completed_at"] <= corrected:
+        return False, (f"route {route_id} completed {_stamp_utc(evidence['completed_at'])}, before the last correction "
+                       f"({_stamp_utc(corrected)}): link the work that covers it and close once that completes")
     return True, evidence
 
 
 def _evidence_words(evidence):
-    return (f"verified: {evidence['route']} cycle {evidence['cycle']} completed "
-            f"{evidence['completed_at']:%Y-%m-%dT%H:%M:%SZ}")
+    return (f"completed by linked work {evidence['route']} (cycle {evidence['cycle']}, "
+            f"{_stamp_utc(evidence['completed_at'])})")
 
 
 class _Unchanged(Exception):
@@ -291,10 +355,20 @@ def add(args):
         _hold(lock)
         for _try in range(TRIES):
             old, version = _read(path)
+            text = (old or b"").decode("utf-8", "surrogateescape")
+            same = [job for _heading, job in B.jobs(B.parse(text.splitlines()))
+                    if job["title"].strip() == args.title]
+            correction = bool(getattr(args, "route", None) or getattr(args, "verify", None)) or any(
+                value.startswith("verify:") for job in same for _name, value in job["lines"])
+            if same and correction:
+                # The same correction again, wherever it is written: one open job takes it.
+                if len(same) > 1:
+                    raise SystemExit(f'backlog: "{args.title}" is open {len(same)} times in {path}; '
+                                     "say which one by hand (nothing written)")
+                result, parsed = None, None
+                break
             result, parsed = _compose(old or b"", args, campaign, topic, now, path)
             if result is None:
-                if getattr(args, "route", None) or getattr(args, "verify", None):
-                    break       # the same request again: its criterion and work join the one open job (below)
                 return f'"{args.title}" is already open in {path} under {place}; nothing added.', parsed
             mode = version[0] if version is not None else stat.S_IMODE(os.fstat(lock.fileno()).st_mode)
             staged = []
@@ -321,9 +395,9 @@ def add(args):
             raise SystemExit(f"backlog: {path} kept changing while this job was put in (is it being edited?); nothing written")
     if result is None:
         relink = argparse.Namespace(command="link", title=args.title, route=args.route, verify=args.verify,
-                                    text=None, note=None)
+                                    correction=args.note, exact=True, text=None)
         said, parsed = _block_op(relink)
-        return f'"{args.title}" is already open in {path} under {place}; nothing added. ' + said, parsed
+        return f'"{args.title}" is already open in {path}; nothing added. ' + said, parsed
     said = f'Added "{args.title}" to {path}' if old is not None else f'Created {path} and added "{args.title}"'
     said += f" under {place}."
     if len(result) > MAX_BACKLOG_BYTES:
@@ -355,10 +429,11 @@ def _job_blocks(lines):
     return blocks
 
 
-def _find_one(lines, prefix, path):
-    """The one job block whose title starts with ``prefix``; nothing is written otherwise."""
+def _find_one(lines, prefix, path, exact=False):
+    """The one job block whose title starts with ``prefix`` (is ``prefix`` with ``exact``); nothing is written otherwise."""
     matches = [(start, end) for start, end in _job_blocks(lines)
-               if lines[start][2:].rstrip("\r\n").startswith(prefix)]
+               if (lines[start][2:].rstrip("\r\n").strip() == prefix if exact
+                   else lines[start][2:].rstrip("\r\n").startswith(prefix))]
     if len(matches) == 1:
         start, end = matches[0]
         return start, end, lines[start][2:].rstrip("\r\n").strip()
@@ -412,7 +487,7 @@ def _compose_block(old, cold, args, today, now, path, closed_path):
     """
     text = old.decode("utf-8", "surrogateescape")
     lines = text.splitlines(keepends=True)
-    start, end, title = _find_one(lines, args.title, path)
+    start, end, title = _find_one(lines, args.title, path, exact=getattr(args, "exact", False))
     block = lines[start:end]
     closed_bytes = None
     if args.command == "close":
@@ -484,15 +559,22 @@ def _compose_block(old, cold, args, today, now, path, closed_path):
         added = []
         if getattr(args, "verify", None) and not has_verify:
             added.append(f"  verify: {args.verify}" + eol)
+        said = {found.group(1) for found in (_CORRECTION_LINE.match(raw.rstrip("\r\n")) for raw in block[1:]) if found}
+        if getattr(args, "correction", None) and args.correction.strip() not in said:
+            added.append(_correction_line(args.correction.strip()) + eol)
         if args.route and args.route not in linked:
             added.append(_route_line(args.route) + eol)
         if not added:
             kept = [f"already linked to {args.route}" if args.route else "",
-                    "its verify: line is kept" if getattr(args, "verify", None) and has_verify else ""]
+                    "its verify: line is kept" if getattr(args, "verify", None) and has_verify else "",
+                    "already holds that correction" if getattr(args, "correction", None) else ""]
             raise _Unchanged(f'"{title}" ' + " and ".join(part for part in kept if part) + "; nothing written.")
         lines[end:end] = added
     else:  # note
-        lines.insert(end, _note_line(block, args.note, _eol_of(block[-1]) if block else "\n"))
+        eol = _eol_of(block[-1]) if block else "\n"
+        line = (_correction_line(args.note) + eol) if getattr(args, "as_correction", False) \
+            else _note_line(block, args.note, eol)
+        lines.insert(end, line)
     _refresh_stamp(lines, now)
     result = "".join(lines).encode("utf-8", "surrogateescape")
     after = B.parse(result.decode("utf-8", "surrogateescape").splitlines())
@@ -571,8 +653,9 @@ def _block_op(args):
     elif args.command == "state":
         said = f'Set "{title}" to state: {args.state} in {path}.'
     elif args.command == "link":
-        said = (f'Linked "{title}" to {args.route} in {path}.' if args.route
-                else f'Added the verify: line to "{title}" in {path}.')
+        said = f'Updated "{title}" in {path} (verify:, correction:, route: as given).'
+    elif getattr(args, "as_correction", False):
+        said = f'Added a correction to "{title}" in {path}.'
     else:
         said = f'Added a note to "{title}" in {path}.'
     return said + warning, parsed
@@ -598,6 +681,10 @@ def evidence(args):
                  f"cycle {row['cycle']} {row['state']}/{row['cycle_state'] or '-'}"
                  + (f" completed {row['completed_at']:%Y-%m-%dT%H:%M:%SZ}" if row.get("completed_at") else ""))
         out.append(f"route: {found.group(1)} (linked {found.group(2) or 'unknown'}) — {state}")
+    for raw in block[1:]:
+        said = _CORRECTION_LINE.match(raw.rstrip("\r\n"))
+        if said:
+            out.append(f"correction at {said.group(2)}: {said.group(1)}")
     allowed, detail = correction_evidence(root, block)
     out.append("close: allowed" + (f" ({_evidence_words(detail)})" if detail else "") if allowed
                else f"close: refused — {detail}")
@@ -657,13 +744,16 @@ def main(argv=None):
     note.add_argument("title", help="the job's exact title prefix (must match exactly one job)")
     note.add_argument("text", nargs="?", help="the note text, one line (or --note-file)")
     note.add_argument("--note-file", metavar="PATH", help="the note text from a file ('-': standard input)")
+    note.add_argument("--correction", dest="as_correction", action="store_true",
+                      help="the person said this correction again: a stamped correction: line the job's "
+                           "linked work must complete after")
     args = parser.parse_args(argv)
     if args.command == "evidence":
         return evidence(args)
     if args.command == "link":
         if args.verify is not None and (len(args.verify.splitlines()) != 1 or not args.verify.strip()):
             parser.error("the verify takes one non-empty line")
-        args.title, args.text, args.note = args.title.strip(), None, None
+        args.title, args.text, args.note, args.correction = args.title.strip(), None, None, None
         message, parsed = _block_op(args)
         counts = B.counts(parsed)
         print(f"{message} Backlog: {counts['topics']} topics · {counts['total']} items.")

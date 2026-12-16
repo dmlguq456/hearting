@@ -2973,13 +2973,16 @@ reaches it as `hearting run remote-copy`.
 - `isolate [--cwd DIR] [--writable DIR]... [--read PATH]... [--keep-env NAME]... -- CMD`
   runs CMD under bubblewrap with `--unshare-net`, `--clearenv` (only `PATH`,
   locale, `TERM`, `TZ` and the named variables pass), an empty tmpfs over the
-  person's HOME (CLI settings and tokens) and over `/tmp`, and the working folder
+  person's HOME (CLI settings and tokens), `/tmp` and `/run` (a network namespace
+  does not stop a file socket such as the session bus or a docker socket; one kept
+  elsewhere stays reachable, `unix_sockets` in the receipt), and the working folder
   bound writable. It first probes the same namespace and runs CMD only when the
   interfaces are exactly `lo` and HOME is empty. Where bubblewrap cannot nest
   (inside a Codex workspace sandbox) but this process's own namespace already
   holds `lo` alone, it runs CMD there with the same environment allow-list and an
-  empty private `HOME` variable, and the receipt says `inherited-netns` and
-  `home: private-env` (files stay readable by path). Otherwise it exits 4
+  empty private `HOME` variable (under `TMPDIR`, else the working folder), and the
+  receipt says `inherited-netns`, `home: private-env` and `unix_sockets: host`
+  (files and file sockets stay reachable by path). Otherwise it exits 4
   (`isolation-unavailable`) without running CMD. A working folder that is HOME or
   holds it is refused. Every child, library and retry inherits the namespace;
   the receipt line on stderr says what was confirmed.
@@ -2991,19 +2994,29 @@ reaches it as `hearting run remote-copy`.
   "reserve_margin_bytes"}]}`; the reader gets `REMOTE_COPY_PROVIDER`,
   `_ORGANIZATION`, `_TARGET` and prints `provider`, `organization`, `target`,
   `unit: "bytes"`, `remaining_bytes`, `observed_at`, `period_start`,
-  `period_end` and `enforced_cap_bytes`), and refuses with exit 3 and no remote
+  `period_end` and `enforced_cap_bytes`, the provider's cap for the whole command
+  with its retries; `reserve_margin_bytes` has no default and should cover the
+  production use during the transfer), and refuses with exit 3 and no remote
   call on `quota-source-unknown`, `quota-read-failed`, `quota-target-mismatch`,
   `quota-unit-unsupported`, `quota-stale`, `quota-period-expired`,
   `transfer-cap-unenforceable`, `reservation-ledger-unreadable` or
   `quota-insufficient` (cap above remaining less held reservations and margin).
   Allowed, it records a reservation of the cap, runs CMD once in its own process
-  group with `REMOTE_COPY_RESERVATION` and `REMOTE_COPY_CAP_BYTES`, and records
-  its end. An ended reservation stays held until a reading observed
-  `settle_lag_seconds` after that end; a reservation whose process vanished is
-  ended when that is seen. A retry with another client therefore waits for a
+  group with `REMOTE_COPY_RESERVATION` and `REMOTE_COPY_CAP_BYTES`, records that
+  group, waits until the whole group is gone (background children included) and
+  records the end. TERM, HUP or INT to the manager stop the group (TERM, then KILL
+  after ten seconds). A command that cannot start (`transport-start-failed`)
+  called nothing, so its reservation is cancelled at once. A reservation runs
+  while its manager or its transport group lives, so a killed manager does not
+  release a transfer still going; once both are gone it is ended when that is
+  seen. A grandchild that leaves the group with `setsid` is not followed. An
+  ended reservation stays held until a reading observed `settle_lag_seconds`
+  after that end. A retry with another client therefore waits for a
   later reading, and a concurrent run sees the first one's reservation.
   Reservations live under `${XDG_STATE_HOME:-$HOME/.local/state}/hearting/remote-copy/`;
-  `status` prints them.
+  `status` prints them. A receipt names any of `REMOTE_COPY_CONFIG`,
+  `REMOTE_COPY_STATE` or `REMOTE_COPY_BWRAP` that moved the configuration, the
+  ledger or the namespace launcher.
 - No option skips the judgment, and Hearting ships no provider reader: a byte
   count at a proxy is not a provider's metering, so it is not accepted as a cap.
   With no reader and cap, the remote copy stays closed.

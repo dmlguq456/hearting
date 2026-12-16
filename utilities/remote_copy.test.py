@@ -159,7 +159,7 @@ class RemoteCopyBase(unittest.TestCase):
         self.state = self.tmp / "state"
         self.config.write_text(json.dumps({"schema_version": 1, "providers": [
             {"provider": "fixture-db", "organization": "org-a", "quota_reader": [sys.executable, str(reader)],
-             "max_age_seconds": 300, "settle_lag_seconds": 600}]}))
+             "max_age_seconds": 300, "settle_lag_seconds": 600, "reserve_margin_bytes": 0}]}))
         self.env = {**os.environ, "HOME": str(self.home), "FIXTURE_DB_URL": self.server.url,
                     "FIXTURE_DB_TOKEN": "fixture-prod-token", "FIXTURE_QUOTA": str(self.quota),
                     "REMOTE_COPY_CONFIG": str(self.config), "REMOTE_COPY_STATE": str(self.state)}
@@ -240,6 +240,12 @@ class IsolateTest(RemoteCopyBase):
         for proc in procs:
             proc.communicate(timeout=60)
         self.assertEqual(self.server.calls, [])
+
+    def test_file_sockets_under_run_and_tmp_are_hidden(self):
+        done = self.run_tool("isolate", "--", "/bin/sh", "-c", "ls -A /run /tmp | grep -v '^/' | grep -v '^$' | grep -v home || true")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), "")
+        self.assertEqual(self.receipt(done)["unix_sockets"], "run-and-tmp-hidden")
 
     def test_folder_covering_home_is_refused(self):
         done = self.run_tool("isolate", "--cwd", str(self.home), "--", "/bin/true")
@@ -441,6 +447,125 @@ class FetchAllowedTest(RemoteCopyBase):
         self.assertEqual(self.server.calls, [])
         kept = json.loads((self.state / ledger.name).read_text())["reservations"][0]
         self.assertEqual((kept["state"], kept["end_observed"]), ("ended", "process-gone"))
+
+
+class FetchLifetimeTest(RemoteCopyBase):
+    """A reservation lives as long as its transfer, whatever happens to the managing process."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_quota(remaining=REMAINING, cap=2_000_000_000)
+        config = json.loads(self.config.read_text())
+        config["providers"][0]["settle_lag_seconds"] = 0
+        self.config.write_text(json.dumps(config))
+        self.transfer = self.work / "transfer.py"
+        self.transfer.write_text("import os,time,urllib.request\n"
+                                 "for _ in range(150):\n"
+                                 "    urllib.request.urlopen(os.environ['FIXTURE_DB_URL']+'/chunk',timeout=3)\n"
+                                 "    time.sleep(0.2)\n")
+
+    def start_fetch(self, *command):
+        # Files, not pipes: a surviving transfer would hold a pipe open and hide the manager's end.
+        self.err_path = self.tmp / f"fetch-{len(self.server.calls)}-{time.time_ns()}.err"
+        self.err_file = open(self.err_path, "w")
+        self.addCleanup(self.err_file.close)
+        return subprocess.Popen([sys.executable, str(TOOL), "fetch", "--provider", "fixture-db", "--organization",
+                                 "org-a", "--target", "db-1", "--", *command], cwd=self.work, env=self.env,
+                                stdout=subprocess.DEVNULL, stderr=self.err_file)
+
+    def wait_calls(self, count, timeout=20):
+        end = time.time() + timeout
+        while len(self.server.calls) < count and time.time() < end:
+            time.sleep(0.05)
+        self.assertGreaterEqual(len(self.server.calls), count)
+
+    def ledger_rows(self):
+        ledger, _lock = RC._ledger_paths("fixture-db", "org-a")
+        return json.loads((self.state / ledger.name).read_text())["reservations"]
+
+    def transfer_pids(self):
+        found = subprocess.run(["pgrep", "-f", str(self.transfer)], capture_output=True, text=True).stdout.split()
+        return [int(pid) for pid in found]
+
+    def test_terminate_stops_the_transfer_before_the_reservation_ends(self):
+        wrapper = self.start_fetch(sys.executable, str(self.transfer))
+        self.wait_calls(2)
+        wrapper.terminate()
+        wrapper.wait(timeout=30)
+        self.assertEqual(wrapper.returncode, 128 + 15, self.err_path.read_text())
+        self.assertEqual(self.transfer_pids(), [], "the transfer group was stopped with its manager")
+        count = len(self.server.calls)
+        time.sleep(0.6)
+        self.assertEqual(len(self.server.calls), count, "no remote call after the stop")
+        row = self.ledger_rows()[0]
+        self.assertEqual((row["state"], row["end_observed"]), ("ended", "stopped"))
+
+    def test_killed_manager_keeps_the_reservation_while_the_transfer_runs(self):
+        wrapper = self.start_fetch(sys.executable, str(self.transfer))
+        self.wait_calls(2)
+        wrapper.kill()                 # SIGKILL: nothing in the manager runs
+        wrapper.wait(timeout=30)
+        survivors = self.transfer_pids()
+        self.assertTrue(survivors, "the transfer runs on in its own session")
+        try:
+            retry = self.fetch("library")
+            receipt = self.receipt(retry)
+            self.assertEqual((receipt["reason"], receipt["held_bytes"]), ("quota-insufficient", 2_000_000_000))
+            self.assertEqual(self.ledger_rows()[0]["state"], "running", "its group still lives")
+        finally:
+            for pid in survivors:
+                with __import__("contextlib").suppress(OSError):
+                    os.killpg(pid, 9)
+        time.sleep(1.6)
+        again = self.fetch("cli")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(self.ledger_rows()[0]["end_observed"], "process-gone")
+
+    def test_background_children_keep_the_reservation(self):
+        wrapper = self.start_fetch("/bin/sh", "-c", f"{sys.executable} {self.transfer} & exit 0")
+        self.wait_calls(2)
+        self.assertIsNone(wrapper.poll(), "the manager waits for the whole group")
+        retry = self.fetch("cli")
+        self.assertEqual(self.receipt(retry)["reason"], "quota-insufficient")
+        wrapper.terminate()
+        wrapper.wait(timeout=30)
+        self.assertEqual(self.transfer_pids(), [])
+
+    def test_a_command_that_cannot_start_releases_its_reservation(self):
+        missing = self.run_tool("fetch", "--provider", "fixture-db", "--organization", "org-a", "--target", "db-1",
+                                "--", str(self.work / "no-such-client"))
+        self.assertEqual(missing.returncode, RC.EXIT_REFUSED)
+        receipt = self.receipt(missing)
+        self.assertEqual((receipt["reason"], receipt["remote_calls_started"]), ("transport-start-failed", 0))
+        self.assertNotIn("Traceback", missing.stderr)
+        fixed = self.fetch("cli")
+        self.assertEqual(fixed.returncode, 0, fixed.stderr)
+        self.assertEqual(self.receipt(fixed)["held_bytes"], 0)
+
+    def test_overrides_are_named_in_the_receipt(self):
+        done = self.fetch("cli")
+        self.assertEqual(self.receipt(done)["overrides"], ["REMOTE_COPY_CONFIG", "REMOTE_COPY_STATE"])
+
+
+class ConfigTest(RemoteCopyBase):
+    def test_margin_has_no_default(self):
+        self.set_quota(remaining=REMAINING, cap=1000)
+        config = json.loads(self.config.read_text())
+        del config["providers"][0]["reserve_margin_bytes"]
+        self.config.write_text(json.dumps(config))
+        done = self.fetch("cli")
+        receipt = self.receipt(done)
+        self.assertEqual(receipt["reason"], "quota-source-unknown")
+        self.assertIn("reserve_margin_bytes", receipt["detail"])
+        self.assertEqual(self.server.calls, [])
+
+    def test_margin_is_left_free(self):
+        self.set_quota(remaining=3000, cap=2000)
+        config = json.loads(self.config.read_text())
+        config["providers"][0]["reserve_margin_bytes"] = 1500
+        self.config.write_text(json.dumps(config))
+        self.assertEqual(self.receipt(self.fetch("cli"))["reason"], "quota-insufficient")
+        self.assertEqual(self.server.calls, [])
 
 
 class UnitTest(unittest.TestCase):

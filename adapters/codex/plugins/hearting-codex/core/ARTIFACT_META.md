@@ -512,15 +512,20 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   for a fix or a recurrence prevention that outlives the conversation, the job carries what counts as
   done, `verify: <criterion>`, and the registered work that carries it, `route: <route id> · linked
   <UTC time>`, newest last (`hearting run backlog add … --verify '<criterion>' --route <id>`, or
-  `hearting run backlog link '<title prefix>' <route id> [--verify '<criterion>']` later). The same request
-  again is the same job: `add` with the same title joins its criterion (when the job has none) and its route
-  there, and a route already linked stays one line.
+  `hearting run backlog link '<title prefix>' <route id> [--verify '<criterion>']` later). When the
+  person says the correction again, that is `correction: <words> · at <UTC time>`
+  (`hearting run backlog note '<title prefix>' '<words>' --correction`). The same request again is
+  the same job: `add` with the same exact title, in any campaign or topic, joins its criterion (when
+  the job has none), its `--note` as a correction and its route to the one open job (two open jobs
+  with that title: nothing is written), and the same route or correction stays one line.
   A later owner, a resumed route or a continuation links its own route. Such a job closes only when
-  the last linked route has a sealed producer cycle with `cycle_state: completed`, completed after it
-  was linked, and no `note` line follows that link; the `closed:` line then names that route, cycle
-  and time. An apology, a promise, a memory written or consumed, an answer received or acknowledged,
-  a tool call, a route that finished before it was linked or before a later note — none of these
-  closes it, and a refused close writes nothing and says why.
+  the last linked route itself completed — its own `cycle.completed` or `route.terminal.recorded` in
+  a sealed producer cycle with `cycle_state: completed` (the begun cycle's `completion.at` only when
+  its manifest cannot be read) — after it was linked and after the last `correction:`; the `closed:`
+  line then names that route, cycle and time. Progress notes do not hold it. An apology, a promise, a
+  memory written or consumed, an answer received or acknowledged, a tool call, a route that finished
+  before it was linked or before the last correction, or a completion whose time cannot be read —
+  none of these closes it, and a refused close writes nothing and says why.
   `hearting run backlog evidence '<title prefix>'` prints the linked work, its state and whether the
   job may close; it writes nothing. A job without `verify:` closes as before. Nothing reads free text,
   complaints, questions or apologies to open or block a job.
@@ -599,7 +604,7 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **Commands.** Beside `add`, the same tool edits one job block at a time, by exact title prefix
   (exactly one match or nothing is written): `hearting run backlog close '<title prefix>' [--text '<decision and evidence>']`
   (the block moves to `backlog-closed.md` with its `closed:` line), `hearting run backlog state '<title prefix>' <state> [--note '<text>']`,
-  `hearting run backlog note '<title prefix>' '<text>'` (the next `noteN:` line), `hearting run backlog link
+  `hearting run backlog note '<title prefix>' '<text>' [--correction]` (the next `noteN:` line, or a stamped `correction:`), `hearting run backlog link
   '<title prefix>' <route id>` (one `route:` line) and the read-only `hearting run backlog evidence '<title prefix>'`. All share `add`'s lock,
   `.backlog.md.bak` copy and whole-file swap, and no byte outside the edited block (and the `갱신` stamp) changes.
   All three read the jobs, their lines and their topics by this one rule (`utilities/backlog_items.py`)

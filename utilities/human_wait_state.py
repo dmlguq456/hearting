@@ -1817,13 +1817,19 @@ def close_signal(seat_key: str, *, sequence: int | None = None,
 # the service and the operation the question named, so the lesson about them never came up.
 RECALL_DIRECT_SECONDS = 120.0
 _RECALL_QUESTION_CHARS = 1200
-_RECALL_ANSWER_CHARS = 400
+_RECALL_ANSWER_CHARS = 4000
+_RECALL_SHORT_ANSWER = 200
 
 
 def _recall_text(question, answer):
-    """The search text: the question, then the chosen answer, each on one bounded line."""
+    """The search text: the question, then the chosen answer, each on one bounded line.
+
+    A long free answer is new words of its own: it goes first, so the probe's bounded term list
+    keeps them, and the question follows."""
     asked = " ".join(str(question or "").split())[:_RECALL_QUESTION_CHARS]
     chosen = " ".join(str(answer or "").split())[:_RECALL_ANSWER_CHARS]
+    if len(chosen) > _RECALL_SHORT_ANSWER:
+        return (chosen + "\n" + asked).strip()
     return (asked + "\n" + chosen).strip()
 
 
@@ -1879,9 +1885,12 @@ def _direct_answer_recall(harness, session_id, prompt, now):
 
     Open: the one unanswered question at its seat takes this prompt (``message_prompt_answer``).
     Closed: answered ``direct`` within ``RECALL_DIRECT_SECONDS`` with this prompt's answer
-    (``answer_sha256``). Exactly one such question, or none at all."""
+    (``answer_sha256``). Exactly one such question, or none; ``"secret"`` when any question that
+    takes it is secret or the session's question file is there but cannot be read."""
     rows, state = message_questions(harness, session_id)
-    if state != "ok" or not rows:
+    if state != "ok":
+        return "secret"         # it may hold a secret question this prompt answers
+    if not rows:
         return None
     found, seats = [], {}
     for row in rows.values():
@@ -1907,6 +1916,8 @@ def _direct_answer_recall(harness, session_id, prompt, now):
             answer = message_prompt_answer(unanswered[0], prompt)
             if answer is not None:
                 found.append((unanswered[0], answer))
+    if any(_first_question(row).get("is_secret") for row, _answer in found):
+        return "secret"
     return found[0] if len(found) == 1 else None
 
 
@@ -1945,10 +1956,13 @@ def answer_recall_query(harness, session_id, prompt, *, origin=None, now=None):
         found = _direct_answer_recall(harness, session_id, prompt, time.time() if now is None else now)
         if found is None:
             return None, ""
+        import session_tidy     # only here: most prompts answer no question
+        if session_tidy.runtime_turn_source(prompt):
+            return None, ""     # runtime blocks alone are no answer from the person (as close_signal reads it)
+        if found == "secret":
+            return "skip", ""
         row, answer = found
         question = _first_question(row)
-        if question.get("is_secret"):
-            return "skip", ""
         return "search", _recall_text(question.get("question") or row.get("question"), _joined_answer(answer))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None, ""

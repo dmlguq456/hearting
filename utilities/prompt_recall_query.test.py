@@ -132,6 +132,33 @@ class AnswerRecallQueryTest(unittest.TestCase):
         origin = {"kind": "human-answer", "question_answers": [binding]}
         self.assertEqual(waits.answer_recall_query("codex", sealed, "answer notice", origin=origin), ("skip", ""))
 
+    def test_a_secret_question_beside_another_keeps_the_input_unsearched(self):
+        import session_tidy as tidy
+        sid = "secret-two-seats"
+        self.f.ask("codex", sid, text="운영 토큰을 입력하세요", secret=True)
+        other = tidy.session_seat(tidy.Seat("pane", "question-seat-free", pane="fixture:p3", harness="codex"),
+                                  "codex", sid)
+        waits.register_message("codex", sid, other, "메모를 남길까요?", sequence=0, cwd=str(self.f.root))
+        self.assertEqual(self.decide("codex", sid, "tok-SECRET-321"), ("skip", ""))
+
+    def test_an_unreadable_question_file_searches_nothing(self):
+        sid = "broken-file"
+        self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])
+        path = waits._questions_path("codex", sid)
+        path.write_text("{broken")
+        self.assertEqual(self.decide("codex", sid, "1"), ("skip", ""))
+
+    def test_runtime_blocks_and_long_answers(self):
+        sid = "free-text"
+        self.f.ask("codex", sid, text="운영 사본을 어디에 둘까요?")
+        notice = "<task-notification>\n<task-id>x</task-id>\n<status>completed</status>\n</task-notification>"
+        self.assertEqual(self.decide("codex", sid, notice), (None, ""))
+        long = "서버의 격리 폴더에 두고 " * 20 + "Turso 전체 복제는 하지 마"
+        action, text = self.decide("codex", sid, long)
+        self.assertEqual(action, "search")
+        self.assertTrue(text.startswith("서버의 격리 폴더"), "a long answer goes first")
+        self.assertIn("Turso 전체 복제는 하지 마", text, "its end is kept")
+
     def test_superseded_answer_gets_no_question_context(self):
         sid = "superseded"
         signal, envelope = self.f.ask("codex", sid, text=QUESTION, choices=[ANSWER, OTHER])

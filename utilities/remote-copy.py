@@ -100,7 +100,13 @@ def _whole(value, field, *, positive=False):
     return value
 
 
+OVERRIDES = ("REMOTE_COPY_CONFIG", "REMOTE_COPY_STATE", "REMOTE_COPY_BWRAP")
+
+
 def _emit(receipt, path=None):
+    overrides = sorted(name for name in OVERRIDES if name in os.environ)
+    if overrides:
+        receipt = {**receipt, "overrides": overrides}
     line = json.dumps(receipt, ensure_ascii=False, sort_keys=True)
     print("remote-copy: " + line, file=sys.stderr, flush=True)
     if path:
@@ -125,7 +131,11 @@ def _covers(root, path):
 
 
 def sandbox_argv(bwrap, *, cwd, writable=(), reads=(), keep_env=(), environ=None):
-    """The bubblewrap prefix: no network but loopback, no inherited environment, an empty HOME."""
+    """The bubblewrap prefix: no network but loopback, no inherited environment, an empty HOME.
+
+    ``/tmp`` and ``/run`` are empty too: a network namespace does not stop a file socket (the
+    session bus, a docker socket, a local proxy), so the usual places for them are hidden. A
+    file socket kept elsewhere stays reachable, and the receipt says so (``unix_sockets``)."""
     environ = os.environ if environ is None else environ
     home = Path(environ.get("HOME") or str(Path.home())).resolve(strict=False)
     binds = [Path(cwd).resolve(strict=True), *(Path(p).resolve(strict=True) for p in writable)]
@@ -133,7 +143,7 @@ def sandbox_argv(bwrap, *, cwd, writable=(), reads=(), keep_env=(), environ=None
         if root == Path("/") or _covers(root, home):
             raise Refusal("isolation-root-covers-home", root=str(root))
     argv = [bwrap, "--die-with-parent", "--new-session", "--unshare-net", "--unshare-ipc",
-            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run"]
     if home != Path("/") and home.is_dir():
         # The person's HOME holds CLI settings and tokens: an empty one stands in its place.
         argv += ["--tmpfs", str(home)]
@@ -211,7 +221,10 @@ def isolate(args):
             if own != ["lo"]:
                 raise Refusal("isolation-unavailable", detail=unavailable, interfaces=own)
             Path(cwd).resolve(strict=True)
-            private_home = tempfile.mkdtemp(prefix="remote-copy-home-", dir=cwd)
+            try:
+                private_home = tempfile.mkdtemp(prefix="remote-copy-home-")
+            except OSError:
+                private_home = tempfile.mkdtemp(prefix="remote-copy-home-", dir=cwd)
     except Refusal as refusal:
         receipt.update(outcome="refused", reason=refusal.reason, **refusal.facts, ran=False)
         _emit(receipt, args.receipt)
@@ -222,11 +235,12 @@ def isolate(args):
         return EXIT_UNAVAILABLE
     receipt.update(network_interfaces=["lo"], environment="allow-list", kept_env=sorted(set(args.keep_env)), ran=True)
     if prefix is not None:
-        receipt.update(isolation="os-netns", home="private-empty")
+        receipt.update(isolation="os-netns", home="private-empty", unix_sockets="run-and-tmp-hidden")
         done = subprocess.run([*prefix, "--", *args.command])
     else:
         # The person's files stay readable by path here; only the HOME variable is private.
-        receipt.update(isolation="inherited-netns", home="private-env", bwrap=unavailable)
+        receipt.update(isolation="inherited-netns", home="private-env", unix_sockets="host",
+                       private_home=private_home, bwrap=unavailable)
         try:
             done = subprocess.run(args.command, cwd=cwd, env=_inherited_env(args.keep_env, private_home))
         finally:
@@ -283,14 +297,15 @@ def provider_entry(provider, organization):
         raise Refusal("quota-source-unknown", config=str(path), detail="quota_reader is not an argv list")
 
     def bounded(name, default, low, high):
+        # A margin has no default: it is the production use the transfer must leave room for.
         number = entry.get(name, default)
         if type(number) is not int or not low <= number <= high:
-            raise Refusal("quota-source-unknown", config=str(path), detail=f"{name} out of range")
+            raise Refusal("quota-source-unknown", config=str(path), detail=f"{name} missing or out of range")
         return number
     return {"quota_reader": reader,
             "max_age_seconds": bounded("max_age_seconds", DEFAULT_MAX_AGE_SECONDS, 1, 3600),
             "settle_lag_seconds": bounded("settle_lag_seconds", DEFAULT_SETTLE_LAG_SECONDS, 0, 7 * 86400),
-            "reserve_margin_bytes": bounded("reserve_margin_bytes", 0, 0, 1 << 62),
+            "reserve_margin_bytes": bounded("reserve_margin_bytes", None, 0, 1 << 62),
             "reader_timeout_seconds": bounded("reader_timeout_seconds", DEFAULT_READER_TIMEOUT_SECONDS, 1, 300)}
 
 
@@ -392,9 +407,29 @@ def _process_start(pid):
         return None
 
 
+def _group_alive(pgid, leader_start):
+    """Whether the transport's process group still has a member.
+
+    The kernel does not hand a process-group id to a new process while that group has members, so a
+    live leader with another start time means the old group is gone and its number was reused."""
+    if type(pgid) is not int or pgid <= 1:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    start = _process_start(pgid)
+    return start is None or leader_start is None or start == leader_start
+
+
 def _alive(row):
+    """A reservation runs while its managing process or its transport's process group lives."""
     pid = row.get("pid")
-    return type(pid) is int and pid > 0 and _process_start(pid) == row.get("pid_start")
+    if type(pid) is int and pid > 0 and _process_start(pid) == row.get("pid_start"):
+        return True
+    return _group_alive(row.get("pgid"), row.get("pgid_start"))
 
 
 def settle(ledger, reading, entry, now):
@@ -414,7 +449,8 @@ def settle(ledger, reading, entry, now):
         if row.get("state") in ("running", "ended"):
             held += int(row.get("cap_bytes") or 0)
     ledger["reservations"] = [row for row in ledger["reservations"]
-                              if row.get("state") != "settled" or now - row.get("settled_at", now) < 30 * 86400]
+                              if row.get("state") not in ("settled", "cancelled")
+                              or now - row.get("settled_at", now) < 30 * 86400]
     return held
 
 
@@ -452,26 +488,74 @@ def fetch(args):
     receipt.update(reservation=reservation["id"])
     env = {**os.environ, "REMOTE_COPY_RESERVATION": reservation["id"],
            "REMOTE_COPY_CAP_BYTES": str(reservation["cap_bytes"])}
-    process = subprocess.Popen(args.command, env=env, start_new_session=True)
-    code = None
-    try:
-        code = process.wait()
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.killpg(process.pid, signal.SIGTERM)
-        with contextlib.suppress(Exception):
-            process.wait(timeout=10)
-        raise
-    finally:
+
+    def mark(**fields):
         with contextlib.suppress(Refusal, OSError), _locked(lock_path):
             ledger = _load_ledger(ledger_path, args.provider, args.organization)
             for row in ledger["reservations"]:
                 if row.get("id") == reservation["id"] and row.get("state") == "running":
-                    row.update(state="ended", ended_at=_now(), exit_code=code)
+                    row.update(**fields)
             _write_ledger(ledger_path, ledger)
-    receipt.update(outcome="ran", exit_code=code, reservation_state="ended-unsettled")
-    _emit(receipt, args.receipt)
-    return code
+
+    previous = {sig: signal.signal(sig, _stop) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        try:
+            process = subprocess.Popen(args.command, env=env, start_new_session=True)
+        except OSError as exc:
+            # Nothing ran, so nothing remote was called: the reservation goes at once.
+            mark(state="cancelled", settled_at=_now(), cancelled="transport-start-failed")
+            receipt.update(outcome="refused", reason="transport-start-failed", detail=str(exc),
+                           remote_calls_started=0)
+            _emit(receipt, args.receipt)
+            return EXIT_REFUSED
+        pgid = process.pid
+        mark(pgid=pgid, pgid_start=_process_start(pgid))
+        code = stopped = None
+        try:
+            code = process.wait()
+            # Background children the command left behind are still the transfer.
+            while _group_alive(pgid, None):
+                time.sleep(0.5)
+        except (_Stopped, KeyboardInterrupt) as exc:
+            stopped = getattr(exc, "signum", signal.SIGINT)
+            _stop_group(pgid, process)
+        if _group_alive(pgid, None):
+            receipt.update(outcome="stopped", reservation_state="running-group-left", signal=stopped)
+        else:
+            mark(state="ended", ended_at=_now(), exit_code=code, end_observed="stopped" if stopped else "exited")
+            receipt.update(outcome="stopped" if stopped else "ran", exit_code=code,
+                           reservation_state="ended-unsettled", **({"signal": stopped} if stopped else {}))
+        _emit(receipt, args.receipt)
+        return 128 + stopped if stopped else code
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+class _Stopped(Exception):
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _stop(signum, _frame):
+    raise _Stopped(signum)
+
+
+def _stop_group(pgid, process, grace=10.0):
+    """Stop the whole transport group: TERM, then KILL what is left after ``grace`` seconds."""
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    end = time.monotonic() + grace
+    while time.monotonic() < end and _group_alive(pgid, None):
+        with contextlib.suppress(Exception):
+            process.wait(timeout=0.2)
+        time.sleep(0.1)
+    if _group_alive(pgid, None):
+        with contextlib.suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            process.wait(timeout=5)
 
 
 def status(args):

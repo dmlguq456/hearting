@@ -713,13 +713,14 @@ A restore check on a copy already at hand and a fresh full copy of a remote
 service are two different jobs, and consent to the first is not consent to the
 second's charges, quota overage or read stop. A local check runs through
 `hearting run remote-copy isolate -- <command>`: the command and every process
-it starts get loopback only, an allow-listed environment and an empty HOME, so no
-production connection or credential is reachable, and the tool runs nothing
-when it cannot confirm that namespace. A full remote copy runs only through
+it starts get loopback only, an allow-listed environment, an empty HOME and empty
+`/run` and `/tmp`, so no network connection, no CLI token in HOME and no usual
+file socket is reachable (a file socket kept elsewhere still is), and the tool
+runs nothing when it cannot confirm that namespace. A full remote copy runs only through
 `hearting run remote-copy fetch`, which starts the transfer after the person's
 configured quota reader reports, for the same provider, organization and target,
 a fresh remaining amount and a provider-enforced cap that fits beside every other
-reservation of that organization; otherwise nothing remote is called and only the
+reservation and the configured margin of that organization; otherwise nothing remote is called and only the
 local part is done, with the freshness the copy could not prove reported as
 unfinished. A displayed database size, one database's usage or an earlier month's
 limit is no such reading. The guarantee covers what runs through the tool; it
