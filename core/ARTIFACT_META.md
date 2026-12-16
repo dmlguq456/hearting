@@ -738,6 +738,43 @@ read, so a large one (or `"dir": "~"`, which lists the whole home folder) never
 holds the copy; one not counted in time shows that instead of a size. A folder
 with a hand-over mark the record lacks is listed apart and not counted.
 
+**Registering on Cairn.** With `~/.config/hearting/cairn-register.json`
+(under `$XDG_CONFIG_HOME/hearting/` when that is absolute, as for `show.json`:
+`{"schema_version": 1, "cli_path": "<Cairn's .mjs>", "server_root": "<its
+server folder>"}`, and `"synthetic": true` only in isolated tests), each
+hand-over registers its version on the Cairn server of the same host with one
+command, `node <cli_path> register --root <server_root> --request <file>`
+(contract `cairn.instant-registration/v1`), and makes no laptop copy over ssh:
+Cairn alone brings files to the laptop, so no laptop line or link is printed.
+The request carries the artifact ID and version ID above; a label (`v1`, `v2`,
+... in the order this host first saw the artifact's versions) and the time it
+first saw the version, both fixed then; the project (the artifact root's
+repository ID and the project name); the work (the campaign, or the project's
+one unsorted work: Hearting has no unit above the campaign yet); the page title;
+`--kind` (a document by default); and what the person is asked, `--ask
+review|select|approve` (a new result by default) with `--reason` (a default
+line per kind otherwise). The same artifact asked the same way keeps one
+attention ID across versions, and one registration ID stands for one
+(artifact, version, attention). Only the files this hand-over chose go, beside
+the request; journals, reports, reviews, session records, `show.json`, the
+access log and absolute paths never do, and a source under `/tmp`, `/var/tmp`
+or `/dev/shm` is not registered. Before the first call the request and a real
+copy of the files are fixed in `~/.local/state/hearting/show/cairn/pending/
+<registration ID>/` (0700, files 0600) and checked against the manifest before
+every call; a copy that differs is not registered as that version. Exit 0 with
+`ok`, `stored` or `duplicate`, the same registration ID and a positive
+sequence counts as received: the fixed copy is removed and `bundles.json`
+keeps the registration ID, sequence and time. Exit 2 or 4 is kept as refused
+with Cairn's reason and is not repeated by itself; anything else (busy, a
+failed or missing command, no answer in time, an unreadable answer or another
+ID) waits, and every later `hearting show` and `--status` first tries what
+waits once more, within a time limit and with the same request (no daemon, no
+polling). The same version handed again once received calls nothing. Received
+on the server is not arrived on the laptop. Without the file nothing above
+changes; a file that cannot be used is one setting-error line, nothing is
+registered or guessed, no laptop copy is made and what waits is left as it is.
+`harness config status` reads the file beside `show.json`.
+
 **After a reboot** the server starts again at the next `hearting show` or
 `--status`, at the same address. No boot unit is installed: that would add an
 installation surface for every user, and the next command already revives it.

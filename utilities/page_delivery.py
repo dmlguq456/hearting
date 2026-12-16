@@ -26,7 +26,10 @@ step waits on it and nothing refuses work because of it. The server starts
 again at the next ``hearting show`` or ``--status``; no boot unit is installed.
 Each laptop copy also rewrites the laptop folder's one-page list
 (``delivery_index.py``) inside the same ssh calls; a list that cannot be
-written is one output line and never fails the hand-over.
+written is one output line and never fails the hand-over. With
+``~/.config/hearting/cairn-register.json`` the hand-over registers the version
+on this host's Cairn server instead of copying it to the laptop
+(``cairn_register.py``); without that file nothing here changes.
 """
 from __future__ import annotations
 
@@ -63,6 +66,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_identity  # noqa: E402
 import artifact_nofollow as nofollow  # noqa: E402
 import artifact_viewer as viewer  # noqa: E402
+import cairn_register  # noqa: E402
 import delivery_index as index_page  # noqa: E402
 
 PROTOCOL = 'hearting-show/v1'
@@ -494,7 +498,7 @@ def _bundle_id(token: str) -> str:
 
 
 def register(state: Path, root: Path, entry: str, name: str | None, files: dict[str, int],
-             from_page: bool, laptop: bool = False) -> dict:
+             from_page: bool, laptop: bool = False, asked: dict | None = None) -> dict:
     """Add or refresh a bundle; handing the same folder (or page) again keeps its address and name."""
     bundles = _registry(state)
     now = time.time()
@@ -510,10 +514,16 @@ def register(state: Path, root: Path, entry: str, name: str | None, files: dict[
     except Exception:
         record.pop('about', None)
     record.pop('only', None)
+    # What the person is asked (`--ask`, `--reason`, `--kind`): kept for Cairn, recorded even without it.
+    if asked:
+        record['asked'] = asked
+    else:
+        record.pop('asked', None)
     # The last copy was of earlier content: until this hand-over's copy is
     # compared, the laptop has not been confirmed (an interrupted or removed
     # copy must not keep reading "arrived").
     record.pop('laptop', None)
+    record.pop('cairn', None)       # likewise: the last registration was of earlier content
     if laptop:
         record['laptop'] = {'state': 'missing', 'reason': 'pending', 't': now}
     if from_page:
@@ -1824,14 +1834,18 @@ def browser_seen(rows: list[dict], bundle: dict) -> dict | None:
     return seen[-1] if seen else None
 
 
-def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None) -> dict:
-    """One bundle's links and states, the same for `show` and `--status` (`index`: `show` only)."""
+def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None, cairn=False) -> dict:
+    """One bundle's links and states, the same for `show` and `--status` (`index`: `show` only).
+
+    With Cairn set up (`cairn`), Cairn alone brings files to the laptop: no
+    laptop line or link is given, and the registration's line is.
+    """
     browser = browser_seen(rows, bundle)
-    laptop = bundle.get('laptop')
+    laptop = None if cairn else bundle.get('laptop')
     if laptop and laptop.get('t', 0) < bundle.get('updated', 0):
         # A copy of earlier content (an older record): this hand-over's copy is unconfirmed.
         laptop = {'state': 'missing', 'reason': 'pending', 't': bundle.get('updated', 0)}
-    current = bundle.get('laptop_current') if isinstance(bundle.get('laptop_current'), dict) else None
+    current = bundle.get('laptop_current') if isinstance(bundle.get('laptop_current'), dict) and not cairn else None
     states = []
     if browser:
         states.append('opened')
@@ -1843,7 +1857,8 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         'url': f'http://localhost:{port}' + _url_path(bundle, bundle['entry']),
         'laptop': laptop, 'browser': browser, 'states': states or ['pending'],
         # absent: the laptop never said; null: it said nothing whole opens there
-        **({'laptop_current': bundle['laptop_current']} if 'laptop_current' in bundle else {}),
+        **({'laptop_current': bundle['laptop_current']} if 'laptop_current' in bundle and not cairn else {}),
+        **({'cairn': {k: v for k, v in _obj(bundle.get('cairn')).items() if k != 'token'} or None} if cairn else {}),
         'checks': sum(1 for r in rows if r.get('id') == bundle['id'] and r.get('kind') == 'check'),
         'source_present': os.path.isdir(bundle['source']),
     }
@@ -1885,6 +1900,8 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         # The new copy has not been checked there: only the copy checked before opens.
         if laptop.get('state') != 'arrived' and current and current.get('url'):
             lines.append('  ' + t('show.laptop.kept', url=current['url']))
+    if cairn and cairn_register.line(_obj(bundle.get('cairn')), t):
+        lines.append('  ' + cairn_register.line(_obj(bundle.get('cairn')), t))
     lines.append('  ' + t('show.state', state=' · '.join(t('show.state.' + s) for s in report['states'])))
     report['text'] = lines
     return report
@@ -1902,11 +1919,56 @@ def _server_line(server: dict, t) -> list[str]:
     return lines
 
 
+# ---------------------------------------------------------------- Cairn
+
+def _settle_cairn(state: Path, results: list[dict], own: dict | None = None) -> None:
+    """Keep each registration's outcome on its page's record; a newer hand-over's is never replaced."""
+    if not results and own is None:
+        return
+    with _locked(state):
+        bundles = _registry(state)
+        for result in results + ([own] if own else []):
+            record = bundles.get(result.get('token'))
+            if record is not None and (result is own or _obj(record.get('cairn')).get('registration_id')
+                                       == result.get('registration_id')):
+                record['cairn'] = {k: v for k, v in result.items() if k != 'token'}
+        _save_registry(state, bundles)
+
+
+def _cairn_hand_over(state: Path, setting: dict, bundle: dict, root: Path, files: dict[str, int],
+                     asked: dict, t) -> list[dict]:
+    """Register this hand-over's version on Cairn; returns the earlier waiting ones tried first."""
+    try:
+        content = content_manifest(root, files)
+    except OSError:
+        content = None
+    entry_sha = {row['path']: row['sha256'] for row in _obj(content).get('files', [])}.get(bundle['entry'])
+    about = _obj(bundle.get('about'))
+    where = provenance(bundle['source'], bundle['entry'], entry_sha, about)
+    origin = {**{k: v for k, v in _obj(where.get('source')).items() if k in ('repository_id', 'root_id')},
+              **{k: v for k, v in _obj(where.get('work')).items() if k == 'campaign_id'}}
+    own, retried = cairn_register.hand_over(
+        cairn_register.Store(state), setting, bundle=bundle, content=content, origin=origin, asked=asked, t=t,
+        artifact_id=artifact_ref(bundle['source'], bundle['entry'], entry_sha)['artifact_id'], about=about)
+    bundle['cairn'] = own
+    _settle_cairn(state, retried, own)
+    return retried
+
+
+def _cairn_lines(setting: dict, retried: list[dict], t) -> list[str]:
+    """The setting error, and earlier registrations this command got received or refused."""
+    lines = [cairn_register.setting_line(setting, t)]
+    lines += [cairn_register.line(r, t) for r in retried if r.get('state') in ('accepted', 'fix')]
+    return [line for line in lines if line]
+
+
 # ---------------------------------------------------------------- commands
 
-def cmd_show(target: str, name: str | None, as_json: bool) -> int:
+def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = None) -> int:
     t = _translator()
     config = read_config()
+    cairn = cairn_register.load()
+    cairn_on = cairn['state'] != 'absent'      # set up (even when unusable): no laptop copy over ssh
     root, entry, from_page = resolve_target(target)
     if name is not None and not NAME_RE.fullmatch(name):
         raise ShowError(f'--name {name!r}: use English letters, digits, ".", "_" or "-" (up to 64)')
@@ -1918,10 +1980,11 @@ def cmd_show(target: str, name: str | None, as_json: bool) -> int:
         return 3
     state = state_dir()
     with _locked(state):
-        bundle = register(state, root, entry, name, files, from_page, laptop=bool(config.get('laptop')))
+        bundle = register(state, root, entry, name, files, from_page, laptop=bool(config.get('laptop')) and not cairn_on,
+                          asked=asked)
         server = ensure_server(state)
     check = self_check(server['port'], bundle, root, files)
-    laptop = config.get('laptop')
+    laptop = None if cairn_on else config.get('laptop')
     index = None
     if laptop:
         def page(folders, laptop_dir, outcome):
@@ -1948,14 +2011,16 @@ def cmd_show(target: str, name: str | None, as_json: bool) -> int:
         bundle['laptop'] = result
     else:
         bundle.pop('laptop', None)
-    report = describe(bundle, server['port'], read_log(state), t, check=check, index=index)
+    retried = _cairn_hand_over(state, cairn, bundle, root, files, asked or {}, t) if cairn['state'] == 'valid' else []
+    report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn_on)
     if as_json:
         print(json.dumps({'server': server, 'bundle': {k: v for k, v in report.items() if k != 'text'},
                           'self_check': {'ok': check[0], 'failed': check[1], 'checked': check[2]},
-                          'laptop_index': index, 'warnings': warnings},
+                          'laptop_index': index, 'warnings': warnings,
+                          **({'cairn': cairn_register.report(cairn, retried)} if cairn_on else {})},
                          ensure_ascii=False, indent=1))
     else:
-        print('\n'.join(_server_line(server, t) + report['text']))
+        print('\n'.join(_server_line(server, t) + _cairn_lines(cairn, retried, t) + report['text']))
         for line in warnings:
             print('  ' + t('show.warning', text=line))
         print(t('show.next', id=bundle['id']))
@@ -1965,9 +2030,17 @@ def cmd_show(target: str, name: str | None, as_json: bool) -> int:
 def cmd_status(ref: str | None, as_json: bool) -> int:
     t = _translator()
     read_config()
+    cairn = cairn_register.load()
+    cairn_on = cairn['state'] != 'absent'
     state = state_dir()
+    retried = []
+    if cairn['state'] == 'valid':       # what still waits is tried once more first
+        retried = cairn_register.sweep(cairn_register.Store(state), cairn)
+        _settle_cairn(state, retried)
+    extra = {'cairn': cairn_register.report(cairn, retried)} if cairn_on else {}
     if not _registry(state):
-        print(json.dumps({'server': None, 'bundles': []}) if as_json else t('show.none'))
+        print(json.dumps({'server': None, 'bundles': [], **extra}) if as_json
+              else '\n'.join(_cairn_lines(cairn, retried, t) + [t('show.none')]))
         return 0
     with _locked(state):
         server = ensure_server(state)
@@ -1979,12 +2052,12 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
             raise ShowError(f'{ref}: no page handed over under that id, name or path')
     bundles = sorted(bundles, key=lambda b: b.get('updated', 0), reverse=True)[:10]
     rows = read_log(state)
-    reports = [describe(b, server['port'], rows, t) for b in bundles]
+    reports = [describe(b, server['port'], rows, t, cairn=cairn_on) for b in bundles]
     if as_json:
-        print(json.dumps({'server': server, 'bundles': [{k: v for k, v in r.items() if k != 'text'} for r in reports]},
-                         ensure_ascii=False, indent=1))
+        print(json.dumps({'server': server, 'bundles': [{k: v for k, v in r.items() if k != 'text'} for r in reports],
+                          **extra}, ensure_ascii=False, indent=1))
         return 0
-    lines = _server_line(server, t)
+    lines = _server_line(server, t) + _cairn_lines(cairn, retried, t)
     for report in reports:
         lines += report['text']
     if not reports:
@@ -2002,6 +2075,10 @@ def main(argv=None) -> int:
     parser.add_argument('--name', help='English folder name on the laptop and in the address')
     parser.add_argument('--status', action='store_true', help='show handed pages and whether a browser opened them')
     parser.add_argument('--json', action='store_true', help='machine-readable output')
+    parser.add_argument('--ask', choices=cairn_register.ASKS,
+                        help='what the person is asked about it (Cairn); a new result to look at when left out')
+    parser.add_argument('--reason', help='one line on why the person should look (Cairn)')
+    parser.add_argument('--kind', choices=cairn_register.KINDS, help='what it is (Cairn); document when left out')
     parser.add_argument('--serve', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--state', help=argparse.SUPPRESS)
     try:
@@ -2013,7 +2090,9 @@ def main(argv=None) -> int:
     try:
         if args.status or not args.target:
             return cmd_status(args.target, args.json)
-        return cmd_show(args.target, args.name, args.json)
+        asked = {key: value for key, value in (('ask', args.ask), ('reason', ' '.join((args.reason or '').split())),
+                                               ('kind', args.kind)) if value}
+        return cmd_show(args.target, args.name, args.json, asked)
     except ShowError as exc:
         print('hearting show: ' + str(exc), file=sys.stderr)
         return 2
