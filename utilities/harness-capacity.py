@@ -555,6 +555,30 @@ def capacity_scores(*, stale_after: int = 3600, now: float | None = None) -> dic
     return capacity_report(stale_after=stale_after, now=now)["scores"]
 
 
+def cached_scores(*, stale_after: int = 3600, now: float | None = None) -> dict[str, float | None]:
+    """The scores ``capacity_report`` would start from, read without any probe: the manual setting,
+    the shared usage cache and Claude's local taps. ``None`` where nothing fresh is known. For a
+    notice printed before anything starts, which must neither wait on a network nor write a cache."""
+    now = time.time() if now is None else now
+    manual = _manual_scores()
+    scores: dict[str, float | None] = {}
+    for name in ("claude", "codex", "opencode"):
+        if name in manual:
+            scores[name] = manual[name]
+            continue
+        try:
+            if name == "claude":
+                score, _source = _claude_cache_score(now, stale_after)
+                if score is None:
+                    score, _freshness = _claude_capacity_reading(now, stale_after)
+            else:
+                score, _source = _cached_score(name, now, stale_after)
+        except Exception:  # noqa: BLE001 -- an unreadable cache is an unknown gauge
+            score = None
+        scores[name] = score
+    return scores
+
+
 def refresh_gauges(now: float | None = None) -> dict[str, dict]:
     """Probe every networked gauge once and leave the result in the shared
     cache: a hit is written through by the probe itself, a miss bumps

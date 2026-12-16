@@ -84,10 +84,10 @@ hooks.dispose?.({silent: true});
                                     env=env, text=True, capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_a_known_child_session_is_probed_without_the_reply_language_line(self):
+    def test_a_known_child_session_is_probed_as_a_subagent_and_no_language_line_is_added(self):
         # The real candidate hook runs; every other helper is stubbed.
         with ExitStack() as stack:
-            raw = fixture_tempdir(stack, prefix="opencode-reply-language-")
+            raw = fixture_tempdir(stack, prefix="opencode-subagent-probe-")
             script = '''import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
@@ -108,7 +108,7 @@ const hooks = await AgentHarnessGuards({directory: process.env.HOME, worktree: p
 const created = info => hooks.event({event: {type: "session.created", properties: {info}}});
 await created({id: "ses_root"});
 await created({id: "ses_kid", parentID: "ses_root"});
-for (const [sid, child, count] of [["ses_root", false, 1], ["ses_kid", true, 0]]) {
+for (const [sid, child] of [["ses_root", false], ["ses_kid", true]]) {
   await hooks["chat.message"]({sessionID: sid, messageID: "m-" + sid},
     {parts: [{type: "text", text: "hi"}]});
   const output = {system: []};
@@ -116,7 +116,7 @@ for (const [sid, child, count] of [["ses_root", false, 1], ["ses_kid", true, 0]]
   const probe = probes.filter(args => args.includes(sid));
   assert.equal(probe.length, 1, sid);
   assert.equal(probe[0].includes("--subagent"), child, sid);
-  assert.equal(output.system.join("\\n").split("사람에게 보이는 글은 한국어로").length - 1, count, sid);
+  assert.ok(!output.system.join("\\n").includes("사람에게 보이는 글"), sid);
 }
 hooks.dispose?.({silent: true});
 '''

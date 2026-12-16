@@ -278,6 +278,22 @@
    "en": "Finished with failures or unfinished work (below)",
    "ko": "끝남 — 실패·못 한 것 있음(아래)"
   },
+  "completion.review_same_model": {
+   "en": "Reviewed with the producer's own model: {items}",
+   "ko": "만든 쪽과 같은 모델로 한 검토: {items}"
+  },
+  "completion.review_same_model_none": {
+   "en": "{node} ({model}, no other usable model)",
+   "ko": "{node} ({model} · 쓸 수 있는 다른 모델 없음)"
+  },
+  "completion.review_same_model_selected": {
+   "en": "{node} ({model}, the selected tier or model kept)",
+   "ko": "{node} ({model} · 고른 등급 · 모델 그대로)"
+  },
+  "completion.review_same_model_unchecked": {
+   "en": "{node} ({model}, ran on the same model)",
+   "ko": "{node} ({model} · 같은 모델로 돎)"
+  },
   "completion.tier_note": {
    "en": "Ran below the selected tier: {items}",
    "ko": "고른 등급보다 낮게 돈 단계: {items}"
@@ -2450,6 +2466,42 @@
    "en": "Session details",
    "ko": "세션 상세"
   },
+  "fleet.session_panel.direction_decided": {
+   "en": "decided {n}",
+   "ko": "정한 것 {n}"
+  },
+  "fleet.session_panel.direction_declined": {
+   "en": "proposal declined",
+   "ko": "제안 거절"
+  },
+  "fleet.session_panel.direction_meta": {
+   "en": "frame · {n} to ask",
+   "ko": "frame · 물을 것 {n}"
+  },
+  "fleet.session_panel.direction_need": {
+   "en": "needs answer",
+   "ko": "답 필요"
+  },
+  "fleet.session_panel.direction_need_line": {
+   "en": "answer:",
+   "ko": "답 필요:"
+  },
+  "fleet.session_panel.direction_next": {
+   "en": "next work:",
+   "ko": "이어진 작업:"
+  },
+  "fleet.session_panel.direction_on_behalf": {
+   "en": "decided for you",
+   "ko": "대신 정함"
+  },
+  "fleet.session_panel.direction_remaining": {
+   "en": "still open:",
+   "ko": "남은 쟁점:"
+  },
+  "fleet.session_panel.direction_untitled": {
+   "en": "direction check",
+   "ko": "방향 확인"
+  },
   "fleet.session_panel.direction_wait": {
    "en": "waiting for direction",
    "ko": "방향 확인 대기"
@@ -4058,10 +4110,6 @@
    "en": "Waiting for your answer. Reply in Fleet, or in this session with a choice number or the choice's wording.",
    "ko": "질문 대기 중입니다. Fleet에서 답하거나 이 창에 선택지 번호나 선택지 문구로 답해 주세요."
   },
-  "reply.input_line": {
-   "en": "Write everything the person sees in {language}, including short notes between tool calls; keep code and identifiers as written.",
-   "ko": "사람에게 보이는 글은 {language}로 씁니다(도구 호출 사이의 짧은 글도 포함). 코드와 식별자는 그대로 둡니다."
-  },
   "reply.summary_line": {
    "en": "Write the summary in {language}; keep code and identifiers as written.",
    "ko": "요약을 {language}로 써 주세요. 코드와 식별자는 그대로 둡니다."
@@ -4466,6 +4514,10 @@
    "en": "frame assembles and proposes the direction and route",
    "ko": "frame이 방향과 경로를 조립해 제안합니다"
   },
+  "route.card.harness_choice": {
+   "en": "Harness: {target} {named} (named) · automatic allocation would pick {automatic} now — usage left {usage}",
+   "ko": "하네스: {target} {named}(지정) · 지금 자동 배분이면 {automatic} — 남은 사용량 {usage}"
+  },
   "route.card.header": {
    "en": "[Route] {capability} · {shape}({intensity}) {graph} · route {route_id} · origin compose · human gate {gates}",
    "ko": "[경로] {capability} · {shape}({intensity}) {graph} · route {route_id} · origin compose · 사람 게이트 {gates}"
@@ -4493,6 +4545,14 @@
   "route.card.plan_inherited": {
    "en": " (inherited)",
    "ko": " (상속)"
+  },
+  "route.card.review_model": {
+   "en": "Review: {node} on {harness} — same {model} as its producer ({producer}), so {rotated} ({profile}){keep} · usage left {usage}",
+   "ko": "검토: {node} {harness} — 만든 쪽({producer})과 같은 {model}라 {rotated}({profile})으로{keep} · 남은 사용량 {usage}"
+  },
+  "route.card.review_model_keep": {
+   "en": " · keeping the tier: {harness} {model} (every review of this route)",
+   "ko": " · 등급 유지면 {harness} {model}(이 route의 검토 모두)"
   },
   "route.card.scope": {
    "en": "Execution scope {scope}",

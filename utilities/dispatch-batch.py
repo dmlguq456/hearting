@@ -984,7 +984,7 @@ def _policy_by_profile(route, nodes):
     return by_profile
 
 
-def _pair_model_proposals(assignments, *, route=None, source_root=ROOT, jobs=None):
+def _sibling_pair_proposals(assignments, *, route=None, source_root=ROOT, jobs=None):
     """Suggest one declared-profile turn for a same-harness, width-two pair."""
     if len(assignments) != 2:
         return {}, {"reason": "out-of-scope"}
@@ -1027,6 +1027,57 @@ def _pair_model_proposals(assignments, *, route=None, source_root=ROOT, jobs=Non
         "sealed_profile": str(node.get("model_profile")),
         "profile": candidate["profile"], "sibling_model": own[1 - rotate_index]["model"],
     }
+
+
+def _pair_model_proposals(assignments, *, route=None, source_root=ROOT, jobs=None):
+    """Suggest the declared-profile turns for a width-two pair.
+
+    A pair with no review leg on a known producer keeps the sibling rule exactly
+    (`_sibling_pair_proposals`). A review pair follows `model_profile.review_rotation_plan`,
+    which the launcher re-derives (`prepare_pair_model_rotation`): no leg judges with its
+    producer's model when another model of its harness is free, a person-selected `top`
+    keeps its tier, and a turn whose model is out of usage is left out."""
+    if len(assignments) != 2:
+        return {}, {"reason": "out-of-scope"}
+    from model_profile import review_producer_models
+    producers = [review_producer_models(route, node, jobs) if jobs else [] for node, *_ in assignments]
+    if not any(producers):
+        return _sibling_pair_proposals(assignments, route=route, source_root=source_root, jobs=jobs)
+    worker_pins = [selection_pin(route, worker_type=node_pin_worker_type(node)) for node, *_ in assignments]
+    if any(isinstance(pin, dict) and pin.get("model") for pin in worker_pins):
+        return {}, {"reason": "explicit-model"}
+    legs = [{"id": str(node["id"]), "harness": adapter, "profile": str(node.get("model_profile")),
+             "index": int(node.get("parallel_leg_index", index)), "producers": producers[index]}
+            for index, (node, adapter, _hop, _ordinal) in enumerate(assignments)]
+    try:
+        from model_config import resolve_config
+        from model_profile import review_rotation_plan
+        configs: dict[str, dict] = {}
+
+        def config_for(adapter):
+            if adapter not in configs:
+                configs[adapter] = resolve_config(adapter, source_root=source_root)[0]
+            return configs[adapter]
+
+        plan = review_rotation_plan(legs, config_for=config_for)
+    except (ImportError, ValueError, OSError) as exc:
+        return {}, {"reason": "unverified-kept-sealed", "detail": str(exc)[:160]}
+    from dispatch_capacity_evidence import usage_states
+    proposals, legs_seen = {}, {}
+    for leg in legs:
+        entry = plan[leg["id"]]
+        candidate = entry["candidate"]
+        legs_seen[leg["id"]] = {"status": entry["status"], "producer_models": list(leg["producers"])}
+        if not candidate:
+            continue
+        state = (usage_states(jobs, profile=candidate["profile"], models={leg["harness"]: candidate["model"]},
+                              recheck=False) if jobs else {}).get(leg["harness"], "unknown")
+        if str(state).startswith("limited("):
+            legs_seen[leg["id"]]["status"] = "target-limited"
+            continue
+        proposals[leg["id"]] = candidate["profile"]
+        legs_seen[leg["id"]]["profile"] = candidate["profile"]
+    return proposals, {"reason": "proposed" if proposals else "review-legs-kept", "legs": legs_seen}
 
 
 def assign_harnesses(
@@ -1197,7 +1248,9 @@ def assign_harnesses(
                     degradation_reason="sole-gate-non-peer-harness",
                 )
     # Prefer distinct harnesses for automatically placed width-two groups after
-    # usage, quality, and capacity policy; explicit pins keep exact behavior.
+    # usage, quality, and capacity policy; explicit pins keep exact behavior. A review
+    # group weighs them only after the usage share (see `score`).
+    review_group = bool(nodes) and all(node.get("kind") == "review-worker" for node in nodes)
     independence = "persona"
     degradation_cause = ""
     distinct_reason = None
@@ -1358,6 +1411,21 @@ def assign_harnesses(
         # A leg closing its own blocking review goes back to that reviewer's harness (CONVENTIONS §1.1).
         closure_misses = sum(1 for node, row in zip(nodes, rows)
                              if (closure_harnesses or {}).get(str(node.get("id")), row[0]) != row[0])
+        if review_group:
+            # Independent review needs another model, not another harness: a second harness only
+            # breaks a tie the usage share left, and `_pair_model_proposals` turns the model.
+            return (
+                *gate_order,  # B-1: the balanced usage gate precedes quality band
+                sum(band_rank(node, row[0]) for node, row in zip(nodes, rows)),
+                *within_band_gate,
+                closure_misses,  # inside the usage gate and band
+                affinity_misses,
+                depth_affinity_miss,
+                *allocation_order,
+                diversity_order,
+                sum(row[2] for row in rows),
+                tuple(order.get(row[0], len(order)) for row in rows),
+            )
         return (
             *gate_order,  # B-1: the balanced usage gate precedes quality band
             sum(band_rank(node, row[0]) for node, row in zip(nodes, rows)),
