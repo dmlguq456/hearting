@@ -875,7 +875,7 @@ class HarnessChoiceLineTest(unittest.TestCase):
             ("impl-review", "gpt-6-luna", "same-model"), ("impl-review-alternative", "fable", "same-model-selected"),
             ("plan-check", "opus", "same-model-unchecked")])
         # Each reason says what was done: searched and found none, the person's choice, or just ran so.
-        self.assertIn("만든 쪽과 같은 모델로 한 검토: impl-review (gpt-6-luna · 쓸 수 있는 다른 모델 없음), "
+        self.assertIn("만든 쪽과 같은 모델로 한 검토: impl-review (gpt-6-luna · 확인한 후보 중 쓸 수 있는 다른 모델 없음), "
                       "impl-review-alternative (fable · 고른 등급 · 모델 그대로), plan-check (opus · 같은 모델로 돎)",
                       text)
 
@@ -918,6 +918,21 @@ class CompletionSummaryLanguageTest(unittest.TestCase):
         self.assertEqual(lines[7], f"Artifact: {self.report}")  # the request body names PR #12 only as a reference
         runtime_lines = lines[:3] + lines[6:7] + [lines[7].split(str(self.report))[0]]   # not the report's own words
         self.assertIsNone(re.search(r"[\uac00-\ud7a3]", "\n".join(runtime_lines)))
+
+    def test_same_model_review_wording_names_the_checked_candidates(self):
+        same_model = [("impl-review", "gpt-6-luna", "same-model"),
+                      ("impl-review-alternative", "fable", "same-model-selected"),
+                      ("plan-check", "opus", "same-model-unchecked")]
+        english = self.summary(None, same_model=same_model)
+        self.assertIn("Reviewed with the producer's own model: impl-review "
+                      "(gpt-6-luna, no other usable model among the candidates checked), "
+                      "impl-review-alternative (fable, the selected tier or model kept), "
+                      "plan-check (opus, ran on the same model)", english)
+        korean = self.summary("ko", same_model=same_model)
+        self.assertIn("만든 쪽과 같은 모델로 한 검토: impl-review "
+                      "(gpt-6-luna · 확인한 후보 중 쓸 수 있는 다른 모델 없음), "
+                      "impl-review-alternative (fable · 고른 등급 · 모델 그대로), "
+                      "plan-check (opus · 같은 모델로 돎)", korean)
 
     def test_every_fallback_line_is_english_by_default_and_korean_when_declared(self):
         research = {**self.route, "capability": "autopilot-research"}
