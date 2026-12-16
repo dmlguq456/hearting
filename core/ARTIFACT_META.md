@@ -757,27 +757,35 @@ Cairn alone brings files to the laptop, so no laptop line or link is printed.
 The request carries the artifact ID and version ID above; a label (`v1`, `v2`,
 ... in the order this host first saw the artifact's versions) and the time it
 first saw the version, both fixed then; the project (the artifact root's
-repository ID and the project name); the work (the campaign, or the project's
-one unsorted work: Hearting has no unit above the campaign yet); the page title;
-`--kind` (a document by default); and what the person is asked, `--ask
+repository ID and the project name); a provisional work, marked so in its
+title, since Hearting names no work of its own (the campaign, with an ID from
+the project and the campaign, or the project's one unsorted work); the page
+title; `--kind` (a document by default); and what the person is asked, `--ask
 review|select|approve` (a new result by default) with `--reason` (a default
-line per kind otherwise). The same artifact asked the same way keeps one
-attention ID across versions, and one registration ID stands for one
-(artifact, version, attention). Only the files this hand-over chose go, beside
-the request; journals, reports, reviews, session records, `show.json`, the
-access log and absolute paths never do, and a source under `/tmp`, `/var/tmp`
-or `/dev/shm` is not registered. Before the first call the request and a real
-copy of the files are fixed in `~/.local/state/hearting/show/cairn/pending/
+line per kind otherwise); `synthetic` is always a boolean. The attention ID
+follows (project, work, artifact, kind) and stays across versions; the
+registration ID follows (artifact, version, attention). Only the files this
+hand-over chose go, in `reading/`, with the request beside it; journals,
+reports, reviews, session records, `show.json`, the access log and absolute
+paths never do, and a source under `/tmp`, `/var/tmp` or `/dev/shm` is not
+registered. Before the first call the request and a real copy of the files are
+fixed in `~/.local/state/hearting/show/cairn/pending/<server root key>/
 <registration ID>/` (0700, files 0600) and checked against the manifest before
 every call; a copy that differs is not registered as that version. Exit 0 with
 `ok`, `stored` or `duplicate`, the same registration ID and a positive
 sequence counts as received: the fixed copy is removed and `bundles.json`
-keeps the registration ID, sequence and time. Exit 2 or 4 is kept as refused
-with Cairn's reason and is not repeated by itself; anything else (busy, a
-failed or missing command, no answer in time, an unreadable answer or another
-ID) waits, and every later `hearting show` and `--status` first tries what
-waits once more, within a time limit and with the same request (no daemon, no
-polling). The same version handed again once received calls nothing. Received
+keeps the registration ID, sequence and time. Waiting copies and receipts are
+apart for each server root: a receipt in one is never one in another. Exit 2
+or 4 is kept as refused with Cairn's reason and is not repeated by itself;
+anything else (busy, a failed or missing command, no answer in time, an
+unreadable answer or another ID) waits. A hand-over registers its own version
+first; then it, `--status`, and the entrance refresh worker once its own work
+is done and its ownership released, try what waits once more, within a time
+limit and with the same request (no daemon, no polling; without a setting the
+worker's turn is one file check). The same (artifact, version, attention)
+handed again keeps its first request word for word (once received, nothing is
+called), and the line and `--json` (`not_taken`) name this call's reason, kind
+or title that it does not carry; another `--ask` is another request. Received
 on the server is not arrived on the laptop. Without the file nothing above
 changes; a file that cannot be used is one setting-error line, nothing is
 registered or guessed, no laptop copy is made and what waits is left as it is.

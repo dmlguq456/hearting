@@ -1869,11 +1869,13 @@ def browser_seen(rows: list[dict], bundle: dict) -> dict | None:
     return seen[-1] if seen else None
 
 
-def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None, cairn=False) -> dict:
+def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None, cairn=False,
+             cairn_root: str | None = None) -> dict:
     """One bundle's links and states, the same for `show` and `--status` (`index`: `show` only).
 
     With Cairn set up (`cairn`), Cairn alone brings files to the laptop: no
-    laptop line or link is given, and the registration's line is.
+    laptop line or link is given, and the registration's line is, unless it
+    was made for another server root than the one set now (`cairn_root`).
     """
     browser = browser_seen(rows, bundle)
     laptop = None if cairn else bundle.get('laptop')
@@ -1893,7 +1895,8 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         'laptop': laptop, 'browser': browser, 'states': states or ['pending'],
         # absent: the laptop never said; null: it said nothing whole opens there
         **({'laptop_current': bundle['laptop_current']} if 'laptop_current' in bundle and not cairn else {}),
-        **({'cairn': {k: v for k, v in _obj(bundle.get('cairn')).items() if k != 'token'} or None} if cairn else {}),
+        **({'cairn': {k: v for k, v in _cairn_info(bundle, cairn_root).items() if k != 'token'} or None}
+           if cairn else {}),
         'checks': sum(1 for r in rows if r.get('id') == bundle['id'] and r.get('kind') == 'check'),
         'source_present': os.path.isdir(bundle['source']),
     }
@@ -1938,8 +1941,8 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         # The new copy has not been checked there: only the copy checked before opens.
         if laptop.get('state') != 'arrived' and current and current.get('url'):
             lines.append('  ' + t('show.laptop.kept', url=current['url']))
-    if cairn and cairn_register.line(_obj(bundle.get('cairn')), t):
-        lines.append('  ' + cairn_register.line(_obj(bundle.get('cairn')), t))
+    if cairn and cairn_register.line(_cairn_info(bundle, cairn_root), t):
+        lines.append('  ' + cairn_register.line(_cairn_info(bundle, cairn_root), t))
     lines.append('  ' + t('show.state', state=' · '.join(t('show.state.' + s) for s in report['states'])))
     report['text'] = lines
     return report
@@ -1959,6 +1962,16 @@ def _server_line(server: dict, t) -> list[str]:
 
 # ---------------------------------------------------------------- Cairn
 
+def _cairn_info(bundle: dict, root: str | None) -> dict:
+    """The page's registration, when it was made for the server root set now (or none is known)."""
+    info = _obj(bundle.get('cairn'))
+    return info if not root or info.get('root') in (None, root) else {}
+
+
+def _cairn_root(setting: dict) -> str | None:
+    return cairn_register.root_key(setting['server_root']) if setting['state'] == 'valid' else None
+
+
 def _settle_cairn(state: Path, results: list[dict], own: dict | None = None, handed: float = 0) -> None:
     """Keep each registration's outcome on its page's record; a newer hand-over's is never replaced.
 
@@ -1974,7 +1987,8 @@ def _settle_cairn(state: Path, results: list[dict], own: dict | None = None, han
             record = bundles.get(result.get('token'))
             if record is None:
                 continue
-            same = _obj(record.get('cairn')).get('registration_id') == result.get('registration_id')
+            kept = _obj(record.get('cairn'))
+            same = (kept.get('registration_id'), kept.get('root')) == (result.get('registration_id'), result.get('root'))
             if same or (result is own and record.get('updated', 0) <= handed):
                 record['cairn'] = {k: v for k, v in result.items() if k != 'token'}
         _save_registry(state, bundles)
@@ -1982,7 +1996,7 @@ def _settle_cairn(state: Path, results: list[dict], own: dict | None = None, han
 
 def _cairn_hand_over(state: Path, setting: dict, bundle: dict, root: Path, files: dict[str, int],
                      asked: dict, t) -> list[dict]:
-    """Register this hand-over's version on Cairn; returns the earlier waiting ones tried first."""
+    """Register this hand-over's version on Cairn; returns the earlier waiting ones tried after it."""
     try:
         content = content_manifest(root, files)
     except OSError:
@@ -1993,7 +2007,8 @@ def _cairn_hand_over(state: Path, setting: dict, bundle: dict, root: Path, files
     origin = {**{k: v for k, v in _obj(where.get('source')).items() if k in ('repository_id', 'root_id')},
               **{k: v for k, v in _obj(where.get('work')).items() if k == 'campaign_id'}}
     own, retried = cairn_register.hand_over(
-        cairn_register.Store(state), setting, bundle=bundle, content=content, origin=origin, asked=asked, t=t,
+        cairn_register.Store(state, setting['server_root']), setting, bundle=bundle, content=content, origin=origin,
+        asked=asked, t=t,
         artifact_id=artifact_ref(bundle['source'], bundle['entry'], entry_sha)['artifact_id'], about=about)
     bundle['cairn'] = own
     _settle_cairn(state, retried, own, bundle.get('updated', 0))
@@ -2005,6 +2020,22 @@ def _cairn_lines(setting: dict, retried: list[dict], t) -> list[str]:
     lines = [cairn_register.setting_line(setting, t)]
     lines += [cairn_register.line(r, t) for r in retried if r.get('state') in ('accepted', 'fix')]
     return [line for line in lines if line]
+
+
+def retry_cairn_waiting() -> list[dict]:
+    """What waits for Cairn, tried once more outside `hearting show` (the entrance refresh worker's turn).
+
+    Only with a usable setting, in this environment's own state folder (the one
+    `hearting show` uses with the same HOME and XDG folders), within the same
+    time limit; the outcomes are kept on each page's record.
+    """
+    setting = cairn_register.load()
+    if setting['state'] != 'valid':
+        return []
+    state = state_dir()
+    results = cairn_register.sweep(cairn_register.Store(state, setting['server_root']), setting)
+    _settle_cairn(state, results)
+    return results
 
 
 # ---------------------------------------------------------------- commands
@@ -2068,7 +2099,8 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
     else:
         bundle.pop('laptop', None)
     retried = _cairn_hand_over(state, cairn, bundle, root, files, asked or {}, t) if cairn['state'] == 'valid' else []
-    report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn_on)
+    report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn_on,
+                      cairn_root=_cairn_root(cairn))
     if as_json:
         print(json.dumps({'server': server, 'bundle': {k: v for k, v in report.items() if k != 'text'},
                           'self_check': {'ok': check[0], 'failed': check[1], 'checked': check[2]},
@@ -2076,7 +2108,9 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
                           **({'cairn': cairn_register.report(cairn, retried)} if cairn_on else {})},
                          ensure_ascii=False, indent=1))
     else:
-        print('\n'.join(_server_line(server, t) + _cairn_lines(cairn, retried, t) + report['text']))
+        # This hand-over first; the earlier registrations tried after it, below.
+        print('\n'.join(_server_line(server, t) + _cairn_lines(cairn, [], t) + report['text']
+                        + _cairn_lines({'state': 'absent'}, retried, t)))
         for line in warnings:
             print('  ' + t('show.warning', text=line))
         print(t('show.next', id=bundle['id']))
@@ -2091,7 +2125,7 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
     state = state_dir()
     retried = []
     if cairn['state'] == 'valid':       # what still waits is tried once more first
-        retried = cairn_register.sweep(cairn_register.Store(state), cairn)
+        retried = cairn_register.sweep(cairn_register.Store(state, cairn['server_root']), cairn)
         _settle_cairn(state, retried)
     extra = {'cairn': cairn_register.report(cairn, retried)} if cairn_on else {}
     if not _registry(state):
@@ -2108,7 +2142,7 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
             raise ShowError(f'{ref}: no page handed over under that id, name or path')
     bundles = sorted(bundles, key=lambda b: b.get('updated', 0), reverse=True)[:10]
     rows = read_log(state)
-    reports = [describe(b, server['port'], rows, t, cairn=cairn_on) for b in bundles]
+    reports = [describe(b, server['port'], rows, t, cairn=cairn_on, cairn_root=_cairn_root(cairn)) for b in bundles]
     if as_json:
         print(json.dumps({'server': server, 'bundles': [{k: v for k, v in r.items() if k != 'text'} for r in reports],
                           **extra}, ensure_ascii=False, indent=1))

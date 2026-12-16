@@ -1496,7 +1496,7 @@ def request_refresh(root: Path, cycle_id: Optional[str] = None) -> None:
                 return
             code = ("import sys; from pathlib import Path; "
                     "sys.path.insert(0, sys.argv[1]); import artifact_entrance as e; "
-                    "e._refresh_requested(Path(sys.argv[2]), int(sys.argv[3]))")
+                    "e._refresh_requested(Path(sys.argv[2]), int(sys.argv[3])); e._retry_cairn_registrations()")
             # Hearting's own refresh worker is not the triggering worker's process:
             # spawn it without the attempt tag, so the supervisor's tagged-descendant
             # scan cannot count it as residue the worker left running.
@@ -1567,6 +1567,24 @@ def _refresh_requested(root: Path, fd: int) -> None:
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _retry_cairn_registrations() -> None:
+    """Once the refresh has given up its worker ownership: one more try of Cairn registrations that wait.
+
+    `hearting show` and `--status` try them too; this turn keeps them moving
+    when neither runs again. The refresh's pages and timing are settled before
+    it starts. Without a Cairn setting it is one file check, with nothing
+    waiting a folder listing; every failure, and a slow Cairn, stays here.
+    """
+    try:
+        import cairn_register
+        if not cairn_register.waiting_here():
+            return
+        import page_delivery
+        page_delivery.retry_cairn_waiting()
+    except Exception:  # noqa: BLE001 -- never part of the refresh
+        pass
 
 
 def _has_marker(data: bytes) -> bool:

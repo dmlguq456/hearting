@@ -4462,6 +4462,22 @@
    "en": "Cairn setting error — {detail} ({path}). Nothing is registered",
    "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않음"
   },
+  "show.cairn.field.kind": {
+   "en": "kind",
+   "ko": "자료 종류"
+  },
+  "show.cairn.field.reason": {
+   "en": "reason",
+   "ko": "이유 글"
+  },
+  "show.cairn.field.title": {
+   "en": "title",
+   "ko": "제목"
+  },
+  "show.cairn.not_taken": {
+   "en": "not taken in ({fields}): the request first sent stands",
+   "ko": "반영되지 않음({fields}): 처음 보낸 요청 그대로입니다"
+  },
   "show.cairn.pending": {
    "en": "Cairn registration waiting — {reason}. Tried again at the next `hearting show`",
    "ko": "케언 등록 대기 — {reason}. 다음 `hearting show` 때 다시 시도"
@@ -4562,9 +4578,13 @@
    "en": "not sent yet",
    "ko": "아직 보내지 못함"
   },
+  "show.cairn.work.campaign": {
+   "en": "{title} (provisional, by campaign)",
+   "ko": "{title} (캠페인 기준 임시 분류)"
+  },
   "show.cairn.work.unsorted": {
-   "en": "Unsorted",
-   "ko": "분류 전"
+   "en": "Unsorted (provisional)",
+   "ko": "분류 전 (임시)"
   },
   "show.check": {
    "en": "Server self-check: {ok}/{total} files served (the command's own requests, not the person's)",

@@ -17,28 +17,36 @@ What goes: the files `check_bundle` chose, as one version (`content_manifest`'s
 bundle hash), under `artifact_ref`'s artifact ID; the label `v1`, `v2`, ... in
 the order this host first saw the artifact's versions and the time it first saw
 the version, both fixed then; the project (the artifact root's repository ID
-and the project name) and the campaign, or the project's one "unsorted" work
-outside campaigns; what the person is asked (`--ask review|select|approve`, a
-new result by default; `--reason`; `--kind`, a document by default). A source
-under `/tmp`, `/var/tmp` or `/dev/shm` is a test and is not registered.
-Journals, route reports, reviews, session records, `show.json`, the access log
-and absolute paths never go in.
+and the project name); a provisional work, since Hearting names no work of its
+own: the campaign under the project, or the project's one "unsorted" work, both
+marked provisional in their title; what the person is asked (`--ask
+review|select|approve`, a new result by default; `--reason`; `--kind`, a
+document by default). The attention ID follows (project, work, artifact, kind)
+and stays across versions; the registration ID follows (artifact, version,
+attention). A source under `/tmp`, `/var/tmp` or `/dev/shm` is a test and is
+not registered. Journals, route reports, reviews, session records,
+`show.json`, the access log and absolute paths never go in.
 
-Waiting is Hearting's. Before the first call the request and a real copy of the
-files are fixed in `<state>/cairn/pending/<registration ID>/` (0700, files
-0600: `hearting-request.json`, `hearting-manifest.json`, `reading/`), and
+Waiting is Hearting's, apart for each server root. Before the first call the
+request and a real copy of the files are fixed in
+`<state>/cairn/pending/<server root key>/<registration ID>/` (0700, files 0600:
+`hearting-request.json`, `hearting-manifest.json`, and only the bundle's files
+in `reading/`), and
 before every call that copy is checked against the manifest and the request
 against its recorded hash; a copy that differs is not registered as that
 version. Only exit 0 with a JSON line saying `ok`, `stored` or `duplicate`, the
 same registration ID and a positive sequence counts as received: then that
 copy is removed and the registration ID, sequence and time are kept. Exit 2
 and 4 are kept as "to fix" with Cairn's reason and are not repeated by
-themselves; everything else waits (`busy` is tried twice more at once). Every
-later `hearting show` and `--status` first tries what waits once more, within
-a time limit, with the fixed request as it is: no daemon and no polling. The
-same (artifact, version, attention) handed again after it was received calls
-nothing. Received on the server is not arrived on the laptop: nothing here
-says the laptop can open it.
+themselves; everything else waits (`busy` is tried twice more at once). A
+hand-over registers its own version first; then it, `--status`, and the
+artifact entrance's refresh worker once it has finished its own work, try what
+waits once more, within a time limit, with the fixed request as it is: no
+daemon and no polling. The same (artifact, version, attention) handed again
+keeps the request first sent, word for word (received: nothing is called), and
+says which of this call's values (reason, kind, title) were not taken in.
+Received on the server is not arrived on the laptop: nothing here says the
+laptop can open it.
 """
 from __future__ import annotations
 
@@ -78,14 +86,40 @@ BUSY_PAUSES = (0.5, 1.5)                    # `busy` is tried this many more tim
 WAIT_REASONS = frozenset({'waiting', 'busy', 'error', 'launch', 'timeout', 'unreadable', 'mismatch', 'held'})
 FIX_REASONS = frozenset({'usage', 'rejected'})
 UNSENT_REASONS = frozenset({'scratch', 'too-large', 'unreadable-source', 'source-changed', 'copy-changed'})
+KEPT_FIELDS = ('reason', 'kind', 'title')   # a value given again that the kept request does not carry
 
 
 # ---------------------------------------------------------------- the setting
 
+def _xdg(name: str, default: str) -> Path:
+    value = os.environ.get(name, '')
+    return Path(value) if value and os.path.isabs(value) else Path.home() / default
+
+
 def config_path() -> Path:
-    value = os.environ.get('XDG_CONFIG_HOME', '')
-    base = Path(value) if value and os.path.isabs(value) else Path.home() / '.config'
-    return base / 'hearting' / 'cairn-register.json'
+    return _xdg('XDG_CONFIG_HOME', '.config') / 'hearting' / 'cairn-register.json'
+
+
+def show_state() -> Path:
+    """`hearting show`'s state folder (the same rule as `page_delivery.state_dir`)."""
+    return _xdg('XDG_STATE_HOME', '.local/state') / 'hearting' / 'show'
+
+
+def waiting_here(state: Path | None = None) -> bool:
+    """Whether anything waits to be registered in this environment's view.
+
+    Without a setting this is one file check; with one, a listing of the
+    waiting folder. Used by the entrance refresh worker before it imports
+    anything else.
+    """
+    if not config_path().is_file():
+        return False
+    pending = Path(state or show_state()) / 'cairn' / 'pending'
+    try:
+        return any(not name.startswith('.') for folder in os.scandir(pending) if folder.is_dir(follow_symlinks=False)
+                   for name in os.listdir(folder.path))
+    except OSError:
+        return False
 
 
 def load(path: Path | None = None) -> dict:
@@ -147,9 +181,14 @@ def _h(text: str, digits: int = 32) -> str:
     return hashlib.sha256(text.encode('utf-8')).hexdigest()[:digits]
 
 
-def attention_id(artifact_id: str, kind: str) -> str:
-    """The same artifact asked the same way keeps one attention across versions."""
-    return 'att_' + _h(f'{artifact_id}\n{kind}')
+def attention_id(project_id: str, work_id: str, artifact_id: str, kind: str) -> str:
+    """One request per (project, work, artifact, kind): kept across versions, apart for another work."""
+    return 'att_' + _h(f'{project_id}\n{work_id}\n{artifact_id}\n{kind}')
+
+
+def root_key(server_root: str) -> str:
+    """Waiting copies and receipts are kept apart for each server root."""
+    return 'root_' + _h('server-root\n' + os.path.normpath(server_root), 16)
 
 
 def registration_id(artifact_id: str, version_id: str, attention: str) -> str:
@@ -172,17 +211,21 @@ def placement(about: dict, origin: dict, t) -> tuple[dict, dict]:
     """(project, work): stable IDs and names, never a path.
 
     The project is the artifact root's repository ID (or its artifact-root ID)
-    when the root has an identity, else derived from the project name. The work
-    is the campaign (its ID, else one derived from the campaign key) or, outside
-    campaigns, the project's one unsorted work.
+    when the root has an identity, else derived from the project name. Hearting
+    names no work of its own, so the work is provisional and its title says so:
+    the campaign, with an ID from the project and the campaign's ID (else its
+    key), so a campaign of the same name in another repository stays apart; or,
+    outside campaigns, the project's one unsorted work.
     """
     name = _clip(about.get('project'), 200)
     project_id = origin.get('repository_id') or origin.get('root_id') or 'proj_' + _h('project:' + (name or ''))
     project = {'id': project_id, 'title': name or t('show.cairn.project.none')}
     key = about.get('campaign_key')
     if isinstance(key, str) and key:
-        work_id = origin.get('campaign_id') or 'work_' + _h(f'{project_id}\ncampaign\n{key}')
-        work = {'id': work_id, 'title': _clip(about.get('campaign_title'), 200) or _clip(key, 200)}
+        campaign = origin.get('campaign_id') or 'key:' + key
+        title = _clip(about.get('campaign_title'), 150) or _clip(key, 150)
+        work = {'id': 'work_' + _h(f'{project_id}\ncampaign\n{campaign}'),
+                'title': t('show.cairn.work.campaign', title=title)[:200]}
     else:
         work = {'id': 'work_' + _h(f'{project_id}\nunsorted'), 'title': t('show.cairn.work.unsorted')}
     return project, work
@@ -222,18 +265,32 @@ class _Changed(Exception):
 
 
 class Store:
-    """`<state>/cairn/`: the ledger (labels, first-seen times, each registration) and the fixed copies."""
+    """`<state>/cairn/`: the ledger (labels, first-seen times, each registration per server root) and the fixed copies.
 
-    def __init__(self, state: Path):
+    Registrations are kept apart for each server root: a receipt in one root
+    never counts for another, and only this root's waiting copies are sent.
+    """
+
+    def __init__(self, state: Path, server_root: str):
         self.root = Path(state) / 'cairn'
-        self.pending = self.root / 'pending'
+        self.server_root = server_root
+        self.key = root_key(server_root)
+        self.pending = self.root / 'pending' / self.key
 
     def exists(self) -> bool:
         return (self.root / 'ledger.json').is_file()
 
+    def events(self, ledger: dict) -> dict:
+        """This server root's registrations in the ledger."""
+        place = ledger['roots'].setdefault(self.key, {})
+        place['server_root'] = self.server_root
+        if not isinstance(place.get('events'), dict):
+            place['events'] = {}
+        return place['events']
+
     def _prepare(self) -> None:
         self.root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for folder in (self.root, self.pending):
+        for folder in (self.root, self.pending.parent, self.pending):
             folder.mkdir(mode=0o700, exist_ok=True)
 
     def _read(self) -> dict:
@@ -249,7 +306,7 @@ class Store:
             data = {}
         if not isinstance(data, dict):
             data = {}
-        for key in ('artifacts', 'events'):
+        for key in ('artifacts', 'roots'):
             if not isinstance(data.get(key), dict):
                 data[key] = {}
         data['schema_version'] = 1
@@ -444,7 +501,7 @@ def call(setting: dict, request: Path, rid: str, timeout: float) -> dict:
 
 def outcome(event: dict, **extra) -> dict:
     """What `bundles.json` and the output keep of one registration."""
-    keys = ('state', 'registration_id', 'artifact_id', 'version_id', 'label', 'title', 'attention',
+    keys = ('state', 'registration_id', 'artifact_id', 'version_id', 'label', 'title', 'attention', 'root',
             'sequence', 'status', 'accepted_at', 'reason', 'detail', 'code', 'token')
     out = {k: event[k] for k in keys if event.get(k) is not None}
     out.update({k: v for k, v in extra.items() if v is not None})
@@ -456,7 +513,7 @@ def attempt(store: Store, setting: dict, rid: str, *, timeout: float, wait: floa
     """Send one fixed registration once (busy retries included) and record what came back."""
     with store.holding(rid, wait) as got:
         with store.ledger() as ledger:
-            event = dict(ledger['events'].get(rid) or {})
+            event = dict(store.events(ledger).get(rid) or {})
         if not event:
             store.drop_lock(rid)
             return None
@@ -472,7 +529,7 @@ def attempt(store: Store, setting: dict, rid: str, *, timeout: float, wait: floa
             result = call(setting, store.folder(rid) / REQUEST, rid, timeout)
         now = time.time()
         with store.ledger() as ledger:
-            event = ledger['events'].setdefault(rid, event)
+            event = store.events(ledger).setdefault(rid, event)
             for key in ('reason', 'detail', 'code', 'status', 'sequence'):
                 event.pop(key, None)
             event.update(result, tries=int(event.get('tries') or 0) + 1, last_try_at=_utc(now))
@@ -486,13 +543,14 @@ def attempt(store: Store, setting: dict, rid: str, *, timeout: float, wait: floa
 
 
 def sweep(store: Store, setting: dict, *, exclude=(), seconds: float | None = None) -> list[dict]:
-    """Every registration still waiting, oldest first, tried once more within `seconds` together."""
+    """This server root's registrations still waiting, oldest first, tried once more within `seconds` together."""
     if not store.exists():
         return []
     with store.ledger() as ledger:
-        waiting = sorted((rid for rid, event in ledger['events'].items()
+        events = store.events(ledger)
+        waiting = sorted((rid for rid, event in events.items()
                           if isinstance(event, dict) and event.get('state') == 'pending' and rid not in exclude),
-                         key=lambda rid: ledger['events'][rid].get('first_at') or '')
+                         key=lambda rid: events[rid].get('first_at') or '')
     deadline = time.monotonic() + (SWEEP_SECONDS if seconds is None else seconds)
     results = []
     for rid in waiting:
@@ -508,20 +566,28 @@ def sweep(store: Store, setting: dict, *, exclude=(), seconds: float | None = No
 def build_request(setting: dict, *, rid: str, project: dict, work: dict, artifact: dict, revision: dict,
                   attention: dict, entry: str, include: list[str]) -> dict:
     return {
-        'schema': SCHEMA, 'registration_id': rid, 'synthetic': bool(setting.get('synthetic')),
+        'schema': SCHEMA, 'registration_id': rid, 'synthetic': setting.get('synthetic') is True,
         'project': project, 'work': work, 'artifact': artifact, 'revision': revision, 'attention': attention,
         'reading': {'root': READING, 'entry': entry, 'include': include},
     }
 
 
+def not_taken(sent: dict, given: dict) -> list[str]:
+    """This call's values that differ from the request kept for the same registration."""
+    return [field for field in KEPT_FIELDS if field in given and field in sent and given[field] != sent[field]]
+
+
 def hand_over(store: Store, setting: dict, *, bundle: dict, content: dict | None, artifact_id: str, about: dict,
               origin: dict, asked: dict, t, scratch=None) -> tuple[dict, list[dict]]:
-    """Register this hand-over's version, after one more try of every earlier one that waits.
+    """Register this hand-over's version first, then try once more what still waits.
 
-    Returns (this hand-over's outcome, the earlier ones tried now).
+    Returns (this hand-over's outcome, the earlier ones tried now). The same
+    (artifact, version, attention) handed again keeps its first request word
+    for word; `not_taken` names this call's values (`--reason`, `--kind`, the
+    title) that request does not carry.
     """
     scratch = SCRATCH if scratch is None else scratch
-    base = {'artifact_id': artifact_id, 'token': bundle.get('token')}
+    base = {'artifact_id': artifact_id, 'token': bundle.get('token'), 'root': store.key}
     if index_page.is_scratch(bundle['source'], scratch):
         return outcome({**base, 'state': 'unsent', 'reason': 'scratch'}), []
     if not content:
@@ -530,30 +596,35 @@ def hand_over(store: Store, setting: dict, *, bundle: dict, content: dict | None
         return outcome({**base, 'state': 'unsent', 'reason': 'too-large'}), []
     version_id = content['version_id']
     kind = asked.get('ask') if asked.get('ask') in ASKS else 'new_result'
-    attention = attention_id(artifact_id, kind)
+    project, work = placement(about, origin, t)
+    attention = attention_id(project['id'], work['id'], artifact_id, kind)
     rid = registration_id(artifact_id, version_id, attention)
     title = _clip(about.get('title'), 300) or bundle.get('name') or artifact_id
+    sent = {'title': title, 'kind': asked.get('kind') if asked.get('kind') in KINDS else 'document',
+            'reason': _clip(asked.get('reason'), 1000) or t('show.cairn.ask.' + kind)}
+    # Compared only with what this call gave: the title, and `--kind` / `--reason` when passed.
+    given = {'title': title, **{field: sent[field] for field in ('kind', 'reason') if asked.get(field)}}
     now = time.time()
     with store.ledger() as ledger:
         revisions = ledger['artifacts'].setdefault(artifact_id, {}).setdefault('revisions', {})
         if version_id not in revisions:      # fixed once: the first time this host saw the version
             revisions[version_id] = {'label': f'v{len(revisions) + 1}', 'created_at': _utc(now)}
         revision = dict(revisions[version_id])
-        event = dict(ledger['events'].get(rid) or {})
+        events = store.events(ledger)
+        event = dict(events.get(rid) or {})
         if event:
-            ledger['events'][rid]['token'] = bundle.get('token')
+            events[rid]['token'] = bundle.get('token')
+    kept = not_taken(event.get('sent') or {}, given) if event and event.get('state') != 'unsent' else []
     if event.get('state') == 'accepted':     # received before: nothing is called
-        return outcome({**event, 'token': bundle.get('token')}, again=True), []
+        return outcome({**event, 'token': bundle.get('token')}, again=True, not_taken=kept or None), []
     if not event or event.get('state') == 'unsent':
         if event:       # a copy that no longer matched (or never was): fixed anew
             shutil.rmtree(store.folder(rid), ignore_errors=True)
-        project, work = placement(about, origin, t)
-        reason = _clip(asked.get('reason'), 1000) or t('show.cairn.ask.' + kind)
         request = build_request(
             setting, rid=rid, project=project, work=work,
-            artifact={'id': artifact_id, 'title': title, 'kind': asked.get('kind') if asked.get('kind') in KINDS else 'document'},
+            artifact={'id': artifact_id, 'title': title, 'kind': sent['kind']},
             revision={'id': version_id, 'label': revision['label'], 'created_at': revision['created_at']},
-            attention={'id': attention, 'kind': kind, 'reason': reason},
+            attention={'id': attention, 'kind': kind, 'reason': sent['reason']},
             entry=bundle['entry'], include=[row['path'] for row in content['files'] if row['path'] != bundle['entry']])
         manifest = {'schema': 'hearting-delivery-manifest/v1', 'bundle_rule': 'hearting-bundle/v1',
                     'artifact_id': artifact_id, 'version_id': version_id, 'bundle_sha256': content['bundle_sha256'],
@@ -565,45 +636,62 @@ def hand_over(store: Store, setting: dict, *, bundle: dict, content: dict | None
             return outcome({**base, 'state': 'unsent', 'reason': reason, 'version_id': version_id,
                             'label': revision['label'], 'title': title}), []
         try:
-            request_sha = _sha_file(store.folder(rid) / REQUEST)[0]
+            fixed_request = (store.folder(rid) / REQUEST).read_bytes()
         except OSError:
             return outcome({**base, 'state': 'unsent', 'reason': 'copy-changed'}), []
+        if fixed == 'there':    # another command fixed it first: its request stands
+            try:
+                first = json.loads(fixed_request)
+                kept = not_taken({'title': first['artifact']['title'], 'kind': first['artifact']['kind'],
+                                  'reason': first['attention']['reason']}, given)
+                sent = {'title': first['artifact']['title'], 'kind': first['artifact']['kind'],
+                        'reason': first['attention']['reason']}
+            except (ValueError, KeyError, TypeError):
+                pass
         with store.ledger() as ledger:
-            current = ledger['events'].get(rid)
+            events = store.events(ledger)
+            current = events.get(rid)
             if not current or current.get('state') == 'unsent':
-                ledger['events'][rid] = {
+                events[rid] = {
                     'state': 'pending', 'reason': 'waiting', 'registration_id': rid, 'artifact_id': artifact_id,
                     'version_id': version_id, 'attention_id': attention, 'attention': kind, 'label': revision['label'],
-                    'title': title, 'token': bundle.get('token'), 'first_at': _utc(now),
-                    'request_sha256': request_sha, 'bundle_sha256': content['bundle_sha256']}
-    retried = sweep(store, setting, exclude={rid})
-    # Waiting or to fix: the same request once more now (a refusal is repeated only because it was handed again).
+                    'title': title, 'token': bundle.get('token'), 'root': store.key, 'first_at': _utc(now),
+                    'sent': sent, 'request_sha256': hashlib.sha256(fixed_request).hexdigest(),
+                    'bundle_sha256': content['bundle_sha256']}
+    # This hand-over first (waiting or to fix: the same request once more now), then what still waits.
     result = attempt(store, setting, rid, timeout=CALL_SECONDS, wait=HOLD_SECONDS)
     if result is None:
         result = outcome({**base, 'state': 'pending', 'reason': 'waiting'})
     result['token'] = bundle.get('token')
-    return result, retried
+    if kept:
+        result['not_taken'] = kept
+    return result, sweep(store, setting, exclude={rid})
 
 
 # ---------------------------------------------------------------- lines
 
 def line(info: dict, t) -> str | None:
-    """The one line a person reads about a registration."""
+    """The one line a person reads about a registration, with what this call could not change."""
     state = info.get('state')
+    reason = info.get('reason')
     if state == 'accepted':
-        return t('show.cairn.already' if info.get('again') else 'show.cairn.accepted',
+        text = t('show.cairn.already' if info.get('again') else 'show.cairn.accepted',
                  title=info.get('title') or info.get('artifact_id'), label=info.get('label') or '?',
                  sequence=info.get('sequence'))
-    reason = info.get('reason')
-    if state == 'fix':
-        return t('show.cairn.refused', reason=info.get('detail') or t('show.cairn.why.' + (reason if reason in FIX_REASONS
-                                                                                          else 'rejected')))
-    if state == 'unsent':
-        return t('show.cairn.unsent', reason=t('show.cairn.why.' + (reason if reason in UNSENT_REASONS
+    elif state == 'fix':
+        text = t('show.cairn.refused', reason=info.get('detail') or t(
+            'show.cairn.why.' + (reason if reason in FIX_REASONS else 'rejected')))
+    elif state == 'unsent':
+        text = t('show.cairn.unsent', reason=t('show.cairn.why.' + (reason if reason in UNSENT_REASONS
                                                                     else 'unreadable-source')))
-    if state == 'pending':
-        return t('show.cairn.pending', reason=t('show.cairn.why.' + (reason if reason in WAIT_REASONS else 'waiting')))
-    return None
+    elif state == 'pending':
+        text = t('show.cairn.pending', reason=t('show.cairn.why.' + (reason if reason in WAIT_REASONS else 'waiting')))
+    else:
+        return None
+    fields = [f for f in info.get('not_taken') or () if f in KEPT_FIELDS]
+    if fields:
+        text += ' · ' + t('show.cairn.not_taken', fields=', '.join(t('show.cairn.field.' + f) for f in fields))
+    return text
 
 
 def setting_line(setting: dict, t) -> str | None:
@@ -620,5 +708,7 @@ def report(setting: dict, retried: list[dict]) -> dict:
         out['problem'] = setting['problem']
         if setting.get('key'):
             out['key'] = setting['key']
+    if setting['state'] == 'valid':
+        out['server_root_key'] = root_key(setting['server_root'])
     out['retried'] = [{k: v for k, v in r.items() if k != 'token'} for r in retried]
     return out
