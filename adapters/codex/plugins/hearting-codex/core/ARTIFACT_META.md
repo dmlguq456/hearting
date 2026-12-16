@@ -698,9 +698,16 @@ delivery**: the laptop side holds the delivery's lock while it writes, so no
 two sends share a receiving folder or touch a version folder. A send that finds
 another being received writes nothing (`busy`); one whose laptop state changed
 after it read it writes nothing (`superseded`, another send finished first);
-both say so in one line, and running the command again is enough. A lock whose
-holder is gone (killed outright) is taken over, and the scratch it left is
-cleared then. The stream is unpacked only inside the receiving folder, never in
+both say so in one line, and running the command again is enough. Nothing is
+made in the delivery's folder before a send holds the lock and its plan stands.
+The lock names its holder's process group, shell and start, read the same way
+in every locale and time zone; the delivery stays held while any process of
+that group lives (a `tar` whose shell died too), and a send that finds it held
+names since when and the group to end on the laptop if it seems stuck. A lock
+whose whole group is gone is taken over by one send, which moves it aside and
+checks it again before removing it (a live holder's lock is put back), and the
+scratch it left is cleared then; a lock is released only by its own holder. A
+lock that cannot be written is a failed copy, not another send. The stream is unpacked only inside the receiving folder, never in
 the laptop folder itself; the command's size does not grow with the versions
 kept. A file whose name holds a backslash cannot be opened here and is left
 out, named in the output; an entry page named so is not sent, and the output
@@ -721,7 +728,8 @@ is left alone and `<name>-<id>` is used; `"dir": "~"` is the
 laptop's home folder. When the laptop cannot be reached the output says the
 page has not arrived; folders over 1 GB are not copied. Handing a page over
 again clears the earlier arrival: until this hand-over's copy is checked,
-`--status` says it has not arrived, also when that copy was cut off, and names
+`--status` says it has not arrived, also when that copy was cut off or stepped
+aside (`busy`, `superseded`) and no copy of the same content was checked, and names
 the last checked copy that still opens; when the laptop said none is whole,
 `laptop_current` is null and the list links nothing for that page. Within the
 same ssh calls each copy reads the laptop folder (names, times, file counts,

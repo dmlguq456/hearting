@@ -50,6 +50,10 @@ HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Geck
 # that keeps every tar stream sent, before any cut.
 FAKE_SSH = r'''#!/usr/bin/env python3
 import io, os, subprocess, sys, tarfile, time
+try:        # each connection its own session and process group, as sshd starts it
+    os.setsid()
+except OSError:
+    pass
 mode = os.environ.get('FAKE_SSH_MODE')
 if mode == 'down':
     sys.stderr.write('ssh: connect to host localhost port 2222: Connection refused\n')
@@ -1240,7 +1244,7 @@ class ShowTests(unittest.TestCase):
         (flags / 'go').touch()
         out, err = late.communicate(timeout=120)
         report = json.loads(out)['bundle']
-        self.assertEqual(report['laptop']['state'], 'arrived', err)
+        self.assertEqual(report['laptop']['state'], 'arrived', (report['laptop'], err))
         self.assertTrue(self.published_matches(rid, report['laptop']['version_id']))
         self.assertFalse((self.store(rid) / '.lock').exists())
         self.assertEqual(self.show_json('--status', rid)['bundles'][0]['laptop']['state'], 'arrived')
@@ -1275,7 +1279,9 @@ class ShowTests(unittest.TestCase):
         early = self.show_json(str(self.page))['bundle']['laptop']
         self.assertEqual(early['state'], 'arrived')
         published = self.delivery(rid)
+        listing = sorted(str(p.relative_to(self.store(rid))) for p in self.store(rid).rglob('*'))
         out, err = late.communicate(timeout=120)
+        self.assertEqual(sorted(str(p.relative_to(self.store(rid))) for p in self.store(rid).rglob('*')), listing)
         report = json.loads(out)['bundle']
         self.assertEqual((report['laptop']['state'], report['laptop']['reason']), ('missing', 'superseded'), err)
         self.assertEqual(self.delivery(rid), published)                       # nothing written back
@@ -1288,34 +1294,171 @@ class ShowTests(unittest.TestCase):
         self.assertIn('Laptop: arrival confirmed', done.stdout)              # running it again is enough
         self.assertNotEqual(one, early['version_id'])
 
+    def owner_line(self, process, start=None):
+        """An owner line as a receive writes it: its group, its shell, since when, the leader's start (C, UTC)."""
+        if start is None:
+            start = subprocess.run(['ps', '-o', 'lstart=', '-p', str(process.pid)], capture_output=True, text=True,
+                                   env={**os.environ, 'LC_ALL': 'C', 'TZ': 'UTC0'}).stdout.rstrip('\n')
+        return f'{process.pid} {process.pid} 2026-12-16T00:00:00Z {start}\n'
+
     def test_a_lock_left_by_a_receive_that_is_gone_is_taken_over(self):
         self.laptop_config()
         rid = self.show_json(str(self.page), '--name', 'analysis')['bundle']['id']
         lock = self.store(rid) / '.lock'
-        gone = subprocess.Popen(['true'])
+
+        def send(text):
+            (self.page / 'notes.txt').write_text(text, encoding='utf-8')
+            return self.show_json(str(self.page))['bundle']['laptop']
+
+        gone = subprocess.Popen(['true'], start_new_session=True)
         gone.wait()
         lock.mkdir()
-        (lock / 'owner').write_text(f'{gone.pid} Mon Jan  1 00:00:00 2000\n')
-        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
-        self.assertEqual(self.show_json(str(self.page))['bundle']['laptop']['state'], 'arrived')
+        (lock / 'owner').write_text(self.owner_line(gone, start=''))
+        self.assertEqual(send('one')['state'], 'arrived')               # its group is gone: taken over
         self.assertFalse(lock.exists())
-        # A holder still running keeps it; once it is gone, the next send goes on.
-        holder = subprocess.Popen(['sleep', '60'])
+        holder = subprocess.Popen(['sleep', '60'], start_new_session=True)
         self.addCleanup(lambda: holder.poll() is None and holder.kill())
-        started = subprocess.run(['ps', '-o', 'lstart=', '-p', str(holder.pid)], capture_output=True, text=True).stdout
         lock.mkdir()
-        (lock / 'owner').write_text(f'{holder.pid} {started.rstrip(chr(10))}\n')
-        (self.page / 'notes.txt').write_text('changed again', encoding='utf-8')
-        self.assertEqual(self.show_json(str(self.page))['bundle']['laptop']['reason'], 'busy')
+        (lock / 'owner').write_text(self.owner_line(holder))
+        self.assertEqual(send('two')['reason'], 'busy')                  # its group lives
+        (lock / 'owner').write_text(self.owner_line(holder, start='Mon Jan  1 00:00:00 2000'))
+        self.assertEqual(send('three')['state'], 'arrived')             # that group number is someone else's now
         holder.kill()
         holder.wait()
-        self.assertEqual(self.show_json(str(self.page))['bundle']['laptop']['state'], 'arrived')
-        # A lock without its owner line: being set up while fresh, left behind once a minute old.
-        lock.mkdir()
-        (self.page / 'notes.txt').write_text('changed once more', encoding='utf-8')
+        lock.mkdir()                                                    # no owner line: being set up while fresh
+        self.assertEqual(send('four')['reason'], 'busy')
+        os.utime(lock, (time.time() - 120,) * 2)                         # left behind once a minute old
+        self.assertEqual(send('five')['state'], 'arrived')
+        self.assertEqual(sorted(p.name for p in self.store(rid).iterdir() if p.name.startswith('.lock')), [])
+
+    def test_a_send_that_steps_aside_leaves_no_folder_behind(self):
+        """Nothing is made in the delivery's folder before the send holds it and knows its plan stands."""
+        self.laptop_config()
+        rid = self.show_json(str(self.page), '--name', 'analysis')['bundle']['id']
+        store = self.store(rid)
+        shutil.rmtree(store)
+        holder = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        self.addCleanup(lambda: holder.poll() is None and holder.kill())
+        (store / '.lock').mkdir(parents=True)
+        (store / '.lock' / 'owner').write_text(self.owner_line(holder))
+        (self.page / 'notes.txt').write_text('again', encoding='utf-8')
         self.assertEqual(self.show_json(str(self.page))['bundle']['laptop']['reason'], 'busy')
-        os.utime(lock, (time.time() - 120,) * 2)
-        self.assertEqual(self.show_json(str(self.page))['bundle']['laptop']['state'], 'arrived')
+        self.assertEqual(sorted(str(p.relative_to(store)) for p in store.rglob('*')), ['.lock', '.lock/owner'])
+
+    def streaming(self, *args, at='notes.txt:5', extra=None):
+        """A send held half way through a file, still holding the delivery."""
+        flags = self.base / f'flags-{time.monotonic_ns()}'
+        flags.mkdir()
+        process = self.start_show(*args, extra={'FAKE_SSH_PAUSE_IN': at, 'FAKE_SSH_FLAGS': str(flags), **(extra or {})})
+        self.wait_for(flags / 'paused')
+        return process, flags
+
+    def test_the_holder_is_alive_in_every_time_zone_and_locale(self):
+        """The holder's start time is read the same way whatever the time zone or locale of the reader."""
+        self.laptop_config()
+        # As on macOS: the start time written in the caller's locale and time zone.
+        real = shutil.which('ps')
+        fake = self.base / 'macps'
+        fake.mkdir()
+        (fake / 'ps').write_text(f'#!/bin/sh\ns=$({real} "$@") || exit 1\n'
+                                 'case "$*" in *lstart*) [ -n "$s" ] && date -d "$s" +%c;; *) printf "%s\\n" "$s";; esac\n')
+        (fake / 'ps').chmod(0o755)
+        # A `ps` that rewrites every answer, so not even the process group can be read: the shell holds.
+        odd = self.base / 'oddps'
+        odd.mkdir()
+        (odd / 'ps').write_text(f'#!/bin/sh\ns=$({real} "$@") || exit 1\n[ -n "$s" ] && date -d "$s" +%c\n')
+        (odd / 'ps').chmod(0o755)
+        path = f'{fake}{os.pathsep}{self.env["PATH"]}'
+        odd_path = f'{odd}{os.pathsep}{self.env["PATH"]}'
+        cases = (({'TZ': 'UTC'}, {'TZ': 'America/New_York'}),
+                 ({'LC_ALL': 'en_US.UTF-8', 'PATH': path}, {'LC_ALL': 'C', 'PATH': path}),
+                 ({'LC_ALL': 'en_US.UTF-8', 'PATH': odd_path}, {'LC_ALL': 'C', 'PATH': odd_path}))
+        for number, (first_env, second_env) in enumerate(cases):
+            with self.subTest(case=number, first=first_env.get('TZ') or first_env['LC_ALL']):
+                (self.page / 'notes.txt').write_text(f'for {first_env}', encoding='utf-8')
+                first, flags = self.streaming(str(self.page), '--name', 'analysis', extra=first_env)
+                done = self.run_show(str(self.page), extra=second_env)
+                self.assertIn('is being received on the laptop; nothing was written', done.stdout)
+                (flags / 'go').touch()
+                out, err = first.communicate(timeout=120)
+                report = json.loads(out)['bundle']
+                self.assertEqual(report['laptop']['state'], 'arrived', err)
+                self.assertTrue(self.published_matches(report['id'], report['laptop']['version_id']))
+
+    def test_a_lock_is_removed_only_by_its_own_holder_and_never_taken_from_a_live_one(self):
+        """B reads the holder, the holder ends, C takes the delivery, then B judges: C's lock stays."""
+        self.laptop_config()
+        rid = self.show_json(str(self.page), '--name', 'analysis')['bundle']['id']
+        lock = self.store(rid) / '.lock'
+        holder = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        self.addCleanup(lambda: holder.poll() is None and holder.kill())
+        lock.mkdir()
+        (lock / 'owner').write_text(self.owner_line(holder))
+        flags = self.base / 'flags'
+        flags.mkdir()
+        late = self.start_show(str(self.page), extra={
+            'FAKE_SSH_RECV_FROM': 'kill -0 -"$hg" 2>/dev/null || return 1;',
+            'FAKE_SSH_RECV_TO': f'touch {flags}/read; sleep 6; kill -0 -"$hg" 2>/dev/null || return 1;'})
+        self.wait_for(flags / 'read')                  # it has read the holder's owner line
+        holder.kill()
+        holder.wait()
+        shutil.rmtree(lock)                             # the holder ends and releases its lock
+        (self.page / 'notes.txt').write_text('for C', encoding='utf-8')
+        c, c_flags = self.streaming(str(self.page))     # C takes the delivery and is half way through
+        c_owner = (lock / 'owner').read_text()
+        out, err = late.communicate(timeout=120)
+        self.assertEqual(json.loads(out)['bundle']['laptop']['reason'], 'busy', err)
+        self.assertEqual((lock / 'owner').read_text(), c_owner)        # C's lock stays
+        self.assertIn('nothing was written', self.run_show(str(self.page)).stdout)    # a third steps aside too
+        (c_flags / 'go').touch()
+        out, err = c.communicate(timeout=120)
+        report = json.loads(out)['bundle']
+        self.assertEqual(report['laptop']['state'], 'arrived', err)
+        self.assertTrue(self.published_matches(rid, report['laptop']['version_id']))
+        self.assertFalse(lock.exists())
+
+    def test_a_holder_whose_shell_died_still_holds_while_its_tar_runs(self):
+        self.laptop_config()
+        first, flags = self.streaming(str(self.page), '--name', 'analysis')
+        rid = json.loads((self.state / 'hearting' / 'show' / 'bundles.json').read_text())
+        rid = next(iter(rid['bundles'].values()))['id']
+        shell = int((self.store(rid) / '.lock' / 'owner').read_text().split()[1])
+        os.kill(shell, signal.SIGTERM)                  # only its shell; the tar it started keeps the stream
+        time.sleep(1)
+        done = self.run_show(str(self.page))
+        self.assertIn('nothing was written', done.stdout)            # not taken over while the tar lives
+        (flags / 'go').touch()
+        first.communicate(timeout=120)
+        log = self.tar_log()
+        again = self.show_json(str(self.page), extra={'FAKE_SSH_TAR_LOG': str(log)})['bundle']['laptop']
+        self.assertEqual((again['state'], again['sent']), ('arrived', 0))   # taken over; what its tar wrote is used
+        self.assertTrue(self.published_matches(rid, again['version_id']))
+
+    def test_a_lock_that_cannot_be_written_is_a_failed_copy(self):
+        self.laptop_config()
+        rid = self.show_json(str(self.page), '--name', 'analysis')['bundle']['id']
+        (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
+        report = self.show_json(str(self.page), extra={'FAKE_SSH_RECV_FROM': 'printf "%s\\n" "$me" > "$lock/owner"',
+                                                       'FAKE_SSH_RECV_TO': 'false'})['bundle']['laptop']
+        self.assertEqual((report['state'], report['reason']), ('missing', 'copy-failed'))
+        self.assertFalse((self.store(rid) / '.lock').exists())
+
+    def test_status_after_stepping_aside_never_calls_the_older_content_arrived(self):
+        self.laptop_config()
+        first, flags = self.streaming(str(self.page), '--name', 'analysis')
+        (self.page / 'notes.txt').write_text('changed while the first was received', encoding='utf-8')
+        done = self.run_show(str(self.page))
+        self.assertIn('nothing was written', done.stdout)
+        self.assertRegex(done.stdout, r'Laptop: it has been receiving since \S+ \(UTC\), process group \d+ there\. '
+                                      r'If it seems stuck, end that whole group on the laptop \(kill -- -\d+\)')
+        (flags / 'go').touch()
+        out, _ = first.communicate(timeout=120)
+        older = json.loads(out)['bundle']
+        self.assertEqual(older['laptop']['state'], 'arrived')
+        status = self.show_json('--status', older['id'])['bundles'][0]
+        self.assertNotEqual(status['laptop']['state'], 'arrived')          # the page now is not what arrived
+        self.assertNotIn('arrived', status['states'])
+        self.assertEqual(status['laptop_current']['version_id'], older['laptop']['version_id'])   # what opens there
 
     def test_a_page_with_nothing_whole_has_no_link_in_a_list_another_hand_over_writes(self):
         self.laptop_config()

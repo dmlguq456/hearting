@@ -1193,9 +1193,12 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
 
     One receive at a time per delivery: everything this script writes on the
     laptop is written while it holds the delivery's lock (`.lock`, the holder's
-    pid and start time). A send that finds the lock held by a receive still
-    running writes nothing and ends `busy` (exit 6); a lock whose holder is gone
-    is taken over (one taker at a time). Holding it, a send whose laptop state
+    process group, shell, since when and start time). A send that finds the
+    lock held by a receive still running (any process of its group, read the
+    same way in every locale and time zone) writes nothing and ends `busy`
+    (exit 6), naming the holder; a lock whose holder is gone is taken over (one
+    taker at a time, moved aside and checked again before it is removed), and
+    a lock is released only by its own holder. Holding it, a send whose laptop state
     changed since its choosing call read it (another send finished first)
     writes nothing and ends `superseded` (exit 7): its plan is out of date.
     So no two sends ever share a receiving folder, write into a version
@@ -1239,35 +1242,61 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         'if [ "$mode" = new ]; then rx="$stage"; else rx="$store/.rx-$n"; fi',
         'got=0',
         """trap 'rm -rf "${ctl:?}" "$B/${store:?}/.delivery-$n.tmp" "$B/${store:?}/.state-$n" "$B/.hearting-link-$n" """
-        """"$B/${store:?}/.raced-$n" "$B/${store:?}/.rx-$n"; [ "$got" = 1 ] && rm -rf "$B/${store:?}/.lock"' EXIT""",
+        # released only while it is still this send's own (a lock taken over from it is not its to remove)
+        """"$B/${store:?}/.raced-$n" "$B/${store:?}/.rx-$n"; [ "$got" = 1 ] && """
+        """[ "$(cat "$B/$store/.lock/owner" 2>/dev/null)" = "$me" ] && rm -rf "$B/${store:?}/.lock"' EXIT""",
         "trap '' HUP PIPE",
-        # never follow a link out of the delivery folder
-        f'[ ! -L {STORE} ] && [ ! -L "$store" ] || exit 5',
-        'mkdir -p "$store/incoming" "$store/v" "$store/manifests"',
-        '[ ! -L "$store/incoming" ] && [ ! -L "$store/v" ] && [ ! -L "$store/manifests" ] || exit 5',
+        # never follow a link out of the delivery folder; the lock lives in it, so it must be there first
+        f'[ ! -L {STORE} ] && [ ! -L "$store" ] || exit 5', 'mkdir -p "$store"', '[ ! -L "$store" ] || exit 5',
         HASHER.rstrip('; '),
-        # one receive at a time per delivery; a holder that is gone (killed outright) is taken over
-        'lock="$store/.lock"; me="$$ $(ps -o lstart= -p $$ 2>/dev/null || true)"',
-        'take() { mkdir "$lock" 2>/dev/null && printf "%s\\n" "$me" > "$lock/owner" && got=1; }',
+        # One receive at a time per delivery. The owner line: this receive's process group (its tar and
+        # everything else it started belong to it), its shell, since when, and the group leader's start
+        # time, always read in the C locale and UTC so every reader writes the same characters.
+        'lock="$store/.lock"',
+        'born() { LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null || true; }',
+        # (a group that cannot be read is `-`: then the shell itself is the holder)
+        'pg=$(ps -o pgid= -p $$ 2>/dev/null | tr -d " " || true); case $pg in ""|*[!0-9]*) pg=-;; esac',
+        'lead=$pg; [ "$pg" = - ] && lead=$$',
+        'me="$pg $$ $(date -u +%Y-%m-%dT%H:%M:%SZ) $(born "$lead")"',
+        # a lock that cannot even be made is a failed copy, not another send
+        'take() { if mkdir "$lock" 2>/dev/null; then if printf "%s\\n" "$me" > "$lock/owner"; then got=1; return 0; fi; '
+        'rm -rf "${lock:?}"; exit 1; fi; [ -d "$lock" ] || exit 1; return 1; }',
+        # held while any process of the owner's group lives (a tar outliving its shell included), unless that
+        # group number now belongs to another leader; a lock with no owner line yet is held for a minute
+        'held() { ho=$(cat "$1/owner" 2>/dev/null || true); '
+        'if [ -z "$ho" ]; then [ -z "$(find "$1" -maxdepth 0 -mmin +1 2>/dev/null)" ]; return; fi; '
+        'hg=${ho%% *}; hr=${ho#* }; hp=${hr%% *}; hr=${hr#* }; hr=${hr#* }; '
+        'if [ "$hg" = - ]; then case $hp in ""|*[!0-9]*) return 1;; esac; kill -0 "$hp" 2>/dev/null || return 1; hb=$(born "$hp"); '
+        'else case $hg in ""|*[!0-9]*) return 1;; esac; kill -0 -"$hg" 2>/dev/null || return 1; hb=$(born "$hg"); fi; '
+        '[ -z "$hb" ] || [ "$hb" = "$hr" ]; }',
         'if ! take; then',
-        '  if mkdir "$store/.lock-take" 2>/dev/null; then',
-        '    o=$(cat "$lock/owner" 2>/dev/null || true); pid=${o%% *}; start=${o#* }; dead=0',
-        '    if [ -z "$o" ]; then [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ] && dead=1',
-        '    elif ! kill -0 "$pid" 2>/dev/null; then dead=1',
-        '    elif [ "$(ps -o lstart= -p "$pid" 2>/dev/null)" != "$start" ]; then dead=1; fi',
-        '    if [ "$dead" = 1 ]; then rm -rf "${lock:?}"; take || true; fi',
+        '  if held "$lock"; then :',
+        '  elif mkdir "$store/.lock-take" 2>/dev/null; then',
+        # judged gone: move it aside first, then make sure the one moved is the one judged; one taken
+        # by another send in between goes back untouched
+        '    seen=$(cat "$lock/owner" 2>/dev/null || true)',
+        '    if ! held "$lock" && mv "$lock" "$store/.lock-gone-$n" 2>/dev/null; then',
+        '      if [ "$(cat "$store/.lock-gone-$n/owner" 2>/dev/null || true)" = "$seen" ] && ! held "$store/.lock-gone-$n"; then',
+        '        rm -rf "${store:?}/.lock-gone-$n"; take || true',
+        '      else mv "$store/.lock-gone-$n" "$lock" 2>/dev/null || true; fi',
+        '    fi',
         '    rmdir "$store/.lock-take"',
-        # a taker killed outright between its two steps
+        # a taker killed outright between its steps
         '  elif [ -n "$(find "$store/.lock-take" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rmdir "$store/.lock-take" 2>/dev/null || true',
         '  fi',
-        '  [ "$got" = 1 ] || exit 6',
+        '  if [ "$got" != 1 ]; then printf "@@busy\\t%s\\n" "$(cat "$lock/owner" 2>/dev/null || true)"; exit 6; fi',
         'fi',
         # the state this send's plan was made from must still be the state: otherwise another send finished first
         'now=; [ -f "$store/delivery.json" ] && now=$($H < "$store/delivery.json" | cut -c1-64)',
         f'[ "$now" = "{chosen}" ] || exit 7',
+        # only a send that goes on makes its folders: one that steps aside leaves nothing behind
+        'mkdir -p "$store/incoming" "$store/v" "$store/manifests"',
+        '[ ! -L "$store/incoming" ] && [ ! -L "$store/v" ] && [ ! -L "$store/manifests" ] || exit 5',
         # holding the lock, nothing else writes here: whatever scratch is left belongs to an attempt that is gone
         'for f in "$store"/.ctl-* "$store"/.rx-* "$store"/.raced-* "$store"/.state-* "$store"/.delivery-*.tmp; do '
         '[ -e "$f" ] && rm -rf "${f:?}"; done',
+        # a lock a taker moved aside and was killed before settling (never one moved a moment ago)
+        """find "$store" -maxdepth 1 -name '.lock-gone-*' -mmin +1 -exec rm -rf {} + 2>/dev/null || true""",
         """find . -maxdepth 1 -name '.hearting-link-*' -mmin +120 -exec rm -f {} + 2>/dev/null || true""",
         'mkdir -p "$rx"', '[ ! -L "$rx" ] || exit 5',
     ]
@@ -1753,9 +1782,13 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         process.kill(); process.wait()
         return _with_index({'state': 'missing', 'reason': 'timeout', **facts, **kept}, index_state)
     for reader in readers: reader.join(timeout=5)
-    checked, found, outcome, pick = None, {'missing': [], 'mismatched': [], 'extra': []}, None, None
+    checked, found, outcome, pick, holder = None, {'missing': [], 'mismatched': [], 'extra': []}, None, None, None
     for line in output.get('out', b'').decode('utf-8', 'replace').split('\n'):
-        if line.startswith('@@pick\t'):
+        if line.startswith('@@busy\t'):      # <group> <shell> <since> <leader start>
+            fields = line[len('@@busy\t'):].split(' ', 3)
+            if len(fields) >= 3 and fields[0].isdigit():
+                holder = {'group': int(fields[0]), 'since': fields[2]}
+        elif line.startswith('@@pick\t'):
             pick = line[len('@@pick\t'):] or ''
         elif pages and line.startswith('@@index-'):
             placed = line[len('@@index-'):]
@@ -1771,7 +1804,8 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
         kept = {'current': {'version_id': pick, 'url': url(open_of(pick)), 'open': open_of(pick)} if pick else None}
     if process.returncode in (6, 7):     # another send was receiving, or finished first: nothing was written
         return _with_index({'state': 'missing', 'reason': 'busy' if process.returncode == 6 else 'superseded',
-                            **facts}, index_state)
+                            **facts, **({'holder': holder} if holder and process.returncode == 6 else {})},
+                           index_state)
     if process.returncode == 5:
         return _with_index({'state': 'missing', 'reason': 'unsafe', **facts, **kept}, index_state)
     if process.returncode != 0:
@@ -1879,6 +1913,9 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
                 lines.append('  ' + t('show.laptop.extra', count=laptop['extra']))
         else:
             lines.append('  ' + t('show.laptop.missing', reason=t('show.reason.' + laptop.get('reason', 'unreachable'))))
+            holder = _obj(laptop.get('holder'))
+            if laptop.get('reason') == 'busy' and holder.get('group'):
+                lines.append('  ' + t('show.laptop.busy_holder', since=holder.get('since', '?'), group=holder['group']))
         if laptop.get('left_out'):
             names = ', '.join(laptop['left_out'][:5]) + (', …' if len(laptop['left_out']) > 5 else '')
             lines.append('  ' + t('show.laptop.left_out', count=len(laptop['left_out']), names=names))
@@ -1939,10 +1976,21 @@ def cmd_show(target: str, name: str | None, as_json: bool) -> int:
         result.setdefault('t', time.time())
         with _locked(state):
             bundles = _registry(state)
-            # A send that stepped aside for another leaves that one's record as it is.
-            if bundle['token'] in bundles and result.get('reason') not in ('busy', 'superseded'):
-                _settle_current(bundles[bundle['token']], result)
-                bundles[bundle['token']]['laptop'] = result
+            record = bundles.get(bundle['token'])
+            if record is not None:
+                stored = _obj(record.get('laptop'))
+                newer = record.get('updated', 0) > bundle.get('updated', 0)     # handed over again since
+                if result.get('reason') in ('busy', 'superseded'):
+                    # Stepped aside: recorded (with the version it wanted) only over its own placeholder,
+                    # never over an arrival another send recorded meanwhile.
+                    if not newer and stored.get('t', 0) <= bundle.get('updated', 0):
+                        record['laptop'] = result
+                else:
+                    _settle_current(record, result)
+                    # Ending after the page was handed over again: an arrival is recorded only when that
+                    # newer hand-over wanted this same version; otherwise its state stands.
+                    if not newer or (stored.get('version_id') and stored.get('version_id') == result.get('version_id')):
+                        record['laptop'] = result
                 _save_registry(state, bundles)
         _settle_current(bundle, result)
         bundle['laptop'] = result
