@@ -3652,7 +3652,7 @@ out=$(CLAUDE_CODE_CHILD_SESSION=1 AGENT_DISPATCH_SELF_SLUG=cyc "$SDR" --skill co
 if [ "$rc" -eq 0 ] \
   && printf '%s' "$out" | grep -q '"additionalContext"' \
   && ! printf '%s' "$out" | grep -q 'permissionDecision' \
-  && printf '%s' "$out" | grep -q 'stage-dispatch-fallback.py' \
+  && printf '%s' "$out" | grep -q 'python3 [^ ]*/utilities/stage-dispatch-fallback.py' \
   && printf '%s' "$out" | grep -q -- '--node plan --start' \
   && printf '%s' "$out" | grep -q 'attempt_id'; then
   ok "SDR reminds (no deny) for conductor+standard+code-plan"

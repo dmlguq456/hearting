@@ -240,7 +240,7 @@ class ShellTwoRowsTests(unittest.TestCase):
                         self.assertEqual(got[tab, "shells"], got[tab, "bare"], (tab, case))
 
         def frame(rows):
-            at = next(i for i, row in enumerate(rows) if re.search(r"작업.*│.*요청.*│.*기록", row))
+            at = next(i for i, row in enumerate(rows) if re.search(r"작업.*│.*소통.*│.*기록", row))
             return rows[:at + 1] + ["━" in rows[at + 1]]
         heights = range(8, 45)
         cases = [{"width": w, "height": h, "routes": 1, "tab": tab} for w in WIDTHS for h in heights for tab in ("work", "requests", "records")]

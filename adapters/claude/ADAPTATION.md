@@ -112,9 +112,10 @@ runtime path, and any Claude-specific preview/screenshot/console wiring.
 ## Memory Realization
 
 Claude `UserPromptSubmit` first runs the portable `mem-recall-inject.sh` bridge.
-It emits `hookSpecificOutput.additionalContext` only for bounded active
+It emits `hookSpecificOutput.additionalContext` for bounded active
 current-project/global capsule headline-and-ID candidates (maximum three and
-600 UTF-8 bytes), never record bodies. The bridge is fail-open but publishes
+600 UTF-8 bytes), never record bodies, and, when a non-English language is
+declared, for one leading reply-language line on every main-session input. The bridge is fail-open but publishes
 a same-turn recall-opportunity receipt on a successful probe, including a valid
 zero-hit probe. Main-session material mutation requires that receipt; the
 explicit `recall-gate` path recovers a missing or failed hook. Registered
@@ -633,7 +634,7 @@ unimplemented follow-up work.
 ## Runtime compaction tidy
 
 - **Runtime surface:** the existing PreCompact/PostCompact hooks observe native compaction.
-- **Adapter realization:** the shared hook records the exact native session's compaction boundary only; it adds no card instructions, card or memory request, clear, or automatic continuation. Registered worker stage-ledger handling remains separate.
+- **Adapter realization:** the shared hook records the exact native session's compaction boundary only; it adds no card instructions, card or memory request, clear, or automatic continuation. PreCompact adds at most one line asking for the summary in the declared non-English language, when there is one. Registered worker stage-ledger handling remains separate.
 - **Fallback:** missing native identity leaves observation unverified without blocking native compaction. Manual `정리만` / `--no-clear` saves the card and queues memory work while retaining the conversation. It does not shrink context or prevent native automatic compaction.
 
 ## Idle tidy

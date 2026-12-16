@@ -635,6 +635,31 @@ class UnreceivedWindowRequestTest(_Home):
         self.assertTrue(record["cancel"]["notice_ref"])
         self.assertFalse(self.injects())
 
+        # Both paths see the pending original after the requester was told.
+        ref = row["ref"]
+        original = pm._read_pending(ref)
+        self.assertEqual(original["state"], "pending")
+        with mock.patch.object(time, "time", return_value=original["created"] + 3600):
+            self.assertIsNone(peer._ensure_sender_delay_notice_if_due(original))
+            stream = io.StringIO()
+            with mock.patch.object(pm, "_pending_rows", return_value=[original]):
+                pm.emit_peer_context({"harness": "codex", "session_id": "sender"}, stream=stream)
+            self.assertNotIn(ref[:8], stream.getvalue())
+        self.assertEqual(pm._read_pending(ref), original)
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_failed_close_notice_keeps_the_original_warning(self):
+        pr, request_id = self.held_request()
+        (row,) = self.rows()
+        with mock.patch.object(pr, "_age_send", side_effect=OSError("synthetic failure")):
+            pr.close_unreceived(request_id)
+        record = pr.load(request_id)
+        self.assertEqual(record["state"], "cancelled")
+        self.assertIsNone(record["cancel"]["notice_ref"])
+        with mock.patch.object(time, "time", return_value=row["created"] + 3600):
+            self.assertIsNotNone(peer._ensure_sender_delay_notice_if_due(row))
+        self.assertEqual(len(self.notices()), 1)
+
 
 class FirstInputGuardsTest(_Home):
     """The backend's own birth check, the order of a window's first input, and the narrowed scan."""
