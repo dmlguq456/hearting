@@ -443,6 +443,36 @@ const assert=require('node:assert/strict'),path=require('node:path'),create=requ
   b.input(Buffer.from('\x15ok'));await tick();       // clear the line, then text that lands
   b.input(Buffer.from('\r'));await tick();
   assert.deepEqual(sent.map(r=>r.answers),[{qB:['ok']}],'landed text then Enter sends it');}
+ { // An empty list in between changes nothing: a different question after the gap is guarded,
+   // the same question coming back is answered as before (12-16 R2).
+  const gap=async gaps=>{const sent=[];const b=create({changed(){},answer:async r=>{sent.push(r);return {state:'submitted'};},action(){}});
+   const words=()=>b.detail({budget:8,columns:80}).map(row=>row.map(p=>p.text).join('')).join('\n');
+   b.update([ask('A'),ask('B')],'',{});b.enter();
+   for(let i=0;i<gaps;i++)b.update([],'',{});
+   return {b,sent,words};};
+  {const {b,sent,words}=await gap(1);b.update([ask('B')],'',{});b.update([ask('B')],'',{});
+   b.input(Buffer.from('\r\r'));await tick();
+   assert.deepEqual(sent,[],'empty gap: Enter x2 sends nothing');
+   assert(words().includes('question changed'),'the word is up after the gap');}
+  {const {b,sent}=await gap(2);b.update([ask('B')],'',{});
+   b.input(Buffer.from('\r'));await tick();
+   assert.deepEqual(sent,[],'several empty gaps: still guarded');}
+  {const {b,sent}=await gap(1);b.update([ask('A')],'',{});
+   b.input(Buffer.from('\r'));await tick();
+   assert.deepEqual(sent.map(r=>r.answers),[{qA:['one']}],'the same question back after the gap answers as before');}
+  {const {b,sent}=await gap(1);
+   const revised={id:'A',revision:'A2',answerable:true,questions:[{id:'qA',question:'Question A again?',free_text:true,choices:['one','two']}]};
+   b.update([revised],'',{});
+   b.input(Buffer.from('\r\r'));await tick();
+   assert.deepEqual(sent,[],'same id, new revision after the gap: guarded');}
+  { // A draft typed on A keeps the frozen view across the gap, as before.
+   const sent=[];const b=create({changed(){},answer:async r=>{sent.push(r);return {state:'submitted'};},action(){}});
+   const words=()=>b.detail({budget:8,columns:80}).map(row=>row.map(p=>p.text).join('')).join('\n');
+   b.update([ask('A'),ask('B')],'',{});b.enter();b.input(Buffer.from('draft'));await tick();
+   b.update([],'',{});b.update([ask('B')],'',{});
+   b.input(Buffer.from('\r'));await tick();
+   assert.deepEqual(sent,[],'a draft keeps the old question in sight');
+   assert(words().includes('Question A?'),'still reading A');}}
  // A question that is simply read on (a later one arrives, this one stays) says nothing.
  const c=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
  c.update([ask('A')],'',{});c.enter();c.update([ask('Z'),ask('A')],'',{});

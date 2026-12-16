@@ -37,7 +37,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // 11-28 (the person: "답 보냄의 내용을 누르면 그것과 관련된게 여전히 뜨게끔"): a sent answer's line pressed on the panel opens its
   // question and answer as they were when pressed, until another press or the popup closes.
   let viewing=null;
-  let decoder=new StringDecoder('utf8'),escape='',pasting=false,escapeTimer,skipTail=false,changeArmed=false,pasteCR=false;
+  let decoder=new StringDecoder('utf8'),escape='',pasting=false,escapeTimer,skipTail=false,changeArmed=false,pasteCR=false,gapSeat=null;
   // 11-26 (review 1861): a paste whose bytes stop for a second has stalled. It is not over: what comes after is still
   // its text (a line break, a tab, an Esc of its own). Only a key pressed then (`oneKey` with nothing after it for
   // `keyWait`: Enter, Esc; Ctrl+] at any time in a paste) ends it and is that key (`held` waits for it). The rest of
@@ -199,10 +199,18 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       frozen=undefined;stale=false;index=Math.min(index,Math.max(0,listed.length-1));
       if(!viewing){scroll=0;follow=true;}
       // The question being read left with nothing typed to it and another stands in its place:
-      // say so once, and the first Enter after only clears the word, never answers the new one.
+      // say so once, and Enter alone never answers the new one. An empty list in between keeps
+      // only the seat (id@revision + question id, never its words): a different question
+      // standing there after the gap is guarded the same way, the same one coming back is not.
       if(previous&&focused&&listed.length&&!state(previous.item).sending){
         state(listed[index].item).notice=text('changed','question changed · Tab next');changeArmed=true;
+      }else if(listed.length&&gapSeat!==null){
+        if(seatOf(listed[index])!==gapSeat){
+          state(listed[index].item).notice=text('changed','question changed · Tab next');changeArmed=true;
+        }
+        gapSeat=null;
       }
+      if(!listed.length&&previous&&focused&&!state(previous.item).sending)gapSeat=seatOf(previous);
     }
     prune(listed);
     changed();
@@ -233,7 +241,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     changed();
   }
   function forgetPlaces(){for(const entry of entries.values())entry.caret={};}
-  function leave(){forgetPlaces();clearFullNotice(under());viewing=null;focused=false;escapedAt=0;changeArmed=false;resetParser();scroll=0;follow=true;release();index=Math.min(index,Math.max(0,flat().length-1));changed();}
+  function leave(){forgetPlaces();clearFullNotice(under());viewing=null;focused=false;escapedAt=0;changeArmed=false;gapSeat=null;resetParser();scroll=0;follow=true;release();index=Math.min(index,Math.max(0,flat().length-1));changed();}
   const seatOf=row=>row?key(row.item)+'\0'+row.question.id:null;
   function move(delta){
     if(viewing)return;
@@ -595,6 +603,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     if(Buffer.byteLength(joined)>4096){local.notice=ANSWER_FULL;return;}
     enterRow(local,id,false,several(row));local.drafts[id]=joined;local.caret[id]=at+[...c].length;
     changeArmed=false; // only text that actually landed disarms (12-16: a full answer does not)
+    if(local.notice===text('changed','question changed · Tab next'))local.notice='';
   }
   // The place moves and deletes only in a row being typed to that has text (11-22).
   function placing(row){return !!row&&active(row)&&writable(row)&&!!state(row.item).typing[row.question.id]&&!!state(row.item).drafts[row.question.id];}
@@ -780,7 +789,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
               else{local.cursor[id]=at<0?(writable(row)?n-1:0):Math.max(0,Math.min(n-1,at+(up?-1:1)));
                 // 12-11: where several may be chosen an arrow only moves; what is on stays on.
                 if(!several(row)){local.answers[id]=[value(choices(row)[local.cursor[id]])];local.carried[id]=true;}}
-              changeArmed=false;scroll=0;follow=true;}
+              changeArmed=false;if(local.notice===text('changed','question changed · Tab next'))local.notice='';scroll=0;follow=true;}
             else if(up||escape==='\x1b[5~'){scroll-=escape.includes('5')?4:1;follow=false;}else if(down||escape==='\x1b[6~'){scroll+=escape.includes('6')?4:1;follow=false;}
           }
           escape='';
