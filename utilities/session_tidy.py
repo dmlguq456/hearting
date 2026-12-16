@@ -3960,6 +3960,13 @@ def answer_wait_text(questions, limit: int = 3) -> list[str]:
             for text, count in list(counts.items())[:limit]]
 
 
+def _reply_summary_line() -> str:
+    try:
+        return _ui_module().reply_line("reply.summary_line")
+    except Exception:  # a missing preference or catalog never holds up compaction
+        return ""
+
+
 def run_hook(*args, **kwargs) -> str:
     """Record the session and print its card / notices (see ``_run_hook``).
 
@@ -4035,7 +4042,9 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             return "booking=pending" if observed else ""
         return ""
     if event == "compact" and phase == "before":
-        text = ""  # Native compaction owns its summary; no second tidy workflow.
+        # Native compaction owns its summary; no second tidy workflow and no card
+        # instructions. Only the declared reply language, one line (else nothing).
+        text = _reply_summary_line()
         if text and emit:
             emit(text)
         return text
@@ -4704,14 +4713,19 @@ def cmd_enqueue(args) -> int:
     return 0
 
 
-def _ui_translator():
-    """The shared UI-text catalog (English by default, Korean when declared)."""
+def _ui_module():
+    """``tools/i18n/ui_text.py`` of this tree."""
     import importlib.util
     path = Path(__file__).resolve().parents[1] / "tools" / "i18n" / "ui_text.py"
     spec = importlib.util.spec_from_file_location("ui_text", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.translator()
+    return module
+
+
+def _ui_translator():
+    """The shared UI-text catalog (English by default, Korean when declared)."""
+    return _ui_module().translator()
 
 
 def tidy_report_line(booked: str, *, handoff: bool = False, origin: str = "", harness: str = "") -> str:
