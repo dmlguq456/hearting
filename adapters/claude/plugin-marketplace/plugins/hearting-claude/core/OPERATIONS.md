@@ -1709,6 +1709,11 @@ from closure and replacement. A process reobserved as a zombie after an environm
 denial has exited; a still-live denied environment remains unobservable, and the start gate
 detail, replacement refusal and supervision notice of that wait name it `blocker_pid=<pid>`
 (the first seen, `+N` for more): maybe another task's process; look, not signal.
+A denied process is outside the attempt when its nearest readable ancestor, reached over
+denied same-UID parents only, carries another attempt's tag, names this attempt nowhere and was
+born after this attempt's leader (another task's sandbox). It still waits when any process on
+that walk, the ancestor included, is a zombie, is exiting or may have adopted it (a PID-namespace
+init or a Hearting subreaper), and when the ancestor's task is older than this attempt.
 A worker's governor adopts its orphans (child subreaper) without waiting for them; ending with
 no child left, it writes `lineage_empty=<pid>:<pid_start>` on its row (skipped after a brief
 try while the registry lock stays busy), and a denied environment
