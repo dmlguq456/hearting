@@ -1083,10 +1083,57 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         # A correction answers an open 🔴 list; a PASS (or a disposed list) leaves none to close.
         round_kind = ("closure-check" if closure or lineage_closure else "correction"
                       if verdicts and _ROUND.open_blocking_verdict(budget_rows, worker_type) is not None else "first")
+        # Review convergence (CONVENTIONS §1.1): team and solo legs alike judge corrected content
+        # by what the lineage's findings did. Changed content no longer mints a fresh verdict
+        # budget, and a converging correction is not refused by count; a stall gets one last
+        # check, then the existing owner-closure/report path. Same-content and revert rules,
+        # live/unsettled waits and the verdict-less bound are unchanged.
+        convergence = None
+        from review_source_subject import is_deploy_review as _is_deploy_review
+        # A pre-deploy ship review keeps its own contract: changed deploy inputs get one
+        # ordinary independent review and identical inputs stay capped.
+        # A deterministic check gate re-runs its recorded check instead of a model review.
+        if (node.get("kind") == "review-worker" and source_aware and not _is_deploy_review(route, node)
+                and not _ROUND.is_deterministic_check(node)):
+            import review_convergence as _CONVERGENCE
+            convergence = _CONVERGENCE.assess(rows, cap=cap, worker_type=worker_type)
+        if convergence is not None and state not in {"blocked-live", "blocked-unsettled", "verdictless-bound"}:
+            latest_digest = next(((meta.get("_review_subject_digest") or meta.get("review_subject_digest"))
+                                  for status, meta in reversed(rows)
+                                  if _ROUND.classify_round_row(status, meta, worker_type=meta.get("worker_type")
+                                                               or worker_type) == "verdict"), None)
+            if _ROUND.open_blocking_verdict(same_content_rows, worker_type) is not None:
+                # These exact bytes carry an open blocking verdict (unchanged, or back to A in A->B->A): the
+                # same FAIL comes back while the list may still be corrected; once it ended, say so now,
+                # before another correction nobody may check (this also opens a team owner-closure).
+                state = ("exhausted" if convergence.terminal else "admit" if transport_retry
+                         else "review-correction-required" if action == "round" else "admit")
+            elif convergence.open_list:
+                # Corrected content, including a return to bytes an earlier verdict passed: the open
+                # list's closure check, admitted by what its findings did.
+                state = "admit" if convergence.admits else "exhausted"
+                round_kind = "closure-check"
+            elif convergence.last_pass and latest_digest != source_digest:
+                # The lineage passed other content: judge the change and what it affects. A return to bytes
+                # this lineage already judged keeps their spent budget (A->B->A); with budget left it is the
+                # same delta check, never a fresh audit.
+                judged_before = any(
+                    (meta.get("_review_subject_digest") or meta.get("review_subject_digest")) == source_digest
+                    and _ROUND.classify_round_row(status, meta,
+                        worker_type=meta.get("worker_type") or worker_type) == "verdict"
+                    for status, meta in rows)
+                if not judged_before:
+                    state, round_kind = "admit", "delta-check"
+                elif state == "admit":
+                    round_kind = "delta-check"
         budget = _ROUND.RoundBudget(len(verdicts), counted, budget_kinds_for_streak.count("verdict-less"), cap, state,
             len(rows) + 1, len(rows) + 1 if rows else 0,
             round_kind,
-            _round_action(state, node.get("kind")), closure, counted < streak)
+            _round_action(state, node.get("kind")), closure, counted < streak,
+            convergence=(convergence.stall if convergence is not None and convergence.open_list else ""),
+            cause_check=bool(convergence is not None and convergence.cause_check),
+            episode_verdicts=convergence.episode_verdicts if convergence is not None else 0,
+            review_convergence=convergence)
     state = budget.state
     if action == "marker":
         site = facts["site"]

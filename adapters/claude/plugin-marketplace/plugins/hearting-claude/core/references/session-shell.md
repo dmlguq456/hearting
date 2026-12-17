@@ -540,21 +540,65 @@ the repository and the session together (and the two buttons), then GIT, PEERS, 
 
 **Tabs (12-01, the person: "백로그 같은건 확실히 다른 탭으로 빼는게 좋긴하지", then "이 꼴로 진행" on the three tabs' pictures).** Beside the
 native area the middle of the panel is one of three tabs, named on one tab row under NOW (one cell in; the row under it then parts it from
-QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 요청 N• │ 기록` (the screen language's names; English
-`Work N │ Requests N• │ Records`), the shown tab bright and bold, the others in the same
-color, not dim; `작업`'s `N` is the route box head's count, `요청`'s the received requests still open or partial, in the question's rose and
-bold whichever tab shows (none: no number); a green `•` after `요청` while messages came since the person's last input (`messages_new`; bold
+QUESTIONS, one of the frame's rows that may give way, below): `작업 N │ 소통 N ⇄N• │ 기록` (the screen language's names; English
+`Work N │ Talk N ⇄N• │ Records`; 12-16, the person: "요청 탭의 이름도 고치는게 좋겠어", then 「탭 이름 「소통」 (권장)」: `요청`/`Requests`
+before), the shown tab bright and bold, the others in the same
+color, not dim; `작업`'s `N` is the route box head's count, `소통`'s the received requests still open or partial, in the question's rose and
+bold whichever tab shows (none: no number); `⇄N` after it in the request zone's hue, the discussions between sessions still open (12-16; none:
+nothing); a green `•` after `소통` while messages came since the person's last input (`messages_new`; bold
 where no hue shows; the records tab has none). The row under it is the tab row's rule, as long as the tab row: `━` in the shown tab's color
 under its press cells, `─` in the frame's line color under the rest, so the shown tab reads without color too; a press on it is the tab row's.
-Short of cells `작업`'s count goes first (12-02), then the dot; the count to answer stays. (12-02, the person: "작업 요청 기록 탭이 좀 더
+Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; the count to answer stays. (12-02, the person: "작업 요청 기록 탭이 좀 더
 누르고 싶게", the mixed form of five pictures; before it the others were dim, with no dot, and the row under the tab row was empty.)
 - **작업 (work)**, a new window's tab: the routes, each zone in a box of its own (12-02, the person: "그 direct / dispatch / request를 각각의 박스
   혹은 구역으로 나누는것을 이제 고려해도 되지 않나", then "안 1 · 상자 셋" on the pictures): `╭─ 2 DIRECT ── ›─╮` then `╭─ 3 DISPATCH ── ›─╮`, the
   zone's count of routes and its name on the top line where its rule stood (a press on it opens the route popup), a zone with no route no box.
   Two boxes take as many rows as the one box with its two rules, one box a row fewer than with its rule, so no step gives way for them; where
   the rules would go the zones go back into the one `N ROUTE` box. No request stands here (12-02, the person: "그 request가 1개만 보일거면 굳이 여기에 왜 넣지..?", then
-  "작업 탭에서 뺌"): the requests live in the requests tab, and `요청 N` on the tab row tells of the ones to answer.
-- **요청 (requests)**: one box of every request, `17 REQUESTS ›` on its top line (no zone rule), the ones to answer first, each in its
+  "작업 탭에서 뺌"): the requests live in the requests tab, and `소통 N` on the tab row tells of the ones to answer.
+  **Direction check box** (12-16, the person: "사용자와 직접 토론하는 라우팅도 있잖아? 그건 작업에 떠야할거고", "토론은 그냥 프롬프트 창에서 해도 상관없지?"):
+  a framed route's direction check (`frame-review`) stands above the route boxes in the discussions' box, `╭─ 1 DISCUSSION ── 답 필요 ›─╮`:
+  `⇄ <title>`, `frame · 물을 것 N` with the route's time, and, only while a question of that route is answered in this window, `◑ 답 필요:
+  <question>` (the question that wait's QUESTIONS row shows; the box's top line says `답 필요`; a press opens that question, else the route
+  popup). The box takes no answer itself, and the QUESTIONS row above stays. A route whose box is drawn leaves the DISPATCH box meanwhile (no
+  second `frame → ??`); a box the rows cannot hold does not stand, and its route keeps its line and its press, so a check is never lost by its
+  box (where those lines do not stand in the route box either, fewer boxes stand, down to none and the layout before them). The ROUTE popup
+  shows every route. `작업 2 ⇄1` on the tab row counts every open check, whatever boxes stand (at most three), and is the first mark to go
+  short of cells. Once it ended (`✓ <title>`, `끝`): `결론:`, `정한 것 N` (`· 대신 정함` when the supervisor answered for the person),
+  `남은 쟁점:` and `이어진 작업: code(team·standard) ›` (a press opens that route); it stays as a route result does (10 minutes or the
+  person's next input), and a check the supervisor answered at once shows only this form. Every word comes from records of that route and
+  that round only (12-16, the review of #2530): open only while the route's workflow ledger holds that round's `frame-review` raised,
+  `끝` once it released it to go on (an answer written before its release is still open; a check whose ledger is not read is neither, and
+  `⇄N` does not count it); who decided is the answer's own source (`actor_kind`; an older answer without one, the release's or the agreed
+  intent's front matter of that route and round), never words in a body; `결론:` follows the supervisor's rule (12-16, the second review),
+  the first that holds: (가) words outside the route question's options, those words; (나) the understanding not confirmed and a
+  correction written, that correction; (다) an option named only "go on" (`진행`, `예`, `네`, `yes`, `proceed` and the like, a `(권장)`
+  mark aside), the proposal's first sentence, a note beside it notwithstanding (it says why, not what), and no line where the proposal has
+  none; (라) an option named only "no" (`아니오`, `아니요`, `no`), `제안 거절`; (마) any other option, its name as it is, recommended or
+  not, never with `제안 거절` before it; (바) else no line. The runtime's own "declined" (no route starts on its own from that option) does
+  not pick the words; the "go on" and "no" words stand in one table in the screen-text catalog's languages, and a word not in it is shown as
+  its name. The next work only once its start is recorded in the route decision of this route and its intent, and
+  `›` only where the ROUTE popup opens that work (Fleet knows it for this session), else the line has no arrow and opens nothing of its own.
+  The records are `shards/frame/round-N/{interview,answers}.json`, `intent.md`, `route-decision.json` and the ledger's journal
+  (`frame_discussion`, read only, framed routes only, each file opened without waiting and read again only once it changed; one not written
+  yet is missing until a later pass finds it in its place, never looked for among the cycle records); a record that is missing, broken or
+  not a file, or a revision or stop, leaves the route line as before. Short of rows `남은 쟁점` goes first, then `이어진
+  작업` (an open box's `frame · 물을 것`), then `정한 것`, then the boxes from the last. The bottom layout and the folded strip keep the route
+  lines.
+- **소통 (requests; `요청` before 12-16)**: first, one box for each discussion between sessions (12-16, the person: "세션간 토론은 … 패널에서도
+  독립된 형식으로 띄워여할것 같아", "연 / 나 는 좀 이상한데? PEERS 같은 형식을 참고하자(깃발을 쓰라는 소리는 아니고)", then the picked sketch),
+  in the request zone's line, `╭─ 1 DISCUSSION ── 18분 ›─╮` (the count on the first box; the minutes left yellow, `끝` green once it ended):
+  `⇄ <title>`; the number row as PEERS draws it without its flag, `[74]  ─ [c2] [d4]` (the session that opened it, two cells, a dim dash,
+  the sessions in it; each number in its harness's color, this window's own bold; no word says who is who); one row each session in it,
+  `[c2]   일부✓ 확인· 최종·` (its partial answer, the opener's follow-up to it, its final answer: done green, `·` not yet, `✕` refused);
+  `다음: [74] 추가 확인`, whose turn is next and what, in numbers. A three-session discussion's two records are one box (a session in it
+  reads the other record and the root as well). Once it ended (its record closed with two sessions; its synthesis written with three)
+  `✓ <title>`, the number row, `결론:`, `남은 이견:` and `근거:` (dim), from the written summary, else the answers; it stays as a request does
+  (15 minutes, the opener's longer while its last answer is not seen). A press opens MESSAGES, whose top reads each discussion by time (read
+  only). Short of rows, after the requests' two-row form, the evidence rows go, then the turn rows, the number rows and boxes from the last;
+  the boxes go after REQUESTS. A discussion's request rows stand there alone, never in REQUESTS (the bottom layout keeps them as request
+  rows). The rule of turns, the records and the delivery are `peer_request`'s, unchanged. Then one box of every other request,
+  `17 REQUESTS ›` on its top line (no zone rule), the ones to answer first, each in its
   `requestForms` form (two rows or one), scrolling short of rows. MESSAGES under it: five, long ones on two rows as MEM's (12-02; short
   of rows second rows go, oldest first, then to three).
 - **기록 (records)**: STATUS, BACKLOG and MEM under QUESTIONS, one after another, each as a section (the name at the row's start, `›` at its end):
@@ -1442,11 +1486,17 @@ stays). A registered question (`questions ask`) the panel already shows has gone
 from this session's waits only when a complete observation of the waits leaves it
 out (11-22): while that observation is missing, past its display time or incomplete
 (the producer's failure record included) and does not list it at all, the question
-stands as its own request says, an open one with its choices and its answer row, and
-an answer sent before the next observation is refused with one line saying why and
+stands as its own request says, an open one with its choices and its answer row.
+A registered question's answer does not wait for a late producer (12-16): while a
+producer still holds its lock, its last publication up to 600 seconds old finds the
+question, whose own file then says whether it can still be answered, so one Enter
+sends it and a closed or answered one is refused. Otherwise an answer sent before
+the next observation is refused with one line saying why and
 what is left (`not sent · reading the waits · Enter again or answer below`,
 `아직 안 보냄 · 대기 목록 읽는 중 · 다시 Enter 또는 아래 입력창에 답`), the typed
-answer kept. Another kind of wait (a native form, a human gate) leaves the panel
+answer kept. The line under the choices that says why nothing was sent is in the
+warning color, not dim, and reads as words (a waiting action or a changed question
+too, never a reason code). Another kind of wait (a native form, a human gate) leaves the panel
 until the next observation. The head carries the short form under 64 columns and the body row the
 whole words. Every count of answer waits (Fleet's head and session rows, the
 `questions list` head, the status line, the panel's `◑ N` and the folded strip) counts every wait a person must answer, wherever
@@ -1598,6 +1648,40 @@ table is read again at the events that change it, never on a timer: the routes
 when this session's route rows change (the shared answer-wait cache's existing
 watch); one reading at a time, in its own worker (a
 person's read never takes the answer's action slot; a read past its 12 seconds ends then, an answer's does not).
+Work basis (`fleet.work_basis`): press `e` on a route's page, or click the key hint. Press `e`, Enter or Esc
+to return to the same position. The panel reads the evidence on demand and refreshes it when the routes change.
+The evidence view reads the visible records’ history once per request. The age of the route list alone does
+not trigger a second evidence read. For each attempt it compares saved input with the current record and shows earlier versions, sources
+and the `mem show` command. Missing, unreadable, torn or ambiguous copies leave the delivery unknown.
+A quoted heading in the work request cannot prove that the saved input reached the assignment.
+A current preference block needs its own attempt's closing line.
+The launcher records the saved input's digest on the attempt row (`input_sha256`). A copy that no longer
+matches it, or is not valid UTF-8, leaves delivery unknown. Only a matching copy can show that a record was not
+supplied when no block is closed for that attempt.
+A copy from before the digest is read as an older delivery only in the section the launcher wrote: after the
+work request the copy carries, whose end the route's own request text proves, and before the first assignment
+heading. Otherwise it stays unknown.
+`workflow-supervisor.py status --memory` and the resume assembly judge a kept input the same way
+(`worker_bootstrap.kept_input_evidence`). A copy that judgement leaves unknown is unknown in all three, and it
+never becomes the baseline of a correction notice. The panel alone also shows as unknown a copy without the
+digest whose closed block holds no record the reader may see, so a hidden block looks like none; the status
+and the resume assembly still read that block.
+The evidence is read from one committed state of the store. When a checkpoint or WAL restart moves the files
+during the read, it reads again. A store that never settles is reported as unreadable rather than as two states
+mixed. The store is checked even when no record is named, so a hidden notice and an empty input look the same.
+Earlier versions follow the store's write order (that write's replica counter), not a clock. Entries kept
+before that order keep their file order, and a damaged history line costs only that line.
+A resumed owner follows its actual retry before any older continuation link, just as the launcher does.
+When only an earlier input mentions a record, the panel shows that earlier mention and leaves the current turn
+unconfirmed. Only a visible correction notice proves a correction on resume.
+The panel uses `mem.record_evidence` for the window's project and global records. It omits flagged records and
+records outside that scope before ordering, grouping or counting them. A notice with a hidden endpoint leaves
+the same display as no notice. Workers cannot open the evidence. The view writes nothing, not even a file
+beside the memory store, and its rows fit the popup's inside on a narrow window. When space runs out,
+it shows changed records first. The first record keeps its state, current text, history and `mem show` command.
+The panel counts omitted records, older attempts and omitted groups of worker inputs. The remaining rows
+keep their original attempt numbers.
+
 NOW popup (11-17): this session's story, read in its own worker when the popup opens (never per paint, no
 poller, no new file read by the projection): the backend's `popup` reading of kind `now` draws only what
 `tools/fleet/explorer/timeline.py` gives (`rows`, `fold`, `passage`; `scroll_steps` is not called) in the
@@ -1651,7 +1735,10 @@ press are the popup's too; one lone Esc within a second of the Esc that closed i
 the shell's, never the native's; a key that starts with Esc, such as Alt+letter or
 Shift+Enter, reaches the native whole), and a draft stays for the next opening. When the
 question being read is replaced by another with nothing typed, `question changed`
-shows once and the first Enter after only clears it. Ordinary typing, including
+shows once and stays up while Enter alone is pressed, however often and even
+across an empty list in between; only engaging the new question (moving,
+choosing, or text that lands) or reopening the popup releases it, and the
+first Enter after that sends as before. Ordinary typing, including
 digits, Enter, Tab and action letters, remains native while it is closed. The
 popup is one layer over the host's own screen: the native's output under it
 keeps arriving in the host's copy, every paint lays the popup again in the same

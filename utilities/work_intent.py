@@ -481,6 +481,11 @@ def prompt_block(route) -> str:
     return "\n".join(lines) + "\n\n" + frame_corrections_text(route)
 
 
+# The request block's own first words and closing line; a reader of a kept input finds the request by them.
+REQUEST_PREFIX = "Work request as written, for reference: the whole task, including steps that belong to other stages "
+REQUEST_END = "(End of the work request.)"
+
+
 def request_block(route, node=None) -> str:
     """The sealed request exactly as written, as the owner's assignment carries it, for another worker."""
     request = route.get("work_request") if isinstance(route, dict) else None
@@ -488,10 +493,9 @@ def request_block(route, node=None) -> str:
     if not isinstance(text, str) or not text.strip():
         return ""
     part = f"node `{node}`'s part" if node else "this node's part"
-    return ("Work request as written, for reference: the whole task, including steps that belong to other stages "
-            f"or to the owner (publishing, merging, the final report). Do only {part}, as its assignment and "
-            f"declared scope below give it:\n{text}" + ("" if text.endswith("\n") else "\n")
-            + "(End of the work request.)\n\n" + frame_corrections_text(route))
+    return (REQUEST_PREFIX + f"or to the owner (publishing, merging, the final report). Do only {part}, as its "
+            f"assignment and declared scope below give it:\n{text}" + ("" if text.endswith("\n") else "\n")
+            + REQUEST_END + "\n\n" + frame_corrections_text(route))
 
 
 # ---------------------------------------------------------------------------
@@ -518,7 +522,9 @@ def launched_owner(launches) -> dict:
     """What the last owner launch receipt says ran; `{}` when no owner harness was selected.
 
     Reads the receipt lines the selector and the wrapper already print: `adapter`/`owner_harness`,
-    `model`, `model_profile`, `explicit_adapter` and each `rejected.<n>=<harness>:<state>`."""
+    `model`, `model_profile`, `explicit_adapter`, each `rejected.<n>=<harness>:<state>`, and the
+    selector's `allocation_reason`/`allocation_reason_against` with the usage it saw
+    (`capacity_raw_headroom.<h>`, else `capacity_headroom.<h>`)."""
     for launch in reversed(list(launches or [])):
         receipt = str((launch or {}).get("receipt") or "") if isinstance(launch, dict) else ""
         lines = receipt.splitlines()
@@ -543,6 +549,21 @@ def launched_owner(launches) -> dict:
                 found[name] = last[key]
         if first.get("explicit_adapter") not in (None, "", "none"):
             found["requested"] = first["explicit_adapter"]
+        if "allocation_reason" in first:
+            found["reason"] = first["allocation_reason"]
+            if first.get("allocation_reason_against"):
+                found["against"] = [name for name in first["allocation_reason_against"].split(",") if name]
+            if first.get("allocation_reason_reset_hours"):
+                from dispatch_allocation import parse_reset_hours
+                found["reset_hours"] = parse_reset_hours(first["allocation_reason_reset_hours"])
+            usage = {}
+            for name in _HARNESSES:
+                value = first.get(f"capacity_raw_headroom.{name}", first.get(f"capacity_headroom.{name}"))
+                try:
+                    usage[name] = None if value in (None, "", "unknown") else float(value)
+                except ValueError:
+                    usage[name] = None
+            found["usage"] = usage
         return found
     return {}
 
@@ -605,6 +626,302 @@ def owner_summary_line(route, owner, *, t=None) -> str | None:
     words = _owner_words(harness, owner.get("resolved_model") or owner.get("model"), owner.get("model_profile"),
                          route.get("owner_model_profile"), t)
     return t("completion.owner_changed", actual=words, requested=requested)
+
+
+# ---------------------------------------------------------------------------
+# `[경로]`: the harness setup, shown only where it is unclear (WORKFLOW §0.4)
+# ---------------------------------------------------------------------------
+
+_HARNESSES = ("claude", "codex", "opencode")
+# Two gauges this close (in points of usage left) say nothing about which harness is better now:
+# a named harness within it shows no line, so a tie broken by order never asks to drop a choice.
+NEAR_EQUAL_USAGE_POINTS = 10
+
+
+def harness_choice_lines(route, *, t=None, scores=None, launches=None, enabled=None, counts=None) -> list[str]:
+    """`[경로]` lines for the two unclear harness setups, and nothing else:
+
+    (a) a harness the person named (`--owner`, `--pin owner|frame|worker|review=`) that automatic
+        allocation would not pick now, when that pick is outside the usage gate and has at least
+        `NEAR_EQUAL_USAGE_POINTS` more usage left;
+    (b) a single review leg whose usage-first harness would judge with its producer's model, so
+        it would run one profile down there (`model_profile.review_model_choice`), when another
+        harness outside the usage gate keeps the tier on another model.
+
+    and (c) the owner automatic allocation places when none is named: which harness and why, as
+        the selection itself said (`harness-capacity.choose`), "(planned)" until the start's
+        owner receipt names the harness that ran (`_automatic_owner_line`).
+
+    Only harnesses the user enabled are candidates. Gauges are read from what is already cached
+    (`harness-capacity.cached_scores`); a gauge that is unknown leaves (a)'s line out. Never
+    raises and never asks: the session folds a line into the §0.4 card, and its answer goes back
+    through the existing flags."""
+    try:
+        return _harness_choice_lines(route, t or ui_translator(), scores, launches, enabled, counts)
+    except Exception:  # noqa: BLE001 -- a notice line never stops or changes the route
+        return []
+
+
+def _capacity():
+    from dispatch_capacity_evidence import _capacity_reader
+    return _capacity_reader()
+
+
+def _enabled_harnesses():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("work_intent_dispatch_defaults", HERE / "dispatch-defaults.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return tuple(module.current_enabled_harnesses())
+
+
+def _automatic_order(route, policy, depth, scores, *, enabled, profile=None,
+                     owner_like=False) -> list[tuple[str, str]]:
+    """`(band, harness)` in the order automatic allocation would take now for a launch under
+    ``policy`` at ``depth``, over the enabled harnesses only, from the given gauges and no recent
+    attempts; [] when it cannot be told."""
+    choice = automatic_choice(route, policy, depth, scores, enabled=enabled, profile=profile,
+                               owner_like=owner_like)
+    return choice[1] if choice else []
+
+
+def automatic_choice(route, policy, depth, scores, *, enabled, profile=None, owner_like=False, counts=None):
+    """`(choice, order)`: the shared selection (`harness-capacity.choose`, with its reason) and the
+    `(band, harness)` order automatic allocation would take now, over the enabled harnesses, from
+    the given gauges and `counts` recent attempts; None when it cannot be told. Without `counts`
+    the order assumes none and the choice carries no reason: what decided cannot be told."""
+    allocation = route.get("dispatch_allocation")
+    if (not isinstance(allocation, dict) or allocation.get("strategy") not in ("capacity-aware", "balanced")
+            or not isinstance(policy, dict)):
+        return None
+    from dispatch_allocation import allocation_for_profile, effective_harness_weights, light_reason
+    capacity = _capacity()
+    policy = {**policy, **{band: [name for name in policy.get(band) or () if name in enabled]
+                           for band in ("primary", "relief", "last_resort")}}
+    applied = allocation_for_profile(allocation, profile) if profile else allocation
+    gate = applied.get("usage_gate_used_percent", 90)
+    states = dict.fromkeys(_HARNESSES, "available")
+    recent = counts if counts is not None else dict.fromkeys(_HARNESSES, 0)
+    choice = capacity.choose(
+        policy, states, recent, applied.get("harness_order") or list(_HARNESSES), scores,
+        strategy=applied["strategy"], usage_gate_used_percent=gate,
+        preferred=capacity.preferred_for_depth(applied, depth),
+        affinity_weight=applied.get("depth_affinity_weight", 0.5),
+        headroom_exponent=applied.get("usage_headroom_exponent", 1),
+        harness_weights=effective_harness_weights(applied),
+        preference_order=applied.get("owner_order") if owner_like else None,
+        preferred_for="owner" if depth == 1 else "worker")
+    band_order = ("relief", "primary", "last_resort") if choice.promote else ("primary", "relief", "last_resort")
+    order = list(capacity.ordered_candidates(choice.ranks, band_order, scores, strategy=applied["strategy"],
+                                             usage_gate_used_percent=gate))
+    reason = None
+    if counts is not None:
+        # Light work leaves out the set shares: whether that decided is the same selection with them.
+        reason = light_reason(choice.reason, allocation, profile, lambda full: capacity.select(
+            policy, states, recent, full.get("harness_order") or list(_HARNESSES), scores,
+            strategy=full["strategy"], usage_gate_used_percent=full.get("usage_gate_used_percent", 90),
+            preferred=capacity.preferred_for_depth(full, depth),
+            affinity_weight=full.get("depth_affinity_weight", 0.5),
+            headroom_exponent=full.get("usage_headroom_exponent", 1),
+            harness_weights=effective_harness_weights(full),
+            preference_order=full.get("owner_order") if owner_like else None)[0])
+    return (type(choice)(choice.name, choice.band, choice.ranks, choice.promote, reason), order)
+
+
+def _recent_counts(route, profile):
+    """The registry's recent attempts the owner selection reads (`dispatch_allocation.attempt_counts`),
+    or None when the registry cannot be read. The rows this process already read
+    (`dispatch_registry_cache.held_registry_view`) are used when there are any; otherwise this
+    is the one read of the registry a card without a start makes."""
+    try:
+        from dispatch_allocation import allocation_for_profile, attempt_counts
+        from dispatch_contract import resolve_agent_home, resolve_dispatch_state_root
+        allocation = allocation_for_profile(route["dispatch_allocation"], profile)
+        jobs = resolve_dispatch_state_root(resolve_agent_home(), None) / "jobs.log"
+        lines = None
+        try:
+            import dispatch_registry_cache
+            held = dispatch_registry_cache.held_registry_view(jobs)
+            if held is not None and not held.completeness_reason:
+                lines = held.lines()
+        except Exception:  # noqa: BLE001 -- without the held rows the registry is read as before
+            lines = None
+        if lines is None and jobs.exists():
+            try:
+                lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                return None  # a registry that is there but unread is not "no recent attempts"
+        return attempt_counts(jobs, window=int(allocation["window"]), allocation=allocation, profile=profile,
+                              lines=lines)
+    except Exception:  # noqa: BLE001 -- a notice line never stops the route
+        return None
+
+
+def _automatic_owner_line(route, t, scores, launches, enabled, counts) -> str | None:
+    """`하네스: owner <harness> · <why> — 남은 사용량 …` for an owner automatic allocation places.
+
+    After the start, the owner receipt's own reason (the harness that ran, and why the selector
+    chose it, after any limit recheck); before it, the selection on today's gauges and recent
+    attempts, marked as planned. None for a named owner (its own line above), a route with no
+    launched owner, or when nothing can be told."""
+    if requested_owner(route) or route.get("capability") == "unit" or route.get("owner_dispatch_depth") == 0:
+        return None
+    from dispatch_allocation import automatic_line, parse_reason_value
+    launched = launched_owner(launches)
+    if launched.get("harness"):
+        if launched.get("source") in ("explicit", "route-pin") or "reason" not in launched:
+            return None
+        harness, against = launched["harness"], list(launched.get("against") or ())
+        reason = parse_reason_value(launched["reason"]) or {"codes": []}
+        reason["facts"] = {"against": against, "reset_hours": launched.get("reset_hours") or {},
+                           "usage": {name: (launched.get("usage") or {}).get(name) for name in [harness, *against]}}
+        return automatic_line("owner", harness, reason, t)
+    profile = route.get("owner_model_profile")
+    if counts is None:
+        counts = _recent_counts(route, profile)
+    choice = automatic_choice(route, route.get("owner_harness_policy"), 1, scores, enabled=enabled,
+                               profile=profile, owner_like=True, counts=counts)
+    if not choice or not choice[0].name:
+        return None
+    reason = choice[0].reason
+    if reason is None:  # what decided cannot be told: the harness and its usage, no reason
+        reason = {"codes": [], "facts": {"usage": {choice[0].name: _capacity().raw_headroom(scores, choice[0].name)}}}
+    return automatic_line("owner", choice[0].name, reason, t, planned=True)
+
+
+def _target_policy(route, target):
+    """The sealed harness policy automatic allocation reads for a pin target, or None."""
+    if target == "owner":
+        return route.get("owner_harness_policy")
+    for node in route.get("nodes") or ():
+        if not isinstance(node, dict) or not isinstance(node.get("harness_policy"), dict):
+            continue
+        review = node.get("kind") == "review-worker" or node.get("worker_type") == "review"
+        frame = node.get("worker_type") == "frame" or node.get("kind") == "frame"
+        if ((target == "review" and review) or (target == "frame" and frame)
+                or (target == "worker" and node.get("dispatch_depth") == 2 and not review and not frame)):
+            return node["harness_policy"]
+    return None
+
+
+def _usage_words(names, scores) -> str:
+    capacity = _capacity()
+    return " · ".join(f"{name} {round(float(capacity.raw_headroom(scores, name)))}%"
+                      for name in dict.fromkeys(names))
+
+
+def _harness_choice_lines(route, t, scores, launches, enabled, counts=None) -> list[str]:
+    if not isinstance(route, dict) or not isinstance(route.get("dispatch_allocation"), dict):
+        return []
+    from route_authority import selection_pin_rows
+    capacity = _capacity()
+    scores = capacity.cached_scores() if scores is None else scores
+    enabled = tuple(_enabled_harnesses() if enabled is None else enabled)
+    gate = route["dispatch_allocation"].get("usage_gate_used_percent", 90)
+    left = lambda name: capacity.raw_headroom(scores, name)
+    open_ = lambda name: (name in enabled and left(name) is not None
+                          and not capacity.is_gated(scores, name, usage_gate_used_percent=gate))
+    pins = selection_pin_rows(route)
+    named = {"owner": requested_owner(route),
+             **{target: (pins.get(target) or {}).get("harness") for target in ("frame", "worker", "review")}}
+    lines = []
+    try:
+        automatic = _automatic_owner_line(route, t, scores, launches, enabled, counts)
+    except Exception:  # noqa: BLE001 -- the reason line never takes the other lines with it
+        automatic = None
+    if automatic:
+        lines.append(automatic)
+    for target, harness in named.items():
+        if not harness or left(harness) is None:
+            continue
+        order = _automatic_order(route, _target_policy(route, target), 1 if target in ("owner", "frame") else 2,
+                                 scores, enabled=enabled, owner_like=target in ("owner", "frame"))
+        automatic = order[0][1] if order else None
+        if (automatic and automatic != harness and open_(automatic)
+                and float(left(automatic)) - float(left(harness)) >= NEAR_EQUAL_USAGE_POINTS):
+            lines.append(t("route.card.harness_choice", target=target, named=harness, automatic=automatic,
+                           usage=_usage_words([harness, automatic], scores)))
+    if not (pins.get("review") or pins.get("worker")):  # a person-placed review is not an automatic one
+        lines += _review_model_lines(route, t, scores, named.get("owner"), launched_owner(launches),
+                                     enabled=enabled, open_=open_)
+    return lines
+
+
+def _review_model_lines(route, t, scores, owner_named, owner_launched, *, enabled, open_) -> list[str]:
+    """(b): a single review leg that would run one profile down because its usage-first harness
+    would judge with its producer's model, shown only when another open harness keeps the tier on
+    another model (the choice `--pin review=` makes, for every review node of the route). A pair's
+    legs are placed together by the batch and are left out here."""
+    from model_config import resolve_config
+    from model_profile import resolve_profile_values, review_model_choice, review_producer_nodes, same_model
+    capacity = _capacity()
+    gate = route["dispatch_allocation"].get("usage_gate_used_percent", 90)
+    gated = lambda name: capacity.is_gated(scores, name, usage_gate_used_percent=gate)
+    configs: dict = {}
+
+    def config_for(harness):
+        if harness not in configs:
+            configs[harness] = resolve_config(harness)[0]
+        return configs[harness]
+
+    def model_of(harness, profile):
+        try:
+            return resolve_profile_values(harness, config_for(harness), str(profile))["model"]
+        except (ValueError, OSError):
+            return None
+
+    nodes = {node.get("id"): node for node in route.get("nodes") or () if isinstance(node, dict)}
+    owner_order = None
+    lines = []
+    for node in nodes.values():
+        if (node.get("kind") != "review-worker" or node.get("dispatch_depth") != 2
+                or node.get("parallel_group") or node.get("replica_group")):
+            continue
+        producers = []
+        for producer_id in review_producer_nodes(route, node):
+            producer = nodes.get(producer_id) or {}
+            if producer.get("worker_type") == "owner":
+                if owner_launched.get("model"):
+                    producers.append((producer_id, owner_launched["model"]))
+                    continue
+                if owner_order is None:
+                    owner_order = _automatic_order(route, route.get("owner_harness_policy"), 1, scores,
+                                                   enabled=enabled, owner_like=True)
+                harness = owner_launched.get("harness") or owner_named or (owner_order[0][1] if owner_order else None)
+                profile = route.get("owner_model_profile")
+            else:
+                order = _automatic_order(route, producer.get("harness_policy"), 2, scores, enabled=enabled,
+                                         profile=producer.get("model_profile"))
+                harness, profile = (order[0][1] if order else None), producer.get("model_profile")
+            model = model_of(harness, profile) if harness and profile else None
+            if model:
+                producers.append((producer_id, model))
+        if not producers:
+            continue
+        order = _automatic_order(route, node.get("harness_policy"), 2, scores, enabled=enabled,
+                                 profile=node.get("model_profile"))
+        if not order or capacity.raw_headroom(scores, order[0][1]) is None:
+            continue
+        head_band, head = order[0]
+        models = [model for _producer, model in producers]
+        choice = review_model_choice(
+            [name for _band, name in order], node.get("model_profile"), models, config_for=config_for,
+            movable=lambda name: gated(name) <= gated(head) and (head_band, name) in order)
+        if not choice or choice["status"] != "rotated" or choice["harness"] != head:
+            continue
+        keep = next((name for _band, name in order[1:] if open_(name)
+                     and model_of(name, node.get("model_profile")) is not None
+                     and not same_model(model_of(name, node.get("model_profile")), models)), None)
+        if not keep:
+            continue  # no harness keeps the tier: nothing to choose, so no line
+        lines.append(t(
+            "route.card.review_model", node=node.get("id"), harness=head,
+            producer=",".join(dict.fromkeys(producer for producer, _model in producers)),
+            model=model_of(head, node.get("model_profile")) or "-", rotated=choice["model"],
+            profile=choice["profile"],
+            keep=t("route.card.review_model_keep", harness=keep, model=model_of(keep, node.get("model_profile"))),
+            usage=_usage_words([head, keep], scores)))
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -1209,7 +1526,7 @@ def _entrance_line(route, primary, t):
 
 
 def completion_summary(route, primary, *, route_file=None, t=None, cost=None, corrections=None, assessment=None,
-                       publication=None, owner=None, tier_notes=None) -> str:
+                       publication=None, owner=None, tier_notes=None, same_model=None) -> str:
     """The runtime's close text for one completed owner: intent, result, cost, changes, checks, the rest.
 
     Every value comes from the sealed route, the route outcome, the registered
@@ -1222,6 +1539,9 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
     `tier_notes` (`model_profile.top_stage_tier_notes`) name each stage the person selected at `top`
     that ran below it, on one line beside the review-independence one. That line takes only the room
     the summary leaves, so it never pushes the artifact path out; without it the summary is unchanged.
+    `same_model` (`[(node, model, status)]`) names each review leg that judged with its producer's
+    model and says only what was done: no other usable model was found, the person's tier was kept,
+    or (without that search) it simply ran on the same model.
     """
     t = t or ui_translator()
     request = route.get("work_request") if isinstance(route.get("work_request"), dict) else {}
@@ -1275,6 +1595,12 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
         lines.append(t("completion.unreadable"))
     if degraded:
         lines.append(t("completion.degraded", nodes=", ".join(degraded)))
+    if same_model:
+        lines.append(t("completion.review_same_model", items=", ".join(
+            t({"same-model-selected": "completion.review_same_model_selected",
+               "same-model": "completion.review_same_model_none"}.get(
+                  status, "completion.review_same_model_unchecked"), node=node, model=model)
+            for node, model, status in same_model)))
     tier_at = len(lines)
     asked = request.get("text")
     published = report_publication(text, asked)

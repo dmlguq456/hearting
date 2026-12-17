@@ -64,6 +64,7 @@ from replica_batch_contract import (  # noqa: E402
 from dispatch_launch_evidence import OUTPUT_TAIL_BYTES, save_wrapper_evidence  # noqa: E402
 from dispatch_degradation import record_degradation  # noqa: E402
 from dispatch_allocation_receipt import record_allocation_receipt  # noqa: E402
+from parent_next_directive import worker_utility  # noqa: E402
 from dispatch_quality_peer import quality_peer_families  # noqa: E402
 from stage_session_contract import StageSessionError, validate_subdivision_or_fallback  # noqa: E402
 from dispatch_allocation import (  # noqa: E402
@@ -879,6 +880,12 @@ def _persist_leg_allocations(
         selection = (diagnostics.get("allocation_by_node") or {}).get(str(leg.get("node")))
         if selection is None:
             selection = diagnostics.get("allocation") or {}
+        # A leg records what settled that leg alone (a pin, its only candidate, the closure
+        # check, the stage's set harness), on the harness it was given; any other leg, none.
+        reason = (diagnostics.get("allocation_reason_by_node") or {}).get(str(leg.get("node")))
+        harness = leg.get("adapter") or leg.get("harness")
+        if not isinstance(reason, dict) or (reason.get("facts") or {}).get("chosen") != harness:
+            reason = None
         receipt = record_allocation_receipt(
             route_id=route.get("route_id"), route_node=leg.get("node"),
             route_hash=route.get("route_hash"), dispatch_depth=2,
@@ -897,6 +904,7 @@ def _persist_leg_allocations(
             parallel_leg_count=leg.get("parallel_leg_count") or len(results),
             field=route.get("field"),
             agent_home=agent_home,
+            reason=reason,
         )
         if receipt:
             paths.append(receipt["path"])
@@ -983,7 +991,7 @@ def _policy_by_profile(route, nodes):
     return by_profile
 
 
-def _pair_model_proposals(assignments, *, route=None, source_root=ROOT, jobs=None):
+def _sibling_pair_proposals(assignments, *, route=None, source_root=ROOT, jobs=None):
     """Suggest one declared-profile turn for a same-harness, width-two pair."""
     if len(assignments) != 2:
         return {}, {"reason": "out-of-scope"}
@@ -1026,6 +1034,57 @@ def _pair_model_proposals(assignments, *, route=None, source_root=ROOT, jobs=Non
         "sealed_profile": str(node.get("model_profile")),
         "profile": candidate["profile"], "sibling_model": own[1 - rotate_index]["model"],
     }
+
+
+def _pair_model_proposals(assignments, *, route=None, source_root=ROOT, jobs=None):
+    """Suggest the declared-profile turns for a width-two pair.
+
+    A pair with no review leg on a known producer keeps the sibling rule exactly
+    (`_sibling_pair_proposals`). A review pair follows `model_profile.review_rotation_plan`,
+    which the launcher re-derives (`prepare_pair_model_rotation`): no leg judges with its
+    producer's model when another model of its harness is free, a person-selected `top`
+    keeps its tier, and a turn whose model is out of usage is left out."""
+    if len(assignments) != 2:
+        return {}, {"reason": "out-of-scope"}
+    from model_profile import review_producer_models
+    producers = [review_producer_models(route, node, jobs) if jobs else [] for node, *_ in assignments]
+    if not any(producers):
+        return _sibling_pair_proposals(assignments, route=route, source_root=source_root, jobs=jobs)
+    worker_pins = [selection_pin(route, worker_type=node_pin_worker_type(node)) for node, *_ in assignments]
+    if any(isinstance(pin, dict) and pin.get("model") for pin in worker_pins):
+        return {}, {"reason": "explicit-model"}
+    legs = [{"id": str(node["id"]), "harness": adapter, "profile": str(node.get("model_profile")),
+             "index": int(node.get("parallel_leg_index", index)), "producers": producers[index]}
+            for index, (node, adapter, _hop, _ordinal) in enumerate(assignments)]
+    try:
+        from model_config import resolve_config
+        from model_profile import review_rotation_plan
+        configs: dict[str, dict] = {}
+
+        def config_for(adapter):
+            if adapter not in configs:
+                configs[adapter] = resolve_config(adapter, source_root=source_root)[0]
+            return configs[adapter]
+
+        plan = review_rotation_plan(legs, config_for=config_for)
+    except (ImportError, ValueError, OSError) as exc:
+        return {}, {"reason": "unverified-kept-sealed", "detail": str(exc)[:160]}
+    from dispatch_capacity_evidence import usage_states
+    proposals, legs_seen = {}, {}
+    for leg in legs:
+        entry = plan[leg["id"]]
+        candidate = entry["candidate"]
+        legs_seen[leg["id"]] = {"status": entry["status"], "producer_models": list(leg["producers"])}
+        if not candidate:
+            continue
+        state = (usage_states(jobs, profile=candidate["profile"], models={leg["harness"]: candidate["model"]},
+                              recheck=False) if jobs else {}).get(leg["harness"], "unknown")
+        if str(state).startswith("limited("):
+            legs_seen[leg["id"]]["status"] = "target-limited"
+            continue
+        proposals[leg["id"]] = candidate["profile"]
+        legs_seen[leg["id"]]["profile"] = candidate["profile"]
+    return proposals, {"reason": "proposed" if proposals else "review-legs-kept", "legs": legs_seen}
 
 
 def assign_harnesses(
@@ -1196,7 +1255,9 @@ def assign_harnesses(
                     degradation_reason="sole-gate-non-peer-harness",
                 )
     # Prefer distinct harnesses for automatically placed width-two groups after
-    # usage, quality, and capacity policy; explicit pins keep exact behavior.
+    # usage, quality, and capacity policy; explicit pins keep exact behavior. A review
+    # group weighs them only after the usage share (see `score`).
+    review_group = bool(nodes) and all(node.get("kind") == "review-worker" for node in nodes)
     independence = "persona"
     degradation_cause = ""
     distinct_reason = None
@@ -1357,6 +1418,21 @@ def assign_harnesses(
         # A leg closing its own blocking review goes back to that reviewer's harness (CONVENTIONS §1.1).
         closure_misses = sum(1 for node, row in zip(nodes, rows)
                              if (closure_harnesses or {}).get(str(node.get("id")), row[0]) != row[0])
+        if review_group:
+            # Independent review needs another model, not another harness: a second harness only
+            # breaks a tie the usage share left, and `_pair_model_proposals` turns the model.
+            return (
+                *gate_order,  # B-1: the balanced usage gate precedes quality band
+                sum(band_rank(node, row[0]) for node, row in zip(nodes, rows)),
+                *within_band_gate,
+                closure_misses,  # inside the usage gate and band
+                affinity_misses,
+                depth_affinity_miss,
+                *allocation_order,
+                diversity_order,
+                sum(row[2] for row in rows),
+                tuple(order.get(row[0], len(order)) for row in rows),
+            )
         return (
             *gate_order,  # B-1: the balanced usage gate precedes quality band
             sum(band_rank(node, row[0]) for node, row in zip(nodes, rows)),
@@ -1404,6 +1480,13 @@ def assign_harnesses(
         diagnostics["degradation_detail"] = detail[:512]
 
     chosen = min(combinations, key=score)
+    try:
+        diagnostics["allocation_reason_by_node"] = _leg_reasons(
+            chosen, nodes=nodes, options=options, pinned_legs=pinned_legs,
+            closure_harnesses=closure_harnesses)
+        diagnostics["allocation_reason"] = _placement_reason(chosen, nodes, diagnostics["allocation_reason_by_node"])
+    except Exception:  # noqa: BLE001 -- a reason never changes or stops the placement
+        diagnostics["allocation_reason"], diagnostics["allocation_reason_by_node"] = None, {}
     if len(nodes) == 2:
         if pinned_legs:
             diagnostics["harness_diversity"] = {"reason": "explicit-worker-pin"}
@@ -1418,6 +1501,37 @@ def assign_harnesses(
         (node, adapter, hop, ordinal)
         for node, (adapter, hop, ordinal) in zip(nodes, chosen)
     ], independence, diagnostics
+
+
+def _leg_reasons(chosen, *, nodes, options, pinned_legs, closure_harnesses):
+    """`{node_id: reason}` for the legs whose harness a fact of that leg alone settled: a person's
+    pin (`named`), one candidate (`only-one`), the closure check (`closure-reviewer`) or the
+    stage's set harness (`stage-affinity`). Any other leg was placed by the whole placement's
+    score, whose reason is not told yet, and records none ("automatic allocation")."""
+    by_node = {}
+    for index, (node, row) in enumerate(zip(nodes, chosen)):
+        node_id, harness = str(node.get("id")), row[0]
+        if index in pinned_legs:
+            code = "named"
+        elif len(options[index]) == 1:
+            code = "only-one"
+        elif (closure_harnesses or {}).get(node_id) == harness:
+            code = "closure-reviewer"
+        elif node.get("harness_affinity") == harness:
+            code = "stage-affinity"
+        else:
+            continue
+        by_node[node_id] = {"codes": [code], "facts": {"chosen": harness, "step": [code], "against": []}}
+    return by_node
+
+
+def _placement_reason(chosen, nodes, by_node):
+    """The placement's diagnostic reason: the one code every leg records alike, else none."""
+    legs = {str(node.get("id")): row[0] for node, row in zip(nodes, chosen)}
+    codes = [tuple((by_node.get(node_id) or {}).get("codes") or ()) for node_id in legs]
+    same = list(codes[0]) if codes and codes[0] and all(code == codes[0] for code in codes) else []
+    return {"codes": same, "facts": {"chosen": sorted(set(legs.values())), "legs": legs, "step": list(same),
+                                     "against": []}}
 
 
 def stable_attempt_id(
@@ -2195,6 +2309,7 @@ def wrapper_result(
         **{key: fields[key] for key in
            ("model_profile", "model", "model_source", "model_diversity", "model_diversity_from")
            if fields.get(key)},
+        **({"model_hint": "differs"} if fields.get("model_hint") == "differs" else {}),
         **(_leg_tier_note(node, leg, fields) if receipt_valid else {}),
     }
 
@@ -2604,16 +2719,24 @@ def batch_receipt(
 ) -> tuple[dict[str, object], bool]:
     order = {str(leg["attempt_id"]): index for index, leg in enumerate(legs)}
     results.sort(key=lambda leg: order[str(leg["attempt_id"])])
-    observed_models = [str(result.get("model", "")) for result in results]
-    if (len(results) == 2 and all(observed_models)
-            and observed_models[0] != observed_models[1] and "model" not in realized_axes):
+    from model_profile import model_identity
+    observed_identities = []
+    for result in results:
+        raw = result.get("model")
+        identity = model_identity(raw) if isinstance(raw, str) else ""
+        observed_identities.append(identity if identity != "-" else "")
+    if (len(results) == 2 and all(observed_identities)
+            and observed_identities[0] != observed_identities[1] and "model" not in realized_axes):
         realized_axes.append("model")
     if selection_diagnostics is not None:
-        selection_diagnostics["model_diversity_realized"] = (
-            {str(result.get("node", result.get("route_node", "-"))): {
-                key: result.get(key, "-") for key in
-                ("model_profile", "model", "model_source", "model_diversity", "model_diversity_from")
-             } for result in results})
+        realized = {}
+        for result in results:
+            entry = {key: result.get(key, "-") for key in
+                     ("model_profile", "model", "model_source", "model_diversity", "model_diversity_from")}
+            if result.get("model_hint") == "differs":
+                entry["model_hint"] = "differs"
+            realized[str(result.get("node", result.get("route_node", "-")))] = entry
+        selection_diagnostics["model_diversity_realized"] = realized
     started_count = sum(leg.get("launch_state") == "started" for leg in results)
     existing_count = sum(leg.get("launch_state") == "existing" for leg in results)
     success = (
@@ -2848,8 +2971,9 @@ def _run_subdivision_batch_admission(args: argparse.Namespace, route: dict[str, 
     }
     if getattr(args, "slices", None):
         receipt["chain_manifest"] = str(args.subdivision_manifest)
+        utility = worker_utility(os.environ.get("AGENT_HOME") or ROOT, "capability-route.py")
         receipt["next_command"] = (
-            f"python3 $AGENT_HOME/utilities/capability-route.py complete --route {args.route} "
+            f"{utility} complete --route {args.route} "
             f"--node {args.parallel_group} --jobs {jobs} "
             f"--subsession-manifest {args.subdivision_manifest} --evidence <stage evidence>"
         )

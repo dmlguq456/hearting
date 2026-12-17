@@ -120,15 +120,16 @@ def _metadata(value: str) -> dict[str, str]:
     }
 
 
-def _attempt_counts_by_partition(jobs, *, window, partitions):
+def _attempt_counts_by_partition(jobs, *, window, partitions, lines=None):
     if not isinstance(window, int) or window <= 0:
         raise ValueError("allocation window must be a positive integer")
     recent = {partition: deque(maxlen=window) for partition in partitions}
     path = Path(jobs)
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        lines = []
+    if lines is None:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
     for line in lines:
         fields = line.split("\t")
         if len(fields) != 6:
@@ -153,9 +154,11 @@ def _attempt_counts_by_partition(jobs, *, window, partitions):
     }
 
 
-def attempt_counts(jobs: str | Path, *, window: int, allocation=None, profile=None) -> dict[str, int]:
+def attempt_counts(jobs: str | Path, *, window: int, allocation=None, profile=None, lines=None) -> dict[str, int]:
+    """Recent registered attempts per harness. `lines` are registry rows this process already
+    read (the same text the file holds); without them the file is read."""
     partition = _history_partition(allocation, profile)
-    return _attempt_counts_by_partition(jobs, window=window, partitions=(partition,))[partition]
+    return _attempt_counts_by_partition(jobs, window=window, partitions=(partition,), lines=lines)[partition]
 
 
 def attempt_counts_for_profiles(jobs: str | Path, allocation, profiles):
@@ -173,18 +176,202 @@ def rank_harnesses(
     *,
     declared_order: list[str] | tuple[str, ...] = HARNESSES,
 ) -> list[str]:
+    return rank_harnesses_with_reason(candidates, counts, declared_order=declared_order)[0]
+
+
+def rank_harnesses_with_reason(candidates, counts, *, declared_order=HARNESSES):
+    """`rank_harnesses` and why its head leads: fewer recent attempts, else the set order."""
     unique = list(dict.fromkeys(candidates))
     if any(harness not in HARNESSES for harness in unique):
         raise ValueError("unknown allocation candidate")
     order = {harness: index for index, harness in enumerate(declared_order)}
     tail = len(order)
-    return sorted(
-        unique,
-        key=lambda harness: (
-            int(counts.get(harness, 0)),
-            order.get(harness, tail + HARNESSES.index(harness)),
-        ),
+    key = lambda harness: (
+        int(counts.get(harness, 0)),
+        order.get(harness, tail + HARNESSES.index(harness)),
     )
+    ranked = sorted(unique, key=key)
+    if not ranked:
+        return ranked, None
+    facts = {"chosen": ranked[0], "counts": {name: int(counts.get(name, 0)) for name in ranked[:2]}}
+    if len(ranked) == 1:
+        return ranked, {"codes": ["only-one"], "facts": {**facts, "step": ["only"], "against": []}}
+    # With the counts set equal the order decides, so fewer attempts decided when they differ.
+    facts["against"] = [ranked[1]]
+    if key(ranked[0])[0] != key(ranked[1])[0]:
+        return ranked, {"codes": ["fewer-recent"], "facts": {**facts, "step": ["count"]}}
+    return ranked, {"codes": ["tie-order"], "facts": {**facts, "step": ["order"]}}
+
+
+# ---------------------------------------------------------------------------
+# Why a harness was chosen: one closed code list, shared by every selecting path
+# ---------------------------------------------------------------------------
+# A line names a fact only when setting that fact equal between the chosen harness
+# and the one it is compared with (ties going against the chosen) changes the pick,
+# and only when the code's words are true of the values the selection used
+# (`harness-capacity.words_hold`, one table): `harness-capacity.choose` judges both
+# for the shared selection. A rule that outranks the automatic order (a person's
+# pin, a closure check, checks without a sandbox, the stage's set harness) names
+# itself where it is applied, even when the automatic order agreed; a parallel
+# placement's legs record only such a rule or their one candidate. A code is shown
+# through `allocation.reason.<code>` in the user's language; a path that cannot name
+# its reason carries none and reads "automatic allocation". A new fact (for example
+# a sentence of the user's own allocation text) is a new code here, its own key in
+# `facts`, and its line in the words table.
+REASON_CODES = (
+    # the shared selector (`harness-capacity.choose`)
+    "only-one", "others-near-limit", "limit-lifted-by-reset", "all-near-limit", "more-usage-left",
+    "resets-soon", "other-resets-later", "usage-unknown", "set-share", "fewer-recent", "tie-order",
+    "first-in-order", "first-choice-low", "owner-order", "owner-preference", "worker-preference", "env-bias",
+    # the paths around it
+    "light-even", "named", "frame-other-harness", "retry-without-refused", "fallback-outside-set",
+    "closure-reviewer", "unsandboxed-checks", "stage-affinity", "quality-peer", "review-other-model",
+    "next-after-start-failure",
+)
+# The codes a rule around the shared selection writes, each with when it is true; the place
+# that writes it checks that condition. The selection's own codes are checked on its values,
+# one line each, by `harness-capacity.words_hold`.
+RULE_CODES = {
+    "light-even": "light work leaves out the set shares, and with them kept another harness would go first",
+    "named": "a person's pin or --owner placed this harness first",
+    "frame-other-harness": "the second frame leg moved off the first leg's harness",
+    "retry-without-refused": "a retry left out the harness that refused the attempt before it",
+    "fallback-outside-set": "no set candidate could run, so a harness outside the set ran",
+    "closure-reviewer": "the harness whose review blocked was put first to check again",
+    "unsandboxed-checks": "checks that need no sandbox put a harness that runs them first",
+    "stage-affinity": "the stage's set harness was put first (not held back by the usage limit)",
+    "quality-peer": "only a harness that keeps the review tier was kept ahead",
+    "review-other-model": "the review moved to a harness whose model differs from the producer's",
+    "next-after-start-failure": "the harness picked first could not start; this later one did",
+}
+REASON_NONE = "none"
+# Codes about a reset time: the line shows how long until that side resets.
+RESET_CODES = frozenset({"resets-soon", "other-resets-later", "limit-lifted-by-reset"})
+
+
+def reason_codes(reason) -> list[str]:
+    """The known codes of a reason (`{"codes": [...]}`), in order; [] for none."""
+    codes = reason.get("codes") if isinstance(reason, dict) else None
+    return [code for code in codes if code in REASON_CODES] if isinstance(codes, list) else []
+
+
+def reason_value(reason) -> str:
+    """The receipt/ledger form: `code+code`, or `none`."""
+    return "+".join(reason_codes(reason)) or REASON_NONE
+
+
+def parse_reason_value(value) -> dict | None:
+    """A reason from `reason_value`'s form; None for `none`, empty or unknown codes."""
+    codes = [code for code in str(value or "").split("+") if code in REASON_CODES]
+    return {"codes": codes, "facts": {}} if codes else None
+
+
+def reason_against(reason) -> list[str]:
+    """The harnesses a reason compared the chosen one with (a list; an older single name reads as one)."""
+    against = ((reason or {}).get("facts") or {}).get("against") if isinstance(reason, dict) else None
+    if isinstance(against, str):
+        return [against] if against else []
+    return [name for name in against or () if isinstance(name, str) and name]
+
+
+def reason_receipt_lines(reason) -> list[str]:
+    """`allocation_reason=` and, when there is one, `allocation_reason_against=` (comma list) and
+    `allocation_reason_reset_hours=` (`<harness>:<hours|unknown>`) for a launch receipt."""
+    lines = [f"allocation_reason={reason_value(reason)}"]
+    against = reason_against(reason)
+    if against and reason_codes(reason):
+        lines.append("allocation_reason_against=" + ",".join(against))
+    hours = ((reason or {}).get("facts") or {}).get("reset_hours") if isinstance(reason, dict) else None
+    if isinstance(hours, dict) and hours:
+        lines.append("allocation_reason_reset_hours=" + ",".join(
+            f"{name}:{'unknown' if value is None else value}" for name, value in hours.items()))
+    return lines
+
+
+def parse_reset_hours(value) -> dict:
+    """`allocation_reason_reset_hours=`'s value as `{harness: hours or None}`."""
+    hours = {}
+    for cell in str(value or "").split(","):
+        name, sep, number = cell.partition(":")
+        if not sep or not name:
+            continue
+        try:
+            hours[name] = None if number == "unknown" else int(float(number))
+        except ValueError:
+            hours[name] = None
+    return hours
+
+
+def reason_words(reason, t) -> str:
+    """The reason in the user's language: its codes joined, or "automatic allocation"."""
+    codes = reason_codes(reason)
+    if not codes:
+        return t("allocation.reason." + REASON_NONE)
+    return " · ".join(t("allocation.reason." + code) for code in codes)
+
+
+def replaced_reason(reason, code, chosen, **facts) -> dict:
+    """The reason of a rule that placed the head after (or over) the shared selection: its own
+    code, with the selection's codes kept as `facts["before"]`. It compares with nothing."""
+    kept = {"chosen": chosen, "step": [code], "against": [], **facts}
+    before = reason_codes(reason)
+    if before:
+        kept["before"] = before
+    return {"codes": [code], "facts": kept}
+
+
+def prefixed_reason(reason, code, **facts) -> dict | None:
+    """`reason` with a leading `code` that qualifies the same choice (light work, a retry)."""
+    if not isinstance(reason, dict):
+        return reason
+    return {"codes": [code, *[c for c in reason_codes(reason) if c != code]],
+            "facts": {**(reason.get("facts") or {}), **facts}}
+
+
+def light_reason(reason, allocation, profile, rerun=None):
+    """Light work counts only against light work and leaves out the set shares
+    (`allocation_for_profile`). Say so only when it decided: `rerun(allocation)` picks again
+    with this allocation's shares kept, and a different pick makes "light work spread evenly"
+    one of the reasons. Without a `rerun` nothing is added."""
+    if (_history_partition(allocation, profile) != "light" or not isinstance(reason, dict)
+            or rerun is None):
+        return reason
+    try:
+        other = rerun(allocation)
+    except Exception:  # noqa: BLE001 -- a reason never stops the launch
+        return reason
+    chosen = (reason.get("facts") or {}).get("chosen")
+    if other is None or other == chosen:
+        return reason
+    return prefixed_reason(reason, "light-even", light=True, light_shares_pick=other)
+
+
+def usage_words(names, usage, t, resets=None) -> str:
+    """`claude 60% · codex 40%` from `{name: percent or None}`, an unknown gauge named as such;
+    a name in `resets` (`{name: hours or None}`) also says how long until it resets."""
+    cells = []
+    for name in dict.fromkeys(names):
+        value = usage.get(name) if isinstance(usage, dict) else None
+        cell = (f"{name} {round(float(value))}%" if value is not None
+                else f"{name} {t('allocation.usage_unknown')}")
+        if isinstance(resets, dict) and name in resets:
+            hours = resets[name]
+            cell += (t("allocation.reset_unknown") if hours is None
+                     else t("allocation.reset_within_hour") if hours < 1
+                     else t("allocation.reset_in", hours=hours))
+        cells.append(cell)
+    return " · ".join(cells)
+
+
+def automatic_line(target, harness, reason, t, *, planned=False) -> str:
+    """`[경로]`'s line for an automatically chosen harness: the harness, why, and usage left."""
+    facts = (reason.get("facts") or {}) if isinstance(reason, dict) else {}
+    usage = facts.get("usage") or {}
+    names = [harness] + reason_against(reason)
+    resets = facts.get("reset_hours") if set(reason_codes(reason)) & RESET_CODES else None
+    key = "route.card.harness_auto_planned" if planned else "route.card.harness_auto"
+    return t(key, target=target, harness=harness, reason=reason_words(reason, t),
+             usage=usage_words(names, usage, t, resets))
 
 
 def main(argv=None) -> int:

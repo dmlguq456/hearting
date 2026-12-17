@@ -231,15 +231,22 @@ class Cell(FORM.FormFixtures):
         # the owner changed nothing: no round is spent
         same = self.decide(route, node, [first], "d1")
         self.assertEqual((same.allowed, same.reason), (False, "review-subject-unchanged"))
-        # the closure check also blocked and the owner fixed again: no third round, whatever the digest
+        # the closure check also blocked and its report shows no progress (no review-ledger): the owner
+        # re-examines the cause and gets one last check; when that blocks too, no more, whatever the digest
         third = self.decide(route, node, [first, second], "d3")
-        self.assertEqual((third.allowed, third.state, third.reason, third.budget.verdict_rounds),
-                         (False, "exhausted", "review-round-budget-exhausted", 2))
-        # a team route's review keeps the per-content budget: a new digest is a new budget (unchanged)
+        self.assertEqual((third.allowed, third.state, third.budget.cause_check, third.budget.verdict_rounds),
+                         (True, "admit", True, 2))
+        last = row(BLOCKING, "d3", "att-3")
+        fourth = self.decide(route, node, [first, second, last], "d4")
+        self.assertEqual((fourth.allowed, fourth.state, fourth.reason, fourth.budget.verdict_rounds),
+                         (False, "exhausted", "review-round-budget-exhausted", 3))
+        # a team route's review follows the same convergence: a new digest no longer mints a new budget
         team = self.preset("autopilot-code", "dev", "standard")
         team_node = next(n for n in team["nodes"] if n["id"] == "impl-review")
         again = self.decide(team, team_node, [first, second], "d3")
-        self.assertTrue(again.allowed, again)
+        self.assertEqual((again.allowed, again.budget.cause_check), (True, True))
+        ended = self.decide(team, team_node, [first, second, last], "d4")
+        self.assertEqual((ended.allowed, ended.budget.state), (False, "exhausted"))
         # a round that produced no verdict is not counted; two in a row bind the node to the sealed fallback
         dead = ("done", {"attempt_id": "att-d", "note": "dead-capacity", "failure_class": "capacity",
                          "worker_type": "review", "review_subject_digest": "d1"})
@@ -263,8 +270,11 @@ class Cell(FORM.FormFixtures):
         # a team conductor keeps both (unchanged)
         team = self.preset("autopilot-code", "dev", "standard")
         team_node = next(n for n in team["nodes"] if n["id"] == "impl-review")
-        same_bytes = [row(BLOCKING, "d2", "att-1"), row(BLOCKING, "d2", "att-2")]
-        self.assertTrue(self.decide(team, team_node, same_bytes, "d2", action="owner-closure").allowed)
+        # once the list's convergence ended (two corrections without a ledger, then the last check blocked)
+        ended = [row(BLOCKING, "d0", "att-0"), row(BLOCKING, "d1", "att-1"), row(BLOCKING, "d2", "att-2")]
+        self.assertTrue(self.decide(team, team_node, ended, "d2", action="owner-closure").allowed)
+        # while one last check is still open to it, the conductor corrects instead of closing
+        self.assertFalse(self.decide(team, team_node, ended[:2], "d1", action="owner-closure").allowed)
         self.assertTrue(self.decide(team, team_node, [], "d1", action="complete-inline").allowed)
 
 
@@ -477,7 +487,7 @@ class CellTexts(Cell):
 
     def test_the_task_states_the_review_limit_and_the_next_ready_line_does_not_contradict_a_block(self):
         text = W.owner_route_steps_prompt(self.owner_args(self.cell()), {})
-        self.assertIn("The review gets 2 rounds in all: if the closure check blocks too, correct no further, write "
+        self.assertIn("when a notice says no further check is admitted, correct no further, write "
                       "the remaining findings in your report, and end with `verdict: FAIL`.", text)
         import dispatch_completion_join as JOIN
         import dispatch_stage_advance as ADVANCE

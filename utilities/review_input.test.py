@@ -304,8 +304,11 @@ class ReviewInputTest(unittest.TestCase):
                 patch_split(module, 'publish_review_input_revision', return_value={'input_revision':revision}):
             stale = node_module.admit_round(self.route, self.node, self.jobs, reviewed_evidence=self.evidence)
             fresh = node_module.admit_round(self.route, self.node, self.jobs, reviewed_evidence=corrected)
-        self.assertEqual(stale.budget.state, 'exhausted')
+        # The FAIL on A stands: unchanged A gets it back with correction guidance (review convergence
+        # keeps one last check for corrected content), never another verdict on A.
+        self.assertEqual(stale.budget.state, 'review-correction-required')
         self.assertEqual(fresh.budget.state, 'admit')
+        self.assertTrue(fresh.budget.cause_check)
         # B is a different content subject with its own verdict budget. The
         # former input-revision closure permission is not borrowed; B's
         # review is a closure check only because the lineage's latest verdict

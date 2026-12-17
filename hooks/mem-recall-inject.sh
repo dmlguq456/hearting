@@ -11,6 +11,7 @@ usage() {
 usage: mem-recall-inject.sh [--prompt TEXT --cwd DIR]
                             [--session-id ID] [--turn-id ID]
                             [--runtime NAME] [--format text|hook-json]
+                            [--subagent]
 
 Without arguments, reads a UserPromptSubmit hook payload from stdin and emits
 hookSpecificOutput.additionalContext only when capsule candidates exist.
@@ -116,6 +117,7 @@ else
       --cwd) [ "$#" -ge 2 ] || exit 64; CWD=$2; shift 2 ;;
       --session-id) [ "$#" -ge 2 ] || exit 64; SID=$2; shift 2 ;;
       --turn-id) [ "$#" -ge 2 ] || exit 64; TURN=$2; shift 2 ;;
+      --subagent) shift ;;  # OpenCode passes it for a child session; no effect here
       --runtime) [ "$#" -ge 2 ] || exit 64; RUNTIME=$2; shift 2 ;;
       --format)
         [ "$#" -ge 2 ] || exit 64

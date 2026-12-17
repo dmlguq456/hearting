@@ -21,6 +21,7 @@ from the printed text. The resource payload is a one-line Python print under a f
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import base64
 import contextlib
 import errno
 import hashlib
@@ -397,6 +398,35 @@ class HumanRunStepCommandTest(unittest.TestCase):
         out, node = self.cycle_output(route), self.node(route, "full-run")
         self.attest(out / "reviews" / "smoke-attestation.json")
         return route, path, out, node
+
+    def test_full_run_reads_a_corrected_smoke_after_a_blocking_verdict(self):
+        route, path = self.compose("autopilot-lab", "setup")
+        out = self.cycle_output(route)
+        smoke, run = self.node(route, "smoke"), self.node(route, "full-run")
+        declared = out / smoke["outputs"][0]
+        self.attest(declared, payload=[sys.executable, "-c", "raise SystemExit(1)"])
+        self.assertEqual(json.loads(declared.read_text())["status"], "failed")
+        meta = ",".join(["attempt_schema_version=2", "dispatch_depth=2", "transport=headless",
+                         "execution_surface=registered-headless", "registered_worker=1",
+                         "fallback_hop=same-harness-headless", "attempt_id=att-blocked-smoke",
+                         "worker_type=review", f"route_id={route['route_id']}", f"route_hash={route['route_hash']}",
+                         "route_node=smoke", "note=completed-review-blocking", "failure_class=fail",
+                         "review_artifact_b64=" + base64.urlsafe_b64encode(os.fsencode(declared)).decode().rstrip("="),
+                         "review_artifact_sha256=" + hashlib.sha256(declared.read_bytes()).hexdigest()])
+        with self.jobs.open("a") as handle:
+            handle.write("\t".join(["fixture", "done", "repo", "worktree", "smoke", meta]) + "\n")
+
+        def guidance():
+            return W.human_run_step(route, path, run, self.jobs)
+
+        self.assertIn("needs a verified smoke attestation", guidance())
+        # Write the second result at the exact location the reviewer receives.
+        revised = GATES.reopened_output_path(route, smoke, self.jobs, out)
+        self.attest(Path(revised) if revised else declared)
+        self.assert_argv(self.command_in(guidance()), self.expected_argv(
+            route, path, out, f"{route['route_id']}-full-run", declared))
+        (self.repo / "README").write_text("changed after the smoke\n")
+        self.assertIn("needs a verified smoke attestation", guidance())
 
     def test_with_nothing_at_a_fixed_seal_path_the_exact_start_is_printed(self):
         route, path, out, node = self.attested_setup()

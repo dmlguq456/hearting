@@ -1680,28 +1680,27 @@ def reopened_output_path(route, node, jobs, output_dir) -> str | None:
                 evidence = json.loads(path.read_text(encoding="utf-8")).get("evidence") or {}
                 recorded.add(Path(str(evidence.get("path") or "")).resolve(strict=False))
         blocking_reports = set()
-        if route.get("capability") == "autopilot-code" and jobs:
-            from review_source_subject import is_implementation_review
-            if is_implementation_review(route, node):
-                # A blocking judgment records its report on the settled
-                # attempt. It has no successful completion marker.
-                generations = {item["route_id"]: item["route_hash"] for item in lineage}
-                try:
-                    lines = Path(jobs).read_text(encoding="utf-8", errors="replace").splitlines()
-                except OSError:
-                    lines = []
-                for fields, meta in module.review_round_records(lines, generations, node_id, jobs=jobs):
-                    encoded = meta.get("review_artifact_b64")
-                    if (encoded and meta.get("review_artifact_sha256")
-                            and generations.get(meta.get("route_id")) == meta.get("route_hash")
-                            and committed_outcome(fields[1], meta) == "review-blocked"):
-                        try:
-                            report = Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode())
-                        except ValueError:
-                            continue
-                        if report.is_absolute() and report.parent == held.parent:
-                            blocking_reports.add(report)
-                recorded.update(blocking_reports)
+        if jobs and node.get("kind") == "review-worker" and held.suffix.lower() == ".md":
+            # A blocked Markdown review has no completion marker. Preserve its ledger beside
+            # the next round. Consumers of structured verdicts (e.g. smoke attestations)
+            # still read the declared path. Superseded completion markers above are separate.
+            generations = {item["route_id"]: item["route_hash"] for item in lineage}
+            try:
+                lines = Path(jobs).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            for fields, meta in module.review_round_records(lines, generations, node_id, jobs=jobs):
+                encoded = meta.get("review_artifact_b64")
+                if (encoded and meta.get("review_artifact_sha256")
+                        and generations.get(meta.get("route_id")) == meta.get("route_hash")
+                        and committed_outcome(fields[1], meta) == "review-blocked"):
+                    try:
+                        report = Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode())
+                    except ValueError:
+                        continue
+                    if report.is_absolute() and report.parent == held.parent:
+                        blocking_reports.add(report)
+            recorded.update(blocking_reports)
         if held.resolve(strict=False) not in recorded:
             return None
         sequence = max(module._next_marker_sequence(own, node_id), highest + 1)

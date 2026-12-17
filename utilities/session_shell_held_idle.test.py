@@ -8,7 +8,10 @@ an idle reading of the screen with an empty composer settles them and a waiting 
 once. On OpenCode a mouse report taken after the last submitted turn is the exception: a click can
 take its focus to a dialog or terminal pane the empty composer cannot show, so it waits for the next
 submitted turn, while terminal replies still settle. A Claude window whose turn ended while a background shell still runs (its session record says
-``shell``) is idle for delivery as well. Nothing the person is doing is typed into: a draft (also
+``shell``) is idle for delivery as well, and so is one whose turn ended while dynamic workflows it
+started still run (12-15: its record keeps the ``busy`` written before that turn's stop callback, and
+messages waited hours for those workflows); the person's Enter after that stop keeps a message out
+until its own turn takes it. Nothing the person is doing is typed into: a draft (also
 one Up brought back), an unfinished paste, an open menu and a key that may have typed something the
 native has not painted yet keep the message waiting; so do Up, Down, Right and End, which can bring
 text back (the native must paint once after them: a late repaint of an old prompt is not read as empty). A real host runs in a private PTY with a
@@ -182,6 +185,38 @@ class QuietBytesDeliveryTest(_Delivery, AnswerReachesIdleShellTest):
                  "the session record never said shell")
         self.pressed_at = time.monotonic()
         self.takes_it(rig, "PEER-BESIDE-A-BACKGROUND-SHELL", after_quiet=False)
+
+    # ---- (c) a Claude turn that ended with dynamic workflows still running ----
+    def workflow_turn(self, rig):
+        rig.type("bgworkflow\r")
+        rig.wait(lambda: rig.prompts(), "the turn never ran")
+        rig.wait(lambda: rig.status().get("state") == "idle", "the turn never called back its stop")
+        record = self.case / "native-claude" / "sessions"
+        self.assertEqual({json.loads(path.read_text()).get("status") for path in record.glob("*.json")}, {"busy"})
+
+    def test_a_message_goes_in_while_dynamic_workflows_run(self):
+        rig = ShellRig(self, ENTRY, "bgworkflow").start()
+        self.workflow_turn(rig)
+        self.pressed_at = time.monotonic()
+        self.takes_it(rig, "PEER-BESIDE-RUNNING-WORKFLOWS", after_quiet=False)
+
+    def test_an_enter_after_the_workflow_turn_ended_keeps_a_message_out(self):
+        # The record already says `busy`, so a new turn rewrites nothing; the person's Enter is what
+        # says one may be starting before its prompt callback comes. It waits past the keys' quiet
+        # time, then that prompt's own hooks hand the message over.
+        gate = self.case / "gate-workflow"
+        rig = ShellRig(self, ENTRY, "bgworkflow-enter",
+                       env={"ARI_NATIVE_MODE": "slow", "ARI_NATIVE_GATE": str(gate)}).start()
+        self.workflow_turn(rig)
+        rig.type("slow1\r")
+        rig.wait(lambda: "slow1" in [row.get("taken") for row in rig.notes()], "the native never took the Enter")
+        self.pressed_at = time.monotonic()
+        ref = self.keeps_it(rig, "PEER-NOT-INTO-A-STARTING-TURN")
+        gate.touch()
+        rig.wait(lambda: len(rig.prompts()) == 2, "the person's prompt never ran")
+        self.assertEqual(rig.prompts()[1]["prompt"], "slow1")
+        self.assertIn("PEER-NOT-INTO-A-STARTING-TURN", rig.prompts()[1]["context"])
+        rig.wait(lambda: self.pending_state(ref) == "received", "the native's own receiver never recorded it")
 
     # ---- what is never typed into ----
     def test_a_prompt_brought_back_with_up_is_a_draft(self):
@@ -384,7 +419,7 @@ const text=fs.readFileSync(process.argv[1],'utf8');
 const piece=name=>{const begin=text.search(new RegExp('^(?:async )?function '+name+'\\(','m'));return text.slice(begin,text.indexOf('\n}',begin)+2);};
 const code=text.match(/^const QUIET_KEY=.*;$/m)[0]+'\n'+(text.match(/^const CURSOR_KEY=.*;$/m)||[''])[0]+'\n'+(text.match(/^const MOUSE_KEY=.*;$/m)||[''])[0]+'\n'+piece('refreshReadiness')+'\n'+piece('observeInput');
 function make(harness='claude'){
-  const s={Buffer,now:0,epoch:0,nativeEpoch:0,lastEnter:-1,submitted:-1,typed:0,edited:0,retireKeys:new Set(),moused:0,empty:true,keyTail:'',paste:false,relay:false,
+  const s={Buffer,now:0,epoch:0,nativeEpoch:0,lastEnter:-1,stoppedAt:0,submitted:-1,typed:0,edited:0,retireKeys:new Set(),moused:0,empty:true,keyTail:'',paste:false,relay:false,
     currentDelivery:null,sid:'sid',sequence:0,selection:0,screenRevision:0,keyRevision:-1,keyAt:0,state:'idle',harness,
     KEY_QUIET_MS:2000,lastHold:'',HOLD_OF:{},asked:0,screenSnapshot:()=>[],queueDisplay:()=>{},queueProjection:()=>{}};
   s.performance={now:()=>s.now};s.source=async()=>{s.asked++;return {ok:true,ready:true};};
@@ -446,17 +481,37 @@ const after=async(keys,{harness,paint=false}={})=>{
 
 
 class ShellRecordReadinessTest(unittest.TestCase):
-    """`_input_readiness` reads Claude's own session record: `shell` is a turn that has ended."""
+    """`_input_readiness` reads Claude's own session record: `shell` is a turn that has ended, and so
+    is a `busy` written before the stop callback the host has seen since (dynamic workflows)."""
 
-    def readiness(self, status):
+    def readiness(self, status, *, changed=1000, stopped=None, state="idle"):
         sys.path[:0] = [str(ROOT / "utilities"), str(ROOT / "tools")]
         import session_shell
         binding = {"harness": "claude", "sid": SID, "native_pid": 4242, "native_start": "77"}
-        record = {"pid": 4242, "procStart": "77", "sessionId": SID, "status": status}
+        record = {"pid": 4242, "procStart": "77", "sessionId": SID, "status": status, "statusUpdatedAt": changed}
         screen = [[["❯ ", False]], [["─" * 18, False]]]
+        request = {"screen": screen, "state": state, **({"stoppedAt": stopped} if stopped is not None else {})}
         with mock.patch("fleet.session_registry.read", return_value=record), \
                 mock.patch.object(session_shell, "valid_binding", return_value=True):
-            return session_shell._input_readiness(binding, {"screen": screen, "state": "idle"})
+            return session_shell._input_readiness(binding, request)
+
+    def test_a_busy_record_from_before_the_last_stop_is_a_turn_that_ended(self):
+        self.assertEqual(self.readiness("busy", changed=1000, stopped=2000),
+                         {"ok": True, "idle": True, "ready": True, "reason": None})
+
+    def test_a_busy_record_not_followed_by_a_stop_is_a_running_turn(self):
+        for case in ({"stopped": None}, {"stopped": 1000}, {"stopped": 999}, {"stopped": 2000, "state": "working"},
+                     {"stopped": 2000, "changed": 0}, {"stopped": 2000, "changed": -1},
+                     {"stopped": 2000, "changed": None}, {"stopped": 2000.0}, {"stopped": True}):
+            with self.subTest(**case):
+                result = self.readiness("busy", **case)
+                self.assertFalse(result["ready"])
+                self.assertEqual(result["reason"], "native-idle-unobserved")
+
+    def test_a_stop_time_never_admits_any_other_status(self):
+        for status in ("waiting", "exited", None):
+            with self.subTest(status=status):
+                self.assertFalse(self.readiness(status, stopped=2000)["ready"])
 
     def test_a_turn_that_ended_beside_a_background_shell_is_idle(self):
         self.assertEqual(self.readiness("shell"), {"ok": True, "idle": True, "ready": True, "reason": None})

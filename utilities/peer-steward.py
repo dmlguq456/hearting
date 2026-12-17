@@ -6161,7 +6161,7 @@ def _ensure_sender_delay_notice(row, store=None, *, due_only=False):
                     if row.get("sender_notice_at") or (due_only and not _sender_delay_notice_due(row)):
                         return None
                     import peer_request
-                    if peer_request.answered_opencode_original(current):
+                    if peer_request.suppress_sender_delay_notice(current):
                         return None
                     created = float(row.get("created") or time.time())
                     sent_at = datetime.datetime.fromtimestamp(

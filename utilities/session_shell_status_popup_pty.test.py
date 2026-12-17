@@ -146,7 +146,7 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   const i=text.join('').indexOf(name);if(i<0)throw Error('no '+name+' on the bottom line: '+b.foot);await press(where[i],b.bottom,ms);};
 (async()=>{try{
   // 12-01: the STATUS head stands in the records tab (right under QUESTIONS): press the tab's name on the tab row first.
-  await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/작업( \d+)? │ 요청.*│ 기록/.test(l)),'the panel with its tab row');
+  await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/작업( \d+)? │ 소통.*│ 기록/.test(l)),'the panel with its tab row');
   {const t=await at('│ 기록');await press(t.x+2,t.y,300);}
   let s=await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/STATUS( \+\d+)? +›/.test(l))&&has('QUESTIONS')(s),'the panel with its status button');
   await sleep(600);s=await screen();frames.panel=s;

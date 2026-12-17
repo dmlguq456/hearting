@@ -176,7 +176,7 @@ def _validated_jobs(raw: str | None) -> Path | None:
 # ---------------------------------------------------------------------------
 
 ARM_DIRECTORY = "rewake-arms"
-ARM_LIMIT = 8  # Bounds this async hook; the next real prompt retains sweep recovery.
+ARM_LIMIT = 8  # Bounds rapid re-arms; the next real prompt retains sweep recovery.
 ARM_SCHEMA = 1
 ARM_STATES = frozenset({"waiting", "gate-wake-sent", "lapsed", "ended"})
 
@@ -191,6 +191,7 @@ class ArmClaim:
     arms: int
     holder: tuple[str, str, str]
     predecessors: tuple[ArmClaim, ...] = ()
+    rearmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -511,7 +512,7 @@ def registry_launch(payload: object) -> tuple[Launch, ArmClaim] | ArmRefusal | N
             if refusal is None or attempt_id == named:
                 refusal = claim
             continue
-        armed = "registry" if claim.arms == 1 else "registry-rearm"
+        armed = "registry-rearm" if claim.rearmed else "registry"
         return Launch(attempt_id=attempt_id, jobs=jobs, session_id=session, armed=armed), claim
     return refusal
 
@@ -558,7 +559,7 @@ def boundary_launch(payload: object) -> tuple[Launch, ArmClaim] | ArmRefusal | N
         if isinstance(claim, ArmRefusal):
             refusal = refusal or claim
             continue
-        armed = "registry" if claim.arms == 1 else "registry-rearm"
+        armed = "registry-rearm" if claim.rearmed else "registry"
         claims.append((Launch(attempt_id=attempt_id, jobs=jobs, session_id=session, armed=armed),
                        claim))
     if not claims:
@@ -841,13 +842,32 @@ def _holds_arm(claim: "ArmClaim") -> bool:
     return bool(held) and held.get("holder") == list(claim.holder) and held.get("session_id") == claim.session_id
 
 
-# Reasons a record settles by itself: no later read can make it claimable
-# (`ended` is permanent, `arms` only grows), so the claim loops refuse it
-# without the ledger lock (2026-11-17).
+# Refusals the claim loops can decide from the ledger alone, without the
+# lock or a registry/lineage read (2026-11-17).
 SETTLED_ARM_REASONS = frozenset({"ended", "exhausted"})
 
 
-def _record_refusal(existing: dict[str, Any]) -> str | None:
+def _next_arm_count(existing: dict[str, Any], now: float) -> int:
+    """A wait at least as long as the default arm window starts a new budget."""
+
+    next_count = int(existing["arms"]) + 1
+    armed_at = existing.get("armed_at")
+    elapsed = _row_age(armed_at, now) if isinstance(armed_at, str) else None
+    if elapsed is None:
+        return next_count
+    if existing.get("state") != "waiting":
+        # A settled arm stopped waiting at this timestamp, even if its hook
+        # still lives. An interrupted waiter has no settlement timestamp, so
+        # use its age at reclaim; holder and lineage checks still apply.
+        settled_at = existing.get("settled_at")
+        settled_age = _row_age(settled_at, now) if isinstance(settled_at, str) else None
+        if settled_age is None or settled_age < 0:
+            return next_count
+        elapsed -= settled_age
+    return 1 if elapsed >= DEFAULT_ARM_WINDOW_SECONDS else next_count
+
+
+def _record_refusal(existing: dict[str, Any], now: float) -> str | None:
     """The refusal the record alone decides, before any registry or lineage read."""
 
     if existing.get("state") == "unreadable" or existing.get("schema") != ARM_SCHEMA:
@@ -855,34 +875,34 @@ def _record_refusal(existing: dict[str, Any]) -> str | None:
     arms = existing.get("arms")
     if not isinstance(arms, int):
         return "unreadable"
-    if arms >= ARM_LIMIT:
-        return "exhausted"
     state = existing.get("state")
     if state == "ended":
         return "ended"
-    if state not in ARM_STATES:
+    if not isinstance(state, str) or state not in ARM_STATES:
         return "unreadable"
+    if arms >= ARM_LIMIT and _next_arm_count(existing, now) > ARM_LIMIT:
+        return "exhausted"
     return None
 
 
 def _settled_arm(path: Path) -> ArmRefusal | None:
-    """The claim refusal for a record that settled for good, read without the lock.
+    """The claim refusal for a record the unlocked read can decide.
 
     Only `SETTLED_ARM_REASONS` count: a missing, unreadable, or unknown record
     goes through `claim_arm`, so a transient read failure never costs an arm."""
 
     existing = _read_arm(path)
-    reason = None if existing is None else _record_refusal(existing)
+    reason = None if existing is None else _record_refusal(existing, time.time())
     return ArmRefusal(reason) if reason in SETTLED_ARM_REASONS else None
 
 
-def _reclaim_refusal(existing: dict[str, Any], jobs: Path, session: str) -> str | None:
+def _reclaim_refusal(existing: dict[str, Any], jobs: Path, session: str, *, now: float | None = None) -> str | None:
     """None when the existing record may be re-taken, else the typed reason.
 
     The record's own refusals come first; the registry and lineage are read
     only for a record that may still be claimable."""
 
-    refusal = _record_refusal(existing)
+    refusal = _record_refusal(existing, time.time() if now is None else now)
     if refusal is not None:
         return refusal
     # The session that armed it may have been cleared; its same-seat successor takes the wait over.
@@ -986,15 +1006,16 @@ def claim_arm(jobs: Path, attempt_id: str, session: str, *, fresh: bool) -> ArmC
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             existing = _read_arm(path)
+            now = time.time()
             if existing is None:
                 if not fresh:
                     return ArmRefusal("not-fresh")
                 arms = 1
             else:
-                refusal = _reclaim_refusal(existing, jobs, session)
+                refusal = _reclaim_refusal(existing, jobs, session, now=now)
                 if refusal is not None:
                     return ArmRefusal(refusal)
-                arms = int(existing["arms"]) + 1
+                arms = _next_arm_count(existing, now)
             runtime = runtime_ancestry_binding(os.getpid())
             record = {
                 "schema": ARM_SCHEMA,
@@ -1018,7 +1039,8 @@ def claim_arm(jobs: Path, attempt_id: str, session: str, *, fresh: bool) -> ArmC
         return ArmRefusal("io-error")
     finally:
         os.close(lock)
-    return ArmClaim(path=path, attempt_id=attempt_id, session_id=session, arms=arms, holder=identity)
+    return ArmClaim(path=path, attempt_id=attempt_id, session_id=session, arms=arms,
+                    holder=identity, rearmed=existing is not None)
 
 
 def settle_arm(claim: ArmClaim, state: str, *, gate_delivery_id: str | None = None) -> bool:

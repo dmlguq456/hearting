@@ -81,5 +81,10 @@ printf '{"hook_event_name":"UserPromptSubmit","prompt":"prompt candidate","cwd":
   | AGENT_SESSION_ROLE=worker "$HOOK" > "$TMP/worker.out"
 [ ! -s "$TMP/worker.out" ]
 
+# A declared non-English language adds nothing: no candidates means no output.
+printf '{"hook_event_name":"UserPromptSubmit","prompt":"zzqx unrelated words","cwd":"%s","session_id":"ko-miss","turn_id":"turn-ko"}\n' \
+  "$TMP/project" | AGENT_HOME="$ROOT" FLEET_NOW_LANG=ko "$HOOK" > "$TMP/ko-miss.out"
+[ ! -s "$TMP/ko-miss.out" ]
+
 "$HOOK" --help | grep -q 'capsule candidates'
 echo 'memory recall prompt bridge: PASS'

@@ -1615,6 +1615,61 @@ def _request_body(peer, ref):
     return text
 
 
+def _add_discussion_groups(peer_request, views, watched, now):
+    """Read each visible pair once, supplementing the session's own record snapshots."""
+    from fleet.model import DONE_AFTERGLOW_MIN
+    from fleet.session_panel import discussion_afterglow_expired, discussion_anchor
+
+    groups = {}
+    for view in views:
+        record = view["record"]
+        anchor = peer_request.discussion_parent(record)
+        if anchor and discussion_anchor(record):
+            groups.setdefault(anchor, []).append(view)
+    for anchor, group in groups.items():
+        known = {view["record"]["id"]: view["record"] for view in group}
+        root = known.get(anchor)
+        record = root or group[0]["record"]
+        pair = record.get("discussion_pair")
+        pair = pair if isinstance(pair, dict) else {}
+        other_id = pair.get("id") if root else anchor
+        other_path = None
+        if isinstance(other_id, str) and other_id not in known:
+            with contextlib.suppress(ValueError, OSError):
+                other_path = peer_request._record_path(other_id)
+                watched[str(other_path)] = None
+
+        try:
+            closed_at = max(float(r.get("updated") or 0) for r in known.values())
+            if not isinstance(pair.get("summary"), str):
+                # Without the synthesis the pair can still be active until the deadline.
+                closed_at = max(closed_at, record["discussion_deadline"])
+            expired = (all(r["state"] in peer_request._CLOSED_STATES for r in known.values())
+                       and discussion_afterglow_expired(group, now, closed_at))
+        except Exception:  # noqa: BLE001 -- a display read never stops the panel: an odd record is read as before
+            expired = False
+        if expired and other_path is not None:
+            # A participant may have closed its own record well before a later synthesis.
+            # A fresh write on the other file needs a read. Keep watching it either way.
+            try:
+                expired = now - other_path.stat().st_mtime >= DONE_AFTERGLOW_MIN * 60
+            except FileNotFoundError:
+                pass
+            except OSError:
+                expired = False
+        if expired:
+            for view in group:
+                view["discussion_expired"] = True
+            continue
+
+        with contextlib.suppress(Exception):
+            records = peer_request.discussion_records(record, known=known)
+            for view in group:
+                view["group"] = records
+            for item in records:
+                watched[str(peer_request._record_path(item["id"]))] = None
+
+
 def _request_views(harness, sid, now, errors=None, *, read_context=None):
     """``(views, watched)``: what this session sent and received as requests, read from the
     request records (the index only narrows which; never the recent-message tail), with the
@@ -1629,11 +1684,11 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
         if errors is not None:
             errors.append("%s: %s" % (type(exc).__name__, str(exc)[:96]))
         return [], []
-    views, watched = [], []
+    views, watched = [], {}
     with contextlib.suppress(Exception):
-        watched.append(str(peer_request.index_path()))  # a new request repaints the panel
+        watched[str(peer_request.index_path())] = None  # a new request repaints the panel
     if not listing["out"] and not listing["in"]:
-        return [], watched
+        return [], list(watched)
     peer = _peer_message()
     obligations = None
     for side in ("in", "out"):
@@ -1641,7 +1696,7 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
         # the first views read a body (the panel opens one at a time).
         closed_views = 0
         for index, record in enumerate(listing[side]):
-            closed = record["state"] in ("final", "rejected", "cancelled")
+            closed = record["state"] in peer_request._CLOSED_STATES
             if closed and now - float(record.get("updated") or 0) > 7 * 86400:
                 continue
             if closed:
@@ -1659,11 +1714,11 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
                     continue
                 try:
                     rows[ref] = peer._read_pending(ref)
-                    watched.append(str(peer._pending_path(ref)))
+                    watched[str(peer._pending_path(ref))] = None
                 except Exception:
                     rows[ref] = None
             with contextlib.suppress(Exception):
-                watched.append(str(peer_request._record_path(record["id"])))
+                watched[str(peer_request._record_path(record["id"]))] = None
             current = next((r for r in reversed(record["revisions"]) if r.get("state") == "current"),
                            record["revisions"][-1] if record["revisions"] else {})
             gone = False
@@ -1681,7 +1736,8 @@ def _request_views(harness, sid, now, errors=None, *, read_context=None):
             if not closed and current.get("transfer_ref") and index < _REQUEST_VIEWS:
                 body = _request_body(peer, current["transfer_ref"])
             views.append({"record": record, "side": side, "rows": rows, "gone": gone, "body": body})
-    return views, watched
+    _add_discussion_groups(peer_request, views, watched, now)
+    return views, list(watched)
 
 
 _SEALED_TRANSFERS: dict = {}
@@ -1848,7 +1904,7 @@ def block_labels(editor: int) -> dict:
               "answer_below", "answer_there", "answer_parent", "answer_sending", "answer_closed")
     labels = {key: ui_text("fleet.session_block." + key) for key in (
         *states, "choose", "choose_write", "writing", "writing_choices", "secret_writing_choices", "send", "navigate", "navigate_write",
-        "text", "changed", "complete", "busy", "empty", "full", "more", "more_choose", "more_down",
+        "text", "changed", "complete", "busy", "action_pending", "empty", "full", "more", "more_choose", "more_down",
         "more_page", "more_choices", "sent", "questions", "paste_stalled", "pasting",
         # 12-11: a question where several may be chosen (`{count}`: how many are on, filled by the editor).
         "multi_choose", "multi_choose_on")}
@@ -1890,7 +1946,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     from fleet.config import ui_text
     from fleet.session_view import observe
     from fleet.session_work import observe as observe_work, open_count, recent_memory, shown_records
-    from fleet.session_panel import MEMORY_ITEMS, presentation, request_rows, resource_rows, resource_summary, usage_rows
+    from fleet.session_panel import MEMORY_ITEMS, discussion_rows, presentation, request_rows, resource_rows, resource_summary, usage_rows
     from fleet.session_line import peer_message_rows
     read_sid, read_pid, read_start, parked = _panel_read_target(harness, sid, native_pid, native_start)
     display_reads = human_wait_state.PanelQuestionReads(PeerReadContext())
@@ -2139,6 +2195,8 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
         return found if isinstance(found, dict) else None
     own_known = doer_of(harness, read_sid) or {}
     panel["requests"] = request_rows(request_views, time.time(), assigned_tag, doer_of, own_repo=own_known.get("repo")) if request_views else []
+    # 12-16: the discussions between sessions, one box each at the top of the requests tab (their request rows name the box).
+    panel["discussions"] = discussion_rows(request_views, time.time(), assigned_tag, own=(harness, read_sid)) if request_views else []
     # The PEERS line: who supervises whom (the steward records the shared producer already read, `session_peers` in the
     # cache read above; no read of its own), this window's own group first when it is supervised, then the one it leads.
     panel["peers"] = peer_groups((view.get("session_peers") or {}).get(harness + "\0" + read_sid), tag, harness)
@@ -2214,7 +2272,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
             "questions": board, "context": values.get("ctx_pct"), "native_footer": native_footer,
             "block": {"prefix": [styled(line) for line in prefix], "tail": [styled(line) for line in tail],
                       "labels": labels, "styles": {**{key: style_components(key, colors=colors, no_color=no_color)
-                      for key in ("dim", "loc_repo", "g_blocked", "lvl_g", "lvl_r")},
+                      for key in ("dim", "loc_repo", "g_blocked", "lvl_g", "lvl_y", "lvl_r")},
                       # The chosen choice's `▶` takes this session's harness color (spec E9 rule 53).
                       "harness": style_components("hb_" + str(harness), colors=colors, no_color=no_color)}},
             "native_display": {"model": values.get("model"), "effort": values.get("effort"),
@@ -2666,7 +2724,6 @@ def _block_answer(binding, request):
     import contextlib
     import io
     import questions
-    import human_wait_state
     from types import SimpleNamespace
     if binding.get("harness") == "codex" and not answer_attachment_current(binding):
         return {"ok": False, "reason": "current-session-unverified"}
@@ -2677,7 +2734,7 @@ def _block_answer(binding, request):
         return {"ok": False, "reason": "question-changed"}
     if not isinstance(wanted, str) or len(wanted) > 512:
         return {"ok": False, "reason": "question-changed"}
-    board = human_wait_state.cached_view(request=False)
+    board = questions.load_board(wait=0, wanted=wanted)
     item, error = questions._find(board or {}, wanted)
     if error and not (board or {}).get("complete"):
         # The question stands while the waits are not observed (11-22); it is sent once they are.
@@ -3186,6 +3243,9 @@ def _panel_popup(binding, request):
     routes = tuple(route for route in tuple(getattr(vm, "routes", ()) or ()) if str(route.get("session_tag")) == tag)
     ids = [str(route.get("id") or "") for route in routes]
     page = request.get("page") is True and opened in ids
+    if page and request.get("basis") is True:
+        return _work_basis_answer(request, next(route for route in routes if str(route.get("id") or "") == opened),
+                                  columns, kind, ids, read_at, colors, no_color)
     if page:
         return _route_page_answer(replace(vm, routes=routes), opened, columns, kind, ids, read_at, colors, no_color,
                                   request.get("framed") is True)
@@ -3225,6 +3285,43 @@ def _route_page_answer(subset, opened, columns, kind, ids, read_at, colors, no_c
     return draw(False)[0]
 
 
+def _work_basis_answer(request, route, columns, kind, ids, read_at, colors, no_color):
+    """A route's work basis (``fleet.work_basis``), read when the person opens it from that route's page and
+    again when this session's routes change while it stands; the memory fence is the panel's own folder's
+    project. Rows past what the popup carries end in one dim ``…``."""
+    cwd = request.get("cwd")
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or len(cwd) > 4096 or "\0" in cwd:
+        return {"ok": False, "reason": "invalid-popup"}
+    from fleet import work_basis
+    from fleet.explorer.grid import cell_width
+    # The popup's inside can be narrower than the 20 columns a popup is asked for: the rows fit the inside.
+    inside = request.get("basis_columns")
+    width = min(columns, max(16, inside)) if type(inside) is int else columns
+    drawn = work_basis.page(str(route.get("id") or ""), cwd=cwd, width=width, title=str(route.get("title") or ""))
+    styles, index = [], {}
+
+    def style(key):
+        if key not in index:
+            index[key] = len(styles)
+            styles.append(_runs([("", key)], colors, no_color)[0] if key else {})
+            styles[-1].pop("text", None)
+        return index[key]
+    runs = [[[text, style(key), cell_width(text)] for text, key in row if text] for row in drawn]
+    result = {"ok": True, "kind": kind, "rows": runs, "styles": styles, "hits": [], "routes": ids[:64], "page": True,
+              "basis": True, "read_at": int(read_at)}
+
+    def weight(value):
+        return len(json.dumps({"id": 0, **value}, ensure_ascii=False).encode())
+    if len(runs) <= POPUP_ROWS and weight(result) <= POPUP_ANSWER_BYTES:
+        return result
+    tail = [[["…", style("dim"), 1]]]
+    low, high = 0, min(len(runs), POPUP_ROWS)      # the most rows that fit with the `…` under them
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (middle, high) if weight({**result, "rows": runs[:middle] + tail}) <= POPUP_ANSWER_BYTES else (low, middle)
+    return {**result, "rows": runs[:low] + tail}
+
+
 def _input_readiness(binding, request):
     """Use the ordinary form/draft judgment on this PTY's parsed native cells."""
     from peer_steward_duties import _screen_ready
@@ -3244,9 +3341,25 @@ def _input_readiness(binding, request):
         # Only this delivery reading counts it so; tidy and Fleet read the record themselves.
         idle = bool(record and record.get("pid") == binding["native_pid"]
                     and process_row.same_start(str(record.get("procStart")), binding["native_start"])
-                    and record.get("sessionId") == binding["sid"] and record.get("status") in ("idle", "shell"))
+                    and record.get("sessionId") == binding["sid"]
+                    and (record.get("status") in ("idle", "shell") or _busy_from_before_the_stop(record, request)))
     return {"ok": True, "idle": idle, "ready": idle and reason is None and valid_binding(binding),
             "reason": reason or (None if idle else "native-idle-unobserved")}
+
+
+def _busy_from_before_the_stop(record, request):
+    """Claude's `busy` that the host has since seen a turn end after: the turn is over.
+
+    While dynamic workflows it started still run, Claude keeps its record at `busy` past the end
+    of every turn and writes it again only when its status changes (12-15: written at a turn's
+    start at 10:52, then nine turns ended with it unchanged, and every message and answer to the
+    window waited for hours though its composer took the person's prompts as usual). The host's
+    ``stoppedAt`` is when its stop callback came; the host drops it once anything may have begun
+    another turn (a prompt event, the person's Enter, a delivery). A `busy` written after it, as
+    a turn that starts from `idle` writes it, still keeps the message out."""
+    stopped, changed = request.get("stoppedAt"), record.get("statusUpdatedAt")
+    return (record.get("status") == "busy" and request.get("state") == "idle"
+            and type(stopped) is int and type(changed) is int and 0 < changed < stopped)
 
 
 def _backend_operation(request: dict) -> dict:
