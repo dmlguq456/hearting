@@ -95,6 +95,7 @@ from dispatch_allocation_receipt import (  # noqa: E402
     changed_raw_headroom, raw_headroom_lines, record_allocation_receipt,
 )
 from dispatch_allocation import allocation_for_profile, effective_harness_weights, inert_allocation_keys  # noqa: E402
+from dispatch_allocation import light_reason, rank_harnesses_with_reason, reason_receipt_lines, replaced_reason  # noqa: E402
 import dispatch_launch_tuple as LAUNCH_TUPLE  # noqa: E402
 from dispatch_quality_peer import quality_peer_families  # noqa: E402
 from dispatch_allocation import (  # noqa: E402
@@ -717,6 +718,7 @@ def ordered_fallback_hops(
         # parent filter.
         return apply_worker_pin(route, hops, parent_identity, node), None
     profile = node.get("model_profile")
+    full_allocation = allocation
     allocation = allocation_for_profile(allocation, profile)
     counts = attempt_counts(jobs, window=int(allocation["window"]), allocation=allocation, profile=profile)
     states = _usage_states(jobs, profile, recheck=recheck)
@@ -758,6 +760,7 @@ def ordered_fallback_hops(
     capacity_sources = None
     quality_band = None
     relief_promoted = False
+    reason = None  # why `ranked[0]` leads, set where each step below decides it
     if allocation["strategy"] in {"capacity-aware", "balanced"} and isinstance(node.get("harness_policy"), dict):
         capacity_read = CAPACITY.capacity_report()
         scores = capacity_read["scores"]
@@ -773,7 +776,7 @@ def ordered_fallback_hops(
         if worker_pin in available and worker_pin not in {
                 h for band in ("primary", "relief", "last_resort") for h in policy[band]}:
             policy["primary"] = [worker_pin, *policy["primary"]]
-        _selected, quality_band, ranks, relief_promoted = CAPACITY.select(
+        _selected, quality_band, ranks, relief_promoted, reason = CAPACITY.choose(
             policy,
             states,
             counts,
@@ -785,7 +788,16 @@ def ordered_fallback_hops(
             affinity_weight=allocation.get("depth_affinity_weight", 0.5),
             headroom_exponent=allocation.get("usage_headroom_exponent", 1),
             harness_weights=effective_harness_weights(allocation),
+            preferred_for="owner" if int(node.get("dispatch_depth", 2)) == 1 else "worker",
         )
+        # Light work leaves out the set shares: whether that decided is the same selection with them.
+        reason = light_reason(reason, full_allocation, profile, lambda full: CAPACITY.select(
+            policy, states, counts, full.get("harness_order") or ALLOCATION_HARNESSES, scores,
+            strategy=full["strategy"], usage_gate_used_percent=full.get("usage_gate_used_percent", 90),
+            preferred=CAPACITY.preferred_for_depth(full, int(node.get("dispatch_depth", 2))),
+            affinity_weight=full.get("depth_affinity_weight", 0.5),
+            headroom_exponent=full.get("usage_headroom_exponent", 1),
+            harness_weights=effective_harness_weights(full))[0])
         band_order = ("relief", "primary", "last_resort") if relief_promoted else (
             "primary", "relief", "last_resort"
         )
@@ -798,11 +810,24 @@ def ordered_fallback_hops(
             )
         ]
     else:
-        ranked = rank_harnesses(
+        ranked, reason = rank_harnesses_with_reason(
             eligible,
             counts,
             declared_order=allocation.get("harness_order") or ALLOCATION_HARNESSES,
         )
+
+    def moved(code, before, **facts):
+        # A step after the shared selection that changed the head names itself as the reason.
+        nonlocal reason
+        if ranked and ranked[0] != before:
+            reason = replaced_reason(reason, code, ranked[0], **facts)
+
+    def applied(code, harness, **facts):
+        # A rule that outranks the automatic order and placed `harness` first names itself, even
+        # when the automatic order had the same head; a rule that could not lift it names nothing.
+        nonlocal reason
+        if ranked and ranked[0] == harness:
+            reason = replaced_reason(reason, code, harness, **facts)
     sealed_affinity = affinity = node.get("harness_affinity")
     # SD-100's quality-peer sole-gate protection binds a review node launched under a known owner.
     owner_family = (parent_identity or {}).get("parent_harness")
@@ -834,7 +859,9 @@ def ordered_fallback_hops(
             handed_over_affinity = affinity = open_harnesses[0]
     if pinned_head:
         ranked = [worker_pin] + [harness for harness in ranked if harness != worker_pin]
+        applied("named", worker_pin)
     elif affinity in ranked:
+        lifted = True
         # B-1: mirrors the HARNESS_CAPACITY_BIAS gate-class constraint in
         # `rank_band` — a sealed affinity may reorder within its own gate
         # class but must never lift a gated harness above an ungated one.
@@ -847,7 +874,7 @@ def ordered_fallback_hops(
             if all_gated:
                 # Scarcity fallback is global maximum-headroom first; affinity
                 # may only break a tie already preserved by the stable order.
-                pass
+                lifted = False
             elif any(gated_of(h) != affinity_gated for h in ranked):
                 own_class = [h for h in ranked if gated_of(h) == affinity_gated]
                 other_class = [h for h in ranked if gated_of(h) != affinity_gated]
@@ -861,6 +888,10 @@ def ordered_fallback_hops(
                 ranked = [affinity] + [harness for harness in ranked if harness != affinity]
         else:
             ranked = [affinity] + [harness for harness in ranked if harness != affinity]
+        if lifted:
+            applied("closure-reviewer" if affinity == closure_harness and affinity != handed_over_affinity
+                    else "unsandboxed-checks" if affinity == handed_over_affinity
+                    else "stage-affinity", affinity)
     # SD-160 supersedes the SD-101 cross-family preference, including old
     # sealed parent_cross_preference fields. A separate reviewer persona is
     # independent on the owner's harness too; placement keeps the capacity
@@ -880,6 +911,7 @@ def ordered_fallback_hops(
                     qp_eligible = [h for h in ranked if h in quality_peer]
                     if qp_eligible:
                         ranked = qp_eligible + [h for h in ranked if h not in qp_eligible]
+                        moved("quality-peer", head)
                     else:
                         sole_gate = "degraded"
     # Independent review needs another model, not another harness: after usage, the gate, the band
@@ -897,6 +929,7 @@ def ordered_fallback_hops(
                                   and (handed_over_affinity != head or unsandboxed_harness(name))))
         if review_model and review_model["harness"] != head:
             ranked = [review_model["harness"]] + [h for h in ranked if h != review_model["harness"]]
+            moved("review-other-model", head)
     # The reason is recorded only when the observation actually decided the head.
     affinity_source = (unsandboxed_reason if handed_over_affinity and ranked
                        and ranked[0] == handed_over_affinity else None)
@@ -936,6 +969,8 @@ def ordered_fallback_hops(
         "owner_family": owner_family,
         "quality_peer_set": quality_peer,
         "review_model": review_model,
+        "reason": reason if ranked and isinstance(reason, dict) and (reason.get("facts") or {}).get("chosen") == ranked[0]
+        else None,
     }
 
 
@@ -1018,6 +1053,11 @@ def _recompute_verdicts_for_child(context, child_harness):
     if context is None:
         return context
     updated = dict(context)
+    # The reason describes the ranked head; a later hop started because the ones before it did not.
+    rank = context.get("rank") or []
+    if rank and child_harness != rank[0]:
+        updated["reason"] = replaced_reason(context.get("reason"), "next-after-start-failure", child_harness,
+                                            planned=rank[0])
     # A review model choice describes the harness it chose; a later hop's own receipt says the rest.
     if (context.get("review_model") or {}).get("harness") not in (None, child_harness):
         updated["review_model"] = None
@@ -1084,7 +1124,7 @@ def _persist_allocation_receipt(args, route, node, context, row, *, attempt_id=N
         parent_cross=context.get("parent_cross"), sole_gate=context.get("sole_gate"),
         affinity=context.get("affinity"), handed_over_affinity=context.get("handed_over_affinity"),
         affinity_source=context.get("affinity_source"), owner_family=context.get("owner_family"),
-        field=route.get("field"), jobs=getattr(args, "jobs", None),
+        field=route.get("field"), jobs=getattr(args, "jobs", None), reason=context.get("reason"),
     )
 
 
@@ -1096,6 +1136,8 @@ def emit_allocation(context: dict | None) -> None:
     for harness in ALLOCATION_HARNESSES:
         print(f"attempt_count.{harness}={context['counts'][harness]}")
     print("allocation_rank=" + ",".join(context["rank"]))
+    for line in reason_receipt_lines(context.get("reason")):
+        print(line)
     if context.get("capacity") is not None:
         for harness in ALLOCATION_HARNESSES:
             value = context["capacity"].get(harness)

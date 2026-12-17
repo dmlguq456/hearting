@@ -880,6 +880,12 @@ def _persist_leg_allocations(
         selection = (diagnostics.get("allocation_by_node") or {}).get(str(leg.get("node")))
         if selection is None:
             selection = diagnostics.get("allocation") or {}
+        # A leg records what settled that leg alone (a pin, its only candidate, the closure
+        # check, the stage's set harness), on the harness it was given; any other leg, none.
+        reason = (diagnostics.get("allocation_reason_by_node") or {}).get(str(leg.get("node")))
+        harness = leg.get("adapter") or leg.get("harness")
+        if not isinstance(reason, dict) or (reason.get("facts") or {}).get("chosen") != harness:
+            reason = None
         receipt = record_allocation_receipt(
             route_id=route.get("route_id"), route_node=leg.get("node"),
             route_hash=route.get("route_hash"), dispatch_depth=2,
@@ -898,6 +904,7 @@ def _persist_leg_allocations(
             parallel_leg_count=leg.get("parallel_leg_count") or len(results),
             field=route.get("field"),
             agent_home=agent_home,
+            reason=reason,
         )
         if receipt:
             paths.append(receipt["path"])
@@ -1473,6 +1480,13 @@ def assign_harnesses(
         diagnostics["degradation_detail"] = detail[:512]
 
     chosen = min(combinations, key=score)
+    try:
+        diagnostics["allocation_reason_by_node"] = _leg_reasons(
+            chosen, nodes=nodes, options=options, pinned_legs=pinned_legs,
+            closure_harnesses=closure_harnesses)
+        diagnostics["allocation_reason"] = _placement_reason(chosen, nodes, diagnostics["allocation_reason_by_node"])
+    except Exception:  # noqa: BLE001 -- a reason never changes or stops the placement
+        diagnostics["allocation_reason"], diagnostics["allocation_reason_by_node"] = None, {}
     if len(nodes) == 2:
         if pinned_legs:
             diagnostics["harness_diversity"] = {"reason": "explicit-worker-pin"}
@@ -1487,6 +1501,37 @@ def assign_harnesses(
         (node, adapter, hop, ordinal)
         for node, (adapter, hop, ordinal) in zip(nodes, chosen)
     ], independence, diagnostics
+
+
+def _leg_reasons(chosen, *, nodes, options, pinned_legs, closure_harnesses):
+    """`{node_id: reason}` for the legs whose harness a fact of that leg alone settled: a person's
+    pin (`named`), one candidate (`only-one`), the closure check (`closure-reviewer`) or the
+    stage's set harness (`stage-affinity`). Any other leg was placed by the whole placement's
+    score, whose reason is not told yet, and records none ("automatic allocation")."""
+    by_node = {}
+    for index, (node, row) in enumerate(zip(nodes, chosen)):
+        node_id, harness = str(node.get("id")), row[0]
+        if index in pinned_legs:
+            code = "named"
+        elif len(options[index]) == 1:
+            code = "only-one"
+        elif (closure_harnesses or {}).get(node_id) == harness:
+            code = "closure-reviewer"
+        elif node.get("harness_affinity") == harness:
+            code = "stage-affinity"
+        else:
+            continue
+        by_node[node_id] = {"codes": [code], "facts": {"chosen": harness, "step": [code], "against": []}}
+    return by_node
+
+
+def _placement_reason(chosen, nodes, by_node):
+    """The placement's diagnostic reason: the one code every leg records alike, else none."""
+    legs = {str(node.get("id")): row[0] for node, row in zip(nodes, chosen)}
+    codes = [tuple((by_node.get(node_id) or {}).get("codes") or ()) for node_id in legs]
+    same = list(codes[0]) if codes and codes[0] and all(code == codes[0] for code in codes) else []
+    return {"codes": same, "facts": {"chosen": sorted(set(legs.values())), "legs": legs, "step": list(same),
+                                     "against": []}}
 
 
 def stable_attempt_id(
