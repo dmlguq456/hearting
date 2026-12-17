@@ -123,12 +123,12 @@ def _rows(steward, record):
 
 
 def _received_by(row, sessions):
-    """True when the revision's transfer row was received by one of ``sessions`` (exact receipt)."""
+    """True when one of ``sessions`` received the transfer or opened its sealed report."""
     if not row or row.get("state") != "received":
         return False
     receipt = row.get("exact_receiver_receipt")
     to = receipt.get("effective_recipient") if isinstance(receipt, dict) else None
-    to = to or row.get("to")
+    to = to or row.get("report_read_by") or row.get("to")
     return isinstance(to, dict) and (to.get("harness"), to.get("session_id")) in sessions
 
 
@@ -1094,12 +1094,17 @@ def show(args, steward):
             print("body=unreadable reason=%s part=%s" % (exc, label))
             status = 1
             continue
-        print("--- %s (sealed body) ---" % label)
-        print(body.rstrip("\n"))
-        print("--- end ---")
+        output = "--- %s (sealed body) ---\n%s\n--- end ---\n" % (label, body.rstrip("\n"))
+        if sys.stdout.write(output) != len(output):
+            raise OSError("incomplete sealed body output")
     if pr.discussion_parent(record) and pr._same(pr.current_requester(record), me):
         with contextlib.suppress(OSError, ValueError), pr.discussion_lock(record):
             _show_pair(steward, record, me, allow_next=status == 0)
     elif discussion and status == 0:
         _show_discussion_next(steward, record, revision, me, report=report)
+    if report is not None and status == 0:
+        sys.stdout.flush()
+        steward.peer_message.settle_request_report_read(
+            report["transfer_ref"], me, request_id=record["id"], revision=report["revision"],
+            number=report["n"], descriptor=payload["descriptor"])
     return status
