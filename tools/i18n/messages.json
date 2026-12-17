@@ -42,6 +42,14 @@
    "en": "none",
    "ko": "없음"
   },
+  "allocation.policy.now.tier_no_threshold": {
+   "en": "no promotion threshold",
+   "ko": "모자랄 때 문턱 없음"
+  },
+  "allocation.policy.now.tier_threshold": {
+   "en": "promotion threshold {value}% left",
+   "ko": "모자랄 때 문턱 {value}% 아래"
+  },
   "allocation.policy.reason.candidates_from_profile": {
    "en": "a tier's candidates are set in its tier settings",
    "ko": "후보는 등급 설정이 정함"
@@ -118,6 +126,26 @@
    "en": "not translated",
    "ko": "못 옮김"
   },
+  "allocation.policy.tier.band.last_resort": {
+   "en": "last",
+   "ko": "마지막"
+  },
+  "allocation.policy.tier.band.none": {
+   "en": "not used",
+   "ko": "안 씀"
+  },
+  "allocation.policy.tier.band.primary": {
+   "en": "first",
+   "ko": "먼저"
+  },
+  "allocation.policy.tier.band.relief": {
+   "en": "when the firsts run low",
+   "ko": "모자랄 때"
+  },
+  "allocation.policy.tier.not_candidate": {
+   "en": "not a candidate",
+   "ko": "후보 아님"
+  },
   "allocation.policy.translating": {
    "en": "Policy text {count} sentences · translating · allocation unchanged",
    "ko": "방침 글 {count}문장 · 옮기는 중 · 지금 배정 그대로"
@@ -166,6 +194,14 @@
    "en": " (strength {strength})",
    "ko": "(세기 {strength})"
   },
+  "allocation.policy.what.tier_candidates": {
+   "en": "in the {tiers} tier(s): {places}",
+   "ko": "{tiers} 등급에서 {places}"
+  },
+  "allocation.policy.what.tier_promote": {
+   "en": " · promoted when the firsts fall below {value}% left",
+   "ko": " · 모자랄 때 문턱 {value}% 아래"
+  },
   "allocation.policy.what.usage_weight": {
    "en": "how strongly usage left counts {value}",
    "ko": "남은 사용량을 보는 세기 {value}"
@@ -205,6 +241,10 @@
   "allocation.preview.no_line": {
    "en": "(no card line: automatic allocation would pick the same harness)",
    "ko": "(카드 줄 없음: 자동 배분도 같은 하네스)"
+  },
+  "allocation.preview.primary_low": {
+   "en": "When the first-choice harnesses have little left",
+   "ko": "먼저 쓰는 쪽의 남은 양이 적을 때"
   },
   "allocation.preview.recent": {
    "en": "recent assignments {counts}",
