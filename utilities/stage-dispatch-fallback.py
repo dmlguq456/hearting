@@ -2713,7 +2713,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             fields = {"next_action": choice.next_action, "retry_when": choice.retry_when}
             if choice.state in {"exhausted", "verdictless-bound", "review-correction-required"}:
                 fields.update(DISPATCH_NODE.review_budget_recovery_fields(node.get("kind"), choice.state,
-                    route=route, node=node, jobs=args.jobs, route_file=args.route))
+                    route=route, node=node, jobs=args.jobs, route_file=args.route, budget=node_round_budget))
             return fail(choice.reason, 78 if choice.state == "blocked-live" else 65,
                 route_id=route["route_id"], route_node=node["id"],
                 effective_intensity=route["effective_intensity"],
@@ -2726,7 +2726,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
         # blind to its prior rounds.
         round_block = DISPATCH_NODE.round_protocol_block(
             node_round_budget, round_rows, worker_type_for_kind(node["kind"]), node["id"],
-            jobs=args.jobs,
+            jobs=args.jobs, preserve=args.action == "start",
             current_manifest=(getattr(node_round_admission, "source_subject_manifest", ())
                               if node_round_admission.source_subject_digest else None),
         )

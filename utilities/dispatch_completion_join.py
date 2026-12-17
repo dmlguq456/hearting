@@ -124,6 +124,7 @@ import dispatch_pending_delivery as pending_delivery  # noqa: E402
 import dispatch_subsession_advance as subsession_advance  # noqa: E402
 from codex_dispatch_terminal import (  # noqa: E402
     REVIEW_BLOCKING_NOTE,
+    blocking_review_evidence,
     review_blocking_handoff,
     inspect_terminal_attempt,
     inspect_terminal_log,
@@ -5746,7 +5747,8 @@ def _reconcile_late_terminal_conflict(row: ChildRow, *, jobs: str | Path) -> str
             "reconcile_reason": f"late-terminal-envelope:{terminal.get('verdict')}",
         }
         if note == REVIEW_BLOCKING_NOTE and terminal.get("artifact_path_b64"):
-            evidence["review_artifact_b64"] = str(terminal["artifact_path_b64"])
+            # The report reference with its byte binding, as every other blocking-review writer records it.
+            evidence.update(blocking_review_evidence(terminal))
         reconcile_attempt_terminal(Path(jobs), current.attempt_id, note, evidence=evidence)
         updated = exact_attempt_row(Path(jobs), current.attempt_id)
         return ("terminal-evidence-conflict"
