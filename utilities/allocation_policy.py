@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-VOCABULARY = "1"
+VOCABULARY = "2"
 MARKERS = (("# 배분 방침 시작", "# 배분 방침 끝"), ("# allocation policy start", "# allocation policy end"))
 HARNESSES = ("claude", "codex", "opencode")
 SCOPES = ("all", "owner", "worker", "light_work",
@@ -40,14 +40,26 @@ SCOPES = ("all", "owner", "worker", "light_work",
 # reaches: shares, the last tie-break order and how much usage left counts reach all work (light
 # work leaves the shares out by the existing rule), a role's lean reaches that role, the owner
 # order the owner. A narrower scope has no place to hold the effect.
+TIER_BANDS = ("primary", "relief", "last_resort", "none")
+TIER_SCOPES = tuple(s for s in SCOPES if s == "light_work" or s.startswith("tier:"))
 EFFECT_SCOPES = {
     "share": ("all",),                       # allocation.harness_weights
     "role_preference": ("owner", "worker"),  # allocation.depth_affinity.<role> (+ depth_affinity_weight)
     "owner_order": ("owner",),               # allocation.owner_order
     "order": ("all",),                       # harnesses.enabled order (the final tie-break)
     "usage_weight": ("all",),                # allocation.usage_headroom_exponent
+    "tier_candidates": TIER_SCOPES,          # profiles.<tier> bands (+ promote_relief_below)
     "existing_rule": SCOPES,                 # what allocation already does: no input changes
 }
+
+
+def _tiers(scope):
+    """The tiers a tier scope names: `light_work` is the light and mini tiers together."""
+    if scope == "light_work":
+        return ("light", "mini")
+    if isinstance(scope, str) and scope.startswith("tier:"):
+        return (scope[len("tier:"):],)
+    return ()
 RULES = ("named_harness", "usage_limit", "reset_time", "recent_balance", "quality_first")
 # Why a sentence cannot be held, as the unit may say it ...
 REASONS = ("no_slot_for_scope", "candidates_from_profile", "cost_unreadable", "no_such_input",
@@ -163,14 +175,21 @@ Effects (value shape; allowed scopes):
 - order: ["<harness>", ...] last tie-break among candidates of the same quality; scope all
 - usage_weight: <integer 1..4> how strongly usage left (already adjusted for the time to its
   reset) moves the share; scope all
+- tier_candidates: {{"bands": {{"<harness>": "<band>", ...}}, "promote_relief_below": <optional
+  integer 0..100>}} place a harness among one tier's candidates: primary (used first) | relief
+  (used first only when the firsts' usage left falls to promote_relief_below percent or below;
+  without the number, a relief harness still goes after the firsts) | last_resort (used last) |
+  none (not a candidate for the tier); scope tier:<tier> | light_work (the light and mini tiers
+  together, for light reading work)
 - existing_rule: "<rule>" the sentence says what allocation already does; any scope. Rules:
   named_harness (a harness the person names is used) | usage_limit (a harness near its usage
   limit goes after the others) | reset_time (time to reset is counted in usage left) |
   recent_balance (the one given less work lately goes first) | quality_first (a tier's
   candidates of the first quality are used before later ones)
 Reasons a sentence cannot be held: no_slot_for_scope (the effect has no setting for that narrower
-scope) | candidates_from_profile (which harnesses or models may take a tier is set per tier, not
-here) | cost_unreadable (subscription vs credit is not readable) | no_such_input (no input of
+scope) | candidates_from_profile (which models may take a tier is set per tier, not here; a
+harness's place among a tier's bands is tier_candidates above) | cost_unreadable (subscription vs
+credit is not readable) | no_such_input (no input of
 this kind exists) | threshold_from_settings (usage limits are set elsewhere) | short_lived (a
 passing fact, not a policy) | meaning_unclear
 
@@ -203,6 +222,16 @@ def _valid_value(effect, value) -> bool:
         return bool(_harness_list(value))
     if effect == "usage_weight":
         return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 4
+    if effect == "tier_candidates":
+        if not isinstance(value, dict) or not set(value) <= {"bands", "promote_relief_below"}:
+            return False
+        bands = value.get("bands")
+        if not (isinstance(bands, dict) and bands
+                and all(h in HARNESSES and b in TIER_BANDS for h, b in bands.items())):
+            return False
+        promote = value.get("promote_relief_below")
+        return promote is None or (isinstance(promote, int) and not isinstance(promote, bool)
+                                   and 0 <= promote <= 100)
     if effect == "existing_rule":
         return value in RULES
     return False
@@ -222,6 +251,10 @@ def _row(raw, n):
                                                  if value.get("strength") is not None else {})}
     elif effect == "share":
         value = {h: float(v) for h, v in value.items()}
+    elif effect == "tier_candidates":
+        value = {"bands": {h: value["bands"][h] for h in HARNESSES if h in value["bands"]},
+                 **({"promote_relief_below": int(value["promote_relief_below"])}
+                    if value.get("promote_relief_below") is not None else {})}
     return {"n": n, "scope": scope, "effect": effect, "value": value}
 
 
@@ -237,6 +270,14 @@ def _slots(row):
         return slots
     if effect in ("owner_order", "order", "usage_weight"):
         return {(effect,): tuple(value) if isinstance(value, list) else value}
+    if effect == "tier_candidates":
+        slots = {}
+        for tier in _tiers(row["scope"]):
+            for harness, band in value["bands"].items():
+                slots[("tier_candidate", tier, harness)] = band
+            if "promote_relief_below" in value:
+                slots[("tier_promote", tier)] = value["promote_relief_below"]
+        return slots
     return {}
 
 
@@ -291,6 +332,33 @@ def overlay(allocation: dict, rows, enabled) -> dict:
             result["harness_order"] = [h for h in value if h in current] + [h for h in current if h not in value]
         elif effect == "usage_weight":
             result["usage_headroom_exponent"] = value
+        elif effect == "tier_candidates":
+            bands = result.setdefault("profile_bands", {})
+            for tier in _tiers(row["scope"]):
+                entry = bands.setdefault(tier, {"bands": {}})
+                entry["bands"].update(value["bands"])
+                if "promote_relief_below" in value:
+                    entry["promote_relief_below"] = value["promote_relief_below"]
+    return result
+
+
+def apply_profile_override(policy, override):
+    """One tier's bands with a tier_candidates override laid on them, in the selector's shape.
+
+    A harness already in its named band keeps its place there; one named for another band (or
+    `none`) leaves every band and, unless `none`, joins the end of the named one."""
+    result = {band: list(policy.get(band) or []) for band in ("primary", "relief", "last_resort")}
+    result["promote_relief_below"] = int(policy.get("promote_relief_below") or 0)
+    for harness, band in (override.get("bands") or {}).items():
+        if band in result and harness in result[band]:
+            continue
+        for members in result.values():
+            if isinstance(members, list) and harness in members:
+                members.remove(harness)
+        if band in ("primary", "relief", "last_resort"):
+            result[band].append(harness)
+    if "promote_relief_below" in override:
+        result["promote_relief_below"] = int(override["promote_relief_below"])
     return result
 
 
@@ -300,11 +368,28 @@ def _comparable(allocation):
             "depth_affinity_weight": float(allocation.get("depth_affinity_weight", 0.5))}
 
 
-def status(row, allocation, enabled) -> str:
-    """`unread`, `same` (today's settings already say it) or `changes`."""
+def status(row, allocation, enabled, profiles=None) -> str:
+    """`unread`, `same` (today's settings already say it) or `changes`.
+
+    A tier_candidates row is compared against today's per-tier bands (`profiles`, as
+    `query_profile_policy` returns them); without them it reads as a change."""
     if "unread" in row:
         return "unread"
     if row["effect"] == "existing_rule":
+        return "same"
+    if row["effect"] == "tier_candidates":
+        if not profiles:
+            return "changes"
+        value = row["value"]
+        override = {"bands": value["bands"],
+                    **({"promote_relief_below": value["promote_relief_below"]}
+                       if "promote_relief_below" in value else {})}
+        for tier in _tiers(row["scope"]):
+            today = profiles.get(tier)
+            if today is None or apply_profile_override(today, override) != {
+                    band: list(today.get(band) or []) for band in ("primary", "relief", "last_resort")} | {
+                    "promote_relief_below": int(today.get("promote_relief_below") or 0)}:
+                return "changes"
         return "same"
     return "same" if _comparable(overlay(allocation, [row], enabled)) == _comparable(allocation) else "changes"
 
@@ -538,10 +623,27 @@ def _what(row, t):
         return t("allocation.policy.what.owner_order", order=_order(value))
     if effect == "order":
         return t("allocation.policy.what.order", order=_order(value))
+    if effect == "tier_candidates":
+        places = " · ".join(f"{h} {t(f'allocation.policy.tier.band.{band}')}"
+                            for h, band in value["bands"].items())
+        if "promote_relief_below" in value:
+            places += t("allocation.policy.what.tier_promote",
+                        value=f"{value['promote_relief_below']:g}")
+        return t("allocation.policy.what.tier_candidates",
+                 tiers=" · ".join(_tiers(row["scope"])), places=places)
     return t("allocation.policy.what.usage_weight", value=value)
 
 
-def _now(row, allocation, t):
+def _now_band(policy, harness, t):
+    if not policy:
+        return t("allocation.policy.tier.not_candidate")
+    for band in ("primary", "relief", "last_resort"):
+        if harness in (policy.get(band) or []):
+            return t(f"allocation.policy.tier.band.{band}")
+    return t("allocation.policy.tier.not_candidate")
+
+
+def _now(row, allocation, t, profiles=None):
     effect, value = row["effect"], row["value"]
     if effect == "share":
         weights = allocation.get("harness_weights") or {}
@@ -557,20 +659,42 @@ def _now(row, allocation, t):
         return _order(allocation["owner_order"]) if allocation.get("owner_order") else t("allocation.policy.now.none")
     if effect == "order":
         return _order(allocation.get("harness_order") or [])
+    if effect == "tier_candidates":
+        tiers = _tiers(row["scope"])
+        pieces = []
+        for harness in value["bands"]:
+            words = [_now_band((profiles or {}).get(tier), harness, t) for tier in tiers]
+            pieces.append(f"{harness} {words[0]}" if len(set(words)) == 1 else " · ".join(
+                f"{tier} {harness} {word}" for tier, word in zip(tiers, words)))
+        if "promote_relief_below" in value:
+            thresholds = [int(((profiles or {}).get(tier) or {}).get("promote_relief_below") or 0)
+                          for tier in tiers]
+
+            def threshold_word(number):
+                return (t("allocation.policy.now.tier_threshold", value=f"{number:g}")
+                        if number else t("allocation.policy.now.tier_no_threshold"))
+
+            if len(set(thresholds)) == 1:
+                pieces.append(threshold_word(thresholds[0]))
+            else:
+                pieces.extend(f"{tier} {threshold_word(number)}"
+                              for tier, number in zip(tiers, thresholds))
+        return " · ".join(pieces)
     return str(allocation.get("usage_headroom_exponent", 1))
 
 
-def row_words(row, state, allocation, t) -> str:
+def row_words(row, state, allocation, t, profiles=None) -> str:
     if state == "unread":
         return t(f"allocation.policy.reason.{row['unread']}")
     if row["effect"] == "existing_rule":
         return t(f"allocation.policy.rule.{row['value']}")
     if state == "same":
         return t("allocation.policy.same_words", what=_what(row, t))
-    return t("allocation.policy.changes_words", what=_what(row, t), now=_now(row, allocation, t))
+    return t("allocation.policy.changes_words", what=_what(row, t),
+             now=_now(row, allocation, t, profiles))
 
 
-def lines(found, table_state, allocation, enabled, scenes, pick, t, *, truncated=()) -> list[str]:
+def lines(found, table_state, allocation, enabled, scenes, pick, t, *, truncated=(), profiles=None) -> list[str]:
     """`policy=`, `policy.<n>=`, `compare=` and `compare.<scene>=` lines. `truncated` names the
     read limits that cut `found` (`sentences`, `chars`); the head line says so."""
     count = len(found)
@@ -583,13 +707,13 @@ def lines(found, table_state, allocation, enabled, scenes, pick, t, *, truncated
         return [f"policy={t('allocation.policy.' + state, count=count)}{suffix}"]
     table = table_state["table"]
     rows = table["rows"]
-    states = [status(row, allocation, enabled) for row in rows]
+    states = [status(row, allocation, enabled, profiles) for row in rows]
     when = time.strftime("%m-%d %H:%M", time.localtime(float(table.get("translated_at") or 0)))
     out = [f"policy={t('allocation.policy.head', count=count, changes=states.count('changes'), same=states.count('same'), unread=states.count('unread'), when=when)}{suffix}"]
     for sentence, row, row_state in zip(found, rows, states):
         out.append(f"policy.{row['n']}=" + t("allocation.policy.sentence", text=sentence,
                                                status=t(f"allocation.policy.status.{row_state}"),
-                                               words=row_words(row, row_state, allocation, t)))
+                                               words=row_words(row, row_state, allocation, t, profiles)))
     if not scenes:
         return out
     after_all = overlay(allocation, held(rows), enabled)

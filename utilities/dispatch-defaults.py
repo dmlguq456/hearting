@@ -1524,6 +1524,7 @@ def allocation_preview(config, *, t=None, now=None, scenes=None) -> list[str]:
     def scene(key, label, scores, counts, *, policy=owner_policy, profile=PREVIEW_OWNER_PROFILE, depth=1,
               target="owner", resets=None, tier=PREVIEW_OWNER_PROFILE):
         names = members(policy)
+        given_scores, given_counts = scores, counts
         scores = {name: scores.get(name) for name in names}
         choice = work_intent.automatic_choice(
             {**route, "dispatch_allocation": allocation}, policy, depth, scores, enabled=enabled,
@@ -1544,8 +1545,11 @@ def allocation_preview(config, *, t=None, now=None, scenes=None) -> list[str]:
         title = t("allocation.preview.tier", scene=label, tier=tier) if target == "owner" else label
         lines.append(f"preview.{key}=" + t("allocation.preview.line", scene=title, facts=" · ".join(facts), line=line))
         if scenes is not None:
+            # Kept for every enabled harness, not only today's members: the policy compare re-runs
+            # the scene under a table whose tier bands may name a harness today's bands do not.
             scenes.append({"key": key, "label": title, "name": label, "policy": policy, "profile": profile, "depth": depth,
-                           "scores": scores, "counts": {name: counts.get(name, 0) for name in names},
+                           "scores": {name: given_scores.get(name) for name in enabled},
+                           "counts": {name: given_counts.get(name, 0) for name in enabled},
                            "pick": choice[0].name, "reason": choice[0].reason})
         return choice[0].name
 
@@ -1566,6 +1570,11 @@ def allocation_preview(config, *, t=None, now=None, scenes=None) -> list[str]:
         # the same scarce gauges can pick it there, and the card shows that tier's answer.
         scene("all_near_limit_" + PREVIEW_WIDE_PROFILE, t("allocation.preview.all_near_limit"), low, even,
               policy=wide_policy, profile=PREVIEW_WIDE_PROFILE, tier=PREVIEW_WIDE_PROFILE)
+    # The deep tier with its first-choice harnesses low on usage, every enabled harness scored:
+    # a policy that puts another harness in this tier's relief band (promoted when the firsts run
+    # low) changes the pick here, so the compare can name the sentence behind it.
+    low_wide = {**low, **{name: 60.0 for name in enabled if name not in low}}
+    scene("primary_low", t("allocation.preview.primary_low"), low_wide, even)
     soon = {loser: (45.0, 2.0), winner: (45.0, 96.0)}
     scene("reset_soon", t("allocation.preview.reset_soon", harness=loser), scored(soon), even,
           resets={loser: 2.0, winner: 96.0})
@@ -1624,12 +1633,24 @@ def allocation_policy_lines(config, config_path, scenes, *, t=None, environ=None
     def pick(scene, applied):
         if scene.get("pinned"):
             return scene["pinned"] if scene["pinned"] in enabled else None
+        policy = scene["policy"]
+        override = (applied.get("profile_bands") or {}).get(scene["profile"])
+        if override:
+            policy = policy_text.apply_profile_override(policy, override)
         choice = work_intent.automatic_choice(
-            {**route, "dispatch_allocation": applied}, scene["policy"], scene["depth"], scene["scores"],
+            {**route, "dispatch_allocation": {k: v for k, v in applied.items() if k != "profile_bands"}},
+            policy, scene["depth"], scene["scores"],
             enabled=enabled, profile=scene["profile"], owner_like=scene["depth"] == 1, counts=scene["counts"])
         return choice[0].name if choice and choice[0].name else None
 
-    return policy_text.lines(found, state, allocation, enabled, scenes, pick, t, truncated=section["truncated"])
+    profiles = {}
+    for name in MODEL_PROFILES:
+        try:
+            profiles[name] = restrict_harness_policy(query_profile_policy(config, name), enabled)
+        except Exception:  # noqa: BLE001 -- a tier without today's bands reads as a change below
+            pass
+    return policy_text.lines(found, state, allocation, enabled, scenes, pick, t,
+                             truncated=section["truncated"], profiles=profiles)
 
 
 def _arg(args, flag, default=None):
