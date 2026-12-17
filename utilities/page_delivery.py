@@ -26,7 +26,10 @@ step waits on it and nothing refuses work because of it. The server starts
 again at the next ``hearting show`` or ``--status``; no boot unit is installed.
 Each laptop copy also rewrites the laptop folder's one-page list
 (``delivery_index.py``) inside the same ssh calls; a list that cannot be
-written is one output line and never fails the hand-over.
+written is one output line and never fails the hand-over. With
+``~/.config/hearting/cairn-register.json`` the hand-over registers the version
+on this host's Cairn server instead of copying it to the laptop
+(``cairn_register.py``); without that file nothing here changes.
 """
 from __future__ import annotations
 
@@ -63,6 +66,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_identity  # noqa: E402
 import artifact_nofollow as nofollow  # noqa: E402
 import artifact_viewer as viewer  # noqa: E402
+import cairn_register  # noqa: E402
 import delivery_index as index_page  # noqa: E402
 
 PROTOCOL = 'hearting-show/v1'
@@ -114,7 +118,7 @@ def _translator():
         import ui_text
         return ui_text.translator()
     except Exception:  # the command still works without the catalog
-        return lambda key, **kw: key + ''.join(f' {k}={v}' for k, v in kw.items())
+        return lambda message, /, **kw: message + ''.join(f' {k}={v}' for k, v in kw.items())
 
 
 def _language() -> str:
@@ -494,7 +498,7 @@ def _bundle_id(token: str) -> str:
 
 
 def register(state: Path, root: Path, entry: str, name: str | None, files: dict[str, int],
-             from_page: bool, laptop: bool = False) -> dict:
+             from_page: bool, laptop: bool = False, asked: dict | None = None) -> dict:
     """Add or refresh a bundle; handing the same folder (or page) again keeps its address and name."""
     bundles = _registry(state)
     now = time.time()
@@ -516,6 +520,11 @@ def register(state: Path, root: Path, entry: str, name: str | None, files: dict[
     with contextlib.suppress(Exception):     # an unreadable root or manifest only leaves the ID to be fixed later
         _fix_artifact(record, bundles, str(root), entry)
     record.pop('only', None)
+    # What the person is asked (`--ask`, `--reason`, `--kind`): kept for Cairn, recorded even without it.
+    if asked:
+        record['asked'] = asked
+    else:
+        record.pop('asked', None)
     # The last copy was of earlier content: until this hand-over's copy is
     # compared, the laptop has not been confirmed (an interrupted or removed
     # copy must not keep reading "arrived").
@@ -1156,7 +1165,11 @@ JSON_LIST = (r'''jl() { printf '['; c=; head -n %d "$1" | while IFS= read -r p; 
 # in another Unicode form still finds them. A send's own copy that went inside
 # the version folder for a moment (see TRACE) is not counted: it is no file of
 # the version, nor a change there. Which subfolders are such copies is read
-# from the same listing the comparison uses.
+# from the same listing the comparison uses. Listed names may be decomposed
+# where the manifest names are composed (a laptop that stores them so lists
+# them so); when the laptop's iconv can compose that form, listed names are
+# composed before the extra comparison, and are compared as listed when it
+# cannot.
 CHECK_AWK = r'''FILENAME == ARGV[1] { l = $0; e = 0; if (substr(l, 1, 1) == "\\") { e = 1; l = substr(l, 2) }
  h = substr(l, 1, 64); r = substr(l, 65); t = substr(r, 1, 2)
  if (t == "  " || t == " *") p = substr(r, 3); else p = substr(r, 2)
@@ -1172,18 +1185,22 @@ TRACE = ('trace() { tv=${1%/*}; tv=${tv##*/}; case ${1##*/} in "$tv".' + '[0-9a-
          '[ -e "$1" ] || [ -L "$1" ] || return 0; [ -d "$1" ] && [ ! -L "$1" ] && '
          '[ "$(sed -n 3p "$1/.hearting-show" 2>/dev/null)" = "${1##*.}" ]; }')
 CHECK = ('check() { : > "$ctl/l.missing"; : > "$ctl/l.mismatched"; : > "$ctl/l.extra"; '
+         'nfc=0; printf \'x\\n\' | iconv -f UTF-8-MAC -t UTF-8 >/dev/null 2>&1 && nfc=1; '
          '( cd "$1" && sed "s|^|./|" "$ctl/paths" | tr "\\n" "\\000" | xargs -0 $H 2>/dev/null ) > "$ctl/sums"; '
          "ok=$(awk -F \"$T\" -v out=\"$ctl\" '" + CHECK_AWK + "' \"$ctl/sums\" \"$ctl/manifest.tsv\"); "
          f'(cd "$1" && {FILES}) > "$ctl/in.f"; (cd "$1" && {ODD}) > "$ctl/in.o"; '
          # of the subfolders this listing names, the ones that are such copies
          """sed -n 's|^\\./\\([^/]*\\)/.*|\\1|p' "$ctl/in.f" "$ctl/in.o" | LC_ALL=C sort -u | """
-         'while IFS= read -r x; do trace "$1/$x" && printf "./%s/\\n" "$x"; done > "$ctl/tr"; '
+         'while IFS= read -r x; do trace "$1/$x" && (printf "./%s/\\n" "$x"); done > "$ctl/tr"; '
          'if [ -s "$ctl/tr" ]; then for x in f o; do grep -v -F -f "$ctl/tr" "$ctl/in.$x" > "$ctl/in.y"; '
          'mv -f "$ctl/in.y" "$ctl/in.$x"; done; fi; '
          'have=$(wc -l < "$ctl/in.f" | tr -d " "); odd=$(wc -l < "$ctl/in.o" | tr -d " "); '
          'present=$((total - $(wc -l < "$ctl/l.missing"))); extra=$((have - present)); [ "$extra" -ge 0 ] || extra=0; '
          'extra=$((extra + odd)); '
-         'cat "$ctl/in.f" "$ctl/in.o" | sed "s|^\\./||" | grep -Fxv -f "$ctl/paths" '
+         'cat "$ctl/in.f" "$ctl/in.o" | sed "s|^\\./||" > "$ctl/in.a"; '
+         'if [ "$nfc" = 1 ]; then iconv -f UTF-8-MAC -t UTF-8 < "$ctl/in.a" > "$ctl/in.n" 2>/dev/null '
+         '&& mv "$ctl/in.n" "$ctl/in.a"; fi; '
+         'grep -Fxv -f "$ctl/paths" "$ctl/in.a" '
          '''| LC_ALL=C grep -v '[[:cntrl:]]' > "$ctl/l.extra"; '''
          'clean=0; [ "$ok" = "$total" ] && [ "$have" = "$total" ] && [ "$odd" = 0 ] && clean=1; }')
 # `meta`: one version's lines, from its list (`manifests/<version>.json`, written by `_dump`): the time it was
@@ -1319,9 +1336,11 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
     q = shlex.quote
 
     def assemble(prefix: str, out: str) -> str:
+        # In a subshell: a write that fails inside leaves no buffered output
+        # behind in this shell, where a later $(...) would pick it up.
         keys = templates[prefix]
         parts = [f'cat "$ctl/{prefix}.{i}" && {FILL[key]}' for i, key in enumerate(keys)]
-        return '{ ' + ' && '.join(parts + [f'cat "$ctl/{prefix}.{len(keys)}"']) + f'; }} > {out}'
+        return '( { ' + ' && '.join(parts + [f'cat "$ctl/{prefix}.{len(keys)}"']) + f'; }} > {out} )'
 
     list_path = q(posixpath.join(base_dir, 'index.html'))
     entry_inner = json.dumps(entry, ensure_ascii=False)[1:-1]
@@ -1375,11 +1394,11 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         """sed -n 's/^   "path": "\\(.*\\)",$/\\1/p' "$m" | sed 's/\\\\"/"/g; s/\\\\\\\\/\\\\/g' > "$wk/p" """
         '&& [ "$(wc -l < "$wk/p" | tr -d " ")" = "$c" ] && '
         "k=\"$k\" vt=\"$vt\" st=\"$store\" ei=\"$ei\" awk '" + META_AWK + "' \"$m\" > \"$wk/m\" || { rm -f \"$wk/p\" \"$wk/m\"; return 1; }; "
-        """else { case $k in legacy-*) printf '%s\\n' "$entry" > "$wk/p";; esac && { """
+        """else { case $k in legacy-*) (printf '%s\\n' "$entry" > "$wk/p");; esac && ( { """
         """printf '%s\\nnull\\n"%s/v/%s/%s"\\n   "artifact_id": null,\\n   "state": "verified",\\n   "verified_at": %s,\\n   """
         """"path": "v/%s",\\n   "open": "%s/v/%s/%s",\\n   "manifest": null,\\n   "bundle_sha256": null,\\n   "files": null,\\n   """
         """"bytes": null,\\n' "$vt" "$store" "$k" "$ei" "$vt" "$k" "$store" "$k" "$ei"; """
-        """case $k in legacy-*) printf '   "legacy": true,\\n';; esac; printf '   "created_at": null,\\n'; } > "$wk/m"; } """
+        """case $k in legacy-*) printf '   "legacy": true,\\n';; esac; printf '   "created_at": null,\\n'; } > "$wk/m" ); } """
         '|| { rm -f "$wk/p" "$wk/m"; return 1; }; fi; '
         """mkdir -p "$store/meta" && { [ ! -e "$wk/p" ] || put "$wk/p" "$store/meta/$k.paths" '*'; } """
         """&& put "$wk/m" "$store/meta/$k" '   "created_at": *,'; }""",
@@ -1398,9 +1417,9 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         'lw=0; case $k in legacy-*) ;; *) listed "$store/manifests/$k.json"; lw=$?;; esac; [ "$lw" = 2 ] && { fail=1; continue; }; '
         '{ [ -s "$store/meta/$k" ] && { [ -s "$store/meta/$k.paths" ] || [ "$lw" = 1 ]; }; } || mkmeta "$k" || { fail=1; continue; }; '
         'op=false; [ "$lw" = 1 ] || av "$d" "$store/meta/$k.paths"; a=; IFS= read -r a < "$store/meta/$k"; '
-        """printf '%s\\t%s\\t%s\\n' "$k" "$op" "$a" >> "$wk/vl" || fail=1; ops="$ops $k:$op"; done; """
+        """(printf '%s\\t%s\\t%s\\n' "$k" "$op" "$a" >> "$wk/vl") || fail=1; ops="$ops $k:$op"; done; """
         """if [ -d "$name" ] && [ ! -L "$name" ]; then op=false; [ -f "$name/$entry" ] && op=true; """
-        """printf 'legacy\\t%s\\t\\n' "$op" >> "$wk/vl" || fail=1; ops="$ops legacy:$op"; fi; """
+        """(printf 'legacy\\t%s\\t\\n' "$op" >> "$wk/vl") || fail=1; ops="$ops legacy:$op"; fi; """
         """pk=; grep -l '^  "state": "verified",$' "$store"/tx/*/*.1 2>/dev/null """
         """| sed 's|.*/tx/\\([^/]*\\)/\\([0-9]*\\)-.*|\\2 \\1|' | LC_ALL=C sort -r > "$wk/ord" || fail=1; """
         'while read -r o k; do case "$ops " in *" $k:true "*) pk=$k; break;; esac; done < "$wk/ord"; '
@@ -1411,19 +1430,19 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         '{ ta=null; ts=null; '
         """if [ -n "$tgt" ]; then x=$(sed -n 's/^  "artifact_id": \\(.*\\),$/\\1/p' "$tgt" | head -n 1); [ -n "$x" ] && ta=$x; """
         """x=$(sed -n 's/^  "started_at": \\(.*\\),$/\\1/p' "$tgt" | head -n 1); [ -n "$x" ] && ts=$x; fi; """
-        f"""printf '{{\\n "schema": "{DELIVERY_SCHEMA}",\\n "delivery_id": "{marker}",\\n "artifact_id": %s,\\n "name": %s,\\n """
-        """"entry": "%s",\\n "last_attempt_at": %s,\\n "updated_at": "%s",\\n "target": ' "$ta" "$jname" "$ei" "$ts" "$now"; """
-        """if [ -n "$tgt" ]; then cat "$tgt"; else printf null; fi; printf ',\\n'; """
-        """if [ -z "$pk" ]; then po=; printf ' "verified": null,\\n'; """
-        """elif [ "$pk" = legacy ]; then po=$jlegacy; printf ' "verified": {"artifact_id": null, "version_id": "legacy", "verified_at": null, "open": %s},\\n' "$po"; """
+        f"""(printf '{{\\n "schema": "{DELIVERY_SCHEMA}",\\n "delivery_id": "{marker}",\\n "artifact_id": %s,\\n "name": %s,\\n """
+        """"entry": "%s",\\n "last_attempt_at": %s,\\n "updated_at": "%s",\\n "target": ' "$ta" "$jname" "$ei" "$ts" "$now"); """
+        """if [ -n "$tgt" ]; then cat "$tgt"; else (printf null); fi; (printf ',\\n'); """
+        """if [ -z "$pk" ]; then po=; (printf ' "verified": null,\\n'); """
+        """elif [ "$pk" = legacy ]; then po=$jlegacy; (printf ' "verified": {"artifact_id": null, "version_id": "legacy", "verified_at": null, "open": %s},\\n' "$po"); """
         """else { IFS= read -r a; IFS= read -r b; IFS= read -r po; } < "$store/meta/$pk"; """
-        """printf ' "verified": {"artifact_id": %s, "version_id": "%s", "verified_at": %s, "open": %s},\\n' "$b" "$pk" "$a" "$po"; fi; """
+        """(printf ' "verified": {"artifact_id": %s, "version_id": "%s", "verified_at": %s, "open": %s},\\n' "$b" "$pk" "$a" "$po"); fi; """
         """x=$(ls "$store/ok" 2>/dev/null | LC_ALL=C sort | tail -n 1 | cut -c1-20); case $x in ""|*[!0-9TZ:-]*) x=null;; *) x="\\"$x\\"";; esac; """
-        """printf ' "last_success_at": %s,\\n "versions": {' "$x"; """
+        """(printf ' "last_success_at": %s,\\n "versions": {' "$x"); """
         "LC_ALL=C sort \"$wk/vl\" | jl=\"$jlegacy\" st=\"$store\" awk -F\"$T\" '" + VERSIONS_AWK + "'; "
-        """printf '\\n },\\n "conflicts": ['; """
+        """(printf '\\n },\\n "conflicts": ['); """
         f"""ls "$store/conflicts" 2>/dev/null | LC_ALL=C sort | tail -n {LIST_CAP} | st="$store" awk '""" + CONFLICTS_AWK + "'; "
-        """printf '\\n ]\\n}\\n'; } > "$wk/delivery.json"; [ "$fail" = 0 ]; }""",
+        """(printf '\\n ]\\n}\\n'); } > "$wk/delivery.json"; [ "$fail" = 0 ]; }""",
         # the alias follows what opens; an earlier-format folder gives way to a checked version and is kept as one
         'place_alias() { [ -n "$pk" ] && [ "$pk" != legacy ] || return 0; want="$store/v/$pk"; '
         'if [ -L "$name" ]; then [ "$(readlink "$name")" = "$want" ] && return 0; '
@@ -1435,7 +1454,11 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         lines += ['place_list() { if [ -z "$pk" ]; then i=none; elif [ "$pk" = legacy ]; then i=legacy; '
                   'elif [ "$pk" = "$ver" ] && [ "$publish" = 1 ]; then i=ok; else i=kept; fi; '
                   '[ -f "$ctl/index-$i.html" ] || i=none; [ -f "$ctl/index-$i.html" ] || return 0; '
-                  f'sed "s/{token}/$pk/g" "$ctl/index-$i.html" > "$wk/index.html" || {{ echo @@index-failed; return 0; }}; '
+                  # when the alias points at the version that opens, the list links it by its name path
+                  'if [ -L "$name" ] && [ "$(readlink "$name")" = "$store/v/$pk" ]; then '
+                  f'sed "s/{token}/$pk/g; s|href=\\"{STORE}/{marker}/v/$pk/|href=\\"$name/|g" "$ctl/index-$i.html" > "$wk/index.html" || {{ echo @@index-failed; return 0; }}; '
+                  'else '
+                  f'sed "s/{token}/$pk/g" "$ctl/index-$i.html" > "$wk/index.html" || {{ echo @@index-failed; return 0; }}; fi; '
                   f'if [ -L {list_path} ] || {{ [ -e {list_path} ] && ! head -c 4096 {list_path} 2>/dev/null '
                   f'| grep -q {index_page.MARK}; }}; then echo @@index-taken; '
                   f"elif put \"$wk/index.html\" {list_path} '</html>'; then echo @@index-ok; else echo @@index-failed; fi; }}"]
@@ -1459,16 +1482,18 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         'while IFS= read -r b; do rm -f "$store/conflicts/$b"; done < "$wk/l"; return 0; }',
         # Leftovers, by age only, once this send ends (arrived or not, from the exit trap); never what it copied from
         # or its own folder, never a shared folder; whatever cannot be removed stays and changes nothing of the send.
-        'sweep() { keep=; [ -s "$ctl/reuse" ] && keep="$store/incoming/$ver.$(head -n 1 "$ctl/reuse" | cut -f1)"; '
+        # The age judgements below read the exit status, not captured output: a write this send failed may leave
+        # buffered output in the shell that a capture would pick up as if the folder had matched.
+        'sweep() { keep=; [ -s "$ctl/reuse" ] && IFS="$T" read -r ka _kpath < "$ctl/reuse" && keep="$store/incoming/$ver.$ka"; '
         'for d in "$store"/incoming/*; do [ -d "$d" ] && [ ! -L "$d" ] || continue; '
         '{ [ "$d" = "$keep" ] || [ "$d" = "$rx" ]; } && continue; k=${d##*/}; k=${k%%.*}; '
         # a receiving folder a day old, or ten minutes once its version is published, and never while anything in
         # it changed in the last ten minutes (a send may still be writing deep inside a folder whose own time is old)
-        'a=1440; [ -d "$store/v/$k" ] && a=10; [ -n "$(find "$d" -maxdepth 0 -mmin +$a 2>/dev/null)" ] && '
-        '[ -z "$(find "$d" -mmin -10 2>/dev/null | head -n 1)" ] && rm -rf "${d:?}" 2>/dev/null; done; '
+        'a=1440; [ -d "$store/v/$k" ] && a=10; find "$d" -maxdepth 0 -mmin +$a 2>/dev/null | grep -q . && '
+        '! find "$d" -mmin -10 2>/dev/null | grep -q . && rm -rf "${d:?}" 2>/dev/null; done; '
         # a send's own copy left inside a published version between its two renames (its shell died there)
         'for t in "$store"/v/*/*.*; do [ -d "$t" ] && [ ! -L "${t%/*}" ] && trace "$t" || continue; '
-        '[ -n "$(find "$t" -maxdepth 0 -mmin +10 2>/dev/null)" ] && rm -rf "${t:?}" 2>/dev/null; done; '
+        'find "$t" -maxdepth 0 -mmin +10 2>/dev/null | grep -q . && rm -rf "${t:?}" 2>/dev/null; done; '
         # what was tried of a version never published (no checked record), a day untouched and not the latest
         # hand-over (known only once the state was built)
         '[ -n "$tgt" ] && find "$store/tx" -mindepth 1 -maxdepth 1 -type d -mmin +1440 2>/dev/null | while IFS= read -r d; do '
@@ -1481,7 +1506,7 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         'publish=0; bad=0; swp=1',
     ]
     if receiving is not None:     # this hand-over is the target from now on: receiving, until it ends
-        lines += [f'{{ printf "%s" {q(receiving)} > "$wk/tx" && mkdir -p "$store/tx/$ver" && '
+        lines += [f'{{ (printf "%s" {q(receiving)} > "$wk/tx") && mkdir -p "$store/tx/$ver" && '
                   """put "$wk/tx" "$store/tx/$ver/$ord-$n.0" ' }'; } || exit 1""", 'settle 0 3 || exit 1']
     lines += [
         # unpack only inside this send's own folder, never in the laptop folder or anywhere else
@@ -1511,7 +1536,7 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         '  if [ "$kind" = new ]; then',
         '    check "$rx"',
         # published in one rename, only with the end member too; otherwise the checked files wait for the next send
-        f'    if [ "$clean" = 1 ] && [ "$torn" = 0 ] && [ "$bad" = 0 ] && printf "%s\\n%s\\n%s\\n" {marker} "$now" "$n" > "$rx/.hearting-show" && mv "$rx" "$store/v/$ver"; then',
+        f'    if [ "$clean" = 1 ] && [ "$torn" = 0 ] && [ "$bad" = 0 ] && (printf "%s\\n%s\\n%s\\n" {marker} "$now" "$n" > "$rx/.hearting-show") && mv "$rx" "$store/v/$ver"; then',
         # another send published it first and ours went inside it: only ours (its own name) is taken out
         '      if [ -d "$store/v/$ver/$ver.$n" ]; then mv "$store/v/$ver/$ver.$n" "$store/.raced-$n"; rm -rf "$B/${store:?}/.raced-$n"; kind=same',
         '      else publish=1; fi',
@@ -1549,7 +1574,9 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         # the state, the alias or this send's own record could not be written whole: it did not arrive (what it
         # published stays; the next send finds it there)
         '[ "$bad" = 0 ] || exit 1',
-        'echo "$out"', 'printf \'@@pick\\t%s\\t%s\\t%s\\n\' "$pk" "$po" "$reach"',
+        # whether the name alias points at the version that opens, read from the link itself
+        'ali=0; [ -L "$name" ] && [ "$(readlink "$name")" = "$store/v/$pk" ] && ali=1; '
+        'echo "$out"', 'printf \'@@pick\\t%s\\t%s\\t%s\\t%s\\n\' "$pk" "$po" "$ali" "$reach"',
         '[ "$publish" = 1 ] || [ "$changed" = 1 ] || [ "$mode" = conflict ] || [ "$torn" = 0 ] || exit 4',
     ]
     return '\n'.join(lines)
@@ -1837,16 +1864,18 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     checked, found, outcome, pick = None, {'missing': [], 'mismatched': [], 'extra': []}, None, None
     for line in output.get('out', b'').decode('utf-8', 'replace').split('\n'):
         if line.startswith('@@pick\t'):
-            # <version that opens>\t<its open path, as JSON>\t<the latest hand-over among the checked records seen>
+            # <version that opens>\t<its open path, as JSON>\t<the name alias points at it>\t<the latest hand-over seen>
             key, _, rest = line[len('@@pick\t'):].partition('\t')
-            opens, cut, reach = rest.rpartition('\t')
-            if not cut:
-                opens, reach = rest, ''
+            head, cut, reach = rest.rpartition('\t')
+            opens, sep, ali = head.rpartition('\t') if cut else ('', '', '')
+            if not sep or ali not in ('0', '1'):
+                opens, ali = head, '0'
             try:
                 opens = json.loads(opens) if key else None
             except ValueError:
                 opens = None
-            pick = ((key, opens) if key and isinstance(opens, str) else ('', None)), int(reach) if reach.isdigit() else 0
+            pick = ((key, opens, ali == '1') if key and isinstance(opens, str) else ('', None, False)), \
+                int(reach) if reach.isdigit() else 0
         elif pages and line.startswith('@@index-'):
             placed = line[len('@@index-'):]
             index_state = ({'state': 'written', 'url': url('index.html')} if placed == 'ok'
@@ -1857,9 +1886,14 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
             found[line.split('\t', 1)[0][2:]].append(line.split('\t', 1)[1])
         elif line in ('@@placed', '@@failed', '@@conflict', '@@changed'):
             outcome = line
+    pick_key, pick_aliased = '', False
     if pick is not None:      # what the laptop found whole and opens now (none: nothing whole), and how far it saw
-        (key, opens), reach = pick
-        kept = {'current': {'version_id': key, 'url': url(opens), 'open': opens} if key else None,
+        (key, opens, aliased), reach = pick
+        pick_key, pick_aliased = key, aliased
+        # The link a person is given names the version by its name path when the alias points at it;
+        # the recorded open path stays the version's own.
+        shown = url(f'{name}/{entry}') if aliased else url(opens) if key else None
+        kept = {'current': {'version_id': key, 'url': shown, 'open': opens} if key else None,
                 'current_seen': reach}
     if process.returncode == 5:
         return _with_index({'state': 'missing', 'reason': 'unsafe', **facts, **kept}, index_state)
@@ -1873,7 +1907,8 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     result = {'dir': remote_dir, 'matched': matched, 'expected': len(expected), 'bytes': total, 'extra': extra,
               't': time.time(), **facts}
     if outcome == '@@placed':
-        result.update(state='arrived', url=url(fixed(version_id)), **kept)
+        shown = f'{name}/{entry}' if pick_aliased and pick_key == version_id else fixed(version_id)
+        result.update(state='arrived', url=url(shown), **kept)
     elif outcome == '@@changed':
         result.update(state='mismatch', device_changes={
             'changed': found['mismatched'][:10], 'missing': found['missing'][:10], 'extra': found['extra'][:10]}, **kept)
@@ -1925,14 +1960,20 @@ def browser_seen(rows: list[dict], bundle: dict) -> dict | None:
     return seen[-1] if seen else None
 
 
-def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None) -> dict:
-    """One bundle's links and states, the same for `show` and `--status` (`index`: `show` only)."""
+def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=None, cairn=None) -> dict:
+    """One bundle's links and states, the same for `show` and `--status` (`index`: `show` only).
+
+    With Cairn set up (`cairn`, this command's `cairn_register.Turn`), Cairn
+    alone brings files to the laptop: no laptop line or link is given, and the
+    registration's state is read from its record.
+    """
     browser = browser_seen(rows, bundle)
-    laptop = bundle.get('laptop')
+    on = bool(cairn and cairn.on)
+    laptop = None if on else bundle.get('laptop')
     if laptop and laptop.get('t', 0) < bundle.get('updated', 0):
         # A copy of earlier content (an older record): this hand-over's copy is unconfirmed.
         laptop = {'state': 'missing', 'reason': 'pending', 't': bundle.get('updated', 0)}
-    current = bundle.get('laptop_current') if isinstance(bundle.get('laptop_current'), dict) else None
+    current = bundle.get('laptop_current') if isinstance(bundle.get('laptop_current'), dict) and not on else None
     states = []
     if browser:
         states.append('opened')
@@ -1944,7 +1985,8 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         'url': f'http://localhost:{port}' + _url_path(bundle, bundle['entry']),
         'laptop': laptop, 'browser': browser, 'states': states or ['pending'],
         # absent: the laptop never said; null: it said nothing whole opens there
-        **({'laptop_current': bundle['laptop_current']} if 'laptop_current' in bundle else {}),
+        **({'laptop_current': bundle['laptop_current']} if 'laptop_current' in bundle and not on else {}),
+        **({'cairn': cairn.info(bundle)} if on else {}),
         'checks': sum(1 for r in rows if r.get('id') == bundle['id'] and r.get('kind') == 'check'),
         'source_present': os.path.isdir(bundle['source']),
     }
@@ -1990,6 +2032,8 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
         # The new copy has not been checked there: only the copy checked before opens.
         if laptop.get('state') != 'arrived' and current and current.get('url'):
             lines.append('  ' + t('show.laptop.kept', url=current['url']))
+    if on:
+        lines += ['  ' + text for text in cairn.page_lines(bundle)]
     lines.append('  ' + t('show.state', state=' · '.join(t('show.state.' + s) for s in report['states'])))
     report['text'] = lines
     return report
@@ -2009,9 +2053,10 @@ def _server_line(server: dict, t) -> list[str]:
 
 # ---------------------------------------------------------------- commands
 
-def cmd_show(target: str, name: str | None, as_json: bool) -> int:
+def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = None) -> int:
     t = _translator()
     config = read_config()
+    cairn = cairn_register.Turn(state_dir(), t)      # set up (even when unusable): no laptop copy over ssh
     root, entry, from_page = resolve_target(target)
     if name is not None and not NAME_RE.fullmatch(name):
         raise ShowError(f'--name {name!r}: use English letters, digits, ".", "_" or "-" (up to 64)')
@@ -2023,10 +2068,11 @@ def cmd_show(target: str, name: str | None, as_json: bool) -> int:
         return 3
     state = state_dir()
     with _locked(state):
-        bundle = register(state, root, entry, name, files, from_page, laptop=bool(config.get('laptop')))
+        bundle = register(state, root, entry, name, files, from_page, laptop=bool(config.get('laptop')) and not cairn.on,
+                          asked=asked)
         server = ensure_server(state)
     check = self_check(server['port'], bundle, root, files)
-    laptop = config.get('laptop')
+    laptop = None if cairn.on else config.get('laptop')
     index = None
     if laptop:
         def page(folders, laptop_dir, outcome):
@@ -2065,17 +2111,20 @@ def cmd_show(target: str, name: str | None, as_json: bool) -> int:
         bundle['laptop'] = result
     else:
         bundle.pop('laptop', None)
-    report = describe(bundle, server['port'], read_log(state), t, check=check, index=index)
+    cairn.hand_over(bundle, root, files, asked, sys.modules[__name__])
+    report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn)
     if as_json:
         print(json.dumps({'server': server, 'bundle': {k: v for k, v in report.items() if k != 'text'},
                           'self_check': {'ok': check[0], 'failed': check[1], 'checked': check[2]},
-                          'laptop_index': index, 'warnings': warnings},
+                          'laptop_index': index, 'warnings': warnings,
+                          **cairn.json()},
                          ensure_ascii=False, indent=1))
     else:
-        print('\n'.join(_server_line(server, t) + report['text']))
+        print('\n'.join(_server_line(server, t) + cairn.head_lines() + report['text']))
         for line in warnings:
             print('  ' + t('show.warning', text=line))
-        print(t('show.next', id=bundle['id']))
+        # Earlier registrations tried after this hand-over: a group of their own at the end, each naming its page.
+        print('\n'.join([t('show.next', id=bundle['id'])] + cairn.tail_lines()))
     return 0 if not check[1] else 1
 
 
@@ -2083,8 +2132,11 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
     t = _translator()
     read_config()
     state = state_dir()
+    cairn = cairn_register.Turn(state, t)
+    cairn.sweep()       # what still waits is tried once more first
     if not _registry(state):
-        print(json.dumps({'server': None, 'bundles': []}) if as_json else t('show.none'))
+        print(json.dumps({'server': None, 'bundles': [], **cairn.json()}) if as_json
+              else '\n'.join(cairn.head_lines() + [t('show.none')] + cairn.tail_lines()))
         return 0
     with _locked(state):
         server = ensure_server(state)
@@ -2096,17 +2148,17 @@ def cmd_status(ref: str | None, as_json: bool) -> int:
             raise ShowError(f'{ref}: no page handed over under that id, name or path')
     bundles = sorted(bundles, key=lambda b: b.get('updated', 0), reverse=True)[:10]
     rows = read_log(state)
-    reports = [describe(b, server['port'], rows, t) for b in bundles]
+    reports = [describe(b, server['port'], rows, t, cairn=cairn) for b in bundles]
     if as_json:
-        print(json.dumps({'server': server, 'bundles': [{k: v for k, v in r.items() if k != 'text'} for r in reports]},
-                         ensure_ascii=False, indent=1))
+        print(json.dumps({'server': server, 'bundles': [{k: v for k, v in r.items() if k != 'text'} for r in reports],
+                          **cairn.json()}, ensure_ascii=False, indent=1))
         return 0
-    lines = _server_line(server, t)
+    lines = _server_line(server, t) + cairn.head_lines()
     for report in reports:
         lines += report['text']
     if not reports:
         lines.append(t('show.none'))
-    print('\n'.join(lines))
+    print('\n'.join(lines + cairn.tail_lines()))       # earlier registrations apart, after the pages
     return 0
 
 
@@ -2119,6 +2171,10 @@ def main(argv=None) -> int:
     parser.add_argument('--name', help='English folder name on the laptop and in the address')
     parser.add_argument('--status', action='store_true', help='show handed pages and whether a browser opened them')
     parser.add_argument('--json', action='store_true', help='machine-readable output')
+    parser.add_argument('--ask', choices=cairn_register.ASKS,
+                        help='what the person is asked about it (Cairn); a new result to look at when left out')
+    parser.add_argument('--reason', help='one line on why the person should look (Cairn)')
+    parser.add_argument('--kind', choices=cairn_register.KINDS, help='what it is (Cairn); document when left out')
     parser.add_argument('--serve', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--state', help=argparse.SUPPRESS)
     try:
@@ -2130,7 +2186,9 @@ def main(argv=None) -> int:
     try:
         if args.status or not args.target:
             return cmd_status(args.target, args.json)
-        return cmd_show(args.target, args.name, args.json)
+        reason = ' '.join((args.reason or '').encode('utf-8', 'replace').decode('utf-8').split())
+        asked = {key: value for key, value in (('ask', args.ask), ('reason', reason), ('kind', args.kind)) if value}
+        return cmd_show(args.target, args.name, args.json, asked)
     except ShowError as exc:
         print('hearting show: ' + str(exc), file=sys.stderr)
         return 2

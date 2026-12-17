@@ -955,6 +955,16 @@ Without what decides (recent attempts unread) the line reads `자동 배분`. It
 (`allocation_reason=`) names the harness that ran. It is information only:
 copy it and ask nothing.
 
+A person may write how they want harnesses shared, one sentence per comment
+line, between `# 배분 방침 시작` and `# 배분 방침 끝` at the head of their
+`dispatch-defaults.yaml`. `hearting run dispatch-defaults allocation` then adds,
+below its unchanged lines, how each sentence was read (`policy.<n>=`: changes,
+same as now, or not translated with a closed reason) and each `preview.*` scene
+picked again by the same selector with those inputs (`compare.<scene>=`). A new
+text version is read once by the light read-only unit, started by that read
+without waiting; the table stays derived state (`utilities/allocation_policy.py`).
+No allocation reads it, and nothing writes the person's text.
+
 **Small-work confirmation (SD-136).** User-authored turns receive the card even
 for `direct` or `solo` (`quick`). A received peer envelope (the existing
 `(peer-from: …)` trailer or notice path) uses one non-blocking `[경로]` line
