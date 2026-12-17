@@ -1489,8 +1489,12 @@ def cost_line(cost, t) -> str:
     sessions = count("sessions")
     unknown, partial = count("unknown", sessions), count("partial")
     tokens = cost.get("tokens")
+    # The token sum already covers every turn of this work; past the first turn the cost line
+    # only says so ("· N차례 합") instead of repeating the same sum on its own line.
+    turns = count("turns")
+    suffix = t("completion.cost_turns_suffix", turns=turns) if turns > 1 else ""
     if not isinstance(tokens, int) or isinstance(tokens, bool) or sessions <= unknown:
-        return t("completion.cost", elapsed=elapsed, tokens=t("completion.cost_tokens_unknown"))
+        return t("completion.cost", elapsed=elapsed, tokens=t("completion.cost_tokens_unknown")) + suffix
     detail = [t("completion.cost_detail_all", sessions=sessions) if not unknown
               else t("completion.cost_detail_some", known=sessions - unknown, sessions=sessions)]
     if unknown:
@@ -1499,7 +1503,7 @@ def cost_line(cost, t) -> str:
         detail.append(t("completion.cost_detail_partial", count=partial))
     words = t("completion.cost_tokens_at_least" if partial else "completion.cost_tokens",
               tokens=f"{tokens:,}", detail=", ".join(detail))
-    return t("completion.cost", elapsed=elapsed, tokens=words)
+    return t("completion.cost", elapsed=elapsed, tokens=words) + suffix
 
 
 def _entrance_line(route, primary, t):

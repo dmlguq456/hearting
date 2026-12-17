@@ -671,7 +671,7 @@ def _completion_cost(request, route, *, now=None) -> dict[str, Any]:
     log reports none is counted as unknown, never estimated; one whose started turn or step
     never reported counts as `partial`, and the total is then a lower bound."""
     cost: dict[str, Any] = {"elapsed_seconds": None, "tokens": None, "sessions": 0, "unknown": 0,
-                            "partial": 0}
+                            "partial": 0, "turns": 0}
     try:
         from dispatch_registry_cache import registry_view
         records = registry_view(Path(request.jobs)).completion_related(
@@ -716,6 +716,11 @@ def _completion_cost(request, route, *, now=None) -> dict[str, Any]:
             total = (total or 0) + tokens
             cost["partial"] += 0 if complete else 1
     cost["tokens"] = total
+    # This work's owner turns among the counted attempts (a correction's replacement owner is
+    # another turn; its workers and retries of a turn are not): derived here, stored nowhere new.
+    owners = {attempt for attempt, metadata in latest.items()
+              if metadata.get("worker_type") == "owner" or attempt == request.owner_attempt_id}
+    cost["turns"] = len(owners) if owners else (1 if latest else 0)
     return cost
 
 
