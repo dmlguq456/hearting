@@ -2665,7 +2665,8 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
             result = review_dialogue.run(args, raw_route, sealed_node)
         except Exception as exc:  # Advisory failures leave the existing correction path available.
             result = {"state": "skipped", "reason": str(exc)[:160]}
-        print(json.dumps({"review_dialogue": result, "next": "Continue the existing correction."},
+        # The line says why a dialogue did not answer, whether the brief is at fault, and what to do.
+        print(json.dumps({"review_dialogue": result, "next": review_dialogue.next_step(result)},
                          ensure_ascii=False))
         return 0
 
