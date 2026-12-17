@@ -1374,6 +1374,69 @@ class OpenCodeAutomaticEligibilityTest(unittest.TestCase):
         # An eligible primary stays first.
         self.assertEqual(select("opencode-go/other")[0], "opencode-go/other")
 
+    def clock(self, seconds):
+        """Record and read at a set moment, so two lines have an order that does not depend on speed."""
+        patcher = unittest.mock.patch("time.time", return_value=self.started + seconds)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return patcher
+
+    def test_an_account_refusal_on_a_model_line_ends_when_the_account_answers_later(self):
+        # The incident: one Go model got 401 api_key_expired. The same key answered
+        # afterwards, but an unpinned start stayed refused, and so nothing unpinned
+        # could reach the model to clear its line.
+        self.started = time.time() - 600
+        expired = {"type": "provider.auth", "code": "api_key_expired"}
+        first = self.clock(0)
+        self.assertTrue(runtime.record_model_outcome("opencode-go/model-a", error=expired))
+        self.assertTrue(runtime.record_model_outcome("openai/model-a", error=INCIDENT_ERROR))
+        refused = runtime.model_availability("opencode-go/model-a")
+        self.assertEqual((refused["state"], refused["reason"]),
+                         ("unavailable", "credential-expired"))
+        first.stop()
+        later = self.clock(60)
+        # Another model answers on each account: only the account line is rewritten.
+        self.assertTrue(runtime.record_model_outcome("opencode-go/model-b", success=True))
+        self.assertTrue(runtime.record_model_outcome("openai/model-b", success=True))
+        self.assertEqual(self.rows("opencode-go")["model-a"]["state"], "unavailable")
+        go = runtime.model_availability("opencode-go/model-a")
+        self.assertEqual((go["state"], go["automatic_eligible"]), ("usable", True))
+        self.assertEqual(runtime.select_automatic_model(
+            "opencode-go/model-a", "max", config_path=self.config)[0], "opencode-go/model-a")
+        # An unprobed provider's model is no longer a confirmed refusal, and stays unverified.
+        openai = runtime.model_availability("openai/model-a")
+        self.assertEqual((openai["state"], openai["observation_reason"],
+                          openai["automatic_eligible"]),
+                         ("unknown", "account-answered-since", False))
+        later.stop()
+
+    def test_a_refusal_newer_than_the_account_answer_or_of_the_model_itself_stays(self):
+        self.started = time.time() - 600
+        first = self.clock(0)
+        self.assertTrue(runtime.record_model_outcome("opencode-go/model-b", success=True))
+        self.assertTrue(runtime.record_model_outcome(
+            "opencode-go/model-c", error=INCIDENT_ERROR, reason_override="model-unavailable"))
+        first.stop()
+        later = self.clock(60)
+        # The account answered before this refusal: nothing has contradicted it yet.
+        go = runtime.selected_go_usage_observation()
+        sys.path.insert(0, str(Path(runtime.__file__).resolve().parents[1] / "tools"))
+        from fleet.collectors import usage_cache
+        self.assertTrue(usage_cache.record_provider(
+            "opencode", "opencode-go", "model-a", go.provider_scope, "unavailable",
+            reason="credential-expired", credential_generation=go.credential_generation))
+        self.assertEqual(runtime.model_availability("opencode-go/model-a")["reason"],
+                         "credential-expired")
+        later.stop()
+        last = self.clock(120)
+        # The account answers again. That ends the refusal of the key, not the one of the model.
+        self.assertTrue(usage_cache.record_provider(
+            "opencode", "opencode-go", "*", go.provider_scope, "usable"))
+        self.assertEqual(runtime.model_availability("opencode-go/model-a")["state"], "usable")
+        kept = runtime.model_availability("opencode-go/model-c")
+        self.assertEqual((kept["state"], kept["reason"]), ("unavailable", "model-unavailable"))
+        last.stop()
+
     def test_catalog_variant_mismatch_fits_the_row_and_keeps_it_eligible(self):
         self.fallbacks("opencode-go/fallback:max")
         catalog = {"state": "available", "variants": {

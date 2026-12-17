@@ -667,18 +667,97 @@ Files are served in place, so an edit shows on reload; handing the same folder
 or page again keeps its address.
 
 **Laptop copy.** With `"laptop": {"ssh_host": ..., "ssh_port": ..., "ssh_user":
-..., "dir": "~/<folder>"}` in the same file, the folder is copied to
-`<dir>/<name>/` over ssh and its file count and sizes are compared there. Files
-only: nothing is opened on the laptop. A folder of that name that the command
-did not create is left alone and `<name>-<id>` is used; `"dir": "~"` is the
+..., "dir": "~/<folder>"}` in the same file, the folder is delivered over ssh
+as a **version**. Three IDs stay apart: the artifact ID (the producer cycle
+manifest's `artifact_id` when it lists the page, otherwise one derived from the
+artifact-root or source path; fixed the first time the page is handed over and
+kept by every later hand-over of the same entry path, as a file or as its folder,
+a producer ID listed later riding beside it as `producer_artifact_id` in new
+versions' lists), the version ID (the first 16 lowercase hex
+digits of the bundle hash: sha256 over one `<sha256>\t<bytes>\t<path>` line
+per sent file, sorted by path), and one attempt ID per transfer; sending the
+same version again keeps the first two. Each transfer receives into a hidden
+folder of its own, `<dir>/.hearting-delivery/<id>/incoming/<version>.<attempt>/`;
+only when every file's sha256 matches and nothing extra is there does that
+folder become `v/<version>/` in one rename, a fixed path whose files are never
+written again, and the `<dir>/<name>` alias move to it in one rename. The printed laptop link and every
+recorded open link name that fixed path, so a version keeps opening its own
+content after newer ones arrive. Nothing is decided on the laptop until the
+control part of the transfer arrived whole (its last member is there and the
+file list hashes to the bundle hash), and the state file is replaced only when
+written whole; an unreadable one is kept beside it. A failed or cut-off copy
+changes nothing that opens, and a version is published only when the end of
+the transfer arrived too. A copy cut off earlier continues next time with only
+the files whose sha256 does not match yet: the next send copies the ones that
+match from the cut copy into its own folder (never moving or linking them) and
+receives the rest, so a copy cut after its last file is published without
+sending a file. A
+version the laptop already holds is not sent again: it is checked where it is,
+and files changed there since are recorded, never written over. A version
+opens only while every file its list names is on the laptop (changed content
+opens as an edited copy): `openable` is read for every version, and `verified`
+and the alias follow, of the whole versions, the one handed over last among
+those that arrived, else the newest, or nothing. The order of hand-overs is the
+sender's own: each hand-over of a page gets a value strictly above the one
+before it, whatever the clocks say. **Sends may overlap and none waits**: no two write the
+same place. A send writes only into its own folder and records; a version is
+published by one rename of a folder checked whole, and when another send
+published it first (ours lands inside it) only ours is taken out and theirs is
+checked; that copy is never counted as a file of the version. `delivery.json`,
+the alias and the list are not edited but worked out again from what is on
+the disk (the version folders, their lists, the records of each hand-over) and
+replaced whole, then read again and rewritten if the disk changed meanwhile
+(at most three times), so whichever send writes last the same disk gives the
+same state, and a version handed over earlier that ends later never takes back
+what opens. Every file there that sends share changes only by one rename of a
+copy written in full; a send that could not write the state, the alias or its
+own record did not arrive (what it published stays, and the next send finds
+it there). Nothing looks at processes on the laptop: whenever a send ends,
+arrived or not, it clears, by age only and never failing for it, the folders
+left by sends that are gone (a day old, or ten minutes once their version is
+published, and nothing in them changed in the last ten minutes) and a send's
+own copy left inside a version (named `<version>.<attempt>` and holding that
+attempt's own mark; a person's copy there is never cleared and reads as a
+change there), never the one it copied from nor a folder others share; a send
+whose folder was cleared while it ran fails or finds the version published;
+it never publishes wrongly or loses a file there. On this computer, what a
+send handed over earlier ends with never replaces the record of one handed
+over later (handing a page over again starts its record afresh), except an
+arrival of the very version that later hand-over wants. What opens
+there (`laptop_current`) is as new as what the laptop had seen when it
+answered, the latest hand-over among the checked records there: an answer
+given before another send published never replaces a later one, whichever
+is recorded last, and one that saw every publish may go back to an earlier
+version, or to none, when a version broke there. The stream is unpacked only inside the send's
+own folder, never in the laptop folder itself; the command's size does not grow with the versions
+kept. A file whose name holds a backslash cannot be opened here and is left
+out, named in the output; an entry page named so is not sent, and the output
+says why. When the laptop cannot say in time whether the version is there,
+nothing is sent. No version folder is removed. The same IDs with other content are kept as a conflict and nothing is
+rewritten. A folder of the earlier format (a plain `<dir>/<name>/` with this
+hand-over's mark) still opens until a checked version replaces it, and is then
+kept as a version of its own. `<dir>/cairn` belongs to Cairn and is never
+written. `delivery.json` beside the versions records, for other programs on the
+laptop, the attempted version (attempt ID, state, missing, mismatched and extra
+paths, reasons), the verified version that opens, every kept version with its
+open path, and the last attempt and last success apart, so a failure never
+hides the last success; `manifests/<version>.json` lists the entry page and each
+sent file's path, size and sha256 with the bundle hash, plus the original's
+root, path and hash, a display name and the campaign and cycle when known. Files
+only: nothing is opened on the laptop. A name that the command did not create
+is left alone and `<name>-<id>` is used; `"dir": "~"` is the
 laptop's home folder. When the laptop cannot be reached the output says the
 page has not arrived; folders over 1 GB are not copied. Handing a page over
-again clears the earlier arrival: until this hand-over's copy is compared,
-`--status` says it has not arrived, also when that copy was cut off. Within the
+again clears the earlier arrival: until this hand-over's copy is checked,
+`--status` says it has not arrived, also when that copy was cut off, and names
+the last checked copy that still opens; when the laptop said none is whole,
+`laptop_current` is null and the list links nothing for that page. Within the
 same ssh calls each copy reads the laptop folder (names, times, file counts,
-sizes, hand-over marks) and rewrites `<dir>/index.html` by rename: hand-overs by
+sizes, hand-over marks) and rewrites `<dir>/index.html` by rename once the
+check has decided: hand-overs by
 project, newest first, with the page title, the work (campaign and item from
-the source path and `meta.json`), arrival and a link to the copy; older than
+the source path and `meta.json`), arrival and a link only to a checked copy;
+older than
 seven days folded, `/tmp` tests hidden, folders from outside Hearting listed
 only, and no auto-reload. An `index.html` it did not write is left alone, and a
 list that cannot be written is one output line, never a failed hand-over.
@@ -686,6 +765,111 @@ Outside folders are counted for at most five seconds after their names are
 read, so a large one (or `"dir": "~"`, which lists the whole home folder) never
 holds the copy; one not counted in time shows that instead of a size. A folder
 with a hand-over mark the record lacks is listed apart and not counted.
+
+**Registering on Cairn.** With `~/.config/hearting/cairn-register.json`
+(under `$XDG_CONFIG_HOME/hearting/` when that is absolute, as for `show.json`:
+`{"schema_version": 1, "cli_path": "<Cairn's .mjs, an existing file>",
+"server_root": "<its server folder>"}`, and `"synthetic": true` only in
+isolated tests; `server_root` must be a folder on the server's local disk, since
+Cairn refuses one on a network mount), each hand-over registers its version on
+the Cairn server of the same host with one command, `node <cli_path> register --root <server_root>
+--request <file>` (contract `cairn.instant-registration/v1`; the command gets
+only PATH, HOME, LANG, LC_*, TZ, TMPDIR and, when the caller has it,
+CAIRN_WORK_HOME_ALLOW_SYNTHETIC), and makes no laptop copy over ssh: Cairn
+alone brings files to the laptop, so no laptop line or link is printed.
+**What goes** is what the entry page reaches through its references, the set
+a single page hands over, also when a folder was handed (when it reaches
+nothing, the page alone): a folder's other files (journals, reports, reviews,
+notes) stay here, and the output counts them. A file a hint names (an icon, a
+`preload` or `modulepreload`) goes when it is there; one that is not there is
+not sent and nothing stands in for it. The version ID is that set's bundle hash. The request carries it with
+the page's artifact ID, the one fixed at its first hand-over (`page_artifact`,
+the same ID the laptop copy uses), and, on a new request only, the producer's
+ID once it is known (`artifact.producer_artifact_id`; a request already made
+keeps its words); a label (`v1`, `v2`, ... in the order this host first
+saw the artifact's versions) and the time it first saw the version (in
+milliseconds, strictly rising with the label: Cairn takes the latest as the
+current version, so an older waiting version sent later never replaces it); the
+project (the artifact root's repository ID and the project name); a
+provisional work, marked so in its title, since Hearting names no work of its
+own (the campaign, with an ID from the project and the campaign, or the
+project's one unsorted work); the page title; `--kind` (a document by
+default); and what the person is asked, `--ask review|select|approve` (a new
+result by default) with `--reason` (a default line per kind otherwise);
+`synthetic` is always a boolean. The attention ID follows (project, work,
+artifact, kind) and stays across versions; the registration ID follows
+(artifact, version, attention). No absolute path, `show.json` or access log
+goes in, and an entry page under `/tmp`, `/var/tmp` or `/dev/shm` is not
+registered. **One record per registration** is the only truth about it:
+`~/.local/state/hearting/show/cairn/records/<artifact key>/<server root
+key>/<registration ID>.json`, written whole and moved into place, with the
+request first made (word for word), its label, first-seen time, state and
+sequence. One function writes every record: it holds the registration's lock
+and reads the record first, never turns received into another state and
+never replaces a readable record with one made again, so a state only moves
+forward; refused stays until the page is handed over again. `bundles.json`
+holds no Cairn state. A hand-over's line and `--json` come only from the record
+of the version and request that hand-over worked out, never from another
+version's or request's receipt; when it has no record or it cannot be read,
+the line says why and either that the next `hearting show` tries again (only
+when its waiting copy is there) or that handing the page over again registers
+it (`deferred`). `--status` shows, with its label, the version the page's last
+recorded hand-over names (`cairn/pages/<token>.json`, identity only; an
+earlier hand-over ending late never replaces a later one's, by the page's
+strictly rising `order`) and says so when the page's last hand-over is not
+noted there (the line is then from the hand-over before it). That pointer is a side note, never a condition of registering:
+one that cannot be read counts as none (overwritten by the next hand-over, and
+`--status` shows nothing for the page meanwhile), and one that cannot be
+written (or whose lock cannot be had) does not stop the registration.
+When another command holds the registration, the line says so and points to
+`--status` for the result, promising no retry. Before the first call the
+request and a real copy of the sent files wait in `cairn/pending/<server root
+key>/<registration ID>/` (0700, files 0600), checked against the record before
+every call; only a copy whose contents really differ is not sent as that
+version. Exit 0 with one stdout line of JSON saying `ok`, `stored` or
+`duplicate`, the same registration ID and a positive sequence counts as
+received; the copy goes, the record and its request stay. Exit 2 or 4 is kept
+as refused with Cairn's `reason` code and, when Cairn gives one, its one-line
+`detail` (filtered and cut, never rewritten): the line shows the detail, then
+to fix it and hand the page over again, then the code (without a detail, the
+code and then what to do), and `--json` keeps `reason` (Cairn's code),
+`detail` (Cairn's words) and `note` (Hearting's guidance) apart; anything else
+waits. The time limit holds even
+when the command leaves a child holding its output. Registrations are apart
+for each server root, and moving the server root leaves the earlier root's
+records and waiting copies behind. A hand-over registers its own version first; then it,
+`--status`, and the entrance refresh worker once its own work is done and its
+ownership released, try what waits once more, least recently tried first,
+within a time limit (no daemon, no polling; without a setting the worker's
+turn is one file check). The same (artifact, version, attention) handed again
+keeps its first request (once received, nothing is called), and the line and
+`--json` (`not_taken`) name this call's reason, kind or title it does not
+carry; another `--ask` is another request. What earlier registrations tried
+again come to (received, refused, still waiting, not registered) is one group
+after everything else, headed "earlier Cairn registrations", each line naming
+its page as its block is headed (`name [id]`, or the title for one recorded
+before) and its version; "this page" is said only in the page's own lines, and
+`--json` (`cairn.retried`) gives each one's `page` and `label`. Records or
+copies that could not be read now are counted on a line of their own after
+it, never inside it. A record, copy,
+folder or lock that cannot be had now (permissions, a full disk, an I/O error,
+broken contents, a lock another command holds) is left as it is and the
+registration waits or is deferred, in one line (`--json` names what was
+blocked, below the state folder, or the error); a hand-over that could not do
+its work says so even when an earlier attempt of the same version was refused
+(only received stays received); a folder that cannot be listed is never taken as empty,
+and a missing or broken record is rebuilt from its waiting copy's request
+when one is there, never made anew. Nothing on the
+Cairn side fails `hearting show` or `--status`: the links and the rest of the
+output always come. A received one's copy goes at once, refused copies after
+seven days (only while no command holds the registration) and half-made ones
+after one; records stay, and what still waits is never tidied. Received on
+the server is not arrived on the laptop. Without the file nothing above
+changes; a file that cannot be used is one setting-error line, nothing is
+registered or guessed, no laptop copy is made and what waits is left as it is.
+`harness config status` reads the file beside `show.json`. An OpenCode v1
+worker sees its own masked XDG folders, not this setting, so a page it hands
+over is not registered.
 
 **After a reboot** the server starts again at the next `hearting show` or
 `--status`, at the same address. No boot unit is installed: that would add an
