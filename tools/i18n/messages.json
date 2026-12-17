@@ -3167,8 +3167,8 @@
    "ko": "미리보기"
   },
   "fleet.session_panel.gear_preview_all": {
-   "en": "Show all scenes",
-   "ko": "장면 모두 보기"
+   "en": "{count} scenes, show all",
+   "ko": "장면 {count}개 모두 보기"
   },
   "fleet.session_panel.gear_preview_hide": {
    "en": "Hide scenes",

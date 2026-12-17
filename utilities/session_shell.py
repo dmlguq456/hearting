@@ -219,7 +219,7 @@ def allocation_panel_data(environ=None):
     module = settings._defaults_module()
     path = module.default_config_path(environ)
     data = {"sentences": None, "reason": None, "state": "none", "counts": None,
-            "lines": [], "preview": []}
+            "lines": [], "preview": [], "scenes": [], "policyRows": []}
     config, _ignored, _warnings = module.load_with_ignored(path, module.default_topology_path())
     import allocation_policy as policy_text
     section = policy_text.read_section(path)
@@ -229,6 +229,17 @@ def allocation_panel_data(environ=None):
     except Exception as exc:  # noqa: BLE001 -- the preview never fails the folder's read
         data["preview"] = [f"preview=unavailable:{type(exc).__name__}"]
         scenes = []
+    try:
+        import work_intent
+        from dispatch_allocation import reason_words
+        translator = work_intent.ui_translator()
+        data["scenes"] = [{"key": scene.get("key"), "label": scene.get("label"),
+                           "name": scene.get("name") or scene.get("label"),
+                           "pick": scene.get("pick"),
+                           "reason": reason_words(scene.get("reason"), translator)}
+                          for scene in scenes]
+    except Exception:  # noqa: BLE001 -- the preview lines stand without the short rows
+        data["scenes"] = []
     if section["found"] is None and section["reason"] is None:
         return data
     try:
@@ -247,11 +258,18 @@ def allocation_panel_data(environ=None):
         data["state"] = state["state"]
         if state["state"] == "translated":
             from dispatch_allocation import with_light_history
+            import work_intent
+            translator = work_intent.ui_translator()
             allocation = with_light_history(module.query_allocation(config))
             enabled = tuple(module.current_enabled_harnesses(config))
             states = [policy_text.status(row, allocation, enabled) for row in state["table"]["rows"]]
             counts.update(changes=states.count("changes"), same=states.count("same"),
                           unread=states.count("unread"))
+            data["policyRows"] = [
+                {"n": row["n"], "state": row_state,
+                 "text": f"{translator('allocation.policy.status.' + row_state)}: "
+                         f"{policy_text.row_words(row, row_state, allocation, translator)}"}
+                for row, row_state in zip(state["table"]["rows"], states)]
     except Exception:  # noqa: BLE001 -- the lines already carry what could be read
         data["state"] = "not_translated"
     data["counts"] = counts

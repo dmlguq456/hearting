@@ -109,9 +109,16 @@ function format(s,key,value){
 }
 function rowsFor(s,page){
   const field=key=>({key,page,name:itemName(s,key),group:page||'Fleet',locked:!page&&!s.fleetBefore});
-  if(page==='allocation')return [...pages.allocation.map(field),
-    {key:'allocation_policy',page,name:policySummary(s),group:'allocation',policy:true},
-    {key:'allocation_preview_all',page,name:text(s,'preview_all','Show all scenes'),group:'allocation',previewAll:true}];
+  if(page==='allocation'){
+    const previewCount=s.policyData?.scenes?.length??
+      (s.policyData?.preview?Math.max(0,s.policyData.preview.length-1):0);
+    const previewTpl=text(s,'preview_all','Show all scenes');
+    const previewName=previewCount?fill(previewTpl,{count:previewCount}):
+      previewTpl.replace('{count}개 ','').replace('{count} scenes, ','').replace('{count}','').trim();
+    return [...pages.allocation.map(field),
+      {key:'allocation_policy',page,name:policySummary(s),group:'allocation',policy:true},
+      {key:'allocation_preview_all',page,name:previewName,group:'allocation',previewAll:true}];
+  }
   if(pages[page])return pages[page].map(field);
   if(!page){
     const folder=(key,group,summary,dirty,locked=false)=>({key,group,name:harnessTitle(s,key),summary,dirty,locked,folder:true});
@@ -238,9 +245,19 @@ function key(s,k){
 }
 const measureOf=str=>[...String(str)].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
 function wrapPlain(str,columns,measure){
-  const out=[];let cur='',width=0;
-  for(const c of String(str)){const w=measure(c);if(width+w>columns&&cur){out.push(cur);cur='';width=0;}cur+=c;width+=w;}
-  out.push(cur);return out;
+  // Break only between words (a blank or a joining dot): a word is never split,
+  // and one wider than the line is cut with an ellipsis instead.
+  const words=String(str).replace(/[\x00-\x1f\x7f-\x9f]/g,' ').split(/\s+/).filter(Boolean);
+  const cut=word=>{let out='',used=0;for(const c of word){const w=measure(c);if(used+w>=columns)break;out+=c;used+=w;}return columns>0?out+'…':'';};
+  const out=[];let cur='';
+  for(const word of words){
+    if(measure(word)>columns){if(cur){out.push(cur);cur='';}out.push(cut(word));continue;}
+    if(!cur)cur=word;
+    else if(measure(cur)+1+measure(word)<=columns)cur+=' '+word;
+    else{out.push(cur);cur=word;}
+  }
+  if(cur||!out.length)out.push(cur);
+  return out;
 }
 const joins=c=>/[\p{M}\u200d\u{1f3fb}-\u{1f3ff}\u1160-\u11ff\ud7b0-\ud7ff]/u.test(c);
 function afterChar(chars,at){let i=at+1;while(i<chars.length&&joins(chars[i])){const zwj=chars[i]==='\u200d';i++;if(zwj&&i<chars.length)i++;}return Math.min(i,chars.length);}
@@ -481,7 +498,13 @@ function drawPolicy(s,{width,height,model={},configuration,cellWidth,background,
   else{
     if(head)result.push({text:head.value,bold:true});
     else if(!s.policyData)result.push({text:t('loading','Loading…'),dim:true});
-    sentences.forEach((e,i)=>result.push({text:(i+1)+' '+e.value}));
+    // The sentence itself stands in the draft above: only its reading follows.
+    const readRows=s.policyData?.policyRows;
+    if(Array.isArray(readRows)&&readRows.length)readRows.forEach(row=>result.push({text:row.n+' '+row.text}));
+    else sentences.forEach((e,i)=>{
+      const mark='」 → ',at=e.value.indexOf(mark);
+      result.push({text:(i+1)+' '+(at>=0?e.value.slice(at+mark.length):e.value)});
+    });
     if(compareHead)result.push({text:compareHead.value,dim:true});
     if(s.policyShowScenes)sceneLines.forEach(e=>result.push({text:e.value}));
   }
@@ -586,9 +609,16 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
     lines.push({parts:parts(str,{tint:active,bold:active,dim:!!r.locked}),buttons});
     if(r.previewAll&&s.page==='allocation'){
       const pv=previewLinesOf(s),sceneLines=pv.length>1?pv.slice(1):pv;
-      const shown=s.previewExpanded?sceneLines:sceneLines.slice(0,2);
-      for(const value of shown)for(const seg of wrapPlain(value,inner,measure))
-        lines.push({parts:parts(seg,{dim:true})});
+      if(s.previewExpanded){
+        for(const value of sceneLines)for(const seg of wrapPlain(value,inner,measure))
+          lines.push({parts:parts(seg,{dim:true})});
+      }else{
+        const panels=s.policyData?.scenes||[];
+        const shown=panels.length?panels.slice(0,2).map(scene=>
+          join(scene.name||scene.label||'',scene.pick?scene.reason?scene.pick+' · '+scene.reason:scene.pick:''))
+          :sceneLines.slice(0,2);
+        for(const value of shown)lines.push({parts:parts(value,{dim:true})});
+      }
     }
   }
   if(!rows.length)lines.push({parts:parts(t('empty','No matches'),{dim:true})});
@@ -615,6 +645,8 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
     let detail='';
     if(current){
       if(p)detail=p.model?p.model+'   '+(s.base[p.key]?.[1]||'—')+' → '+current.name:current.name;
+      else if(current.previewAll)detail='';
+      else if(current.policy)detail=current.name;
       else if(current.folder)detail=current.locked?(s.models===null?t('loading','Loading…'):t('unread','Unavailable')):current.summary;
       else if(!current.locked)detail=delta(current.key);
     }

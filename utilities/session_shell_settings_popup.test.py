@@ -250,6 +250,20 @@ s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');
             self.assertEqual(data["counts"]["count"], 1)
             self.assertTrue(data["lines"][0].startswith("policy=방침 글 1문장"))
             self.assertTrue(any(line.startswith("preview") for line in data["preview"]))
+            self.assertTrue(data["scenes"] and all(scene.get("pick") and scene.get("name") for scene in data["scenes"]))
+            self.assertEqual(data["policyRows"], [])
+            # A kept table: the short result rows carry the reading, not the sentence.
+            import allocation_policy as policy_text
+            folder = policy_text.state_dir(env)
+            folder.mkdir(parents=True, exist_ok=True)
+            sha = policy_text.text_sha(["첫 문장이다."])
+            (folder / f"{policy_text.version_key(sha)}.table.json").write_text(json.dumps(
+                {"policy_sha256": sha, "vocabulary": policy_text.VOCABULARY, "translated_at": 1797465120.0,
+                 "rows": [{"n": 1, "unread": "meaning_unclear"}]}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+                data = shell.allocation_panel_data(env)
+            self.assertEqual(data["state"], "translated")
+            self.assertEqual(data["policyRows"][0]["text"], "못 옮김: 뜻을 정하지 못함")
             settings.set_policy_text([], config=path)
             data = shell.allocation_panel_data(env)
             self.assertIsNone(data["sentences"])
@@ -355,8 +369,9 @@ async function write(op,settings){
  ui.loaded(alloc,'fleet',{ok:true,fleet:{...v.fleetDefaults},policy:{sentences:['조건이 비슷하면 Claude에 더 맡긴다.'],
    reason:null,state:'translated',counts:{count:1,changes:0,same:1,unread:0},
    lines:['policy=방침 글 1문장 · 달라지는 문장 0 · 지금과 같은 문장 1 · 못 옮긴 문장 0 · 12-17 10:32에 옮김 · 실제 배정에는 아직 쓰지 않음',
-   'policy.1=「조건이 비슷하면 Claude에 더 맡긴다.」 → 지금과 같음: 설정에 이미'],
-   preview:['preview=미리보기','preview.same=조건이 같을 때 — claude','preview.light=가벼운 일 — codex','preview.near=모두 가까울 때 — codex']}});
+   'policy.1=「조건이 비슷하면 Claude에 더 맡긴다.」 → 지금과 같음: 설정에 이미 하네스별 몫 claude 1 · codex 0.5'],
+   preview:['preview=미리보기','preview.same=조건이 같을 때 — claude','preview.light=가벼운 일 — codex','preview.near=모두 가까울 때 — 남은 사용량 claude 7 · codex 12 → 더 적게 맡긴 쪽: codex · 최근에 덜 맡긴 쪽으로 길게 이어지는 문장입니다'],
+   scenes:[{key:'same',name:'조건이 같을 때',pick:'claude',reason:'설정에서 더 많이 맡기는 쪽'},{key:'light',name:'가벼운 일',pick:'codex',reason:'최근에 덜 맡긴 쪽'},{key:'near',name:'모두 가까울 때',pick:'codex',reason:'최근에 덜 맡긴 쪽'}]}});
  const akey=k=>ui.key(alloc,k);
  const aplain=()=>v.render({settings:alloc,width:120,height:34,side:true,model:{labels}}).rows.map(r=>r.map(p=>p.text).join('')).join('\n');
  const aitem=key=>ui.items(alloc).findIndex(r=>r.key===key);
@@ -366,7 +381,9 @@ async function write(op,settings){
  alloc.index=aitem('allocation_pref_weight');akey('-');assert.equal(alloc.value.allocation_pref_weight,0.65);
  alloc.index=aitem('allocation_share_codex');akey('-');assert.equal(alloc.value.allocation_share_codex,0.7);
  assert(aplain().includes('방침 글 1문장 · 달라짐 0'));assert(aplain().includes('Enter 편집'));
- alloc.index=aitem('allocation_preview_all');akey(enter);assert.equal(alloc.previewExpanded,true);
+ alloc.index=aitem('allocation_preview_all');
+  assert(aplain().includes('장면 3개 모두 보기'));assert(aplain().includes('claude · 설정에서 더 많이 맡기는 쪽'));
+  akey(enter);assert.equal(alloc.previewExpanded,true);assert(aplain().includes('문장입니다'));
  assert(aplain().includes('조건이 같을 때'));assert(aplain().includes('가벼운 일'));
  akey(enter);assert.equal(alloc.previewExpanded,false);
  // The policy editor: Ctrl+J, Esc keeps the draft, Enter names the save, and a
@@ -376,6 +393,8 @@ async function write(op,settings){
  const edraw=()=>v.render({settings:alloc,width:160,height:34,side:true,model:{labels}});
  const eplain=()=>edraw().rows.map(r=>r.map(p=>p.text).join('')).join('\n');
  assert(edraw().frame.width<=132);assert(eplain().includes('Enter 저장'));
+  assert(eplain().includes('1 지금과 같음: 설정에 이미 하네스별 몫 claude 1 · codex 0.5'));
+  assert(!eplain().includes('「조건이'));
  akey('\n');akey('새');akey(' 문장이다.');assert.equal(alloc.policyDraft.split('\n').length,2);
  akey(esc);assert.equal(alloc.policyOpen,false);assert(alloc.policyDraft.includes('새 문장이다.'));
  akey(enter);assert.equal(alloc.policyOpen,true);assert(alloc.policyDraft.includes('새 문장이다.'));
