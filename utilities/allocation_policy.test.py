@@ -333,6 +333,119 @@ class ClosedTableTest(Base):
 
 
 # ---------------------------------------------------------------------------
+# 2b. A tier's candidate bands are one more held setting
+# ---------------------------------------------------------------------------
+
+TIER_LIGHT = {"bands": {"opencode": "primary"}}
+TIER_DEEP = {"bands": {"opencode": "relief"}, "promote_relief_below": 20}
+
+
+class TierCandidatesTest(Base):
+    def held_rows(self, *held):
+        return P.parse_answer(answer(rows_for(*held)), SHA, 7)
+
+    def test_the_value_is_checked_and_only_tier_scopes_hold_it(self):
+        rows = P.parse_answer(answer([
+            {"n": 1, "scope": "light_work", "effect": "tier_candidates", "value": TIER_LIGHT},
+            {"n": 2, "scope": "tier:deep", "effect": "tier_candidates",
+             "value": {"bands": {"opencode": "first"}}},                                   # band word, not a band
+            {"n": 3, "scope": "tier:deep", "effect": "tier_candidates",
+             "value": {"bands": {"gemini": "primary"}}},                                   # harness
+            {"n": 4, "scope": "tier:deep", "effect": "tier_candidates",
+             "value": {"bands": {"opencode": "relief"}, "promote_relief_below": 101}},      # threshold range
+            {"n": 5, "scope": "tier:deep", "effect": "tier_candidates",
+             "value": {"bands": {"opencode": "relief"}, "promote_relief_below": 20.5}},     # threshold integer
+            {"n": 6, "scope": "all", "effect": "tier_candidates", "value": TIER_LIGHT},     # no place for it
+            {"n": 7, "scope": "tier:mini", "effect": "tier_candidates",
+             "value": {"bands": {}}}]), SHA, 7)                                            # nothing placed
+        self.assertEqual(rows[0], {"n": 1, "scope": "light_work", "effect": "tier_candidates",
+                                   "value": TIER_LIGHT})
+        self.assertEqual([row.get("unread") for row in rows[1:]],
+                         ["out_of_list", "out_of_list", "out_of_list", "out_of_list",
+                          "no_slot_for_scope", "out_of_list"])
+        rows = P.parse_answer(answer([
+            {"n": 1, "scope": "tier:deep", "effect": "tier_candidates",
+             "value": {**TIER_DEEP, "extra": 1}},
+            {"n": 2, "scope": "tier:deep", "effect": "tier_candidates",
+             "value": {"bands": {"opencode": "relief"}, "promote_relief_below": True}},
+            *[{"n": n, "unread": "meaning_unclear"} for n in range(3, 8)]]), SHA, 7)
+        self.assertEqual([row.get("unread") for row in rows[:2]], ["out_of_list", "out_of_list"])
+
+    def test_two_sentences_on_one_tier_place_cancel_each_other(self):
+        rows = self.held_rows((1, "light_work", "tier_candidates", TIER_LIGHT),
+                              (2, "tier:light", "tier_candidates",
+                               {"bands": {"opencode": "relief"}}),
+                              (3, "tier:deep", "tier_candidates", TIER_DEEP))
+        self.assertEqual([row.get("unread") for row in rows[:3]], ["conflict", "conflict", None])
+        # a different harness in the same tier, and the same place said twice, stay held
+        rows = self.held_rows((1, "tier:deep", "tier_candidates", TIER_DEEP),
+                              (2, "tier:deep", "tier_candidates", {"bands": {"codex": "primary"}}))
+        self.assertEqual([row.get("unread") for row in rows[:2]], [None, None])
+        rows = self.held_rows((1, "tier:deep", "tier_candidates", TIER_DEEP),
+                              (2, "tier:deep", "tier_candidates", TIER_DEEP))
+        self.assertEqual([row.get("unread") for row in rows[:2]], [None, None])
+        # two thresholds for one tier are two different settings of it
+        rows = self.held_rows((1, "tier:deep", "tier_candidates", TIER_DEEP),
+                              (2, "tier:deep", "tier_candidates",
+                               {"bands": {"codex": "relief"}, "promote_relief_below": 30}))
+        self.assertEqual([row.get("unread") for row in rows[:2]], ["conflict", "conflict"])
+
+    def test_todays_tier_bands_decide_same_and_the_words_say_both_sides(self):
+        held = ((3, "light_work", "tier_candidates", TIER_LIGHT),
+                (5, "tier:deep", "tier_candidates", TIER_DEEP))
+        lines, scenes = self.policy_lines(rows_for(*held))
+        shown = dict(line.split("=", 1) for line in lines)
+        self.assertEqual(shown["policy.3"], "「간단히 찾고 읽는 일은 OpenCode에 먼저 맡긴다.」 → 달라짐: "
+                                            "light · mini 등급에서 opencode 먼저(지금 opencode 마지막)")
+        self.assertEqual(shown["policy.5"], "「OpenCode의 최상위 모델은 Claude와 Codex가 모자라고 OpenCode가 남을 때만 쓴다.」 → 달라짐: "
+                                            "deep 등급에서 opencode 모자랄 때 · 모자랄 때 문턱 20% 아래"
+                                            "(지금 opencode 후보 아님 · 모자랄 때 문턱 없음)")
+        # the deep tier with its firsts low, and the light scene: the selector re-run under the
+        # policy's bands changes the pick, so the deciding sentence is named
+        self.assertEqual(shown["compare.primary_low"],
+                         "먼저 쓰는 쪽의 남은 양이 적을 때(owner deep 등급) — 지금 codex → 방침 뒤 opencode · 문장 5")
+        self.assertEqual(shown["compare.light"], "가벼운 일 — 지금 codex → 방침 뒤 opencode · 문장 3")
+        self.assertIn("방침 뒤도 같음", shown["compare.same"])
+        en, _ = self.policy_lines(rows_for(*held), "en")
+        shown_en = dict(line.split("=", 1) for line in en)
+        self.assertTrue(shown_en["policy.3"].endswith(
+            "changes: in the light · mini tier(s): opencode first (now opencode last)"), shown_en["policy.3"])
+        self.assertEqual(shown_en["compare.primary_low"],
+                         "When the first-choice harnesses have little left (owner deep tier) "
+                         "— now codex → with the policy opencode · sentence 5")
+        # already there: light's opencode sits in last_resort today, so saying so changes nothing
+        lines, _ = self.policy_lines(rows_for((3, "tier:light", "tier_candidates",
+                                               {"bands": {"opencode": "last_resort"}})))
+        shown = dict(line.split("=", 1) for line in lines)
+        self.assertTrue(shown["policy.3"].endswith("→ 지금과 같음: 설정에 이미 light 등급에서 opencode 마지막"),
+                        shown["policy.3"])
+        # leaving the tier out is a band of its own
+        lines, _ = self.policy_lines(rows_for((5, "tier:deep", "tier_candidates",
+                                               {"bands": {"claude": "none"}})))
+        shown = dict(line.split("=", 1) for line in lines)
+        self.assertTrue(shown["policy.5"].endswith("달라짐: deep 등급에서 claude 안 씀(지금 claude 먼저)"),
+                        shown["policy.5"])
+
+    def test_a_table_kept_under_the_old_vocabulary_is_translated_again(self):
+        self.assertEqual(P.VOCABULARY, "2")
+        self.assertIsNone(P.parse_answer(answer(rows_for(), vocabulary="1"), SHA, 7))
+        folder = P.state_dir(self.env)
+        folder.mkdir(parents=True, exist_ok=True)
+        old_key = f"{SHA[:24]}-v1"
+        (folder / f"{old_key}.table.json").write_text(json.dumps(
+            {"policy_sha256": SHA, "vocabulary": "1", "translated_at": 1797465120.0,
+             "rows": rows_for((3, "tier:deep", "tier_candidates",
+                               {"bands": {"opencode": "relief"}}))}), encoding="utf-8")
+        calls = Calls()
+        state = P.current(FOUND, environ=self.env, now=1797465120.0,
+                          launcher=calls.launcher, fetcher=calls.fetcher)
+        self.assertEqual(state["state"], "translating")   # the old table does not stand in for a new one
+        self.assertEqual(len(calls.started), 1)
+        self.assertEqual(calls.started[0][0], P.version_key(SHA))
+        self.assertIn("tier_candidates", calls.started[0][1])
+
+
+# ---------------------------------------------------------------------------
 # 3. The side-by-side lines are facts
 # ---------------------------------------------------------------------------
 
@@ -427,14 +540,14 @@ class SideBySideTest(Base):
         (folder / f"{key}.call.json").write_text(json.dumps({"policy_sha256": SHA, "vocabulary": P.VOCABULARY,
                                                              "receipt": str(receipt), "pid": os.getpid()}),
                                                  encoding="utf-8")
-        self.assertEqual(self.read(self.with_section).splitlines()[17:],
+        self.assertEqual(self.read(self.with_section).splitlines()[18:],
                          ["policy=방침 글 7문장 · 옮기는 중 · 지금 배정 그대로"])
         receipt.write_text(json.dumps({"route_id": "rt-x", "state": "completed",
                                        "summary": answer(rows_for())}) + "\n", encoding="utf-8")
         lines = self.read(self.with_section, "en").splitlines()
-        self.assertTrue(lines[17].startswith("policy=Policy text 7 sentences · 0 change · 0 same as now · "
-                                             "7 not translated · translated "), lines[17:])
-        self.assertTrue(lines[17].endswith(" · not used for real allocation yet"))
+        self.assertTrue(lines[18].startswith("policy=Policy text 7 sentences · 0 change · 0 same as now · "
+                                             "7 not translated · translated "), lines[18:])
+        self.assertTrue(lines[18].endswith(" · not used for real allocation yet"))
 
 
 # ---------------------------------------------------------------------------

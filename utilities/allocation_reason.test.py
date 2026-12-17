@@ -1326,8 +1326,9 @@ class PreviewTest(unittest.TestCase):
     def test_every_scene_is_the_selector_on_made_up_facts(self):
         scenes = dict(line.split("=", 1) for line in self.run_allocation("ko")[8:])
         self.assertEqual(set(scenes), {"preview", "preview.same", "preview.near_limit", "preview.all_near_limit",
-                                       "preview.all_near_limit_balanced", "preview.reset_soon",
-                                       "preview.reset_unknown", "preview.light", "preview.named"})
+                                       "preview.all_near_limit_balanced", "preview.primary_low",
+                                       "preview.reset_soon", "preview.reset_unknown", "preview.light",
+                                       "preview.named"})
         # live gauges (HARNESS_CAPACITY_SCORES above) are not read: the scenes use their own facts;
         # each owner scene names its tier
         self.assertEqual(scenes["preview.same"],
@@ -1346,6 +1347,11 @@ class PreviewTest(unittest.TestCase):
                          " — 남은 사용량 opencode 모름 · codex 12% · claude 7%")
         # light work: opencode had fewer attempts but sits after the others, and the line says what
         # did decide (the order of the tier against opencode, recent attempts against claude)
+        # the deep tier with its firsts low: every enabled harness is scored, today still codex
+        self.assertTrue(scenes["preview.primary_low"].startswith(
+            "먼저 쓰는 쪽의 남은 양이 적을 때(owner deep 등급) — 남은 사용량 claude 7% · codex 12%"))
+        self.assertTrue(scenes["preview.primary_low"].endswith(
+            "→ 하네스: owner codex · 모두 사용량 한도에 가까움 · 남은 사용량이 더 많음 — 남은 사용량 codex 12% · claude 7%"))
         self.assertIn("opencode 0(나중 순서 후보) → 하네스: worker codex · 이 등급에서 먼저 쓰는 하네스 · 최근에 덜 맡긴 쪽",
                       scenes["preview.light"])
         self.assertNotIn("골고루", scenes["preview.light"])
@@ -1363,6 +1369,8 @@ class PreviewTest(unittest.TestCase):
             "Equal conditions (owner deep tier) — usage left claude 60% · codex 60%"))
         self.assertIn("→ Harness: owner codex · the other is near its usage limit", scenes["preview.near_limit"])
         self.assertIn("opencode 0 (later-order candidate)", scenes["preview.light"])
+        self.assertTrue(scenes["preview.primary_low"].startswith(
+            "When the first-choice harnesses have little left (owner deep tier)"))
         legacy = PREVIEW_CONFIG.replace("strategy: balanced", "strategy: least-recent-attempts")
         self.assertEqual(self.run_allocation("en", legacy)[-1],
                          "preview=No preview: strategy least-recent-attempts does not choose by usage")
