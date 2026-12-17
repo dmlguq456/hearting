@@ -3,6 +3,12 @@
 A person may keep comment lines between `# 배분 방침 시작` and `# 배분 방침 끝` (or
 `# allocation policy start` / `# allocation policy end`) at the head of their own
 `dispatch-defaults.yaml`. Each comment line is one sentence; a leading number is optional.
+Blank and `#`-only lines between the markers are skipped. A start marker whose section
+cannot be read (no end marker, a non-comment line inside, or no sentence) is shown with
+its reason and starts no translation; no start marker shows nothing. Only the first
+`MAX_SENTENCES` sentences of at most `MAX_SENTENCE_CHARS` characters are read: a cut is
+named on the head line, and the text's hash covers the whole text before any cut, so
+editing the cut-off tail is a new version.
 Nothing here writes that file and no selection reads anything kept here:
 `dispatch-defaults allocation` shows how each sentence was read and, for its made-up scenes,
 whom the same selector picks with today's inputs and with the table's inputs laid on them.
@@ -62,34 +68,59 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
 # The text
 # ---------------------------------------------------------------------------
 
-def sentences(text: str) -> list[str] | None:
-    """The sentences between the first start marker and its end marker, or None without a
-    complete section. Only comment lines count; blank comment lines are skipped."""
+def parse_section(text: str) -> dict:
+    """The section after the first start marker, as `{"found", "full", "reason", "truncated"}`.
+
+    Read: `found` is the text cut to the first `MAX_SENTENCES` sentences of at most
+    `MAX_SENTENCE_CHARS` characters and `full` is the text before any cut (the version
+    hash covers `full`); `truncated` names the cuts that applied (`sentences`, `chars`).
+    A start marker whose section cannot be read (no end marker, a non-comment line
+    inside, or no sentence) gives `reason` instead. No start marker at all gives
+    `found` and `reason` both None. Blank and `#`-only lines inside are skipped."""
     lines = text.splitlines()
     starts = {start.casefold(): end.casefold() for start, end in MARKERS}
     for index, line in enumerate(lines):
         end = starts.get(" ".join(line.split()).casefold())
         if end is None:
             continue
-        found = []
+        full = []
         for body in lines[index + 1:]:
             stripped = body.strip()
+            if not stripped:
+                continue
             if " ".join(stripped.split()).casefold() == end:
-                return found[:MAX_SENTENCES] or None
+                if not full:
+                    return {"found": None, "full": None, "reason": "empty", "truncated": ()}
+                shown = full[:MAX_SENTENCES]
+                truncated = tuple(name for name, hit in (
+                    ("sentences", len(full) > MAX_SENTENCES),
+                    ("chars", any(len(s) > MAX_SENTENCE_CHARS for s in shown))) if hit)
+                return {"found": [s[:MAX_SENTENCE_CHARS] for s in shown], "full": full,
+                        "reason": None, "truncated": truncated}
             if not stripped.startswith("#"):
-                return None
+                return {"found": None, "full": None, "reason": "not_comment", "truncated": ()}
             sentence = _NUMBER.sub("", stripped.lstrip("#").strip()).strip()
             if sentence:
-                found.append(_CONTROL.sub(" ", sentence)[:MAX_SENTENCE_CHARS])
-        return None
-    return None
+                full.append(_CONTROL.sub(" ", sentence))
+        return {"found": None, "full": None, "reason": "no_end", "truncated": ()}
+    return {"found": None, "full": None, "reason": None, "truncated": ()}
+
+
+def sentences(text: str) -> list[str] | None:
+    """The sentences between the first start marker and its end marker, or None without a
+    complete section. Only comment lines count; blank comment lines are skipped."""
+    return parse_section(text)["found"]
+
+
+def read_section(config_path) -> dict:
+    try:
+        return parse_section(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, TypeError):
+        return {"found": None, "full": None, "reason": None, "truncated": ()}
 
 
 def read_sentences(config_path) -> list[str] | None:
-    try:
-        return sentences(Path(config_path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, TypeError):
-        return None
+    return read_section(config_path)["found"]
 
 
 def text_sha(found: list[str]) -> str:
@@ -424,15 +455,16 @@ def _receipts_from(text: str) -> list[dict]:
     return found
 
 
-def current(found: list[str], *, environ=None, now=None, launcher=launch, fetcher=fetch) -> dict:
+def current(found: list[str], *, full=None, environ=None, now=None, launcher=launch, fetcher=fetch) -> dict:
     """Where this text stands: `translated` (with its table), `translating` or `not_translated`.
 
     The first read of a new version claims its one call and starts the unit; it never waits. A later
     read takes the finished answer, keeps it as the version's table when it is well formed, and
-    shows it. A version whose call ended without a usable answer is not called again."""
+    shows it. A version whose call ended without a usable answer is not called again. The version
+    is the hash of `full` (the text before any cut) when given, else of `found`."""
     env = os.environ if environ is None else environ
     now = time.time() if now is None else now
-    sha = text_sha(found)
+    sha = text_sha(found if full is None else full)
     key = version_key(sha)
     folder = state_dir(env)
     table_path, call_path = folder / f"{key}.table.json", folder / f"{key}.call.json"
@@ -538,17 +570,22 @@ def row_words(row, state, allocation, t) -> str:
     return t("allocation.policy.changes_words", what=_what(row, t), now=_now(row, allocation, t))
 
 
-def lines(found, table_state, allocation, enabled, scenes, pick, t) -> list[str]:
-    """`policy=`, `policy.<n>=`, `compare=` and `compare.<scene>=` lines."""
+def lines(found, table_state, allocation, enabled, scenes, pick, t, *, truncated=()) -> list[str]:
+    """`policy=`, `policy.<n>=`, `compare=` and `compare.<scene>=` lines. `truncated` names the
+    read limits that cut `found` (`sentences`, `chars`); the head line says so."""
     count = len(found)
     state = table_state["state"]
+    notes = " · ".join(t(f"allocation.policy.truncated.{name}",
+                         limit=MAX_SENTENCES if name == "sentences" else MAX_SENTENCE_CHARS)
+                       for name in truncated)
+    suffix = f" · {notes}" if notes else ""
     if state != "translated":
-        return [f"policy={t('allocation.policy.' + state, count=count)}"]
+        return [f"policy={t('allocation.policy.' + state, count=count)}{suffix}"]
     table = table_state["table"]
     rows = table["rows"]
     states = [status(row, allocation, enabled) for row in rows]
     when = time.strftime("%m-%d %H:%M", time.localtime(float(table.get("translated_at") or 0)))
-    out = [f"policy={t('allocation.policy.head', count=count, changes=states.count('changes'), same=states.count('same'), unread=states.count('unread'), when=when)}"]
+    out = [f"policy={t('allocation.policy.head', count=count, changes=states.count('changes'), same=states.count('same'), unread=states.count('unread'), when=when)}{suffix}"]
     for sentence, row, row_state in zip(found, rows, states):
         out.append(f"policy.{row['n']}=" + t("allocation.policy.sentence", text=sentence,
                                                status=t(f"allocation.policy.status.{row_state}"),

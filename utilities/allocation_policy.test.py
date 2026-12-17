@@ -135,7 +135,7 @@ class AllocationIsTheSameTest(Base):
         plain = self.read(self.plain).splitlines()
         lines = self.read(self.with_section, AGENT_ALLOCATION_POLICY_CALL="0").splitlines()
         self.assertEqual(lines[:len(plain)], plain)
-        self.assertEqual(lines[len(plain):], ["policy=방침 글 7문장 · 아직 옮기지 못함 · 지금 배정 그대로"])
+        self.assertEqual(lines[len(plain):], ["policy=방침 글 7문장 · 아직 옮기지 못함 · 지금 배정 그대로 · 글을 고치면 다시 옮깁니다"])
         self.keep_table(P.parse_answer(answer(rows_for((1, "all", "share", {"codex": 1.0}))), SHA, 7))
         lines = self.read(self.with_section).splitlines()
         self.assertEqual(lines[:len(plain)], plain)
@@ -435,6 +435,130 @@ class SideBySideTest(Base):
         self.assertTrue(lines[17].startswith("policy=Policy text 7 sentences · 0 change · 0 same as now · "
                                              "7 not translated · translated "), lines[17:])
         self.assertTrue(lines[17].endswith(" · not used for real allocation yet"))
+
+
+# ---------------------------------------------------------------------------
+# 4. The section is read the way a person writes it
+# ---------------------------------------------------------------------------
+
+def section_of(sentences):
+    return "# 배분 방침 시작\n" + "".join(f"# {s}\n" for s in sentences) + "# 배분 방침 끝\n"
+
+
+class ForgivingSectionTest(Base):
+    def test_blank_and_hash_only_lines_do_not_hide_the_section(self):
+        text = ("# 배분 방침 시작\n\n# 첫 문장이다.\n   \n#\n# 둘째 문장이다.\n\t\n# 배분 방침 끝\n")
+        self.assertEqual(P.sentences(text), ["첫 문장이다.", "둘째 문장이다."])
+
+    def test_a_section_with_blank_lines_still_shows_its_line(self):
+        path = self.tmp / "blank.yaml"
+        path.write_text(SECTION.replace("# 배분 방침 시작\n", "# 배분 방침 시작\n\n   \n#\n") + CONFIG, encoding="utf-8")
+        *_, last = self.read(path, AGENT_ALLOCATION_POLICY_CALL="0").splitlines()
+        self.assertEqual(last, "policy=방침 글 7문장 · 아직 옮기지 못함 · 지금 배정 그대로 · 글을 고치면 다시 옮깁니다")
+
+    def test_the_not_translated_line_says_editing_the_text_retries_in_english_too(self):
+        *_, last = self.read(self.with_section, "en", AGENT_ALLOCATION_POLICY_CALL="0").splitlines()
+        self.assertEqual(last, "policy=Policy text 7 sentences · not translated yet · allocation unchanged "
+                               "· editing the text translates it again")
+
+
+class UnreadableSectionTest(Base):
+    CASES = (
+        ("no_end", "# 배분 방침 시작\n# 하나다.\n"),
+        ("not_comment", "# 배분 방침 시작\n# 하나다.\nkey: 1\n# 배분 방침 끝\n"),
+        ("empty", "# 배분 방침 시작\n\n#\n# 배분 방침 끝\n"),
+    )
+    KO = {"no_end": "끝 표식이 없음", "not_comment": "구획 안에 주석이 아닌 줄이 있음", "empty": "문장이 하나도 없음"}
+    EN = {"no_end": "no end marker", "not_comment": "a line inside the section is not a comment",
+          "empty": "no sentences in it"}
+
+    def shown(self, text, lang):
+        path = self.tmp / "unreadable.yaml"
+        path.write_text(text, encoding="utf-8")
+        config = DD.load_and_validate(str(self.plain), DD.default_topology_path())
+        with mock.patch.object(P, "current") as current:
+            lines = DD.allocation_policy_lines(config, str(path), [], t=self.translator(lang), environ=self.env)
+        current.assert_not_called()   # an unreadable section never starts the unit
+        return lines
+
+    def test_each_unreadable_shape_says_why_and_starts_no_unit(self):
+        for code, text in self.CASES:
+            with self.subTest(shape=code, lang="ko"):
+                self.assertEqual(self.shown(text, "ko"),
+                                 [f"policy=방침 구획을 읽지 못함: {self.KO[code]} · 지금 배정 그대로"])
+            with self.subTest(shape=code, lang="en"):
+                self.assertEqual(self.shown(text, "en"),
+                                 [f"policy=Could not read the policy section: {self.EN[code]} · allocation unchanged"])
+
+    def test_no_start_marker_at_all_stays_silent(self):
+        config = DD.load_and_validate(str(self.plain), DD.default_topology_path())
+        self.assertEqual(DD.allocation_policy_lines(config, str(self.plain), [], t=self.translator("ko"),
+                                                    environ=self.env), [])
+
+    def test_the_cli_shows_the_unreadable_line(self):
+        path = self.tmp / "unreadable.yaml"
+        path.write_text("# 배분 방침 시작\n# 하나다.\n" + CONFIG, encoding="utf-8")
+        for lang, expected in (("ko", "policy=방침 구획을 읽지 못함: 구획 안에 주석이 아닌 줄이 있음 · 지금 배정 그대로"),
+                               ("en", "policy=Could not read the policy section: "
+                                      "a line inside the section is not a comment · allocation unchanged")):
+            with self.subTest(lang=lang):
+                *_, last = self.read(path, lang, AGENT_ALLOCATION_POLICY_CALL="0").splitlines()
+                self.assertEqual(last, expected)
+
+
+class TruncationTest(Base):
+    def file_of(self, sentences):
+        path = self.tmp / "policy.yaml"
+        path.write_text(section_of(sentences) + CONFIG, encoding="utf-8")
+        return path
+
+    def head_of(self, path, lang="ko"):
+        lines = self.read(path, lang, AGENT_ALLOCATION_POLICY_CALL="0").splitlines()
+        return [line for line in lines if line.startswith("policy=")][0]
+
+    def shown(self, path, lang="ko"):
+        config = DD.load_and_validate(str(path), DD.default_topology_path())
+        return DD.allocation_policy_lines(config, str(path), [], t=self.translator(lang),
+                                          environ={**self.env, "AGENT_ALLOCATION_POLICY_CALL": "0"})
+
+    def test_more_than_the_limit_says_so_and_the_hash_covers_the_whole_text(self):
+        sentences = [f"문장 {i}다." for i in range(1, 46)]
+        path = self.file_of(sentences)
+        self.assertEqual(self.head_of(path),
+                         "policy=방침 글 40문장 · 아직 옮기지 못함 · 지금 배정 그대로 · 글을 고치면 다시 옮깁니다 "
+                         "· 앞 40문장까지 읽음")
+        self.assertEqual(self.head_of(path, "en"),
+                         "policy=Policy text 40 sentences · not translated yet · allocation unchanged "
+                         "· editing the text translates it again · read only the first 40 sentences")
+        # the table kept for the text before the cut is the one this read uses
+        self.keep_table([{"n": n, "unread": "meaning_unclear"} for n in range(1, 41)], found=sentences)
+        head = self.shown(path)[0]
+        self.assertTrue(head.startswith("policy=방침 글 40문장 · 달라지는 문장 0 · 지금과 같은 문장 0 · 못 옮긴 문장 40 · "))
+        self.assertIn("앞 40문장까지 읽음", head)
+        # but editing only the cut-off tail is a new version: that table no longer applies
+        edited = self.file_of(sentences[:-1] + ["바뀐 마지막 문장이다."])
+        self.assertIn("아직 옮기지 못함", self.shown(edited)[0])
+
+    def test_a_sentence_longer_than_the_limit_says_so_and_the_hash_covers_the_whole_sentence(self):
+        long_sentence = "가" * 400
+        path = self.file_of([long_sentence])
+        self.assertEqual(P.sentences(path.read_text(encoding="utf-8")), [long_sentence[:300]])
+        self.assertEqual(self.head_of(path),
+                         "policy=방침 글 1문장 · 아직 옮기지 못함 · 지금 배정 그대로 · 글을 고치면 다시 옮깁니다 "
+                         "· 문장은 앞 300자까지 읽음")
+        self.keep_table([{"n": 1, "unread": "meaning_unclear"}], found=[long_sentence])
+        head = self.shown(path)[0]
+        self.assertTrue(head.startswith("policy=방침 글 1문장 · 달라지는 문장 0 · 지금과 같은 문장 0 · 못 옮긴 문장 1 · "))
+        self.assertIn("문장은 앞 300자까지 읽음", head)
+        # editing past character 300 is a new version too
+        edited = self.file_of([long_sentence[:350] + "나" + long_sentence[351:]])
+        self.assertIn("아직 옮기지 못함", self.shown(edited)[0])
+
+    def test_both_limits_are_named_together(self):
+        path = self.file_of(["가" * 400] + [f"문장 {i}다." for i in range(2, 46)])
+        head = self.head_of(path)
+        self.assertIn("앞 40문장까지 읽음", head)
+        self.assertIn("문장은 앞 300자까지 읽음", head)
 
 
 if __name__ == "__main__":

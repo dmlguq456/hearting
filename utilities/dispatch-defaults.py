@@ -1597,17 +1597,23 @@ def allocation_preview(config, *, t=None, now=None, scenes=None) -> list[str]:
 def allocation_policy_lines(config, config_path, scenes, *, t=None, environ=None, now=None) -> list[str]:
     """The person's allocation policy text as read (`policy=`, `policy.<n>=`), and each preview scene
     picked again by the same selector with the read table's inputs laid on today's (`compare=`,
-    `compare.<scene>=`). Nothing when the file has no policy section. The real allocation never
+    `compare.<scene>=`). Nothing when the file has no policy start marker; one `policy=` line naming
+    why when a start marker is there but its section cannot be read. The real allocation never
     reads the table (`utilities/allocation_policy.py`)."""
     import allocation_policy as policy_text
-    found = policy_text.read_sentences(config_path)
-    if not found:
+    section = policy_text.read_section(config_path)
+    if section["found"] is None and section["reason"] is None:
         return []
     import work_intent
     from dispatch_allocation import with_light_history
 
     t = t or work_intent.ui_translator()
-    state = policy_text.current(found, environ=environ, now=now)
+    if section["reason"] is not None:
+        return [f"policy={t('allocation.policy.unreadable', reason=t('allocation.policy.unreadable.' + section['reason']))}"]
+    found = section["found"]
+    if not found:
+        return []
+    state = policy_text.current(found, full=section["full"], environ=environ, now=now)
     allocation = with_light_history(query_allocation(config))
     enabled = tuple(current_enabled_harnesses(config))
     route = {"route_id": "rt-allocation-preview", "capability": "preview",
@@ -1622,7 +1628,7 @@ def allocation_policy_lines(config, config_path, scenes, *, t=None, environ=None
             enabled=enabled, profile=scene["profile"], owner_like=scene["depth"] == 1, counts=scene["counts"])
         return choice[0].name if choice and choice[0].name else None
 
-    return policy_text.lines(found, state, allocation, enabled, scenes, pick, t)
+    return policy_text.lines(found, state, allocation, enabled, scenes, pick, t, truncated=section["truncated"])
 
 
 def _arg(args, flag, default=None):

@@ -31,8 +31,8 @@
    "ko": "{harness}(지정)"
   },
   "allocation.policy.not_translated": {
-   "en": "Policy text {count} sentences · not translated yet · allocation unchanged",
-   "ko": "방침 글 {count}문장 · 아직 옮기지 못함 · 지금 배정 그대로"
+   "en": "Policy text {count} sentences · not translated yet · allocation unchanged · editing the text translates it again",
+   "ko": "방침 글 {count}문장 · 아직 옮기지 못함 · 지금 배정 그대로 · 글을 고치면 다시 옮깁니다"
   },
   "allocation.policy.now.no_lean": {
    "en": "no lean",
@@ -121,6 +121,30 @@
   "allocation.policy.translating": {
    "en": "Policy text {count} sentences · translating · allocation unchanged",
    "ko": "방침 글 {count}문장 · 옮기는 중 · 지금 배정 그대로"
+  },
+  "allocation.policy.truncated.chars": {
+   "en": "each sentence read only to {limit} characters",
+   "ko": "문장은 앞 {limit}자까지 읽음"
+  },
+  "allocation.policy.truncated.sentences": {
+   "en": "read only the first {limit} sentences",
+   "ko": "앞 {limit}문장까지 읽음"
+  },
+  "allocation.policy.unreadable": {
+   "en": "Could not read the policy section: {reason} · allocation unchanged",
+   "ko": "방침 구획을 읽지 못함: {reason} · 지금 배정 그대로"
+  },
+  "allocation.policy.unreadable.empty": {
+   "en": "no sentences in it",
+   "ko": "문장이 하나도 없음"
+  },
+  "allocation.policy.unreadable.no_end": {
+   "en": "no end marker",
+   "ko": "끝 표식이 없음"
+  },
+  "allocation.policy.unreadable.not_comment": {
+   "en": "a line inside the section is not a comment",
+   "ko": "구획 안에 주석이 아닌 줄이 있음"
   },
   "allocation.policy.what.order": {
    "en": "last order among candidates of the same quality {order}",
