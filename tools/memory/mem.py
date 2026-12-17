@@ -29,7 +29,7 @@ looks the name up; patching it here reaches only the code in this file and
 callers that go through this module. `split_module_fixture.patch_split` and
 `set_split` reach this file and every part that binds the name.
 """
-import argparse, contextlib, datetime, fcntl, functools, hashlib, io, json, math, os, re, select, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
+import argparse, contextlib, datetime, fcntl, functools, hashlib, io, json, math, os, re, select, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, types
 from collections import namedtuple
 from pathlib import Path
 
@@ -1513,12 +1513,145 @@ def _source_history_entries(rid):
     return _source_histories((rid,))[rid]
 
 
+def default_record_id(tier, scope, rtype, body, cwd_origin):
+    """The id an ordinary write gives a new record today (``body`` already sanitized)."""
+    base = slugify(f"{rtype} {body}")
+    # Include tier, scope, and cwd_origin in the hash seed to avoid namespace collisions.
+    seed = f"{tier}|{scope}|{cwd_origin}|{body}|{today()}"
+    return f"{rtype}_{base}_{hashlib.sha256(seed.encode()).hexdigest()[:6]}"
+
+
+def _retry_text(text):
+    """Text compared for a retry: surrounding and repeated whitespace folded; case, signs and
+    punctuation kept (``mem.norm_body`` drops signs, so it is not used here)."""
+    return " ".join(str(text or "").split())
+
+
+def _keep_related(links, previous):
+    """``links`` plus the previous row's ``related:`` links it lacks (a rewrite keeps the links a
+    conversation stated, memory-system D-90)."""
+    try:
+        before = json.loads(previous or "[]") if isinstance(previous, str) else list(previous or [])
+    except (TypeError, ValueError):
+        before = []
+    out = list(links or [])
+    for item in before:
+        if isinstance(item, str) and item.startswith("related:") and item not in out:
+            out.append(item)
+    return out
+
+
+def _prior_states(con, rid):
+    """Every post-state the store's v2 operation log holds for ``rid`` (any order)."""
+    try:
+        rows = con.execute("SELECT payload_bytes FROM sync_objects WHERE instr(CAST(payload_bytes AS TEXT), ?) > 0",
+                           (rid,)).fetchall()
+    except sqlite3.Error:
+        return []
+    out = []
+    for (raw,) in rows:
+        try:
+            payload = json.loads(bytes(raw))
+        except (TypeError, ValueError):
+            continue
+        for mutation in (payload.get("mutations") or ()) if isinstance(payload, dict) else ():
+            if not isinstance(mutation, dict):
+                continue
+            post = mutation.get("post_state")
+            if mutation.get("record_id") == rid and isinstance(post, dict):
+                out.append(post)
+    return out
+
+
+def _same_write(state, body, rtype, tier, scope, topics, delivery, source, cwd_origin):
+    """``state`` holds this text and every field the caller states (memory-system D-90)."""
+    if not isinstance(state, dict) or _retry_text(state.get("body")) != _retry_text(body):
+        return False
+    if (state.get("type"), state.get("tier"), state.get("scope")) != (rtype, tier, scope):
+        return False
+    if (state.get("source") or None) != (source or None):
+        return False
+    if (state.get("cwd_origin") if scope == "project" else "global") != (cwd_origin if scope == "project" else "global"):
+        return False
+    if topics is not None:
+        given = {str(x).strip().casefold() for x in topics if isinstance(x, str) and x.strip()}
+        held = {str(x).strip().casefold() for x in (state.get("topics") or []) if isinstance(x, str)}
+        held -= {x for x in held - given if x.partition(":")[0] in ("field", "unit")}  # labels the runtime adds
+        if given != held:
+            return False
+    held_delivery = state.get("delivery_state") or "ordinary"
+    return (held_delivery in ("pending", "consumed")) if delivery == "pending" else held_delivery == "ordinary"
+
+
+def _active_successor(con, rid, limit=64):
+    """The active, unexpired successor a supersede chain from ``rid`` reaches (an undo marker is none)."""
+    node, seen = rid, {rid}
+    for _step in range(limit):
+        row = con.execute("SELECT superseded_by FROM records WHERE id=?", (node,)).fetchone()
+        if not row or not row[0] or row[0] in seen:
+            return None
+        node = row[0]
+        seen.add(node)
+        found = con.execute("SELECT status, type, tier, expires, delivery_state FROM records WHERE id=?",
+                            (node,)).fetchone()
+        if found is None:
+            return None
+        status, ntype, ntier, expires, delivery = found
+        if status == "active":
+            if ntype == "tidy-undo" or (ntier == "working" and expires and expires < today()
+                                         and delivery != "pending"):
+                return None
+            return node
+    return None
+
+
+def _historical_retry(con, default_id, body, rtype, tier, scope, topics, delivery, source, cwd_origin):
+    """``("same", old, successor)`` when this write repeats a superseded record's last or earlier state,
+    ``("text", old, None)`` when only the text repeats, else None."""
+    held = [default_id]
+    if source:
+        where = "source=? AND tier=? AND scope=? AND type=?"
+        params = [source, tier, scope, rtype]
+        if scope == "project":
+            where += " AND cwd_origin=?"
+            params.append(cwd_origin)
+        held += [rid for (rid,) in con.execute(f"SELECT id FROM records WHERE {where} ORDER BY rowid DESC", params)]
+    text = None
+    for rid in dict.fromkeys(held):
+        row = con.execute("SELECT status, superseded_by FROM records WHERE id=?", (rid,)).fetchone()
+        if not row or row[0] == "active" or not row[1]:
+            continue
+        states = [_record_state(con, rid), *_prior_states(con, rid)]
+        if any(_same_write(state, body, rtype, tier, scope, topics, delivery, source, cwd_origin) for state in states):
+            return "same", rid, _active_successor(con, rid)
+        if text is None and any(isinstance(s, dict) and _retry_text(s.get("body")) == _retry_text(body) for s in states):
+            text = rid
+    return ("text", text, None) if text else None
+
+
+def _stale_source_retry(con, existing, body, rtype, tier, scope, topics, delivery, source, cwd_origin):
+    """An earlier body of the active ``source`` record arriving late: True unless the operation log
+    shows that body was written with other stated fields (then it is a new intent)."""
+    try:
+        earlier = [entry.get("prev_body") for entry in _source_history_entries(existing)]
+    except Exception:  # noqa: BLE001 - unreadable history: no evidence of an earlier body
+        earlier = []
+    if not any(_retry_text(prev) == _retry_text(body) for prev in earlier):
+        return False
+    states = [s for s in _prior_states(con, existing) if _retry_text(s.get("body")) == _retry_text(body)]
+    if states and not any(_same_write(s, body, rtype, tier, scope, topics, delivery, source, cwd_origin)
+                          for s in states):
+        return False
+    return True
+
+
 def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=None,
                  source=None, quiet=False, requires_consume=False, journal_action=None,
                  journal_insert_only=False, journal_actor=None,
                  journal_cwd=_WRITE_EVENT_CWD_UNSET, headline=None, aliases=None,
                  entities=None, topics=None, artifact_refs=None, auto_topics=None,
-                 record_id=None, dedup_body=True, upsert=None, guard=None, before_commit=None):
+                 record_id=None, dedup_body=True, upsert=None, guard=None, before_commit=None,
+                 retry_guard=True, report=None):
     """DB write primitive: one write, one connection, one transaction.
 
     ``auto_topics`` are labels the runtime offers (not the caller's ``topics``): they are
@@ -1531,6 +1664,11 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
     ``(body, tags, links)``, or ``None`` to leave that record untouched. ``guard(con)`` runs
     first inside the same transaction; a truthy result writes nothing and returns None.
     ``before_commit(con, op_id)`` hears the operation an update or insert records, before it commits.
+    ``retry_guard`` (default) keeps a late retry of a historical write from bringing back what was
+    replaced (memory-system D-90): a write whose text and stated fields equal a superseded record's last or
+    earlier state, or an older body of the active record of the same ``source``, writes nothing and prints
+    one line; ``report["status"]`` then says ``historical-retry``/``stale-retry``. Explicit restores
+    (``history --restore``, tidy undo and re-apply) pass ``retry_guard=False``.
     """
     assert tier in TIERS and scope in SCOPES
     topics = canonical_repo_topics(topics)
@@ -1614,6 +1752,17 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
             prev = con.execute(
                 "SELECT body, headline, updated, tags, links FROM records WHERE id=?",
                 (existing,)).fetchone()
+            guarded = retry_guard and record_id is None and upsert is None and rtype != "preference"
+            if guarded and prev is not None and _retry_text(prev[0]) != _retry_text(body) and _stale_source_retry(
+                    con, existing, body, rtype, tier, scope, topics, requested_delivery, source, cwd_origin):
+                con.rollback()
+                if isinstance(report, dict):
+                    report["status"] = "stale-retry"
+                sys.stderr.write(f"[mem] stale retry of {source}; current {existing} — "
+                                 "use mem history --restore to revert\n")
+                return existing
+            if upsert is None and prev is not None:
+                links = _keep_related(links, prev[4])
             if upsert is not None and prev is not None:
                 decided = upsert(prev[0], json.loads(prev[3]) if prev[3] else [],
                                  json.loads(prev[4]) if prev[4] else [])
@@ -1672,6 +1821,21 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                                      rtype=rtype, actor=journal_actor,
                                      cwd=journal_cwd, snippet=_first_line(body))
             return existing
+        guarded = retry_guard and record_id is None and upsert is None and rtype != "preference"
+        default_id = default_record_id(tier, scope, rtype, body, cwd_origin)
+        if guarded:
+            verdict = _historical_retry(con, default_id, body, rtype, tier, scope, topics,
+                                        requested_delivery, source, cwd_origin)
+            if verdict is not None and verdict[0] == "same":
+                con.rollback()
+                old, successor = verdict[1], verdict[2]
+                if isinstance(report, dict):
+                    report.update(status="historical-retry", old=old, successor=successor)
+                sys.stderr.write(f"[mem] already superseded by {successor}\n" if successor else
+                                 f"[mem] already superseded; no active successor ({old})\n")
+                return successor or old
+            if verdict is not None:
+                sys.stderr.write(f"[mem] same text as superseded {verdict[1]}\n")
         dup = find_dup(tier, scope, body, cwd_origin, con=con) if dedup_body else None
         if dup:
             # Dedup reinforces recurrence and refreshes access and working expiry.
@@ -1705,11 +1869,15 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                                      rtype=rtype, actor=journal_actor,
                                      cwd=journal_cwd, snippet=_first_line(body))
             return dup
-        base = slugify(f"{rtype} {body}")
         # Include tier, scope, and cwd_origin in the hash seed to avoid namespace collisions.
-        seed = f"{tier}|{scope}|{cwd_origin}|{body}|{today()}"
-        sid = record_id or f"{rtype}_{base}_{hashlib.sha256(seed.encode()).hexdigest()[:6]}"
+        sid = record_id or default_id
         taken, retired = 1, None
+        if guarded:
+            # A retired row is never written over by an ordinary write (memory-system D-90).
+            while con.execute("SELECT 1 FROM records WHERE id=? AND status!='active'", (sid,)).fetchone():
+                taken += 1
+                sid = f"{default_id}-{taken}"
+            taken = 1
         while record_id:
             held = con.execute("SELECT source, status, body, headline, updated, tags, links FROM records "
                                "WHERE id=?", (sid,)).fetchone()
@@ -1723,6 +1891,8 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                                     "prev_links": json.loads(held[6] or "[]"), "prev_status": held[1],
                                     "replaced_at": datetime.datetime.now().isoformat(timespec="seconds"),
                                     "actor": journal_actor if journal_actor in WRITE_ACTORS else _write_actor()}
+                if held and upsert is None:
+                    links = _keep_related(links, held[6])
                 break
             taken += 1
             sid = f"{record_id}-{taken}"
@@ -3727,8 +3897,14 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             encc = project_key(Path.cwd()) if cwd else None
 
             # Build the WHERE clause.
+            inferred_topic_ids = []
+            topic_only = bool(topic) and not str(query or "").strip()
             if topic:
                 topic_clause, topic_params = _topic_filter(con, topic)
+                # Explicit lookup also finds the records tidy classified under this topic (D-92).
+                import structure
+                inferred_topic_ids = next(iter(structure.inferred_members(
+                    _this_module(), con, project_key(Path.cwd()), topic).values()), [])
 
             settled = settled_preference_sql(con, "r.id")
 
@@ -3746,9 +3922,13 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     conds.append("r.status='active'")
                     conds.append(_unexpired_sql("r")); p.append(today())
                 if topic:
-                    conds.append("EXISTS (SELECT 1 FROM record_topics t "
+                    topic_sql = ("EXISTS (SELECT 1 FROM record_topics t "
                                  f"WHERE t.record_id=r.id AND {topic_clause})")
+                    if inferred_topic_ids:
+                        topic_sql = f"({topic_sql} OR r.id IN ({','.join('?' * len(inferred_topic_ids))}))"
+                    conds.append(topic_sql)
                     p.extend(topic_params)
+                    p.extend(inferred_topic_ids)
                 # Exclude injection-flagged records across every retrieval path.
                 conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
                 conds.append(settled)
@@ -3871,12 +4051,26 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             # Lexicographic rank: bucket, ascending score, then descending strength.
             ranked = sorted(tagged, key=lambda e: (e[0], e[1], e[2]))
             rows_final = [e[3] for e in ranked]
+            if topic_only:
+                # No query: the topic's records, newest first, under the same fences and cap.
+                where_t, params_t = build_where()
+                rows_final = con.execute(
+                    "SELECT r.id,r.tier,r.scope,r.type,r.cwd_origin,"
+                    "COALESCE(NULLIF(r.headline,''),substr(r.body,1,160)),r.strength,0.0,r.delivery_state "
+                    f"FROM records r WHERE {where_t} ORDER BY r.updated DESC, r.id LIMIT ?",
+                    params_t + [limit]).fetchall()
+            inferred_only = set()
+            if inferred_topic_ids:
+                authored_hits = {rid for (rid,) in con.execute(
+                    "SELECT DISTINCT t.record_id FROM record_topics t JOIN records r ON r.id=t.record_id "
+                    f"WHERE {topic_clause}", topic_params)}
+                inferred_only = set(inferred_topic_ids) - authored_hits
 
             # Opt-in embedding neighbors trail the FTS results (never displace
             # them), read on this same connection. Read-only recall
             # (--no-touch) gets none: no model call, no download, no writes.
             neighbor_rows = []
-            if touch and _embedding_enabled():
+            if touch and _embedding_enabled() and not topic_only:
                 neighbor_rows = _embedding_neighbors(
                     query, {row[0] for row in rows_final[:limit]}, con,
                     tier=tier, scope=scope, cwd=encc,
@@ -3935,7 +4129,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             print(json.dumps({"results": [
                 {"tier": rt, "scope": rs, "type": rtype, "id": rid,
                  "delivery_state": hit_states.get(rid, "ordinary"), "body": snip,
-                 **({"embedding_neighbor": True} if rid in neighbor_ids else {})}
+                 **({"embedding_neighbor": True} if rid in neighbor_ids else {}),
+                 **({"inferred_topic": True} if rid in inferred_only else {})}
                 for rt, rs, rtype, rid, snip in hits]}, sort_keys=True, ensure_ascii=False))
         else:
             if not hits:
@@ -3944,10 +4139,11 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 identifier = f"[pending:{rid}]" if hit_states.get(rid) == "pending" else rid
                 if rid in neighbor_ids:
                     identifier += " (임베딩 이웃)"
+                mark = " · inferred" if rid in inferred_only else ""
                 if full:
-                    print(f"  [{rt}/{rs}/{rtype}] {identifier}:\n{snip}")
+                    print(f"  [{rt}/{rs}/{rtype}] {identifier}{mark}:\n{snip}")
                 else:
-                    print(f"  [{rt}/{rs}/{rtype}] {identifier}: {snip}")
+                    print(f"  [{rt}/{rs}/{rtype}] {identifier}: {snip}{mark}")
         if sessions:
             print(f"\n# raw session transcript: \"{query}\"  (unrefined)")
             _recall_sessions(query, cwd)
@@ -4035,8 +4231,84 @@ def recall_gate(decision=None, reason="", query=None, *, outcome=None, gate_id=N
     return hits
 
 
+def _this_module():
+    """This module as an object for the helpers that take ``mem`` (``structure``); a ``runpy`` run has no
+    ``sys.modules`` entry, so its globals stand in."""
+    mod = sys.modules.get(__name__)
+    if mod is not None and getattr(mod, "structure_write", None) is structure_write:
+        return mod
+    return types.SimpleNamespace(**globals())
+
+
+def structure_write(batch, rid, *, project_key, mode, basis, topics=(), candidates=(), target_bases=None,
+                    guard=None):
+    """Add inferred topics/candidates of one record to the local classification table (memory-system D-89).
+
+    The record row, its indexes and the v2 operation log are only read: no operation, write event or
+    exchange follows.  ``guard(con)`` re-checks the target inside the transaction and returns a reason
+    to refuse.  Returns ``structure.add_inferred``'s result, ``{"error": reason}`` when refused."""
+    import structure
+    con = get_con()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        why = guard(con) if guard is not None else ""
+        if why:
+            con.rollback()
+            return {"error": why, "topics": [], "candidates": [], "dropped": []}
+        row = con.execute("SELECT topics FROM records WHERE id=?", (rid,)).fetchone()
+        result = structure.add_inferred(con, rid, batch, project_key=project_key, mode=mode, basis=basis,
+                                        topics=topics, candidates=candidates, target_bases=target_bases,
+                                        authored=structure.subject_topics(row[0] if row else "[]"))
+        if result["error"]:
+            con.rollback()
+        else:
+            con.commit()
+        return result
+    finally:
+        con.close()
+
+
+def structure_delete_batch(batch, project_key):
+    """Delete one batch's classification and review rows of one project → (topics, candidates, reviews)."""
+    import structure
+    con = get_con()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        counts = structure.delete_batch(con, batch, project_key)
+        con.commit()
+        return counts
+    finally:
+        con.close()
+
+
+def structure_review_write(rows):
+    """Insert review rows ``(record_id, batch, project_key, mode, basis, outcome)``; returns the count."""
+    import structure
+    rows = list(rows)
+    if not rows:
+        return 0
+    con = get_con()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        count = structure.review_write(con, rows)
+        con.commit()
+        return count
+    finally:
+        con.close()
+
+
+def _inferred_topic_counts(con, pkey, limit):
+    import structure
+    members = structure.inferred_members(_this_module(), con, pkey)
+    return sorted(((name, len(ids)) for name, ids in members.items()), key=lambda kv: (-kv[1], kv[0]))[:limit]
+
+
 def topics(query=None, limit=30, include_superseded=False):
-    """List normalized active topics or records for one exact topic."""
+    """List normalized active topics or records for one exact topic.
+
+    The authored-topic lines are unchanged; inferred topics (memory-system D-92) follow in their own
+    section, and one topic's records are grouped as current by type, past and other."""
+    import structure
     con = get_con()
     try:
         pkey = project_key(Path.cwd())
@@ -4048,23 +4320,57 @@ def topics(query=None, limit=30, include_superseded=False):
                 "SELECT DISTINCT r.id,r.tier,r.scope,r.type,r.headline,r.status FROM record_topics t "
                 f"JOIN records r ON r.id=t.record_id WHERE {clause} AND {status} AND {visible} "
                 "ORDER BY r.updated DESC LIMIT ?", [*params, pkey, limit]).fetchall()
-            print(f"# topic: {query}")
-            for rid, tier, scope, rtype, headline, record_status in rows:
-                print(f"  [{tier}/{scope}/{rtype}/{record_status}] {rid}: {headline or ''}")
-            if not rows:
-                print("(no topic matches)")
-            return rows
-        rows = con.execute(
-            "SELECT t.topic,COUNT(*) FROM record_topics t JOIN records r ON r.id=t.record_id "
-            f"WHERE {status} AND {visible} GROUP BY t.topic ORDER BY COUNT(*) DESC,t.topic LIMIT ?",
-            (pkey, limit)).fetchall()
+            inferred_ids = next(iter(structure.inferred_members(_this_module(), con, pkey, query).values()), [])
+            superseded = [] if include_superseded else [rid for (rid,) in con.execute(
+                "SELECT DISTINCT r.id FROM record_topics t JOIN records r ON r.id=t.record_id "
+                f"WHERE {clause} AND r.status='superseded' AND {visible}", [*params, pkey])]
+            group = structure.topic_group(_this_module(), con, rows, pkey, inferred_ids=inferred_ids,
+                                          superseded_ids=superseded)
+            successors = {row[0]: (con.execute("SELECT superseded_by FROM records WHERE id=?", (row[0],)).fetchone()
+                                   or [None])[0] for row in group["past_rows"]}
+        else:
+            rows = con.execute(
+                "SELECT t.topic,COUNT(*) FROM record_topics t JOIN records r ON r.id=t.record_id "
+                f"WHERE {status} AND {visible} GROUP BY t.topic ORDER BY COUNT(*) DESC,t.topic LIMIT ?",
+                (pkey, limit)).fetchall()
+            inferred_counts = _inferred_topic_counts(con, pkey, limit)
     finally:
         con.close()
+
+    def line(row, suffix=""):
+        rid, tier, scope, rtype, headline, record_status = row
+        print(f"  [{tier}/{scope}/{rtype}/{record_status}] {rid}: {headline or ''}{suffix}")
+
+    if query:
+        print(f"# topic: {query}")
+        if group["current"]:
+            print("## current")
+        for rtype, members in group["current"]:
+            print(f"### {rtype} ({len(members)})")
+            for row, by_inference in members:
+                line(row, " · inferred" if by_inference else "")
+            if len(members) > 1:
+                print(f"  {len(members)} active — check whether one replaces another")
+        if group["past"] or group["past_rows"]:
+            print(f"## past ({group['past']})")
+            for row in group["past_rows"]:
+                line(row, f" → {successors.get(row[0])}" if successors.get(row[0]) else "")
+        if group["other"]:
+            print(f"## other (not default-visible) ({len(group['other'])})")
+            for row in group["other"]:
+                line(row)
+        if not rows and not group["current"]:
+            print("(no topic matches)")
+        return rows
     print("# topics")
     for topic_name, count in rows:
         print(f"  {topic_name}: {count}")
     if not rows:
         print("(no topics)")
+    if inferred_counts:
+        print(f"## inferred ({len(inferred_counts)})")
+        for topic_name, count in inferred_counts:
+            print(f"  {topic_name}: {count} (inferred)")
     return rows
 
 
@@ -4936,6 +5242,63 @@ def _show_merged(rid, trail, *, all_projects, include_superseded):
     return True
 
 
+def _show_structure(con, rid, meta, project, *, full):
+    """``(links shown, structure lines)`` for ``mem show`` (memory-system D-92): a ``related:`` link
+    shows only while its target passes the current-read fence; the structure section (default output
+    only) separates authored and inferred topics, history, links, evidence and candidates."""
+    import structure
+    me = _this_module()
+    try:
+        visible = structure.fence_ids(me, con, project)
+        hist_visible = structure.history_visible_ids(me, con, project)
+    except sqlite3.Error:
+        visible, hist_visible = set(), set()
+    links = [item for item in (meta.get("links") or [])
+             if not (isinstance(item, str) and item.startswith(structure.RELATED)
+                     and item[len(structure.RELATED):] not in visible)]
+    if not full:
+        return links, []
+    lines = []
+    authored = structure.subject_topics(meta.get("topics"))
+    inferred = structure.inferred_of(con, rid)
+    topic_bits = []
+    if authored:
+        topic_bits.append(", ".join(authored))
+    by_batch = {}
+    for name, batch in inferred["topics"]:
+        by_batch.setdefault(batch, []).append(name)
+    topic_bits += [f"inferred({batch}): {', '.join(names)}" for batch, names in by_batch.items()]
+    if topic_bits:
+        lines.append("topics: " + " · ".join(topic_bits))
+    hist = structure.history(me, con, rid)
+    hist_bits = []
+    replaces = [r for r in hist["replaces"] if r in hist_visible]
+    if replaces:
+        hist_bits.append("replaces " + ", ".join(replaces))
+    if hist["replaced_by"] and hist["replaced_by"] in hist_visible:
+        hist_bits.append("replaced-by " + hist["replaced_by"])
+    if hist["source_history"]:
+        hist_bits.append(f"source-history {hist['source_history']}")
+    if hist_bits:
+        lines.append("history: " + " · ".join(hist_bits))
+    parts = structure.split_links(meta.get("links"))
+    related = [r for r in parts["related"] if r in visible]
+    bare = [r for r in parts["bare"] if r in visible or r in hist_visible]
+    if related or bare:
+        lines.append("links: " + " · ".join(bit for bit in (
+            ("related " + ", ".join(related)) if related else "", ", ".join(bare)) if bit))
+    refs = _normalize_capsule_list(meta.get("artifact_refs"))
+    if parts["evidence"] or refs:
+        lines.append(f"evidence: {len(parts['evidence'])} link(s)" + (" · " + ", ".join(refs) if refs else ""))
+    candidates = [f"{other} via {item}" for item, others in structure.mechanical_candidates(me, con, rid, project,
+                                                                                         visible=visible)
+                  for other in others]
+    candidates += [f"{other} via inferred({batch})" for other, batch in inferred["candidates"] if other in visible]
+    if candidates:
+        lines.append("candidates (not evidence): " + "; ".join(candidates[:10]))
+    return links, lines or ["structure: unclassified"]
+
+
 def show_record(rid, all_projects=False, include_superseded=False, gate_id=None, *, touch=True):
     """Print one visible record in full. Reading never consumes a pending delivery. An ID a merge took
     out of the table is described by ``_show_merged`` under the same fences."""
@@ -4954,6 +5317,8 @@ def show_record(rid, all_projects=False, include_superseded=False, gate_id=None,
             print(f"[show] visible record not found: {rid}")
             return False
         meta, body = _row_to_meta(row)
+        fence_project = meta.get("cwd_origin") if meta.get("scope") == "project" else project_key(Path.cwd())
+        meta["links"], structure_lines = _show_structure(con, rid, meta, fence_project, full=touch)
         if touch:
             con.execute("UPDATE records SET last_accessed=? WHERE id=?", (today(), rid))
             con.commit()
@@ -4963,6 +5328,10 @@ def show_record(rid, all_projects=False, include_superseded=False, gate_id=None,
     print(f"# {meta['id']}")
     _print_fields(meta)
     print("\n" + body, end="" if body.endswith("\n") else "\n")
+    if structure_lines:
+        print("\n## structure")
+        for text in structure_lines:
+            print(text)
     if touch:
         _append_recall_event({
             "at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -5462,7 +5831,7 @@ def history_command(rid, show=None, restore_index=None):
         cwd_origin=entry["cwd_origin"], tags=entry.get("prev_tags"),
         links=entry.get("prev_links"), source=entry["source"],
         requires_consume=bool(pending and pending[0] == "pending"),
-        journal_action="update", headline=entry.get("prev_headline"))
+        journal_action="update", headline=entry.get("prev_headline"), retry_guard=False)
     if done is None:
         return 1
     print(f"[history] restored entry {index} of {rid}")
@@ -6387,7 +6756,7 @@ function show(row){
   for (const [k,v] of Object.entries(row)){
     const dt=document.createElement("dt"); dt.textContent=k;
     const dd=document.createElement("dd");
-    dd.textContent=Array.isArray(v) ? v.join(", ") : (v ?? "");
+    dd.textContent=(Array.isArray(v) ? v.join(", ") : (v ?? "")) + (k === "inferred_topics" ? " (inferred)" : "");
     dl.append(dt,dd);
   }
   d.appendChild(dl);
@@ -6773,6 +7142,7 @@ function renderCooc() {
   if (!counts.length) {
     list.textContent = "주제 정보가 없습니다.";
     $("cooc-detail").replaceChildren();
+    renderInferred();
     return;
   }
   for (const tp of counts) {
@@ -6790,6 +7160,40 @@ function renderCooc() {
     list.appendChild(b);
   }
   renderCoocDetail(coocTopic && COOC.byTopic[coocTopic] ? coocTopic : counts[0].name);
+  renderInferred();
+}
+function renderInferred() {
+  const items = COOC.inferred || [];
+  if (!items.length) return;
+  const list = $("cooc-topics");
+  const head = document.createElement("h2");
+  head.style.marginTop = "16px";
+  head.textContent = "추론 주제 (분류 — 확인된 주제 아님)";
+  list.appendChild(head);
+  for (const tp of items) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "topic-row inferred-topic"; b.dataset.inferred = tp.name;
+    const nm = document.createElement("span"); nm.className = "name"; nm.textContent = tp.name;
+    const ct = document.createElement("span"); ct.className = "count"; ct.textContent = tp.count + "건 · 추론";
+    b.append(nm, ct);
+    b.addEventListener("click", () => {
+      const d = $("cooc-detail"); d.replaceChildren();
+      const h = document.createElement("h2");
+      h.textContent = tp.name + " · 추론 주제의 원기록 " + tp.count + "건";
+      d.appendChild(h);
+      for (const rid of tp.records) {
+        const r = GN.get(rid);
+        if (!r) continue;
+        const line = document.createElement("button");
+        line.type = "button"; line.className = "rec-line"; line.title = rid;
+        const code = document.createElement("code"); code.textContent = r.type + " · " + r.tier;
+        line.append(code, " ", r.headline || rid);
+        line.addEventListener("click", () => { closeCooc(); show(r); $("detail").scrollIntoView(); });
+        d.appendChild(line);
+      }
+    });
+    list.appendChild(b);
+  }
 }
 function openCooc() { $("list-view").hidden = true; $("cooc-view").hidden = false; renderCooc(); $("cooc-back").focus(); }
 function closeCooc() { $("cooc-view").hidden = true; $("list-view").hidden = false; $("open-cooc").focus(); }
@@ -6813,7 +7217,7 @@ def _browse_meta(text):
     return value
 
 
-def _browse_graph(all_rows):
+def _browse_graph(all_rows, fence=None):
     """Strong record-to-record edges for the browse page's connection view.
 
     Canonical/superseded references become one ``canon`` edge from the
@@ -6821,7 +7225,9 @@ def _browse_graph(all_rows):
     at it; ``links`` entries naming another embedded record become ``link``
     edges. References to records that are not embedded are counted as
     missing (canonical/superseded only — loose link strings such as
-    ``commit:...`` are not record references). Bodies never enter the payload.
+    ``commit:...`` are not record references). A ``related:<id>`` link (memory-system
+    D-89) is a ``link`` edge to ``<id>``; with ``fence``, only when both ends are in it.
+    Bodies never enter the payload.
     """
     ids = {row.get("id") for row in all_rows if row.get("id")}
     edges, seen = [], set()
@@ -6856,7 +7262,11 @@ def _browse_graph(all_rows):
             elif target != own:
                 missing["canonical"] += 1
         for entry in row.get("links") or []:
-            if isinstance(entry, str):
+            if isinstance(entry, str) and entry.startswith("related:"):
+                target = entry[len("related:"):]
+                if fence is None or (own in fence and target in fence):
+                    add(own, target, "link")
+            elif isinstance(entry, str):
                 add(own, entry, "link")
     return {"edges": edges, "missing": missing}
 
@@ -6919,6 +7329,94 @@ def _browse_cooc(con, db_rows):
             "topics": [{"name": n, "count": c} for n, c in top], "byTopic": by_topic}
 
 
+def _browse_structure(con):
+    """``(fence ids, inferred topic list)`` of the current project for the browse page (D-92):
+    inferred topics carry record ids and counts only."""
+    import structure
+    me = _this_module()
+    try:
+        pkey = project_key(Path.cwd())
+        fence = structure.fence_ids(me, con, pkey)
+        members = structure.inferred_members(me, con, pkey, visible=fence)
+    except sqlite3.Error:
+        return set(), []
+    ranked = sorted(members.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:30]
+    return fence, [{"name": name, "count": len(ids), "records": ids[:100]} for name, ids in ranked]
+
+
+def _same_topic_notice(topics, cwd_origin):
+    """One stderr line naming up to three active records of this project already under a given subject
+    topic (memory-system D-90); the write is never blocked."""
+    import structure
+    names = structure.subject_topics(list(topics or []))
+    if not names or not DB.exists():
+        return
+    try:
+        con = get_con()
+        try:
+            project = cwd_origin or project_key(Path.cwd())
+            found = []
+            for name in names:
+                for (rid,) in con.execute(
+                        "SELECT r.id FROM record_topics t JOIN records r ON r.id=t.record_id WHERE t.topic=? "
+                        "AND r.status='active' AND r.scope='project' AND r.cwd_origin=? ORDER BY r.updated DESC LIMIT 3",
+                        (name.strip().casefold(), project)):
+                    if rid not in found:
+                        found.append(rid)
+        finally:
+            con.close()
+    except (sqlite3.Error, SystemExit):
+        return
+    if found:
+        sys.stderr.write(f"[topic] same topic: {', '.join(found[:3])} — update with supersede if this replaces one\n")
+
+
+def structure_command(args):
+    """``mem structure report|select|batches`` (memory-system D-91..D-93); read-only."""
+    import structure
+    me = _this_module()
+    if not DB.exists():
+        print("(store missing)")
+        return 1
+    pkey = project_key(Path.cwd())
+    if args.structure_cmd == "report":
+        def read(con):
+            con.execute("PRAGMA query_only=ON")
+            return structure.report(me, con, pkey, split=args.split, recent=args.recent)
+        doc = _one_committed_state(read)
+        if args.json:
+            print(json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2))
+            return 0
+        s = doc["structure"]
+        for name in ("projectActive", "preDec10Active", "sinceDec10Active", "sinceDecRecentActive"):
+            c = s[name]
+            unclassified = (c["unclassifiedUnreviewed"] + c["unclassifiedReviewed"] + c["unclassifiedSkipped"]
+                            + c["unclassifiedFailed"])
+            print(f"[structure] {name}: {c['count']} · topic {c['withSubjectTopic']} (inferred only "
+                  f"{c['withInferredTopicOnly']}) · history {c['withVerifiedHistory']} · link {c['withExplicitLink']} · "
+                  f"candidate only {c['withCandidateOnly']} · unclassified {unclassified} "
+                  f"(unreviewed {c['unclassifiedUnreviewed']}, skipped {c['unclassifiedSkipped']}, "
+                  f"failed {c['unclassifiedFailed']})")
+        print(f"[structure] batches {s['inferredBatches']} · topic groups {s['subjectTopicGroups']} "
+              f"(2+ records {s['groupsWithTwoPlus']}, several types {s['groupsMultiType']}, with past {s['groupsWithPast']})")
+        return 0
+    if args.structure_cmd == "select":
+        limit = max(1, min(int(args.limit), 200))
+        ids = _one_committed_state(lambda con: structure.select_unclassified(
+            me, con, pkey, limit=limit, order=args.order, include_reviewed=args.include_reviewed))
+        print(json.dumps(ids) if args.json else "\n".join(ids))
+        return 0
+    rows = _one_committed_state(lambda con: structure.batches(con, pkey))
+    if not rows:
+        print("(no classification batches in this project)")
+        return 0
+    for batch, mode, topics_n, candidates_n, reviews_n, first in rows:
+        undo = f"mem tidy-undo {batch}" + (f" (classification only: mem tidy-undo {batch} --classification-only)"
+                                           if mode == "conversation" else "")
+        print(f"{batch} [{mode}] topics {topics_n} · candidates {candidates_n} · reviewed {reviews_n} · {first} — {undo}")
+    return 0
+
+
 def browse(out=None):
     """Write an offline HTML page to browse every record's metadata (read-only).
 
@@ -6950,15 +7448,28 @@ def browse(out=None):
             except sqlite3.Error:
                 # Keep the list available without guessing membership or showing a false zero.
                 cooc = None
+            fence, inferred_rows = _browse_structure(con)
+            if cooc is not None:
+                cooc["inferred"] = inferred_rows
         finally:
             con.close()
     except (OSError, sqlite3.Error) as exc:
         print(f"  (browse unreadable: {type(exc).__name__})")
         return None
+    inferred_of_row = {}
+    for entry in inferred_rows:
+        for rid in entry["records"]:
+            inferred_of_row.setdefault(rid, []).append(entry["name"])
     for row in rows:
         for column in _BROWSE_LIST_COLUMNS:
             if isinstance(row.get(column), str):
                 row[column] = _browse_meta(row[column])
+        if isinstance(row.get("links"), list):
+            # A related: link shows only while its target passes the current-read fence (D-92).
+            row["links"] = [item for item in row["links"] if not (
+                isinstance(item, str) and item.startswith("related:") and item[len("related:"):] not in fence)]
+        if row.get("id") in inferred_of_row:
+            row["inferred_topics"] = inferred_of_row[row["id"]]
     graveyard = STORE / "deleted-records.jsonl"
     grave_rows = []
     if graveyard.exists():
@@ -6977,7 +7488,8 @@ def browse(out=None):
                                    "_canonical": entry.get("_canonical")})
         except OSError:
             grave_rows = []
-    payload = json.dumps({"rows": [*rows, *grave_rows], "graph": _browse_graph([*rows, *grave_rows]), "cooc": cooc},
+    payload = json.dumps({"rows": [*rows, *grave_rows], "graph": _browse_graph([*rows, *grave_rows], fence=fence),
+                          "cooc": cooc},
                          ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
     page = _BROWSE_PAGE.replace("__ROWS_JSON__", payload)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -11098,7 +11610,7 @@ def _cli_main():
     n.add_argument("--requires-consume", action="store_true")
 
     r = sub.add_parser("recall", help="Recall matching memory")
-    r.add_argument("query")
+    r.add_argument("query", nargs="?", default="", help="Search words (optional with --topic)")
     r.add_argument("--tier", choices=TIERS)
     r.add_argument("--scope", choices=SCOPES)
     r.add_argument("--all", action="store_true", help="Search all cwd scopes (default: current cwd)")
@@ -11257,6 +11769,20 @@ def _cli_main():
     ta.add_argument("--cwd", default=None, help="project folder (default: input cwd or current)")
     tu = sub.add_parser("tidy-undo", help="Undo one tidy-apply batch without deleting anything")
     tu.add_argument("batch")
+    tu.add_argument("--classification-only", action="store_true",
+                    help="Remove only this batch's inferred classification in this project (records unchanged)")
+    stc = sub.add_parser("structure", help="Memory structure report and classification batches (read-only)")
+    stc_sub = stc.add_subparsers(dest="structure_cmd", required=True)
+    stc_report = stc_sub.add_parser("report", help="Topic, history, link and unclassified counts (no ids or text)")
+    stc_report.add_argument("--json", action="store_true")
+    stc_report.add_argument("--split", default="2026-12-10")
+    stc_report.add_argument("--recent", default="2026-12-15")
+    stc_select = stc_sub.add_parser("select", help="Unclassified record ids, oldest first")
+    stc_select.add_argument("--limit", type=int, default=40)
+    stc_select.add_argument("--order", choices=("oldest", "newest"), default="oldest")
+    stc_select.add_argument("--include-reviewed", action="store_true")
+    stc_select.add_argument("--json", action="store_true")
+    stc_sub.add_parser("batches", help="This project's classification batches and their undo commands")
     du = sub.add_parser("duplicates",
                         help="Current-project duplicate candidates with their evidence (read-only)")
     du.add_argument("--out", help="New private review page (default: user state folder)")
@@ -11369,6 +11895,7 @@ def _cli_main():
                       requires_consume=args.requires_consume, journal_action="add",
                       headline=args.headline, aliases=args.alias, entities=args.entity,
                       artifact_refs=args.artifact_ref)
+        _same_topic_notice(args.topic, args.cwd_origin if args.scope == "project" else "global")
         if args.tier == "durable" and args.type == "preference":
             write_preference(args.scope, args.body, subject=args.source,
                              session_evidence=main_evidence,
@@ -11379,6 +11906,8 @@ def _cli_main():
         write_record("working", "project", args.type, args.body,
                      requires_consume=args.requires_consume, journal_action="note")
     elif args.cmd == "recall":
+        if not str(args.query or "").strip() and not args.topic:
+            ap.error("recall needs a query, or --topic without one")
         try:
             recall(args.query, tier=args.tier, scope=args.scope,
                    cwd=not args.all, sessions=args.sessions, limit=args.limit,
@@ -11491,6 +12020,8 @@ def _cli_main():
     elif args.cmd == "tidy-undo":
         import tidy_apply
         sys.exit(tidy_apply.undo_command(sys.modules[__name__], args))
+    elif args.cmd == "structure":
+        sys.exit(structure_command(args))
     elif args.cmd == "duplicates":
         import duplicate_candidates
         sys.exit(duplicate_candidates.run(sys.modules[__name__], out=args.out, summary_only=args.summary))
