@@ -505,8 +505,7 @@ class ShowTests(unittest.TestCase):
         self.assertNotEqual(target.name, 'analysis')             # not written into a folder it did not make
         self.assertEqual(sorted(p.name for p in foreign.iterdir()), ['notes.txt'])
         self.assertEqual((target / '영상' / 'clip.mp4').read_bytes(), self.video)
-        fixed = target.parent / D.STORE / report['bundle']['id'] / 'v' / laptop['version_id']
-        self.assertEqual(laptop['url'], 'file://' + str(fixed) + '/%EB%B6%84%EC%84%9D%20%EA%B2%B0%EA%B3%BC.html')
+        self.assertEqual(laptop['url'], 'file://' + str(target) + '/%EB%B6%84%EC%84%9D%20%EA%B2%B0%EA%B3%BC.html')
         again = self.show_json(str(self.page))['bundle']['laptop']
         self.assertEqual(again['dir'], laptop['dir'])             # the same hand-over reuses its folder
 
@@ -729,7 +728,7 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(D.content_manifest(copy, files)['version_id'], version)     # same content, same version
         fixed = f'{D.STORE}/{rid}/v/{version}/분석 결과.html'
         base = (self.laptop_home / 'agent_delivery').resolve()
-        self.assertEqual(laptop['url'], 'file://' + str(base) + '/' + quote(fixed))  # the link names this version
+        self.assertEqual(laptop['url'], 'file://' + str(base) + '/' + quote(f'analysis/분석 결과.html'))  # the alias names it
         self.assertEqual(os.readlink(self.laptop_home / 'agent_delivery' / 'analysis'), f'{D.STORE}/{rid}/v/{version}')
         state = self.delivery(rid)
         self.assertEqual((state['schema'], state['delivery_id'], state['artifact_id']),
@@ -753,6 +752,38 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(manifest['source']['sha256'], hashlib.sha256(self.entry_text.encode('utf-8')).hexdigest())
         self.assertNotIn(str(self.laptop_home), json.dumps(state['artifact_id']))
         self.assertEqual(bundle['laptop_current']['version_id'], version)
+
+    def test_the_laptop_link_names_the_alias_path_and_the_record_keeps_the_fixed_path(self):
+        """The link a person is given names the alias path; the recorded open path stays the version's own."""
+        self.laptop_config()
+        done = self.run_show(str(self.page), '--name', 'analysis')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        rid = self.registered_id()
+        base = (self.laptop_home / 'agent_delivery').resolve()
+        expected = 'file://' + str(base) + '/' + quote('analysis/분석 결과.html')
+        self.assertIn('Link (laptop file): ' + expected, done.stdout)
+        status = self.show_json('--status', rid)['bundles'][0]
+        self.assertEqual(status['laptop']['url'], expected)
+        self.assertEqual(status['laptop_current']['url'], expected)
+        state = self.delivery(rid)
+        fixed = f"{D.STORE}/{rid}/v/{state['verified']['version_id']}/분석 결과.html"
+        self.assertEqual(state['verified']['open'], fixed)          # other programs read the fixed path
+        self.assertEqual(status['laptop_current']['open'], fixed)
+
+    def test_the_laptop_link_stays_fixed_when_no_alias_points_at_the_version(self):
+        """No name alias at this version: the link people are given stays the version's fixed path."""
+        self.laptop_config()
+        report = self.show_json(str(self.page), '--name', 'analysis', extra={
+            'FAKE_SSH_RECV_FROM': 'place_alias || return 1',
+            'FAKE_SSH_RECV_TO': ': || return 1'})['bundle']          # the alias is never placed
+        laptop, rid = report['laptop'], report['id']
+        self.assertEqual(laptop['state'], 'arrived')
+        base = (self.laptop_home / 'agent_delivery').resolve()
+        self.assertFalse((base / 'analysis').exists())              # no alias was placed
+        state = self.delivery(rid)
+        fixed = f"{D.STORE}/{rid}/v/{laptop['version_id']}/분석 결과.html"
+        self.assertEqual(laptop['url'], 'file://' + str(base) + '/' + quote(fixed))
+        self.assertEqual(state['verified']['open'], fixed)
 
     def test_same_size_other_bytes_fail_the_check_and_every_checked_copy_stays(self):
         self.laptop_config()
@@ -1234,7 +1265,7 @@ class ShowTests(unittest.TestCase):
                 done = self.run_show(str(deck))
                 self.assertNotIn('Laptop: arrival confirmed', done.stdout)
                 self.assertIn('Laptop: the last verified copy still opens: file://', done.stdout)
-                self.assertIn(f'/v/{older}/index.html', done.stdout)
+                self.assertIn(f'/{name}/index.html', done.stdout)      # the alias points at the older version
                 state = self.delivery(rid)
                 self.assertEqual((state['verified']['version_id'], state['last_success_at']), (older, success))
                 self.assertEqual((state['versions'][newer]['openable'], state['versions'][older]['openable']), (False, True))
@@ -1702,7 +1733,8 @@ class ShowTests(unittest.TestCase):
                 status = self.show_json('--status', rid)['bundles'][0]
                 self.assertEqual(status['laptop_current']['version_id'], ra['version_id'])
                 row = self.row_of(rid)                                          # the list another page writes
-                self.assertIn(f'/v/{ra["version_id"]}/', row)
+                self.assertIn(f'href="{name}/', row)                             # the alias points at that version
+                self.assertNotIn(f'/v/{ra["version_id"]}/', row)
                 self.assertIn('href=', row)
 
     def test_a_send_ending_after_a_later_one_published_names_the_later_one(self):
@@ -2313,7 +2345,7 @@ class ShowTests(unittest.TestCase):
         rid = self.show_json('--status', 'names')['bundles'][0]['id']
         self.assertEqual(self.opened(rid, report['version_id'], 'quo"te.txt'), b'content of quo"te.txt')
 
-    def test_the_list_links_only_a_checked_copy_by_its_fixed_path(self):
+    def test_the_list_links_a_checked_copy_by_name_path_when_the_alias_points_there(self):
         laptop = {'ssh_host': 'localhost', 'dir': '~/agent_delivery'}
         bundle = {'id': 'abcdef12', 'name': 'analysis', 'source': str(self.page), 'entry': '분석 결과.html', 'page': None,
                   'updated': time.time(), 'files': 6, 'bytes': 4436}
@@ -2342,7 +2374,8 @@ class ShowTests(unittest.TestCase):
         one = result['version_id']
         self.assertEqual(result['state'], 'arrived')
         self.assertIn('On laptop ✓', row)
-        self.assertIn(f'href="{D.STORE}/abcdef12/v/{one}/', row)
+        self.assertIn('href="analysis/', row)
+        self.assertNotIn(f'href="{D.STORE}/abcdef12/v/{one}/', row)
         # Edited there: it still opens, as an edited copy, and the list does not call it arrived.
         published = self.laptop_home / 'agent_delivery' / D.STORE / 'abcdef12' / 'v' / one / 'notes.txt'
         published.write_text('edited on the laptop', encoding='utf-8')
@@ -2350,14 +2383,16 @@ class ShowTests(unittest.TestCase):
         self.assertEqual((result['state'], result['current']['version_id']), ('mismatch', one))
         self.assertIn('Last verified copy', row)
         self.assertNotIn('On laptop ✓', row)
-        self.assertIn(f'href="{D.STORE}/abcdef12/v/{one}/', row)
+        self.assertIn('href="analysis/', row)
+        self.assertNotIn(f'href="{D.STORE}/abcdef12/v/{one}/', row)
         (self.page / 'notes.txt').write_text('changed', encoding='utf-8')
         result, row = deliver('flip')                       # a newer copy failed: the checked one still opens
         self.assertEqual((result['state'], result['current']['version_id']), ('mismatch', one))
         self.assertNotEqual(result['version_id'], one)
         self.assertIn('Last verified copy', row)
         self.assertNotIn('On laptop ✓', row)
-        self.assertIn(f'href="{D.STORE}/abcdef12/v/{one}/', row)
+        self.assertIn('href="analysis/', row)
+        self.assertNotIn(f'href="{D.STORE}/abcdef12/v/{one}/', row)
         (published.parent / 'style.css').unlink()          # now nothing whole is there: no link, copy incomplete
         result, row = deliver('flip')
         self.assertEqual((result['state'], result['current']), ('mismatch', None))

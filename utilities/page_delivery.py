@@ -1445,7 +1445,11 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         lines += ['place_list() { if [ -z "$pk" ]; then i=none; elif [ "$pk" = legacy ]; then i=legacy; '
                   'elif [ "$pk" = "$ver" ] && [ "$publish" = 1 ]; then i=ok; else i=kept; fi; '
                   '[ -f "$ctl/index-$i.html" ] || i=none; [ -f "$ctl/index-$i.html" ] || return 0; '
-                  f'sed "s/{token}/$pk/g" "$ctl/index-$i.html" > "$wk/index.html" || {{ echo @@index-failed; return 0; }}; '
+                  # when the alias points at the version that opens, the list links it by its name path
+                  'if [ -L "$name" ] && [ "$(readlink "$name")" = "$store/v/$pk" ]; then '
+                  f'sed "s/{token}/$pk/g; s|href=\\"{STORE}/{marker}/v/$pk/|href=\\"$name/|g" "$ctl/index-$i.html" > "$wk/index.html" || {{ echo @@index-failed; return 0; }}; '
+                  'else '
+                  f'sed "s/{token}/$pk/g" "$ctl/index-$i.html" > "$wk/index.html" || {{ echo @@index-failed; return 0; }}; fi; '
                   f'if [ -L {list_path} ] || {{ [ -e {list_path} ] && ! head -c 4096 {list_path} 2>/dev/null '
                   f'| grep -q {index_page.MARK}; }}; then echo @@index-taken; '
                   f"elif put \"$wk/index.html\" {list_path} '</html>'; then echo @@index-ok; else echo @@index-failed; fi; }}"]
@@ -1561,7 +1565,9 @@ def _receive_script(base_dir: str, name: str, marker: str, version_id: str, bund
         # the state, the alias or this send's own record could not be written whole: it did not arrive (what it
         # published stays; the next send finds it there)
         '[ "$bad" = 0 ] || exit 1',
-        'echo "$out"', 'printf \'@@pick\\t%s\\t%s\\t%s\\n\' "$pk" "$po" "$reach"',
+        # whether the name alias points at the version that opens, read from the link itself
+        'ali=0; [ -L "$name" ] && [ "$(readlink "$name")" = "$store/v/$pk" ] && ali=1; '
+        'echo "$out"', 'printf \'@@pick\\t%s\\t%s\\t%s\\t%s\\n\' "$pk" "$po" "$ali" "$reach"',
         '[ "$publish" = 1 ] || [ "$changed" = 1 ] || [ "$mode" = conflict ] || [ "$torn" = 0 ] || exit 4',
     ]
     return '\n'.join(lines)
@@ -1849,16 +1855,18 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     checked, found, outcome, pick = None, {'missing': [], 'mismatched': [], 'extra': []}, None, None
     for line in output.get('out', b'').decode('utf-8', 'replace').split('\n'):
         if line.startswith('@@pick\t'):
-            # <version that opens>\t<its open path, as JSON>\t<the latest hand-over among the checked records seen>
+            # <version that opens>\t<its open path, as JSON>\t<the name alias points at it>\t<the latest hand-over seen>
             key, _, rest = line[len('@@pick\t'):].partition('\t')
-            opens, cut, reach = rest.rpartition('\t')
-            if not cut:
-                opens, reach = rest, ''
+            head, cut, reach = rest.rpartition('\t')
+            opens, sep, ali = head.rpartition('\t') if cut else ('', '', '')
+            if not sep or ali not in ('0', '1'):
+                opens, ali = head, '0'
             try:
                 opens = json.loads(opens) if key else None
             except ValueError:
                 opens = None
-            pick = ((key, opens) if key and isinstance(opens, str) else ('', None)), int(reach) if reach.isdigit() else 0
+            pick = ((key, opens, ali == '1') if key and isinstance(opens, str) else ('', None, False)), \
+                int(reach) if reach.isdigit() else 0
         elif pages and line.startswith('@@index-'):
             placed = line[len('@@index-'):]
             index_state = ({'state': 'written', 'url': url('index.html')} if placed == 'ok'
@@ -1869,9 +1877,14 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
             found[line.split('\t', 1)[0][2:]].append(line.split('\t', 1)[1])
         elif line in ('@@placed', '@@failed', '@@conflict', '@@changed'):
             outcome = line
+    pick_key, pick_aliased = '', False
     if pick is not None:      # what the laptop found whole and opens now (none: nothing whole), and how far it saw
-        (key, opens), reach = pick
-        kept = {'current': {'version_id': key, 'url': url(opens), 'open': opens} if key else None,
+        (key, opens, aliased), reach = pick
+        pick_key, pick_aliased = key, aliased
+        # The link a person is given names the version by its name path when the alias points at it;
+        # the recorded open path stays the version's own.
+        shown = url(f'{name}/{entry}') if aliased else url(opens) if key else None
+        kept = {'current': {'version_id': key, 'url': shown, 'open': opens} if key else None,
                 'current_seen': reach}
     if process.returncode == 5:
         return _with_index({'state': 'missing', 'reason': 'unsafe', **facts, **kept}, index_state)
@@ -1885,7 +1898,8 @@ def copy_to_laptop(laptop: dict, bundle: dict, root: Path, files: dict[str, int]
     result = {'dir': remote_dir, 'matched': matched, 'expected': len(expected), 'bytes': total, 'extra': extra,
               't': time.time(), **facts}
     if outcome == '@@placed':
-        result.update(state='arrived', url=url(fixed(version_id)), **kept)
+        shown = f'{name}/{entry}' if pick_aliased and pick_key == version_id else fixed(version_id)
+        result.update(state='arrived', url=url(shown), **kept)
     elif outcome == '@@changed':
         result.update(state='mismatch', device_changes={
             'changed': found['mismatched'][:10], 'missing': found['missing'][:10], 'extra': found['extra'][:10]}, **kept)
