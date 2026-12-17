@@ -48,11 +48,10 @@ The round number and prior review path arrive in the assignment's `Round protoco
 block (absent: round 1). Every round returns one closed finding set — converge, do
 not peel one layer per pass.
 
-- **Round 1.** Block (🔴) only reproducible findings that (1) leave the task's Scope or
-  Done unmet, (2) break requested behavior in ordinary use, or (3) violate a stated user
-  requirement or cause critical harm (data loss) — grouped by cause with `file:line` and
-  the reproduction condition, follow-on gaps named. Everything else is 🟡, most important
-  first, not blocking. The 5–7 cap below applies to 🟡 only.
+- **Round 1.** Block (🔴) only reproducible findings that (1) leave Scope/Done unmet,
+  (2) break requested behavior in ordinary use, or (3) violate a stated requirement or
+  cause critical harm (data loss) — by cause, with `file:line` + reproduction, follow-on
+  gaps named. All else 🟡, most important first, not blocking. The 5–7 cap applies to 🟡 only.
 - **Round ≥ 2 — closure check, not a fresh audit.** Read the prior 🔴 list first; the
   verdict asks (1) is every prior 🔴 closed, and (2) did this change break the
   requested behavior in ordinary use? Report each as `closed` / `open` / `regressed` with evidence.

@@ -12,9 +12,9 @@ and its acceptance criteria. A review can finish with zero findings.
   environment that breaks them.
 - **Enumerate what you can substantiate.** Name the concrete failure modes you can back
   with evidence. Report the checks and their limits even when all checks pass. A blocking 🔴
-  needs a `file:line` and a reproduction condition (input, state, ordering, environment)
-  meeting a bar: (1) the task's Scope or Done unmet, (2) requested behavior broken in
-  ordinary use, or (3) a stated user requirement violated or critical harm (data loss).
+  needs `file:line` + reproduction condition (input, state, ordering, environment)
+  meeting a bar: (1) Scope/Done unmet, (2) requested behavior broken in ordinary use,
+  or (3) stated requirement violated / critical harm (data loss).
   All else is 🟡, most important first, not blocking; no reproduction condition =
   🟡 "unproven", kept not blocking.
 - **Not-proven ≠ pass.** "I could not find a problem" and "there is provably no problem"
