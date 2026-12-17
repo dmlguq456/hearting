@@ -16,13 +16,95 @@ const PREF_KEYS=['allocation_owner_pref','allocation_worker_pref'];
 const NUMERIC_CHOICE_KEYS=['allocation_pref_weight','allocation_share_claude','allocation_share_codex','allocation_share_opencode'];
 const names={side_width:'width',bottom_rows:'height'};
 const units={side_width:'cols',bottom_rows:'rows',allocation_window:'attempts',allocation_gate:'%',steward_max:'people'};
-const equal=(a,b)=>a===b||Array.isArray(a)&&Array.isArray(b)&&a[0]===b[0]&&a[1]===b[1];
+const equal=(a,b)=>a===b||Array.isArray(a)&&Array.isArray(b)&&a.length===b.length&&a.every((v,i)=>v===b[i]);
 const changed=(s,k)=>!equal(s.base[k],s.value[k]);
 const edits=s=>Object.keys(s.value).filter(k=>changed(s,k));
 const profileKey=(h,p)=>h+'/profile/'+p;
 const followKey=(h,target)=>h+'/follow/'+target;
 const windowKey=h=>h+'/context-window';
 const text=(s,key,fallback)=>s.labels?.['gear_'+key]||s.labels?.[key]||fallback||key.replaceAll('_',' ');
+// The per-tier candidate bands (profiles.<grade>.primary/relief/last_resort plus the
+// relief threshold), held as flat value keys so the existing draft/save machinery
+// carries them: band keys hold harness lists, the promote key holds the threshold.
+const TIER_GRADES=['deep','balanced-deep','balanced','light','mini'];
+const TIER_BANDS=['primary','relief','last_resort'];
+const TIER_CYCLE=[...TIER_BANDS,'none'];
+const TIER_THRESHOLDS=[5,10,15,20,30,50];
+const TIER_GRADES_BY_LEN=[...TIER_GRADES].sort((a,b)=>b.length-a.length);
+const tierBandKey=(g,b)=>'allocation_tier_'+g+'_'+b;
+const tierThresholdKey=g=>'allocation_tier_'+g+'_promote';
+function parseTierKey(key){
+  if(typeof key!=='string'||!key.startsWith('allocation_tier_'))return null;
+  const rest=key.slice('allocation_tier_'.length);
+  for(const g of TIER_GRADES_BY_LEN){
+    if(!rest.startsWith(g+'_'))continue;
+    const tail=rest.slice(g.length+1);
+    if(tail==='promote')return {grade:g,threshold:true};
+    if(TIER_BANDS.includes(tail))return {grade:g,band:tail};
+    return null;
+  }
+  return null;
+}
+const tierValueKeys=g=>[...TIER_BANDS.map(b=>tierBandKey(g,b)),tierThresholdKey(g)];
+function tierBandOf(s,g,h,src){
+  const values=src||s.value;
+  for(const b of TIER_BANDS)if((values[tierBandKey(g,b)]||[]).includes(h))return b;
+  return 'none';
+}
+function bandWord(s,band){
+  return band==='none'?text(s,'tier_unused','Not used'):text(s,'tier_'+band,band);
+}
+function tierThresholdText(s,v){
+  return !v?text(s,'none','None'):String(v)+'%';
+}
+function tierGradeChanged(s,g){
+  return TIER_BANDS.some(b=>!equal(s.base[tierBandKey(g,b)],s.value[tierBandKey(g,b)]))||
+    s.base[tierThresholdKey(g)]!==s.value[tierThresholdKey(g)];
+}
+function tierGradeSummary(s,g){
+  const parts=[];
+  for(const b of TIER_BANDS){
+    const list=s.value[tierBandKey(g,b)]||[];
+    if(!list.length)continue;
+    const th=s.value[tierThresholdKey(g)];
+    parts.push(b==='relief'&&th?fill(text(s,'tier_relief_below','Relief (below {value}%)'),{value:th})+' '+list.join(' · '):
+      bandWord(s,b)+' '+list.join(' · '));
+  }
+  return parts.join(' │ ')||'—';
+}
+function tierSummary(s){
+  const parts=[];
+  for(const b of ['relief','last_resort'])for(const h of Object.keys(harnesses)){
+    const grades=TIER_GRADES.filter(g=>(s.value[tierBandKey(g,b)]||[]).includes(h));
+    if(grades.length)parts.push(grades.join(' · ')+': '+h+' '+bandWord(s,b));
+  }
+  return parts.join(' · ')||'—';
+}
+function tierHarnesses(s,g){
+  const placed=TIER_BANDS.flatMap(b=>s.value[tierBandKey(g,b)]||[]);
+  const enabled=Array.isArray(s.policyData?.enabled)?s.policyData.enabled:Object.keys(harnesses);
+  return [...enabled,...Object.keys(harnesses).filter(h=>placed.includes(h)&&!enabled.includes(h))]
+    .filter(h=>harnesses[h]);
+}
+function tierThresholdOptions(s,g){
+  return [...new Set([0,...TIER_THRESHOLDS,s.base[tierThresholdKey(g)],s.value[tierThresholdKey(g)]])]
+    .filter(Number.isInteger).sort((a,b)=>a-b);
+}
+function loadTiers(s,profiles){
+  if(!profiles||typeof profiles!=='object')return;
+  let any=false;
+  for(const g of TIER_GRADES){
+    const p=profiles[g];if(!p||typeof p!=='object')continue;
+    any=true;
+    for(const b of TIER_BANDS){
+      const v=Array.isArray(p[b])?p[b].filter(h=>typeof h==='string'):[] ;
+      s.base[tierBandKey(g,b)]=[...v];s.value[tierBandKey(g,b)]=[...v];
+    }
+    const th=Number.isInteger(p.promote_relief_below)?p.promote_relief_below:0;
+    s.base[tierThresholdKey(g)]=th;s.value[tierThresholdKey(g)]=th;
+  }
+  if(any)s.tierLoaded=true;
+}
 const home=s=>!s.page&&!s.pick&&s.query==null;
 const itemName=(s,key)=>text(s,names[key]||key);
 const harnessTitle=(s,page)=>harnesses[page]||text(s,page);
@@ -34,6 +116,7 @@ function create(before,labels={}){
     models:null,fleetBefore:null,decoder:new StringDecoder('utf8'),saved:[],failed:[],
     policyData:null,policyDraft:null,policyCaret:0,policyOpen:false,policySaving:false,
     policyFailed:false,policyColumns:60,policyGoal:null,policyRows:null,editorScroll:null,_editorView:null,
+    tierLoaded:false,tierGrade:'',
     sceneOpen:false,sceneReturn:'settings',sceneOffset:0,scenePage:10};
 }
 const numText=v=>{const t=String(Number(v));return t.includes('.')||/[eE]/.test(t)?t:t+'.0';};
@@ -81,6 +164,7 @@ function loaded(s,kind,result){
     s.fleetBefore=values||false;
     if(values)for(const k of fleetKeys)s.base[k]=s.value[k]=values[k];
     if(result?.policy)s.policyData=result.policy;
+    if(result?.policy?.profiles)loadTiers(s,result.policy.profiles);
   }else{
     s.models=values||false;
     for(const [h,data] of Object.entries(s.models)){
@@ -93,6 +177,9 @@ function loaded(s,kind,result){
 }
 function format(s,key,value){
   if(value==null)return '—';
+  const tp=parseTierKey(key);
+  if(tp)return tp.threshold?tierThresholdText(s,value):
+    Array.isArray(value)&&value.length?value.join(' · '):'—';
   if(Array.isArray(value))return value.join('@');
   if(key.endsWith('/context-window'))return tokens(value)+' '+text(s,'tokens');
   if(key==='steward_interval'){
@@ -116,8 +203,22 @@ function rowsFor(s,page){
     const previewName=previewCount?fill(previewTpl,{count:previewCount}):
       previewTpl.replace('{count}개 ','').replace('{count} scenes, ','').replace('{count}','').trim();
     return [...pages.allocation.map(field),
+      {key:'allocation_tiers',page,name:text(s,'allocation_tiers','Tier candidates'),group:'allocation',
+       tiers:true,locked:!s.tierLoaded,summary:tierSummary(s),
+       dirty:TIER_GRADES.some(g=>tierGradeChanged(s,g))},
       {key:'allocation_policy',page,name:policySummary(s),group:'allocation',policy:true},
       {key:'allocation_preview_all',page,name:previewName,group:'allocation',previewAll:true}];
+  }
+  if(page==='tiers')return TIER_GRADES.map(g=>({key:'allocation_tier_'+g,page,name:g,
+    group:'allocation_tiers',tierList:g,summary:tierGradeSummary(s,g),dirty:tierGradeChanged(s,g)}));
+  if(page==='tier'){
+    if(!TIER_GRADES.includes(s.tierGrade))return [];
+    const g=s.tierGrade;
+    return [...tierHarnesses(s,g).map(h=>({key:'allocation_tier_'+g+'_'+h,page,name:h,
+        group:'allocation_tiers',tierGrade:g,tierHarness:h,
+        dirty:tierBandOf(s,g,h)!==tierBandOf(s,g,h,s.base)})),
+      {key:tierThresholdKey(g),page,name:text(s,'tier_threshold','Switch-to-relief threshold'),
+       group:'allocation_tiers',tierGrade:g,tierThreshold:true,options:tierThresholdOptions(s,g)}];
   }
   if(pages[page])return pages[page].map(field);
   if(!page){
@@ -160,6 +261,8 @@ function back(s){
   else if(s.pick?.model){
     const model=s.pick.model;s.pick.model=null;s.index=findIndex(items(s),r=>r.name===model);
   }else if(s.pick){s.index=s.pick.index;s.pick=null;}
+  else if(s.page==='tier'){const g=s.tierGrade;s.page='tiers';s.tierGrade='';s.index=findIndex(rowsFor(s,'tiers'),r=>r.tierList===g);}
+  else if(s.page==='tiers'){s.page='allocation';s.index=findIndex(rowsFor(s,'allocation'),r=>r.tiers);}
   else if(s.page){s.index=findIndex(rowsFor(s,''),r=>r.key===s.page);s.page='';}
   else return 'cancel';
 }
@@ -185,6 +288,8 @@ function choose(s,r){
     }
     s.pick=null;s.index=p.index;
   }else if(r.policy){openPolicy(s);}
+  else if(r.tiers){s.page='tiers';s.tierGrade='';s.index=0;}
+  else if(r.tierList){s.tierGrade=r.tierList;s.page='tier';s.index=0;}
   else if(r.previewAll){s.sceneOpen=true;s.sceneReturn='settings';s.sceneOffset=0;}
   else if(r.folder){s.page=r.key;s.index=0;}
   else if(r.profile){
@@ -193,8 +298,20 @@ function choose(s,r){
   }else return adjust(s,r,1);
 }
 function adjust(s,r,step){
-  if(!r||r.locked||r.folder||r.profile||r.policy||r.previewAll)return;
+  if(!r||r.locked||r.folder||r.profile||r.policy||r.previewAll||r.tiers||r.tierList)return;
   const k=r.key;
+  if(r.tierHarness){
+    const g=r.tierGrade,h=r.tierHarness,cur=tierBandOf(s,g,h);
+    const next=TIER_CYCLE[(TIER_CYCLE.indexOf(cur)+step+TIER_CYCLE.length)%TIER_CYCLE.length];
+    if(next!==cur){
+      for(const b of TIER_BANDS){
+        const bk=tierBandKey(g,b),list=s.value[bk]||[];
+        if(list.includes(h))s.value[bk]=list.filter(x=>x!==h);
+      }
+      if(next!=='none')s.value[tierBandKey(g,next)]=[...(s.value[tierBandKey(g,next)]||[]),h];
+    }
+    return;
+  }
   if(r.options){
     const opts=r.options;if(!opts.length)return;
     const i=opts.indexOf(s.value[k]);
@@ -241,7 +358,10 @@ function key(s,k){
   if(!s.pick&&k==='s')return 'save';
   if(home(s)&&k==='d'){
     for(const keys of Object.values(pages))for(const name of keys)s.value[name]=panel.defaults[name];
-    Object.assign(s.value,s.fleetBefore||{});return 'preview';
+    Object.assign(s.value,s.fleetBefore||{});
+    for(const g of TIER_GRADES)for(const tk of tierValueKeys(g))
+      if(tk in s.value)s.value[tk]=Array.isArray(s.base[tk])?[...s.base[tk]]:s.base[tk];
+    return 'preview';
   }
 }
 const measureOf=str=>[...String(str)].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
@@ -418,7 +538,7 @@ function press(s,action){
   const row=items(s)[index];if(!row)return;
   s.index=Number(index);s.offset=0;
   if(op==='enter')return choose(s,row);
-  if(op==='select')return row.folder||row.profile||row.policy||row.previewAll||s.pick||s.query!=null?choose(s,row):undefined;
+  if(op==='select')return row.folder||row.profile||row.policy||row.previewAll||row.tiers||row.tierList||s.pick||s.query!=null?choose(s,row):undefined;
   return adjust(s,row,op==='down'?-1:1);
 }
 function panelValues(s){return Object.fromEntries(Object.keys(panel.defaults).map(k=>[k,s.value[k]]));}
@@ -430,12 +550,17 @@ function modelChange(s,key){
 async function save(s,write){
   const keys=edits(s),fleet=keys.filter(k=>fleetKeys.includes(k)),models=keys.filter(k=>k.includes('/'));
   const panelKeys=keys.filter(k=>k in panel.defaults);
+  // A changed tier sends all four of its lines: a grade the file does not hold yet
+  // (balanced derived from light) is written as the whole block it read as.
+  const tierGrades=[...new Set(keys.map(k=>parseTierKey(k)?.grade).filter(Boolean))];
+  const tierKeys=tierGrades.flatMap(g=>tierValueKeys(g));
+  const fleetAll=[...fleet,...tierKeys.filter(k=>!fleet.includes(k))];
   s.saving=true;s.failed=[];s.saved=s.saved.filter(k=>!keys.includes(k));
   function done(k){s.base[k]=s.value[k];s.saved.push(k);}
   try{
-    if(fleet.length){
-      const result=await write('fleet-settings',Object.fromEntries(fleet.map(k=>[k,s.value[k]])));
-      for(const k of fleet)if(result.ok||result.committed?.[k]===s.value[k])done(k);
+    if(fleetAll.length){
+      const result=await write('fleet-settings',Object.fromEntries(fleetAll.map(k=>[k,s.value[k]])));
+      for(const k of fleetAll)if(result.ok||equal(result.committed?.[k],s.value[k]))done(k);
       if(result?.policy)s.policyData=result.policy;
     }
     if(models.length){
@@ -611,6 +736,9 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
   const body=[],hits=[],rows=items(s),dirty=edits(s),search=s.query!=null,p=s.pick;
   const index=Math.min(s.index,Math.max(0,rows.length-1)),current=rows[index];
   const title=p?[harnesses[p.page],p.name,(p.model?'2/2 '+t('effort'):'1/2 '+t('model'))].join(' › '):
+    s.page==='tiers'||s.page==='tier'?
+      [t('title','Settings'),t('allocation','Allocation'),t('allocation_tiers','Tier candidates'),
+       s.page==='tier'?s.tierGrade:''].filter(Boolean).join(' › '):
     [t('title','Settings'),s.page&&harnessTitle(s,s.page)].filter(Boolean).join(' › ');
   const notice=s.saving?t('saving','Saving…'):s.failed.length?t('save_failed','Save failed')+' '+s.failed.length:
     dirty.length?'* '+t('unsaved')+' '+dirty.length:'✓ '+t('saved','Saved');
@@ -643,7 +771,7 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
     }
     if(active)selected=lines.length;
     const prefix=(active?'▶':' ')+(r.dirty||k&&changed(s,k)?'*':s.saved.includes(k)?'✓':' ')+' ';
-    const buttons=[],arrow=!p&&!search&&!r.folder&&!r.profile&&!r.locked&&!r.policy&&!r.previewAll;
+    const buttons=[],arrow=!p&&!search&&!r.folder&&!r.profile&&!r.locked&&!r.policy&&!r.previewAll&&!r.tiers&&!r.tierList;
     let value;
     if(p){
       const pair=s.base[p.key],saved=p.model?pair?.[0]===p.model&&pair[1]===r.name:(pair?.[0]||'off')===r.name;
@@ -653,6 +781,9 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
     }else if(r.folder)value=r.summary+'  ›';
     else if(r.policy)value=t('policy_edit','Enter to edit');
     else if(r.previewAll)value='';
+    else if(r.tiers)value=r.summary;
+    else if(r.tierList)value=r.summary+'  ›';
+    else if(r.tierHarness)value=bandWord(s,tierBandOf(s,r.tierGrade,r.tierHarness));
     else value=format(s,k,s.value[k]);
     let str;
     if(arrow){
@@ -676,6 +807,9 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
   function keyName(k){
     if(k==='allocation_preview_all')return t('preview_all','Show all scenes');
     if(k==='allocation_policy')return t('allocation_policy','Policy text');
+    const tp=parseTierKey(k);
+    if(tp)return tp.threshold?tp.grade+' '+t('tier_threshold','Switch-to-relief threshold'):
+      tp.grade+' '+bandWord(s,tp.band);
     if(!k.includes('/'))return itemName(s,k);
     const [h,kind,...name]=k.split('/');
     return harnesses[h]+' '+(kind==='context-window'?t('context_window'):kind==='profile'?name[0]:'follow '+name.join('/'));
@@ -688,6 +822,12 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
       if(p)detail=p.model?p.model+'   '+(s.base[p.key]?.[1]||'—')+' → '+current.name:current.name;
       else if(current.previewAll)detail='';
       else if(current.policy)detail=current.name;
+      else if(current.tierHarness){
+        const cur=tierBandOf(s,current.tierGrade,current.tierHarness),
+          before=tierBandOf(s,current.tierGrade,current.tierHarness,s.base);
+        detail=current.name+'   '+bandWord(s,before)+(cur!==before?' → '+bandWord(s,cur):'');
+      }
+      else if(current.tiers||current.tierList)detail=current.summary;
       else if(current.folder)detail=current.locked?(s.models===null?t('loading','Loading…'):t('unread','Unavailable')):current.summary;
       else if(!current.locked)detail=delta(current.key);
     }

@@ -252,6 +252,95 @@ class DispatchSettingsTest(unittest.TestCase):
         text = self.path.read_text()
         self.assertTrue(text.startswith("# 배분 방침 시작\n# 처음 문장이다.\n# 배분 방침 끝\n"))
 
+    def test_profile_bands_change_only_that_tiers_lines_and_read_back_the_same(self):
+        text = USER.replace("    primary: [codex, claude]\n", "    primary: [codex, claude]   # peers\n")
+        text = text.replace("    last_resort: []\n", "    last_resort: []   # none yet\n")
+        self.write(text)
+        planned = settings.set_allocation(
+            {"light.primary": ["opencode", "claude"], "light.relief": ["codex"],
+             "light.last_resort": [], "light.promote_relief_below": 20},
+            section="profiles", dry_run=True)
+        self.assertEqual(planned["status"], "planned")
+        self.assertEqual(self.path.read_text(), text)
+        changed = settings.set_allocation(
+            {"light.primary": ["opencode", "claude"], "light.relief": ["codex"],
+             "light.last_resort": [], "light.promote_relief_below": 20},
+            section="profiles")
+        self.assertEqual(changed["status"], "changed")
+        self.assertEqual(Path(changed["backup"]).read_text(), text)
+        after = self.path.read_text().splitlines()
+        before = text.splitlines()
+        self.assertEqual(len(before), len(after))
+        light = before.index("  light:")
+        # Only light's four lines move; every comment and every other tier stays put.
+        self.assertEqual([i for i, (a, b) in enumerate(zip(before, after)) if a != b],
+                         [light + 1, light + 2, light + 4])
+        self.assertEqual(after[light + 1], "    primary: [opencode, claude] # peers")
+        self.assertEqual(after[light + 2], "    relief: [codex]")
+        self.assertEqual(after[light + 3], "    last_resort: []   # none yet")
+        self.assertEqual(after[light + 4], "    promote_relief_below: 20")
+        module = settings._defaults_module()
+        config = module.parse_yaml_subset(self.path.read_text())
+        self.assertEqual(module.query_profile_policy(config, "light"),
+                         {"primary": ["opencode", "claude"], "relief": ["codex"],
+                          "last_resort": [], "promote_relief_below": 20})
+        self.assertEqual(module.query_profile_policy(config, "deep"),
+                         {"primary": ["codex", "claude"], "relief": [],
+                          "last_resort": [], "promote_relief_below": 0})
+        self.assertEqual(settings.set_allocation(
+            {"light.primary": ["opencode", "claude"], "light.relief": ["codex"],
+             "light.last_resort": [], "light.promote_relief_below": 20},
+            section="profiles")["status"], "unchanged")
+
+    def test_profile_writes_refuse_values_the_validator_rejects(self):
+        self.write()
+        for updates in ({"light.primary": ["gemini"]}, {"light.promote_relief_below": 101},
+                        {"light.promote_relief_below": -1}, {"top.primary": ["claude"]},
+                        {"light.first": ["claude"]}, {"light.primary": "claude"}):
+            with self.subTest(updates=updates), self.assertRaises(settings.DispatchSettingsUsageError):
+                settings.set_allocation(updates, section="profiles")
+        self.assertEqual(self.path.read_text(), USER)
+        self.assertFalse(self.path.with_name(self.path.name + ".bak").exists())
+
+    def test_a_missing_balanced_block_is_written_whole(self):
+        # `balanced` may be absent (it derives from light at read time); writing the
+        # tier makes the block the panel read, at the end of the profiles section.
+        block = ("  balanced:\n    primary: [codex, claude]\n    relief: []\n"
+                 "    last_resort: []\n    promote_relief_below: 0\n")
+        text = USER.replace(block, "")
+        self.write(text)
+        module = settings._defaults_module()
+        derived = module.query_profile_policy(module.parse_yaml_subset(text), "balanced")
+        settings.set_allocation(
+            {"balanced.primary": ["opencode"], "balanced.relief": derived["primary"],
+             "balanced.last_resort": [], "balanced.promote_relief_below": 15},
+            section="profiles")
+        written = self.path.read_text()
+        self.assertIn("  balanced:\n    primary: [opencode]\n    relief: [codex, claude]\n"
+                      "    last_resort: []\n    promote_relief_below: 15\nallocation:\n", written)
+        self.assertEqual(module.query_profile_policy(module.parse_yaml_subset(written), "balanced"),
+                         {"primary": ["opencode"], "relief": ["codex", "claude"],
+                          "last_resort": [], "promote_relief_below": 15})
+        self.assertEqual(module.query_profile_policy(module.parse_yaml_subset(written), "light"),
+                         derived)
+
+    def test_profile_write_stops_when_the_file_changed_during_the_update(self):
+        self.write()
+        successor = USER.replace("  window: 30\n", "  window: 31\n")
+        calls = []
+        _validated = settings._validated
+
+        def sneak(module, text):    # the second call is inside the lock, after that read
+            calls.append(text)
+            if len(calls) == 2:
+                self.path.write_text(successor)
+            return _validated(module, text)
+
+        with mock.patch.object(settings, "_validated", side_effect=sneak):
+            with self.assertRaisesRegex(settings.DispatchSettingsError, "changed during update"):
+                settings.set_allocation({"light.promote_relief_below": 10}, section="profiles")
+        self.assertEqual(self.path.read_text(), successor)
+
     def test_steward_write_failure_leaves_the_file(self):
         text = USER.replace("schema_version: 3", "schema_version: 4") + (
             "steward:\n  child_permission_mode: bypass\n")
