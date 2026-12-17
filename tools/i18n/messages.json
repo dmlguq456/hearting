@@ -3143,8 +3143,8 @@
    "ko": "한 줄이 한 문장"
   },
   "fleet.session_panel.gear_policy_keys": {
-   "en": "Enter save · Ctrl+J newline · Esc leave (draft kept) · Tab scenes",
-   "ko": "Enter 저장 · Ctrl+J 줄바꿈 · Esc 나가기(쓰던 글은 남음) · Tab 장면 줄"
+   "en": "Enter save · Ctrl+J newline · Esc leave (draft kept) · Tab view scenes · PgUp/PgDn scroll",
+   "ko": "Enter 저장 · Ctrl+J 줄바꿈 · Esc 나가기(쓰던 글은 남음) · Tab 장면 보기 · PgUp/PgDn 넘기기"
   },
   "fleet.session_panel.gear_policy_result": {
    "en": "Moved result",
@@ -3201,6 +3201,10 @@
   "fleet.session_panel.gear_saving": {
    "en": "Saving…",
    "ko": "저장 중…"
+  },
+  "fleet.session_panel.gear_scenes_keys": {
+   "en": "↑↓ scroll · PgUp · PgDn page · Esc back",
+   "ko": "↑↓ 넘기기 · PgUp · PgDn 한 화면 · Esc 돌아가기"
   },
   "fleet.session_panel.gear_search_hint": {
    "en": "↑↓ Move · Enter Go to setting",

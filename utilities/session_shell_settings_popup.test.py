@@ -383,9 +383,10 @@ async function write(op,settings){
  assert(aplain().includes('방침 글 1문장 · 달라짐 0'));assert(aplain().includes('Enter 편집'));
  alloc.index=aitem('allocation_preview_all');
   assert(aplain().includes('장면 3개 모두 보기'));assert(aplain().includes('claude · 설정에서 더 많이 맡기는 쪽'));
-  akey(enter);assert.equal(alloc.previewExpanded,true);assert(aplain().includes('문장입니다'));
+  const sceneOrder=aplain().split('\n');assert(sceneOrder.findIndex(l=>l.includes('claude ·'))<sceneOrder.findIndex(l=>l.includes('장면 3개 모두 보기')));
+  akey(enter);assert.equal(alloc.sceneOpen,true);assert(aplain().includes('문장입니다'));
  assert(aplain().includes('조건이 같을 때'));assert(aplain().includes('가벼운 일'));
- akey(enter);assert.equal(alloc.previewExpanded,false);
+ akey(esc);assert.equal(alloc.sceneOpen,false);assert.equal(alloc.page,'allocation');
  // The policy editor: Ctrl+J, Esc keeps the draft, Enter names the save, and a
  // translation in flight never stops the panel.
  alloc.index=aitem('allocation_policy');akey(enter);assert.equal(alloc.policyOpen,true);
@@ -416,6 +417,34 @@ async function write(op,settings){
  assert.equal(alloc.policyDraft.split('\n').filter(Boolean).length,40);
  alloc.policyDraft='';alloc.policyCaret=0;akey('가'.repeat(310));
  assert.equal([...alloc.policyDraft].length,300);
+
+ // All eight scenes at a 24-row screen, and a long editor scrolled to its last result.
+ const big=ui.create(v.defaults,labels);
+ const bigScenes=Array.from({length:8},(_,i)=>({key:'s'+i,name:'장면 '+(i+1),pick:'claude',reason:'까닭 '+(i+1)}));
+ const bigPreview=['preview=미리보기',...Array.from({length:8},(_,i)=>'preview.s'+i+'=장면 '+(i+1)+' 설명 '+'낱말 '.repeat(80)+'끝'+(i+1)+'낱말입니다')];
+ ui.loaded(big,'fleet',{ok:true,fleet:{...v.fleetDefaults},policy:{sentences:['첫 문장이다.'],reason:null,state:'translated',
+   counts:{count:1,changes:0,same:1,unread:0},
+   lines:['policy=방침 글 1문장 · 달라지는 문장 0 · 지금과 같은 문장 1 · 못 옮긴 문장 0 · 12-17 10:32에 옮김 · 실제 배정에는 아직 쓰지 않음',
+   'policy.1=「첫 문장이다.」 → 지금과 같음: 설정에 이미','compare=장면 8개 · 달라짐 0 · 같음 8 (지어낸 사실을 넣은 결과 · 실제 배정과 무관)',
+   'compare.s0=첫 장면 비교 줄입니다','compare.s7=마지막 장면 비교 줄입니다'],
+   preview:bigPreview,scenes:bigScenes,policyRows:[{n:1,state:'same',text:'지금과 같음: 설정에 이미'}]}});
+ const bkey=k=>ui.key(big,k);
+ const bplain=()=>v.render({settings:big,width:160,height:24,side:true,model:{labels}}).rows.map(r=>r.map(p=>p.text).join('')).join('\n');
+ big.index=ui.items(big).findIndex(r=>r.key==='allocation');bkey(enter);
+ big.index=ui.items(big).findIndex(r=>r.key==='allocation_preview_all');bkey(enter);
+ assert.equal(big.sceneOpen,true);
+ assert(bplain().includes('장면 1 설명'));assert(!bplain().includes('끝8낱말입니다'));
+ bkey('\x1b[6~');assert(bplain().includes('끝8낱말입니다'));
+ bkey('\x1b[5~');assert(bplain().includes('장면 1 설명'));
+ bkey('\x1b[6~');bkey('\x1b[6~');assert(bplain().includes('끝8낱말입니다'));
+ bkey(esc);assert.equal(big.sceneOpen,false);
+ big.index=ui.items(big).findIndex(r=>r.policy);bkey(enter);
+ big.policyDraft=Array.from({length:30},(_,i)=>'긴 문장 '+(i+1)+' 입니다.').join('\n');big.policyCaret=[...big.policyDraft].length;
+ assert(!bplain().includes('장면 8개 · 달라짐'));
+ bkey('\x1b[6~');bkey('\x1b[6~');assert(bplain().includes('장면 8개 · 달라짐'));
+ bkey('\t');assert.equal(big.sceneOpen,true);assert.equal(big.sceneReturn,'editor');
+ assert(bplain().includes('마지막 장면 비교 줄입니다'));
+ const kept=big.policyDraft;bkey(esc);assert.equal(big.sceneOpen,false);assert.equal(big.policyOpen,true);assert.equal(big.policyDraft,kept);
 
  // Real host input, including split UTF-8, paste delimiters and a read from a dismissed opening.
  const src=fs.readFileSync(dir+'/host.cjs','utf8'),readers=[],writes=[];

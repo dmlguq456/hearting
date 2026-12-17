@@ -1815,7 +1815,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
             "back choose cols context_window effort empty find follow hours interval_hint keys loading "
             "minutes model models none panel people pick_hint placement "
             "policy_absent policy_count policy_edit policy_hint policy_keys policy_result policy_summary "
-            "policy_title policy_translating preview preview_all preview_hide "
+            "policy_title policy_translating preview preview_all preview_hide scenes_keys "
             "profiles restore rows save save_failed "
             "saved saving search_hint seconds steward_interval steward_max title tokens unread unsaved "
             "window_group "
