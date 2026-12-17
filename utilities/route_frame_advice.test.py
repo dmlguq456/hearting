@@ -209,6 +209,8 @@ class FrameAdviceTest(F.FramedBase):
         self.assertNotIn("화면이 바뀌는 작업", self.card(design))
         self.assertFalse(SCOPE.screen_advice(self.route(CLEAR)))
         self.assertTrue(SCOPE.screen_advice(self.route("Redesign the screen layout")))
+        # "배치" alone is batch work (배치 크기·배치 작업) more often than a screen: no advice.
+        self.assertFalse(SCOPE.screen_advice(self.route("배치 크기를 고친다")))
 
     def _prior_fail(self, *, cwd=None, continued=False):
         routes = R.canonical_routes_dir(self.root)
@@ -238,6 +240,8 @@ class FrameAdviceTest(F.FramedBase):
         route = self.route(CLEAR)
         found = SCOPE.prior_failed_work(route)
         self.assertIsNotNone(found)
+        # One scan per process per root: the card's two route readers share the same list object.
+        self.assertIs(SCOPE._route_files_newest(self.root), SCOPE._route_files_newest(self.root))
         self.assertEqual(found[0], prior_id)
         self.assertIn("--attempt-id att-prior", found[1])
         card = self.card(route)

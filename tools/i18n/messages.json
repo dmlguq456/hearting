@@ -366,18 +366,6 @@
    "en": "Cost: {elapsed} elapsed · {tokens}",
    "ko": "비용: 걸린 시간 {elapsed} · {tokens}"
   },
-  "completion.cost_cumulative": {
-   "en": "This work cumulatively: {turns} turns · {tokens} tokens",
-   "ko": "이 작업 누적 {turns}차례 · 토큰 {tokens}"
-  },
-  "completion.cost_cumulative_at_least": {
-   "en": "This work cumulatively: {turns} turns · at least {tokens} tokens",
-   "ko": "이 작업 누적 {turns}차례 · 토큰 최소 {tokens}"
-  },
-  "completion.cost_cumulative_unknown": {
-   "en": "This work cumulatively: {turns} turns · session tokens unknown",
-   "ko": "이 작업 누적 {turns}차례 · 토큰 unknown"
-  },
   "completion.cost_detail_all": {
    "en": "{sessions} sessions",
    "ko": "세션 {sessions}개"
@@ -405,6 +393,10 @@
   "completion.cost_tokens_unknown": {
    "en": "session tokens unknown",
    "ko": "세션 토큰 unknown"
+  },
+  "completion.cost_turns_suffix": {
+   "en": " · {turns} turns of this work in total",
+   "ko": " · 이 작업 {turns}차례 합"
   },
   "completion.cost_unknown": {
    "en": "unknown",

@@ -1489,8 +1489,12 @@ def cost_line(cost, t) -> str:
     sessions = count("sessions")
     unknown, partial = count("unknown", sessions), count("partial")
     tokens = cost.get("tokens")
+    # The token sum already covers every turn of this work; past the first turn the cost line
+    # only says so ("· N차례 합") instead of repeating the same sum on its own line.
+    turns = count("turns")
+    suffix = t("completion.cost_turns_suffix", turns=turns) if turns > 1 else ""
     if not isinstance(tokens, int) or isinstance(tokens, bool) or sessions <= unknown:
-        return t("completion.cost", elapsed=elapsed, tokens=t("completion.cost_tokens_unknown"))
+        return t("completion.cost", elapsed=elapsed, tokens=t("completion.cost_tokens_unknown")) + suffix
     detail = [t("completion.cost_detail_all", sessions=sessions) if not unknown
               else t("completion.cost_detail_some", known=sessions - unknown, sessions=sessions)]
     if unknown:
@@ -1499,27 +1503,7 @@ def cost_line(cost, t) -> str:
         detail.append(t("completion.cost_detail_partial", count=partial))
     words = t("completion.cost_tokens_at_least" if partial else "completion.cost_tokens",
               tokens=f"{tokens:,}", detail=", ".join(detail))
-    return t("completion.cost", elapsed=elapsed, tokens=words)
-
-
-def cumulative_cost_line(cost, t) -> str:
-    """This work's cumulative turns and tokens, for the line after the cost line.
-
-    `cost` is `_completion_cost`'s sum over the whole route (every turn included): one turn
-    adds no line, a partly-reported turn or an unknown session makes the token sum a lower
-    bound ("at least"), and no reported tokens stays unknown."""
-    cost = cost if isinstance(cost, dict) else {}
-    turns = cost.get("turns")
-    if not isinstance(turns, int) or isinstance(turns, bool) or turns <= 1:
-        return ""
-    sessions = cost.get("sessions") if isinstance(cost.get("sessions"), int) else 0
-    unknown = cost.get("unknown") if isinstance(cost.get("unknown"), int) else sessions
-    partial = cost.get("partial") if isinstance(cost.get("partial"), int) else 0
-    tokens = cost.get("tokens")
-    if not isinstance(tokens, int) or isinstance(tokens, bool) or sessions <= unknown:
-        return t("completion.cost_cumulative_unknown", turns=turns)
-    key = "completion.cost_cumulative_at_least" if (partial or unknown) else "completion.cost_cumulative"
-    return t(key, turns=turns, tokens=f"{tokens:,}")
+    return t("completion.cost", elapsed=elapsed, tokens=words) + suffix
 
 
 def _entrance_line(route, primary, t):
@@ -1602,9 +1586,6 @@ def completion_summary(route, primary, *, route_file=None, t=None, cost=None, co
             lines.append(t("completion.corrections_" + state, count=corrections[state]))
     if cost is not None:
         lines.append(cost_line(cost, t))
-        cumulative = cumulative_cost_line(cost, t)
-        if cumulative:
-            lines.append(cumulative)
     degraded = _review_degraded(route_file)
     if sections:
         if sections.get("changed"):

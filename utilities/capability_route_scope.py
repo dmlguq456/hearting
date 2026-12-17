@@ -199,6 +199,61 @@ def compose_campaign_summaries(artifact_root):
 CWD_CAMPAIGN_SCAN_ROUTES = 100
 CWD_CAMPAIGN_KEYS_SHOWN = 3
 _CAMPAIGN_ROWS_UNSET = object()
+_ROUTE_FILES_MEMO = {}
+
+
+def _scan_route_files(directory):
+    """Every `rt-*.json` in `directory` as `(mtime, path)`, newest first, capped."""
+    with os.scandir(directory) as entries:
+        found = [(entry.stat().st_mtime, entry.path) for entry in entries
+                 if entry.name.startswith("rt-") and entry.name.endswith(".json")]
+    found.sort(reverse=True)
+    return found[:CWD_CAMPAIGN_SCAN_ROUTES]
+
+
+def _route_files_newest(artifact_root):
+    """An artifact root's route files, newest first (at most `CWD_CAMPAIGN_SCAN_ROUTES`).
+
+    `cwd_campaign_keys` and `prior_failed_work` share this one list within a process, so a
+    compose stats the folder once, not once per reader. The memo is keyed by the routes
+    directory's own stat signature: unchanged directory, same list object; additions merge
+    by statting only the new files (a compose's own route file included); a removal or any
+    other change rescans. The scan rule and the readers' results are unchanged."""
+    directory = canonical_routes_dir(artifact_root)
+    key = str(Path(artifact_root).resolve())
+    try:
+        info = os.stat(directory)
+        signature = (info.st_ino, info.st_mtime_ns, info.st_size)
+    except OSError:
+        signature = None
+    cached = _ROUTE_FILES_MEMO.get(key)
+    if cached is not None and signature is not None and cached[2] == signature:
+        return cached[0]
+    try:
+        with os.scandir(directory) as entries:
+            names = {entry.path for entry in entries
+                     if entry.name.startswith("rt-") and entry.name.endswith(".json")}
+    except OSError:
+        return cached[0] if cached else ()
+    if cached is not None and signature is not None and not (cached[1] - names):
+        merged = list(cached[3])
+        for path in names - cached[1]:
+            try:
+                merged.append((os.stat(path).st_mtime, path))
+            except OSError:
+                continue
+        merged.sort(reverse=True)
+        pairs = tuple(merged[:CWD_CAMPAIGN_SCAN_ROUTES])
+        files = tuple(Path(path) for _, path in pairs)
+        _ROUTE_FILES_MEMO[key] = (files, frozenset(names), signature, pairs)
+        return files
+    try:
+        pairs = tuple(_scan_route_files(directory))
+    except OSError:
+        return cached[0] if cached else ()
+    files = tuple(Path(path) for _, path in pairs)
+    _ROUTE_FILES_MEMO[key] = (files, frozenset(names), signature, pairs)
+    return files
 
 
 def cwd_campaign_keys(artifact_root, cwd, rows=_CAMPAIGN_ROWS_UNSET):
@@ -210,17 +265,11 @@ def cwd_campaign_keys(artifact_root, cwd, rows=_CAMPAIGN_ROWS_UNSET):
     if not active:
         return []
     here, keys = os.path.realpath(str(cwd)), []
-    try:
-        with os.scandir(canonical_routes_dir(artifact_root)) as entries:
-            files = sorted((entry for entry in entries if entry.name.startswith("rt-") and entry.name.endswith(".json")),
-                           key=lambda entry: entry.stat().st_mtime, reverse=True)[:CWD_CAMPAIGN_SCAN_ROUTES]
-    except OSError:
-        return []
-    for path in files:
+    for path in _route_files_newest(artifact_root):
         if len(keys) >= CWD_CAMPAIGN_KEYS_SHOWN:
             break
         try:
-            route = json.loads(Path(path.path).read_text(encoding="utf-8"))
+            route = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         key = route.get("campaign_key") if isinstance(route, dict) else None
@@ -630,7 +679,7 @@ def _result_path_advice(route):
     return []
 
 
-SCREEN_WORDS_KO = ("화면", "레이아웃", "배치", "버튼", "목업", "스크린")
+SCREEN_WORDS_KO = ("화면", "레이아웃", "버튼", "목업", "스크린")
 SCREEN_WORDS_EN = {"screen", "layout", "button", "mockup", "wireframe", "ui"}
 
 
@@ -660,9 +709,6 @@ def _prior_fail_jobs():
         return None
 
 
-PRIOR_FAIL_SCAN_ROUTES = 100
-
-
 def prior_failed_work(route):
     """`(route_id, correction_command)` of the immediately preceding work in this folder when it
     ended FAIL and was not yet continued, else None. Advice only -- compose proceeds either way.
@@ -678,17 +724,10 @@ def prior_failed_work(route):
         if not root or not cwd:
             return None
         here = os.path.realpath(str(cwd))
-        try:
-            with os.scandir(canonical_routes_dir(root)) as entries:
-                files = sorted((entry for entry in entries
-                                if entry.name.startswith("rt-") and entry.name.endswith(".json")),
-                               key=lambda entry: entry.stat().st_mtime, reverse=True)[:PRIOR_FAIL_SCAN_ROUTES]
-        except OSError:
-            return None
         prior = None
-        for path in files:
+        for path in _route_files_newest(root):
             try:
-                candidate = json.loads(Path(path.path).read_text(encoding="utf-8"))
+                candidate = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             if (not isinstance(candidate, dict) or candidate.get("route_id") == mine
