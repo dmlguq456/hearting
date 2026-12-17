@@ -49,7 +49,7 @@ HEADLESS = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Geck
 # (a send still streaming while another starts). FAKE_SSH_TAR_LOG: a folder
 # that keeps every tar stream sent, before any cut.
 FAKE_SSH = r'''#!/usr/bin/env python3
-import io, os, subprocess, sys, tarfile, time
+import io, os, shlex, subprocess, sys, tarfile, time
 try:        # each connection its own session and process group, as sshd starts it
     os.setsid()
 except OSError:
@@ -81,6 +81,25 @@ if mode == 'slow-walk':
 if mode == 'race':
     command = command.replace('&& mv "$rx" "$store/v/$ver"; then',
                               '&& cp -R "$rx" "$store/v/$ver" && mv "$rx" "$store/v/$ver"; then')
+if os.environ.get('FAKE_SSH_NFD'):      # the laptop lists names decomposed, and can compose them again
+    macbin = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'macbin')
+    os.makedirs(macbin, exist_ok=True)
+    shim = os.path.join(macbin, 'iconv')
+    with open(shim, 'w') as handle:
+        handle.write('#!/usr/bin/env python3\nimport sys, unicodedata\n'
+                     'if sys.argv[1:] != ["-f", "UTF-8-MAC", "-t", "UTF-8"]: sys.exit(1)\n'
+                     'sys.stdout.buffer.write(unicodedata.normalize("NFC", sys.stdin.buffer.read().decode("utf-8")).encode("utf-8"))\n')
+    os.chmod(shim, 0o755)
+    lister = os.path.join(macbin, 'nfd_list.py')
+    with open(lister, 'w') as handle:
+        handle.write('import sys, unicodedata\n'
+                     'sys.stdout.buffer.write(unicodedata.normalize("NFD", sys.stdin.buffer.read().decode("utf-8")).encode("utf-8"))\n')
+    if 'tar -xf' in command:
+        for name in ('f', 'o'):
+            needle = '> "$ctl/in.%s"' % name
+            assert needle in command, needle
+            command = command.replace(needle, '| python3 %s > "$ctl/in.%s"' % (shlex.quote(lister), name), 1)
+    os.environ['PATH'] = macbin + os.pathsep + os.environ.get('PATH', '')
 for suffix in ('', '2'):
     recv_from = os.environ.get('FAKE_SSH_RECV_FROM' + suffix)
     if recv_from and 'tar -xf' in command:
@@ -1090,6 +1109,21 @@ class ShowTests(unittest.TestCase):
         self.assertEqual((self.store(rid) / 'delivery.json').read_bytes(), written)
         self.assertEqual(self.receiving(rid), [])
 
+    def test_a_decomposed_listing_names_no_extra_but_a_real_one(self):
+        """A laptop listing Hangul names decomposed (macOS) names no extra for them; a file really left is named."""
+        self.laptop_config()
+        first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
+        rid, one = first['id'], first['laptop']['version_id']
+        (self.store(rid) / 'v' / one / 'style.css').write_text('body { color: red }', encoding='utf-8')
+        seen = self.show_json(str(self.page), extra={'FAKE_SSH_NFD': '1'})['bundle']['laptop']
+        self.assertEqual(seen['state'], 'mismatch')
+        self.assertEqual(seen['device_changes'], {'changed': ['style.css'], 'missing': [], 'extra': []})
+        self.assertEqual(self.delivery(rid)['versions'][one]['device_changes']['extra'], [])
+        (self.store(rid) / 'v' / one / '남은 파일.txt').write_text('left', encoding='utf-8')
+        seen = self.show_json(str(self.page), extra={'FAKE_SSH_NFD': '1'})['bundle']['laptop']
+        self.assertEqual(seen['device_changes']['extra'], ['남은 파일.txt'])
+        self.assertEqual(self.delivery(rid)['versions'][one]['device_changes']['extra'], ['남은 파일.txt'])
+
     def test_an_unreadable_state_file_is_kept_and_no_version_drops_out(self):
         self.laptop_config()
         first = self.show_json(str(self.page), '--name', 'analysis')['bundle']
@@ -1722,6 +1756,20 @@ class ShowTests(unittest.TestCase):
         again = self.show_json(str(self.page), extra=full)['bundle']['laptop']
         self.assertEqual(again['state'], 'arrived')
         self.state_matches_disk(rid)
+
+    def test_a_send_that_does_not_arrive_keeps_a_copy_younger_than_a_day(self):
+        """가: a failed write must not make a receiving copy two hours old look a day old to the sweep."""
+        self.laptop_config()
+        self.run_show(str(self.page), '--name', 'analysis', extra={'FAKE_SSH_MODE': 'cut', 'FAKE_SSH_CUT_AT': '영상/clip.mp4'})
+        rid = self.registered_id()
+        young = next((self.store(rid) / 'incoming').iterdir())
+        self.age(young, 2 * 3600)
+        (self.page / 'notes.txt').write_text('new content', encoding='utf-8')
+        full = {'FAKE_SSH_RECV_FROM': 'mkdir "$wk"\n',       # every file write fails while that copy is there
+                'FAKE_SSH_RECV_TO': f'[ ! -e "{young}" ] || {{ trap "" XFSZ; ulimit -f 0; }}; mkdir "$wk"\n'}
+        first = self.show_json(str(self.page), extra=full)['bundle']['laptop']
+        self.assertEqual((first['state'], first['reason']), ('missing', 'copy-failed'))
+        self.assertTrue(young.exists())
 
     def test_a_version_without_its_list_is_not_whole_and_the_rest_goes_on(self):
         """A list missing or empty is a fact of the disk (that version never opens); one that cannot be read changes nothing."""
