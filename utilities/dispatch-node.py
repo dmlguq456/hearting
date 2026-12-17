@@ -592,8 +592,11 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
   head=(f"Round protocol (round {budget.next_round} of route node `{node_id}`; prior attempts: {history}):\n")
   if worker_type=="review":
    body=("- This is an independent first review of the current review subject, not a correction or closure check: "
-         "no blocking verdict is open in this node's lineage. Front-load every blocker you can substantiate now, "
-         "grouped by cause, each with `file:line` and the condition that reproduces it.\n"
+         "no blocking verdict is open in this node's lineage. Block (🔴) only reproducible findings that "
+         "(1) leave the task's Scope or Done unmet, (2) break requested behavior in ordinary use, or "
+         "(3) violate a stated user requirement or cause critical harm such as data loss — grouped by cause "
+         "with `file:line` and the reproduction condition. Everything else is 🟡, most important first, "
+         "not blocking.\n"
          "- Earlier findings are context only; verdict-less attempts provide execution context only.\n")
   else:
    body=("- This is a full execution of the original assigned task and scope, not a correction or closure check.\n"

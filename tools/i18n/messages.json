@@ -562,6 +562,10 @@
    "en": "session tokens unknown",
    "ko": "세션 토큰 unknown"
   },
+  "completion.cost_turns_suffix": {
+   "en": " · {turns} turns of this work in total",
+   "ko": " · 이 작업 {turns}차례 합"
+  },
   "completion.cost_unknown": {
    "en": "unknown",
    "ko": "unknown"
@@ -5014,6 +5018,10 @@
    "en": " (inherited)",
    "ko": " (상속)"
   },
+  "route.card.prior_fail": {
+   "en": "Advisory: this folder's previous work ({route_id}) ended FAIL. To keep fixing it: {command} — starting fresh reruns the review from the first round. Starting as-is is fine too.",
+   "ko": "안내: 이 폴더의 앞 작업({route_id})이 FAIL로 끝났습니다. 이어서 고치려면: {command} — 새로 시작하면 검토가 처음부터 다시 돕니다. 그대로 시작해도 됩니다."
+  },
   "route.card.review_model": {
    "en": "Review: {node} on {harness} — same {model} as its producer ({producer}), so {rotated} ({profile}){keep} · usage left {usage}",
    "ko": "검토: {node} {harness} — 만든 쪽({producer})과 같은 {model}라 {rotated}({profile})으로{keep} · 남은 사용량 {usage}"
@@ -5025,6 +5033,10 @@
   "route.card.scope": {
    "en": "Execution scope {scope}",
    "ko": "실행 범위 {scope}"
+  },
+  "route.card.screen_advice": {
+   "en": "Advisory: this looks like screen-changing work. Showing mockups first and letting you choose is an available path (--capability autopilot-design). Show the first implementation as a picture before review (hearting show). Starting as-is is fine too.",
+   "ko": "안내: 화면이 바뀌는 작업으로 보입니다. 시안을 먼저 보여 고르시게 하는 길이 있습니다(--capability autopilot-design). 첫 구현은 검토 전에 그림으로 먼저 보여 주세요(hearting show). 그대로 시작해도 됩니다."
   },
   "route.card.split": {
    "en": "Approved split: {items}",

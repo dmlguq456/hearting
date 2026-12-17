@@ -99,9 +99,12 @@ prior review path arrive in the dispatch assignment (`Round protocol` block); wh
 absent, treat the pass as round 1. Every round returns one closed finding set — the
 gate must converge, not peel one layer per pass.
 
-- **Round 1 — front-load.** List **every** blocker you can substantiate now, merged
-  by cause, with the follow-on gaps each correction will predictably open (steps,
-  callers, allowlists, ordering, tests). The 5–7 cap below applies to 🟡 only.
+- **Round 1.** Block (🔴) only substantiated findings that (1) leave the task's Scope or
+  Done unmet (a needed step, caller, or verification missing or unworkable as planned),
+  (2) would break requested behavior in ordinary use once executed as written, or
+  (3) violate a stated user requirement or cause critical harm (data loss) — grouped by
+  cause with the plan step and contradicting code state, follow-on gaps named. Everything
+  else is 🟡, most important first, not blocking. The 5–7 cap below applies to 🟡 only.
 - **Round ≥ 2 — closure check, not a fresh audit.** Read the prior 🔴 list first; the
   verdict asks (1) is every prior 🔴 closed, and (2) did this change break the
   requested behavior in ordinary use? Report each as `closed` / `open` / `regressed` with evidence.
