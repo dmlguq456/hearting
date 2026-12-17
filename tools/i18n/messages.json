@@ -2,6 +2,150 @@
  "schema": 1,
  "note": "User-facing text. Korean entries match the pre-catalog strings byte for byte. {name} fields are filled by str.format.",
  "messages": {
+  "allocation.policy.changes_words": {
+   "en": "{what} (now {now})",
+   "ko": "{what}(지금 {now})"
+  },
+  "allocation.policy.compare_changed": {
+   "en": "{scene} — now {before} → with the policy {after} · sentence {numbers}",
+   "ko": "{scene} — 지금 {before} → 방침 뒤 {after} · 문장 {numbers}"
+  },
+  "allocation.policy.compare_head": {
+   "en": "{scenes} scenes · {changed} change · {same} same (made-up facts · not the real allocation)",
+   "ko": "장면 {scenes}개 · 달라짐 {changed} · 같음 {same} (지어낸 사실을 넣은 결과 · 실제 배정과 무관)"
+  },
+  "allocation.policy.compare_joint": {
+   "en": "{scene} — now {before} → with the policy {after} · leaving out one sentence does not undo it",
+   "ko": "{scene} — 지금 {before} → 방침 뒤 {after} · 한 문장만 빼서는 돌아가지 않음"
+  },
+  "allocation.policy.compare_same": {
+   "en": "{scene} — now {before} · the same with the policy",
+   "ko": "{scene} — 지금 {before} · 방침 뒤도 같음"
+  },
+  "allocation.policy.head": {
+   "en": "Policy text {count} sentences · {changes} change · {same} same as now · {unread} not translated · translated {when} · not used for real allocation yet",
+   "ko": "방침 글 {count}문장 · 달라지는 문장 {changes} · 지금과 같은 문장 {same} · 못 옮긴 문장 {unread} · {when}에 옮김 · 실제 배정에는 아직 쓰지 않음"
+  },
+  "allocation.policy.named_pick": {
+   "en": "{harness} (named)",
+   "ko": "{harness}(지정)"
+  },
+  "allocation.policy.not_translated": {
+   "en": "Policy text {count} sentences · not translated yet · allocation unchanged",
+   "ko": "방침 글 {count}문장 · 아직 옮기지 못함 · 지금 배정 그대로"
+  },
+  "allocation.policy.now.no_lean": {
+   "en": "no lean",
+   "ko": "기울지 않음"
+  },
+  "allocation.policy.now.none": {
+   "en": "none",
+   "ko": "없음"
+  },
+  "allocation.policy.reason.candidates_from_profile": {
+   "en": "a tier's candidates are set in its tier settings",
+   "ko": "후보는 등급 설정이 정함"
+  },
+  "allocation.policy.reason.conflict": {
+   "en": "another sentence sets the same setting differently",
+   "ko": "다른 문장과 같은 설정을 다르게 말함"
+  },
+  "allocation.policy.reason.cost_unreadable": {
+   "en": "subscription or credit cannot be read now",
+   "ko": "구독 몫인지 크레딧인지 지금은 읽을 수 없음"
+  },
+  "allocation.policy.reason.meaning_unclear": {
+   "en": "the meaning could not be settled",
+   "ko": "뜻을 정하지 못함"
+  },
+  "allocation.policy.reason.no_slot_for_scope": {
+   "en": "no setting holds it for that scope alone",
+   "ko": "그 범위에만 따로 둘 칸이 없음"
+  },
+  "allocation.policy.reason.no_such_input": {
+   "en": "allocation takes no input of this kind",
+   "ko": "지금 배정이 받는 입력에 이런 칸이 없음"
+  },
+  "allocation.policy.reason.out_of_list": {
+   "en": "the reading is outside the allowed lists, so it is not used",
+   "ko": "읽은 값이 정해진 목록 밖이라 쓰지 않음"
+  },
+  "allocation.policy.reason.short_lived": {
+   "en": "a passing fact, not kept as policy",
+   "ko": "곧 바뀌는 사실이라 방침으로 두지 않음"
+  },
+  "allocation.policy.reason.threshold_from_settings": {
+   "en": "usage limits are set in the settings",
+   "ko": "사용량 한도 기준은 설정이 정함"
+  },
+  "allocation.policy.rule.named_harness": {
+   "en": "a harness a person names is used as named",
+   "ko": "사람이 고른 하네스를 그대로 씀"
+  },
+  "allocation.policy.rule.quality_first": {
+   "en": "a tier's first-quality candidates are used first",
+   "ko": "등급의 첫 품질 후보를 먼저 씀"
+  },
+  "allocation.policy.rule.recent_balance": {
+   "en": "the one given less work lately goes first",
+   "ko": "최근에 덜 맡긴 쪽에 먼저 맡김"
+  },
+  "allocation.policy.rule.reset_time": {
+   "en": "time to reset is counted in usage left",
+   "ko": "초기화까지 남은 시간을 남은 사용량에 넣어 봄"
+  },
+  "allocation.policy.rule.usage_limit": {
+   "en": "a harness near its usage limit goes after the others",
+   "ko": "사용량 한도에 가까운 쪽은 다른 쪽 뒤로"
+  },
+  "allocation.policy.same_words": {
+   "en": "already in the settings: {what}",
+   "ko": "설정에 이미 {what}"
+  },
+  "allocation.policy.sentence": {
+   "en": "“{text}” → {status}: {words}",
+   "ko": "「{text}」 → {status}: {words}"
+  },
+  "allocation.policy.status.changes": {
+   "en": "changes",
+   "ko": "달라짐"
+  },
+  "allocation.policy.status.same": {
+   "en": "same as now",
+   "ko": "지금과 같음"
+  },
+  "allocation.policy.status.unread": {
+   "en": "not translated",
+   "ko": "못 옮김"
+  },
+  "allocation.policy.translating": {
+   "en": "Policy text {count} sentences · translating · allocation unchanged",
+   "ko": "방침 글 {count}문장 · 옮기는 중 · 지금 배정 그대로"
+  },
+  "allocation.policy.what.order": {
+   "en": "last order among candidates of the same quality {order}",
+   "ko": "같은 품질 후보 사이의 마지막 순서 {order}"
+  },
+  "allocation.policy.what.owner_order": {
+   "en": "owner candidate order {order}",
+   "ko": "owner 후보 순서 {order}"
+  },
+  "allocation.policy.what.role": {
+   "en": "the {role} role leans to {harness}",
+   "ko": "{role} 역할은 {harness} 쪽으로"
+  },
+  "allocation.policy.what.share": {
+   "en": "share per harness {shares}",
+   "ko": "하네스별 몫 {shares}"
+  },
+  "allocation.policy.what.strength": {
+   "en": " (strength {strength})",
+   "ko": "(세기 {strength})"
+  },
+  "allocation.policy.what.usage_weight": {
+   "en": "how strongly usage left counts {value}",
+   "ko": "남은 사용량을 보는 세기 {value}"
+  },
   "allocation.preview.all_near_limit": {
    "en": "All near their usage limit",
    "ko": "모두 사용량 한도에 가까울 때"
