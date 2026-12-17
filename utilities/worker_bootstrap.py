@@ -2487,7 +2487,11 @@ def judge_findings(route, node_id, rows=None, jobs=None) -> list[str]:
             continue
         outcome = attempt_outcome(route, meta)
         text = f"{judge['id']} {meta.get('attempt_id', 'unknown')} ({meta.get('note', 'blocking')})"
-        if outcome.get("artifact"):
+        if meta.get("review_artifact_b64"):
+            from review_convergence import handoff_report
+            report = handoff_report(meta, jobs)
+            text += f": `{report}`" if report else " (prior report unverified)"
+        elif outcome.get("artifact"):
             text += f": `{outcome['artifact']}`"
         if outcome.get("blocker"):
             text += f" — blocker: {outcome['blocker']}"
@@ -2507,7 +2511,7 @@ def prior_round_context(route, node_id, jobs) -> str:
     if not node or not jobs:
         return ""
     rows = _lineage_rows(route, jobs)
-    findings = judge_findings(route, node_id, rows)
+    findings = judge_findings(route, node_id, rows, jobs=jobs)
     settled = [meta for status, meta in rows.get(node_id, ()) if status not in OPEN_STATES]
     own = settled[-1] if settled else None
     own_result = readable_result(own) if own else ""

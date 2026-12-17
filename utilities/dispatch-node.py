@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Materialize a registry route node onto existing adapter dispatch wrappers."""
-import argparse, base64, importlib.util, json, os, subprocess, sys
+import argparse, importlib.util, json, os, subprocess, sys
 from collections import namedtuple
 from dataclasses import dataclass
 from pathlib import Path
@@ -518,22 +518,15 @@ review_budget_recovery_fields = REVIEW_ROUND_CAP.recovery_fields
 CLOSURE_DELTA_PATH_LIMIT = 20
 
 
-def _decoded_artifact(encoded):
- try:
-  return Path(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8"))
- except (ValueError, UnicodeDecodeError):
-  return None
-
-
 def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None, prior=None,
-                      label="Prior blocking review"):
+                      label="Prior blocking review", preserve=False):
  """Exact inputs a closure check reads, from records the runtime already keeps.
 
  The lineage's open blocking verdict (`open_blocking_verdict`: not one the
  owner already disposed) names its
  review artifact (`review_artifact_b64`) and its sealed source binding; the
  binding manifest against the admitted subject's manifest is the delta. Only
- paths are rendered, never file bodies; an unreadable record renders nothing.
+ paths are rendered. Missing or changed verdict bytes are marked unverified.
  """
  if prior is None:
   prior = REVIEW_ROUND_CAP.open_blocking_verdict(
@@ -541,9 +534,13 @@ def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None, pr
  if prior is None:
   return ""
  lines = []
- artifact = _decoded_artifact(str(prior.get("review_artifact_b64") or ""))
- if artifact is not None and artifact.is_file():
+ from review_convergence import handoff_report
+ artifact = handoff_report(prior, jobs, preserve=preserve)
+ if artifact is not None:
   lines.append(f"- {label} ({prior.get('attempt_id', 'unknown')}): `{artifact}`")
+ elif prior.get("review_artifact_b64"):
+  lines.append(f"- {label} ({prior.get('attempt_id', 'unknown')}): unverified. "
+               "The recorded bytes are unavailable. Do not infer findings from a replacement file.")
  if jobs and current_manifest is not None:
   from review_source_subject import SourceSubjectError, read_binding
   try:
@@ -570,7 +567,7 @@ def closure_materials(rows, worker_type, *, jobs=None, current_manifest=None, pr
  return "".join(line + "\n" for line in lines)
 
 
-def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, current_manifest=None):
+def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, current_manifest=None, preserve=False):
  """Render the shared attempt history and role-specific retry guidance.
 
  `budget` is the `RoundBudget` `admit_round` already computed for this
@@ -618,8 +615,8 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
  if budget.round_kind=="delta-check" and worker_type=="review":
   head=(f"Round protocol (round {budget.next_round} of route node `{node_id}`; prior attempts: {history}):\n"
         "- This is a delta check, not a fresh audit: this lineage's latest verdict passed earlier content, and the content changed since. "
-        "Judge the change and the behavior, callers and requirements it affects, and whether any finding closed earlier came back.\n")
-  body=("- A finding in material the change does not affect is `late`: it blocks only when it threatens the user's goal or correctness with a counterexample or provable evidence; otherwise it is 🟡 `deferred`. In Markdown, mark it `late` in the review-ledger either way.\n"
+        "Check the change against the requested behavior in ordinary use and whether any prior finding came back.\n")
+  body=("- A finding in material the change does not affect is `late`: defer it and unconfirmed edge cases as 🟡 `deferred` unless they demonstrably violate a user requirement or cause critical harm. In Markdown, mark it `late` in the review-ledger either way.\n"
         "- Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review; a PASS of the earlier content is not a PASS of this one.\n")
   passed=next((meta for cols,meta in reversed(rows) if REVIEW_ROUND_CAP.classify_round_row(
       cols[1] if isinstance(cols,(list,tuple)) else cols,meta,worker_type=meta.get("worker_type") or worker_type)=="verdict"),None)
@@ -631,11 +628,11 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
        "- This is a correction round, not a fresh pass. One batched correction must close the whole prior 🔴 list at once; the next check is admitted by what the findings did (closed, still open, came back, new), never by a count alone.\n")
  if worker_type=="review":
   body=("- Apply your unit's Round Protocol for round >= 2: read the prior blocking review first (named below when the runtime recorded it; otherwise the owner assignment names it, or locate the latest `round_{N-1}.md` / `*_fix{M}.md` under the cycle's `_internal/`).\n"
-        "- Decide the verdict by exactly two questions: is every prior 🔴 closed, and did the delta since that review introduce a correctness defect? Report each prior 🔴 as closed/open/regressed with evidence, and in Markdown put the same statuses in the review-ledger `prior`. "
+        "- Decide the verdict by exactly two questions: is every prior 🔴 closed, and did the delta since that review introduce a correctness defect in ordinary use? Report each prior 🔴 as closed/open/regressed with evidence, and in Markdown put the same statuses in the review-ledger `prior`. "
         "A changed source subject is that delta, not a new audit.\n"
-        "- A finding that is neither a prior 🔴 nor a delta-introduced defect is `late`: it blocks only when it threatens the user's goal or correctness with a counterexample or provable evidence; otherwise it is 🟡 `deferred` and cannot flip the verdict. Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review.\n")
+        "- A finding that is neither a prior 🔴 nor a delta-introduced defect is `late`: defer it and unconfirmed edge cases as 🟡 `deferred` unless they demonstrably violate a user requirement or cause critical harm and cannot flip the verdict. Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review.\n")
   body+=convergence
-  body+=closure_materials(rows, worker_type, jobs=jobs, current_manifest=current_manifest)
+  body+=closure_materials(rows, worker_type, jobs=jobs, current_manifest=current_manifest, preserve=preserve)
  else:
   body=("- Read the failing review artifact first and close every 🔴 it lists together, including the follow-on gaps it named; do not fix one finding and return for another audit.\n"
         "- Record, in the stage artifact, each prior 🔴 with the change that closes it so the closure re-review can verify it item by item.\n")
@@ -1078,7 +1075,7 @@ def main():
   if review_candidate is not None: a.reviewed_evidence=review_candidate["path"]
  except DispatchContractError as e:
   print("check=failed");print(f"reason={e.reason}");print(f"detail={e.detail}");print("child_spawned=0");raise SystemExit(65)
- round_context=round_protocol_block(round_budget,prior_rounds,worker_type,node["id"],jobs=registry.path,
+ round_context=round_protocol_block(round_budget,prior_rounds,worker_type,node["id"],jobs=registry.path, preserve=a.action=="start",
                                    current_manifest=getattr(admission,"source_subject_manifest",()) if admission.source_subject_digest else None)
  if original_task is None and not a.subsession_id and not REVIEW_ROUND_CAP.is_round_capped_node(node):
   # A producing stage's next round gets the findings that judged it and

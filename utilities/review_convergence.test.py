@@ -123,6 +123,43 @@ class Base(unittest.TestCase):
         self._tmp.cleanup()
 
 
+class ReviewHandoffTest(Base):
+    def test_interrupted_fixed_output_keeps_the_last_judged_bytes(self):
+        from codex_dispatch_terminal import blocking_review_evidence
+        for number, (name, raw) in enumerate((
+                ("eval-verdict.json", b'{"verdict": "FAIL", "gap": "old"}'),
+                ("verdict.yaml", b"verdict: FAIL\ngap: old\n"))):
+            with self.subTest(name=name):
+                jobs = self.root / "jobs.log"
+                declared = self.root / name
+                declared.write_bytes(raw)
+                meta = {"attempt_id": f"att-report-{number}", "worker_type": "review", "note": BLOCKING,
+                        **blocking_review_evidence({"artifact_path_b64": base64.urlsafe_b64encode(
+                            str(declared).encode()).decode().rstrip("=")})}
+                rows = [("done", meta)]
+                def prior(*, launch=False):
+                    msg = NODE.closure_materials(rows, "review", jobs=jobs, preserve=launch)
+                    self.assertIn("Prior blocking review", msg)
+                    return Path(msg.split(chr(96))[1])
+                self.assertEqual(prior(), declared)
+                self.assertEqual(list((self.root / "review-subjects").glob(f"att-report-{number}*")), [])
+                saved = prior(launch=True)
+                self.assertNotEqual(saved, declared)
+                # The reviewer writes its result, then exits before recording a verdict.
+                declared.write_bytes(b'{"verdict":"PASS"}')
+                rows.append(("done", {"attempt_id": "att-crash", "note": "dead-capacity"}))
+                self.assertEqual(prior().read_bytes(), raw)
+                self.assertEqual(saved.read_bytes(), raw)
+                self.assertEqual(declared.read_bytes(), b'{"verdict":"PASS"}')
+                saved.write_bytes(b"changed")
+                msg = NODE.closure_materials(rows, "review", jobs=jobs)
+                self.assertNotIn(str(declared), msg)
+                self.assertNotIn(str(saved), msg)
+                self.assertIn("unverified", msg)
+                rows.append(("done", {"attempt_id": "att-pass", "note": PASSING}))
+                self.assertEqual(NODE.closure_materials(rows, "review", jobs=jobs), "")
+
+
 class LedgerTest(Base):
     def test_last_fence_wins_and_malformed_entries_are_dropped(self):
         text = ("intro\n```review-ledger\n{\"prior\": {}, \"findings\": []}\n```\n"
@@ -265,6 +302,24 @@ class SideAggregateChainReplay(Base):
 
 class CairnReplay(Base):
     """Cairn's solo strong correction: 12 findings, 10 closed, the remaining 2 closed next."""
+
+    def test_standard_review_continues_on_progress_but_never_restarts_the_same_failure(self):
+        route = solo_route()
+        route["effective_intensity"] = "standard"
+        route["nodes"] = [route["nodes"][0], route["nodes"][-1]]
+        leg = Lineage(self.root, "impl-review")
+        leg.blocked("one", "A", findings=[("F1", "first"), ("F2", "first")])
+        leg.blocked("two", "B", prior={leg.qid("one", "F1"): "closed", leg.qid("one", "F2"): "open"})
+        self.assertFalse(decide(route, leg.leg, leg.rows, "B").allowed)
+        third = decide(route, leg.leg, leg.rows, "C")
+        self.assertTrue(third.allowed)
+        self.assertFalse(third.budget.cause_check)
+        prompt = NODE.round_protocol_block(third.budget,
+            [(["t", status, "", "", "review"], meta) for status, meta in leg.rows], "review", leg.leg)
+        self.assertIn("ordinary use", prompt)
+        self.assertIn(leg.qid("one", "F2"), prompt)
+        leg.passed("three", "C")
+        self.assertEqual(decide(route, leg.leg, leg.rows, "D").budget.round_kind, "delta-check")
 
     def test_progress_is_verified_past_the_tier_count_and_ends_at_pass(self):
         for route in (solo_route(), team_route()):

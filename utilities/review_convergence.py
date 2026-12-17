@@ -42,6 +42,7 @@ from collections import Counter
 import hashlib
 from dataclasses import dataclass, field
 import json
+import tempfile
 from pathlib import Path
 import re
 from typing import Callable, Iterable, Mapping
@@ -116,6 +117,56 @@ def _decoded(encoded: str) -> Path | None:
         return None
 
 
+def _matching_bytes(path: Path, digest: str) -> bytes | None:
+    from codex_dispatch_terminal import review_dialogue_report_bytes
+    try:
+        raw = review_dialogue_report_bytes(path)
+    except (OSError, ValueError):
+        return None
+    return raw if hashlib.sha256(raw).hexdigest() == digest else None
+
+
+def handoff_report(metadata: Mapping, jobs=None, *, preserve=False) -> Path | None:
+    """Find the report the last verdict actually judged, for context only.
+
+    Fixed-format outputs are reused by the next writer. Before launching it,
+    preserve the bounded, digest-checked FAIL beside its attempt binding.
+    Completion and downstream readers still use the declared output.
+    """
+    encoded = metadata.get("review_artifact_b64")
+    path = _decoded(str(encoded)) if encoded else None
+    if path is None:
+        return None
+    digest = metadata.get("review_artifact_sha256")
+    fixed = path.suffix.lower() in {".json", ".yaml", ".yml"}
+    if not digest:
+        # Older Markdown reports have their own revision paths. A reused
+        # structured path without a byte binding cannot identify a verdict.
+        return path if not fixed and path.is_file() else None
+    if not fixed or not jobs:
+        return path if _matching_bytes(path, digest) is not None else None
+    from review_source_subject import binding_path
+    try:
+        binding = binding_path(jobs, metadata.get("attempt_id"))
+        saved = binding.with_suffix(".blocking" + path.suffix.lower())
+        if _matching_bytes(saved, digest) is not None:
+            return saved
+        raw = _matching_bytes(path, digest)
+        if raw is None:
+            return None
+        if not preserve:
+            return path
+        saved.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=saved.parent) as folder:
+            tmp = Path(folder) / "report"
+            tmp.touch(mode=0o600)
+            tmp.write_bytes(raw)
+            tmp.replace(saved)
+        return saved
+    except (OSError, ValueError):
+        return None
+
+
 def read_ledger(metadata: Mapping) -> dict | None:
     """The ledger of the exact review report a registry row names, or None.
 
@@ -129,14 +180,9 @@ def read_ledger(metadata: Mapping) -> dict | None:
     path = _decoded(encoded) if encoded else None
     if path is None or not digest:
         return None
-    try:
-        from codex_dispatch_terminal import review_dialogue_report_bytes
-        raw = review_dialogue_report_bytes(path)
-    except (OSError, ValueError, ImportError):
-        return None
-    if hashlib.sha256(raw).hexdigest() != digest:
-        return None
-    return parse_ledger(raw.decode("utf-8", errors="replace"))
+    raw = _matching_bytes(path, digest)
+    return parse_ledger(raw.decode("utf-8", errors="replace")) if raw is not None else None
+
 
 
 @dataclass(frozen=True)
