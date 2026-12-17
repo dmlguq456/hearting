@@ -83,8 +83,8 @@ not peel one layer per pass.
   by cause, with the follow-on gaps each correction will predictably open (steps,
   callers, allowlists, ordering, tests). The 5–7 cap below applies to 🟡 only.
 - **Round ≥ 2 — closure check, not a fresh audit.** Read the prior 🔴 list first; the
-  verdict asks (1) is every prior 🔴 closed, and (2) did the delta introduce a
-  correctness defect? Report each as `closed` / `open` / `regressed` with evidence.
+  verdict asks (1) is every prior 🔴 closed, and (2) did this change break the
+  requested behavior in ordinary use? Report each as `closed` / `open` / `regressed` with evidence.
   Anything else is `late` (stance) or 🟡 `deferred`. Do not re-audit unchanged material.
   The runtime starts this check on the prior reviewer's harness when it can, as a new
   session: read the prior review file; do not rely on remembering it.
