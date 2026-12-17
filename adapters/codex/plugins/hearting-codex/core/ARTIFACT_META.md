@@ -667,18 +667,97 @@ Files are served in place, so an edit shows on reload; handing the same folder
 or page again keeps its address.
 
 **Laptop copy.** With `"laptop": {"ssh_host": ..., "ssh_port": ..., "ssh_user":
-..., "dir": "~/<folder>"}` in the same file, the folder is copied to
-`<dir>/<name>/` over ssh and its file count and sizes are compared there. Files
-only: nothing is opened on the laptop. A folder of that name that the command
-did not create is left alone and `<name>-<id>` is used; `"dir": "~"` is the
+..., "dir": "~/<folder>"}` in the same file, the folder is delivered over ssh
+as a **version**. Three IDs stay apart: the artifact ID (the producer cycle
+manifest's `artifact_id` when it lists the page, otherwise one derived from the
+artifact-root or source path; fixed the first time the page is handed over and
+kept by every later hand-over of the same entry path, as a file or as its folder,
+a producer ID listed later riding beside it as `producer_artifact_id` in new
+versions' lists), the version ID (the first 16 lowercase hex
+digits of the bundle hash: sha256 over one `<sha256>\t<bytes>\t<path>` line
+per sent file, sorted by path), and one attempt ID per transfer; sending the
+same version again keeps the first two. Each transfer receives into a hidden
+folder of its own, `<dir>/.hearting-delivery/<id>/incoming/<version>.<attempt>/`;
+only when every file's sha256 matches and nothing extra is there does that
+folder become `v/<version>/` in one rename, a fixed path whose files are never
+written again, and the `<dir>/<name>` alias move to it in one rename. The printed laptop link and every
+recorded open link name that fixed path, so a version keeps opening its own
+content after newer ones arrive. Nothing is decided on the laptop until the
+control part of the transfer arrived whole (its last member is there and the
+file list hashes to the bundle hash), and the state file is replaced only when
+written whole; an unreadable one is kept beside it. A failed or cut-off copy
+changes nothing that opens, and a version is published only when the end of
+the transfer arrived too. A copy cut off earlier continues next time with only
+the files whose sha256 does not match yet: the next send copies the ones that
+match from the cut copy into its own folder (never moving or linking them) and
+receives the rest, so a copy cut after its last file is published without
+sending a file. A
+version the laptop already holds is not sent again: it is checked where it is,
+and files changed there since are recorded, never written over. A version
+opens only while every file its list names is on the laptop (changed content
+opens as an edited copy): `openable` is read for every version, and `verified`
+and the alias follow, of the whole versions, the one handed over last among
+those that arrived, else the newest, or nothing. The order of hand-overs is the
+sender's own: each hand-over of a page gets a value strictly above the one
+before it, whatever the clocks say. **Sends may overlap and none waits**: no two write the
+same place. A send writes only into its own folder and records; a version is
+published by one rename of a folder checked whole, and when another send
+published it first (ours lands inside it) only ours is taken out and theirs is
+checked; that copy is never counted as a file of the version. `delivery.json`,
+the alias and the list are not edited but worked out again from what is on
+the disk (the version folders, their lists, the records of each hand-over) and
+replaced whole, then read again and rewritten if the disk changed meanwhile
+(at most three times), so whichever send writes last the same disk gives the
+same state, and a version handed over earlier that ends later never takes back
+what opens. Every file there that sends share changes only by one rename of a
+copy written in full; a send that could not write the state, the alias or its
+own record did not arrive (what it published stays, and the next send finds
+it there). Nothing looks at processes on the laptop: whenever a send ends,
+arrived or not, it clears, by age only and never failing for it, the folders
+left by sends that are gone (a day old, or ten minutes once their version is
+published, and nothing in them changed in the last ten minutes) and a send's
+own copy left inside a version (named `<version>.<attempt>` and holding that
+attempt's own mark; a person's copy there is never cleared and reads as a
+change there), never the one it copied from nor a folder others share; a send
+whose folder was cleared while it ran fails or finds the version published;
+it never publishes wrongly or loses a file there. On this computer, what a
+send handed over earlier ends with never replaces the record of one handed
+over later (handing a page over again starts its record afresh), except an
+arrival of the very version that later hand-over wants. What opens
+there (`laptop_current`) is as new as what the laptop had seen when it
+answered, the latest hand-over among the checked records there: an answer
+given before another send published never replaces a later one, whichever
+is recorded last, and one that saw every publish may go back to an earlier
+version, or to none, when a version broke there. The stream is unpacked only inside the send's
+own folder, never in the laptop folder itself; the command's size does not grow with the versions
+kept. A file whose name holds a backslash cannot be opened here and is left
+out, named in the output; an entry page named so is not sent, and the output
+says why. When the laptop cannot say in time whether the version is there,
+nothing is sent. No version folder is removed. The same IDs with other content are kept as a conflict and nothing is
+rewritten. A folder of the earlier format (a plain `<dir>/<name>/` with this
+hand-over's mark) still opens until a checked version replaces it, and is then
+kept as a version of its own. `<dir>/cairn` belongs to Cairn and is never
+written. `delivery.json` beside the versions records, for other programs on the
+laptop, the attempted version (attempt ID, state, missing, mismatched and extra
+paths, reasons), the verified version that opens, every kept version with its
+open path, and the last attempt and last success apart, so a failure never
+hides the last success; `manifests/<version>.json` lists the entry page and each
+sent file's path, size and sha256 with the bundle hash, plus the original's
+root, path and hash, a display name and the campaign and cycle when known. Files
+only: nothing is opened on the laptop. A name that the command did not create
+is left alone and `<name>-<id>` is used; `"dir": "~"` is the
 laptop's home folder. When the laptop cannot be reached the output says the
 page has not arrived; folders over 1 GB are not copied. Handing a page over
-again clears the earlier arrival: until this hand-over's copy is compared,
-`--status` says it has not arrived, also when that copy was cut off. Within the
+again clears the earlier arrival: until this hand-over's copy is checked,
+`--status` says it has not arrived, also when that copy was cut off, and names
+the last checked copy that still opens; when the laptop said none is whole,
+`laptop_current` is null and the list links nothing for that page. Within the
 same ssh calls each copy reads the laptop folder (names, times, file counts,
-sizes, hand-over marks) and rewrites `<dir>/index.html` by rename: hand-overs by
+sizes, hand-over marks) and rewrites `<dir>/index.html` by rename once the
+check has decided: hand-overs by
 project, newest first, with the page title, the work (campaign and item from
-the source path and `meta.json`), arrival and a link to the copy; older than
+the source path and `meta.json`), arrival and a link only to a checked copy;
+older than
 seven days folded, `/tmp` tests hidden, folders from outside Hearting listed
 only, and no auto-reload. An `index.html` it did not write is left alone, and a
 list that cannot be written is one output line, never a failed hand-over.
