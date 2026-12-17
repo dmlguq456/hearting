@@ -312,6 +312,9 @@ class SmokeRecoveryRegressionTest(unittest.TestCase):
         review = self.get_node('impl-review')
         self.registered_verdict(review, 'att-model-fail1', passed=False)
         self.registered_verdict(review, 'att-model-fail2', passed=False)
+        # review convergence: without review-ledgers the list keeps one last check before it ends
+        self.assertEqual(self.budget(review).state, 'review-correction-required')
+        self.registered_verdict(review, 'att-model-fail3', passed=False)
         self.assertEqual(self.budget(review).state, 'exhausted')
         self.assertIsNone(self.reuse(review))
         fields = self.recovery(review)

@@ -267,7 +267,39 @@ def reuse_deterministic_pass(route, node, jobs, budget):
             "review_independence": marker.get("review_independence", "degraded")}
 
 
-def recovery_fields(node_kind, state="exhausted", *, route=None, node=None, jobs=None, route_file=None):
+def recovery_fields(node_kind, state="exhausted", *, route=None, node=None, jobs=None, route_file=None,
+                    budget=None):
+    fields = _recovery_fields(node_kind, state, route=route, node=node, jobs=jobs, route_file=route_file)
+    return _convergence_fields(fields, node_kind, state, route=route, node=node, jobs=jobs, budget=budget)
+
+
+def _convergence_fields(fields, node_kind, state, *, route, node, jobs, budget):
+    """Name a stalled or ended review convergence on a refused start (advisory text only).
+
+    The refusal came from the shared admission; its budget carries the same
+    `review_convergence` judgment. Without that budget (an exception-path refusal)
+    the admission is previewed again, read-only.
+    """
+    if (node_kind != "review-worker" or state not in {"review-correction-required", "exhausted"}
+            or not route or not isinstance(node, Mapping) or jobs is None):
+        return fields
+    try:
+        if budget is None:
+            from review_input import _dispatch_node_module
+            budget = _dispatch_node_module().admit_round(route, dict(node), jobs, record_auto_revisions=False).budget
+        convergence = getattr(budget, "review_convergence", None)
+    except Exception:  # advisory: an unreadable judgment claims nothing
+        return fields
+    import review_convergence
+    text = review_convergence.owner_text(convergence)
+    if not text:
+        return fields
+    hint = fields.get("recovery_hint") or ""
+    return {**fields, "review_convergence": convergence.stall,
+            "recovery_hint": hint if text in hint else text + (" " + hint if hint else "")}
+
+
+def _recovery_fields(node_kind, state="exhausted", *, route=None, node=None, jobs=None, route_file=None):
     fields = _review_recovery_fields(node_kind, state, route=route, node=node, jobs=jobs,
                                      route_file=route_file)
     from route_form import one_shot_test_node
@@ -616,6 +648,12 @@ class RoundBudget:
     next_action: str
     closure_check_used: bool
     progress_reset: bool = False
+    # Review convergence (`review_convergence.assess`): a review-worker with a known content
+    # subject admits checks of corrected content by what its findings did, not by count.
+    convergence: str = ""           # stall class of the latest check ("" while progressing)
+    cause_check: bool = False       # the next check is the episode's one last check after a stall
+    episode_verdicts: int = 0       # blocking verdicts since the lineage's last PASS
+    review_convergence: object = None
 
 
 
