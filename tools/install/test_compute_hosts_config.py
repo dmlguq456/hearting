@@ -92,7 +92,7 @@ class ComputeHostsConfigTests(unittest.TestCase):
                 set(rows),
                 {"compute-hosts", "fleet", "dispatch-defaults", "report-bundle", "memory-sync",
                  "models-conf.claude", "models-conf.codex", "models-conf.opencode",
-                 "session-tidy", "herdr-history-key", "session-shell", "show"})
+                 "session-tidy", "herdr-history-key", "session-shell", "show", "cairn-register"})
             self.assertEqual(rows["compute-hosts"]["status"], "missing")
             self.assertTrue(rows["compute-hosts"]["ok"])
             self.assertEqual(rows["session-shell"]["status"], "absent")
@@ -101,6 +101,7 @@ class ComputeHostsConfigTests(unittest.TestCase):
             self.assertTrue(rows["memory-sync"]["ok"])
             self.assertFalse(rows["dispatch-defaults"]["ok"])
             self.assertEqual((rows["show"]["status"], rows["show"]["ok"]), ("absent", True))
+            self.assertEqual((rows["cairn-register"]["status"], rows["cairn-register"]["ok"]), ("absent", True))
             self.assertEqual(rows["models-conf.opencode"]["status"], "shipped-default")
             text = "\n".join(user_config.lines(user_config.status()))
             self.assertIn("seeded by: harness install", text)

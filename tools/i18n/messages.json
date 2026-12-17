@@ -5026,6 +5026,270 @@
    "en": "{name} [{id}]: {files} files, {size}",
    "ko": "{name} [{id}]: 파일 {files}개, {size}"
   },
+  "show.cairn.accepted": {
+   "en": "Received by the Cairn server — {title} · {label} (sequence {sequence})",
+   "ko": "케언 서버에 접수됨 — {title} · {label}(순번 {sequence})"
+  },
+  "show.cairn.already": {
+   "en": "Already received by the Cairn server — {title} · {label} (sequence {sequence})",
+   "ko": "케언 서버에 이미 접수됨 — {title} · {label}(순번 {sequence})"
+  },
+  "show.cairn.ask.approve": {
+   "en": "Please decide whether to approve it.",
+   "ko": "승인할지 정해 주세요."
+  },
+  "show.cairn.ask.new_result": {
+   "en": "A new result is ready; please take a look.",
+   "ko": "새 결과물입니다. 열어서 확인해 주세요."
+  },
+  "show.cairn.ask.review": {
+   "en": "Please review it.",
+   "ko": "검토해 주세요."
+  },
+  "show.cairn.ask.select": {
+   "en": "Please choose one of the options.",
+   "ko": "시안 가운데 하나를 골라 주세요."
+  },
+  "show.cairn.config": {
+   "en": "Cairn setting error — {detail} ({path}). Nothing is registered",
+   "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않음"
+  },
+  "show.cairn.deferred": {
+   "en": "{count} Cairn records or waiting copies could not be read or written now; left as they are and read again at the next `hearting show`",
+   "ko": "케언 등록 기록 · 대기 사본 {count}개를 지금 읽거나 쓰지 못해 그대로 둠 — 다음 `hearting show` 때 다시 읽음"
+  },
+  "show.cairn.deferred_one": {
+   "en": "1 Cairn record or waiting copy could not be read or written now; left as it is and read again at the next `hearting show`",
+   "ko": "케언 등록 기록 · 대기 사본 1개를 지금 읽거나 쓰지 못해 그대로 둠 — 다음 `hearting show` 때 다시 읽음"
+  },
+  "show.cairn.earlier": {
+   "en": "{count} Cairn registrations that were waiting from before:",
+   "ko": "앞서 대기하던 케언 등록 {count}건:"
+  },
+  "show.cairn.earlier.accepted": {
+   "en": "received (sequence {sequence})",
+   "ko": "접수됨(순번 {sequence})"
+  },
+  "show.cairn.earlier.failed": {
+   "en": "Trying earlier Cairn registrations again stopped on an error; tried again at the next `hearting show`",
+   "ko": "앞서 대기하던 케언 등록을 다시 시도하다 오류로 멈춤 — 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.earlier.fix_note": {
+   "en": "Fix that page, then hand it over again to register it",
+   "ko": "그 페이지를 고쳐 다시 건네면 등록됩니다"
+  },
+  "show.cairn.earlier.item": {
+   "en": "{page} · {label} — {what}",
+   "ko": "{page} · {label} — {what}"
+  },
+  "show.cairn.earlier.pending": {
+   "en": "still waiting: {reason}. Tried again at the next `hearting show`",
+   "ko": "아직 대기: {reason}. 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.earlier.refused": {
+   "en": "refused: {reason}. {note}",
+   "ko": "거절: {reason}. {note}"
+  },
+  "show.cairn.earlier.refused_detail": {
+   "en": "refused: {detail} {note} ({reason})",
+   "ko": "거절: {detail} {note} ({reason})"
+  },
+  "show.cairn.earlier.unsent": {
+   "en": "not registered: {reason}",
+   "ko": "등록하지 않음: {reason}"
+  },
+  "show.cairn.earlier_one": {
+   "en": "1 Cairn registration that was waiting from before:",
+   "ko": "앞서 대기하던 케언 등록 1건:"
+  },
+  "show.cairn.field.kind": {
+   "en": "kind",
+   "ko": "자료 종류"
+  },
+  "show.cairn.field.reason": {
+   "en": "reason",
+   "ko": "이유 글"
+  },
+  "show.cairn.field.title": {
+   "en": "title",
+   "ko": "제목"
+  },
+  "show.cairn.fix_note": {
+   "en": "Fix it, then hand this page over again to register it",
+   "ko": "고친 뒤 이 페이지를 다시 건네면 등록됩니다"
+  },
+  "show.cairn.hand_again": {
+   "en": "Cairn registration deferred{which} — {reason}. Hand this page over again to register it",
+   "ko": "케언 등록 미룸{which} — {reason}. 이 페이지를 다시 건네면 등록"
+  },
+  "show.cairn.held": {
+   "en": "Cairn registration being sent{which} — another command is sending it; see `hearting show --status` for the result",
+   "ko": "케언 등록 보내는 중{which} — 다른 명령이 이 등록을 보내고 있음. 결과는 `hearting show --status`에서"
+  },
+  "show.cairn.not_taken": {
+   "en": "not taken in ({fields}): the request first sent stands",
+   "ko": "반영되지 않음({fields}): 처음 보낸 요청 그대로입니다"
+  },
+  "show.cairn.pending": {
+   "en": "Cairn registration waiting{which} — {reason}. Tried again at the next `hearting show`",
+   "ko": "케언 등록 대기{which} — {reason}. 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.problem.cli-missing": {
+   "en": "\"cli_path\" is not a file",
+   "ko": "\"cli_path\"가 파일이 아님"
+  },
+  "show.cairn.problem.json": {
+   "en": "not valid JSON",
+   "ko": "JSON으로 읽을 수 없음"
+  },
+  "show.cairn.problem.missing": {
+   "en": "\"{key}\" is missing",
+   "ko": "\"{key}\" 값이 없음"
+  },
+  "show.cairn.problem.not-file": {
+   "en": "not a regular file",
+   "ko": "보통 파일이 아님"
+  },
+  "show.cairn.problem.relative": {
+   "en": "\"{key}\" must be an absolute path",
+   "ko": "\"{key}\"는 절대 경로여야 함"
+  },
+  "show.cairn.problem.schema": {
+   "en": "needs a JSON object with \"schema_version\": 1",
+   "ko": "\"schema_version\": 1인 JSON 객체여야 함"
+  },
+  "show.cairn.problem.synthetic": {
+   "en": "\"synthetic\" must be true or false",
+   "ko": "\"synthetic\"은 true 또는 false여야 함"
+  },
+  "show.cairn.problem.unreadable": {
+   "en": "cannot be read",
+   "ko": "읽을 수 없음"
+  },
+  "show.cairn.project.none": {
+   "en": "Outside any project",
+   "ko": "프로젝트 밖 자료"
+  },
+  "show.cairn.refused": {
+   "en": "Cairn registration refused{which} — {reason}. {note}",
+   "ko": "케언 등록 거절{which} — {reason}. {note}"
+  },
+  "show.cairn.refused_detail": {
+   "en": "Cairn registration refused{which} — {detail} {note} ({reason})",
+   "ko": "케언 등록 거절{which} — {detail} {note} ({reason})"
+  },
+  "show.cairn.skipped": {
+   "en": "Not sent to Cairn: {count} files the entry page does not reach (they still open at the address above)",
+   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 {count}개(위 주소에서는 그대로 열림)"
+  },
+  "show.cairn.skipped_one": {
+   "en": "Not sent to Cairn: 1 file the entry page does not reach (it still opens at the address above)",
+   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 1개(위 주소에서는 그대로 열림)"
+  },
+  "show.cairn.stale": {
+   "en": "The page's last hand-over is not noted here, so the line above is from the hand-over before it; hand the page over again to see the current one",
+   "ko": "이 페이지의 마지막 건넴이 여기 적히지 않아 위 줄은 그 앞 건넴의 것입니다. 다시 건네면 지금 판으로 확인"
+  },
+  "show.cairn.unsent": {
+   "en": "Not registered on Cairn{which} — {reason}",
+   "ko": "케언에 등록하지 않음{which} — {reason}"
+  },
+  "show.cairn.which": {
+   "en": " ({label})",
+   "ko": "({label})"
+  },
+  "show.cairn.why.busy": {
+   "en": "the Cairn server is busy",
+   "ko": "케언 서버가 바쁨"
+  },
+  "show.cairn.why.copy-changed": {
+   "en": "the waiting copy no longer matches; hand it over again to fix and register it anew",
+   "ko": "대기 사본이 처음과 달라짐 — 다시 건네면 새로 고정해 등록"
+  },
+  "show.cairn.why.deferred-copy": {
+   "en": "the waiting copy could not be read or written",
+   "ko": "대기 사본을 읽거나 쓰지 못함"
+  },
+  "show.cairn.why.deferred-error": {
+   "en": "the registration step stopped on an error",
+   "ko": "등록 단계가 오류로 멈춤"
+  },
+  "show.cairn.why.deferred-lock": {
+   "en": "another command is writing this artifact's records",
+   "ko": "다른 명령이 같은 산출물의 기록을 쓰는 중"
+  },
+  "show.cairn.why.deferred-record": {
+   "en": "the registration record could not be read or written",
+   "ko": "등록 기록을 읽거나 쓰지 못함"
+  },
+  "show.cairn.why.error": {
+   "en": "the registration command failed",
+   "ko": "등록 명령이 실패함"
+  },
+  "show.cairn.why.held": {
+   "en": "another command is sending the same registration",
+   "ko": "다른 명령이 같은 등록을 보내는 중"
+  },
+  "show.cairn.why.launch": {
+   "en": "the registration command could not be started",
+   "ko": "등록 명령을 실행하지 못함"
+  },
+  "show.cairn.why.mismatch": {
+   "en": "the answer named another registration",
+   "ko": "응답의 등록 ID가 다름"
+  },
+  "show.cairn.why.no-copy": {
+   "en": "the waiting copy is gone; hand it over again to register it",
+   "ko": "대기 사본이 없음 — 다시 건네면 등록"
+  },
+  "show.cairn.why.no-record": {
+   "en": "no registration record; hand it over again to register it",
+   "ko": "등록 기록이 없음 — 다시 건네면 등록"
+  },
+  "show.cairn.why.rejected": {
+   "en": "the request was refused",
+   "ko": "입력이 거절됨"
+  },
+  "show.cairn.why.scratch": {
+   "en": "the source is in a test place (/tmp and the like)",
+   "ko": "원본이 시험 자리(/tmp 등)에 있음"
+  },
+  "show.cairn.why.source-changed": {
+   "en": "the source changed while it was handed over; hand it over again to register the new version",
+   "ko": "건네는 사이 원본이 바뀜 — 다시 건네면 새 판으로 등록"
+  },
+  "show.cairn.why.timeout": {
+   "en": "no answer in time",
+   "ko": "응답 시간 초과"
+  },
+  "show.cairn.why.too-large": {
+   "en": "over 1 GB",
+   "ko": "1 GB가 넘음"
+  },
+  "show.cairn.why.unreadable": {
+   "en": "the answer could not be read",
+   "ko": "응답을 읽지 못함"
+  },
+  "show.cairn.why.unreadable-source": {
+   "en": "the source files could not be read",
+   "ko": "원본 파일을 읽지 못함"
+  },
+  "show.cairn.why.usage": {
+   "en": "the registration command was used wrongly",
+   "ko": "등록 명령 사용법 오류"
+  },
+  "show.cairn.why.waiting": {
+   "en": "not sent yet",
+   "ko": "아직 보내지 못함"
+  },
+  "show.cairn.work.campaign": {
+   "en": "{title} (provisional, by campaign)",
+   "ko": "{title} (캠페인 기준 임시 분류)"
+  },
+  "show.cairn.work.unsorted": {
+   "en": "Unsorted (provisional)",
+   "ko": "분류 전 (임시)"
+  },
   "show.check": {
    "en": "Server self-check: {ok}/{total} files served (the command's own requests, not the person's)",
    "ko": "서버 자체 확인: 파일 {ok}/{total}개 받아짐 (명령 자신의 요청, 사용자 요청 아님)"
