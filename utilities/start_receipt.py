@@ -172,15 +172,24 @@ def next_line(receipt, parented=None):
         close = receipt.get("close_command")
         if not close or close == "-":
             return f"next: get the person's answer to owner_report, then run: {correct}"
-        # The receipt's next_step in one line, in its order: who decides first, then the two commands.
+        # The receipt's next_step in one line, in its order: keep fixing in this same work first.
         if action == "answer-failed-owner":
             # Where the result is, as the receipt itself says it (its owner_report, else its owner log).
             where = (" (owner_report says what it needs)" if receipt.get("owner_report") else
                      f" (its result is in owner_log_file {receipt['owner_log_file']})"
                      if receipt.get("owner_log_file") else "")
-            return (f"next: the owner ended FAIL; the person decides{where}: to accept the result as it is or stop "
-                    f"the work, run: {close}; to give the owner a fix or an answer, put it in a file and run: "
-                    f"{correct}")
+            cumulative = ""
+            turns = receipt.get("work_turns")
+            if isinstance(turns, int) and not isinstance(turns, bool) and turns > 1:
+                tokens = receipt.get("work_tokens")
+                if isinstance(tokens, int) and not isinstance(tokens, bool):
+                    word = "at least" if receipt.get("work_tokens_at_least") else "about"
+                    cumulative = f" (turn {turns} of this work, {word} {tokens:,} tokens so far)"
+                else:
+                    cumulative = f" (turn {turns} of this work)"
+            return (f"next: the owner ended FAIL; the person decides{where}{cumulative}: to keep fixing in this "
+                    f"same work, put the fix in a file and run: {correct} — the next review then only checks "
+                    f"the open findings. To accept the result as it is or stop the work, run: {close}")
         return ("next: the owner is waiting for an answer; get the person's answer to owner_report, then run: "
                 f"{correct}; to stop the work instead, run: {close}")
     if state == "completed" and action in {None, "advance-completed"}:

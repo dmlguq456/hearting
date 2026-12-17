@@ -1110,6 +1110,45 @@ class CompletionCostLineTest(unittest.TestCase):
         self.assertEqual(WI.cost_line(cost, WI.ui_translator()),
                          "비용: 걸린 시간 30s · 세션 토큰 최소 107 (세션 3개 중 2개, 1개 unknown, 2개 일부만)")
 
+    def test_cumulative_turns_ride_the_line_after_the_cost_line(self):
+        claude_result = lambda total: [{"type": "result",
+                                        "usage": {"input_tokens": total - 100, "output_tokens": 100}}]  # noqa: E731
+        self.attempt("att-owner1", "claude", "2026-11-04T01:00:00.000000Z", claude_result(100),
+                     extra={"worker_type": "owner", "route_node": "one-shot"})
+        self.attempt("att-owner2", "claude", "2026-11-04T02:00:00.000000Z", claude_result(200),
+                     extra={"worker_type": "owner", "route_node": "one-shot"})
+        cost = self.cost(WI_epoch("2026-11-04T02:00:00.000000Z") + 60)
+        self.assertEqual(cost["turns"], 2)
+        lines = WI.completion_summary(self.route, self.report, cost=cost).splitlines()
+        at = next(i for i, line in enumerate(lines) if line.startswith("Cost: "))
+        self.assertEqual(lines[at + 1], "This work cumulatively: 2 turns · 300 tokens")
+        declared_language(self, "ko")
+        lines = WI.completion_summary(self.route, self.report, cost=cost).splitlines()
+        at = next(i for i, line in enumerate(lines) if line.startswith("비용: "))
+        self.assertEqual(lines[at + 1], "이 작업 누적 2차례 · 토큰 300")
+
+    def test_one_turn_and_unknown_sessions_shape_the_cumulative_line(self):
+        claude_result = lambda total: [{"type": "result",  # noqa: E731
+                                        "usage": {"input_tokens": total - 100, "output_tokens": 100}}]
+        self.attempt("att-owner1", "claude", "2026-11-04T01:00:00.000000Z", claude_result(100),
+                     extra={"worker_type": "owner", "route_node": "one-shot"})
+        cost = self.cost(WI_epoch("2026-11-04T01:00:00.000000Z") + 60)
+        self.assertEqual(cost["turns"], 1)
+        self.assertNotIn("cumulatively", WI.completion_summary(self.route, self.report, cost=cost))
+        # A second owner whose log reported no tokens: the known sum is a lower bound ("at least").
+        self.attempt("att-owner2", "claude", "2026-11-04T02:00:00.000000Z",
+                     [{"type": "assistant", "message": {"usage": {"input_tokens": 1}}}],
+                     extra={"worker_type": "owner", "route_node": "one-shot"})
+        cost = self.cost(WI_epoch("2026-11-04T02:00:00.000000Z") + 60)
+        self.assertEqual((cost["turns"], cost["unknown"], cost["tokens"]), (2, 1, 100))
+        lines = WI.completion_summary(self.route, self.report, cost=cost).splitlines()
+        self.assertIn("This work cumulatively: 2 turns · at least 100 tokens", lines)
+        # No owner reported any tokens at all: the cumulative line stays unknown, never a number.
+        first = {"turns": 3, "sessions": 3, "unknown": 3, "partial": 0, "tokens": None,
+                 "elapsed_seconds": 60}
+        self.assertEqual(WI.cumulative_cost_line(first, WI.ui_translator()),
+                         "This work cumulatively: 3 turns · session tokens unknown")
+
     def test_the_sealed_summary_carries_the_line_and_an_unreadable_registry_says_unknown(self):
         import dispatch_terminal_commit as DTC
         slot = DTC.terminal_slot(self.root, self.ROUTE_ID, "att-owner")

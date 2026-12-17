@@ -25,7 +25,7 @@ import resource_resume as RESOURCE_RESUME
 import route_form as ROUTE_FORM
 
 from capability_route_base import (
-    canonical_routes_dir, ORDER, route_hash, TOPO, UI_TEXT,
+    canonical_routes_dir, ORDER, ROOT, route_hash, TOPO, UI_TEXT,
 )
 
 from capability_route_dispatch import (
@@ -630,6 +630,107 @@ def _result_path_advice(route):
     return []
 
 
+SCREEN_WORDS_KO = ("화면", "레이아웃", "배치", "버튼", "목업", "스크린")
+SCREEN_WORDS_EN = {"screen", "layout", "button", "mockup", "wireframe", "ui"}
+
+
+def screen_advice(route) -> bool:
+    """Whether this development route's request plainly changes a screen, for one card line.
+
+    Advice only -- the route opens either way. Narrow on purpose: a screen word in the request
+    text, no chosen mockup arriving with it, and the development kind (`autopilot-code`'s only
+    mode is `dev`). A design route carries its own mockup step, and `--chosen` already settled it."""
+    if not isinstance(route, dict) or route.get("capability") != "autopilot-code" or route.get("chosen"):
+        return False
+    text = (route.get("work_request") or {}).get("text") or ""
+    if any(word in text for word in SCREEN_WORDS_KO):
+        return True
+    return bool(set(re.findall(r"[A-Za-z]+", text.lower())) & SCREEN_WORDS_EN)
+
+
+def _prior_fail_jobs():
+    """The registry compose reads, by the same naming places the receipts use, or None."""
+    try:
+        named = os.environ.get("AGENT_DISPATCH_JOBS")
+        if named:
+            return Path(named)
+        from dispatch_contract import resolve_agent_home, resolve_dispatch_state_root
+        return resolve_dispatch_state_root(resolve_agent_home(), environ=os.environ) / "jobs.log"
+    except Exception:  # noqa: BLE001 -- unreadable means no advice, never a refused compose
+        return None
+
+
+PRIOR_FAIL_SCAN_ROUTES = 100
+
+
+def prior_failed_work(route):
+    """`(route_id, correction_command)` of the immediately preceding work in this folder when it
+    ended FAIL and was not yet continued, else None. Advice only -- compose proceeds either way.
+
+    Judged only from what compose already reads: the newest route files sealed for this `cwd`
+    in the artifact root (the scan `cwd_campaign_keys` makes) and their registry rows. Anything
+    unreadable, a still-open or passing predecessor, an already-continued one, or a unit route
+    being composed answers None without a line."""
+    try:
+        if not isinstance(route, dict) or route.get("capability") == TOPO.UNIT_CAPABILITY:
+            return None
+        root, cwd, mine = route.get("artifact_root"), route.get("cwd"), route.get("route_id")
+        if not root or not cwd:
+            return None
+        here = os.path.realpath(str(cwd))
+        try:
+            with os.scandir(canonical_routes_dir(root)) as entries:
+                files = sorted((entry for entry in entries
+                                if entry.name.startswith("rt-") and entry.name.endswith(".json")),
+                               key=lambda entry: entry.stat().st_mtime, reverse=True)[:PRIOR_FAIL_SCAN_ROUTES]
+        except OSError:
+            return None
+        prior = None
+        for path in files:
+            try:
+                candidate = json.loads(Path(path.path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (not isinstance(candidate, dict) or candidate.get("route_id") == mine
+                    or candidate.get("capability") == TOPO.UNIT_CAPABILITY
+                    or not isinstance(candidate.get("cwd"), str)
+                    or os.path.realpath(candidate["cwd"]) != here):
+                continue
+            prior = candidate
+            break
+        if prior is None:
+            return None
+        jobs = _prior_fail_jobs()
+        if jobs is None or not Path(jobs).is_file():
+            return None
+        from dispatch_registry_cache import registry_view
+        records = registry_view(Path(jobs)).route_alias_candidates(prior.get("route_id"),
+                                                                   prior.get("route_hash"))
+        latest_by_attempt = {}
+        for record in records:
+            meta = record.completion_metadata()
+            if meta.get("attempt_id"):
+                latest_by_attempt[meta["attempt_id"]] = (record.order, meta)
+        owners = [(order, meta) for order, meta in latest_by_attempt.values()
+                  if meta.get("worker_type") == "owner"
+                  and (meta.get("owner_route_id") or meta.get("route_id")) == prior.get("route_id")]
+        if not owners:
+            return None
+        _, latest = max(owners)
+        attempt = latest["attempt_id"]
+        if latest.get("failure_class") != "fail" and latest.get("note") != "dead-worker-fail":
+            return None
+        continued = any(meta.get(key) == attempt for _, meta in latest_by_attempt.values()
+                        for key in ("continues_attempt_id", "replacement_original_attempt_id",
+                                    "automatic_retry_of"))
+        if continued:
+            return None
+        from parent_next_directive import correction_command
+        return prior["route_id"], correction_command(attempt, jobs, agent_home=ROOT)
+    except Exception:  # noqa: BLE001 -- an unjudged predecessor simply gets no advice line
+        return None
+
+
 def frame_advice(route) -> list:
     """`[(kind, detail), ...]`: why a directly opened `solo` or `staged` route may be worth a frame first.
 
@@ -737,6 +838,11 @@ def compose_card(route, plan=None, plan_source=None, *, owner_harness=None,
     advice = frame_advice(route)
     if advice:  # advice only: the route is already open, whatever the session does with it
         card += "\n  " + t("route.card.frame_advice", reason=frame_advice_reason(advice, t))
+    prior_fail = prior_failed_work(route)
+    if prior_fail:  # advice only: continuing that work is offered, composing this one proceeds
+        card += "\n  " + t("route.card.prior_fail", route_id=prior_fail[0], command=prior_fail[1])
+    if screen_advice(route):  # advice only: the opening session still judges the screen change
+        card += "\n  " + t("route.card.screen_advice")
     if framed:
         pair = len([n for n in route.get("nodes", []) if _frame_node(n)]) == 2
         card += ("\n  " + t("route.card.frame_proposes")

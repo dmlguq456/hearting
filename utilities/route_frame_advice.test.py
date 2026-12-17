@@ -187,6 +187,79 @@ class FrameAdviceTest(F.FramedBase):
         route = {key: value for key, value in route.items() if key != "work_request"}
         self.assertEqual(SCOPE.frame_advice(route), [])
 
+    def test_a_screen_word_without_a_chosen_mockup_adds_one_advice_line(self):
+        route = self.route("화면 레이아웃을 바꾸고 버튼을 고친다")
+        self.assertTrue(SCOPE.screen_advice(route))
+        line = [row for row in self.card(route).splitlines() if "화면이 바뀌는 작업" in row]
+        self.assertEqual(len(line), 1)
+        self.assertIn("--capability autopilot-design", line[0])
+        self.assertIn("hearting show", line[0])
+        self.assertIn("그대로 시작해도 됩니다", line[0])
+        self.assertEqual((route["capability"], route["selection"]["shape"]), ("autopilot-code", "solo"))
+
+    def test_screen_advice_skips_a_chosen_mockup_a_design_route_and_a_wordless_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "option.html"
+            target.write_text("selected")
+            chosen = self.route("화면 레이아웃을 고친다", chosen=[str(target)])
+            self.assertFalse(SCOPE.screen_advice(chosen))
+            self.assertNotIn("화면이 바뀌는 작업", self.card(chosen))
+        design = self.route("화면 레이아웃을 고친다", capability="autopilot-design")
+        self.assertFalse(SCOPE.screen_advice(design))
+        self.assertNotIn("화면이 바뀌는 작업", self.card(design))
+        self.assertFalse(SCOPE.screen_advice(self.route(CLEAR)))
+        self.assertTrue(SCOPE.screen_advice(self.route("Redesign the screen layout")))
+
+    def _prior_fail(self, *, cwd=None, continued=False):
+        routes = R.canonical_routes_dir(self.root)
+        routes.mkdir(parents=True, exist_ok=True)
+        prior_id = "rt-" + "1" * 16
+        prior = {"route_id": prior_id, "route_hash": "sha256:" + "1" * 64,
+                 "cwd": cwd or str(R.ROOT), "capability": "autopilot-code"}
+        (routes / f"{prior_id}.json").write_text(json.dumps(prior))
+        def row(attempt, stamp, **extra):
+            meta = {"attempt_schema_version": "2", "attempt_id": attempt, "harness": "claude",
+                    "worker_type": "owner", "route_node": "one-shot",
+                    "route_id": prior_id, "route_hash": prior["route_hash"]}
+            meta.update(extra)
+            return "\t".join([stamp, "done", str(R.ROOT), str(R.ROOT), f"slug-{attempt}",
+                              ",".join(f"{key}={value}" for key, value in meta.items())])
+        lines = [row("att-prior", "2026-11-05T01:00:00.000000Z",
+                     failure_class="fail", note="dead-worker-fail")]
+        if continued:
+            lines.append(row("att-prior-next", "2026-11-05T02:00:00.000000Z",
+                             continues_attempt_id="att-prior"))
+        with open(self.jobs, "a") as jobs:
+            jobs.write("\n".join(lines) + "\n")
+        return prior_id
+
+    def test_prior_fail_card_line_names_the_correction_itself(self):
+        prior_id = self._prior_fail()
+        route = self.route(CLEAR)
+        found = SCOPE.prior_failed_work(route)
+        self.assertIsNotNone(found)
+        self.assertEqual(found[0], prior_id)
+        self.assertIn("--attempt-id att-prior", found[1])
+        card = self.card(route)
+        self.assertIn(f"이 폴더의 앞 작업({prior_id})이 FAIL로 끝났습니다", card)
+        self.assertIn("이어서 고치려면:", card)
+        self.assertIn("새로 시작하면 검토가 처음부터 다시 돕니다", card)
+        self.assertIn("그대로 시작해도 됩니다", card)
+        self.assertEqual((route["capability"], route["selection"]["shape"]), ("autopilot-code", "solo"))
+
+    def test_prior_fail_line_is_gone_once_the_work_was_continued(self):
+        self._prior_fail(continued=True)
+        route = self.route(CLEAR)
+        self.assertIsNone(SCOPE.prior_failed_work(route))
+        self.assertNotIn("FAIL로 끝났습니다", self.card(route))
+
+    def test_prior_fail_other_folder_and_a_unit_route_get_no_line(self):
+        self._prior_fail(cwd=str(self.root))
+        route = self.route(CLEAR)
+        self.assertIsNone(SCOPE.prior_failed_work(route))
+        self.assertIsNone(SCOPE.prior_failed_work({**route, "capability": "unit"}))
+        self.assertNotIn("FAIL로 끝났습니다", self.card(route))
+
 
 class FrameAdviceCliTest(F.FramedBase):
     def run_cli(self, text, *extra, language=None):

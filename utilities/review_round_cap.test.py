@@ -785,7 +785,13 @@ class RoundProtocolParityTest(unittest.TestCase):
                 if worker_type == "review":
                     self.assertIn("independent first review", block)
                     self.assertIn("no blocking verdict is open in this node's lineage", block)
-                    self.assertIn("Front-load every blocker", block)
+                    self.assertIn("Block (🔴) only reproducible findings that "
+                                  "(1) leave the task's Scope or Done unmet, (2) break requested "
+                                  "behavior in ordinary use, or (3) violate a stated user requirement "
+                                  "or cause critical harm such as data loss", block)
+                    self.assertIn("Everything else is 🟡, most important first, "
+                                  "not blocking", block)
+                    self.assertNotIn("Front-load every blocker", block)
                     self.assertNotIn("full execution of the original assigned task", block)
                 else:
                     self.assertIn("full execution of the original assigned task and scope", block)

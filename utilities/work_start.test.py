@@ -1561,20 +1561,24 @@ class WorkStartTest(unittest.TestCase):
         self.assertIn('--attempt-id ' + owner, result['correction_command'])
         self.assertIn('correction_command', result['next_step'])
         self.assertIn('replacement owner', result['next_step'])
-        # (나) Accepting the result as it is is close_command; correction_command is for work the owner still has.
+        # Keep fixing in this same work first (correction_command); accepting or stopping (close_command) after.
         step = result['next_step']
         self.assertIn('close_command', result)
         self.assertTrue(step.startswith('The owner ended FAIL; the person decides whether to accept the result as '
                                         'it is or to give the owner a fix or an answer.'), step)
         self.assertIn('To accept the result as it is, or to stop the work, run close_command', step)
         self.assertIn("To give the owner a fix or an answer, get the person's answer", step)
-        self.assertLess(step.index('close_command'), step.index('correction_command'))
+        self.assertIn('The next review then only checks the open findings.', step)
+        self.assertIn('Do not recompose the route.', step)
+        self.assertLess(step.index('correction_command'), step.index('close_command'))
+        self.assertNotIn('work_turns', result)   # this fixture's work is one turn only
         # The `next:` line says the same, in the same order, with the receipt's own commands.
         from start_receipt import next_line
         self.assertEqual(next_line(result),
-                         'next: the owner ended FAIL; the person decides: to accept the result as it is or stop '
-                         'the work, run: ' + result['close_command'] + '; to give the owner a fix or an answer, put '
-                         'it in a file and run: ' + result['correction_command'] + ' --message-file <answer file>')
+                         'next: the owner ended FAIL; the person decides: to keep fixing in this same work, put '
+                         'the fix in a file and run: ' + result['correction_command'] + ' --message-file <answer '
+                         'file> — the next review then only checks the open findings. To accept the result as it '
+                         'is or stop the work, run: ' + result['close_command'])
         self.assertNotIn('owner_report', result)          # no readable report: the line does not point to one
         self.assertEqual(len(self.calls), 3)
 

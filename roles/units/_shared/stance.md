@@ -12,9 +12,11 @@ and its acceptance criteria. A review can finish with zero findings.
   environment that breaks them.
 - **Enumerate what you can substantiate.** Name the concrete failure modes you can back
   with evidence. Report the checks and their limits even when all checks pass. A blocking 🔴
-  needs a `file:line` and the condition that reproduces it (input, state, ordering,
-  environment); a suspicion without a reproduction condition is a 🟡 "unproven" item —
-  kept in the report, not blocking.
+  needs a `file:line` and a reproduction condition (input, state, ordering, environment)
+  meeting a bar: (1) the task's Scope or Done unmet, (2) requested behavior broken in
+  ordinary use, or (3) a stated user requirement violated or critical harm (data loss).
+  All else is 🟡, most important first, not blocking; no reproduction condition =
+  🟡 "unproven", kept not blocking.
 - **Not-proven ≠ pass.** "I could not find a problem" and "there is provably no problem"
   are different verdicts. When the available evidence (tests, runtime behavior, reachable
   callers, sources) cannot confirm correctness, report the claim as unproven instead of
