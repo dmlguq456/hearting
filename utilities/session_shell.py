@@ -176,6 +176,28 @@ _FLEET_DISPATCH_KEYS = {"allocation_strategy": ("allocation", "strategy"),
                         "steward_max": ("steward", "max_supervisors_per_repo")}
 _FLEET_PREF_KEYS = ("allocation_owner_pref", "allocation_worker_pref")
 _FLEET_SHARE_KEYS = ("allocation_share_claude", "allocation_share_codex", "allocation_share_opencode")
+_TIER_PREFIX = "allocation_tier_"
+
+
+def _tier_key_parts(key, module):
+    """``(grade, dispatch key)`` for a panel tier key, else None.
+
+    Panel keys are ``allocation_tier_<grade>_<band>`` (the band list) and
+    ``allocation_tier_<grade>_promote`` (the relief threshold). The grade names
+    are dispatch-defaults' MODEL_PROFILES; `top` has no keys of its own.
+    """
+    if not isinstance(key, str) or not key.startswith(_TIER_PREFIX):
+        return None
+    rest = key[len(_TIER_PREFIX):]
+    for grade in sorted(module.MODEL_PROFILES, key=len, reverse=True):
+        if rest.startswith(grade + "_"):
+            tail = rest[len(grade) + 1:]
+            if tail == "promote":
+                return grade, "promote_relief_below"
+            if tail in module.QUALITY_BANDS:
+                return grade, tail
+            return None
+    return None
 
 
 def _fleet_settings_module():
@@ -219,8 +241,19 @@ def allocation_panel_data(environ=None):
     module = settings._defaults_module()
     path = module.default_config_path(environ)
     data = {"sentences": None, "reason": None, "state": "none", "counts": None,
-            "lines": [], "preview": [], "scenes": [], "policyRows": []}
+            "lines": [], "preview": [], "scenes": [], "policyRows": [],
+            "profiles": None, "enabled": []}
     config, _ignored, _warnings = module.load_with_ignored(path, module.default_topology_path())
+    # The per-tier candidate bands ride this same read (no second read): the panel's
+    # 「등급별 후보」 rows edit exactly what `query_profile_policy` reports. A config
+    # whose bands cannot be read leaves the rows unavailable instead of failing it.
+    try:
+        data["enabled"] = list(module.current_enabled_harnesses(config))
+        data["profiles"] = {name: module.query_profile_policy(config, name)
+                            for name in module.MODEL_PROFILES}
+    except Exception:  # noqa: BLE001 -- the folder stands without the tier rows
+        data["profiles"] = None
+        data["enabled"] = []
     import allocation_policy as policy_text
     section = policy_text.read_section(path)
     scenes = []
@@ -278,16 +311,35 @@ def allocation_panel_data(environ=None):
 
 def fleet_settings_apply(updates, environ=None, *, committed=None):
     """Write the panel's Fleet items through dispatch_settings, then read them back."""
-    if not isinstance(updates, dict) or not updates or not set(updates) <= set(FLEET_SETTINGS):
+    if not isinstance(updates, dict) or not updates:
         raise ValueError("invalid fleet settings")
     settings = _fleet_settings_module()
     module = settings._defaults_module()
+    tier_parts = {}
+    for key in updates:
+        if key in FLEET_SETTINGS:
+            continue
+        parts = _tier_key_parts(key, module)
+        if parts is None:
+            raise ValueError("invalid fleet settings")
+        tier_parts[key] = parts
     ranges = {"allocation_window": (3, 300), "allocation_gate": (0, 100),
               "allocation_exponent": (1, 4),
               "steward_interval": module.STEWARD_CHECK_INTERVAL_RANGE,
               "steward_max": module.STEWARD_MAX_SUPERVISORS_RANGE}
-    by_section = {"allocation": {}, "steward": {}}
+    by_section = {"allocation": {}, "profiles": {}, "steward": {}}
     for key, value in updates.items():
+        if key in tier_parts:
+            grade, dispatch_key = tier_parts[key]
+            if dispatch_key == "promote_relief_below":
+                if type(value) is not int or not 0 <= value <= 100:
+                    raise ValueError("invalid fleet settings")
+            elif not isinstance(value, list) or any(
+                    not isinstance(h, str) or h not in module.DISPATCHABLE_HARNESSES
+                    for h in value) or len(set(value)) != len(value):
+                raise ValueError("invalid fleet settings")
+            by_section["profiles"][f"{grade}.{dispatch_key}"] = value
+            continue
         section, dispatch_key = _FLEET_DISPATCH_KEYS[key]
         if key == "allocation_strategy":
             if value not in module.ALLOCATION_STRATEGIES:
@@ -317,7 +369,9 @@ def fleet_settings_apply(updates, environ=None, *, committed=None):
         if section_updates:
             settings.set_allocation(section_updates, config=path, section=section)
             if committed is not None:
-                committed.update({k: v for k, v in updates.items() if _FLEET_DISPATCH_KEYS[k][0] == section})
+                for k, v in updates.items():
+                    if ("profiles" if k in tier_parts else _FLEET_DISPATCH_KEYS[k][0]) == section:
+                        committed[k] = v
     return fleet_settings_values(environ)
 
 

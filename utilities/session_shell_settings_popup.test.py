@@ -252,6 +252,12 @@ s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');
             self.assertTrue(any(line.startswith("preview") for line in data["preview"]))
             self.assertTrue(data["scenes"] and all(scene.get("pick") and scene.get("name") for scene in data["scenes"]))
             self.assertEqual(data["policyRows"], [])
+            # The same read carries the per-tier candidates the panel edits.
+            self.assertEqual(data["enabled"], ["claude", "codex", "opencode"])
+            self.assertEqual(data["profiles"]["light"],
+                             {"primary": ["claude", "codex", "opencode"], "relief": [],
+                              "last_resort": [], "promote_relief_below": 0})
+            self.assertEqual(data["profiles"]["deep"]["primary"], ["claude", "codex"])
             # A kept table: the short result rows carry the reading, not the sentence.
             import allocation_policy as policy_text
             folder = policy_text.state_dir(env)
@@ -283,6 +289,66 @@ s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');
             shell.fleet_settings_apply({"allocation_gate": 70, "steward_interval": 3600}, committed=saved)
         self.assertEqual(saved, {"allocation_gate": 70})
         self.assertEqual(calls, [("allocation", True), ("steward", True), ("allocation", False), ("steward", False)])
+
+    def test_fleet_tier_candidates_round_trip_and_refuse_bad_shapes(self):
+        settings = shell._fleet_settings_module()
+        with tempfile.TemporaryDirectory() as tmp, fixture_env.patched_environment(Path(tmp), ROOT):
+            path = settings.config_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text((ROOT / "profiles/dispatch-defaults.yaml").read_text())
+            before = path.read_text()
+            shell.fleet_settings_apply({
+                "allocation_tier_light_primary": ["opencode", "claude"],
+                "allocation_tier_light_relief": ["codex"],
+                "allocation_tier_light_last_resort": [],
+                "allocation_tier_light_promote": 20})
+            data = shell.allocation_panel_data()
+            self.assertEqual(data["profiles"]["light"],
+                             {"primary": ["opencode", "claude"], "relief": ["codex"],
+                              "last_resort": [], "promote_relief_below": 20})
+            self.assertEqual(data["profiles"]["mini"],
+                             {"primary": ["claude", "codex", "opencode"], "relief": [],
+                              "last_resort": [], "promote_relief_below": 0})
+            module = settings._defaults_module()
+            config = module.parse_yaml_subset(path.read_text())
+            self.assertEqual(module.query_profile_policy(config, "light"), data["profiles"]["light"])
+            # Only light's lines moved; the rest of the shipped file is byte-identical.
+            light_at = before.index("\n  light:\n") + 1
+            light_end = before.index("\n  mini:\n") + 1
+            self.assertEqual(path.read_text().replace(
+                "  light:\n    primary: [opencode, claude]\n    relief: [codex]\n"
+                "    last_resort: []\n    promote_relief_below: 20\n",
+                before[light_at:light_end]), before)
+            settled = path.read_bytes()
+            for bad in ({"allocation_tier_light_primary": ["gemini"]},
+                        {"allocation_tier_light_primary": ["claude", "claude"]},
+                        {"allocation_tier_light_primary": "claude"},
+                        {"allocation_tier_light_promote": 101},
+                        {"allocation_tier_light_promote": 1.5},
+                        {"allocation_tier_light_promote": True},
+                        {"allocation_tier_top_primary": ["claude"]},
+                        {"allocation_tier_light_first": ["claude"]},
+                        {"allocation_tier_light_primary": [["claude"]]}):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    shell.fleet_settings_apply(bad)
+            self.assertEqual(path.read_bytes(), settled)
+
+    def test_fleet_tier_write_reports_committed_keys_on_a_partial_failure(self):
+        settings = shell._fleet_settings_module()
+        committed = {}
+
+        def write(values, *, config, section, dry_run=False):
+            if section == "steward" and not dry_run:
+                raise OSError("busy")
+
+        tiers = {"allocation_tier_mini_primary": ["opencode"],
+                 "allocation_tier_mini_relief": ["codex", "claude"],
+                 "allocation_tier_mini_last_resort": [],
+                 "allocation_tier_mini_promote": 15}
+        with mock.patch.object(settings, "set_allocation", side_effect=write), \
+                self.assertRaises(OSError):
+            shell.fleet_settings_apply({**tiers, "steward_interval": 3600}, committed=committed)
+        self.assertEqual(committed, tiers)
 
     def test_editor(self):
         script = r"""
@@ -417,6 +483,61 @@ async function write(op,settings){
  assert.equal(alloc.policyDraft.split('\n').filter(Boolean).length,40);
  alloc.policyDraft='';alloc.policyCaret=0;akey('가'.repeat(310));
  assert.equal([...alloc.policyDraft].length,300);
+
+ // Tier candidates: the allocation row, the grade list, one grade's bands and
+ // threshold, the append-at-the-end move, and the save payload naming one grade whole.
+ const tiers=ui.create(v.defaults,labels);
+ ui.loaded(tiers,'fleet',{ok:true,fleet:{...v.fleetDefaults},policy:{sentences:null,reason:null,state:'none',
+   counts:null,lines:[],preview:[],scenes:[],policyRows:[],enabled:['claude','codex','opencode'],profiles:{
+   deep:{primary:['claude','codex'],relief:[],last_resort:[],promote_relief_below:0},
+   'balanced-deep':{primary:['claude','codex'],relief:[],last_resort:['opencode'],promote_relief_below:0},
+   balanced:{primary:['claude','codex'],relief:[],last_resort:['opencode'],promote_relief_below:0},
+   light:{primary:['claude','codex'],relief:[],last_resort:['opencode'],promote_relief_below:0},
+   mini:{primary:['claude','opencode'],relief:['codex'],last_resort:[],promote_relief_below:15}}}});
+ const tkey=k=>ui.key(tiers,k),tleft='\x1b[D';
+ const tplain=()=>v.render({settings:tiers,width:120,height:34,side:true,model:{labels}})
+   .rows.map(r=>r.map(p=>p.text).join('')).join('\n');
+ const titem=pred=>ui.items(tiers).findIndex(pred);
+ tiers.index=titem(r=>r.key==='allocation');tkey(enter);assert.equal(tiers.page,'allocation');
+ const tiersRow=ui.items(tiers).find(r=>r.tiers);
+ assert.equal(tiersRow.name,'등급별 후보');
+ assert(tiersRow.summary.includes('mini: codex 모자랄 때'),tiersRow.summary);
+ assert(tiersRow.summary.includes('opencode 마지막'),tiersRow.summary);
+ tiers.index=titem(r=>r.tiers);tkey(enter);assert.equal(tiers.page,'tiers');
+ assert.deepEqual(ui.items(tiers).map(r=>r.name),['deep','balanced-deep','balanced','light','mini']);
+ assert.equal(ui.items(tiers).find(r=>r.tierList==='deep').summary,'먼저 claude · codex');
+ assert.equal(ui.items(tiers).find(r=>r.tierList==='light').summary,'먼저 claude · codex │ 마지막 opencode');
+ assert.equal(ui.items(tiers).find(r=>r.tierList==='mini').summary,'먼저 claude · opencode │ 모자랄 때(15% 아래) codex');
+ tiers.index=titem(r=>r.tierList==='mini');tkey(enter);
+ assert.equal(tiers.page,'tier');assert.equal(tiers.tierGrade,'mini');
+ assert.deepEqual(ui.items(tiers).map(r=>r.name),['claude','codex','opencode','「모자랄 때」로 넘기는 문턱']);
+ assert(tplain().includes('‹ 먼저 ›'));assert(tplain().includes('‹ 모자랄 때 ›'));assert(tplain().includes('‹ 15% ›'));
+ // Moving opencode appends it after codex in relief; the others keep their order.
+ tiers.index=titem(r=>r.tierHarness==='opencode');tkey(right);
+ assert.deepEqual(tiers.value['allocation_tier_mini_relief'],['codex','opencode']);
+ assert.deepEqual(tiers.value['allocation_tier_mini_primary'],['claude']);
+ tkey(esc);assert.equal(tiers.page,'tiers');assert.equal(ui.items(tiers)[tiers.index].tierList,'mini');
+ tkey(esc);assert.equal(tiers.page,'allocation');assert(ui.items(tiers)[tiers.index].tiers);
+ // The draft survives the round trip; light moves and its threshold join the save.
+ tiers.index=titem(r=>r.tiers);tkey(enter);
+ tiers.index=titem(r=>r.tierList==='light');tkey(enter);
+ tiers.index=titem(r=>r.tierHarness==='opencode');tkey(tleft);
+ assert.deepEqual(tiers.value['allocation_tier_light_relief'],['opencode']);
+ assert.deepEqual(tiers.value['allocation_tier_light_last_resort'],[]);
+ tiers.index=titem(r=>r.tierHarness==='claude');tkey(right);
+ assert.deepEqual(tiers.value['allocation_tier_light_relief'],['opencode','claude']);
+ assert.deepEqual(tiers.value['allocation_tier_light_primary'],['codex']);
+ tiers.index=titem(r=>r.tierThreshold);tkey(right);tkey(right);
+ assert.equal(tiers.value['allocation_tier_light_promote'],10);
+ assert(tplain().includes('미저장'));
+ const tcalls=[];
+ assert.equal(await ui.save(tiers,async(op,payload)=>{tcalls.push([op,payload]);return {ok:true};}),true);
+ assert.deepEqual(tcalls,[['fleet-settings',{
+   allocation_tier_mini_primary:['claude'],allocation_tier_mini_relief:['codex','opencode'],
+   allocation_tier_mini_last_resort:[],allocation_tier_mini_promote:15,
+   allocation_tier_light_primary:['codex'],allocation_tier_light_relief:['opencode','claude'],
+   allocation_tier_light_last_resort:[],allocation_tier_light_promote:10}]]);
+ assert.deepEqual(ui.edits(tiers),[]);
 
  // All eight scenes at a 24-row screen, and a long editor scrolled to its last result.
  const big=ui.create(v.defaults,labels);

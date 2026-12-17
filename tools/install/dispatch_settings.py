@@ -19,7 +19,15 @@ NESTED_KEYS = {"depth_affinity": ("owner", "worker"),
 UNSET = None   # a nested value of None removes that line (no fixed affinity harness)
 # The steward block's user-tunable scalars; the 1f backend owns their meaning and ranges.
 STEWARD_KEYS = ("check_interval_seconds", "max_supervisors_per_repo")
-SECTIONS = {"allocation": (SCALAR_KEYS, NESTED_KEYS), "steward": (STEWARD_KEYS, {})}
+# The per-tier candidate bands (`profiles.<tier>.<band>`): the tier names and band
+# keys dispatch-defaults owns (MODEL_PROFILES/QUALITY_BANDS), restated here so this
+# writer needs no import of that module at edit time. `top` is not one of them: it
+# borrows deep's bands at read time and has no block of its own to write.
+PROFILE_NAMES = ("deep", "balanced-deep", "balanced", "light", "mini")
+PROFILE_BANDS = ("primary", "relief", "last_resort")
+PROFILE_KEYS = PROFILE_BANDS + ("promote_relief_below",)
+SECTIONS = {"allocation": (SCALAR_KEYS, NESTED_KEYS), "steward": (STEWARD_KEYS, {}),
+            "profiles": ((), {name: PROFILE_KEYS for name in PROFILE_NAMES})}
 # The person's allocation policy text: its section at the head of the user file.
 # The markers and the reader's limits are allocation_policy's (`utilities/`); they
 # are restated here so this writer needs no import of that reader at edit time.
@@ -59,6 +67,8 @@ def config_path(environ=None) -> Path:
 
 
 def _text(value) -> str:
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_text(item) for item in value) + "]"
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise DispatchSettingsUsageError(f"unsupported value: {value!r}")
     if isinstance(value, float):
@@ -141,7 +151,7 @@ def edit_text(text: str, updates: dict, section: str = "allocation") -> str:
         head = _find(lines, top + 1, end, 2, parent)
         if head is not None and _split(lines[head])[2]:
             if not _empty_mapping(_split(lines[head])[2]):
-                raise DispatchSettingsError(f"allocation.{parent} must be a block mapping to be edited")
+                raise DispatchSettingsError(f"{section}.{parent} must be a block mapping to be edited")
             if value is UNSET:
                 continue
             # `parent: {}` is an empty mapping: open it as a block for the child.
@@ -203,7 +213,7 @@ def _diff(before: dict, after: dict, updates: dict) -> list[str]:
 
 def set_allocation(updates: dict, *, config: str | Path | None = None, dry_run: bool = False,
                    section: str = "allocation", _locked: bool = False) -> dict:
-    """Plan or apply ``allocation`` (or ``steward``) edits on the user policy, shaped like ``model set``.
+    """Plan or apply ``allocation``/``steward``/``profiles`` edits on the user policy, shaped like ``model set``.
 
     A missing user file is seeded from the shipped policy. The candidate must pass the
     dispatch-defaults validator before anything is written; the old file goes to ``.bak``.

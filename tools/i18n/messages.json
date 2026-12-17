@@ -3034,6 +3034,10 @@
    "en": "Allocation strategy",
    "ko": "배분 방식"
   },
+  "fleet.session_panel.gear_allocation_tiers": {
+   "en": "Tier candidates",
+   "ko": "등급별 후보"
+  },
   "fleet.session_panel.gear_allocation_window": {
    "en": "Recent attempts",
    "ko": "최근 시도"
@@ -3225,6 +3229,30 @@
   "fleet.session_panel.gear_steward_max": {
    "en": "Stewards per repo",
    "ko": "저장소당 감독"
+  },
+  "fleet.session_panel.gear_tier_last_resort": {
+   "en": "Last resort",
+   "ko": "마지막"
+  },
+  "fleet.session_panel.gear_tier_primary": {
+   "en": "First",
+   "ko": "먼저"
+  },
+  "fleet.session_panel.gear_tier_relief": {
+   "en": "Relief",
+   "ko": "모자랄 때"
+  },
+  "fleet.session_panel.gear_tier_relief_below": {
+   "en": "Relief (below {value}%)",
+   "ko": "모자랄 때({value}% 아래)"
+  },
+  "fleet.session_panel.gear_tier_threshold": {
+   "en": "Switch-to-relief threshold",
+   "ko": "「모자랄 때」로 넘기는 문턱"
+  },
+  "fleet.session_panel.gear_tier_unused": {
+   "en": "Not used",
+   "ko": "안 씀"
   },
   "fleet.session_panel.gear_title": {
    "en": "Settings",
