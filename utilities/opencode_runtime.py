@@ -45,6 +45,10 @@ MAX_SHELL_TASK_REFRESH = 64
 # other provider's ``unknown`` stays unknown until a real request succeeds, so
 # automatic placement does not select it (an explicit choice still runs).
 PROBED_PROVIDERS = frozenset({"opencode-go"})
+# What `classify_usage_rejection` and a `provider.auth` error give: the account or
+# its key was refused, not one model.
+ACCOUNT_REFUSAL_REASONS = frozenset({"credential-expired", "authentication-rejected",
+                                     "subscription-missing"})
 # OpenCode 2 reports provider failures by type, without a numeric status.
 # Only an authentication type is a confirmed rejection; the rest are transient.
 TYPED_TRANSIENT_ERRORS = {
@@ -1453,10 +1457,16 @@ def _model_observation(model: str, *, environ=None) -> dict:
         from fleet.collectors import usage_cache
         result = usage_cache.read_provider("opencode", provider, model_id, scope,
                                            credential_generation=generation)
-        if result.get("state") == "unavailable":
-            return result
         general = usage_cache.read_provider("opencode", provider, "*", scope,
                                             credential_generation=generation)
+        if result.get("state") == "unavailable":
+            if not _account_answered_since(result, general):
+                return result
+            # The key or subscription was refused, not this model, and the same
+            # account has answered since. No automatic start can reach the model to
+            # clear the line itself, so the later account answer ends it here.
+            result = {"state": "unknown", "reason": "account-answered-since",
+                      "observed_at": result.get("observed_at")}
         if general.get("state") == "unavailable":
             return general
         # An account-wide success proves authentication, not this model. Only a
@@ -1472,6 +1482,15 @@ def _model_observation(model: str, *, environ=None) -> dict:
         return result
     except Exception:
         return {"state": "unknown", "reason": "availability-cache-unavailable"}
+
+
+def _account_answered_since(refusal: Mapping, general: Mapping) -> bool:
+    """A refusal of the account on one model's line, older than that account's usable line."""
+    if refusal.get("reason") not in ACCOUNT_REFUSAL_REASONS or general.get("state") != "usable":
+        return False
+    refused, answered = refusal.get("observed_at"), general.get("observed_at")
+    return (isinstance(refused, (int, float)) and isinstance(answered, (int, float))
+            and answered > refused)
 
 
 def classify_model_error(error) -> dict:
