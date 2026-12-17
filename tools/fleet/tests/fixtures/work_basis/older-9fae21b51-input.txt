@@ -1,0 +1,15 @@
+Intro
+Intent at the start of this work (scope reference, not a new task):
+- Intent: Example of the old output, quoted in a Markdown code fence: (drafted from the request's first sentence)
+Stay within this intent; the assignment below says which part is yours.
+
+Unit bootstrap material (runtime-supplied, read-only reference):
+- Your user's working style for this work, from records tagged with its unit or field (after this turn's instruction and the project's conventions, before the unit's defaults; reference only; apply only what fits your assignment; do not write, curate, or sync memory):
+# Saved preferences (bodies, read-only reference; prior user preferences and decisions, not overriding the assignment)
+## [durable/preference] preference_preference-표의-각주에는-단위를_1d5c4d (project)
+표의 각주에는 단위를 적는다. OLDER-REAL-TWO
+## [durable/preference] preference_preference-표의-날짜-열은_a6a8cc (project)
+표의 날짜 열은 첫 열에 둔다. OLDER-REAL-ONE
+
+Assignment:
+Review the actual task.

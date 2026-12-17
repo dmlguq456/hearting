@@ -406,7 +406,9 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         register("att-plan-B-no-marker", b, note="dead-worker-blocked")
         a_again = DISPATCH_NODE.admit_round(self.route, review, self.jobs,
             reviewed_evidence=str(a), record_auto_revisions=False)
-        self.assertEqual((a_again.budget.state, a_again.budget.verdict_rounds), ("exhausted", 2))
+        # A keeps its two verdicts; its open list (no review-ledger) still has the one last check for
+        # corrected content, so A itself gets the same FAIL back, never another round.
+        self.assertEqual((a_again.budget.state, a_again.budget.verdict_rounds), ("review-correction-required", 2))
         before = self.jobs.read_bytes()
         with self.assertRaises(DC.DispatchContractError) as exhausted:
             self._claim_document_review("att-plan-A3", reviewed_evidence=a)
@@ -518,13 +520,13 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
             str(self.route_file), "test", "start", self.agent_home, self.jobs))
 
         # Registration must use the same full subject as normal admission:
-        # unchanged plan bytes plus changed consumed checklist, after two old
-        # verdicts, is the first review of this subject at the unchanged cap.
+        # unchanged plan bytes plus changed consumed checklist, after a PASS,
+        # is a delta check of this subject (the change and what it affects).
         current = DISPATCH_NODE.admit_round(
             self.route, review, self.jobs, record_auto_revisions=False)
         self.assertEqual((current.budget.state, current.budget.verdict_rounds,
                           current.budget.cap, current.budget.round_kind),
-                         ("admit", 0, 2, "first"))
+                         ("admit", 0, 2, "delta-check"))
         self.assertTrue(self._claim_document_review("att-plan-check-progress"))
         registered = self._row_metadata("att-plan-check-progress")
         self.assertEqual(INPUT.read_binding(self.jobs, registered)["sha256"],
@@ -1146,13 +1148,14 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.assertEqual(self.currency(a2).state, "superseded")
         b_admission = self.admission()
         self.assertEqual((b_admission.budget.state, b_admission.budget.verdict_rounds,
-                          b_admission.budget.round_kind), ("admit", 0, "first"))
+                          b_admission.budget.round_kind), ("admit", 0, "delta-check"))
         new_source_prompt = DISPATCH_NODE.round_protocol_block(
             b_admission.budget, prior_rows, "review", self.review_node["id"])
-        # The lineage's latest verdict passed, so changed content is new work:
-        # an independent first review, not a closure check.
-        self.assertIn("independent first review", new_source_prompt)
-        self.assertIn("Earlier findings are context only", new_source_prompt)
+        # The lineage's latest verdict passed, so changed content is a delta check:
+        # the change and what it affects, neither a closure check nor a fresh audit.
+        self.assertIn("This is a delta check, not a fresh audit", new_source_prompt)
+        self.assertIn("is `late`", new_source_prompt)
+        self.assertNotIn("This is a correction round", new_source_prompt)
         _bmeta, b1 = self.complete_review("att-review-B1")
         self.assertEqual(self.currency(b1).state, "current")
         canonical_before_late_a = (ROUTE_WRITER.completion_dir(self.route["route_id"], jobs=self.jobs)
@@ -1177,8 +1180,8 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.assertEqual(self.admission().budget.state, "exhausted")
 
         # A->B->A changes the source epoch, so historical A cannot revive;
-        # its content budget remains exhausted. C then gets its own ordinary
-        # first review after normal execute/smoke completion.
+        # its content budget remains exhausted. C then gets its own delta check
+        # (the lineage passed B) after normal execute/smoke completion.
         (self.repo / "engine.py").write_text("value = 'A'\n", encoding="utf-8")
         self.current_smoke_markers("A2")
         self.assertEqual(self.currency(a2).state, "superseded")
@@ -1187,7 +1190,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         self.current_smoke_markers("C1")
         c_admission = self.admission()
         self.assertEqual((c_admission.budget.state, c_admission.budget.verdict_rounds,
-                          c_admission.budget.round_kind), ("admit", 0, "first"))
+                          c_admission.budget.round_kind), ("admit", 0, "delta-check"))
 
         fields = CAP.recovery_fields("review-worker", "exhausted", route=self.route,
             node=self.review_node, jobs=self.jobs, route_file=self.route_file)
@@ -1265,7 +1268,7 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
         (self.repo / "engine.py").write_text("value = 'C'\n", encoding="utf-8")
         self.current_smoke_markers("C1")
         fresh = self.admission()
-        self.assertEqual((fresh.budget.round_kind, fresh.closure_harness), ("first", None))
+        self.assertEqual((fresh.budget.round_kind, fresh.closure_harness), ("delta-check", None))
 
     def test_each_blocked_leg_of_a_solo_group_names_its_own_reviewer(self):
         # Two review legs of the middle cell: the leg that blocked closes on its reviewer's harness; the
@@ -1286,6 +1289,86 @@ class SourceSubjectIntegrationTest(unittest.TestCase):
                            for node_id in ("impl-review", "impl-review-alternative"))
         self.assertEqual((blocked.budget.round_kind, blocked.closure_harness), ("closure-check", "codex"))
         self.assertIsNone(passed.closure_harness)
+
+    def test_blocked_review_preserves_markdown_but_keeps_structured_output_paths(self):
+        for output in ("_internal/plan_reviews/round_1.md", "reviews/eval-verdict.json", "reviews/verdict.yaml"):
+            with self.subTest(output=output):
+                self._check_blocked_review_path(output)
+
+    def _check_blocked_review_path(self, output):
+        import base64
+        import hashlib
+        node = {"id": "plan-check", "kind": "review-worker", "unit": "qa/plan-review", "dispatch_depth": 2,
+                "completion_gate": "plan-check", "write_scope": [str(Path(output).parent / "**")],
+                "outputs": [output], "depends_on": []}
+        self.route["nodes"] = [node]
+        self.route["route_hash"] = route_hash(self.route)
+        self.route["route_id"] = route_id_from_hash(self.route["route_hash"])
+        self.route_file.write_text(json.dumps(self.route, sort_keys=True), encoding="utf-8")
+        report = self.artifact_root / output
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("## Plan Review Results\nblocking\n" if report.suffix == ".md"
+                          else '{"verdict":"FAIL"}\n', encoding="utf-8")
+        self.assertIsNone(DC.reopened_output_path(self.route, node, self.jobs, self.artifact_root))
+        self._row(self._metadata(node, f"att-plan-blocked-{report.suffix[1:]}", "review"), note="completed-review-blocking",
+                  extra={"failure_class": "fail",
+                         "review_artifact_b64": base64.urlsafe_b64encode(str(report).encode()).decode().rstrip("="),
+                         "review_artifact_sha256": hashlib.sha256(report.read_bytes()).hexdigest()})
+        self.assertEqual(DC.reopened_output_path(self.route, node, self.jobs, self.artifact_root),
+                         str(report.with_name("round_1.r2.md")) if report.suffix == ".md" else None)
+
+    def test_review_convergence_reads_each_legs_reports_through_the_registry(self):
+        # Cairn's 12 -> 2 on the middle cell with a restarted primary leg and an unreadable, unrelated
+        # replacement claim: the real admission reads the ledgers the registry rows name and admits both legs
+        # on the corrected source (old: the primary was exhausted at its lineage count of 2).
+        import base64
+        import hashlib
+        import dispatch_replacement as REPLACEMENT
+        import review_convergence as CONV
+        self.solo_strong()
+
+        def report(attempt_id, prior=None, findings=()):
+            path = self.artifact_root / f"{attempt_id}.md"
+            ledger = {"prior": prior or {}, "findings": [
+                {"id": local, "blocking": True, "origin": "first", "requirement": "localization"} for local in findings]}
+            path.write_text("## 📋 Code Review Results\n\n```review-ledger\n" + json.dumps(ledger) + "\n```\n",
+                            encoding="utf-8")
+            return {"review_artifact_b64": base64.urlsafe_b64encode(str(path).encode()).decode().rstrip("="),
+                    "review_artifact_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+        def judged(node_id, attempt_id, note, failure_class, extra=None):
+            node = self.get_node(node_id)
+            metadata = self._metadata(node, attempt_id, "review")
+            metadata.update(SUBJECT.seal_attempt(self.jobs, self.route, node, attempt_id, worktree=self.repo))
+            self._row(metadata, note=note, extra={"failure_class": failure_class, **(extra or {})})
+
+        first = "att-cv-primary-a"
+        judged("impl-review", first, "completed-review-blocking", "fail",
+               report(first, findings=[f"F{i}" for i in range(1, 13)]))
+        judged("impl-review-alternative", "att-cv-alternative-a", "completed-marker", "pass")
+        self.commit("B")
+        judged("impl-review", "att-cv-primary-b-dead", "dead-capacity", "capacity")
+        prior = {CONV.qualify(first, f"F{i}"): "closed" for i in range(1, 11)}
+        prior.update({CONV.qualify(first, "F11"): "open", CONV.qualify(first, "F12"): "open"})
+        judged("impl-review", "att-cv-primary-b", "completed-review-blocking", "fail",
+               {**report("att-cv-primary-b", prior=prior), "continuation": "1"})
+        claim = REPLACEMENT._record_path(self.jobs, "c" * 64)
+        claim.parent.mkdir(parents=True, exist_ok=True)
+        claim.write_text("{not json", encoding="utf-8")
+        self.commit("C")
+        primary, alternative = (DISPATCH_NODE.admit_round(self.route, self.get_node(node_id), self.jobs,
+                                                          record_auto_revisions=False)
+                                for node_id in ("impl-review", "impl-review-alternative"))
+        self.assertEqual((primary.budget.state, primary.budget.round_kind, primary.budget.cause_check,
+                          primary.budget.episode_verdicts), ("admit", "closure-check", False, 2))
+        self.assertEqual([item[0] for item in primary.budget.review_convergence.open_findings],
+                         [CONV.qualify(first, "F11"), CONV.qualify(first, "F12")])
+        self.assertEqual((alternative.budget.state, alternative.budget.round_kind), ("admit", "delta-check"))
+        # unchanged source: the same FAIL comes back, and no round is spent
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        same = DISPATCH_NODE.admit_round(self.route, self.get_node("impl-review"), self.jobs,
+                                         record_auto_revisions=False)
+        self.assertEqual(same.budget.state, "review-correction-required")
 
     def _row_metadata(self, attempt_id):
         for line in self.jobs.read_text(encoding="utf-8").splitlines():

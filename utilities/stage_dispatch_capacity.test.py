@@ -226,6 +226,65 @@ class CapacityTest(unittest.TestCase):
   cascade=F.capacity_cascade("claude")
   self.assertEqual(cascade[0][0],conf["CFG_TIER_DEEP_MODEL"])
   self.capacity_retry_from(concrete(cascade[0][0]),cascade[1])
+ def test_a_rotated_review_that_dies_on_capacity_goes_back_once_to_its_sealed_model(self):
+  # A Claude `deep` review turned from the producer's opus to sonnet (independence) and sonnet died
+  # on capacity. Sonnet ends the cascade, so the review would not start again on Claude; it goes
+  # back once to its sealed model instead, and its receipt then records the same model.
+  conf=self.shipped_conf("claude");self.pin_conf(conf)
+  cascade=F.capacity_cascade("claude")
+  rotated=concrete(cascade[-1][0])
+  self.assertIsNone(F.capacity_cascade_next("claude",rotated))
+  self.node={"id":"impl-review","kind":"review-worker","model_profile":"deep"}
+  sealed=F._sealed_model_settings("claude",self.node)
+  self.assertIsNotNone(sealed)
+  self.args.capacity_model=None;self.args.capacity_effort=None
+  self.row={**self.row,"child_harness":"claude"}
+  self.jobs.write_text("2026-07-16T00:00:00Z\tdone\t/r\t/w\ts\t"
+   f"route_id=r,route_node=impl-review,attempt_id=att-initial0001,model={rotated},"
+   "model_diversity=rotated,child_harness=claude,note=dead-capacity\n")
+  completed=subprocess.CompletedProcess([],0,stdout=f"check=ok\nmodel={sealed[0]}\nearly_death=-\nduplicate_attempt=0\n",stderr="")
+  for diversity,expected in (("rotated","success"),("distinct","descend")):
+   with self.subTest(diversity=diversity):
+    failed={"attempt_id":"att-initial0001","model":rotated,"model_diversity":diversity}
+    with mock.patch.object(F,"wrapper_command",return_value=["fake"]) as command,\
+         mock.patch.object(F.subprocess,"run",return_value=completed):
+     state,fields,_=F.capacity_retry(self.args,self.route,self.node,self.row,1,failed,[])
+    self.assertEqual(state,expected)
+    if expected=="success":
+     self.assertEqual(command.call_args.args[6],sealed)
+ def test_the_sealed_fallback_is_review_work_only(self):
+  # The back-to-sealed branch is the review independence rule: the same rotated
+  # capacity death on a stage or frame node (or a node with no kind recorded)
+  # descends without launching, even if a synthetic rotated row is present.
+  conf=self.shipped_conf("claude");self.pin_conf(conf)
+  cascade=F.capacity_cascade("claude")
+  rotated=concrete(cascade[-1][0])
+  self.assertIsNone(F.capacity_cascade_next("claude",rotated))
+  self.args.capacity_model=None;self.args.capacity_effort=None
+  self.row={**self.row,"child_harness":"claude"}
+  for node,expected in (
+   ({"id":"impl-review","kind":"review-worker","model_profile":"deep"},"success"),
+   ({"id":"test-node","kind":"stage-worker","model_profile":"deep"},"descend"),
+   ({"id":"frame-alternative","kind":"frame","model_profile":"deep"},"descend"),
+   ({"id":"test-plain","model_profile":"deep"},"descend"),
+  ):
+   with self.subTest(node=node["id"]):
+    self.node=node
+    sealed=F._sealed_model_settings("claude",node)
+    self.assertIsNotNone(sealed,node)
+    self.jobs.write_text("2026-07-16T00:00:00Z\tdone\t/r\t/w\ts\t"
+     f"route_id=r,route_node={node['id']},attempt_id=att-initial0001,model={rotated},"
+     "model_diversity=rotated,child_harness=claude,note=dead-capacity\n")
+    completed=subprocess.CompletedProcess([],0,stdout=f"check=ok\nmodel={sealed[0]}\nearly_death=-\nduplicate_attempt=0\n",stderr="")
+    failed={"attempt_id":"att-initial0001","model":rotated,"model_diversity":"rotated"}
+    with mock.patch.object(F,"wrapper_command",return_value=["fake"]) as command,\
+         mock.patch.object(F.subprocess,"run",return_value=completed):
+     state,fields,_=F.capacity_retry(self.args,self.route,self.node,self.row,1,failed,[])
+    self.assertEqual(state,expected,node)
+    if expected=="success":
+     self.assertEqual(command.call_args.args[6],sealed,node)
+    else:
+     command.assert_not_called()
  def test_legacy_main_only_fable_retry_launches_first_eligible_candidate(self):
   # migration-only: a row recorded under a main-only policy resumes at the first
   # eligible cascade member without admitting fable into the cascade.

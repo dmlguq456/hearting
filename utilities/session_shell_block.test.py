@@ -24,9 +24,8 @@ class BlockAnswersTest(unittest.TestCase):
         binding=dict(harness='codex',sid='original-session')
         before=dict(id='exact-question',owner=dict(harness='codex',session_id='original-session'))
         after=dict(id='exact-question',owner=dict(harness='claude',session_id='another-session'))
-        with mock.patch.object(hws,'cached_view',return_value={'items':[before]}), \
-             mock.patch.object(shell,'answer_attachment_current',return_value=True), \
-             mock.patch.object(questions,'load_board',return_value={'items':[after]}), \
+        with mock.patch.object(shell,'answer_attachment_current',return_value=True), \
+             mock.patch.object(questions,'load_board',side_effect=[{'items':[before]},{'items':[after]}]), \
              mock.patch.object(hws,'submit_selected_response') as submit:
             result=shell._block_answer(binding,{'question_id':'exact-question','revision':'0'*64,'answers':{'q':['yes']}})
         self.assertFalse(result['ok']);self.assertIn('owner changed',result['reason']);submit.assert_not_called()

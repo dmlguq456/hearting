@@ -493,7 +493,8 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **`state:` line.** `discuss` (the direction is to be settled together; there is no concrete
   question to put yet), `ready` (the next step is written down; starting it follows the normal
   flow) or `waiting` (it waits on something that can be named: an earlier job, an environment, a
-  time). No line, another value or two different values is no state (shown `—`). Once a concrete
+  time). Confirming an installed fix on a real event, or the condition that would reopen a folded job, is not
+  `waiting`: close the job and write it in the `closed:` text (seen again, it returns by Recurrence). No line, another value or two different values is no state (shown `—`). Once a concrete
   choice or confirmation needs the person's answer, it is not put here:
   register it as a question, which stands on the question screens (the status document does not
   list it).
@@ -568,7 +569,8 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
   open file; when the last job of a topic leaves, its `###` heading leaves too. A new closing always
   appends to `backlog-closed.md` only: the older
   `backlog-closed-*.md` files (such as `backlog-closed-1127.md`) and their `판정:` lines are read-only
-  history, and nothing is appended to or rewritten in them.
+  history, and nothing is appended to or rewritten in them. The session that judges a fix merged or
+  installed, or decides to fold a job, closes it in that same turn.
 - **Recurrence.** A request that is the same result again: find its topic by name in the open file
   first, then in `backlog-closed.md` and the older `backlog-closed-*.md` files (a text search is enough;
   no ID is needed). A closed topic is opened again with the same words as a `###` heading, and the new

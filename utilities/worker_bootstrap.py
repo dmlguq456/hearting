@@ -9,7 +9,6 @@ import json
 import os
 import re
 import shlex
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -1189,6 +1188,15 @@ def _review_rounds(route) -> int:
     return review_round_cap.max_review_rounds(route["effective_intensity"])
 
 
+# CONVENTIONS §1.1 review convergence: a review's checks continue while its findings close;
+# the returned notice names a stall (one last check) or the end of corrections.
+_REVIEW_CONVERGENCE_RULE = (
+    "{subject} keeps admitting closure checks of your corrected work while {its} checks show the blocking findings "
+    "being closed; when a returned notice says {which} stalled, re-examine the cause, design or scope of those "
+    "findings before {its} one last check, and when a notice says no further check is admitted{test}, correct no "
+    "further, write the remaining findings in your report, and end with `verdict: FAIL`.")
+
+
 def one_shot_review_prompt(route, route_file, jobs=None) -> str:
     """The middle cell's paragraph for its owner: make the work, then start the declared review (from `strong`,
     the review group) with this one command and wait for it. Text only; the runtime still decides every start
@@ -1215,9 +1223,10 @@ def one_shot_review_prompt(route, route_file, jobs=None) -> str:
                 "every review passes, the `Next ready:` line gives the test's start command: run it and wait the same "
                 "way. If the test fails, fix what it found in one pass, run the same checks, commit, and start the "
                 "review group again with the same command: the changed work is reviewed first and tested again after "
-                f"the reviews pass. Each review and the test get {_review_rounds(route)} rounds in all: when the last "
-                "round of one still blocks, correct no further, write the remaining findings in your report, and end "
-                "with `verdict: FAIL`. If nothing blocks, return your final handoff. You cannot review or test your "
+                f"the reviews pass. The test gets {_review_rounds(route)} rounds in all. "
+                + _REVIEW_CONVERGENCE_RULE.format(subject="Each review", its="its", which="a review",
+                                                  test=" (or the test's last round still fails)")
+                + " If nothing blocks, return your final handoff. You cannot review or test your "
                 "own work or close any of these checks yourself: do not run `complete --inline` for them, and do not "
                 "report PASS without every review and the test. Do not start the reviews before your work is "
                 "committed.\n\n")
@@ -1231,10 +1240,9 @@ def one_shot_review_prompt(route, route_file, jobs=None) -> str:
                 "back to this same session. (A receipt that prints `parent_next=bounded-wait` instead names its own "
                 "wait command: run that printed command once, then read each review's result.) If any verdict "
                 "blocks, fix every blocking finding of every blocking report in this worktree in one pass, run the "
-                "same checks, commit, and start the closure checks with the same command, then wait again. Each "
-                f"review gets {_review_rounds(route)} rounds in all: when its last round still blocks, correct no "
-                "further, write the remaining findings in your report, and end with `verdict: FAIL`. If no review "
-                "blocks, return your final handoff. You cannot review your own work or close any of these reviews "
+                "same checks, commit, and start the closure checks with the same command, then wait again. "
+                + _REVIEW_CONVERGENCE_RULE.format(subject="Each review", its="its", which="a review", test="")
+                + " If no review blocks, return your final handoff. You cannot review your own work or close any of these reviews "
                 "yourself: do not run `complete --inline` for them, and do not report PASS without every review. "
                 "Do not start the reviews before your work is committed.\n\n")
     return (f"This route is one session that makes the work and one independent review ({node['id']}, "
@@ -1245,9 +1253,8 @@ def one_shot_review_prompt(route, route_file, jobs=None) -> str:
             "to this same session. (A receipt that prints `parent_next=bounded-wait` instead names its own wait "
             "command: run that printed command once, then read the review's result.) If the verdict blocks, fix every blocking finding in this worktree in one "
             "pass, run the same checks, commit, and start the closure check with the same command, then wait "
-            f"again. The review gets {_review_rounds(route)} rounds in all: if the closure check blocks too, correct "
-            "no further, write the remaining findings in your report, and end with `verdict: FAIL`. "
-            "If it does not block, return your final handoff. You cannot review your own work or close "
+            "again. " + _REVIEW_CONVERGENCE_RULE.format(subject="The review", its="its", which="it", test="")
+            + " If it does not block, return your final handoff. You cannot review your own work or close "
             "this review yourself: do not run `complete --inline` for it, and do not report PASS without the "
             "review. Do not start the review before your work is committed.\n\n")
 
@@ -1336,6 +1343,68 @@ def correction_continuation_eligible(route, node, metadata, jobs, parent_attempt
     return False
 
 
+def _admission_convergence(route, node, jobs):
+    """The review convergence the shared admission computes for this node now (read-only preview).
+
+    None when the admission does not apply convergence to this node (no content subject, a deterministic
+    check or a pre-deploy ship review) or cannot be read: the notice then claims nothing about it.
+    """
+    try:
+        from review_input import _dispatch_node_module
+        return _dispatch_node_module().admit_round(route, node, jobs, record_auto_revisions=False).budget.review_convergence
+    except Exception:  # advisory text only
+        return None
+
+
+def _plan_input_state(route, node, jobs, reviewed):
+    """``(current plan path, problem, follows producer)`` for a review whose input the plan stage produces.
+
+    The existing input resolver decides; when it cannot, the plan stage's canonical completion marker
+    tells which piece is missing: ``marker-missing:<path>``, ``marker-unreadable:<path>`` or
+    ``body-missing`` (the marker names a file that is gone). A review bound to an owner-supplied input
+    (no producer in its binding) keeps that input.
+    """
+    import review_input
+    import dispatch_contract as DC
+    from_producer = bool(reviewed.get("producer"))
+    try:
+        current = review_input.resolve_input(route, node, jobs)
+        return current["path"], "", from_producer or current["path"] == reviewed.get("path")
+    except DC.DispatchContractError:
+        pass
+    roots = DC.dispatch_state_roots(Path(__file__).resolve().parents[1], Path(jobs))
+    marker_path = next((root / "completion" / route["route_id"] / "plan.json" for root in roots
+                        if (root / "completion" / route["route_id"] / "plan.json").is_file()),
+                       DC.resolve_dispatch_state_root(Path(__file__).resolve().parents[1], Path(jobs))
+                       / "completion" / route["route_id"] / "plan.json")
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "", f"marker-missing:{marker_path}", True
+    except (OSError, ValueError):
+        return "", f"marker-unreadable:{marker_path}", True
+    path = str(((marker.get("evidence") if isinstance(marker, dict) else None) or {}).get("path") or "")
+    if path and not Path(path).is_file():
+        return path, "body-missing", True
+    return path, "unproven", True
+
+
+def _plan_recovery_text(problem, current_plan, route_file, jobs, command):
+    """A next step that can run for the missing piece of the plan a review reads (text only)."""
+    if problem == "body-missing":
+        return (f"The published plan `{current_plan}` is missing, so no closure check can start yet. Restore that "
+                "file (or publish the corrected plan through the existing plan revision), then run the same start "
+                f"for the closure check: {command}")
+    if problem.startswith(("marker-missing:", "marker-unreadable:")):
+        state, _, marker = problem.partition(":")
+        plan_start = route_start_command(route_file, "plan", jobs=jobs)
+        return (f"The plan stage's completion marker `{marker}` is {'missing' if state == 'marker-missing' else 'unreadable'}, "
+                "so neither a closure check nor a plan revision can start from it. Restore that marker, or complete "
+                f"the plan stage again with its start ({plan_start}); then run the same start for the closure check.")
+    return ("The current plan could not be proven from the plan stage's completion, so no closure check can start "
+            "yet. Report the open findings without assuming a current plan or PASS.")
+
+
 def continuation_followup_fields(route, node, metadata, jobs, route_file):
     """Project one exact terminal result into advisory continuation facts."""
     import review_round_cap as ROUND
@@ -1362,18 +1431,18 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
                 return {}
             from review_input import has_plan_producer
             explicit_input = reviewed["path"] if reviewed else None
+            current_plan, plan_problem = "", ""
             if reviewed and has_plan_producer(route, node):
-                from dispatch_contract import resolve_dispatch_state_root
-                marker_path = (resolve_dispatch_state_root(Path(__file__).resolve().parents[1], Path(jobs))
-                               / "completion" / route["route_id"] / "plan.json")
-                try:
-                    marker = json.loads(marker_path.read_text(encoding="utf-8"))
-                    if marker.get("evidence", {}).get("path") == reviewed["path"]:
-                        explicit_input = None
-                except (OSError, ValueError, TypeError):
-                    pass  # Keep the bound explicit path when the producer cannot be identified.
+                current_plan, plan_problem, follows_producer = _plan_input_state(route, node, jobs, reviewed)
+                if follows_producer:
+                    # The plan stage decides the current input (a revision may have moved it): the same start
+                    # resolves it. An explicit old path would review the old plan again.
+                    explicit_input = None
             start_node = node.get("parallel_anchor") or node["id"]
             command = route_start_command(route_file, start_node, jobs=jobs, reviewed_evidence=explicit_input)
+            if plan_problem:
+                return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
+                        "plan_recovery": _plan_recovery_text(plan_problem, current_plan, route_file, jobs, command)}
             dialogue = {}
             if metadata.get("review_artifact_sha256"):
                 from review_dialogue import eligible_node
@@ -1382,24 +1451,36 @@ def continuation_followup_fields(route, node, metadata, jobs, route_file):
             producers = [n for n in _route_nodes(route) if n.get("kind") == "pipeline-stage"
                          and node["id"] in {n2["id"] for n2 in judging_stages(route, n["id"])}]
             source_review = bool(subject and subject.get("family") == "source")
+            # Review convergence (CONVENTIONS §1.1): what the lineage's findings did decides whether a
+            # closure check of corrected work follows, the same judgment the start applies.
+            import review_convergence
+            convergence = _admission_convergence(route, node, jobs)
+            stalled = review_convergence.owner_text(convergence)
             if node["id"] in one_shot_review_node_ids(route):
                 # The middle cell: the owner made the work this review blocked, so the owner corrects it. Every
-                # leg of a review group counts its own rounds, so one leg's spent rounds spend the correction.
-                verdicts = sum(1 for st, m in _lineage_rows(route, jobs).get(node["id"], ())
-                               if ROUND.classify_round_row(st, m, worker_type="review") == "verdict")
+                # leg of a review group keeps its own lineage, so one leg's ended corrections end the correction.
                 cap = ROUND.max_review_rounds(route["effective_intensity"])
+                if convergence is not None and convergence.open_list:
+                    spent = convergence.terminal
+                else:
+                    spent = sum(1 for st, m in _lineage_rows(route, jobs).get(node["id"], ())
+                                if ROUND.classify_round_row(st, m, worker_type="review") == "verdict") >= cap
                 return {"kind": "review", "attempt": attempt, "artifact": str(artifact), "target": "",
                         "source": True, "command": command, "producer_command": "", "owner_fixes": True,
-                        "closure_spent": verdicts >= cap, "corrections": cap - 1,
+                        "closure_spent": spent, "corrections": cap - 1,
+                        **({"convergence": stalled} if stalled else {}),
                         **dialogue,
                         **({"group": True} if node.get("parallel_group") else {})}
-            targets = [reviewed["path"]] if reviewed else []
+            targets = [current_plan or reviewed["path"]] if reviewed else []
             if (reviewed and subject and any(item.get("path") == "checklist.md"
                     for item in subject.get("manifest", ()) if isinstance(item, dict))):
                 targets.append(str(Path(reviewed["path"]).parent / "checklist.md"))
             return {"kind": "review", "attempt": attempt, "artifact": str(artifact),
                     "target": ", ".join(targets),
                     "source": source_review, "command": command, **dialogue,
+                    **({"convergence": stalled} if stalled else {}),
+                    **({"closure_spent": True} if convergence is not None and convergence.open_list
+                       and convergence.terminal else {}),
                     "producer_command": route_start_command(route_file, producers[-1]["id"], jobs=jobs)
                         if source_review and producers else ""}
         cell_test = node["id"] in one_shot_review_node_ids(route)
@@ -1519,13 +1600,19 @@ def _continuation_followup_text(fields):
             attempts = ", ".join(dict.fromkeys(str(item["attempt"]) for item in fields))
             artifacts = ", ".join(dict.fromkeys(bounded(item.get("artifact")) for item in fields))
             commands = "; ".join(dict.fromkeys(command(item.get("command")) for item in fields if item.get("command")))
+            stalled = " ".join(dict.fromkeys(item["convergence"] for item in fields if item.get("convergence")))
             if any(item.get("closure_spent") for item in fields):
+                if stalled:
+                    return (f"Review FAIL {attempts}: a {check} still blocks. {stalled} Do not correct further. "
+                            f"Write the remaining findings from {artifacts} in your report and end with `verdict: FAIL`.")
                 n = min(item.get("corrections", 1) for item in fields)
                 allowed = "the correction allowed is" if n == 1 else f"the {n} corrections allowed are"
                 return (f"Review FAIL {attempts}: a {check} still blocks, and {allowed} spent. "
                         f"Do not correct further. Write the remaining findings from {artifacts} in your report and "
                         "end with `verdict: FAIL`.")
-            return (f"Review FAIL {attempts}: the independent {check}s of your work block. Fix every blocking finding "
+            return (f"Review FAIL {attempts}: the independent {check}s of your work block. "
+                    + (stalled + " " if stalled else "")
+                    + f"Fix every blocking finding "
                     f"in {artifacts} in this worktree in one pass, run the same checks you ran before, commit, then "
                     f"start the closure checks with the same command: {commands}. "
                     "Do not review it yourself and do not close any of them inline.")
@@ -1536,7 +1623,26 @@ def _continuation_followup_text(fields):
             commands = list(dict.fromkeys(command(item.get("command")) for item in fields if item.get("command")))
             target = (", ".join(targets) if targets else "the source through the bounded producing stage"
                       if any(item.get("source") for item in fields) else "the reviewed inputs")
+            ended = [item for item in fields if item.get("closure_spent")]
+            if ended:
+                # Only the legs whose lists ended stop; a leg still converging keeps its correction. The ended
+                # list is disposed on the content it judged, so before the others change it.
+                going = [item for item in fields if not item.get("closure_spent")]
+                ended_attempts = ", ".join(dict.fromkeys(str(item.get("attempt") or "") for item in ended))
+                ended_reports = ", ".join(dict.fromkeys(bounded(item.get("artifact")) for item in ended))
+                ended_stalls = " ".join(dict.fromkeys(item["convergence"] for item in ended if item.get("convergence")))
+                ended_commands = "; ".join(dict.fromkeys(command(item.get("command")) for item in ended if item.get("command")))
+                text = (f"Review FAIL {ended_attempts}: " + (ended_stalls + " " if ended_stalls else "")
+                        + "Do not correct " + ("this list" if len(ended) == 1 else "these lists") + " further. The "
+                        "same start prints the existing next step for it (owner-closure with a disposition for each "
+                        f"finding in {ended_reports} on the content it judged, or a report): {ended_commands}")
+                if not going:
+                    return text
+                return (text + " Do that before correcting the findings of the other review, which still converges: "
+                        + _continuation_followup_text(going if len(going) > 1 else going[0]))
+            stalled = " ".join(dict.fromkeys(item["convergence"] for item in fields if item.get("convergence")))
             return ("Review FAIL: batch the findings in " + ", ".join(artifacts) + " into one correction of " + target + "."
+                    + (" " + stalled if stalled else "")
                     + (" First use " + "; ".join(producers) + "." if producers else "")
                     + " Then run the same start for the closure check: " + "; ".join(commands))
         return "\n".join(dict.fromkeys(filter(None, (_continuation_followup_text(item) for item in fields))))
@@ -1566,23 +1672,38 @@ def _continuation_followup_text(fields):
         return ("The independent test is still running or its result has not settled; wait for that result. Do not "
                 "report PASS without it.")
     if fields.get("kind") == "review" and fields.get("owner_fixes"):
+        stalled = fields.get("convergence") or ""
         if fields.get("closure_spent"):
-            allowed = ("the one correction allowed is" if fields.get("corrections", 1) == 1
-                       else f"the {fields['corrections']} corrections allowed are")
             # A leg of a review group may have its last round as the first judgment of changed work, not a closure check.
             blocks = "a review still blocks" if fields.get("group") else "the closure check still blocks"
+            if stalled:
+                return (f"Review FAIL {fields['attempt']}: {blocks}. {stalled} Do not correct further. Write the "
+                        f"remaining findings from {bounded(fields['artifact'])} in your report and end with "
+                        "`verdict: FAIL`.")
+            allowed = ("the one correction allowed is" if fields.get("corrections", 1) == 1
+                       else f"the {fields['corrections']} corrections allowed are")
             return (f"Review FAIL {fields['attempt']}: {blocks}, and {allowed} "
                     f"spent. Do not correct further. Write the remaining findings from "
                     f"{bounded(fields['artifact'])} in your report and end with `verdict: FAIL`.")
-        return (f"Review FAIL {fields['attempt']}: the independent review of your work blocks. Fix every blocking "
+        return (f"Review FAIL {fields['attempt']}: the independent review of your work blocks. "
+                + (stalled + " " if stalled else "")
+                + f"Fix every blocking "
                 f"finding in {bounded(fields['artifact'])} in this worktree in one pass, run the same checks you "
                 f"ran before, commit, then start the closure check with the same command: {command(fields['command'])}. "
                 "Do not review it yourself and do not close it inline.")
+    if fields.get("kind") == "review" and fields.get("plan_recovery"):
+        return (f"Review FAIL {fields['attempt']}: the findings in {bounded(fields['artifact'])} stay open. "
+                + command(fields["plan_recovery"]))
     if fields.get("kind") == "review":
         target = bounded(fields.get("target")) or ("the source through the bounded producing stage" if fields.get("source") else "the reviewed inputs")
         producer = (" First use " + command(fields["producer_command"]) + ".") if fields.get("producer_command") else ""
+        stalled = (" " + fields["convergence"]) if fields.get("convergence") else ""
+        if fields.get("closure_spent"):
+            return (f"Review FAIL {fields['attempt']}:{stalled} Do not correct this list further. The same start "
+                    "prints the existing next step for it (owner-closure with a disposition for each finding in "
+                    f"{bounded(fields['artifact'])}, or a report): {command(fields['command'])}")
         return (f"Review FAIL {fields['attempt']}: batch the findings in {bounded(fields['artifact'])} into one correction of {target}."
-                f"{producer} Then run the same start for the closure check: {command(fields['command'])}")
+                f"{stalled}{producer} Then run the same start for the closure check: {command(fields['command'])}")
     if fields.get("kind") == "unfinished":
         return (f"Execute attempt {fields['attempt']} ended BLOCKED with an unfinished handoff. "
                 f"Read the blocker and {bounded(fields['artifact'])}. If it needs the person, raise it to your parent. "
@@ -2004,7 +2125,10 @@ def node_inputs_prompt(route, node_id, output_dir) -> str:
     return ("Inputs from this cycle: " + ", ".join(rows) + "\n") if rows else ""
 
 
-def qa_primary_items_sidecar(route, node_id, primary_report):
+_PLAN_NOT_READ = object()
+
+
+def qa_primary_items_sidecar(route, node_id, primary_report, *, plan=_PLAN_NOT_READ):
     """The exact required done-when sidecar for a bound QA primary report."""
     if not primary_report:
         return ""
@@ -2013,7 +2137,8 @@ def qa_primary_items_sidecar(route, node_id, primary_report):
     if not str(node.get("unit") or "").startswith("qa/"):
         return ""
     import route_plan as RP
-    plan = RP.leg_plan(route)
+    if plan is _PLAN_NOT_READ:
+        plan = RP.leg_plan(route)
     if not ((plan or {}).get("leg") or {}).get("done_when"):
         return ""
     primary = Path(primary_report)
@@ -2362,7 +2487,11 @@ def judge_findings(route, node_id, rows=None, jobs=None) -> list[str]:
             continue
         outcome = attempt_outcome(route, meta)
         text = f"{judge['id']} {meta.get('attempt_id', 'unknown')} ({meta.get('note', 'blocking')})"
-        if outcome.get("artifact"):
+        if meta.get("review_artifact_b64"):
+            from review_convergence import handoff_report
+            report = handoff_report(meta, jobs)
+            text += f": `{report}`" if report else " (prior report unverified)"
+        elif outcome.get("artifact"):
             text += f": `{outcome['artifact']}`"
         if outcome.get("blocker"):
             text += f" — blocker: {outcome['blocker']}"
@@ -2382,7 +2511,7 @@ def prior_round_context(route, node_id, jobs) -> str:
     if not node or not jobs:
         return ""
     rows = _lineage_rows(route, jobs)
-    findings = judge_findings(route, node_id, rows)
+    findings = judge_findings(route, node_id, rows, jobs=jobs)
     settled = [meta for status, meta in rows.get(node_id, ()) if status not in OPEN_STATES]
     own = settled[-1] if settled else None
     own_result = readable_result(own) if own else ""
@@ -2590,7 +2719,7 @@ def plan_leg_prompt(route, node_id=None, primary_report=None) -> str:
                 "on your assignment and the checks your environment can run. A listed check it cannot "
                 f"run is handed over to {_named(verification_receivers(route, node_id))}, "
                 "not left unfinished:\n" + "\n".join(lines) + "\n\n")
-    sidecar = qa_primary_items_sidecar(route, node_id, primary_report)
+    sidecar = qa_primary_items_sidecar(route, node_id, primary_report, plan=plan)
     if sidecar:
         lines.append(
             f"Record each done-when item in the required primary sidecar `{sidecar}`: "
@@ -3243,6 +3372,8 @@ _DELIVERED_HEAD = re.compile(
 _DELIVERED_TITLE = re.compile(r"^- \[(?P<kind>[^\]]+)\] (?P<id>\S+)(?: .*?)?(?: · (?P<why>matched: .*))?$")
 
 
+# The launcher's request block opens with these words (``work_intent.REQUEST_PREFIX``, and its first form).
+_REQUEST_OPENING = "Work request as written"
 _MEMORY_CLOSE = "# End of saved preferences for attempt "
 _CHANGES_HEAD = ("# Saved preferences changed since your earlier turn "
                  "(read-only; open a full record with mem show <id> --no-touch)")
@@ -3250,7 +3381,7 @@ _CHANGES_CLOSE = "# End of memory changes for attempt "
 # The first complete heading after dispatch facts delimits the part written by the resume assembler.
 _RESUME_INPUT = re.compile(
     r"^(?:Previous turn's result \(turn [0-9]+\):|Request for (?:this turn(?:, [^\n]+)?|the interrupted turn):"
-    r"|## Verified recovery context|## Batch leg / retry brief)\n", re.M)
+    r"|Earlier requests for this turn, in order:|## Verified recovery context|## Batch leg / retry brief)\n", re.M)
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CHANGE_REF = re.compile(r"([^\s=]+)=([0-9a-f]{64})")
 _UPDATED_REF = re.compile(r"^- (\S+) \[이후 갱신\] ")
@@ -3273,7 +3404,7 @@ def _delivered_line(line: str):
     return None
 
 
-def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
+def parse_delivered_memory(text: str, attempt_id: str | None = None, request: str | None = None) -> dict:
     """What one stored worker prompt's saved-preferences block carried, for the attempt that owns it.
 
     Returns ``{"evidence": ..., "records": [...]}``; each record has ``id``, ``form`` (body or title),
@@ -3282,10 +3413,14 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
     - ``current``: the block the assembly closed with this attempt's id (``# End of saved preferences for
       attempt <id>``), read exactly. The id exists only once the launch has begun, so no task text can carry
       it; any other block in the prompt is not evidence.
-    - ``older-format``: a prompt from before that closing line, whose one bootstrap section (heading up to
-      the empty line before the assignment or a frame's goal) holds record headers of the older renderer.
-      Its bodies were not indented and could hold look-alike lines, so the ids are unconfirmed.
-    - ``ambiguous``: such an older prompt with more than one candidate section; nothing is claimed.
+    - ``older-format``: a prompt from before that closing line, whose bootstrap section the launcher wrote
+      (heading up to the empty line before the assignment or a frame's goal) holds record headers of the
+      older renderer. Its bodies were not indented and could hold look-alike lines, so the ids are
+      unconfirmed. That section is the one after the work request the prompt carries and before the first
+      assignment heading; the request's end is proven only by ``request``, the route's sealed text, since
+      the request may quote anything, its closing line included.
+    - ``ambiguous``: such an older prompt where that is not the only candidate section, a section stands
+      elsewhere, or the request it carries cannot be bounded; nothing is claimed.
     - ``none``: no block for this attempt (a block in the current format without this attempt's closing
       line is a quotation, not a delivery).
     """
@@ -3312,9 +3447,23 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
         return {"evidence": "current", "records": records}
     # Older prompts: the bootstrap section by its structure, record headers of the older renderer only.
     # A section whose block is in the current format but lacks this attempt's closing line is a quotation.
+    # The launcher writes its section after the work request (``work_intent.request_block``) and before the
+    # first assignment heading; the request's span is skipped only where the route's own text proves it.
+    ambiguous = {"evidence": "ambiguous", "records": []}
+    opening = next((n for n, line in enumerate(lines) if line.startswith(_REQUEST_OPENING)), None)
+    start = skip = 0
+    if opening is not None:
+        if not isinstance(request, str) or not request.strip():
+            return ambiguous
+        import work_intent
+        sealed = (request if request.endswith("\n") else request + "\n") + work_intent.REQUEST_END
+        if not "\n".join(lines[opening + 1:]).startswith(sealed + "\n"):
+            return ambiguous
+        skip, start = opening + 1, opening + 1 + sealed.count("\n") + 1
+    stop = next((n for n in range(start, len(lines)) if lines[n] in _BOOTSTRAP_NEXT_HEADS), len(lines))
     older_blocks = []
     for n, line in enumerate(lines):
-        if line != BOOTSTRAP_SECTION_HEAD:
+        if line != BOOTSTRAP_SECTION_HEAD or skip <= n < start:
             continue
         end = next((e for e in range(n + 1, len(lines) - 1)
                     if lines[e] == "" and lines[e + 1] in _BOOTSTRAP_NEXT_HEADS), None)
@@ -3336,33 +3485,207 @@ def parse_delivered_memory(text: str, attempt_id: str | None = None) -> dict:
             if m:
                 ids.append((m.group("id"), m.group("why")))
         if ids and not quotation:
-            older_blocks.append(ids)
-    if len(older_blocks) > 1:
-        return {"evidence": "ambiguous", "records": []}
+            older_blocks.append((n, end, ids))
     if not older_blocks:
         return {"evidence": "none", "records": []}
+    if len(older_blocks) > 1:
+        return ambiguous
+    head, end, ids = older_blocks[0]
+    if not (start <= head < stop and end == stop - 1):
+        return ambiguous   # a section outside the launcher's own place is a quotation, not a delivery
     return {"evidence": "older-format",
-            "records": [{"id": rid, "form": "body", "why": why, "body": None} for rid, why in older_blocks[0]]}
+            "records": [{"id": rid, "form": "body", "why": why, "body": None} for rid, why in ids]}
 
 
-def _archived_attempt_prompt(jobs, row) -> str:
+def fresh_memory_input(text: str, attempt_id: str, whole: bool, request: str | None = None) -> dict | None:
+    """What a fresh session was handed; None for a block this attempt closed that cannot be read.
+
+    Quoted text can carry any heading this file writes, so headings prove nothing about where a copy was
+    cut. A block closed with this attempt's own line is read as it stands. Without that line, only a copy
+    that still matches the digest the launcher recorded (``whole``) proves no block was supplied; an older
+    copy is read only in the launcher's own section (``request``: the route's sealed request text)."""
+    if f"{_MEMORY_CLOSE}{attempt_id}" in text.split("\n"):
+        block = parse_delivered_memory(text, attempt_id)
+        return block if block["evidence"] == "current" else None
+    if whole:   # this launcher closes every block it supplies
+        return {"evidence": "none", "records": []}
+    # An older form lists ids at most; it never says that an id was not supplied.
+    block = parse_delivered_memory(text, attempt_id, request)
+    return block if block["evidence"] == "older-format" else {"evidence": "ambiguous", "records": []}
+
+
+KEPT_INPUT_LIMIT = 4 * 1024 * 1024
+
+
+def read_kept_input(jobs, meta, slug=None):
+    """``(bytes, state, mtime)`` of the input the launcher kept for one attempt; ``state`` is ``kept``,
+    ``missing`` or ``unreadable`` (bytes and mtime None). Only the registered adapter's own sibling of the
+    attempt's log is opened, inside that registry's state root (``jobs``), never through a link or a path
+    from a request; with ``slug`` the log must carry the row's own name. ``mtime`` is the opened file's."""
     from dispatch_contract_roots import validate_dispatch_log_dir
     from dispatch_log_retention import _prompt_name_for_log_name
-
-    meta = row.metadata
-    log = Path(meta["log_file"])
+    log = Path(str(meta.get("log_file") or ""))
     harness = meta.get("harness")
-    # Use only the registered adapter's canonical sibling, never a path from the request.
-    if not log.is_absolute() or validate_dispatch_log_dir(jobs, log.parent) != log.parent:
-        raise ValueError("attempt log directory mismatch")
-    if log.name not in {f"{row.slug}.{row.attempt_id}.{harness}.jsonl", f"{row.slug}.{harness}.jsonl"}:
-        raise ValueError("attempt log name mismatch")
-    path = log.with_name(_prompt_name_for_log_name(log.name, harness))
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "r", encoding="utf-8", newline="") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise ValueError("attempt prompt is not a regular file")
-        return handle.read()
+    name = _prompt_name_for_log_name(log.name, harness) if log.name else None
+    if not name:
+        return None, "missing", None
+    try:
+        if jobs is None or not log.is_absolute() or validate_dispatch_log_dir(jobs, log.parent) != log.parent:
+            return None, "unreadable", None
+        if slug is not None and log.name not in {f"{slug}.{meta.get('attempt_id')}.{harness}.jsonl",
+                                                 f"{slug}.{harness}.jsonl"}:
+            return None, "unreadable", None
+        fd = os.open(log.with_name(name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            status = os.fstat(handle.fileno())
+            if not stat.S_ISREG(status.st_mode):
+                return None, "unreadable", None
+            data = handle.read(KEPT_INPUT_LIMIT + 1)
+    except FileNotFoundError:
+        return None, "missing", None
+    except Exception:  # noqa: BLE001 -- one unreadable attempt never costs the others
+        return None, "unreadable", None
+    if len(data) > KEPT_INPUT_LIMIT:
+        return None, "unreadable", None
+    return data, "kept", status.st_mtime
+
+
+def kept_input_evidence(data, kept, meta, attempt_id, *, request=None) -> dict:
+    """What one attempt's kept input proves; the one judgement the work basis panel, ``status --memory``
+    and the resume assembly share. ``data``/``kept`` come from ``read_kept_input``; ``request`` is the
+    route's sealed request text (``_route_request_of``), which bounds an older copy's launcher section.
+
+    ``state`` (``evidence`` in parentheses):
+
+    - ``not-started`` (``none``): the registry says the native start never happened.
+    - ``unknown-copy`` / ``unknown-unreadable``: no kept copy, or one that cannot be opened, is too large
+      or is not strict UTF-8. ``unknown-start``: a copy, but no start evidence on the row.
+      ``unknown-torn``: the copy differs from the digest the launcher recorded, its own block cannot be
+      read, or a resumed turn lost its turn heading. ``unknown-format``: an older or digest-less copy
+      whose delivery cannot be bounded. The ``evidence`` is the same word; nothing is claimed.
+    - ``confirmed``: a fresh session's input. ``current`` (its own closed block, read exactly),
+      ``none`` (the digest proves the whole copy held no block) or ``older-format`` (the launcher's own
+      section of an older copy; ids unconfirmed).
+    - ``resumed`` (``resumed``): a later turn of a session; it carries only its own corrections
+      (``changes``), the baselines its footer handed on (``carried``) and, when it has one, its own closed
+      block. ``delivered_evidence`` says which (``current``, ``none`` or ``older-format``).
+
+    Records (``id``, ``form``, ``why``, ``body``) come only with ``confirmed`` and ``resumed``; a failed
+    state has none, which means unknown, never zero. ``whole``: the copy matched the launcher's digest.
+    ``head``: the text judged (a resumed turn's part before its first turn heading)."""
+    result = {"state": "unknown-copy", "evidence": "unknown-copy", "whole": False, "older": False,
+              "records": [], "changes": [], "carried": None, "head": None}
+
+    def failed(state):
+        return dict(result, state=state, evidence="none" if state == "not-started" else state)
+
+    launched = attempt_launch_evidence(meta)
+    if launched is False:
+        return failed("not-started")
+    if data is None:
+        return failed("unknown-copy" if kept == "missing" else "unknown-unreadable")
+    if launched is None:
+        return failed("unknown-start")
+    digest = meta.get("input_sha256")
+    if digest and hashlib.sha256(data).hexdigest() != digest:
+        return failed("unknown-torn")       # cut or changed since the launcher wrote it
+    try:
+        text = data.decode("utf-8")         # damaged bytes are never compared as if they were delivered text
+    except UnicodeDecodeError:
+        return failed("unknown-unreadable")
+    resumed = meta.get("session") == "resumed"
+    head = memory_turn_head(text, resumed)
+    if head is None:
+        return failed("unknown-torn")
+    delivered = (parse_delivered_memory(head, attempt_id, request) if resumed
+                 else fresh_memory_input(head, attempt_id, bool(digest), request))
+    if delivered is None:
+        return failed("unknown-torn")
+    if delivered["evidence"] == "ambiguous":
+        return failed("unknown-format")
+    changes = parse_memory_changes(head, attempt_id)
+    carried = _carried_memory_baselines(head, attempt_id) if resumed else None
+    if resumed and not changes and delivered["evidence"] == "none" and carried is None:
+        return failed("unknown-torn")
+    return dict(result, state="resumed" if resumed else "confirmed",
+                evidence="resumed" if resumed else delivered["evidence"], whole=bool(digest),
+                older=delivered["evidence"] == "older-format", records=delivered["records"], changes=changes,
+                carried=carried, head=head, delivered_evidence=delivered["evidence"])
+
+
+def _route_request_of(meta):
+    """The sealed request text of the route an attempt ran under, or None. Read from the route file its
+    row names (``route_file``, else ``owner_route_file``, as the launcher chose), only when that file is
+    the row's own route (``route_id``, else ``owner_route_id``)."""
+    path = meta.get("route_file") or meta.get("owner_route_file")
+    expected = meta.get("route_id") or meta.get("owner_route_id")
+    if not path or not expected:
+        return None
+    try:
+        route = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(route, dict) or route.get("route_id") != expected:
+        return None
+    request = route.get("work_request")
+    text = request.get("text") if isinstance(request, dict) else None
+    return text if isinstance(text, str) and text.strip() else None
+
+
+def memory_reader_refusal(env=None):
+    """Why the caller may not read the memory delivery detail, or None. The detail is for the person
+    and the main session (the adopted direction); a registered worker keeps the ordinary status."""
+    import session_tidy
+    env = os.environ if env is None else env
+    if session_tidy.is_worker(env) or env.get("AGENT_SESSION_ROLE", "").lower() in {
+            "owner", "worker", "auxiliary", "reviewer"}:
+        return ("memory-detail-main-session-only: the memory delivery detail is read by the person and "
+                "the main session; a worker reads status without --memory/--attempt")
+    return None
+
+
+def attempt_launch_evidence(meta):
+    """What the registry says about the native start: ``True`` once the launch fence attested it
+    (``launch_started=1``, written right before the payload runs), ``False`` for a typed never-started
+    outcome, else ``None``. A log or prompt file on disk is not start evidence: both exist before launch."""
+    if meta.get("launch_started") == "1":
+        return True
+    if meta.get("launch_outcome") in {"never-launched", "reaped-before-publish"}:
+        return False
+    return None
+
+
+def memory_turn_head(text: str, resumed: bool) -> str | None:
+    """The part of a stored prompt the assembly wrote before quoted turn text: the whole prompt for a
+    fresh session, the part before the first turn heading for a resumed one (None when that heading is
+    gone, so a torn prompt never reads as a turn without memory)."""
+    if not resumed:
+        return text
+    boundary = _RESUME_INPUT.search(text)
+    return text[:boundary.start()] if boundary else None
+
+
+def parse_memory_changes(text: str, attempt_id: str) -> list[dict]:
+    """The corrections one resumed prompt carried: ``{"id", "to", "kind", "text"}`` (``to`` only for a
+    replacement), from the block this attempt's closing line ends. Anything malformed is no evidence."""
+    if not attempt_id or not _carried_memory_baselines(text, attempt_id):
+        return []
+    lines = text.split("\n")
+    start = lines.index(_CHANGES_HEAD)
+    end = next(n for n in range(start, len(lines)) if lines[n].startswith(_CHANGES_CLOSE))
+    changes = []
+    for line in lines[start + 1:end]:
+        replaced, updated = _REPLACED_REF.match(line), _UPDATED_REF.match(line)
+        match = replaced or updated
+        if not match:
+            continue
+        said = line[match.end():]
+        target = match[2] if replaced else None
+        pointer = f" (mem show {target or match[1]} --no-touch)"
+        changes.append({"id": match[1], "to": target, "kind": "replaced" if replaced else "updated",
+                        "text": said[:-len(pointer)] if said.endswith(pointer) else said,
+                        "title_only": said.endswith(pointer)})
+    return changes
 
 
 def _carried_memory_baselines(text, attempt_id) -> dict[str, str | None] | None:
@@ -3400,6 +3723,13 @@ def _carried_memory_baselines(text, attempt_id) -> dict[str, str | None] | None:
     return refs
 
 
+def memory_predecessor(meta):
+    """The session an attempt resumed. A retried owner can still name the original follow-up."""
+    if meta.get("worker_type") == "owner" and meta.get("automatic_retry_of"):
+        return meta["automatic_retry_of"]
+    return meta.get("continues_attempt_id")
+
+
 def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field_only, mem):
     """Walk the retained chain newest first. A missing ID in a footer may have been hidden then."""
     from dispatch_completion_join import JoinContractError, exact_attempt_row
@@ -3429,37 +3759,31 @@ def _retained_memory_baselines(jobs, previous, attempt_id, worktree, owner_field
             if lineage is not None and lineage != binding:
                 return {}
             lineage = binding
-            try:
-                text = _archived_attempt_prompt(jobs, row)
-            except (OSError, ValueError):
+            data, kept, _mtime = read_kept_input(jobs, meta, slug=row.slug)
+            if data is None:
                 break  # Keep newer confirmed deliveries, but never bridge a gap in the archive.
             recorded_session = session_id_of(meta)
             if recorded_session:
                 if session_id and session_id != recorded_session:
                     break
                 session_id = recorded_session
-            resumed = meta.get("session") == "resumed"
-            if resumed:
-                boundary = _RESUME_INPUT.search(text)
-                if boundary is None:
-                    break  # A torn prefix can look exactly like a turn without changes.
-                text = text[:boundary.start()]
-            delivered = parse_delivered_memory(text, previous)
-            if delivered["evidence"] == "current":
-                for record in delivered["records"]:
+            # The panel's and the status's own judgement: a copy they leave unknown is no baseline here.
+            judged = kept_input_evidence(data, kept, meta, previous, request=_route_request_of(meta))
+            if judged["state"] not in ("confirmed", "resumed"):
+                break
+            if judged["delivered_evidence"] == "current":
+                for record in judged["records"]:
                     rid, body = record["id"], record["body"]
                     if (record["form"] == "body" and body is not None and "=" not in rid
                             and not body.endswith(mem.BOOTSTRAP_TRUNCATION_SUFFIX)):
                         baselines.setdefault(rid, hashlib.sha256(body.encode("utf-8")).hexdigest())
                 break
-            if not resumed or delivered["evidence"] != "none" or _MEMORY_HEAD in text:
+            if (judged["state"] != "resumed" or judged["delivered_evidence"] != "none"
+                    or _MEMORY_HEAD in judged["head"] or judged["carried"] is None):
                 break
-            carried = _carried_memory_baselines(text, previous)
-            if carried is None:
-                break
-            for rid, digest in carried.items():
+            for rid, digest in judged["carried"].items():
                 baselines.setdefault(rid, digest)
-            previous = (meta.get("automatic_retry_of") if worker_type == "owner" else None) or meta.get("continues_attempt_id")
+            previous = memory_predecessor(meta)
     return {rid: digest for rid, digest in baselines.items() if digest is not None}
 
 
@@ -3528,8 +3852,8 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
             return states
         ids = list(dict.fromkeys(item["id"] for item in items))
         project = (_mem.project_key(Path(worktree)) if worktree and Path(str(worktree)).is_dir() else None)
-        con = sqlite3.connect(_mem.DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-        try:
+
+        def read(con):   # one committed state, no file created or changed beside the store
             con.execute("BEGIN")
             placeholders = ",".join("?" * len(ids))
             found = {row[0]: row for row in con.execute(
@@ -3543,8 +3867,9 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
                     f"AND record_id IN ({placeholders}) GROUP BY record_id", [project, *ids]))
             merged = {rid: _mem.merge_trail(con, rid, project=project)
                       for rid in ids if rid not in found and rid not in conflicts}
-        finally:
-            con.close()
+            return found, conflicts, merged
+
+        found, conflicts, merged = _mem._one_committed_state(read)
         today = datetime.now().date().isoformat()
         for item in items:
             row = found.get(item["id"])

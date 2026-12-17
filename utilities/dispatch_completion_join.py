@@ -124,6 +124,7 @@ import dispatch_pending_delivery as pending_delivery  # noqa: E402
 import dispatch_subsession_advance as subsession_advance  # noqa: E402
 from codex_dispatch_terminal import (  # noqa: E402
     REVIEW_BLOCKING_NOTE,
+    blocking_review_evidence,
     review_blocking_handoff,
     inspect_terminal_attempt,
     inspect_terminal_log,
@@ -610,7 +611,8 @@ def materialize_backstop_due(root, parent_sid, delivery_id) -> bool:
 
 
 _DEAD_RECIPIENT_ROW_FIELDS = (
-    "attempt_id", "parent_sid", "parent_harness", "parent_runtime_pid",
+    "attempt_id", "parent_sid", "parent_harness", "main_runtime_harness",
+    "parent_completion_delivery", "parent_runtime_pid",
     "parent_runtime_pid_start", "parent_runtime_ns", "delivery_intent",
     "delivery_id", "delivery_receipt_digest", "delivery_row_revision",
     "route_id", "route_hash", "route_node", "owner_route_id",
@@ -639,16 +641,17 @@ def is_recorded_parent_runtime(owner_metadata: dict[str, str], binding) -> bool:
 def expire_pending_for_dead_recipient(
     jobs: Path, owner_metadata: dict[str, str], record: dict, *, attempt_id: str,
 ) -> str:
-    """Expire one exact pending delivery only for its positively dead original parent.
+    """Expire one exact pending delivery when the original process died and the session is absent.
 
     This is the shared single-record rule used by the periodic reconcile sweep
     and the retained-obligation runner. A handover changes the effective
     recipient and protects the original record; missing, unknown, or changed
     identity remains pending. Fresh registry lineage and record identity are
-    checked immediately before the existing declared expiry actor writes.
+    checked immediately before the existing declared expiry actor writes. The
+    same session can still receive delivery after resuming in another process.
 
-    Returns expired, pending (not positively dead), protected (successor or
-    identity changed), or skipped (incomplete/unreadable).
+    Returns expired, pending (process death or session absence unconfirmed),
+    protected (successor or identity changed), or skipped (incomplete/unreadable).
     """
     return _expire_exact_pending(
         jobs, owner_metadata, record, attempt_id=attempt_id,
@@ -711,7 +714,7 @@ def _expire_exact_pending(
     if runtime_binding is not None and not is_recorded_parent_runtime(owner_metadata, runtime_binding):
         return "pending"
 
-    from dispatch_seat_handover import effective_parent, lineage_effect_lock
+    from dispatch_seat_handover import _registered_parent_harness, effective_parent, lineage_effect_lock
 
     def exact_current_row():
         current = current_attempt_row(jobs, attempt_id)
@@ -766,6 +769,12 @@ def _expire_exact_pending(
                     or fresh_record.get("row_revisions") != record.get("row_revisions")
                     or attempt_id not in (fresh_record.get("attempt_ids") or [])):
                 return "protected"
+            if disposition_wanted == "dead":
+                from peer_address import presence
+
+                parent_harness = _registered_parent_harness(owner_metadata)
+                if presence(parent_harness, recipient_key) != "absent":
+                    return "pending"
             expired = pending_delivery.expire_if_due(
                 root, recipient_key, delivery_id,
                 actor="dispatch-reconcile",
@@ -5738,7 +5747,8 @@ def _reconcile_late_terminal_conflict(row: ChildRow, *, jobs: str | Path) -> str
             "reconcile_reason": f"late-terminal-envelope:{terminal.get('verdict')}",
         }
         if note == REVIEW_BLOCKING_NOTE and terminal.get("artifact_path_b64"):
-            evidence["review_artifact_b64"] = str(terminal["artifact_path_b64"])
+            # The report reference with its byte binding, as every other blocking-review writer records it.
+            evidence.update(blocking_review_evidence(terminal))
         reconcile_attempt_terminal(Path(jobs), current.attempt_id, note, evidence=evidence)
         updated = exact_attempt_row(Path(jobs), current.attempt_id)
         return ("terminal-evidence-conflict"

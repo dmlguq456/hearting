@@ -11,7 +11,9 @@ so the resumed owner is the parent's as before.
 An owner whose launch did not start (`resume-later`: the admission lock stayed
 busy, or the launcher closed the row before spawning) is the same kind of pause:
 its receipt's own remedy is to run `resume_command` again after about a minute,
-so the same record runs it `LATER_SECONDS` from now.
+so the same record runs it `LATER_SECONDS` from now. A kept answer behind an
+ended owner whose process is still alive, or whose exit cleanup is still being
+confirmed, waits the same way (`work_start` sets `resume-later` only then).
 
 A worker-class start budget that is still full after the parent's one bounded
 wait (`launch-capacity-wait`, `report-capacity-wait`) is a pause too: nothing
@@ -80,7 +82,7 @@ MAX_FLOOR_DOUBLINGS = (MAX_SLEEP_SECONDS // LATER_SECONDS).bit_length()
 # The usage gate's own probe interval (dispatch_capacity_evidence.PROBE_INTERVAL).
 RECHECK_SECONDS = 600
 LATER_REASONS = ("owner-launch-not-admitted", "owner-launch-not-started", "replacement-process-live",
-                 "replacement-launch-not-started")
+                 "replacement-process-unverifiable", "replacement-launch-not-started")
 LAUNCH_CAPACITY_REASON = "launch-capacity-wait"
 UNIT_CAPACITY_PAUSE = "unit-capacity-wait"
 ANSWER_REASON = "answer-awaiting-parent"
@@ -498,16 +500,22 @@ def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
     try:
         from parent_next_directive import resume_command
         from session_identity import identity
-        from session_notice import notify
+        from session_notice import CAPACITY_SETTLING_SUBJECT, notify
         caller = identity()
         if not caller.known or not caller.session_id:
             return
         state = receipt.get("state") or "unknown"
-        live = (receipt.get("live_pids") if state in {"needs-attention", "waiting-capacity"}
-                and receipt.get("required_action") in {"resume-later", "wait-for-auto-resume"} else None)
+        waiting = (state in {"needs-attention", "waiting-capacity"}
+                   and receipt.get("required_action") in {"resume-later", "wait-for-auto-resume"})
+        live = receipt.get("live_pids") if waiting else None
+        # A kept answer behind an owner whose exit cleanup is still being confirmed (`work_start` sets
+        # `resume-later` for this reason only then) is told like a live process, without pids.
+        settling = waiting and receipt.get("reason") == "replacement-process-unverifiable"
+        held = (f"{receipt.get('live_kind', 'process')} {', '.join(live)} is still alive" if live
+                else "the owner's exit cleanup is still being confirmed" if settling else "")
         again = state == "waiting-capacity"
         failed = not again and (record.get("exit_code") not in (None, 0) or not receipt.get("state"))
-        kept_live = (not failed and receipt.get("reason") == "replacement-process-live" and live
+        kept_wait = (not failed and ((receipt.get("reason") == "replacement-process-live" and live) or settling)
                      and ((again and receipt.get("required_action") == "wait-for-auto-resume")
                           or (state == "needs-attention" and receipt.get("required_action") == "resume-later"
                               and record.get("chain", 0) >= MAX_CHAIN)))
@@ -531,14 +539,15 @@ def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
                    else "resumed after the usage limit reset")
         if live and record.get("cause") == "launch-not-started":
             why = "started again while the owner's process was still alive"
+        elif settling and record.get("cause") == "launch-not-started":
+            why = "started again while the owner's exit cleanup was still being confirmed"
         text = (f"route {record['route_id']} {why}: state {state}"
                 + (f", owner {receipt['owner_attempt_id']}" if receipt.get("owner_attempt_id") else "")
                 + (f", reason {receipt['reason']}" if state == "needs-attention" and receipt.get("reason") else "")
                 + (f", a question is waiting for the person: required action {receipt['required_action']}"
                    if state == "needs-interview" and receipt.get("required_action") else "")
                 + (f"; paused again until {receipt.get('retry_at', 'an unknown time')}" if again else "")
-                + (f"; no replacement started: {receipt.get('live_kind', 'process')} {', '.join(live)} is still alive"
-                   if live else "")
+                + (f"; no replacement started: {held}" if held else "")
                 + (f"; start exited {record.get('exit_code')}, run it again: "
                    f"{resume_command(record['route_file'], record['jobs'], agent_home=ROOT)}" if failed else ""))
         if (record.get("cause") == "launch-not-started"
@@ -547,20 +556,22 @@ def _notify(record: dict, receipt: dict, capped: bool = False) -> None:
             command = "; compose: " + str(receipt["parent_next_command"])
             if len(text + command) <= 600:
                 text += command
-        if kept_live and not again:
+        if kept_wait and not again:
             text = "Report this to the user now and end this turn. " + text
-        if live and not again:  # the last notice: what is alive, and the command once it has ended (a notice holds 600 characters)
-            command = f"; when it ends, run: {resume_command(record['route_file'], record['jobs'], agent_home=ROOT)}"
-            text += command if len(text + command) <= 600 else "; when it ends, run this route's start again"
+        if held and not again:  # the last notice: what it waits on, and the command once that is over (a notice holds 600 characters)
+            when = "when it ends" if live else "once it is confirmed"
+            command = f"; {when}, run: {resume_command(record['route_file'], record['jobs'], agent_home=ROOT)}"
+            text += command if len(text + command) <= 600 else f"; {when}, run this route's start again"
         if state == "completed" and receipt.get("unit_attempt_id") and receipt.get("summary"):
             summary = receipt["summary"]
             report = next((line for line in summary.splitlines() if line.startswith("Artifact: ")), "")
             text = f"{text}. {report} {summary}"
         action = ("report-pause" if again else "run-resume-command" if failed
-                  else "resume-later" if live else "report-to-user")
+                  else "resume-later" if held else "report-to-user")
         subject = "capacity resume"
-        if kept_live:
+        if kept_wait:
             subject = "capacity resume: live process waiting" if again else "capacity resume: report live process"
+            subject = subject if live else CAPACITY_SETTLING_SUBJECT[subject]
             action = "read-notice" if again else "report-to-user"
         notify(caller.harness, caller.session_id, key=f"capacity-resume:{record['route_id']}:{record['retry_at']}",
                subject=subject, text=text, route_id=record["route_id"], jobs=record["jobs"],

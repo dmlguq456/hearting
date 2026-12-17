@@ -391,6 +391,8 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
             item["route_id"] = row.metadata.get("owner_route_id") or row.metadata.get("route_id") or ""
             if unit:
                 item["unit"] = unit
+            if runtime_notice:
+                item["runtime_notice"] = True   # the runtime's own words, never a person's correction
             _transition(item, "retained" if retain else "queued")
             value["requests"].append(item)
             _write(path, value)

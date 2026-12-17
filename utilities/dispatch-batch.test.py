@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -181,6 +182,85 @@ class PairModelProposalTest(unittest.TestCase):
         self.assertEqual(profiles, {})
         self.assertEqual(diagnostic["reason"], "distinct-harness")
 
+    def test_a_review_leg_on_its_producers_model_turns_its_model(self):
+        # Independent review needs another model: a leg that would judge with the model its producer
+        # ran turns to another model of its own harness, on one harness or two; the launcher
+        # re-derives the same turn from the registry.
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        config, _ = resolve_config("claude", source_root=ROOT)
+        producer = resolve_profile_values("claude", config, "deep")["model"]
+        for second in ("claude", "codex"):
+            with self.subTest(second=second), \
+                    mock.patch("model_profile.review_producer_models", return_value=[producer]), \
+                    mock.patch("dispatch_capacity_evidence.usage_states", return_value={"claude": "ok"}):
+                nodes = [
+                    ({"id": "impl-review", "kind": "review-worker", "model_profile": "deep",
+                      "parallel_leg_index": 0}, "claude", "same", 1),
+                    ({"id": "impl-review-alternative", "kind": "review-worker", "model_profile": "light",
+                      "parallel_leg_index": 1}, second, "same", 1),
+                ]
+                profiles, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+                self.assertEqual(list(profiles), ["impl-review"])
+                turned = resolve_profile_values("claude", config, profiles["impl-review"])["model"]
+                self.assertNotEqual(turned, producer)
+                self.assertNotEqual(turned, resolve_profile_values("claude", config, "light")["model"])
+                self.assertEqual(diagnostic["legs"]["impl-review"]["producer_models"], [producer])
+        with mock.patch("model_profile.review_producer_models", return_value=["another-model"]):
+            profiles, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+        self.assertEqual((profiles, diagnostic["reason"]), ({}, "review-legs-kept"))
+
+    def test_a_person_selected_top_review_leg_keeps_its_tier(self):
+        # The person sealed `top` for the review: a producer on the same top model leaves it at top,
+        # and the plan says why (the launcher records `same-model-selected`).
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        for harness, other in (("claude", "codex"), ("codex", "claude")):
+            config, _ = resolve_config(harness, source_root=ROOT)
+            top = resolve_profile_values(harness, config, "top")["model"]
+            with self.subTest(harness=harness), \
+                    mock.patch("model_profile.review_producer_models", return_value=[top]), \
+                    mock.patch("dispatch_capacity_evidence.usage_states", return_value={harness: "ok"}):
+                nodes = [
+                    ({"id": "impl-review", "kind": "review-worker", "model_profile": "top",
+                      "parallel_leg_index": 0}, harness, "same", 1),
+                    ({"id": "impl-review-alternative", "kind": "review-worker", "model_profile": "light",
+                      "parallel_leg_index": 1}, other, "same", 1),
+                ]
+                profiles, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+                self.assertEqual(profiles, {})
+                self.assertEqual(diagnostic["legs"]["impl-review"]["status"], "same-model-selected")
+
+    def test_both_review_legs_on_the_producers_model_turn_one_model_down_once(self):
+        # A turn goes one model down at most: of two Claude legs on the producer's opus, the lower
+        # leg turns to sonnet and the other keeps opus (recorded at launch) -- none falls to haiku.
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        config, _ = resolve_config("claude", source_root=ROOT)
+        producer = resolve_profile_values("claude", config, "deep")["model"]
+        sonnet = resolve_profile_values("claude", config, "balanced")["model"]
+        for second in ("deep", "balanced-deep"):
+            nodes = [
+                ({"id": "impl-review", "kind": "review-worker", "model_profile": "deep",
+                  "parallel_leg_index": 0}, "claude", "same", 1),
+                ({"id": "impl-review-alternative", "kind": "review-worker", "model_profile": second,
+                  "parallel_leg_index": 1}, "claude", "same", 1),
+            ]
+            with self.subTest(second=second), \
+                    mock.patch("model_profile.review_producer_models", return_value=[producer]), \
+                    mock.patch("dispatch_capacity_evidence.usage_states", return_value={"claude": "ok"}):
+                profiles, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+                self.assertEqual(list(profiles), ["impl-review-alternative"])
+                self.assertEqual(resolve_profile_values("claude", config, profiles["impl-review-alternative"])["model"],
+                                 sonnet)
+                self.assertEqual(diagnostic["legs"]["impl-review"]["status"], "same-model")
+        # the turn out of usage: the batch leaves it out (the launcher decides again on its own)
+        with mock.patch("model_profile.review_producer_models", return_value=[producer]), \
+                mock.patch("dispatch_capacity_evidence.usage_states", return_value={"claude": "limited(test)"}):
+            kept, diagnostic = BATCH._pair_model_proposals(nodes, jobs=Path("jobs.log"))
+        self.assertEqual(kept, {})
+        self.assertEqual(diagnostic["legs"]["impl-review-alternative"]["status"], "target-limited")
+
     def test_concrete_model_pin_is_preserved_but_profile_only_selection_can_rotate(self):
         from model_config import resolve_config
         from model_profile import resolve_profile_values
@@ -244,16 +324,45 @@ class PairModelProposalTest(unittest.TestCase):
         receipt = self._receipt(("opus", "sonnet"))
         self.assertIn("model", receipt["realized_independence_axes"])
 
+    def test_realized_model_axis_uses_model_identity_not_the_raw_name(self):
+        for models, claimed in (
+                (("opus", "opus"), False),
+                (("opencode/muse-x", "opencode-go/muse-x"), False),
+                (("Opus", "opus"), False),
+                (("opus", "sonnet"), True),
+                (("opus", ""), False),
+                (("opus", None), False),
+                (("opus", "-"), False),
+                (("opus", "  "), False)):
+            with self.subTest(models=models):
+                receipt = self._receipt(models)
+                self.assertEqual("model" in receipt["realized_independence_axes"], claimed)
+        # The raw names are preserved verbatim in the realized rows.
+        args = SimpleNamespace(parallel_group="plan")
+        legs = [{"attempt_id": "att-a"}, {"attempt_id": "att-b"}]
+        results = [
+            {"attempt_id": "att-a", "node": "a", "launch_state": "started", "model": "opencode/muse-x"},
+            {"attempt_id": "att-b", "node": "b", "launch_state": "started", "model": "opencode-go/muse-x"},
+        ]
+        diagnostics = {}
+        BATCH.batch_receipt(
+            args=args, lifecycle="detached", independence="persona", required_axes=["model"],
+            realized_axes=[], degradation_reason="", legs=legs, results=results, admitted=2,
+            selection_diagnostics=diagnostics)
+        realized = diagnostics["model_diversity_realized"]
+        self.assertEqual(realized["a"]["model"], "opencode/muse-x")
+        self.assertEqual(realized["b"]["model"], "opencode-go/muse-x")
+
     def test_proposal_diagnostics_are_separate_from_realized_row_fields(self):
         args = SimpleNamespace(parallel_group="plan")
         legs = [{"attempt_id": "att-a"}, {"attempt_id": "att-b"}]
         results = [
-            {"attempt_id": "att-a", "launch_state": "started", "model_profile": "deep",
+            {"attempt_id": "att-a", "node": "plan", "launch_state": "started", "model_profile": "deep",
              "model": "opus", "model_source": "profile", "model_diversity": "distinct",
              "model_diversity_from": "deep"},
-            {"attempt_id": "att-b", "launch_state": "started", "model_profile": "balanced",
+            {"attempt_id": "att-b", "node": "plan-alternative", "launch_state": "started", "model_profile": "balanced",
              "model": "sonnet", "model_source": "profile+diversity", "model_diversity": "rotated",
-             "model_diversity_from": "balanced-deep/opus"},
+             "model_diversity_from": "balanced-deep/opus", "model_hint": "differs"},
         ]
         diagnostics = {"model_diversity_proposal": {"reason": "proposed", "profile": "balanced"}}
         receipt, _ = BATCH.batch_receipt(
@@ -267,6 +376,22 @@ class PairModelProposalTest(unittest.TestCase):
         self.assertEqual(rotated["model_diversity"], "rotated")
         self.assertEqual(rotated["model_profile"], "balanced")
         self.assertEqual(rotated["model_source"], "profile+diversity")
+        self.assertEqual(rotated["model_hint"], "differs")
+        distinct = next(row for row in realized.values() if row["model"] == "opus")
+        self.assertNotIn("model_hint", distinct)
+
+    def test_wrapper_result_keeps_only_the_differs_model_hint_token(self):
+        leg = {"attempt_id": "att-1", "node": "impl-review", "adapter": "claude"}
+
+        def collect(raw):
+            return BATCH.wrapper_result(
+                leg, SimpleNamespace(returncode=0),
+                "check=ok\nadapter=claude\nstatus=start\nattempt_id=att-1\n"
+                f"registered=1\nstarted=1\nchild_spawned=1\nduplicate_attempt=0\n{raw}\n", "")
+
+        self.assertEqual(collect("model_hint=differs").get("model_hint"), "differs")
+        self.assertNotIn("model_hint", collect("model_hint=bogus"))
+        self.assertNotIn("model_hint", collect("model_profile=balanced"))
 
     def test_effort_or_variant_does_not_create_model_axis(self):
         receipt = self._receipt(("opus", "opus"))
@@ -1729,6 +1854,133 @@ class DispatchBatchTest(unittest.TestCase):
                     "note=dead-opencode-context-limit-unavailable\n")
         return source_manifest, continuation, partial, seal
 
+    def _review_rerun_launches(self, mode):
+        """Start a review pair whose producer ran Claude's deep model -- fresh, as the replay of a
+        start cut short, or as a partial continuation after one leg died -- and decide every leg the
+        batch starts the way its launcher does. ``{node: (status, model)}``."""
+        import dispatch_wrapper_common as COMMON
+        from model_config import resolve_config
+        from model_profile import resolve_profile_values
+        model = lambda harness, profile: resolve_profile_values(
+            harness, resolve_config(harness, source_root=ROOT)[0], profile)["model"]
+        nodes = self.route["nodes"]
+        for node, profile in zip(nodes, ("balanced-deep", "deep")):
+            node.update(kind="review-worker", worker_type="review", depends_on=["run"], model_profile=profile)
+        legs = self.legs()
+        nodes.append({"id": "run", "kind": "pipeline-stage", "dispatch_depth": 2, "model_profile": "deep",
+                      "depends_on": []})
+        assignments = [(nodes[0], "codex", "same-harness-headless", 1),
+                       (nodes[1], "claude", "cross-harness-headless", 2)]
+        self.jobs.write_text("\t".join([
+            "2026-12-16T00:00:00", "done", "x", str(self.base), "run",
+            f"route_id=rt-fixture,route_hash={self.route['route_hash']},route_node=run,attempt_id=att-run,"
+            f"launch_started=1,harness=claude,model={model('claude', 'deep')}"]) + "\n")
+        commands = []
+        real_receipt = success_receipt
+        recorder = lambda command, **kw: (commands.append(command), real_receipt(command, **kw))[1]
+
+        class Fake:
+            returncode, pid = 0, 10001
+
+            def __init__(self, command, **kwargs):
+                self.command = command
+
+            def communicate(self):
+                return recorder(self.command), ""
+
+            def poll(self):
+                return 0
+
+        def run_main():
+            with contextlib.ExitStack() as stack:
+                patch = stack.enter_context
+                patch(mock.patch.object(BATCH.DISPATCH_NODE, "resolve_checked_tuple", side_effect=resolve_side_effect))
+                patch(mock.patch.object(BATCH, "load_route", return_value=self.route))
+                patch(mock.patch.object(BATCH, "assign_harnesses", return_value=(assignments, "cross-harness", {
+                    "families_considered": [], "usable_families": [], "family_exclusions": {},
+                    "capacity": {}, "degradation_cause": ""})))
+                patch(mock.patch.object(BATCH, "resolve_agent_home", return_value=self.base))
+                patch(mock.patch.object(BATCH, "resolve_global_registry", return_value=SimpleNamespace(path=self.jobs)))
+                patch(mock.patch.object(BATCH, "resolve_live_parent_attempt"))
+                patch(patch_split(BATCH, "completion_marker_gate"))
+                patch(mock.patch.object(BATCH.subprocess, "check_output", return_value=str(self.base)))
+                patch(mock.patch.object(BATCH, "reserve_batch",
+                                        side_effect=lambda *a, **k: [c * 32 for c in "ab"[:len(a[2])]]))
+                patch(mock.patch.object(BATCH, "cancel_unclaimed"))
+                patch(mock.patch.object(BATCH.subprocess, "Popen", side_effect=Fake))
+                patch(mock.patch.dict(os.environ, {
+                    "AGENT_DISPATCH_SELF_SLUG": "owner", "AGENT_DISPATCH_ATTEMPT_ID": PARENT_FIXTURE,
+                    "AGENT_DISPATCH_CURRENT_HARNESS": "codex", "AGENT_DISPATCH_CURRENT_TRANSPORT": "headless",
+                    "AGENT_DISPATCH_CURRENT_SANDBOX": "workspace-write"}))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    BATCH.main(self.argv())
+
+        with mock.patch.dict(globals(), {"success_receipt": recorder}), \
+                mock.patch("dispatch_capacity_evidence.usage_states",
+                           side_effect=lambda *_a, models=None, **_k: {h: "ok" for h in (models or {})}):
+            if mode == "fresh":
+                run_main()
+            elif mode == "replay":  # the start was cut short: first leg running, second never claimed
+                self.write_existing(legs[0], group_key="parallel_group", all_legs=legs)
+                self.write_existing(legs[1], group_key="parallel_group", all_legs=legs, claimed="0",
+                                    live_identity=False)
+                self.seal_original_input(source_legs=legs)
+                run_main()
+            else:  # partial: the first leg passed, the second died without a verdict
+                from dispatch_replacement_batch import seal_launch_input
+                manifest, continuation, partial = self.partial_continuation(legs)
+                _checked, digest, _legs = BATCH.verify_manifest(manifest)
+                seal_launch_input(self.jobs, SimpleNamespace(
+                    continuation=None, route=self.route_path, parallel_group="plan", slug_prefix="fixture",
+                    parent="owner", prompt_text=BATCH.DEFAULT_PROMPT, qa=None, log_dir=None,
+                    allow_degraded_independence=False), self.route, manifest, digest)
+                self.write_existing(legs[0], status="done", note="completed-marker", all_legs=legs,
+                                    group_key="parallel_group")
+                self.write_existing(legs[1], status="done", note="dead-worker-fail,failure_class=fail",
+                                    all_legs=legs, group_key="parallel_group", live_identity=False)
+                self._run_partial_main(continuation, partial)
+            route_file = self.base / "launcher-route.json"
+            route_file.write_text(json.dumps(self.route))
+            members = {"members": [{"route_node": leg["node"], "model_profile": leg["model_profile"],
+                                    "harness": leg["adapter"]} for leg in legs]}
+            decided = {}
+            for command in commands:
+                if "--node" not in command:
+                    continue
+                node_id = command[command.index("--node") + 1]
+                leg = next(item for item in legs if item["node"] == node_id)
+                hint = (command[command.index("--pair-model-profile") + 1]
+                        if "--pair-model-profile" in command else None)
+                args = SimpleNamespace(
+                    model_profile=leg["model_profile"], pair_model_profile=hint, route_file=str(route_file),
+                    owner_route_binding=None, route_node=node_id, jobs=str(self.jobs), agent_home=str(ROOT),
+                    artifact_root=str(self.base), action="start", attempt_id="att-r", parent_attempt_id="att-p",
+                    fallback_hop=leg["hop"], fallback_ordinal=leg["ordinal"], prompt_text="p", model=None,
+                    worker_type="review", capacity_retry=0)
+                with mock.patch.dict(os.environ, {"AGENT_MODEL_GOVERNOR_RESERVATION_TOKEN": "t"}), \
+                        mock.patch("dispatch_contract.replica_batch_expectation", return_value={}), \
+                        mock.patch("dispatch_contract.resolve_model_governor_root", return_value=self.base / "gov"), \
+                        split_patch("dispatch_contract._governor_json",
+                                    return_value={"state": "unclaimed", "batch_manifest": members}), \
+                        mock.patch("route_authority.require_batch_reservation"), \
+                        mock.patch("replica_batch_contract.verify_manifest", return_value=(members, "d", {})):
+                    context = COMMON.prepare_pair_model_rotation(args, harness=leg["adapter"])
+                decided[node_id] = (context["status"], model(leg["adapter"], context["profile"]))
+        return decided
+
+    def test_a_review_leg_decides_the_same_on_a_fresh_resumed_or_rerun_start(self):
+        # The launcher decides a review leg from the shared plan and the usage it sees; the batch's
+        # hint, present on a fresh start and absent on a replay or a partial continuation, changes
+        # nothing (supervisor decision for PR #2515).
+        fresh = self._review_rerun_launches("fresh")
+        self.setUp()
+        replay = self._review_rerun_launches("replay")
+        self.setUp()
+        partial = self._review_rerun_launches("partial")
+        self.assertEqual(fresh["plan-replica"][0], "rotated")
+        self.assertEqual(replay["plan-replica"], fresh["plan-replica"])
+        self.assertEqual(partial["plan-replica"], fresh["plan-replica"])
+
     def _run_partial_main(self, continuation, partial, parent_attempt=PARENT_FIXTURE):
         argv = self.argv() + ["--continuation", str(self.base / "continuation.json")]
         output = io.StringIO()
@@ -3031,6 +3283,25 @@ class DispatchBatchTest(unittest.TestCase):
             return BATCH.assign_harnesses(
                 route, route["nodes"], allow_degraded=False, jobs=self.jobs
             )
+
+    def test_usage_share_precedes_a_second_harness_for_a_review_pair_only(self):
+        # A review pair weighs a second harness only after the usage share (CONVENTIONS §1.1): with
+        # one harness clearly ahead on usage both legs go there, and with equal shares the pair
+        # splits. Any other pair keeps the earlier order, a second harness ahead of the share.
+        plain = self._depth_affinity_route("balanced", same_band=True, affinity=False)
+        review = json.loads(json.dumps(plain))
+        for node in review["nodes"]:
+            node["kind"] = "review-worker"
+        rows, _independence, diagnostics = self._assign(review, {"claude": 90, "codex": 40, "opencode": 30})
+        self.assertEqual([row[1] for row in rows], ["claude", "claude"])
+        self.assertEqual(diagnostics["independence_axes"], ["persona"])
+        self.assertEqual(diagnostics["harness_diversity"], {"reason": "existing-policy-ranking"})
+        rows, _independence, diagnostics = self._assign(review, {"claude": 80, "codex": 80, "opencode": 80})
+        self.assertEqual(len({row[1] for row in rows}), 2)
+        self.assertEqual(diagnostics["harness_diversity"], {"reason": "automatic-distinct"})
+        rows, _independence, diagnostics = self._assign(plain, {"claude": 90, "codex": 40, "opencode": 30})
+        self.assertEqual(len({row[1] for row in rows}), 2)
+        self.assertEqual(diagnostics["harness_diversity"], {"reason": "automatic-distinct"})
 
     def _closure_place(self, *, route=None, scores=None, enabled=None, limited=(), **kwargs):
         """Each leg's harness for one placement over the three-family fixture (all in one band)."""
@@ -5724,7 +5995,10 @@ class DispatchBatchTest(unittest.TestCase):
 
 
 class CompiledStrongGroupPlacementTest(unittest.TestCase):
-    def test_compiled_strong_width_two_groups_choose_distinct_harnesses(self):
+    def test_compiled_strong_width_two_groups_follow_the_usage_share(self):
+        # A review group weighs a second harness only after the usage share (CONVENTIONS §1.1);
+        # the plan pair, which is not a review, keeps the earlier order and model exactly. The
+        # expected plan placement is what the base before this rule produced for the same gauges.
         with tempfile.TemporaryDirectory() as temp_dir:
             base = Path(temp_dir)
             repo = base / "repo"
@@ -5777,14 +6051,31 @@ class CompiledStrongGroupPlacementTest(unittest.TestCase):
                 "parent_harness": "codex", "parent_transport": "headless",
                 "parent_sandbox": "workspace-write",
             }
-            for group in ("plan", "plan-check", "impl-review"):
+            def place(group, scores):
                 nodes = [node for node in route["nodes"]
                          if (node.get("parallel_group") or node.get("replica_group")) == group]
                 self.assertEqual(len(nodes), 2, group)
-                assignments, _independence, _diagnostics = BATCH.assign_harnesses(
-                    route, nodes, allow_degraded=False, parent_identity=parent,
-                )
-                self.assertEqual(len({row[1] for row in assignments}), 2, group)
+                with mock.patch.object(BATCH.CAPACITY, "capacity_scores", return_value=scores):
+                    assignments, _independence, _diagnostics = BATCH.assign_harnesses(
+                        route, nodes, allow_degraded=False, parent_identity=parent, jobs=jobs,
+                    )
+                proposals, _diagnostic = BATCH._pair_model_proposals(
+                    assignments, route=route, source_root=ROOT, jobs=jobs)
+                return [(str(node["id"]), adapter) for node, adapter, _hop, _ordinal in assignments], proposals
+
+            jobs.write_text("", encoding="utf-8")
+            for scores in ({"claude": 80.0, "codex": 80.0, "opencode": 80.0},
+                           {"claude": 60.0, "codex": 90.0, "opencode": 50.0}):
+                with self.subTest(scores=scores):
+                    self.assertEqual(place("plan", scores),
+                                     ([("plan", "claude"), ("plan-alternative", "codex")], {}))
+            equal = {"claude": 80.0, "codex": 80.0, "opencode": 80.0}
+            leaning = {"claude": 60.0, "codex": 90.0, "opencode": 50.0}
+            for group in ("plan-check", "impl-review"):
+                with self.subTest(group=group):
+                    # equal shares: the second harness breaks the tie; a clear share: both legs follow it
+                    self.assertEqual(len({adapter for _node, adapter in place(group, equal)[0]}), 2)
+                    self.assertEqual({adapter for _node, adapter in place(group, leaning)[0]}, {"codex"})
 
 
 class DispatchBatchIntegrationTest(unittest.TestCase):
@@ -6830,7 +7121,7 @@ class SlicesOneCommandTest(unittest.TestCase):
         self.assertEqual(receipt["state"], "single-session-required")
         self.assertEqual(receipt["reason"], reason)
         self.assertEqual(receipt["schema_version"], 2)
-        self.assertIn("stage-dispatch-fallback.py", receipt["next_action"])
+        self.assertIn("utilities/stage-dispatch-fallback.py --route ", receipt["next_action"])
         self.assertIn("--node execute --slug pe --parent owner --start", receipt["next_action"])
         self.admit.assert_not_called()
         self.reserve.assert_not_called()
@@ -6899,9 +7190,45 @@ class SlicesOneCommandTest(unittest.TestCase):
         self.assertEqual(manifest["mode"], "parallel")
         self.assertEqual(manifest["worktree"], str(self.primary.resolve()))
         self.assertEqual(self.admit.call_args.kwargs["manifest_path"], manifest_path)
-        self.assertIn("capability-route.py complete --route", receipt["next_command"])
+        self.assertIn("utilities/capability-route.py complete --route", receipt["next_command"])
         self.assertIn(f"--subsession-manifest {manifest_path}", receipt["next_command"])
         self.assertIn("--node execute", receipt["next_command"])
+
+    def test_owner_commands_run_with_agent_home_and_no_launcher_on_path(self):
+        # Only an owner reads these three lines. Its AGENT_HOME is always set (its sealed
+        # release); nothing puts `hearting` on the PATH it inherited from its parent.
+        release = self.base / "release"
+        (release / "utilities").mkdir(parents=True)
+        for name in ("capability-route.py", "stage-dispatch-fallback.py"):
+            (release / "utilities" / name).write_text("print('ran', __file__)\n", encoding="utf-8")
+        shell_bin = self.base / "bin"
+        shell_bin.mkdir()
+        (shell_bin / "python3").symlink_to(sys.executable)
+        env = {"PATH": os.pathsep.join((str(shell_bin), "/usr/bin", "/bin")), "AGENT_HOME": str(release)}
+        self.assertIsNone(shutil.which("hearting", path=env["PATH"]))
+
+        _, out = self.run_slices(
+            self.plan(self.GOOD), action="start", env={"AGENT_HOME": str(release)},
+            admit=lambda **kw: SimpleNamespace(reservation_identity="r" * 8, sessions=[{}, {}]),
+            start=lambda *a, **kw: [{"started": 1, "registered": 1}] * 2)
+        completion = json.loads(out)["next_command"].replace("<stage evidence>", "evidence.md")
+        _, out = self.run_slices(self.plan(name="none.md"), env={"AGENT_HOME": str(release)})
+        single = json.loads(out)["next_action"].split(": ", 1)[1]
+        hook = subprocess.run(
+            ["/bin/sh", str(ROOT / "hooks/stage-dispatch-reminder.sh"), "--skill", "code-plan",
+             "--dispatch-depth", "1", "--intensity", "standard"],
+            cwd=self.base, env=env, capture_output=True, text=True, timeout=60, check=True)
+        message = json.loads(hook.stdout)["hookSpecificOutput"]["additionalContext"]
+        reminder = message.split("route-bound with ", 1)[1].split(" --start", 1)[0] + " --start"
+
+        for command, name in ((completion, "capability-route.py"),
+                              (single, "stage-dispatch-fallback.py"),
+                              (reminder, "stage-dispatch-fallback.py")):
+            with self.subTest(command=command):
+                done = subprocess.run(["/bin/sh", "-c", command], cwd=self.base, env=env,
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.split(), ["ran", str(release / "utilities" / name)])
 
     def test_replacement_owner_same_slices_registers_new_attempt(self):
         plan = self.plan(self.GOOD)

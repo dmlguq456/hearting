@@ -995,7 +995,7 @@ def _show_discussion_next(steward, record, revision, me, *, report=None):
         for kind in kinds:
             command = commands[kind]
             if kind == "final":
-                command += ' --remaining "<남은 이견>" --artifact "<근거>"'
+                command = pr.discussion_final_command(command)
             print("report-%s: %s" % (kind, command))
 
 
@@ -1005,7 +1005,7 @@ def _show_pair(steward, record, me, *, allow_next):
     if "summary" in pair:
         print(pair["summary"])
     elif allow_next and len(records) == 2 and all(item["state"] in pr._CLOSED_STATES for item in records):
-        print('next=%s %s "<결론>" --synthesis' % (pr.REQUEST_COMMAND, record["id"]))
+        print("next=" + pr.discussion_synthesis_command(record["id"]))
     elif allow_next and any(item["state"] in pr._CLOSED_STATES and not pr.discussion_partial(item)
                             for item in records):
         print("next=%s %s --cancel" % (pr.REQUEST_COMMAND, record["id"]))
