@@ -63,6 +63,14 @@ def _show_config():
     return validate_user_config()
 
 
+def _cairn_register_config():
+    utilities = str(Path(__file__).resolve().parents[2] / "utilities")
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+    from cairn_register import validate_user_config
+    return validate_user_config()
+
+
 def _herdr_history_key():
     path = herdr_integration._history_path()
     return {"status": "valid" if herdr_integration.history_key_available() else "absent",
@@ -125,6 +133,13 @@ SURFACES = (
         "seeded_by": "first `hearting show` records its port; the user adds the optional laptop entry",
         "when_absent": "the first `hearting show` picks a free port from 5501 and records it",
         "validate": _show_config,
+    },
+    {
+        "id": "cairn-register",
+        "title": "Cairn registration of handed pages (hearting show)",
+        "seeded_by": "user (optional JSON with cli_path and server_root; never created by install)",
+        "when_absent": "`hearting show` registers nothing on Cairn and copies to the laptop as before",
+        "validate": _cairn_register_config,
     },
     {
         "id": "memory-sync",

@@ -766,6 +766,111 @@ read, so a large one (or `"dir": "~"`, which lists the whole home folder) never
 holds the copy; one not counted in time shows that instead of a size. A folder
 with a hand-over mark the record lacks is listed apart and not counted.
 
+**Registering on Cairn.** With `~/.config/hearting/cairn-register.json`
+(under `$XDG_CONFIG_HOME/hearting/` when that is absolute, as for `show.json`:
+`{"schema_version": 1, "cli_path": "<Cairn's .mjs, an existing file>",
+"server_root": "<its server folder>"}`, and `"synthetic": true` only in
+isolated tests; `server_root` must be a folder on the server's local disk, since
+Cairn refuses one on a network mount), each hand-over registers its version on
+the Cairn server of the same host with one command, `node <cli_path> register --root <server_root>
+--request <file>` (contract `cairn.instant-registration/v1`; the command gets
+only PATH, HOME, LANG, LC_*, TZ, TMPDIR and, when the caller has it,
+CAIRN_WORK_HOME_ALLOW_SYNTHETIC), and makes no laptop copy over ssh: Cairn
+alone brings files to the laptop, so no laptop line or link is printed.
+**What goes** is what the entry page reaches through its references, the set
+a single page hands over, also when a folder was handed (when it reaches
+nothing, the page alone): a folder's other files (journals, reports, reviews,
+notes) stay here, and the output counts them. A file a hint names (an icon, a
+`preload` or `modulepreload`) goes when it is there; one that is not there is
+not sent and nothing stands in for it. The version ID is that set's bundle hash. The request carries it with
+the page's artifact ID, the one fixed at its first hand-over (`page_artifact`,
+the same ID the laptop copy uses), and, on a new request only, the producer's
+ID once it is known (`artifact.producer_artifact_id`; a request already made
+keeps its words); a label (`v1`, `v2`, ... in the order this host first
+saw the artifact's versions) and the time it first saw the version (in
+milliseconds, strictly rising with the label: Cairn takes the latest as the
+current version, so an older waiting version sent later never replaces it); the
+project (the artifact root's repository ID and the project name); a
+provisional work, marked so in its title, since Hearting names no work of its
+own (the campaign, with an ID from the project and the campaign, or the
+project's one unsorted work); the page title; `--kind` (a document by
+default); and what the person is asked, `--ask review|select|approve` (a new
+result by default) with `--reason` (a default line per kind otherwise);
+`synthetic` is always a boolean. The attention ID follows (project, work,
+artifact, kind) and stays across versions; the registration ID follows
+(artifact, version, attention). No absolute path, `show.json` or access log
+goes in, and an entry page under `/tmp`, `/var/tmp` or `/dev/shm` is not
+registered. **One record per registration** is the only truth about it:
+`~/.local/state/hearting/show/cairn/records/<artifact key>/<server root
+key>/<registration ID>.json`, written whole and moved into place, with the
+request first made (word for word), its label, first-seen time, state and
+sequence. One function writes every record: it holds the registration's lock
+and reads the record first, never turns received into another state and
+never replaces a readable record with one made again, so a state only moves
+forward; refused stays until the page is handed over again. `bundles.json`
+holds no Cairn state. A hand-over's line and `--json` come only from the record
+of the version and request that hand-over worked out, never from another
+version's or request's receipt; when it has no record or it cannot be read,
+the line says why and either that the next `hearting show` tries again (only
+when its waiting copy is there) or that handing the page over again registers
+it (`deferred`). `--status` shows, with its label, the version the page's last
+recorded hand-over names (`cairn/pages/<token>.json`, identity only; an
+earlier hand-over ending late never replaces a later one's, by the page's
+strictly rising `order`) and says so when the page's last hand-over is not
+noted there (the line is then from the hand-over before it). That pointer is a side note, never a condition of registering:
+one that cannot be read counts as none (overwritten by the next hand-over, and
+`--status` shows nothing for the page meanwhile), and one that cannot be
+written (or whose lock cannot be had) does not stop the registration.
+When another command holds the registration, the line says so and points to
+`--status` for the result, promising no retry. Before the first call the
+request and a real copy of the sent files wait in `cairn/pending/<server root
+key>/<registration ID>/` (0700, files 0600), checked against the record before
+every call; only a copy whose contents really differ is not sent as that
+version. Exit 0 with one stdout line of JSON saying `ok`, `stored` or
+`duplicate`, the same registration ID and a positive sequence counts as
+received; the copy goes, the record and its request stay. Exit 2 or 4 is kept
+as refused with Cairn's `reason` code and, when Cairn gives one, its one-line
+`detail` (filtered and cut, never rewritten): the line shows the detail, then
+to fix it and hand the page over again, then the code (without a detail, the
+code and then what to do), and `--json` keeps `reason` (Cairn's code),
+`detail` (Cairn's words) and `note` (Hearting's guidance) apart; anything else
+waits. The time limit holds even
+when the command leaves a child holding its output. Registrations are apart
+for each server root, and moving the server root leaves the earlier root's
+records and waiting copies behind. A hand-over registers its own version first; then it,
+`--status`, and the entrance refresh worker once its own work is done and its
+ownership released, try what waits once more, least recently tried first,
+within a time limit (no daemon, no polling; without a setting the worker's
+turn is one file check). The same (artifact, version, attention) handed again
+keeps its first request (once received, nothing is called), and the line and
+`--json` (`not_taken`) name this call's reason, kind or title it does not
+carry; another `--ask` is another request. What earlier registrations tried
+again come to (received, refused, still waiting, not registered) is one group
+after everything else, headed "earlier Cairn registrations", each line naming
+its page as its block is headed (`name [id]`, or the title for one recorded
+before) and its version; "this page" is said only in the page's own lines, and
+`--json` (`cairn.retried`) gives each one's `page` and `label`. Records or
+copies that could not be read now are counted on a line of their own after
+it, never inside it. A record, copy,
+folder or lock that cannot be had now (permissions, a full disk, an I/O error,
+broken contents, a lock another command holds) is left as it is and the
+registration waits or is deferred, in one line (`--json` names what was
+blocked, below the state folder, or the error); a hand-over that could not do
+its work says so even when an earlier attempt of the same version was refused
+(only received stays received); a folder that cannot be listed is never taken as empty,
+and a missing or broken record is rebuilt from its waiting copy's request
+when one is there, never made anew. Nothing on the
+Cairn side fails `hearting show` or `--status`: the links and the rest of the
+output always come. A received one's copy goes at once, refused copies after
+seven days (only while no command holds the registration) and half-made ones
+after one; records stay, and what still waits is never tidied. Received on
+the server is not arrived on the laptop. Without the file nothing above
+changes; a file that cannot be used is one setting-error line, nothing is
+registered or guessed, no laptop copy is made and what waits is left as it is.
+`harness config status` reads the file beside `show.json`. An OpenCode v1
+worker sees its own masked XDG folders, not this setting, so a page it hands
+over is not registered.
+
 **After a reboot** the server starts again at the next `hearting show` or
 `--status`, at the same address. No boot unit is installed: that would add an
 installation surface for every user, and the next command already revives it.
