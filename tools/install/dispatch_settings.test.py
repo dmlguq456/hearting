@@ -199,6 +199,59 @@ class DispatchSettingsTest(unittest.TestCase):
                 settings.set_allocation(updates, section="steward")
         self.assertEqual(self.path.read_text(), changed)
 
+    def test_policy_section_rewrites_only_its_inside_and_reads_back_the_same(self):
+        sys.path.insert(0, str(ROOT / "utilities"))
+        import allocation_policy as policy_text
+        section = "# 배분 방침 시작\n# 옛 문장이다.\n#\n# 배분 방침 끝\n"
+        self.write(section + USER)
+        result = settings.set_policy_text(["첫 문장이다.", "1. 둘째 문장이다.", "", "  셋째 문장이다.  "])
+        self.assertEqual(result["status"], "changed")
+        text = self.path.read_text()
+        self.assertTrue(text.startswith("# 배분 방침 시작\n# 첫 문장이다.\n# 둘째 문장이다.\n"
+                                        "# 셋째 문장이다.\n# 배분 방침 끝\n"))
+        self.assertTrue(text.endswith(USER))          # every other line, comments included, untouched
+        self.assertEqual(policy_text.sentences(text), ["첫 문장이다.", "둘째 문장이다.", "셋째 문장이다."])
+        self.assertEqual(Path(result["backup"]).read_text(), section + USER)
+        self.assertEqual(settings.set_policy_text(["첫 문장이다.", "둘째 문장이다.", "셋째 문장이다."])["status"],
+                         "unchanged")
+
+    def test_policy_section_is_made_at_the_head_and_removed_when_cleared(self):
+        sys.path.insert(0, str(ROOT / "utilities"))
+        import allocation_policy as policy_text
+        self.write()
+        settings.set_policy_text(["하나의 문장이다."])
+        text = self.path.read_text()
+        self.assertTrue(text.startswith("# 배분 방침 시작\n# 하나의 문장이다.\n# 배분 방침 끝\n# my notes stay\n"))
+        self.assertEqual(policy_text.sentences(text), ["하나의 문장이다."])
+        settings.set_policy_text([])
+        self.assertEqual(self.path.read_text(), USER)
+        self.assertIsNone(policy_text.sentences(self.path.read_text()))
+
+    def test_policy_write_stops_when_the_file_changed_during_the_update(self):
+        section = "# 배분 방침 시작\n# 옛 문장이다.\n# 배분 방침 끝\n"
+        self.write(section + USER)
+        successor = (section + USER).replace("  window: 30\n", "  window: 31\n")
+        calls = []
+
+        _validated = settings._validated
+
+        def sneak(module, text):    # the second call is inside the lock, after that read
+            calls.append(text)
+            if len(calls) == 2:
+                self.path.write_text(successor)
+            return _validated(module, text)
+
+        with mock.patch.object(settings, "_validated", side_effect=sneak):
+            with self.assertRaisesRegex(settings.DispatchSettingsError, "changed during update"):
+                settings.set_policy_text(["새 문장이다."])
+        self.assertEqual(self.path.read_text(), successor)
+
+    def test_policy_write_seeds_a_missing_user_file(self):
+        result = settings.set_policy_text(["처음 문장이다."])
+        self.assertEqual((result["status"], result["source_reason"]), ("changed", "user-missing; shipped seed"))
+        text = self.path.read_text()
+        self.assertTrue(text.startswith("# 배분 방침 시작\n# 처음 문장이다.\n# 배분 방침 끝\n"))
+
     def test_steward_write_failure_leaves_the_file(self):
         text = USER.replace("schema_version: 3", "schema_version: 4") + (
             "steward:\n  child_permission_mode: bypass\n")

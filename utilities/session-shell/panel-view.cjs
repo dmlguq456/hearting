@@ -275,13 +275,19 @@ const graphemes=s=>SEGMENTER&&JOINS.test(s)?Array.from(SEGMENTER.segment(s),x=>x
 // the editor has no `threshold`; `side_min_columns` stays in `defaults` only so a saved policy
 // keeps its keys.
 const fields=['layout','position','side_width','narrow','auxiliary','bottom_rows','theme','shade','route_line','worker_box','rule_motion',
-  'allocation_strategy','allocation_window','allocation_gate','allocation_exponent','steward_interval','steward_max'];
+  'allocation_strategy','allocation_window','allocation_gate','allocation_exponent','allocation_owner_pref','allocation_worker_pref',
+  'allocation_pref_weight','allocation_share_claude','allocation_share_codex','allocation_share_opencode','steward_interval','steward_max'];
 const OPTIONS={layout:['side','bottom'],position:['right','left'],narrow:['bottom','compact'],auxiliary:['summary','detail'],
   theme:['terminal','light','mono'],shade:['none','light','medium'],route_line:['time','model'],worker_box:['closed','open','none'],rule_motion:['rule','border','scanners','off'],
-  allocation_strategy:['capacity-aware','balanced','least-recent-attempts']};
+  allocation_strategy:['capacity-aware','balanced','least-recent-attempts'],
+  allocation_owner_pref:['claude','codex','opencode','none'],allocation_worker_pref:['claude','codex','opencode','none'],
+  allocation_pref_weight:[0.5,0.65,0.85,1],allocation_share_claude:[0.2,0.3,0.5,0.7,1],
+  allocation_share_codex:[0.2,0.3,0.5,0.7,1],allocation_share_opencode:[0.2,0.3,0.5,0.7,1]};
 // Shipped allocation/steward values (profiles/dispatch-defaults.yaml).
 const fleetDefaults={allocation_strategy:'balanced',allocation_window:30,allocation_gate:85,
-  allocation_exponent:2,steward_interval:7200,steward_max:2};
+  allocation_exponent:2,allocation_owner_pref:'claude',allocation_worker_pref:'codex',
+  allocation_pref_weight:0.85,allocation_share_claude:0.5,allocation_share_codex:1,allocation_share_opencode:0.3,
+  steward_interval:7200,steward_max:2};
 // The session's own state, as Fleet's session row judges and draws it
 // (render_cells `_LIVE_GLYPH`/`_state_key`): a working session spins.
 const SPIN='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
@@ -362,7 +368,9 @@ function scanNext(tick,n){
 }
 function change(value,key,step){
   const options=OPTIONS,present=value[key]??fleetDefaults[key];
-  if(options[key]){const list=options[key];return {...value,[key]:list[(list.indexOf(present)+step+list.length)%list.length]};}
+  if(options[key]){let list=options[key];
+    if(!list.includes(present))list=[...list,present].sort((a,b)=>typeof a==='number'&&typeof b==='number'?a-b:0);
+    return {...value,[key]:list[(list.indexOf(present)+step+list.length)%list.length]};}
   const bounds={side_width:[32,80,1],bottom_rows:[8,20,1],side_min_columns:[80,1000,10],
     allocation_window:[3,300,1],allocation_gate:[0,100,1],allocation_exponent:[1,4,1],
     steward_interval:[600,86400,600],steward_max:[1,8,1]},[lo,hi,n]=bounds[key];

@@ -1809,9 +1809,14 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     model_line += [(" · " + (effort or "?"), _eff_key(values.get("effort"), False) if effort else "dim")]
     labels = {name: ui_text("fleet.session_panel." + name) for name in (
         *("gear_" + key for key in (
-            "allocation_exponent allocation_gate allocation_strategy allocation_window appearance attempts "
+            "allocation allocation_exponent allocation_gate allocation_owner_pref allocation_policy "
+            "allocation_pref_weight allocation_share_claude allocation_share_codex allocation_share_opencode "
+            "allocation_strategy allocation_window allocation_worker_pref appearance attempts "
             "back choose cols context_window effort empty find follow hours interval_hint keys loading "
-            "minutes model models panel people pick_hint placement profiles restore rows save save_failed "
+            "minutes model models none panel people pick_hint placement "
+            "policy_absent policy_count policy_edit policy_hint policy_keys policy_result policy_summary "
+            "policy_title policy_translating preview preview_all preview_hide scenes_keys "
+            "profiles restore rows save save_failed "
             "saved saving search_hint seconds steward_interval steward_max title tokens unread unsaved "
             "window_group "
         ).split()),

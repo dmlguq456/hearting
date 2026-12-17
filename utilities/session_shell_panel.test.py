@@ -1647,11 +1647,15 @@ const measure=s=>[...s].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
 assert.deepEqual(v.options.allocation_strategy,['capacity-aware','balanced','least-recent-attempts']);
 assert.equal(v.change({...v.fleetDefaults},'allocation_window',1).allocation_window,31);
 assert.equal(v.change({...v.fleetDefaults},'allocation_strategy',1).allocation_strategy,'least-recent-attempts');
+assert.equal(v.change({...v.fleetDefaults},'allocation_share_codex',-1).allocation_share_codex,0.7);
+assert.equal(v.change({...v.fleetDefaults,allocation_pref_weight:0.6},'allocation_pref_weight',1).allocation_pref_weight,0.65);
+assert.equal(v.change({...v.fleetDefaults},'allocation_owner_pref',1).allocation_owner_pref,'codex');
 const i=v.fields.indexOf('allocation_strategy');assert(i>=0);
+assert(v.fields.indexOf('allocation_owner_pref')>=0&&v.fields.indexOf('allocation_share_opencode')>=0);
 const value={...v.fleetDefaults,allocation_strategy:'least-recent-attempts'};
-const r=v.render({width:36,height:30,side:true,model:{labels:{'least-recent-attempts':'least-recent',gear_allocation_strategy:'strategy'}},settings:{index:5,value,fleetBefore:value},questions:()=>[]});
+const r=v.render({width:36,height:30,side:true,model:{labels:{'least-recent-attempts':'least-recent',gear_allocation:'allocation',gear_allocation_strategy:'strategy'}},settings:{index:5,value,fleetBefore:value},questions:()=>[]});
 const rows=r.rows.map(row=>row.map(p=>p.text).join(''));
-assert(rows.some(row=>row.includes('strategy')&&row.includes('least-recent')),rows.join('\n'));
+assert(rows.some(row=>row.includes('allocation')&&row.includes('least-recent')),rows.join('\n'));
 assert(rows.every(row=>measure(row)<=36),rows.filter(row=>measure(row)>36).join('\n'));
 '''
         self.node(script, "panel-view.cjs")

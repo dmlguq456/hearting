@@ -1544,9 +1544,9 @@ def allocation_preview(config, *, t=None, now=None, scenes=None) -> list[str]:
         title = t("allocation.preview.tier", scene=label, tier=tier) if target == "owner" else label
         lines.append(f"preview.{key}=" + t("allocation.preview.line", scene=title, facts=" · ".join(facts), line=line))
         if scenes is not None:
-            scenes.append({"key": key, "label": title, "policy": policy, "profile": profile, "depth": depth,
+            scenes.append({"key": key, "label": title, "name": label, "policy": policy, "profile": profile, "depth": depth,
                            "scores": scores, "counts": {name: counts.get(name, 0) for name in names},
-                           "pick": choice[0].name})
+                           "pick": choice[0].name, "reason": choice[0].reason})
         return choice[0].name
 
     if len(owners) == 1:
@@ -1584,13 +1584,14 @@ def allocation_preview(config, *, t=None, now=None, scenes=None) -> list[str]:
         counts=even)
     facts = " · ".join([t("allocation.preview.usage", usage=usage_words([loser, winner], named_scores, t)),
                         t("allocation.preview.recent", counts=f"{loser} 5 · {winner} 5")])
-    named_title = t("allocation.preview.tier", scene=t("allocation.preview.named", harness=loser),
-                    tier=PREVIEW_OWNER_PROFILE)
+    named_name = t("allocation.preview.named", harness=loser)
+    named_title = t("allocation.preview.tier", scene=named_name, tier=PREVIEW_OWNER_PROFILE)
     for line in named[:1] or [t("allocation.preview.no_line")]:
         lines.append("preview.named=" + t("allocation.preview.line", scene=named_title, facts=facts, line=line))
     if scenes is not None:
         # A named harness is used as named (`work_request.owner_harness`): no automatic input decides it.
-        scenes.append({"key": "named", "label": named_title, "pinned": loser, "pick": loser})
+        scenes.append({"key": "named", "label": named_title, "name": named_name, "pinned": loser, "pick": loser,
+                       "reason": {"codes": ["named"]}})
     return lines
 
 

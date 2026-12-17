@@ -173,8 +173,8 @@ FORMS = [{"side": False, "height": h} for h in (6, 8, 12, 20)] + [{"folded": Tru
                                                                   {"height": 30, "settings": 2}]
 # Pin the centered settings popup separately from the old in-panel editor (12-16: its new popup colors; with the colors left
 # out these screens are the ones before).
-PINNED_SETTINGS_DIGESTS = {36: "ebf7b83c467c791e5a9f71ef89036b8c640eef3623476fffd95e6d8c0d0c46ac",
-                           90: "bbaa4dcf47c8f9493a879a5dbc237d8884da025e8832df6fc1d3eaccf17a3bfb"}
+PINNED_SETTINGS_DIGESTS = {36: "3a521d515771f4cccf6c2eafe947159f9bbb65fdebf589bcb500ff59e5e103ce",
+                           90: "9238e6594d162e432566a0f8c9163adf3f62d8ffd5a0fc8bfe8be9127117bdd7"}
 _DRAWS = {}
 
 

@@ -209,6 +209,66 @@ s.index=ui.items(s).findIndex(r=>r.name==='high');key('\\r');
                              [("opencode", "tier/large", "vendor/old@slow"),
                               ("opencode", "profile/deep", "vendor/model@fast")])
 
+    def test_fleet_allocation_extras_round_trip(self):
+        settings = shell._fleet_settings_module()
+        with tempfile.TemporaryDirectory() as tmp, fixture_env.patched_environment(Path(tmp), ROOT):
+            path = settings.config_path()
+            settings.set_allocation({"window": 30}, config=path)   # seed the shipped user file
+            values = shell.fleet_settings_values()
+            self.assertEqual((values["allocation_owner_pref"], values["allocation_worker_pref"],
+                              values["allocation_pref_weight"]), ("claude", "codex", 0.85))
+            self.assertEqual((values["allocation_share_claude"], values["allocation_share_codex"],
+                              values["allocation_share_opencode"]), (0.5, 1.0, 0.3))
+            shell.fleet_settings_apply({"allocation_owner_pref": "opencode",
+                                        "allocation_pref_weight": 0.65, "allocation_share_codex": 0.7})
+            values = shell.fleet_settings_values()
+            self.assertEqual((values["allocation_owner_pref"], values["allocation_pref_weight"],
+                              values["allocation_share_codex"]), ("opencode", 0.65, 0.7))
+            shell.fleet_settings_apply({"allocation_worker_pref": "none"})
+            self.assertEqual(shell.fleet_settings_values()["allocation_worker_pref"], "none")
+            self.assertIn("  depth_affinity:\n    owner: opencode\n", path.read_text())
+            before = path.read_bytes()
+            for bad in ({"allocation_owner_pref": "gemini"}, {"allocation_share_codex": 0},
+                        {"allocation_share_codex": 1.5}, {"allocation_pref_weight": 0.4},
+                        {"allocation_pref_weight": True}):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    shell.fleet_settings_apply(bad)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_policy_data_reads_the_written_section_without_allocating(self):
+        settings = shell._fleet_settings_module()
+        with tempfile.TemporaryDirectory() as tmp, fixture_env.patched_environment(Path(tmp), ROOT):
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("AGENT_DISPATCH", "AGENT_SESSION_ROLE", "OPENCODE_DISPATCH"))}
+            env["AGENT_ALLOCATION_POLICY_CALL"] = "0"      # this read must start no unit
+            path = settings.config_path(env)
+            settings.set_policy_text(["첫 문장이다."], config=path)
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+                data = shell.allocation_panel_data(env)
+            self.assertEqual(data["sentences"], ["첫 문장이다."])
+            self.assertEqual(data["state"], "not_translated")
+            self.assertEqual(data["counts"]["count"], 1)
+            self.assertTrue(data["lines"][0].startswith("policy=방침 글 1문장"))
+            self.assertTrue(any(line.startswith("preview") for line in data["preview"]))
+            self.assertTrue(data["scenes"] and all(scene.get("pick") and scene.get("name") for scene in data["scenes"]))
+            self.assertEqual(data["policyRows"], [])
+            # A kept table: the short result rows carry the reading, not the sentence.
+            import allocation_policy as policy_text
+            folder = policy_text.state_dir(env)
+            folder.mkdir(parents=True, exist_ok=True)
+            sha = policy_text.text_sha(["첫 문장이다."])
+            (folder / f"{policy_text.version_key(sha)}.table.json").write_text(json.dumps(
+                {"policy_sha256": sha, "vocabulary": policy_text.VOCABULARY, "translated_at": 1797465120.0,
+                 "rows": [{"n": 1, "unread": "meaning_unclear"}]}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+                data = shell.allocation_panel_data(env)
+            self.assertEqual(data["state"], "translated")
+            self.assertEqual(data["policyRows"][0]["text"], "못 옮김: 뜻을 정하지 못함")
+            settings.set_policy_text([], config=path)
+            data = shell.allocation_panel_data(env)
+            self.assertIsNone(data["sentences"])
+            self.assertEqual(data["state"], "none")
+
     def test_fleet_reports_which_section_survived_a_partial_write(self):
         settings = shell._fleet_settings_module()
         saved = {}
@@ -244,7 +304,7 @@ assert(plain(draw()).includes('읽는 중'));
 key('\x1b[Z');key(right);assert.equal(ui.edits(s).length,0);
 ui.loaded(s,'fleet',{ok:true,fleet:{...v.fleetDefaults,allocation_gate:0}});
 ui.loaded(s,'models',{ok:true,models});
-assert.equal(active().key,'allocation_strategy');
+assert.equal(active().key,'allocation');
 assert.deepEqual(draw(120,26,true),draw(120,26,false));
 assert.deepEqual(draw(120,26).frame,{left:22,top:2,width:76,height:22});
 for(const width of [32,38,80,120])for(const height of [8,14,24,40]){
@@ -253,11 +313,14 @@ for(const width of [32,38,80,120])for(const height of [8,14,24,40]){
  for(const row of b.split('\n'))assert([...row].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0)<=width,row);
 }
 key('/');key('간격');assert.equal(active().key,'steward_interval');key(enter);
-assert.equal(s.page,'');assert.equal(s.index,9);
+assert.equal(s.page,'');assert.equal(s.index,6);
 for(let i=0;i<6;i++)key('-');
 assert(plain(draw()).includes('2시간 → 1시간'));
-hit('row:7:up');assert.equal(s.value.allocation_gate,1);
-hit('row:7:down');assert.equal(s.value.allocation_gate,0);
+key('/');key('문턱');assert.equal(active().key,'allocation_gate');key(enter);
+assert.equal(s.page,'allocation');
+hit('row:2:up');assert.equal(s.value.allocation_gate,1);
+hit('row:2:down');assert.equal(s.value.allocation_gate,0);
+key(esc);assert.equal(s.page,'');assert.equal(active().key,'allocation');
 key('/');key('steward');assert.equal(active().key,'steward_interval');key(esc);
 key('\x1b[Z');assert.equal(active().key,'claude');key(down);key(enter);
 assert.equal(s.page,'codex');key(down);key(enter);key(down);key(enter);
@@ -300,6 +363,88 @@ async function write(op,settings){
  assert.equal(await ui.save(retry,async(op,data)=>{sent.push(data);return {ok:false,saved:[],models:moved};}),false);
  assert.equal(await ui.save(retry,async(op,data)=>{sent.push(data);return {ok:true,saved:[0,1]};}),true);
  assert.deepEqual(sent[0],sent[1]);assert.equal(sent[1][1][4],'top');
+
+ // The allocation folder: prefs, strength, shares, preview expansion.
+ const alloc=ui.create(v.defaults,labels);
+ ui.loaded(alloc,'fleet',{ok:true,fleet:{...v.fleetDefaults},policy:{sentences:['조건이 비슷하면 Claude에 더 맡긴다.'],
+   reason:null,state:'translated',counts:{count:1,changes:0,same:1,unread:0},
+   lines:['policy=방침 글 1문장 · 달라지는 문장 0 · 지금과 같은 문장 1 · 못 옮긴 문장 0 · 12-17 10:32에 옮김 · 실제 배정에는 아직 쓰지 않음',
+   'policy.1=「조건이 비슷하면 Claude에 더 맡긴다.」 → 지금과 같음: 설정에 이미 하네스별 몫 claude 1 · codex 0.5'],
+   preview:['preview=미리보기','preview.same=조건이 같을 때 — claude','preview.light=가벼운 일 — codex','preview.near=모두 가까울 때 — 남은 사용량 claude 7 · codex 12 → 더 적게 맡긴 쪽: codex · 최근에 덜 맡긴 쪽으로 길게 이어지는 문장입니다'],
+   scenes:[{key:'same',name:'조건이 같을 때',pick:'claude',reason:'설정에서 더 많이 맡기는 쪽'},{key:'light',name:'가벼운 일',pick:'codex',reason:'최근에 덜 맡긴 쪽'},{key:'near',name:'모두 가까울 때',pick:'codex',reason:'최근에 덜 맡긴 쪽'}]}});
+ const akey=k=>ui.key(alloc,k);
+ const aplain=()=>v.render({settings:alloc,width:120,height:34,side:true,model:{labels}}).rows.map(r=>r.map(p=>p.text).join('')).join('\n');
+ const aitem=key=>ui.items(alloc).findIndex(r=>r.key===key);
+ alloc.index=aitem('allocation');akey(enter);assert.equal(alloc.page,'allocation');
+ alloc.index=aitem('allocation_owner_pref');akey(right);assert.equal(alloc.value.allocation_owner_pref,'codex');
+ akey('-');assert.equal(alloc.value.allocation_owner_pref,'claude');akey('-');assert.equal(alloc.value.allocation_owner_pref,'none');
+ alloc.index=aitem('allocation_pref_weight');akey('-');assert.equal(alloc.value.allocation_pref_weight,0.65);
+ alloc.index=aitem('allocation_share_codex');akey('-');assert.equal(alloc.value.allocation_share_codex,0.7);
+ assert(aplain().includes('방침 글 1문장 · 달라짐 0'));assert(aplain().includes('Enter 편집'));
+ alloc.index=aitem('allocation_preview_all');
+  assert(aplain().includes('장면 3개 모두 보기'));assert(aplain().includes('claude · 설정에서 더 많이 맡기는 쪽'));
+  const sceneOrder=aplain().split('\n');assert(sceneOrder.findIndex(l=>l.includes('claude ·'))<sceneOrder.findIndex(l=>l.includes('장면 3개 모두 보기')));
+  akey(enter);assert.equal(alloc.sceneOpen,true);assert(aplain().includes('문장입니다'));
+ assert(aplain().includes('조건이 같을 때'));assert(aplain().includes('가벼운 일'));
+ akey(esc);assert.equal(alloc.sceneOpen,false);assert.equal(alloc.page,'allocation');
+ // The policy editor: Ctrl+J, Esc keeps the draft, Enter names the save, and a
+ // translation in flight never stops the panel.
+ alloc.index=aitem('allocation_policy');akey(enter);assert.equal(alloc.policyOpen,true);
+ assert.equal(alloc.policyDraft,'조건이 비슷하면 Claude에 더 맡긴다.');
+ const edraw=()=>v.render({settings:alloc,width:160,height:34,side:true,model:{labels}});
+ const eplain=()=>edraw().rows.map(r=>r.map(p=>p.text).join('')).join('\n');
+ assert(edraw().frame.width<=132);assert(eplain().includes('Enter 저장'));
+  assert(eplain().includes('1 지금과 같음: 설정에 이미 하네스별 몫 claude 1 · codex 0.5'));
+  assert(!eplain().includes('「조건이'));
+ akey('\n');akey('새');akey(' 문장이다.');assert.equal(alloc.policyDraft.split('\n').length,2);
+ akey(esc);assert.equal(alloc.policyOpen,false);assert(alloc.policyDraft.includes('새 문장이다.'));
+ akey(enter);assert.equal(alloc.policyOpen,true);assert(alloc.policyDraft.includes('새 문장이다.'));
+ ui.press(alloc,'popup-close');assert.equal(alloc.policyOpen,false);assert(alloc.policyDraft.includes('새 문장이다.'));
+ akey(enter);assert.equal(alloc.policyOpen,true);
+ assert.equal(akey(enter),'policy-save');
+ let release;const pending=new Promise(r=>release=r);const policySent=[];
+ const saving=ui.savePolicy(alloc,async(op,payload)=>{policySent.push([op,payload]);await pending;
+   return {ok:true,policy:{sentences:['조건이 비슷하면 Claude에 더 맡긴다.','새 문장이다.'],reason:null,state:'translating',
+   counts:{count:2,changes:0,same:0,unread:0},lines:['policy=방침 글 2문장 · 옮기는 중 · 지금 배정 그대로'],preview:[]}};});
+ assert.equal(alloc.policySaving,true);
+ assert.deepEqual(policySent,[['allocation-policy',{sentences:['조건이 비슷하면 Claude에 더 맡긴다.','새 문장이다.']}]]);
+ assert(eplain().includes('옮기는 중'));
+ akey('!');assert.equal(alloc.policyDraft.endsWith('!'),true);
+ assert.equal(akey(enter),undefined);
+ release();assert.equal(await saving,true);assert.equal(alloc.policySaving,false);
+ assert.equal(alloc.policyData.state,'translating');assert(eplain().includes('옮기는 중'));
+ alloc.policyDraft='';alloc.policyCaret=0;akey(Array(45).fill('문장이다.').join('\n'));
+ assert.equal(alloc.policyDraft.split('\n').filter(Boolean).length,40);
+ alloc.policyDraft='';alloc.policyCaret=0;akey('가'.repeat(310));
+ assert.equal([...alloc.policyDraft].length,300);
+
+ // All eight scenes at a 24-row screen, and a long editor scrolled to its last result.
+ const big=ui.create(v.defaults,labels);
+ const bigScenes=Array.from({length:8},(_,i)=>({key:'s'+i,name:'장면 '+(i+1),pick:'claude',reason:'까닭 '+(i+1)}));
+ const bigPreview=['preview=미리보기',...Array.from({length:8},(_,i)=>'preview.s'+i+'=장면 '+(i+1)+' 설명 '+'낱말 '.repeat(80)+'끝'+(i+1)+'낱말입니다')];
+ ui.loaded(big,'fleet',{ok:true,fleet:{...v.fleetDefaults},policy:{sentences:['첫 문장이다.'],reason:null,state:'translated',
+   counts:{count:1,changes:0,same:1,unread:0},
+   lines:['policy=방침 글 1문장 · 달라지는 문장 0 · 지금과 같은 문장 1 · 못 옮긴 문장 0 · 12-17 10:32에 옮김 · 실제 배정에는 아직 쓰지 않음',
+   'policy.1=「첫 문장이다.」 → 지금과 같음: 설정에 이미','compare=장면 8개 · 달라짐 0 · 같음 8 (지어낸 사실을 넣은 결과 · 실제 배정과 무관)',
+   'compare.s0=첫 장면 비교 줄입니다','compare.s7=마지막 장면 비교 줄입니다'],
+   preview:bigPreview,scenes:bigScenes,policyRows:[{n:1,state:'same',text:'지금과 같음: 설정에 이미'}]}});
+ const bkey=k=>ui.key(big,k);
+ const bplain=()=>v.render({settings:big,width:160,height:24,side:true,model:{labels}}).rows.map(r=>r.map(p=>p.text).join('')).join('\n');
+ big.index=ui.items(big).findIndex(r=>r.key==='allocation');bkey(enter);
+ big.index=ui.items(big).findIndex(r=>r.key==='allocation_preview_all');bkey(enter);
+ assert.equal(big.sceneOpen,true);
+ assert(bplain().includes('장면 1 설명'));assert(!bplain().includes('끝8낱말입니다'));
+ bkey('\x1b[6~');assert(bplain().includes('끝8낱말입니다'));
+ bkey('\x1b[5~');assert(bplain().includes('장면 1 설명'));
+ bkey('\x1b[6~');bkey('\x1b[6~');assert(bplain().includes('끝8낱말입니다'));
+ bkey(esc);assert.equal(big.sceneOpen,false);
+ big.index=ui.items(big).findIndex(r=>r.policy);bkey(enter);
+ big.policyDraft=Array.from({length:30},(_,i)=>'긴 문장 '+(i+1)+' 입니다.').join('\n');big.policyCaret=[...big.policyDraft].length;
+ assert(!bplain().includes('장면 8개 · 달라짐'));
+ bkey('\x1b[6~');bkey('\x1b[6~');assert(bplain().includes('장면 8개 · 달라짐'));
+ bkey('\t');assert.equal(big.sceneOpen,true);assert.equal(big.sceneReturn,'editor');
+ assert(bplain().includes('마지막 장면 비교 줄입니다'));
+ const kept=big.policyDraft;bkey(esc);assert.equal(big.sceneOpen,false);assert.equal(big.policyOpen,true);assert.equal(big.policyDraft,kept);
 
  // Real host input, including split UTF-8, paste delimiters and a read from a dismissed opening.
  const src=fs.readFileSync(dir+'/host.cjs','utf8'),readers=[],writes=[];

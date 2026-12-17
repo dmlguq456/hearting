@@ -5,8 +5,15 @@ const panel=require('./panel-view.cjs');
 const {StringDecoder}=require('node:string_decoder');
 const harnesses={claude:'Claude',codex:'Codex',opencode:'OpenCode'};
 const pages={placement:['layout','position','side_width','narrow','bottom_rows'],
-  appearance:['auxiliary','theme','shade','route_line','worker_box','rule_motion']};
+  appearance:['auxiliary','theme','shade','route_line','worker_box','rule_motion'],
+  allocation:['allocation_strategy','allocation_window','allocation_gate','allocation_exponent',
+    'allocation_owner_pref','allocation_worker_pref','allocation_pref_weight',
+    'allocation_share_claude','allocation_share_codex','allocation_share_opencode']};
 const fleetKeys=Object.keys(panel.fleetDefaults);
+const stewardKeys=['steward_interval','steward_max'];
+const POLICY_MAX_LINES=40,POLICY_MAX_CHARS=300;
+const PREF_KEYS=['allocation_owner_pref','allocation_worker_pref'];
+const NUMERIC_CHOICE_KEYS=['allocation_pref_weight','allocation_share_claude','allocation_share_codex','allocation_share_opencode'];
 const names={side_width:'width',bottom_rows:'height'};
 const units={side_width:'cols',bottom_rows:'rows',allocation_window:'attempts',allocation_gate:'%',steward_max:'people'};
 const equal=(a,b)=>a===b||Array.isArray(a)&&Array.isArray(b)&&a[0]===b[0]&&a[1]===b[1];
@@ -24,13 +31,56 @@ const tokens=n=>n===1000000?'1M':n&&n%1000===0?n/1000+'k':String(n??'—');
 function create(before,labels={}){
   const base={...panel.defaults,...before};
   return {before,base,value:{...base},labels,page:'',index:0,query:null,pick:null,offset:0,
-    models:null,fleetBefore:null,decoder:new StringDecoder('utf8'),saved:[],failed:[]};
+    models:null,fleetBefore:null,decoder:new StringDecoder('utf8'),saved:[],failed:[],
+    policyData:null,policyDraft:null,policyCaret:0,policyOpen:false,policySaving:false,
+    policyFailed:false,policyColumns:60,policyGoal:null,policyRows:null,editorScroll:null,_editorView:null,
+    sceneOpen:false,sceneReturn:'settings',sceneOffset:0,scenePage:10};
+}
+const numText=v=>{const t=String(Number(v));return t.includes('.')||/[eE]/.test(t)?t:t+'.0';};
+const fill=(tpl,obj)=>String(tpl).replace(/\{(\w+)\}/g,(m,k)=>obj[k]??m);
+function cleanSentence(v){
+  return String(v).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g,' ').trim()
+    .replace(/^(?:\d{1,3}\s*[.)]|[-*•])\s*/,'').trim();
+}
+function draftSentences(text){
+  return String(text||'').split('\n').map(cleanSentence).filter(Boolean)
+    .slice(0,POLICY_MAX_LINES).map(sentence=>sentence.slice(0,POLICY_MAX_CHARS));
+}
+function policySavedText(s){return (s.policyData?.sentences||[]).join('\n');}
+function policyDirty(s){
+  return s.policyOpen&&s.policyDraft!=null&&
+    draftSentences(s.policyDraft).join('\n')!==draftSentences(policySavedText(s)).join('\n');
+}
+function policySummary(s){
+  const data=s.policyData;
+  if(!data)return text(s,'loading','Loading…');
+  if(data.reason){const line=(data.lines||[])[0]||'';return line.slice(line.indexOf('=')+1)||text(s,'unread','Unavailable');}
+  if(!data.sentences)return text(s,'policy_absent','None · Enter to write');
+  if(data.counts)return fill(text(s,'policy_summary','Policy text {count} sentences · {changes} changed · {same} same · {unread} not translated'),data.counts);
+  return fill(text(s,'policy_count','{count} sentences'),{count:data.sentences.length});
+}
+function policyCountWords(s){
+  const data=s.policyData;
+  if(!data?.sentences)return '';
+  return fill(text(s,'policy_count','{count} sentences'),{count:data.counts?.count??data.sentences.length});
+}
+function policyLineParts(entry){
+  const at=entry.indexOf('=');
+  return {key:at<0?entry:entry.slice(0,at),value:at<0?'':entry.slice(at+1)};
+}
+function previewLinesOf(s){
+  return (s.policyData?.preview||[]).map(policyLineParts).map(part=>part.value);
 }
 function loaded(s,kind,result){
+  if(kind==='policy'){
+    if(result?.ok&&result.policy)s.policyData=result.policy;
+    return;
+  }
   const values=result?.ok&&result[kind];
   if(kind==='fleet'){
     s.fleetBefore=values||false;
     if(values)for(const k of fleetKeys)s.base[k]=s.value[k]=values[k];
+    if(result?.policy)s.policyData=result.policy;
   }else{
     s.models=values||false;
     for(const [h,data] of Object.entries(s.models)){
@@ -49,6 +99,8 @@ function format(s,key,value){
     const h=Math.floor(value/3600),m=Math.floor(value%3600/60),sec=value%60;
     return [h?h+text(s,'hours','h'):'',m?m+text(s,'minutes','m'):'',sec?sec+text(s,'seconds','s'):''].filter(Boolean).join(' ');
   }
+  if(PREF_KEYS.includes(key))return value==='none'?text(s,'none','None'):value;
+  if(NUMERIC_CHOICE_KEYS.includes(key))return numText(value);
   if(key in units)return value+(units[key]==='%'?'%':text(s,units[key]));
   if(key.includes('/follow/')&&!['keep','follow','held'].includes(value))return text(s,'restore','Restore')+' '+value;
   if(key.includes('/'))return value;
@@ -57,15 +109,29 @@ function format(s,key,value){
 }
 function rowsFor(s,page){
   const field=key=>({key,page,name:itemName(s,key),group:page||'Fleet',locked:!page&&!s.fleetBefore});
+  if(page==='allocation'){
+    const previewCount=s.policyData?.scenes?.length??
+      (s.policyData?.preview?Math.max(0,s.policyData.preview.length-1):0);
+    const previewTpl=text(s,'preview_all','Show all scenes');
+    const previewName=previewCount?fill(previewTpl,{count:previewCount}):
+      previewTpl.replace('{count}개 ','').replace('{count} scenes, ','').replace('{count}','').trim();
+    return [...pages.allocation.map(field),
+      {key:'allocation_policy',page,name:policySummary(s),group:'allocation',policy:true},
+      {key:'allocation_preview_all',page,name:previewName,group:'allocation',previewAll:true}];
+  }
   if(pages[page])return pages[page].map(field);
   if(!page){
     const folder=(key,group,summary,dirty,locked=false)=>({key,group,name:harnessTitle(s,key),summary,dirty,locked,folder:true});
     const v=s.value,show=k=>format(s,k,v[k]);
-    return [...Object.entries(pages).map(([key,keys])=>folder(key,'panel',
+    return [...Object.entries(pages).filter(([key])=>key!=='allocation').map(([key,keys])=>folder(key,'panel',
       key==='placement'?[show('layout'),show('position'),show('side_width')].join(' · '):show('theme')+' · '+show('auxiliary'),
       keys.some(k=>changed(s,k)))),
       ...Object.keys(harnesses).map(h=>folder(h,'models',(v[profileKey(h,'deep')]?.[0]||'—')+' · '+tokens(v[windowKey(h)]),
-        edits(s).some(k=>k.startsWith(h+'/')),!s.models?.[h])),...fleetKeys.map(field)];
+        edits(s).some(k=>k.startsWith(h+'/')),!s.models?.[h])),
+      folder('allocation','Fleet',
+        [show('allocation_strategy'),show('allocation_gate'),policyCountWords(s)].filter(Boolean).join(' · '),
+        pages.allocation.some(k=>changed(s,k)),!s.fleetBefore),
+      ...stewardKeys.map(field)];
   }
   const data=s.models?.[page];if(!data)return [];
   const profiles=Object.keys(data.profiles).map(name=>({key:profileKey(page,name),page,name,group:'profiles',profile:true}));
@@ -118,14 +184,16 @@ function choose(s,r){
       if(!p.model||!['keep','follow'].includes(s.value[follow]))s.value[follow]=s.base[follow];
     }
     s.pick=null;s.index=p.index;
-  }else if(r.folder){s.page=r.key;s.index=0;}
+  }else if(r.policy){openPolicy(s);}
+  else if(r.previewAll){s.sceneOpen=true;s.sceneReturn='settings';s.sceneOffset=0;}
+  else if(r.folder){s.page=r.key;s.index=0;}
   else if(r.profile){
     s.pick={...r,index:s.index,model:null};
     s.index=findIndex(items(s),item=>item.name===(s.value[r.key]?.[0]||'off'));
   }else return adjust(s,r,1);
 }
 function adjust(s,r,step){
-  if(!r||r.locked||r.folder||r.profile)return;
+  if(!r||r.locked||r.folder||r.profile||r.policy||r.previewAll)return;
   const k=r.key;
   if(r.options){
     const opts=r.options;if(!opts.length)return;
@@ -142,6 +210,8 @@ function adjust(s,r,step){
 }
 function key(s,k){
   if(s.saving)return;
+  if(s.sceneOpen)return sceneKey(s,k);
+  if(s.policyOpen)return policyKey(s,k);
   const rows=items(s),n=rows.length;
   s.index=Math.min(s.index,Math.max(0,n-1));
   const r=rows[s.index];
@@ -174,8 +244,171 @@ function key(s,k){
     Object.assign(s.value,s.fleetBefore||{});return 'preview';
   }
 }
+const measureOf=str=>[...String(str)].reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
+function wrapPlain(str,columns,measure){
+  // Break only between words (a blank or a joining dot): a word is never split,
+  // and one wider than the line is cut with an ellipsis instead.
+  const words=String(str).replace(/[\x00-\x1f\x7f-\x9f]/g,' ').split(/\s+/).filter(Boolean);
+  const cut=word=>{let out='',used=0;for(const c of word){const w=measure(c);if(used+w>=columns)break;out+=c;used+=w;}return columns>0?out+'…':'';};
+  const out=[];let cur='';
+  for(const word of words){
+    if(measure(word)>columns){if(cur){out.push(cur);cur='';}out.push(cut(word));continue;}
+    if(!cur)cur=word;
+    else if(measure(cur)+1+measure(word)<=columns)cur+=' '+word;
+    else{out.push(cur);cur=word;}
+  }
+  if(cur||!out.length)out.push(cur);
+  return out;
+}
+const joins=c=>/[\p{M}\u200d\u{1f3fb}-\u{1f3ff}\u1160-\u11ff\ud7b0-\ud7ff]/u.test(c);
+function afterChar(chars,at){let i=at+1;while(i<chars.length&&joins(chars[i])){const zwj=chars[i]==='\u200d';i++;if(zwj&&i<chars.length)i++;}return Math.min(i,chars.length);}
+function beforeChar(chars,at){let i=at-1;while(i>0&&(joins(chars[i])||chars[i-1]==='\u200d'))i--;return Math.max(i,0);}
+const wordChar=c=>/[\p{L}\p{N}\p{M}_]/u.test(c||'');
+function lineStartAt(chars,at){let i=at;while(i>0&&chars[i-1]!=='\n')i--;return i;}
+function lineEndAt(chars,at){let i=at;while(i<chars.length&&chars[i]!=='\n')i++;return i;}
+function wordLeftAt(chars,at){let i=at;while(i>0&&!wordChar(chars[beforeChar(chars,i)]))i=beforeChar(chars,i);while(i>0&&wordChar(chars[beforeChar(chars,i)]))i=beforeChar(chars,i);return i;}
+function wordRightAt(chars,at){let i=at;while(i<chars.length&&!wordChar(chars[i]))i=afterChar(chars,i);while(i<chars.length&&wordChar(chars[i]))i=afterChar(chars,i);return i;}
+function openPolicy(s){
+  s.policyOpen=true;s.policyGoal=null;s.policyFailed=false;s.editorScroll=null;
+  if(s.policyDraft==null){s.policyDraft=policySavedText(s);s.policyCaret=[...s.policyDraft].length;}
+}
+function policyChars(s){return [...(s.policyDraft||'')];}
+function clampCaret(s){s.policyCaret=Math.max(0,Math.min(policyChars(s).length,s.policyCaret||0));return s.policyCaret;}
+function insertPolicyText(s,str){
+  const chars=policyChars(s);let at=clampCaret(s);
+  for(const c of String(str).replace(/\r\n?/g,'\n')){
+    if(c==='\n'){
+      if(chars.join('').split('\n').length>=POLICY_MAX_LINES)continue;
+      chars.splice(at,0,c);at++;
+    }else if(c==='\t'){if(lineEndAt(chars,at)-lineStartAt(chars,at)>=POLICY_MAX_CHARS)continue;chars.splice(at,0,' ');at++;}
+    else if(/[\x00-\x1f\x7f-\x9f]/.test(c))continue;
+    else{
+      if(lineEndAt(chars,at)-lineStartAt(chars,at)>=POLICY_MAX_CHARS)continue;
+      chars.splice(at,0,c);at++;
+    }
+  }
+  s.policyDraft=chars.join('');s.policyCaret=at;s.policyGoal=null;s.policyFailed=false;s.editorScroll=null;
+}
+function cutPolicy(s,from,to){
+  const chars=policyChars(s);if(to<=from)return;
+  chars.splice(from,to-from);s.policyDraft=chars.join('');s.policyCaret=from;s.policyGoal=null;s.editorScroll=null;
+}
+function policyVertical(s,dir){
+  const chars=policyChars(s),at=clampCaret(s),rows=s.policyRows;
+  if(!rows||!rows.length)return false;
+  let home=0;for(let i=0;i<rows.length;i++)if(rows[i].start<=at)home=i;
+  const to=home+dir;if(to<0||to>=rows.length)return false;
+  const measure=c=>c.codePointAt(0)>0x2e7f?2:1;
+  if(s.policyGoal==null)s.policyGoal=chars.slice(rows[home].start,at).reduce((n,c)=>n+measure(c),0);
+  const target=rows[to];let i=target.start,width=0;
+  while(i<target.end){const j=afterChar(chars,i),w=chars.slice(i,j).reduce((n,c)=>n+measure(c),0);if(width+w>s.policyGoal)break;width+=w;i=j;}
+  if(i===target.end&&i>target.start&&to+1<rows.length&&rows[to+1].start===target.end)i=beforeChar(chars,i);
+  s.policyCaret=i;s.editorScroll=null;return true;
+}
+const POLICY_START_KEYS=['\x1b[H','\x1bOH','\x1b[1~','\x1b[7~'],POLICY_END_KEYS=['\x1b[F','\x1bOF','\x1b[4~','\x1b[8~'];
+const POLICY_WORD_LEFT=['\x1b[1;3D','\x1b[1;5D'],POLICY_WORD_RIGHT=['\x1b[1;3C','\x1b[1;5C'];
+function policyKey(s,k){
+  if(s.policySaving&&(k==='\r'||k==='\n'))return;
+  if(k==='\x1b'||k==='\x1d'){s.policyOpen=false;s.policyGoal=null;return;}
+  if(k==='\t'||k==='\x1b[Z'){s.sceneOpen=true;s.sceneReturn='editor';s.sceneOffset=0;s.policyGoal=null;return;}
+  if(k==='\x1b[5~'||k==='\x1b[6~'){
+    const view=s._editorView||{start:0,page:10};
+    const base=s.editorScroll==null?view.start:s.editorScroll;
+    const step=Math.max(1,(view.page||10)-1);
+    s.editorScroll=Math.max(0,base+(k==='\x1b[5~'?-step:step));
+    return;
+  }
+  if(k==='\r'){
+    const chars=policyChars(s),at=clampCaret(s);
+    // `\` then Enter puts a line break in, as the question answer does.
+    if(at>0&&chars[at-1]==='\\'&&chars.join('').split('\n').length<POLICY_MAX_LINES){
+      chars[at-1]='\n';s.policyDraft=chars.join('');s.policyCaret=at;s.editorScroll=null;return;
+    }
+    return 'policy-save';
+  }
+  if(k==='\n'){insertPolicyText(s,'\n');return;}
+  const chars=policyChars(s),at=clampCaret(s);
+  const place=to=>{s.policyCaret=to==='home'?lineStartAt(chars,at):to==='end'?lineEndAt(chars,at):
+    to==='start'?0:to==='finish'?chars.length:to==='wordLeft'?wordLeftAt(chars,at):
+    to==='wordRight'?wordRightAt(chars,at):to>0?afterChar(chars,at):beforeChar(chars,at);s.policyGoal=null;s.editorScroll=null;};
+  if(k==='\x1bb'){place('wordLeft');return;}
+  if(k==='\x1bf'){place('wordRight');return;}
+  if(k==='\x1bd'){cutPolicy(s,at,wordRightAt(chars,at));return;}
+  if(k==='\x1b\x7f'){cutPolicy(s,wordLeftAt(chars,at),at);return;}
+  if(k==='\x1b\r'||k==='\x1b\n'){insertPolicyText(s,'\n');return;}
+  if(k.startsWith('\x1b')){
+    if(k==='\x1b[A'||k==='\x1bOA'){if(!policyVertical(s,-1))s.policyGoal=null;return;}
+    if(k==='\x1b[B'||k==='\x1bOB'){if(!policyVertical(s,1))s.policyGoal=null;return;}
+    if(k==='\x1b[C'||k==='\x1bOC'){place(1);return;}
+    if(k==='\x1b[D'||k==='\x1bOD'){place(-1);return;}
+    if(POLICY_START_KEYS.includes(k)){place('home');return;}
+    if(POLICY_END_KEYS.includes(k)){place('end');return;}
+    if(k==='\x1b[1;5H'){place('start');return;}
+    if(k==='\x1b[1;5F'){place('finish');return;}
+    if(POLICY_WORD_LEFT.includes(k)){place('wordLeft');return;}
+    if(POLICY_WORD_RIGHT.includes(k)){place('wordRight');return;}
+    if(k==='\x1b[3~'){cutPolicy(s,at,afterChar(chars,at));return;}
+    if(k==='\x1b[3;3~'||k==='\x1b[3;5~'){cutPolicy(s,at,wordRightAt(chars,at));return;}
+    return;
+  }
+  if(k.length>1){insertPolicyText(s,k);return;}
+  if(k==='\x01'){place('home');return;}
+  if(k==='\x05'){place('end');return;}
+  if(k==='\x17'){cutPolicy(s,wordLeftAt(chars,at),at);return;}
+  if(k==='\x15'){cutPolicy(s,lineStartAt(chars,at),at);return;}
+  if(k==='\x0b'){cutPolicy(s,at,lineEndAt(chars,at));return;}
+  if(k==='\x7f'||k==='\b'){cutPolicy(s,beforeChar(chars,at),at);return;}
+  if(k>=' ')insertPolicyText(s,k);
+}
+async function savePolicy(s,write){
+  if(s.policySaving||!s.policyOpen)return false;
+  const sentences=draftSentences(s.policyDraft||'');
+  s.policySaving=true;s.policyFailed=false;
+  try{
+    const result=await write('allocation-policy',{sentences});
+    if(result?.ok&&result.policy){
+      s.policyData=result.policy;
+      s.policyDraft=result.policy.sentences?result.policy.sentences.join('\n'):sentences.join('\n');
+      s.policyCaret=Math.min(s.policyCaret,[...s.policyDraft].length);
+      return true;
+    }
+    s.policyFailed=true;return false;
+  }catch{s.policyFailed=true;return false;}
+  finally{s.policySaving=false;}
+}
+function sceneTexts(s){
+  if(s.sceneReturn==='editor'){
+    const compared=(s.policyData?.lines||[]).map(policyLineParts)
+      .filter(e=>e.key.startsWith('compare.')).map(e=>e.value);
+    if(compared.length)return compared;
+  }
+  const pv=previewLinesOf(s);
+  return pv.length>1?pv.slice(1):pv;
+}
+function sceneKey(s,k){
+  if(k==='\x1b'||k==='\x1d'||k==='\t'||k==='\x1b[Z'){s.sceneOpen=false;return;}
+  const step=Math.max(1,(s.scenePage||10)-1);
+  if(k==='\x1b[A'||k==='\x1bOA')s.sceneOffset=Math.max(0,(s.sceneOffset||0)-1);
+  else if(k==='\x1b[B'||k==='\x1bOB')s.sceneOffset=(s.sceneOffset||0)+1;
+  else if(k==='\x1b[5~')s.sceneOffset=Math.max(0,(s.sceneOffset||0)-step);
+  else if(k==='\x1b[6~')s.sceneOffset=(s.sceneOffset||0)+step;
+}
 function press(s,action){
   if(s.saving)return;
+  if(s.sceneOpen&&action==='popup-close'){s.sceneOpen=false;return;}
+  if(s.policyOpen&&action==='popup-close'){s.policyOpen=false;s.policyGoal=null;return;}
+  if(action.startsWith('policy-caret:')){
+    const [,row,col]=action.split(':').map((v,i)=>i?v:v),wrapped=Number(row),column=Number(col);
+    const rows=s.policyRows||[],target=rows[wrapped];
+    if(target){
+      const chars=policyChars(s),lead=measureOf(target.lead??'');
+      let at=target.start,width=lead;
+      while(at<target.end){const j=afterChar(chars,at),w=chars.slice(at,j).reduce((n,c)=>n+(c.codePointAt(0)>0x2e7f?2:1),0);
+        if(width+w>column)break;width+=w;at=j;}
+      s.policyCaret=at;s.policyGoal=null;
+    }
+    return;
+  }
   if(action==='popup-close'||action==='cancel')return 'cancel';
   if(action==='back')return key(s,'\x1b');
   if(action==='apply')return key(s,'s');
@@ -185,7 +418,7 @@ function press(s,action){
   const row=items(s)[index];if(!row)return;
   s.index=Number(index);s.offset=0;
   if(op==='enter')return choose(s,row);
-  if(op==='select')return row.folder||row.profile||s.pick||s.query!=null?choose(s,row):undefined;
+  if(op==='select')return row.folder||row.profile||row.policy||row.previewAll||s.pick||s.query!=null?choose(s,row):undefined;
   return adjust(s,row,op==='down'?-1:1);
 }
 function panelValues(s){return Object.fromEntries(Object.keys(panel.defaults).map(k=>[k,s.value[k]]));}
@@ -203,6 +436,7 @@ async function save(s,write){
     if(fleet.length){
       const result=await write('fleet-settings',Object.fromEntries(fleet.map(k=>[k,s.value[k]])));
       for(const k of fleet)if(result.ok||result.committed?.[k]===s.value[k])done(k);
+      if(result?.policy)s.policyData=result.policy;
     }
     if(models.length){
       const result=await write('model-settings',models.map(k=>modelChange(s,k)));
@@ -241,6 +475,120 @@ async function save(s,write){
   return !s.failed.length;
 }
 
+function drawScenes(s,{width,height,model={},configuration,cellWidth,background,ground}){
+  const t=(k,f)=>text(s,k,f),measure=cellWidth||(str=>measureOf(str));
+  const W=panel.popupWidth(width,'question'),inner=Math.max(1,W-4),room=Math.max(3,panel.popupRoom(height));
+  const clean=str=>String(str??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
+  const fit=(str,n)=>{
+    str=clean(str);if(measure(str)<=n)return str;
+    let out='',used=0;for(const c of str){used+=measure(c);if(used>=n)break;out+=c;}
+    return n>0?out+'…':'';
+  };
+  const parts=(str,extra={})=>[{text:fit(str,inner),...extra}];
+  const lines=sceneTexts(s).flatMap(value=>wrapPlain(value,inner,measure));
+  const visible=Math.max(1,room-1);
+  s.scenePage=visible;
+  const maxStart=Math.max(0,lines.length-visible);
+  const start=Math.max(0,Math.min(maxStart,s.sceneOffset||0));
+  s.sceneOffset=start;
+  const body=lines.slice(start,start+visible).map(line=>parts(line));
+  body.push(parts(t('scenes_keys','↑↓ scroll · PgUp · PgDn page · Esc back'),{dim:true}));
+  const view=panel.popup({cols:width,rows:height,kind:'question',model,configuration,cellWidth,background,ground,
+    title:[{text:t('preview','Preview'),bold:true}],body});
+  return {...view,groups:[],spins:[],motion:null,animated:false,blinks:false};
+}
+
+function drawPolicy(s,{width,height,model={},configuration,cellWidth,background,ground}){
+  const t=(k,f)=>text(s,k,f),measure=cellWidth||(str=>measureOf(str));
+  const W=panel.popupWidth(width,'question'),inner=Math.max(1,W-4),room=Math.max(3,panel.popupRoom(height));
+  const clean=str=>String(str??'').replace(/[\x00-\x1f\x7f-\x9f]/g,' ');
+  const fit=(str,n)=>{
+    str=clean(str);if(measure(str)<=n)return str;
+    let out='',used=0;for(const c of str){used+=measure(c);if(used>=n)break;out+=c;}
+    return n>0?out+'…':'';
+  };
+  const parts=(str,extra={})=>[{text:fit(str,inner),...extra}];
+  s.policyColumns=inner;
+  const notice=s.policySaving?t('policy_translating','Translating…'):s.policyFailed?t('save_failed','Save failed'):
+    s.policyData?.state==='translating'?t('policy_translating','Translating…'):
+    policyDirty(s)?'* '+t('unsaved','unsaved'):'✓ '+t('saved','Saved');
+  const chars=[...(s.policyDraft??'')],at=Math.max(0,Math.min(chars.length,s.policyCaret||0));
+  const logical=[];{let start=0;for(let i=0;i<=chars.length;i++)if(i===chars.length||chars[i]==='\n'){logical.push({start,end:i});start=i+1;}}
+  const rows=[];
+  logical.forEach((line,li)=>{
+    const lead=(li+1)+'. ',leadW=measure(lead),avail=Math.max(1,inner-leadW),segs=[];
+    if(line.start===line.end)segs.push({start:line.start,end:line.end});
+    else{let curStart=line.start,w=0;
+      for(let i=line.start;i<line.end;i++){const cw=measure(chars[i]);if(w+cw>avail&&i>curStart){segs.push({start:curStart,end:i});curStart=i;w=0;}w+=cw;}
+      segs.push({start:curStart,end:line.end});}
+    segs.forEach((seg,si)=>rows.push({start:seg.start,end:seg.end,lead:si===0?lead:' '.repeat(leadW),leadW,line:li}));
+  });
+  let caretRow=0;for(let i=0;i<rows.length;i++)if(rows[i].start<=at)caretRow=i;
+  const caretCol=rows[caretRow].leadW+measure(chars.slice(rows[caretRow].start,at).join(''));
+  s.policyRows=rows;
+  const content=[];
+  content.push({parts:parts(notice,{bold:true})});
+  content.push({parts:parts(t('allocation_policy','Policy text')+' — '+t('policy_hint','One line, one sentence'),{dim:true})});
+  rows.forEach((row,wi)=>{
+    const shown=chars.slice(row.start,row.end).join('');
+    const lineParts=wi===caretRow?
+      [{text:row.lead+chars.slice(row.start,at).join(''),caret:true,bold:true},
+       ...(at<row.end?[{text:chars.slice(at,row.end).join('')}]:[])]:
+      [{text:row.lead+shown}];
+    content.push({parts:lineParts,draftRow:wi});
+  });
+  const entries=(s.policyData?.lines||[]).map(policyLineParts);
+  const head=entries.find(e=>e.key==='policy');
+  const sentences=entries.filter(e=>/^policy\.\d+$/.test(e.key));
+  const compareHead=entries.find(e=>e.key==='compare');
+  const sceneLines=entries.filter(e=>e.key.startsWith('compare.'));
+  const result=[];
+  if(s.policySaving)result.push({text:t('policy_translating','Translating…')});
+  else{
+    if(head)result.push({text:head.value,bold:true});
+    else if(!s.policyData)result.push({text:t('loading','Loading…'),dim:true});
+    // The sentence itself stands in the draft above: only its reading follows.
+    const readRows=s.policyData?.policyRows;
+    if(Array.isArray(readRows)&&readRows.length)readRows.forEach(row=>result.push({text:row.n+' '+row.text}));
+    else sentences.forEach((e,i)=>{
+      const mark='」 → ',at=e.value.indexOf(mark);
+      result.push({text:(i+1)+' '+(at>=0?e.value.slice(at+mark.length):e.value)});
+    });
+    if(compareHead)result.push({text:compareHead.value,dim:true});
+  }
+  if(result.length){
+    content.push({parts:parts(t('policy_result','Moved result'),{dim:true})});
+    for(const line of result){const segs=wrapPlain(line.text,inner,measure);
+      segs.forEach((seg,si)=>content.push({parts:[{...line,text:seg,bold:!!line.bold&&si===0}]}));}
+  }
+  const caretBody=content.findIndex(entry=>entry.draftRow===caretRow);
+  const visible=Math.max(1,room-1);
+  const maxStart=Math.max(0,content.length-visible);
+  let start=s.editorScroll==null?(caretBody>visible-1?caretBody-visible+1:0):s.editorScroll;
+  start=Math.max(0,Math.min(maxStart,start));
+  s._editorView={start,page:visible,maxStart};
+  const shownContent=content.slice(start,start+visible);
+  const body=shownContent.map(entry=>entry.parts);
+  body.push(parts(t('policy_keys','Enter save · Ctrl+J newline · Esc leave (draft kept)'),{dim:true}));
+  const hits=[];
+  shownContent.forEach((entry,bi)=>{
+    if(entry.draftRow==null)return;
+    const row=rows[entry.draftRow];let x=row.leadW;
+    hits.push({row:bi,left:0,right:Math.max(0,row.leadW-1),action:'policy-caret:'+entry.draftRow+':0'});
+    for(let i=row.start;i<row.end;i++){const w=measure(chars[i]);
+      hits.push({row:bi,left:x,right:x+Math.max(1,w)-1,action:'policy-caret:'+entry.draftRow+':'+x});x+=w;}
+    hits.push({row:bi,left:x,right:inner-1,action:'policy-caret:'+entry.draftRow+':'+x});
+  });
+  const view=panel.popup({cols:width,rows:height,kind:'question',model,configuration,cellWidth,background,ground,
+    title:[{text:t('policy_title','Allocation policy text'),bold:true}],body});
+  for(const hit of hits)if(hit.left<inner)view.hits.push({...hit,row:view.frame.top+hit.row+1,
+    left:view.frame.left+2+hit.left,right:view.frame.left+2+Math.min(inner-1,hit.right)});
+  const caretShown=caretBody-start;
+  if(caretShown>=0&&caretShown<shownContent.length)
+    view.cursor={row:view.frame.top+1+caretShown,col:view.frame.left+2+Math.min(inner-1,caretCol)};
+  return {...view,groups:[],spins:[],motion:null,animated:false,blinks:false};
+}
+
 function draw({width,height,settings,model={},configuration,cellWidth,background,ground}){
   const s=settings.base?settings:{...create(settings.value,model.labels),...settings};
   s.labels=model.labels||s.labels;
@@ -258,6 +606,8 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
     return name+' '.repeat(Math.max(0,inner-measure(value)-measure(name)))+value;
   };
   const parts=(str,extra={})=>[{text:fit(str,inner),...extra}];
+  if(s.sceneOpen)return drawScenes(s,{width,height,model,configuration,cellWidth,background,ground});
+  if(s.policyOpen)return drawPolicy(s,{width,height,model,configuration,cellWidth,background,ground});
   const body=[],hits=[],rows=items(s),dirty=edits(s),search=s.query!=null,p=s.pick;
   const index=Math.min(s.index,Math.max(0,rows.length-1)),current=rows[index];
   const title=p?[harnesses[p.page],p.name,(p.model?'2/2 '+t('effort'):'1/2 '+t('model'))].join(' › '):
@@ -277,9 +627,23 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
       const word=(search&&r.page?harnessTitle(s,r.page)+' · ':'')+(group==='Fleet'?group:t(group));
       lines.push({parts:parts(word+' '+'─'.repeat(Math.max(0,inner-measure(word)-1)),{dim:true})});
     }
+    if(r.policy&&s.page==='allocation'){
+      const word=t('allocation_policy','Policy text');
+      lines.push({parts:parts(word+' '+'─'.repeat(Math.max(0,inner-measure(word)-1)),{dim:true})});
+    }
+    if(r.previewAll&&s.page==='allocation'){
+      const word=t('preview','Preview');
+      lines.push({parts:parts(word+' '+'─'.repeat(Math.max(0,inner-measure(word)-1)),{dim:true})});
+      const pv=previewLinesOf(s),sceneLines=pv.length>1?pv.slice(1):pv;
+      const panels=s.policyData?.scenes||[];
+      const shown=panels.length?panels.slice(0,2).map(scene=>
+        join(scene.name||scene.label||'',scene.pick?scene.reason?scene.pick+' · '+scene.reason:scene.pick:''))
+        :sceneLines.slice(0,2);
+      for(const value of shown)lines.push({parts:parts(value,{dim:true})});
+    }
     if(active)selected=lines.length;
     const prefix=(active?'▶':' ')+(r.dirty||k&&changed(s,k)?'*':s.saved.includes(k)?'✓':' ')+' ';
-    const buttons=[],arrow=!p&&!search&&!r.folder&&!r.profile&&!r.locked;
+    const buttons=[],arrow=!p&&!search&&!r.folder&&!r.profile&&!r.locked&&!r.policy&&!r.previewAll;
     let value;
     if(p){
       const pair=s.base[p.key],saved=p.model?pair?.[0]===p.model&&pair[1]===r.name:(pair?.[0]||'off')===r.name;
@@ -287,6 +651,8 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
     }else if(r.locked){
       value=(r.folder?s.models:s.fleetBefore)===null?t('loading','Loading…'):t('unread','Unavailable');
     }else if(r.folder)value=r.summary+'  ›';
+    else if(r.policy)value=t('policy_edit','Enter to edit');
+    else if(r.previewAll)value='';
     else value=format(s,k,s.value[k]);
     let str;
     if(arrow){
@@ -308,6 +674,8 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
   }
   while(body.length<room-foot)body.push([]);
   function keyName(k){
+    if(k==='allocation_preview_all')return t('preview_all','Show all scenes');
+    if(k==='allocation_policy')return t('allocation_policy','Policy text');
     if(!k.includes('/'))return itemName(s,k);
     const [h,kind,...name]=k.split('/');
     return harnesses[h]+' '+(kind==='context-window'?t('context_window'):kind==='profile'?name[0]:'follow '+name.join('/'));
@@ -318,6 +686,8 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
     let detail='';
     if(current){
       if(p)detail=p.model?p.model+'   '+(s.base[p.key]?.[1]||'—')+' → '+current.name:current.name;
+      else if(current.previewAll)detail='';
+      else if(current.policy)detail=current.name;
       else if(current.folder)detail=current.locked?(s.models===null?t('loading','Loading…'):t('unread','Unavailable')):current.summary;
       else if(!current.locked)detail=delta(current.key);
     }
@@ -354,4 +724,4 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
   if(search)view.cursor={row:view.frame.top+2,col:view.frame.left+3+Math.min(inner-1,measure('/ '+s.query))};
   return {...view,groups:[],spins:[],motion:null,animated:false,blinks:false};
 }
-module.exports={create,loaded,items,edits,key,press,draw,save,panelValues};
+module.exports={create,loaded,items,edits,key,press,draw,save,savePolicy,policyDirty,panelValues};
