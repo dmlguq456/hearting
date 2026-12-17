@@ -416,7 +416,7 @@ const SCREEN_BYTES=1024*1024;
 function source(op, extra={}, home=false) {
   const SCREEN_OPS=new Set(['readiness','payload']),limit=SCREEN_OPS.has(op)?1024*1024:65536;
   if(op==='action'||op==='answer')return readAction(extra,op);
-  if (!backend || backend.exitCode !== null || !sid&&!(home&&SCREEN_OPS.has(op))&&!['display-settings','fleet-settings','display-bootstrap','display-model','register','unregister'].includes(op)) return Promise.resolve({ok:false,reason:'source-unavailable'});
+  if (!backend || backend.exitCode !== null || !sid&&!(home&&SCREEN_OPS.has(op))&&!['display-settings','fleet-settings','allocation-policy','display-bootstrap','display-model','register','unregister'].includes(op)) return Promise.resolve({ok:false,reason:'source-unavailable'});
   return new Promise(resolve => {
     const id=++callID;
     // Startup display replies are finite, asynchronous reads. A busy backend
@@ -2549,11 +2549,43 @@ async function applySettings(){
   queueLayout();
 }
 function cancelSettings(){if(settings&&!settings.saving){displayConfiguration=settings.before;settings=undefined;queueLayout();}}
+let policyPollTimer,policyPolling=false;
+function schedulePolicyPoll(){
+  // The translation runs elsewhere and the panel never waits for it: while the
+  // editor stands open, re-read its lines until they settle (bounded tries).
+  if(policyPolling||!settings?.policyOpen||settings.policyData?.state!=='translating')return;
+  policyPolling=true;
+  const current=settings;let tries=0;
+  const poll=()=>{
+    if(settings!==current||!current.policyOpen||current.policyData?.state!=='translating'||tries++>=40){
+      policyPolling=false;return;
+    }
+    policyPollTimer=setTimeout(async()=>{
+      if(settings!==current||!current.policyOpen){policyPolling=false;return;}
+      const result=await source('allocation-policy',{action:'read'}).catch(()=>({ok:false}));
+      settingsPopup.loaded(current,'policy',result);queueDisplay();
+      poll();
+    },1500);
+  };
+  poll();
+}
+async function applyPolicySave(){
+  const current=settings;if(!current||current.policySaving||!current.policyOpen)return;
+  const saved=settingsPopup.savePolicy(current,(op,values)=>
+    readAction({action:'write',settings:values},op,true).catch(()=>({ok:false})));
+  queueDisplay();
+  await saved;
+  if(settings!==current)return;
+  queueDisplay();
+  schedulePolicyPoll();
+}
 function settingsEffect(effect){
   if(effect==='save')applySettings();
+  else if(effect==='policy-save')applyPolicySave();
   else if(effect==='cancel')cancelSettings();
   else if(effect==='preview'){displayConfiguration=settingsPopup.panelValues(settings);queueLayout();}
   else queueDisplay();
+  schedulePolicyPoll();
 }
 function panelAction(action){
   epoch++;empty=false;
@@ -2591,7 +2623,8 @@ function settingsInput(data){
     if(settingsPaste){
       const end=input.indexOf('\x1b[201~');
       let n=0;if(end<0)for(let i=5;i>0;i--)if(input.endsWith('\x1b[201~'.slice(0,i))){n=i;break;}
-      if(s.query!=null)settingsPopup.key(s,input.slice(0,end<0?input.length-n:end).replace(/[\x00-\x1f\x7f-\x9f]/g,' '));
+      if(s.policyOpen)settingsEffect(settingsPopup.key(s,input.slice(0,end<0?input.length-n:end)));
+      else if(s.query!=null)settingsPopup.key(s,input.slice(0,end<0?input.length-n:end).replace(/[\x00-\x1f\x7f-\x9f]/g,' '));
       if(end<0){settingsTail=n?input.slice(-n):'';break;}
       settingsPaste=false;input=input.slice(end+6);continue;
     }

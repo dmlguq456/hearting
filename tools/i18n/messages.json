@@ -2990,6 +2990,10 @@
    "en": "Completion unverified",
    "ko": "마감 미확인"
   },
+  "fleet.session_panel.gear_allocation": {
+   "en": "Allocation",
+   "ko": "배분"
+  },
   "fleet.session_panel.gear_allocation_exponent": {
    "en": "Headroom exponent",
    "ko": "여유 가중 지수"
@@ -2998,6 +3002,30 @@
    "en": "Usage threshold",
    "ko": "사용량 문턱"
   },
+  "fleet.session_panel.gear_allocation_owner_pref": {
+   "en": "Owner goes first",
+   "ko": "owner가 먼저 쓰는 하네스"
+  },
+  "fleet.session_panel.gear_allocation_policy": {
+   "en": "Policy text",
+   "ko": "방침 글"
+  },
+  "fleet.session_panel.gear_allocation_pref_weight": {
+   "en": "Preference strength",
+   "ko": "선호 세기"
+  },
+  "fleet.session_panel.gear_allocation_share_claude": {
+   "en": "Share claude",
+   "ko": "몫 claude"
+  },
+  "fleet.session_panel.gear_allocation_share_codex": {
+   "en": "Share codex",
+   "ko": "몫 codex"
+  },
+  "fleet.session_panel.gear_allocation_share_opencode": {
+   "en": "Share opencode",
+   "ko": "몫 opencode"
+  },
   "fleet.session_panel.gear_allocation_strategy": {
    "en": "Allocation strategy",
    "ko": "배분 방식"
@@ -3005,6 +3033,10 @@
   "fleet.session_panel.gear_allocation_window": {
    "en": "Recent attempts",
    "ko": "최근 시도"
+  },
+  "fleet.session_panel.gear_allocation_worker_pref": {
+   "en": "Worker goes first",
+   "ko": "worker가 먼저 쓰는 하네스"
   },
   "fleet.session_panel.gear_appearance": {
    "en": "Appearance & details",
@@ -3074,6 +3106,10 @@
    "en": "Models",
    "ko": "모델"
   },
+  "fleet.session_panel.gear_none": {
+   "en": "None",
+   "ko": "없음"
+  },
   "fleet.session_panel.gear_panel": {
    "en": "Panel",
    "ko": "패널"
@@ -3089,6 +3125,54 @@
   "fleet.session_panel.gear_placement": {
    "en": "Layout & size",
    "ko": "배치와 크기"
+  },
+  "fleet.session_panel.gear_policy_absent": {
+   "en": "None · Enter to write",
+   "ko": "없음 · Enter로 쓰기"
+  },
+  "fleet.session_panel.gear_policy_count": {
+   "en": "{count} sentences",
+   "ko": "{count}문장"
+  },
+  "fleet.session_panel.gear_policy_edit": {
+   "en": "Enter to edit",
+   "ko": "Enter 편집"
+  },
+  "fleet.session_panel.gear_policy_hint": {
+   "en": "One line, one sentence",
+   "ko": "한 줄이 한 문장"
+  },
+  "fleet.session_panel.gear_policy_keys": {
+   "en": "Enter save · Ctrl+J newline · Esc leave (draft kept) · Tab scenes",
+   "ko": "Enter 저장 · Ctrl+J 줄바꿈 · Esc 나가기(쓰던 글은 남음) · Tab 장면 줄"
+  },
+  "fleet.session_panel.gear_policy_result": {
+   "en": "Moved result",
+   "ko": "옮긴 결과"
+  },
+  "fleet.session_panel.gear_policy_summary": {
+   "en": "Policy text {count} sentences · {changes} changed · {same} same · {unread} not translated",
+   "ko": "방침 글 {count}문장 · 달라짐 {changes} · 같음 {same} · 못 옮김 {unread}"
+  },
+  "fleet.session_panel.gear_policy_title": {
+   "en": "Allocation policy text",
+   "ko": "배분 방침 글"
+  },
+  "fleet.session_panel.gear_policy_translating": {
+   "en": "Translating…",
+   "ko": "옮기는 중"
+  },
+  "fleet.session_panel.gear_preview": {
+   "en": "Preview",
+   "ko": "미리보기"
+  },
+  "fleet.session_panel.gear_preview_all": {
+   "en": "Show all scenes",
+   "ko": "장면 모두 보기"
+  },
+  "fleet.session_panel.gear_preview_hide": {
+   "en": "Hide scenes",
+   "ko": "장면 접기"
   },
   "fleet.session_panel.gear_profiles": {
    "en": "Profiles",
