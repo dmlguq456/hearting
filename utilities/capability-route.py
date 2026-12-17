@@ -2836,6 +2836,13 @@ def main():
             chain=""
         if chain:
             print(chain,file=sys.stderr)
+        # Open backlog jobs whose last memo names this route or branch, each with its close command; read-only.
+        try:
+            import backlog
+            for line in backlog.route_close_notices(route):
+                print(line,file=sys.stderr)
+        except (Exception, SystemExit, KeyboardInterrupt):
+            pass
     else:
         if a.command=="close":
             a.route=_close_route_argument(a)

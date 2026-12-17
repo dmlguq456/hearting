@@ -1871,17 +1871,20 @@ class UnifiedIdleTests(unittest.TestCase):
 
     def test_natural_compaction_adds_no_card_queue_or_followup_on_any_harness(self):
         import session_tidy_runner as runner
-        with self.iso.patched_environ(self.extra), mock.patch.object(runner,"enqueue_item") as queue, \
-                mock.patch.object(clear,"_start_helper") as helper:
-            for harness in ("claude","codex","opencode"):
-                sid="native-"+harness
-                self.assertEqual(st.run_hook(harness,"compact",sid,cwd=str(self.cwd),phase="before"), "")
-                self.assertEqual(st.run_hook(harness,"compact",sid,cwd=str(self.cwd),phase="after",
-                                            compact_summary="native summary",compact_context={"trigger":"auto"}), "")
-                seat=st.resolve_seat(harness,str(self.cwd),sid=sid)
-                self.assertIsNone(st.read_latest_card(seat))
-                self.assertIsNone(clear.read_reservation(seat.key))
-            queue.assert_not_called();helper.assert_not_called()
+        # At most the declared reply language; never card instructions.
+        for language, line in (("", ""), ("ko", "요약을 한국어로 써 주세요. 코드와 식별자는 그대로 둡니다.")):
+            with self.iso.patched_environ({**self.extra, "FLEET_NOW_LANG": language}), \
+                    mock.patch.object(runner,"enqueue_item") as queue, \
+                    mock.patch.object(clear,"_start_helper") as helper:
+                for harness in ("claude","codex","opencode"):
+                    sid=f"native-{harness}-{language or 'undeclared'}"
+                    self.assertEqual(st.run_hook(harness,"compact",sid,cwd=str(self.cwd),phase="before"), line)
+                    self.assertEqual(st.run_hook(harness,"compact",sid,cwd=str(self.cwd),phase="after",
+                                                compact_summary="native summary",compact_context={"trigger":"auto"}), "")
+                    seat=st.resolve_seat(harness,str(self.cwd),sid=sid)
+                    self.assertIsNone(st.read_latest_card(seat))
+                    self.assertIsNone(clear.read_reservation(seat.key))
+                queue.assert_not_called();helper.assert_not_called()
 
 class BackgroundIdleCardTests(unittest.TestCase):
     setUp = IdleObserverTests.setUp

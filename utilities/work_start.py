@@ -177,11 +177,34 @@ def _prior_art_section(route, *, sleep=time.sleep, clock=time.time):
     return text.split("\n", 1)[1].strip() if "\n" in text else ""
 
 
+def _frame_catalogue(blocks):
+    """Share identical borrowed rows while retaining each recipe's ordered allow-list."""
+    reserved = {row["part"] for block in blocks for row in block["borrowable"]}
+    definitions, keys, recipes = {}, {}, []
+    for block in blocks:
+        refs = []
+        for row in block["borrowable"]:
+            part = row["part"]
+            identity = (part, json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+            if identity not in keys:
+                key = part
+                if key in definitions:
+                    suffix = 2
+                    while f"{part}#{suffix}" in reserved or f"{part}#{suffix}" in definitions:
+                        suffix += 1
+                    key = f"{part}#{suffix}"
+                keys[identity] = key
+                definitions[key] = row
+            refs.append(keys[identity])
+        recipes.append({**block, "borrowable": refs})
+    return {"recipes": recipes, "borrowable_parts": definitions}
+
+
 def frame_task_text(route, prior_art=""):
     """What every frame leg of one route receives: the request, the hints, the full part catalogue.
 
     The catalogue is `stages_block` for every capability -- the exact source `capability-route.py
-    stages` prints -- rendered as JSON, never parsed back from CLI text. Both legs get the same
+    stages` prints -- with identical borrowed rows shared in JSON, never parsed back from CLI text. Both legs get the same
     text and nothing of each other. `prior_art` is the advisory scan section, when one is ready.
     """
     module = _route_module()
@@ -216,8 +239,9 @@ def frame_task_text(route, prior_art=""):
     lines += ["", "## Part catalogue", "",
               "Every capability, its modes and its stage parts (`id`, unit and unit choices, inputs and outputs,",
               "`shareable`, `start_approval`, human gates, and the parts another capability may borrow as",
-              "`capability:stage`). Assemble section 8 of your brief from this catalogue alone.", "",
-              "```json", json.dumps(blocks, sort_keys=True, separators=(",", ":"), ensure_ascii=False), "```", "",
+              "`capability:stage`). Assemble section 8 of your brief from this catalogue alone.",
+              "Each recipe's ordered borrowable keys are its allow-list: resolve them in borrowable_parts and use each row's part in the graph.", "",
+              "```json", json.dumps(_frame_catalogue(blocks), sort_keys=True, separators=(",", ":"), ensure_ascii=False), "```", "",
               "## Independence", "",
               "You are one of two frame legs working blind to each other: do not read another leg's brief.", ""]
     return "\n".join(lines)
@@ -1506,7 +1530,7 @@ def _interview_questions(rows):
         return {"id": qid, "topic": "", "question": "", "kind": kind, "options": options,
                 "recommended": 0, "why": ""}
     option = {"label": "", "means": ""}
-    if len(valid) == 1 or RP.proposals_equal(rows):
+    if len(valid) == 1 or RP.same_start_meaning(rows):
         choice = blank(FI.ROUTE_QUESTION_ID, "yes-no", [{**option, FI.PROPOSAL_MARK: valid[0]["node"]}, dict(option)])
     else:
         choice = blank(FI.ROUTE_QUESTION_ID, "choice", [{**option, FI.PROPOSAL_MARK: row["node"]} for row in valid])
@@ -1545,7 +1569,7 @@ def _automatic_direction(route, rows, output):
     if os.environ.get("AGENT_DISPATCH_REGISTERED_WORKER") == "1":
         return None
     single = len(rows) == 1 and rows[0]["proposal"] is not None
-    if not (single or RP.proposals_equal(rows)) or any(_start_approval_keys(row) for row in rows):
+    if not (single or RP.same_start_meaning(rows)) or any(_start_approval_keys(row) for row in rows):
         return None
     if any(row.get("repository_preparation") or not _harmless_read_notes(row) for row in rows):
         return None   # a part the compile cut or left out is a difference only the person can see
@@ -1717,6 +1741,36 @@ def _with_name_warnings(route, question, step):
     return {**step, **extra, "next_step": step.get("next_step", "") + note}
 
 
+def _selected_proposal_row(rows, interview, label, proposal):
+    """Resolve a recorded option to a verified source, without treating a graph as identity."""
+    field = interview.get("route_proposals") or {}
+    question = next((q for q in interview.get("questions") or []
+                     if q.get("id") == field.get("question")), {})
+    option = next((o for o in question.get("options") or [] if o.get("label") == label), {})
+    marked = option.get("proposal")
+    valid = [row for row in rows if row.get("proposal") is not None]
+    matches = [row for row in valid if RP.same_proposal(row["proposal"], proposal,
+                                                        resolved=row["facts"]["legs"])]
+    if marked is not None:
+        return next((row for row in matches if row["node"] == marked
+                     and row["proposal"].get("execution_scope", "complete") ==
+                     proposal.get("execution_scope", "complete")), None)
+    # Old hand-written cards can omit plan fields. Prefer a complete exact copy;
+    # otherwise only an unambiguous source or equivalent sources can be used.
+    def full_match(row):
+        own = row["proposal"]
+        try:
+            copies = [RP._normal_leg(leg, i) for i, leg in enumerate(proposal["legs"])]
+            return copies == own["legs"] and proposal.get("summary") == own.get("summary")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+    exact = [row for row in matches if full_match(row)]
+    candidates = exact or matches
+    if len(candidates) == 1 or (len(candidates) == 2 and RP.same_start_meaning(candidates)):
+        return candidates[0]
+    return None
+
+
 def _interview_repository_preparation(route, jobs, interview, original):
     """Bind runtime preparation facts when the question is registered, before its answer."""
     interview = {key: value for key, value in interview.items() if key != "repository_preparation"}
@@ -1728,10 +1782,10 @@ def _interview_repository_preparation(route, jobs, interview, original):
     for label, proposal in proposals.items():
         previous = ((original.get("route_proposals") or {}).get("by_option") or {}).get(label)
         saved = (original.get("repository_preparation") or {}).get(label)
-        if saved and previous and RP.same_proposal(previous, proposal):
+        if saved and previous == proposal and original.get("questions") == interview.get("questions"):
             bindings[label] = saved
             continue
-        row = next((row for row in rows if row.get("proposal") and RP.same_proposal(row["proposal"], proposal)), None)
+        row = _selected_proposal_row(rows, interview, label, proposal)
         if row and row.get("repository_preparation"):
             bindings[label] = row["repository_preparation"]
     return {**interview, "repository_preparation": bindings} if bindings else interview
@@ -1861,11 +1915,12 @@ def _decide(route, jobs, root, record, output, briefs, intent):
     if choice["state"] != "selected":
         return ended({"declined": "route-declined", "off-menu": "route-off-menu"}.get(choice["state"], "route-unanswered"), shown)
     valid = [row for row in rows if row["proposal"] is not None]
-    match = (next((row for row in valid if RP.same_proposal(row["proposal"], choice["proposal"])), None)
-             or next((row for row in valid if RP.same_proposal(row["proposal"], choice["proposal"],
-                                                                resolved=row["facts"]["legs"])), None))
+    match = _selected_proposal_row(valid, interview, choice["label"], choice["proposal"])
     if match is None:
         return ended("proposal-not-verified", shown)
+    for row in shown:
+        if row["node"] == match["node"]:
+            row["selected"] = True
     given = []
     for row in FI.approvals_given(interview, answers, choice["proposal"]):
         parts = sorted({item["part"] for item in match["facts"]["start_approvals"]
@@ -3176,6 +3231,15 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                 f"{'The answer is kept; run' if kept else 'Run'} resume_command once it has ended.")
             if kept:
                 attention["required_action"] = "resume-later"
+        elif replacement["reason"] == "replacement-process-unverifiable":
+            # An owner that ended normally whose exit cleanup is still being confirmed waits on the same one
+            # automatic resume when its answer is kept; a process that cannot be verified at all stays as it was.
+            from dispatch_supervision import SETTLING_PROCESS_REASONS
+            if (str(replacement.get("detail", "")).split(":", 1)[0] in SETTLING_PROCESS_REASONS
+                    and dispatch_replacement._retained_corrections(jobs, aid)):
+                attention["next_step"] = ("No replacement started: the owner's exit cleanup is still being confirmed. "
+                                          "The answer is kept; run resume_command once it is confirmed.")
+                attention["required_action"] = "resume-later"
         # A refusal with its own next_step and no retry condition is not
         # cleared by running the same command again.
         if (replacement["reason"] == "replacement-parent-identity-unproven"
@@ -4023,9 +4087,11 @@ def _arm_capacity_resume(result, path, jobs):
         return {**result, "state": "waiting-capacity", "retry_at": armed["resume_at"],
                 "auto_resume": armed, "required_action": "wait-for-auto-resume",
                 "parent_next": "end-turn", "parent_next_reason": "launch-auto-resume",
-                "next_step": ("Nothing failed: the owner did not start and nothing ran. " if not result.get("live_pids") else
-                    f"The answer is kept; the owner's {result.get('live_kind', 'process')} "
-                    f"{', '.join(result['live_pids'])} is still alive, so no replacement started. ")
+                "next_step": (f"The answer is kept; the owner's {result.get('live_kind', 'process')} "
+                    f"{', '.join(result['live_pids'])} is still alive, so no replacement started. " if result.get("live_pids") else
+                    "The answer is kept; the owner's exit cleanup is still being confirmed, so no replacement started. "
+                    if result.get("reason") == "replacement-process-unverifiable" else
+                    "Nothing failed: the owner did not start and nothing ran. ")
                     + f"The runtime runs resume_command itself at {armed['resume_at']} and then leaves this session one "
                     "notice of the result; there is nothing to run now. resume_command stays valid to try earlier."}
     if armed.get("cause") == "launch-capacity":

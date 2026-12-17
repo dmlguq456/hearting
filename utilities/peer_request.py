@@ -73,9 +73,12 @@ INDEX_SCHEMA = "peer-request-index-v2"
 _TITLE_LIMIT = 80
 _RESULT_LIMIT = 120
 _LOCK_WAIT_S = 10.0
-SHOW_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" show'
-REPORT_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" report'
-REQUEST_COMMAND = 'python3 "$AGENT_HOME/utilities/peer-steward.py" request'
+# The receiving window's shell may carry no AGENT_HOME (OpenCode's service), so
+# every printed command goes through the PATH launcher, which keeps a caller's
+# AGENT_HOME (a worker's sealed release) and otherwise runs the installed one.
+SHOW_COMMAND = "hearting run peer-steward show"
+REPORT_COMMAND = "hearting run peer-steward report"
+REQUEST_COMMAND = "hearting run peer-steward request"
 
 
 def report_commands(request_id, revision):
@@ -87,6 +90,20 @@ def report_commands(request_id, revision):
     return {"final": base + ' --result "<one line>"',
             "partial": base + ' --partial --result "<one line>"',
             "reject": base + ' --reject "<reason>"'}
+
+
+def discussion_final_command(command):
+    """The final-answer command shared by receiver guidance and show."""
+    remaining = _ui_text("peer.discussion.placeholder_remaining")
+    evidence = _ui_text("peer.discussion.placeholder_evidence")
+    return '%s --remaining "<%s>" --artifact "<%s>"' % (command, remaining, evidence)
+
+
+def discussion_synthesis_command(request_id):
+    """The synthesis command show prints for the opener (12-16: its placeholder says the first line is `결론: …`, the line
+    the panel's discussion box reads as the conclusion; a guide only, any form is still taken)."""
+    return '%s %s "<%s>" --synthesis' % (REQUEST_COMMAND, request_id, _ui_text("peer.discussion.placeholder_synthesis"))
+
 
 # One table for the three places that read a message's kind. A sealed request
 # role wins over the first line; the first line is the fallback for messages
@@ -864,11 +881,14 @@ def discussion_lock(record):
     return request_lock("discussion-" + anchor) if anchor else contextlib.nullcontext()
 
 
-def discussion_records(record):
-    root = load(discussion_parent(record))
+def discussion_records(record, *, known=None):
+    """Read the linked records, reusing validated snapshots supplied by a display read."""
+    known = known or {}
+    anchor = discussion_parent(record)
+    root = known.get(anchor) or load(anchor)
     if not root or not (pair := root.get("discussion_pair")):
         return []
-    peer = load(pair["id"])
+    peer = known.get(pair["id"]) or load(pair["id"])
     if (peer and peer.get("discussion_parent") == root["id"] and record["id"] in (root["id"], peer["id"])
             and peer["requester"] == root["requester"] and peer["recipient"] == pair["recipient"]
             and peer.get("discussion_deadline") == root["discussion_deadline"]):
@@ -1199,32 +1219,54 @@ def _revision_withdrawn(record, parsed, *, require_parent=False):
     return False
 
 
-def answered_opencode_original(row):
-    """Skip a new sender warning only for an accepted, answered original.
+def suppress_sender_delay_notice(row):
+    """Read the request once, without settling it under the caller's pending lock.
 
-    The caller re-read the row and its transfer under the pending lock. Read
-    the request without settling it here. A report can explicitly name an
-    undelivered revision, so the report alone is never delivery evidence.
+    Suppress only a new warning. A cancellation or report is never a receipt.
     """
-    if (not row or row.get("state") != "queued" or row.get("receipt") != "context-api-accepted"
-            or (row.get("to") or {}).get("harness") != "opencode"
-            or not isinstance(row.get("actual_message_id"), str) or not row["actual_message_id"].strip()):
+    if not row or row.get("state") not in ("pending", "queued"):
         return False
     seal = row.get("request")
-    if not valid_seal(seal) or seal["role"] != "request":
+    if not valid_seal(seal) or seal["role"] not in ("request", "followup"):
         return False
-    number = seal["revision"]
-    if ref_for(seal["id"], number, "request") not in row.get("refs", ()):
+    number, role = seal["revision"], seal["role"]
+    if ref_for(seal["id"], number, role) not in row.get("refs", ()):
+        return False
+    queued = row["state"] == "queued"
+    if queued and (role != "request" or row.get("receipt") != "context-api-accepted"
+                   or (row.get("to") or {}).get("harness") != "opencode"
+                   or not isinstance(row.get("actual_message_id"), str) or not row["actual_message_id"].strip()):
         return False
     try:
         record = load(seal["id"])
-        if not record or record["state"] != "final":
+        if not record:
             return False
         revision = revision_of(record, number)
-        return bool(revision and revision.get("state") == "current"
-                    and revision.get("transfer_ref") == row["ref"]
+        if not revision:
+            return False
+        if role == "request":
+            if revision.get("transfer_ref") != row["ref"]:
+                return False
+        else:
+            followups = revision.get("followups")
+            if not isinstance(followups, list) or row["ref"] not in followups:
+                return False
+        if queued:
+            # Only a confirmed report on this accepted OpenCode original counts.
+            return (record["state"] == "final" and revision.get("state") == "current"
                     and any(report.get("kind") == "final" and report.get("late") is False
                             and report.get("revision") == number for report in record["reports"]))
+        if record["state"] != "cancelled" or revision.get("state") != "cancelled":
+            return False
+        cancel = record.get("cancel")
+        if not isinstance(cancel, dict) or type(cancel.get("at")) not in (int, float):
+            return False
+        if "deadline" not in cancel:
+            return True  # The requester withdrew this work.
+        # Automatic closure must have recorded a separate notice to the requester.
+        ref = cancel.get("notice_ref")
+        return (cancel["deadline"] is True and isinstance(ref, str) and ref != row["ref"]
+                and bool(re.fullmatch(r"[0-9a-f]{32}", ref)))
     except (AttributeError, KeyError, TypeError, ValueError):
         return False  # An unreadable request cannot suppress a warning.
 
@@ -1583,6 +1625,10 @@ def render_line(record, role, *, revision=None, label="", report=None, body_line
     requester, recipient = _name(record["requester"]), _name(record["recipient"])
     if role in ("request", "followup"):
         parts = ["[요청 %s] [%s] → [%s]" % (request_id, requester, recipient), title]
+        # 12-16: a discussion says so, with its deadline (the head stays `[요청 `: the kind is read from it).
+        if discussion_revision(record, revision or 1):
+            with contextlib.suppress(OverflowError, OSError, ValueError):
+                parts.append("토론 · 마감 %s" % time.strftime("%H:%M", time.localtime(record["discussion_deadline"])))
         if revision and (label or revision > 1):
             parts.append(("판 %d %s" % (revision, clean(label, 80))).strip())
         if role == "followup":

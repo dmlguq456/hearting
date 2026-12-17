@@ -850,6 +850,51 @@ class StewardCheckRemainingWorkTest(CheckBase):
         self.assertIn("does not mean nothing remains", SC.TEXT_RUN_CHECK)
 
 
+class StewardCheckWaitingTurnTest(unittest.TestCase):
+    """A target whose last turn changed between observations worked in between: its
+    wait restarts at the later observation. An unchanged or missing mark keeps the
+    earlier start (older observations recorded no mark at all)."""
+
+    @staticmethod
+    def waiting(sid="sid-a", mark="turn-1"):
+        return {"name": "a", "harness": "claude", "session_id": sid,
+                "state": "idle", "liveness": "live", "turn_mark": mark}
+
+    def test_unchanged_mark_keeps_the_first_start(self):
+        first, marks = SC._track_waiting({}, [self.waiting()], 1000.0)
+        again, again_marks = SC._track_waiting(first, [self.waiting()], 1600.0, marks)
+        self.assertEqual(again, {"sid-a": 1000.0})
+        self.assertEqual(again_marks, marks)
+
+    def test_changed_mark_restarts_the_wait_at_this_observation(self):
+        first, marks = SC._track_waiting({}, [self.waiting()], 1000.0)
+        again, _ = SC._track_waiting(first, [self.waiting(mark="turn-2")], 1600.0, marks)
+        self.assertEqual(again, {"sid-a": 1600.0})
+
+    def test_missing_marks_keep_the_earlier_start(self):
+        first, marks = SC._track_waiting({"sid-a": 1000.0}, [self.waiting(mark=None)], 1600.0, {})
+        self.assertEqual(first, {"sid-a": 1000.0})
+        self.assertEqual(marks, {})
+        first, marks = SC._track_waiting(first, [self.waiting()], 2200.0, marks)
+        self.assertEqual(first, {"sid-a": 1000.0}, "a mark appearing later is not a change")
+        first, _ = SC._track_waiting(first, [self.waiting(mark=None)], 2800.0, marks)
+        self.assertEqual(first, {"sid-a": 1000.0}, "a mark going missing is not a change")
+
+    def test_the_stored_binding_is_not_the_mark(self):
+        _, marks = SC._track_waiting({}, [self.waiting(mark="secret-turn-value")], 1000.0)
+        self.assertNotIn("secret-turn-value", str(marks))
+        self.assertEqual(marks["sid-a"], SC._turn_binding("secret-turn-value"))
+        self.assertEqual(len(marks["sid-a"]), 12)
+
+    def test_a_target_that_resumed_work_drops_out_with_its_mark(self):
+        first, marks = SC._track_waiting({}, [self.waiting()], 1000.0)
+        working = dict(self.waiting(mark="turn-2"), state="working")
+        gone, gone_marks = SC._track_waiting(first, [working], 1600.0, marks)
+        self.assertEqual((gone, gone_marks), ({}, {}))
+        back, _ = SC._track_waiting(gone, [self.waiting(mark="turn-2")], 2200.0, gone_marks)
+        self.assertEqual(back, {"sid-a": 2200.0})
+
+
 class StewardCheckOpenWorkSourceTest(unittest.TestCase):
     """The backlog comes from the existing Fleet work source for the holder's own cwd."""
 
@@ -3361,6 +3406,32 @@ class StewardStreamsTest(CheckBase):
         text = SC._notice_text("", many, "assign-next", "k", {}, T0)
         self.assertTrue(text.startswith(alone), (alone, text))
         self.assertLessEqual(len(text), session_notice.MAX_TEXT)
+
+    def test_a_turn_between_idle_observations_changes_the_assignment_order(self):
+        import peer_steward_native
+
+        rows = [target(n, "idle", harness="opencode") for n in ("a1", "b2")]
+        marks = {"sid-a1": 101, "sid-b2": 202}
+        collector = SimpleNamespace(role_targets=lambda *args, **kw: rows,
+                                    _registry_sessions=lambda: [], _peer_message_module=lambda: None,
+                                    role_flag=lambda *args, **kw: True)
+
+        def observe(harness, sid):
+            return {"result": {"agent": {"agent_status": "idle", "turn_mark": marks[sid]}}}
+
+        with mock.patch.object(SC, "_observe_role", REAL_OBSERVE), \
+                mock.patch.object(SC, "_collector", return_value=collector), \
+                mock.patch.object(SC, "_end_observation", return_value=None), \
+                mock.patch.object(SC, "_open_work", return_value=(["review"], [])), \
+                mock.patch.object(peer_steward_native, "native_agent", side_effect=observe):
+            self.register()
+            self.check(T0)
+            marks["sid-a1"] = 102
+            self.step(T0 + INTERVAL)
+            self.assertIn("[b2] waiting 120 min · review", self.notice()["text"])
+            self.assertIn("next=[b2] waiting 121 min · review", self.check(T0 + INTERVAL + 60))
+            marks["sid-b2"] = 203
+            self.assertIn("next=[a1] waiting 2 min · review", self.check(T0 + INTERVAL + 120))
 
     def test_an_idle_target_waiting_on_its_own_routes_is_counted_from_the_registry(self):
         import peer_steward_native

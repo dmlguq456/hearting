@@ -498,6 +498,77 @@ class RetireBoundWorkTest(unittest.TestCase):
                         replacement_original_attempt_id=original, replacement_family_id=family,
                         replacement_claim_digest=digest)
 
+    def _unlaunched_pair(self, *, source_changes=None, target_changes=None, workflow_closed=True,
+                         outcome_changes=None, target_status="done"):
+        # An OpenCode worker and its accepted retry both failed before launch.
+        common = dict(worker_type="owner", dispatch_depth="1", workflow_completion="runtime-v1",
+                      parent_completion_delivery="opencode-turn", parent_harness="opencode",
+                      launch_outcome="never-launched", note="dead-opencode-runtime-inspection-failed",
+                      failure_class="contract")
+        source = self.row("original", **common)
+        target = self.replacement_owner(source)
+        target.update(common)
+        target.pop("launch_started")
+        for row in (source, target):
+            row.pop("pid")
+            row.pop("pid_start")
+        source.update(source_changes or {})
+        target.update(target_changes or {})
+        source.update(dispatch._delivery_intent_values(self.fields("done", source), source))
+        self.write_rows(("done", source), (target_status, target))
+        self.create_delivery(source)
+        outcome = dict(route_id=self.route["route_id"], route_hash=self.route["route_hash"],
+                       terminal_gate_proven=False, closed_at="2026-12-11T06:44:24Z")
+        outcome.update(outcome_changes or {})
+        self.outcome_path.write_text(json.dumps(outcome))
+        if workflow_closed:
+            WorkflowLedger(self.route["route_id"], self.route["route_hash"],
+                           jobs=self.jobs).set_workflow_state("CANCELLED")
+        self.assertEqual(replacement.recovery_delivery_state(self.jobs, source["attempt_id"]), "accepted")
+        return source
+
+    def _check_unlaunched_notice(self, *, resolved=False, **options):
+        row = self._unlaunched_pair(**options)
+        identity = self.root, row["parent_sid"], row["delivery_id"]
+        expected = ({row["attempt_id"]}, set())
+        self.assertEqual(obligations._retire_deliveries(self.jobs, [("done", row)]), expected)
+        with self.assertRaises(delivery.PendingDeliveryError) as refused:
+            delivery.claim(*identity, claim_owner="fixture", lease_seconds=30, jobs=self.jobs)
+        record = delivery.read(*identity)
+        self.assertIsNone(record.get("acked_by"))
+        if resolved:
+            self.assertEqual((record["state"], record["expiry_reason"]),
+                             ("rejected", "notice-obligation-resolved"))
+            expected = (set(), set())
+        else:
+            self.assertIn("replacement-defer", refused.exception.detail)
+            self.assertEqual(record["state"], "pending")
+        self.assertEqual(obligations._retire_deliveries(self.jobs, [("done", row)]), expected)
+
+    def test_explicit_close_resolves_the_two_failed_launches_without_ack(self):
+        self._check_unlaunched_notice(resolved=True)
+
+    def test_unlaunched_retry_in_an_open_workflow_stays_pending(self):
+        self._check_unlaunched_notice(workflow_closed=False)
+
+    def test_automatic_close_keeps_the_unlaunched_notice(self):
+        self._check_unlaunched_notice(outcome_changes={"autoclose": True})
+
+    def test_other_route_generation_keeps_the_unlaunched_notice(self):
+        self._check_unlaunched_notice(outcome_changes={"route_hash": "sha256:" + "0" * 64})
+
+    def test_a_started_original_keeps_its_notice(self):
+        self._check_unlaunched_notice(source_changes={"launch_outcome": "spawned", "launch_started": "1"})
+
+    def test_ambiguous_retry_launch_keeps_the_original_notice(self):
+        self._check_unlaunched_notice(target_changes={"launch_outcome": "unknown"})
+
+    def test_conflicting_retry_keeps_the_original_notice(self):
+        self._check_unlaunched_notice(target_changes={"terminal_conflict_pending": "1"})
+
+    def test_running_replacement_keeps_the_original_notice(self):
+        self._check_unlaunched_notice(target_status="running", target_changes={"launch_started": "1"})
+
     def test_retire_waits_for_the_replaced_owners_capacity_timer(self):
         import work_start
 

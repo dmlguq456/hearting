@@ -2,6 +2,38 @@
  "schema": 1,
  "note": "User-facing text. Korean entries match the pre-catalog strings byte for byte. {name} fields are filled by str.format.",
  "messages": {
+  "backlog.notice.ambiguous": {
+   "en": "this title does not select a single item; close it manually in {path}",
+   "ko": "이 제목으로는 한 항목만 고를 수 없어 {path}에서 직접 닫기"
+  },
+  "backlog.notice.branch_ref": {
+   "en": "branch {branch}",
+   "ko": "{branch} 가지를"
+  },
+  "backlog.notice.close": {
+   "en": "close: {command}",
+   "ko": "닫기: {command}"
+  },
+  "backlog.notice.named": {
+   "en": "backlog: \"{title}\" — last memo mentions {ref} · ",
+   "ko": "backlog: \"{title}\" — 마지막 메모가 {ref} 적음 · "
+  },
+  "backlog.notice.pr_ref": {
+   "en": "PR #{pr}",
+   "ko": "PR #{pr}을"
+  },
+  "backlog.notice.pr_text": {
+   "en": "PR #{pr} merged",
+   "ko": "PR #{pr} 병합"
+  },
+  "backlog.notice.route_ref": {
+   "en": "route {route}",
+   "ko": "{route} route를"
+  },
+  "backlog.notice.route_text": {
+   "en": "{route} completed",
+   "ko": "{route} 완료"
+  },
   "board.run.added": {
    "en": "Added · {part}",
    "ko": "넣음 · {part}"
@@ -245,6 +277,22 @@
   "completion.result_with_remaining": {
    "en": "Finished with failures or unfinished work (below)",
    "ko": "끝남 — 실패·못 한 것 있음(아래)"
+  },
+  "completion.review_same_model": {
+   "en": "Reviewed with the producer's own model: {items}",
+   "ko": "만든 쪽과 같은 모델로 한 검토: {items}"
+  },
+  "completion.review_same_model_none": {
+   "en": "{node} ({model}, no other usable model among the candidates checked)",
+   "ko": "{node} ({model} · 확인한 후보 중 쓸 수 있는 다른 모델 없음)"
+  },
+  "completion.review_same_model_selected": {
+   "en": "{node} ({model}, the selected tier or model kept)",
+   "ko": "{node} ({model} · 고른 등급 · 모델 그대로)"
+  },
+  "completion.review_same_model_unchecked": {
+   "en": "{node} ({model}, ran on the same model)",
+   "ko": "{node} ({model} · 같은 모델로 돎)"
   },
   "completion.tier_note": {
    "en": "Ran below the selected tier: {items}",
@@ -2010,6 +2058,10 @@
    "en": "no seat · {error}",
    "ko": "seat 없음 · {error}"
   },
+  "fleet.session_block.action_pending": {
+   "en": "not sent · another action is running · Enter again",
+   "ko": "아직 안 보냄 · 다른 작업 처리 중 · 다시 Enter"
+  },
   "fleet.session_block.answer_below": {
    "en": "answer below",
    "ko": "아래 입력창에 답"
@@ -2414,9 +2466,97 @@
    "en": "Session details",
    "ko": "세션 상세"
   },
+  "fleet.session_panel.direction_decided": {
+   "en": "decided {n}",
+   "ko": "정한 것 {n}"
+  },
+  "fleet.session_panel.direction_declined": {
+   "en": "proposal declined",
+   "ko": "제안 거절"
+  },
+  "fleet.session_panel.direction_meta": {
+   "en": "frame · {n} to ask",
+   "ko": "frame · 물을 것 {n}"
+  },
+  "fleet.session_panel.direction_need": {
+   "en": "needs answer",
+   "ko": "답 필요"
+  },
+  "fleet.session_panel.direction_need_line": {
+   "en": "answer:",
+   "ko": "답 필요:"
+  },
+  "fleet.session_panel.direction_next": {
+   "en": "next work:",
+   "ko": "이어진 작업:"
+  },
+  "fleet.session_panel.direction_on_behalf": {
+   "en": "decided for you",
+   "ko": "대신 정함"
+  },
+  "fleet.session_panel.direction_remaining": {
+   "en": "still open:",
+   "ko": "남은 쟁점:"
+  },
+  "fleet.session_panel.direction_untitled": {
+   "en": "direction check",
+   "ko": "방향 확인"
+  },
   "fleet.session_panel.direction_wait": {
    "en": "waiting for direction",
    "ko": "방향 확인 대기"
+  },
+  "fleet.session_panel.discussion_deadline": {
+   "en": "deadline",
+   "ko": "마감"
+  },
+  "fleet.session_panel.discussion_done": {
+   "en": "done",
+   "ko": "끝"
+  },
+  "fleet.session_panel.discussion_evidence": {
+   "en": "basis:",
+   "ko": "근거:"
+  },
+  "fleet.session_panel.discussion_evidence_report": {
+   "en": "{id} rev {revision} report {n}",
+   "ko": "{id} 판 {revision} 답 {n}"
+  },
+  "fleet.session_panel.discussion_followup": {
+   "en": "follow-up",
+   "ko": "추가 확인"
+  },
+  "fleet.session_panel.discussion_head": {
+   "en": "discussion {id} · deadline {deadline}",
+   "ko": "토론 {id} · 마감 {deadline}"
+  },
+  "fleet.session_panel.discussion_left": {
+   "en": "{n}m",
+   "ko": "{n}분"
+  },
+  "fleet.session_panel.discussion_next": {
+   "en": "next:",
+   "ko": "다음:"
+  },
+  "fleet.session_panel.discussion_opening": {
+   "en": "opening",
+   "ko": "여는 글"
+  },
+  "fleet.session_panel.discussion_remaining": {
+   "en": "dissent:",
+   "ko": "남은 이견:"
+  },
+  "fleet.session_panel.discussion_result": {
+   "en": "conclusion:",
+   "ko": "결론:"
+  },
+  "fleet.session_panel.discussion_synthesis": {
+   "en": "synthesis",
+   "ko": "종합"
+  },
+  "fleet.session_panel.discussion_turn_followup": {
+   "en": "check",
+   "ko": "확인"
   },
   "fleet.session_panel.evidence_brief": {
    "en": "Report",
@@ -2825,6 +2965,14 @@
   "fleet.session_panel.popup_backlog": {
    "en": "↑↓ · Enter open · k/a/d/o group · t state · / find · Home/End",
    "ko": "↑↓ · Enter 열기 · k/a/d/o 묶음 · t 상태 · / 찾기 · Home/End"
+  },
+  "fleet.session_panel.popup_basis": {
+   "en": "Enter/e back to the route",
+   "ko": "Enter·e route로 돌아가기"
+  },
+  "fleet.session_panel.popup_basis_open": {
+   "en": "e work basis",
+   "ko": "e 이번 작업 근거"
   },
   "fleet.session_panel.popup_board": {
    "en": "a add · c change · x done · e whole board · q questions",
@@ -3363,8 +3511,8 @@
    "ko": "기록"
   },
   "fleet.session_panel.tab_requests": {
-   "en": "Requests",
-   "ko": "요청"
+   "en": "Talk",
+   "ko": "소통"
   },
   "fleet.session_panel.tab_work": {
    "en": "Work",
@@ -3477,6 +3625,214 @@
   "fleet.status.popup.updated_unknown": {
    "en": "updated: could not read the time",
    "ko": "갱신: 시각을 읽지 못함"
+  },
+  "fleet.work_basis.changed": {
+   "en": "changes",
+   "ko": "교정"
+  },
+  "fleet.work_basis.earlier_attempts": {
+   "en": "{count} earlier attempts not shown",
+   "ko": "이전 담당 {count}건은 생략"
+  },
+  "fleet.work_basis.earlier_body": {
+   "en": "old",
+   "ko": "예전"
+  },
+  "fleet.work_basis.earlier_version": {
+   "en": "(text before the change of {when})",
+   "ko": "({when} 교정 전 판)"
+  },
+  "fleet.work_basis.given": {
+   "en": "then",
+   "ko": "당시"
+  },
+  "fleet.work_basis.given_absent": {
+   "en": "not in this input",
+   "ko": "입력에 없음(미전달)"
+  },
+  "fleet.work_basis.given_differs": {
+   "en": "differs from now",
+   "ko": "지금과 다름"
+  },
+  "fleet.work_basis.given_earlier": {
+   "en": "seen in an earlier input · unconfirmed this turn",
+   "ko": "이전 입력에서 확인 · 이번 턴 미확인"
+  },
+  "fleet.work_basis.given_not_started": {
+   "en": "never started",
+   "ko": "실행 안 됨"
+  },
+  "fleet.work_basis.given_notice": {
+   "en": "correction notice on resume",
+   "ko": "재개 때 교정 알림"
+  },
+  "fleet.work_basis.given_notice_title": {
+   "en": "told it changed, title only",
+   "ko": "바뀜 알림만 받음(제목)"
+  },
+  "fleet.work_basis.given_omitted": {
+   "en": "{count} earlier groups of worker answers left out",
+   "ko": "앞선 담당 {count}묶음 생략"
+  },
+  "fleet.work_basis.given_received": {
+   "en": "received",
+   "ko": "받은 문구"
+  },
+  "fleet.work_basis.given_same": {
+   "en": "same text as now",
+   "ko": "지금과 같은 문구"
+  },
+  "fleet.work_basis.given_same_excerpt": {
+   "en": "same excerpt as now (rest not compared)",
+   "ko": "발췌는 지금과 같음(나머지는 비교 안 함)"
+  },
+  "fleet.work_basis.given_title": {
+   "en": "title only, no body",
+   "ko": "제목만 받음(본문 미전달)"
+  },
+  "fleet.work_basis.given_unconfirmed": {
+   "en": "unknown · old form, text not recoverable",
+   "ko": "미확인 · 이전 형식이라 문구 복원 불가"
+  },
+  "fleet.work_basis.given_unknown": {
+   "en": "unknown",
+   "ko": "미확인"
+  },
+  "fleet.work_basis.ground": {
+   "en": "ground",
+   "ko": "근거"
+  },
+  "fleet.work_basis.ground_none": {
+   "en": "none recorded",
+   "ko": "기록된 근거 없음"
+  },
+  "fleet.work_basis.input_confirmed": {
+   "en": "input kept",
+   "ko": "입력 확인"
+  },
+  "fleet.work_basis.input_not_started": {
+   "en": "never started",
+   "ko": "실행 안 됨"
+  },
+  "fleet.work_basis.input_resumed": {
+   "en": "later turn of a session",
+   "ko": "이어 받은 턴"
+  },
+  "fleet.work_basis.input_unknown_copy": {
+   "en": "unknown · no kept copy",
+   "ko": "미확인 · 입력 사본 없음"
+  },
+  "fleet.work_basis.input_unknown_format": {
+   "en": "unknown · old input form",
+   "ko": "미확인 · 이전 입력 형식"
+  },
+  "fleet.work_basis.input_unknown_start": {
+   "en": "unknown · no start record",
+   "ko": "미확인 · 시작 기록 없음"
+  },
+  "fleet.work_basis.input_unknown_torn": {
+   "en": "unknown · copy incomplete",
+   "ko": "미확인 · 입력 사본이 온전하지 않음"
+  },
+  "fleet.work_basis.input_unknown_unreadable": {
+   "en": "unknown · copy unreadable",
+   "ko": "미확인 · 입력 사본 읽기 실패"
+  },
+  "fleet.work_basis.inputs": {
+   "en": "Worker inputs",
+   "ko": "담당 입력"
+  },
+  "fleet.work_basis.memory_unreadable": {
+   "en": "Memory could not be read, so no record is shown.",
+   "ko": "기억을 읽지 못해 기록을 보여주지 않습니다."
+  },
+  "fleet.work_basis.more_records": {
+   "en": "{count} more records not shown here; `mem show <id>` reads one",
+   "ko": "기록 {count}건은 생략 · mem show <id>로 읽습니다"
+  },
+  "fleet.work_basis.no_inputs": {
+   "en": "No worker input is kept for this route. Work the main session did itself leaves no copy: unknown.",
+   "ko": "이 route에 남은 담당 입력이 없습니다. main 세션이 직접 한 일은 입력 사본이 없어 미확인입니다."
+  },
+  "fleet.work_basis.no_records": {
+   "en": "No saved preference to show for these inputs.",
+   "ko": "이 입력들에서 보여줄 저장된 선호가 없습니다."
+  },
+  "fleet.work_basis.note": {
+   "en": "The kept copy of each worker's input, beside what memory says now. Only records of this window's project and global ones readable now. Being handed a record does not show it was followed; what a worker found by itself is not here.",
+   "ko": "담당에게 보낸 입력 사본과 지금 기억을 나란히 봅니다. 이 창의 프로젝트와 전역에서 지금 볼 수 있는 기록만 나옵니다. 받았다고 따랐다는 뜻은 아니며, 담당이 직접 찾아본 것은 여기 없습니다."
+  },
+  "fleet.work_basis.now": {
+   "en": "now",
+   "ko": "지금"
+  },
+  "fleet.work_basis.now_none": {
+   "en": "no current text to show",
+   "ko": "보여줄 현재 본문 없음"
+  },
+  "fleet.work_basis.now_unknown": {
+   "en": "unknown until the conflict is settled",
+   "ko": "충돌이 풀리기 전에는 미확인"
+  },
+  "fleet.work_basis.origin_direct": {
+   "en": "said by the person",
+   "ko": "사용자가 직접 말함"
+  },
+  "fleet.work_basis.origin_observed": {
+   "en": "observed, approved",
+   "ko": "관찰 후 승인"
+  },
+  "fleet.work_basis.refused": {
+   "en": "This detail is read by the person and the main session only.",
+   "ko": "이 상세는 사용자와 main 세션만 읽습니다."
+  },
+  "fleet.work_basis.replaced": {
+   "en": "before {when}: {body}",
+   "ko": "{when} 이전: {body}"
+  },
+  "fleet.work_basis.scope_global": {
+   "en": "global",
+   "ko": "전역"
+  },
+  "fleet.work_basis.scope_project": {
+   "en": "this project",
+   "ko": "이 프로젝트"
+  },
+  "fleet.work_basis.source": {
+   "en": "source",
+   "ko": "원문"
+  },
+  "fleet.work_basis.state": {
+   "en": "state",
+   "ko": "상태"
+  },
+  "fleet.work_basis.state_active": {
+   "en": "in force",
+   "ko": "적용 중"
+  },
+  "fleet.work_basis.state_conflict": {
+   "en": "conflict not settled",
+   "ko": "충돌 미해결"
+  },
+  "fleet.work_basis.state_expired": {
+   "en": "expired",
+   "ko": "만료됨"
+  },
+  "fleet.work_basis.state_merged": {
+   "en": "merged into another",
+   "ko": "다른 기록에 병합됨"
+  },
+  "fleet.work_basis.state_retired": {
+   "en": "no longer in force",
+   "ko": "더 이상 적용 안 됨"
+  },
+  "fleet.work_basis.state_superseded": {
+   "en": "replaced",
+   "ko": "대체됨"
+  },
+  "fleet.work_basis.title": {
+   "en": "Work basis",
+   "ko": "이번 작업 근거"
   },
   "frame.note_truncated": {
    "en": "…(truncated)",
@@ -3674,6 +4030,18 @@
    "en": "awaiting delivery",
    "ko": "전달 대기"
   },
+  "peer.discussion.placeholder_evidence": {
+   "en": "evidence",
+   "ko": "근거"
+  },
+  "peer.discussion.placeholder_remaining": {
+   "en": "remaining dissent",
+   "ko": "남은 이견"
+  },
+  "peer.discussion.placeholder_synthesis": {
+   "en": "synthesis, first line conclusion: …",
+   "ko": "종합, 첫 줄은 결론: …"
+  },
   "peer.steward_panel.count": {
    "en": "{count} session(s)",
    "ko": "세션 {count}개"
@@ -3745,6 +4113,10 @@
   "questions.registered_choices": {
    "en": "Waiting for your answer. Reply in Fleet, or in this session with a choice number or the choice's wording.",
    "ko": "질문 대기 중입니다. Fleet에서 답하거나 이 창에 선택지 번호나 선택지 문구로 답해 주세요."
+  },
+  "reply.summary_line": {
+   "en": "Write the summary in {language}; keep code and identifiers as written.",
+   "ko": "요약을 {language}로 써 주세요. 코드와 식별자는 그대로 둡니다."
   },
   "reports.empty": {
    "en": "No documents yet.",
@@ -4146,6 +4518,10 @@
    "en": "frame assembles and proposes the direction and route",
    "ko": "frame이 방향과 경로를 조립해 제안합니다"
   },
+  "route.card.harness_choice": {
+   "en": "Harness: {target} {named} (named) · automatic allocation would pick {automatic} now — usage left {usage}",
+   "ko": "하네스: {target} {named}(지정) · 지금 자동 배분이면 {automatic} — 남은 사용량 {usage}"
+  },
   "route.card.header": {
    "en": "[Route] {capability} · {shape}({intensity}) {graph} · route {route_id} · origin compose · human gate {gates}",
    "ko": "[경로] {capability} · {shape}({intensity}) {graph} · route {route_id} · origin compose · 사람 게이트 {gates}"
@@ -4173,6 +4549,14 @@
   "route.card.plan_inherited": {
    "en": " (inherited)",
    "ko": " (상속)"
+  },
+  "route.card.review_model": {
+   "en": "Review: {node} on {harness} — same {model} as its producer ({producer}), so {rotated} ({profile}){keep} · usage left {usage}",
+   "ko": "검토: {node} {harness} — 만든 쪽({producer})과 같은 {model}라 {rotated}({profile})으로{keep} · 남은 사용량 {usage}"
+  },
+  "route.card.review_model_keep": {
+   "en": " · keeping the tier: {harness} {model} (every review of this route)",
+   "ko": " · 등급 유지면 {harness} {model}(이 route의 검토 모두)"
   },
   "route.card.scope": {
    "en": "Execution scope {scope}",

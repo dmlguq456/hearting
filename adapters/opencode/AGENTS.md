@@ -75,7 +75,8 @@ Use the receipt's `runtime` command prefixes. `hearting run <utility>` uses
 person or a frame already chose, using `--shape team --capability
 <kind> --graph <stage,…>` for person-named stages (§0.2.1).
 Leave the harness out: the runtime leans by kind of work. Name one (`--owner`,
-`--pin`) only if the person named it or independent review needs another harness.
+`--pin`) only if the person named it; independent review needs another model, not
+another harness.
 Before unapproved material work, present the §0.4 intent card (진행 / 수정 /
 중단). Peer requests need only compose's `[경로]` line and scope, except for
 destructive or external-facing work. Delegate a read-only job with `--unit <unit>`
@@ -106,6 +107,8 @@ To message another session, run `hearting run peer-steward prompt
 <name-or-pane> --body-file <file>`; reply text sends nothing. The person reads
 that message in the receiving window: write a few lines, keep the detail in a
 file and give its path.
+When the person asks you to discuss with an existing session, use `hearting run
+peer-steward request <name-or-pane> --discussion`, not a review unit.
 
 ## Finishing work (Tracked-Workflow Continuation)
 
@@ -121,8 +124,8 @@ record pointer; keep requested output.
 
 A main prompt may carry memory candidates (headline and ID): ignore unrelated
 ones; read a relevant record or pending obligation in full first.
-Run the `session-tidy` Skill when context is filling, before compact or a handoff to
-another session, and when a large task ends. Context pressure never lowers intensity,
+Run the `session-tidy` Skill when context is filling, before compact or handoff,
+and after a large task. Context pressure never lowers intensity,
 dispatch depth, model role, tests, safety, or validation.
 
 ## Where to look
@@ -134,9 +137,9 @@ dispatch depth, model role, tests, safety, or validation.
 - Memory: `core/MEMORY.md`
 - Capabilities, roles, modes: `capabilities/README.md`, `roles/README.md`, `roles/MODES.md`
 - Route health: `hearting run workflow-supervisor status --route <id> --json`
-- Asked to backlog: `hearting run backlog add` (only `<artifact root>/backlog.md`, no dated or campaign copy); rule: `core/ARTIFACT_META.md` `backlog.md`
+- Asked to backlog: `hearting run backlog add` (only `<artifact root>/backlog.md`, no dated or campaign copy); rule: `core/ARTIFACT_META.md` `backlog.md`; done: `hearting run backlog close`
 - Compute hosts: `compute-hosts`, `~/.config/hearting/compute-hosts.yaml`; receipts show GPU headroom
-- This runtime's commands and edge cases: the adapter `README.md` and `ADAPTATION.md`
+- Runtime commands, edge cases: adapter `README.md`, `ADAPTATION.md`
 
 Linked worktrees use the primary checkout's canonical artifact root.
 For runtime-surface or parity changes, check current

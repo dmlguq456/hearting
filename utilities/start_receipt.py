@@ -157,7 +157,8 @@ def next_line(receipt, parented=None):
             return (f"next: end this turn; nothing to run - the runtime starts this route again at "
                     f"{resume_at} and leaves one notice"
                     + (f" (the owner's {receipt.get('live_kind') or 'process'} {', '.join(alive)} is still alive)"
-                       if alive else ""))
+                       if alive else " (the answer is kept; the owner's exit cleanup is still being confirmed)"
+                       if receipt.get("reason") == "replacement-process-unverifiable" else ""))
         held = (f" · this session now parents {parented} open route{'' if parented == 1 else 's'}"
                 if isinstance(parented, int) and parented > 0 else "")
         return "next: end this turn; the runtime brings the result back to this session" + held

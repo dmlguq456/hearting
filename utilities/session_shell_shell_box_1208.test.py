@@ -186,7 +186,7 @@ class ShellBoxTests(unittest.TestCase):
 
     def test_untabbed_forms_are_unchanged_and_tab_frames_change_together(self):
         def frame(rows):
-            at = next(i for i, row in enumerate(rows) if re.search(r"작업.*│.*요청.*│.*기록", row))
+            at = next(i for i, row in enumerate(rows) if re.search(r"작업.*│.*소통.*│.*기록", row))
             return rows[:at + 1] + ["━" in rows[at + 1]]
         forms = [{"tab": "work"}, {"tab": "requests"}, {"tab": "records"}, {"side": False}, {"folded": True}]
         grid = [(w, h, r) for w in (40, 60) for h in range(8, 45) for r in (0, 1, 3)]

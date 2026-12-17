@@ -535,8 +535,13 @@ it with the question. An interview that writes `route_proposals` itself is read
 as written and offers only routes a brief proposed, started as the brief wrote them;
 the one exception is a `solo` leg of a kind that declares one review, whose card says
 `standard` where the brief reads `strong`, `thorough` or `adversarial` (a card an
-earlier version drew), which starts at `standard`. After the answers, the
-same `start` records the decision, compiles and starts the first leg only
+earlier version drew), which starts at `standard`.
+The selected option's frame mark identifies that brief throughout start and replay.
+Graph compatibility alone does not establish identity: automatic agreement and
+single-option presentation also require the same completion, verification,
+handover, parallel, extra-stage, execution-scope and preparation boundaries.
+An unmarked legacy choice with ambiguous different boundaries is not verified.
+After the answers, the same `start` records the decision, compiles and starts the first leg only
 (`--route-plan <record>#0`, `--parent-cycle <frame cycle>`), and closes the frame
 route once that start receipt exists; its receipt is the first leg's own.
 With no valid, chosen and approved proposal it records `selected: none` and
@@ -652,7 +657,7 @@ the primary checkout; another session or artifact root supplies no default),
 else to the one active stream of the routes sealed for this folder, and otherwise
 is an existing or new stream key, `--parent-cycle`, or an explicit `--unassigned`
 (the refusal names this folder's streams first, then the root's active keys; a
-folder name or close spelling of one active key joins it); `--profile light` or `--owner <harness>` is an explicit choice. Leave the harness out unless the person named it or independent review needs another harness; the runtime already leans by kind of work.
+folder name or close spelling of one active key joins it); `--profile light` or `--owner <harness>` is an explicit choice. Leave the harness out unless the person named it: the runtime already leans by kind of work, and independent review needs another model, not another harness.
 The task file contains the requested work, not instructions for running the
 parent. The runtime seals it, prepares its cycle, starts the frame pair when
 declared, and returns one receipt. Reuse that receipt's `resume_command` after
@@ -828,6 +833,7 @@ fields and this order. In Korean, the canonical card is:
 완료: <산출물과 검증 기준>
 경로: <primary entry capability> · <mode/intensity> — <선택 이유>
 시작 승인 (필요 시): <선택한 경로가 표시한 승인 대상 부품 — 이 leg의 실행 범위>
+하네스 (애매할 때만): <[경로]가 붙인 `하네스:` 또는 `검토:` 줄 그대로>
 
 → 진행 / 수정: <틀린 부분> / 중단
 ```
@@ -845,6 +851,7 @@ Not doing: <the important exclusions, or none>
 Done: <deliverables and verification criteria>
 Route: <primary entry capability> · <mode/intensity> — <why this route>
 Start approval (if needed): <the marked part this route asks approval for — this leg's execution scope>
+Harness (only when unclear): <the `Harness:` or `Review:` line the [Route] notice printed, as is>
 
 → Proceed / Edit: <what is wrong> / Stop
 ```
@@ -867,7 +874,9 @@ anything, so the card can come before `compose --start`. When the runtime
 can register a Hearting question (`hearting run questions ask`), register this
 confirmation as one: the card's fields form the question text; the optional
 start-approval line is scope metadata, and the choices are exactly 진행 / 수정 /
-중단 (in English Proceed / Edit / Stop) with 진행 (Proceed) recommended. Then end the
+중단 (in English Proceed / Edit / Stop), plus the one harness choice below when
+the harness line appears; 진행 (Proceed) is recommended unless that choice says
+otherwise. Then end the
 turn; the answer arrives as the next prompt. The plain-text card above is the
 fallback when registration is unavailable or fails. The registered form changes
 only the delivery surface — never the fields, their order, the one-time approval
@@ -875,7 +884,7 @@ semantics, or the exemptions below.
 
 Keep each confirmation value to one line. Include the start-approval line only
 when the route carries marked parts; it is not an additional required answer.
-Do not include alternative menus, internal
+Do not include alternative menus (beyond the harness choice below), internal
 sub-Skills, or extended reasoning. The card applies when any of these observable
 conditions holds:
 
@@ -904,6 +913,25 @@ excluded tail or next leg. The same scope and answer stay in the existing
 intent, decision record, or work request; no owner asks for another entry
 approval mid-run. New compiles finish their chosen scope without an intermediate
 approval wait. Existing sealed routes retain their gates and continuation.
+
+The optional `하네스` (Harness) line appears only when the `[경로]` notice or
+`compose --explain` prints a `하네스:` or `검토:` line, which the runtime does in
+two cases and no other: a harness the person named (`--owner`, `--pin`, a review
+pin included) that automatic allocation would not pick now, where that pick is
+an enabled harness outside the usage gate with at least 10 points more usage
+left (a closer pair is a tie broken by order and prints nothing); or a single
+review leg whose usage-first harness would judge with its producer's model, so
+that it would run one profile down there (`CONVENTIONS.md §1.1`), and another
+enabled harness outside the usage gate keeps the tier on another model. Copy the
+line as printed and add one choice: 「자동 배분으로」 (Automatic allocation,
+recommended) for a named harness, answered by composing again without that
+`--owner` or `--pin`; or 「등급 유지」 (Keep the tier) for a review, answered by
+composing again with `--pin review=<the harness the line names>`, which places
+every review node of the route; 진행 keeps the usage-first choice and stays
+recommended. A gauge the cache does not know prints no line. The answer applies
+to this request only. A unit route prints the line in `[경로]` and asks nothing.
+No line, no extra choice: a clear setup is not asked about. A review pair's legs
+are placed together at launch and get no `검토:` line.
 
 **Small-work confirmation (SD-136).** User-authored turns receive the card even
 for `direct` or `solo` (`quick`). A received peer envelope (the existing
