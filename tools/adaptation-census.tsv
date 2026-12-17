@@ -9,6 +9,7 @@
 # *.test.py/*.test.sh utilities defer automatically. The short projected lists stay in the
 # script beside the checks that verify each projected link.
 list	name
+shared-utility-deferred	allocation_policy.py
 shared-utility-deferred	artifact-quiescence.py
 shared-utility-deferred	artifact_campaign.py
 shared-utility-deferred	artifact_campaign_documents.py

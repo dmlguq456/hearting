@@ -1469,14 +1469,15 @@ PREVIEW_WIDE_PROFILE = "balanced"
 PREVIEW_LIGHT_PROFILE = "light"
 
 
-def allocation_preview(config, *, t=None, now=None) -> list[str]:
+def allocation_preview(config, *, t=None, now=None, scenes=None) -> list[str]:
     """Made-up scenes run through today's selector, as `preview.<scene>=` lines.
 
     Each scene gives the shared selector (`harness-capacity.choose`, through the same
     `work_intent` code the `[경로]` card uses) invented gauges and recent attempts under
     this config's own allocation and profile bands, and prints whom it picks with the
     card's line. Nothing is read from the live gauges or registry and nothing is written:
-    the preview and a real allocation run the same code on different facts."""
+    the preview and a real allocation run the same code on different facts. A `scenes` list
+    receives each scene's facts and pick, for `allocation_policy_lines` to run again."""
     import importlib.util
     import time as _time
     import work_intent
@@ -1542,6 +1543,10 @@ def allocation_preview(config, *, t=None, now=None) -> list[str]:
         line = automatic_line(target, choice[0].name, choice[0].reason, t)
         title = t("allocation.preview.tier", scene=label, tier=tier) if target == "owner" else label
         lines.append(f"preview.{key}=" + t("allocation.preview.line", scene=title, facts=" · ".join(facts), line=line))
+        if scenes is not None:
+            scenes.append({"key": key, "label": title, "policy": policy, "profile": profile, "depth": depth,
+                           "scores": scores, "counts": {name: counts.get(name, 0) for name in names},
+                           "pick": choice[0].name})
         return choice[0].name
 
     if len(owners) == 1:
@@ -1579,11 +1584,51 @@ def allocation_preview(config, *, t=None, now=None) -> list[str]:
         counts=even)
     facts = " · ".join([t("allocation.preview.usage", usage=usage_words([loser, winner], named_scores, t)),
                         t("allocation.preview.recent", counts=f"{loser} 5 · {winner} 5")])
+    named_title = t("allocation.preview.tier", scene=t("allocation.preview.named", harness=loser),
+                    tier=PREVIEW_OWNER_PROFILE)
     for line in named[:1] or [t("allocation.preview.no_line")]:
-        lines.append("preview.named=" + t("allocation.preview.line", scene=t(
-            "allocation.preview.tier", scene=t("allocation.preview.named", harness=loser), tier=PREVIEW_OWNER_PROFILE),
-            facts=facts, line=line))
+        lines.append("preview.named=" + t("allocation.preview.line", scene=named_title, facts=facts, line=line))
+    if scenes is not None:
+        # A named harness is used as named (`work_request.owner_harness`): no automatic input decides it.
+        scenes.append({"key": "named", "label": named_title, "pinned": loser, "pick": loser})
     return lines
+
+
+def allocation_policy_lines(config, config_path, scenes, *, t=None, environ=None, now=None) -> list[str]:
+    """The person's allocation policy text as read (`policy=`, `policy.<n>=`), and each preview scene
+    picked again by the same selector with the read table's inputs laid on today's (`compare=`,
+    `compare.<scene>=`). Nothing when the file has no policy start marker; one `policy=` line naming
+    why when a start marker is there but its section cannot be read. The real allocation never
+    reads the table (`utilities/allocation_policy.py`)."""
+    import allocation_policy as policy_text
+    section = policy_text.read_section(config_path)
+    if section["found"] is None and section["reason"] is None:
+        return []
+    import work_intent
+    from dispatch_allocation import with_light_history
+
+    t = t or work_intent.ui_translator()
+    if section["reason"] is not None:
+        return [f"policy={t('allocation.policy.unreadable', reason=t('allocation.policy.unreadable.' + section['reason']))}"]
+    found = section["found"]
+    if not found:
+        return []
+    state = policy_text.current(found, full=section["full"], environ=environ, now=now)
+    allocation = with_light_history(query_allocation(config))
+    enabled = tuple(current_enabled_harnesses(config))
+    route = {"route_id": "rt-allocation-preview", "capability": "preview",
+             "owner_harness_policy": None, "owner_model_profile": PREVIEW_OWNER_PROFILE,
+             "work_request": {"owner_harness": None}, "nodes": []}
+
+    def pick(scene, applied):
+        if scene.get("pinned"):
+            return scene["pinned"] if scene["pinned"] in enabled else None
+        choice = work_intent.automatic_choice(
+            {**route, "dispatch_allocation": applied}, scene["policy"], scene["depth"], scene["scores"],
+            enabled=enabled, profile=scene["profile"], owner_like=scene["depth"] == 1, counts=scene["counts"])
+        return choice[0].name if choice and choice[0].name else None
+
+    return policy_text.lines(found, state, allocation, enabled, scenes, pick, t, truncated=section["truncated"])
 
 
 def _arg(args, flag, default=None):
@@ -1658,10 +1703,16 @@ def main(argv):
             weights = allocation["harness_weights"]
             print("harness_weights=" + ",".join(f"{key}:{weights[key]}" for key in sorted(weights)))
         # Made-up scenes through the real selector: who would be picked and the card's line for it.
+        scenes = []
         try:
-            preview = allocation_preview(config)
+            preview = allocation_preview(config, scenes=scenes)
         except Exception as exc:  # noqa: BLE001 -- the preview never fails the settings read
-            preview = [f"preview=unavailable:{type(exc).__name__}"]
+            preview, scenes = [f"preview=unavailable:{type(exc).__name__}"], []
+        # The person's policy text, as read and beside each scene: shown only, never applied.
+        try:
+            preview += allocation_policy_lines(config, config_path, scenes)
+        except Exception as exc:  # noqa: BLE001 -- the policy lines never fail the settings read
+            preview.append(f"policy=unavailable:{type(exc).__name__}")
         for line in preview:
             print(line)
         return 0
