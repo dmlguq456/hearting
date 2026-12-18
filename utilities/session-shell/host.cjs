@@ -3099,6 +3099,8 @@ async function lifecycle(req) {
       nativeSelected={model:req.native_model,...(nativeSelected.model===req.native_model?{effort:nativeSelected.effort}:{})};
     }
     displayValues={...nativeSelected};
+    // A same-session reset keeps its retained context reading; another session's was cleared above.
+    if(nativeContext?.sid===req.sid&&typeof nativeContext.percent==='number')displayValues.context_percent=nativeContext.percent;
     // Spec E9 rule 33 (c): this seat's own values (its folder, Git, the account usage)
     // stay drawn across a start, resume, /clear or switch; session values clear.
     panelModel={labels:panelModel.labels,styles:panelModel.styles,repo:panelModel.repo,git:panelModel.git,quota:panelModel.quota,usage:panelModel.usage,

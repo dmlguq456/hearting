@@ -58,10 +58,11 @@ export default {id:'hearting.session-shell',setup(ctx) {
       send('select');
       const native=ctx.data.session.status(sid);
       if(native==='idle')send('idle');else if(native==='running')send('working');
+      observeModel();
     }else if(previous)send('deselect',previous);
   }
   const off=ctx.data.listen(({details:event})=>{
-    select();const data=event.data||{},owner=data.sessionID||data.form?.sessionID||event.sessionID;
+    select();observeModel();const data=event.data||{},owner=data.sessionID||data.form?.sessionID||event.sessionID;
     if(!sid||owner!==sid)return;
     if(event.type==='session.execution.started')send('submit');
     // A turn stopped by the person (Esc) or by OpenCode ends like a finished one: idle,

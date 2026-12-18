@@ -13,7 +13,7 @@ ROOT=Path(__file__).resolve().parents[1]
 PROBE=r"""
 const fs=require('node:fs'),net=require('node:net'),vm=require('node:vm');
 const actual=fs.readFileSync(process.argv[1],'utf8'),events=[],slots=[],timers=[];
-let route={type:'session',sessionID:'ses_first'},listener;
+let route={type:'session',sessionID:'ses_first'},listener,variant='high';
 process.env.HEARTING_SHELL_SOCKET=process.argv[2];process.env.HEARTING_SHELL_TOKEN='private-fixture';
 const context=vm.createContext({process,Buffer,Promise,Number,Set,JSON,
  setTimeout,clearTimeout,setInterval:(fn,ms)=>{timers.push([fn,ms]);return 1;},clearInterval:()=>{}});
@@ -26,7 +26,7 @@ const fsModule=new vm.SyntheticModule(['readFileSync'],function(){this.setExport
  await module.link(name=>name==='node:net'?netModule:name==='node:fs'?fsModule:Promise.reject(Error('unexpected import '+name)));
  await module.evaluate();
  const servers=[{status:{status:'connected'}},{status:{status:'failed'}},{status:{status:'disabled'}}];
- const dispose=module.namespace.default.setup({ui:{router:{current:()=>route},model:{current:()=>({modelID:'fixture-model',variant:'high'})},
+ const dispose=module.namespace.default.setup({ui:{router:{current:()=>route},model:{current:()=>({modelID:'fixture-model',variant})},
    slot:options=>{slots.push(options);return ()=>{};}},
    data:{session:{status:()=> 'idle',get:id=>({location:'loc-'+id})},location:{mcp:{server:{list:()=>servers}}},listen:fn=>{listener=fn;return ()=>{};}}});
  const drain=()=>new Promise(resolve=>setImmediate(resolve));
@@ -40,6 +40,10 @@ const fsModule=new vm.SyntheticModule(['readFileSync'],function(){this.setExport
                       ['session.execution.started'],['session.execution.interrupted'],['session.execution.started'],['session.execution.failed']])
      listener({details:{type,data:{sessionID:'ses_first',...(reply?{reply}:{})}}});
    await drain();
+ }else if(process.argv[3]==='variant'){
+   for(const slot of slots)slot.render({});await drain();
+   variant='low';
+   listener({details:{type:'session.updated',data:{sessionID:'ses_first'}}});await drain();
  }else{
    for(const slot of slots)slot.render({});await drain();
    route={type:'session',sessionID:'ses_second'};for(const slot of slots)slot.render({});await drain();
@@ -76,6 +80,12 @@ class OpenCodeShellSelectionTest(unittest.TestCase):
         self.assertTrue(any(row.get('mcp')=={'total':3,'connected':1,'failed':1} for row in shown))
         self.assertFalse(any(row.get('op')=='display-subscribe' for row in data['events']))
         self.assertEqual(data['slots'],1,'only the app lifecycle slot; no sidebar.content section')
+
+    def test_a_variant_only_change_is_observed_on_the_next_event_without_a_slot_render(self):
+        data=self.probe('variant')
+        shown=[row for row in data['events'] if row.get('op')=='display-observation']
+        self.assertTrue(any(row.get('effort')=='high' for row in shown))
+        self.assertTrue(any(row.get('model')=='fixture-model' and row.get('effort')=='low' for row in shown))
 
     def test_an_answered_or_approved_wait_resumes_the_turn_at_once(self):
         # Spec rule 26 table: as Claude's and Codex's PostToolUse after a wait, the
