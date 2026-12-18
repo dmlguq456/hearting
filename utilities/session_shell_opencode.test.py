@@ -13,7 +13,7 @@ ROOT=Path(__file__).resolve().parents[1]
 PROBE=r"""
 const fs=require('node:fs'),net=require('node:net'),vm=require('node:vm');
 const actual=fs.readFileSync(process.argv[1],'utf8'),events=[],slots=[],timers=[];
-let route={type:'session',sessionID:'ses_first'},listener;
+let route={type:'session',sessionID:'ses_first'},listener,model={modelID:'fixture-model',variant:'high'},modelThrows=false;
 process.env.HEARTING_SHELL_SOCKET=process.argv[2];process.env.HEARTING_SHELL_TOKEN='private-fixture';
 const context=vm.createContext({process,Buffer,Promise,Number,Set,JSON,
  setTimeout,clearTimeout,setInterval:(fn,ms)=>{timers.push([fn,ms]);return 1;},clearInterval:()=>{}});
@@ -26,13 +26,23 @@ const fsModule=new vm.SyntheticModule(['readFileSync'],function(){this.setExport
  await module.link(name=>name==='node:net'?netModule:name==='node:fs'?fsModule:Promise.reject(Error('unexpected import '+name)));
  await module.evaluate();
  const servers=[{status:{status:'connected'}},{status:{status:'failed'}},{status:{status:'disabled'}}];
- const dispose=module.namespace.default.setup({ui:{router:{current:()=>route},model:{current:()=>({modelID:'fixture-model',variant:'high'})},
+ const dispose=module.namespace.default.setup({ui:{router:{current:()=>route},model:{current:()=>{if(modelThrows)throw Error('model read failed');return model;}},
    slot:options=>{slots.push(options);return ()=>{};}},
    data:{session:{status:()=> 'idle',get:id=>({location:'loc-'+id})},location:{mcp:{server:{list:()=>servers}}},listen:fn=>{listener=fn;return ()=>{};}}});
  const drain=()=>new Promise(resolve=>setImmediate(resolve));
  if(process.argv[3]==='rapid'){
    route={type:'session',sessionID:'ses_third'};for(const slot of slots)slot.render({});
    listener({details:{type:'fixture-native-update',data:{}}});await drain();
+ }else if(process.argv[3]==='effort'){
+   // No slot render at all: only native events arrive, as when the person changes effort.
+   model={modelID:'fixture-model',variant:'max'};listener({details:{type:'fixture-native-update',data:{}}});await drain();
+ }else if(process.argv[3]==='switch'){
+   route={type:'session',sessionID:'ses_second'};model={modelID:'second-model',variant:'low'};
+   listener({details:{type:'fixture-native-update',data:{}}});await drain();
+ }else if(process.argv[3]==='throwing'){
+   modelThrows=true;
+   for(const type of ['session.execution.started','session.execution.succeeded'])listener({details:{type,data:{sessionID:'ses_first'}}});
+   await drain();route={type:'session',sessionID:'ses_second'};listener({details:{type:'session.execution.started',data:{sessionID:'ses_second'}}});await drain();
  }else if(process.argv[3]==='events'){
    for(const slot of slots)slot.render({});await drain();
    for(const [type,reply] of [['session.execution.started'],['permission.asked'],['permission.replied','once'],['form.created'],['form.replied'],
@@ -86,6 +96,27 @@ class OpenCodeShellSelectionTest(unittest.TestCase):
         events=[row['event'] for row in data['events'] if row.get('op')=='event' and row.get('event') not in ('select','idle','deselect')]
         self.assertEqual(events,['submit','blocked','working','blocked','working','blocked','working','blocked','stop',
                                  'submit','stop','submit','blocked'])
+
+    def test_an_effort_change_is_observed_from_an_event_without_a_render(self):
+        data=self.probe('effort')
+        shown=[row for row in data['events'] if row.get('op')=='display-observation' and row.get('model')]
+        efforts=[row['effort'] for row in shown]  # later observations carry the known fields again
+        self.assertEqual(efforts[0],'high');self.assertEqual(efforts[-1],'max')
+        self.assertEqual(data['timers'],[])
+
+    def test_a_new_selection_observes_its_model_at_once(self):
+        data=self.probe('switch')
+        shown=[row for row in data['events'] if row.get('op')=='display-observation' and row.get('model')]
+        self.assertEqual((shown[-1]['model'],shown[-1]['effort']),('second-model','low'))
+        self.assertIn('ses_second',[row['sid'] for row in data['events'] if row.get('event')=='select'])
+        self.assertEqual(data['timers'],[])
+
+    def test_a_throwing_model_read_never_drops_a_lifecycle_send(self):
+        data=self.probe('throwing')
+        events=[(row['event'],row['sid']) for row in data['events'] if row.get('op')=='event' and row.get('event') not in ('idle','deselect')]
+        self.assertEqual(events,[('select','ses_first'),('submit','ses_first'),('stop','ses_first'),
+                                 ('select','ses_second'),('submit','ses_second')])
+        self.assertEqual(data['timers'],[])
 
     def test_a_queued_old_selection_cannot_be_reported_after_the_native_route_moves(self):
         data=self.probe('rapid')

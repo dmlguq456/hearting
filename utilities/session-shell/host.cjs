@@ -3044,6 +3044,8 @@ async function lifecycle(req) {
     if(routePopup&&routePopup.sid!==req.sid)routePopup=null;
     sequence=req.seq;selection++;native=reporter;sid=req.sid;state='unknown';stoppedAt=0;nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;block.leave();block.update([]);
     publishNativeDisplay();queueDisplay();
+    // The screen reading that fills the context row runs now, not at the next unrelated redraw.
+    schedule();
     if(currentDelivery)releaseHeld(currentDelivery,true);
     // A start or selection follows the keys that chose it (a resume picker's Enter, /clear):
     // bytes up to that Enter were submitted, so the screen reading can settle this frontier.
