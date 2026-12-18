@@ -17,15 +17,20 @@ connection; nothing here imports ``mem``.
 
 memory-system D-94 adds reading notes: lines the automatic outputs already chose get their
 inferred topics and confirmed replacement count, and a text ``recall`` gets a separate related
-section.  Nothing here selects, ranks, adds or removes a record of those outputs.
+section.  Nothing here selects, ranks, adds or removes a record of those outputs.  D-95 adds
+``graph``: an anonymous relation file for a viewing app (file-local numbers and fixed words only).
 """
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 import datetime
+import errno
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import secrets
 import sqlite3
 
 import duplicate_candidates
@@ -67,6 +72,14 @@ HISTORY_TYPE_WORDS = ("decision", "user-correction", "unresolved-obligation", "a
 _HANDLE_RE = re.compile(r"_([0-9a-f]{6})$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _ID_CHUNK = 500
+# Relation file for a viewing app (D-95).
+GRAPH_VERSION = 1
+GRAPH_STATES = ("active", "superseded")
+GRAPH_KINDS = ("replaced_by", "related", "topic")
+GRAPH_BASES = ("confirmed", "inferred")
+_GRAPH_RECORD_RE = re.compile(r"^R[1-9][0-9]*$")
+_GRAPH_TOPIC_RE = re.compile(r"^T[1-9][0-9]*$")
+_NO_HARD_LINK = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK, errno.ENOSYS}
 
 _SCHEMA = (
     f"""CREATE TABLE IF NOT EXISTS {INFERRED_TABLE} (
@@ -1063,3 +1076,214 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
         else:
             more += 1
     return {"rows": rows, "more": more, "saturated": saturated}
+
+
+# ---------------------------------------------------------------------------
+# Relation file for a viewing app (D-95)
+# ---------------------------------------------------------------------------
+
+def graph(mem, con, project, *, rng=None) -> tuple:
+    """``(doc, private)``: this project's relations with file-local numbers only.
+
+    Records: the current ones (structure fence) and the past ones their replacement chains reach
+    (history fence at both ends).  Edges: confirmed replacement (older → newer), explicit links
+    (``related:``/bare id, both ends included, confirmed), inferred candidates (valid rows, both ends
+    current, left out when an explicit link joins the pair), topic membership of current records
+    (authored confirmed, inferred inferred; one topic per key).  Numbers are a fresh random
+    permutation (``secrets.SystemRandom`` unless ``rng`` is given); lists follow the numbers.
+    ``private`` maps the real ids and topic keys to their numbers and never leaves the process."""
+    rng = rng or secrets.SystemRandom()
+    active = fence_ids(mem, con, project)
+    hist = history_visible_ids(mem, con, project)
+    older_of = defaultdict(list)
+    for rid, newer in con.execute("SELECT id, superseded_by FROM records WHERE status='superseded' "
+                                  "AND scope='project' AND cwd_origin=?", (project,)):
+        if rid in hist and newer and newer != rid:
+            older_of[newer].append(rid)
+    included, frontier = set(active), list(active)
+    replaced = set()
+    while frontier:
+        nxt = []
+        for newer in frontier:
+            for older in older_of.get(newer, ()):
+                replaced.add((older, newer))
+                if older not in included:
+                    included.add(older)
+                    nxt.append(older)
+        frontier = nxt
+    edges = {(old, new, "replaced_by", "confirmed") for old, new in replaced}
+    explicit = set()
+    authored = defaultdict(set)
+    for chunk in _chunks(sorted(included)):
+        marks = ",".join("?" * len(chunk))
+        for rid, links, topics in con.execute(f"SELECT id, links, topics FROM records WHERE id IN ({marks})", chunk):
+            parts = split_links(links)
+            for target in dict.fromkeys(parts["related"] + parts["bare"]):
+                if target != rid and target in included:
+                    edges.add((rid, target, "related", "confirmed"))
+                    explicit.add(frozenset((rid, target)))
+            if rid in active:
+                for name in subject_topics(topics):
+                    key = topic_key(name)
+                    if key:
+                        authored[rid].add(key)
+    members = defaultdict(set)
+    for rid, keys in authored.items():
+        for key in keys:
+            members[key].add((rid, "confirmed"))
+    if tables_exist(con):
+        for name, ids in inferred_members(mem, con, project, visible=active).items():
+            key = topic_key(name)
+            for rid in ids:
+                if key and key not in authored.get(rid, ()):
+                    members[key].add((rid, "inferred"))
+        basis_cache = {}
+
+        def basis(rid):
+            if rid not in basis_cache:
+                basis_cache[rid] = record_basis(con, rid)
+            return basis_cache[rid]
+
+        seen_pairs = set()
+        for rid, target, row_basis, target_basis in con.execute(
+                f"SELECT record_id, value, basis, target_basis FROM {INFERRED_TABLE} WHERE kind=? AND project_key=? "
+                "ORDER BY created, batch, record_id, value", (KIND_CANDIDATE, project)):
+            pair = frozenset((rid, target))
+            if (rid == target or rid not in active or target not in active or pair in explicit
+                    or pair in seen_pairs or basis(rid) != row_basis or basis(target) != target_basis):
+                continue
+            seen_pairs.add(pair)
+            edges.add((rid, target, "related", "inferred"))
+    order = sorted(included)
+    rng.shuffle(order)
+    rnum = {rid: f"R{index}" for index, rid in enumerate(order, 1)}
+    keys = sorted(members)
+    rng.shuffle(keys)
+    tnum = {key: f"T{index}" for index, key in enumerate(keys, 1)}
+    for key, held in members.items():
+        for rid, basis_word in held:
+            edges.add((rid, key, "topic", basis_word))
+    out_edges = []
+    for source, target, kind, basis_word in edges:
+        out_edges.append({"source": rnum[source], "target": tnum[target] if kind == "topic" else rnum[target],
+                          "kind": kind, "basis": basis_word})
+    out_edges.sort(key=lambda e: (GRAPH_KINDS.index(e["kind"]), int(e["source"][1:]), e["target"][0],
+                                  int(e["target"][1:]), e["basis"]))
+    doc = {"version": GRAPH_VERSION,
+           "topics": [{"id": f"T{index}"} for index in range(1, len(keys) + 1)],
+           "records": [{"id": f"R{index}", "state": "active" if rid in active else "superseded"}
+                       for index, rid in enumerate(order, 1)],
+           "edges": out_edges}
+    return doc, {"records": rnum, "topics": tnum}
+
+
+def graph_problems(doc) -> list:
+    """What makes ``doc`` other than the version-1 relation file (empty when it is one)."""
+    if not isinstance(doc, dict) or set(doc) != {"version", "topics", "records", "edges"}:
+        return ["top-level keys"]
+    problems = []
+    if type(doc["version"]) is not int or doc["version"] != GRAPH_VERSION:
+        problems.append("version")
+    known = {}
+    states = {}
+    for name, pattern, fields in (("topics", _GRAPH_TOPIC_RE, {"id"}), ("records", _GRAPH_RECORD_RE, {"id", "state"})):
+        items = doc[name]
+        if not isinstance(items, list):
+            problems.append(f"{name} not a list")
+            known[name] = set()
+            continue
+        numbers = []
+        for item in items:
+            if (not isinstance(item, dict) or set(item) != fields or not isinstance(item.get("id"), str)
+                    or not pattern.match(item["id"])):
+                problems.append(f"{name} item")
+                continue
+            if name == "records":
+                if item["state"] not in GRAPH_STATES:
+                    problems.append("record state")
+                states[item["id"]] = item["state"]
+            numbers.append(int(item["id"][1:]))
+        if numbers != list(range(1, len(numbers) + 1)):
+            problems.append(f"{name} numbering")
+        known[name] = {item["id"] for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)}
+    edges = doc["edges"]
+    if not isinstance(edges, list):
+        return problems + ["edges not a list"]
+    seen = set()
+    for edge in edges:
+        if (not isinstance(edge, dict) or set(edge) != {"source", "target", "kind", "basis"}
+                or not all(isinstance(value, str) for value in edge.values())):
+            problems.append("edge item")
+            continue
+        if edge["kind"] not in GRAPH_KINDS or edge["basis"] not in GRAPH_BASES:
+            problems.append("edge vocabulary")
+            continue
+        if edge["source"] not in known.get("records", ()):
+            problems.append("edge source")
+        targets = known.get("topics", ()) if edge["kind"] == "topic" else known.get("records", ())
+        if edge["target"] not in targets:
+            problems.append("edge target")
+        if edge["kind"] != "topic" and edge["source"] == edge["target"]:
+            problems.append("edge loop")
+        if edge["kind"] == "replaced_by" and (edge["basis"] != "confirmed" or states.get(edge["source"]) != "superseded"):
+            problems.append("replacement edge")
+        if edge["kind"] == "topic" and states.get(edge["source"]) != "active":
+            problems.append("topic edge on a past record")
+        key = (edge["source"], edge["target"], edge["kind"], edge["basis"])
+        if key in seen:
+            problems.append("edge duplicate")
+        seen.add(key)
+    return problems
+
+
+def _write_new(path, data, flags):
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
+
+
+def write_new_private(path, data: bytes) -> Path:
+    """Write ``data`` to a new 0600 file at ``path``; an existing path (file, link or folder) is never
+    replaced and a failed write leaves no partial file.  Written to a private temp file first and
+    linked into place; where the file system has no hard links, ``path`` is created exclusively and
+    removed again when its write fails."""
+    path = Path(path).expanduser()
+    if os.path.lexists(path):
+        raise FileExistsError(errno.EEXIST, "already exists", str(path))
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        _write_new(tmp, data, flags)
+        try:
+            os.link(tmp, path, follow_symlinks=False)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if exc.errno not in _NO_HARD_LINK:
+                raise
+            try:
+                _write_new(path, data, flags)
+            except FileExistsError:
+                raise
+            except BaseException:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                raise
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+    return path

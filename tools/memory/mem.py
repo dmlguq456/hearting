@@ -7409,14 +7409,57 @@ def _same_topic_notice(topics, cwd_origin):
         sys.stderr.write(f"[topic] same topic: {', '.join(found[:3])} — update with supersede if this replaces one\n")
 
 
+def _structure_graph(me, pkey, args):
+    """``mem structure graph [--out FILE]`` (memory-system D-95): a new private anonymous relation file."""
+    import structure
+
+    def read(con):
+        con.execute("PRAGMA query_only=ON")
+        return structure.graph(me, con, pkey)[0]
+
+    try:
+        doc = _one_committed_state(read)
+    except (sqlite3.Error, StoreReadUnsettled, sync_v2.SyncInvariantError) as exc:
+        sys.stderr.write(f"[graph] store unreadable: {type(exc).__name__}\n")
+        return 1
+    if structure.graph_problems(doc):
+        sys.stderr.write("[graph] internal check failed; nothing written\n")
+        return 1
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or (HOME / ".local" / "state"))
+    out = Path(args.out).expanduser() if args.out else (
+        state_home / "agent-memory" / f"memory-graph-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}.json")
+    data = (json.dumps(doc, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    try:
+        path = structure.write_new_private(out, data)
+    except FileExistsError:
+        sys.stderr.write(f"[graph] {out} already exists; nothing written\n")
+        return 1
+    except OSError as exc:
+        sys.stderr.write(f"[graph] not written: {type(exc).__name__}: {exc.strerror or exc}\n")
+        return 1
+    states = [r["state"] for r in doc["records"]]
+    bases = [e["basis"] for e in doc["edges"]]
+    print(f"graph (private, 0600): {path}")
+    print(f"  records {len(states)} (current {states.count('active')}, past {states.count('superseded')}) · "
+          f"topics {len(doc['topics'])} · edges {len(bases)} (confirmed {bases.count('confirmed')}, "
+          f"inferred {bases.count('inferred')})")
+    print("  Local file only; nothing was sent. Topic names, titles, record ids, paths and text are left out; "
+          "numbers are new on every run.")
+    print("  The shape of the links can still point to particular records: keep the file private. "
+          "An app on another device reads it only if you copy the file there.")
+    return 0
+
+
 def structure_command(args):
-    """``mem structure report|select|batches`` (memory-system D-91..D-93); read-only."""
+    """``mem structure report|select|batches|graph`` (memory-system D-91..D-95); read-only."""
     import structure
     me = _this_module()
     if not DB.exists():
         print("(store missing)")
         return 1
     pkey = project_key(Path.cwd())
+    if args.structure_cmd == "graph":
+        return _structure_graph(me, pkey, args)
     if args.structure_cmd == "report":
         def read(con):
             con.execute("PRAGMA query_only=ON")
@@ -11840,7 +11883,8 @@ def _cli_main():
     tu.add_argument("batch")
     tu.add_argument("--classification-only", action="store_true",
                     help="Remove only this batch's inferred classification in this project (records unchanged)")
-    stc = sub.add_parser("structure", help="Memory structure report and classification batches (read-only)")
+    stc = sub.add_parser("structure", help="Memory structure report, classification batches and the anonymous "
+                                           "relation file (store read-only)")
     stc_sub = stc.add_subparsers(dest="structure_cmd", required=True,
                                  parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False))
     stc_report = stc_sub.add_parser("report", help="Topic, history, link and unclassified counts (no ids or text)")
@@ -11853,6 +11897,10 @@ def _cli_main():
     stc_select.add_argument("--include-reviewed", action="store_true")
     stc_select.add_argument("--json", action="store_true")
     stc_sub.add_parser("batches", help="This project's classification batches and their undo commands")
+    stc_graph = stc_sub.add_parser("graph", help="Write a new private anonymous relation file for a viewing app "
+                                                 "(no names, titles, ids or text)")
+    stc_graph.add_argument("--out", help="New file path (default: the user state folder); an existing path is "
+                                         "never replaced")
     du = sub.add_parser("duplicates",
                         help="Current-project duplicate candidates with their evidence (read-only)")
     du.add_argument("--out", help="New private review page (default: user state folder)")

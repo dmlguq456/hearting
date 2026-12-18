@@ -69,7 +69,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `recall-gate --decision recall\|skip --reason … [--query …]` | Record the work-start opportunity decision without raw prompts; recall executes immediately. Applied outcomes require `--gate-id` and at least one `--record-id`; miss has no record ID. |
 | `recall ["<query>"] [--topic] [--include-superseded] …` | `--topic` also finds the records tidy classified under that topic (marked ` · inferred`), and without a query lists the topic's records newest first. Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". Text output adds a `## related` section after the results (D-94; `--json` unchanged); see "Reading notes". |
 | `topics [topic] [--include-superseded]` | List normalized topics (an `## inferred` section follows only when tidy inferred some) or one topic's records grouped as current by type, past, and other (not default-visible). |
-| `structure report [--json] \| select \| batches` | Count topic, history, link and unclassified coverage without IDs or text; list unclassified IDs oldest first; list this project's classification batches with their undo commands. See "Structure". |
+| `structure report [--json] \| select \| batches \| graph [--out FILE]` | Count topic, history, link and unclassified coverage without IDs or text; list unclassified IDs oldest first; list this project's classification batches with their undo commands; write a new private anonymous relation file for a viewing app (D-95). See "Structure". |
 | `show <id> [--all] [--include-superseded]` | Show one visible record with capsule, temporal metadata, and full body. An ID a merge took out of the table prints where it went and the command for its earlier body; `--include-superseded` prints that body as merged, with `merged_into` (and `current_id` after a later merge). |
 | `consume <id>` | Move a pending handoff/thread to consumed. Retrieval and injection never consume records implicitly. |
 | `restore <id>` | Restore one deleted record. A v2 merge stays in effect. Use `show <id> --include-superseded` to read the retired source. |
@@ -544,6 +544,34 @@ unreadable classification table leaves every output as it was. There is no switc
 candidates or SessionStart summary, and `bootstrap-context` is unchanged. Authored-topic members of a related
 topic are found by exact index match on the topic key and the result's own spelling, so a spacing variant held by
 neither can be missing from the related section.
+
+### Relation file for a viewing app (memory-system D-95)
+
+`mem structure graph [--out FILE]` writes, only when called, this project's relations as a new private (0600)
+local JSON file (default `$XDG_STATE_HOME/agent-memory/memory-graph-<time>.json`). The store is read read-only at
+one committed state and never changed; an existing path (file, link or folder) is never replaced and a failed write
+leaves no partial file. Nothing is sent, uploaded or synchronized.
+
+```json
+{"version":1,"topics":[{"id":"T1"}],
+ "records":[{"id":"R1","state":"active"},{"id":"R2","state":"active"},{"id":"R3","state":"superseded"}],
+ "edges":[{"source":"R3","target":"R1","kind":"replaced_by","basis":"confirmed"},
+          {"source":"R2","target":"R1","kind":"related","basis":"inferred"},
+          {"source":"R1","target":"T1","kind":"topic","basis":"inferred"},
+          {"source":"R2","target":"T1","kind":"topic","basis":"inferred"}]}
+```
+
+Records are the current ones inside the structure fence and the past ones their replacement chains reach (history
+fence at both ends). Edges: `replaced_by` (older → newer, `confirmed`), `related` (an explicit `related:` or bare-id
+link, `confirmed`; a valid inferred candidate between two current records, `inferred`, left out when an explicit
+link joins the pair) and `topic` (current records only; an authored topic `confirmed`, an inferred one `inferred`;
+authored and inferred spellings of one topic key are one `T`). There are no other keys or values: no topic names,
+titles, ids or pieces of them, bodies, paths, artifact refs, sources, fingerprints, types, labels, dates, strengths,
+mechanical (shared-entity) candidates, or records outside the fence, and no switch to add names or text. Numbers are
+a fresh random permutation on every run, so lists in number order reveal no stored order and two files' numbers do
+not correspond. The command's output says so and adds the limits: the file is local and was not sent, the shape of
+the links can still point to particular records, and an app on another device reads it only from a copy the user
+makes (the inferred classification exists only on this machine).
 
 ## Curator safety invariant (D-18/D-35/D-40)
 
