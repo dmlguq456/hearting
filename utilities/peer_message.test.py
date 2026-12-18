@@ -2046,6 +2046,92 @@ class PendingPeerTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(peer_message._read_pending(ref)["state"], "received")
         self.assertEqual(peer_message._read_pending(ref)["receipt"], "exact-peer-ref")
 
+    def terminal_hook_message(self, recipient, body, reason):
+        from peer_obligations import ObligationStore
+
+        text, ref = peer_message.prepare_peer_message(body, self.sender, recipient, defer=True)
+        row = peer_message._read_pending(ref)
+        store = ObligationStore()
+        identity = {"server": "default", **recipient}
+        duty = store.create("message-" + ref, "message", identity,
+            {"ref": ref, "body_digest": row["body_sha256"], "from": row["from"], "to": row["to"]})
+        if reason == "delay-original-settled":
+            duty = store.update_message_checkpoint(
+                duty["id"], expected_revision=duty["revision"], state="complete",
+                delivery="not-required", cleanup="complete", observation={"reason": reason})
+        else:
+            evidence = {"kind": reason, "server": "default", **recipient, "lifetime": "ended"}
+            with mock.patch.object(sys, "path", [str(_HERE.parent / "tools"), *sys.path]), \
+                 mock.patch("fleet.collectors.steward.session_liveness", return_value="ended"), \
+                 mock.patch("dispatch_seat_handover._chain_end",
+                            return_value=(recipient["session_id"], "self")):
+                duty = store.cancel_message_delivery(
+                    duty["id"], expected_revision=duty["revision"], ref=ref,
+                    body_digest=row["body_sha256"], identity=identity, message=row, evidence=evidence)
+            self.assertEqual(duty["state"], "cancelled")
+        self.assertTrue(store.message_delivery_terminal(row))
+        return text, ref, duty
+
+    def test_native_hook_delivers_only_ended_duty_for_its_own_session(self):
+        from peer_obligations import ObligationStore
+
+        for harness, event in (("claude", "UserPromptSubmit"), ("opencode", "PostToolUse")):
+            with self.subTest(harness=harness):
+                recipient = {"harness": harness, "session_id": "resumed-session"}
+                other = dict(recipient, session_id="different-session")
+                settled = [self.terminal_hook_message(recipient, reason, reason)
+                           for reason in ("request-withdrawn", "delay-original-settled")]
+                settled.append(self.terminal_hook_message(other, "different recipient",
+                                                          "recipient-session-ended"))
+                text, ref, duty = self.terminal_hook_message(recipient, "resumed delivery",
+                                                            "recipient-session-ended")
+                stream = io.StringIO()
+                peer_message.emit_peer_context(recipient, stream=stream)
+                self.assertEqual(stream.getvalue(), "")
+                self.assertEqual(peer_message._read_pending(ref)["state"], "pending")
+                peer_message.emit_peer_context(recipient, event, stream=stream, native_delivery=True)
+                output = stream.getvalue()
+                self.assertTrue(output, "the same session's hook did not carry its pending message")
+                self.assertEqual(json.loads(output)["hookSpecificOutput"]["additionalContext"], text)
+                self.assertEqual(peer_message._read_pending(ref)["receipt"], "exact-peer-ref")
+                store = ObligationStore()
+                finished = store.get(duty["id"])
+                self.assertEqual((finished["state"], finished["result"], finished["delivery"]),
+                                 ("complete", "received", "acknowledged"))
+                self.assertEqual(finished["observation"]["receiver_receipt"]["ref"], ref)
+                self.assertEqual(finished["observation"]["terminal_evidence"],
+                                 duty["observation"]["terminal_evidence"])
+                for _, terminal_ref, terminal_duty in settled:
+                    self.assertEqual(peer_message._read_pending(terminal_ref)["state"], "pending")
+                    self.assertEqual(store.get(terminal_duty["id"]), terminal_duty)
+                repeat = io.StringIO()
+                peer_message.emit_peer_context(recipient, event, stream=repeat, native_delivery=True)
+                self.assertEqual(repeat.getvalue(), "")
+                self.assertEqual(store.get(duty["id"]), finished)
+
+    def test_claude_native_hook_keeps_order_behind_ended_duty_with_live_claim(self):
+        recipient = {"harness": "claude", "session_id": "resumed-session"}
+        first_text, first_ref, _ = self.terminal_hook_message(
+            recipient, "first pending message", "recipient-session-ended")
+        second_text, second_ref = peer_message.prepare_peer_message(
+            "later pending message", self.sender, recipient, defer=True)
+        first = peer_message._read_pending(first_ref)
+        from dispatch_contract import process_start_ticks
+        peer_message._save_pending(dict(first, rpc_claim={
+            "pid": os.getpid(), "start": process_start_ticks(os.getpid()),
+            "token": "0" * 32, "recipient": peer_message._rpc_claim_recipient(recipient),
+            "receipt": "hook-context-inflight",
+        }))
+        stream = io.StringIO()
+        peer_message.emit_peer_context(recipient, "UserPromptSubmit", stream=stream, native_delivery=True)
+        self.assertEqual(stream.getvalue(), "")
+        self.assertEqual(peer_message._read_pending(second_ref)["state"], "pending")
+
+        peer_message._save_pending(first)
+        peer_message.emit_peer_context(recipient, "UserPromptSubmit", stream=stream, native_delivery=True)
+        self.assertEqual(json.loads(stream.getvalue())["hookSpecificOutput"]["additionalContext"],
+                         "\n\n".join((first_text, second_text)))
+
     def test_failed_claude_native_flush_keeps_ambiguous_claim_unreceived(self):
         class PartialFlush:
             def __init__(self):

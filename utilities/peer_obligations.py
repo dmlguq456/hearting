@@ -94,6 +94,25 @@ def _message_intent_matches_transfer(record, message):
             and intent.get("producer_binding") == message.get("producer_binding"))
 
 
+def _message_cancelled_for_recipient_end(record, message, recipient):
+    """Match an ended-session cancellation to the same directly addressed session."""
+    if (recipient is None or recipient.get("harness") not in {"claude", "opencode"}
+            or not recipient.get("session_id") or record.get("state") != "cancelled"
+            or record.get("delivery") != "failed" or record["intent"].get("handoff_acceptance")):
+        return False
+    observation = record.get("observation")
+    if not isinstance(observation, dict):
+        return False
+    evidence = observation.get("terminal_evidence")
+    original = record["intent"].get("to") or {}
+    target = message.get("to") or {}
+    return (observation.get("reason") == "recipient-session-ended"
+            and not observation.get("receiver_receipt")
+            and isinstance(evidence, dict) and evidence.get("kind") == "recipient-session-ended"
+            and all(original.get(key) == target.get(key) == evidence.get(key) == recipient.get(key)
+                    for key in ("harness", "session_id")))
+
+
 def _with_current_message_watch_binding(message, binding, action, failure):
     refs = message.get("refs", []) if isinstance(message, dict) else None
     watch_ids = _message_watch_ids(refs)
@@ -2564,7 +2583,7 @@ class ObligationStore:
     def get(self, duty_id: str) -> dict | None:
         return _read_record(self._record_path(duty_id))
 
-    def message_delivery_terminal(self, message: dict) -> bool:
+    def message_delivery_terminal(self, message: dict, *, active_recipient=None) -> bool:
         """Read the exact message duty, which may have settled without a receipt.
 
         Compatibility bool: an unreadable duty record reads as not terminal.
@@ -2572,23 +2591,28 @@ class ObligationStore:
         message_delivery_terminal_strict instead.
         """
         try:
-            return self.message_delivery_terminal_strict(message)
+            return self.message_delivery_terminal_strict(message, active_recipient=active_recipient)
         except (OSError, ValueError):
             return False
 
-    def message_delivery_terminal_strict(self, message: dict) -> bool:
+    def message_delivery_terminal_strict(self, message: dict, *, active_recipient=None) -> bool:
         """Exact-duty terminal check that raises on an unreadable duty record.
 
         A genuinely missing duty (get returns None) is False (deliverable); only
         a read failure propagates, so callers can hold the row for a later retry
         instead of sending on an unknown duty state.
+
+        A native hook can supply its own active recipient to let that same
+        session consume a pending transfer cancelled solely because it ended.
         """
         duty_id = "message-" + message["ref"]
         record = self.get(duty_id)
         return (record is not None and record.get("id") == duty_id
                 and record.get("state") in {"complete", "cancelled"}
                 and record["intent"].get("kind") == "message"
-                and _message_intent_matches_transfer(record, message))
+                and _message_intent_matches_transfer(record, message)
+                and not (message.get("state") == "pending"
+                         and _message_cancelled_for_recipient_end(record, message, active_recipient)))
 
     @staticmethod
     def _list_signature(path: Path):
@@ -3542,7 +3566,7 @@ class ObligationStore:
 
     def acknowledge_message_receipt(self, duty_id: str, message: dict,
                                     recipient: dict) -> bool:
-        """Attach an exact receiver receipt without reopening a terminal duty."""
+        """Attach an exact receiver receipt, settling an ended session's recovered delivery."""
         if not isinstance(message, dict) or message.get("state") != "received":
             return False
         ref = message.get("ref")
@@ -3653,10 +3677,11 @@ class ObligationStore:
                 if updated_observation.get("receiver_receipt") == received \
                         and record.get("delivery") == "acknowledged":
                     return True
+                recovered = _message_cancelled_for_recipient_end(record, message, recipient)
                 updated_observation["receiver_receipt"] = received
                 record["observation"] = updated_observation
                 record["delivery"] = "acknowledged"
-                if record.get("state") not in {"complete", "cancelled"}:
+                if recovered or record.get("state") not in {"complete", "cancelled"}:
                     if record.get("result") not in {None, "received"}:
                         return False
                     record["state"] = "complete"
