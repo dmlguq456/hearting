@@ -108,15 +108,52 @@ class CollectTest(_Home):
         result, levels = self.levels(off)
         self.assertEqual(levels["artifact-backup"], "paused")
         self.assertEqual(sync_status.worst(result["jobs"]), (None, 0))
-        # (c) switched off but a file exists: paused with its last observation kept
-        self.put("artifact-backup", state="failed")
+        # (c) switched off, an old file exists (not refreshed for over 2 intervals + grace):
+        # paused with its last observation kept
+        old = int(NOW) - 100000
+        self.put("artifact-backup", state="failed", updated_at=old)
         result, levels = self.levels(off)
         self.assertEqual(levels["artifact-backup"], "paused")
         row = next(row for row in result["jobs"] if row["job"] == "artifact-backup")
-        self.assertEqual(row["last_observed_at"], 1730000000)
+        self.assertEqual(row["last_observed_at"], old)
+        self.assertNotIn("scheduled_mismatch", row)
         # unspecified `scheduled` counts as scheduled
         _, levels = self.levels({"gone": {"interval_seconds": 60}})
         self.assertEqual(levels["gone"], "unobserved")
+
+    def test_switched_off_job_that_is_really_running_is_judged_normally(self):
+        off = {"artifact-backup": {"interval_seconds": 600, "scheduled": False}}
+        edge = int(NOW) - (2 * 600 + sync_status.GRACE_SECONDS)
+        # (a) recently refreshed + stalled: the stall is an alert, flagged as a mismatch with the setting
+        self.put("artifact-backup", state="running", stale=1, alert="publish-failed", updated_at=int(NOW) - 60)
+        result, levels = self.levels(off)
+        self.assertEqual(levels["artifact-backup"], "alert")
+        row = result["jobs"][0]
+        self.assertTrue(row["scheduled_mismatch"])
+        self.assertEqual(sync_status.worst(result["jobs"])[0]["job"], "artifact-backup")
+        # the edge of "recent" counts as running, one second older is paused again
+        self.put("artifact-backup", state="failed", updated_at=edge)
+        self.assertEqual(self.levels(off)[1]["artifact-backup"], "alert")
+        self.put("artifact-backup", state="failed", updated_at=edge - 1)
+        result, levels = self.levels(off)
+        self.assertEqual(levels["artifact-backup"], "paused")
+        self.assertNotIn("scheduled_mismatch", result["jobs"][0])
+        # (b) an old stalled record on a job left off stays quiet
+        self.put("artifact-backup", state="running", stale=1, updated_at=int(NOW) - 100000)
+        result, levels = self.levels(off)
+        self.assertEqual(levels["artifact-backup"], "paused")
+        self.assertEqual(sync_status.worst(result["jobs"]), (None, 0))
+        # a healthy refreshed job left off is simply running/ok, still flagged
+        self.put("artifact-backup", state="ok", updated_at=int(NOW) - 60)
+        result, levels = self.levels(off)
+        self.assertEqual(levels["artifact-backup"], "none")
+        self.assertTrue(result["jobs"][0]["scheduled_mismatch"])
+        # no interval: 3600 s default window
+        nointerval = {"artifact-backup": {"scheduled": False}}
+        self.put("artifact-backup", state="failed", updated_at=int(NOW) - (2 * 3600 + sync_status.GRACE_SECONDS))
+        self.assertEqual(self.levels(nointerval)[1]["artifact-backup"], "alert")
+        self.put("artifact-backup", state="failed", updated_at=int(NOW) - (2 * 3600 + sync_status.GRACE_SECONDS + 1))
+        self.assertEqual(self.levels(nointerval)[1]["artifact-backup"], "paused")
 
     def test_links_oversize_and_broken_files_are_unreadable_not_fine(self):
         real = self.root / "real.status"
@@ -335,12 +372,29 @@ class ScreenTest(_Home):
         off = {"artifact-backup": {"interval_seconds": 10800, "scheduled": False}}
         status = self.rows(self.model(self.observation(off)), "SYSTEM")[-1]
         self.assertIn("paused 1 (never observed)", status)
-        self.put("artifact-backup", updated_at=1729990000)
+        self.put("artifact-backup", updated_at=1729890000)   # older than 2 intervals + grace: still paused
         vm = self.model(self.observation(off))
         status = self.rows(vm, "SYSTEM")[-1]
         self.assertIn("paused 1 (last seen ", status)
         self.assertNotIn("never observed", status)
         self.assertNotIn("sync_alert", vm.system)       # paused still comes before any warning rule
+
+    def test_switched_off_but_running_stall_is_pinned_and_marked_on_the_system_row(self):
+        off = {"artifact-backup": {"interval_seconds": 10800, "scheduled": False}}
+        self.put("artifact-backup", state="running", stale=1, alert="publish-failed",
+                 started_at=1729990000, updated_at=1729999940)
+        vm = self.model(self.observation(off), self.news("later news"))
+        self.assertIn("sync artifact-backup stalled", self.rows(vm)[-3])
+        self.assertEqual(vm.system["sync_alert"]["level"], "alert")
+        self.assertEqual(vm.system["sync"]["mismatch"], 1)
+        status = self.rows(vm, "SYSTEM")[-1]
+        self.assertIn("set to unscheduled but running 1", status)
+        self.assertNotIn("paused", status)
+        # a stale record on the same job left off stays quiet
+        self.put("artifact-backup", state="running", stale=1, updated_at=1729500000)
+        vm = self.model(self.observation(off), self.news("later news"))
+        self.assertNotIn("sync_alert", vm.system)
+        self.assertNotIn("unscheduled", self.rows(vm, "SYSTEM")[-1])
 
     def test_time_budget_and_truncated_names_reach_the_screen(self):
         self.put("a-job")

@@ -15,6 +15,7 @@ MAX_JOBS = 32
 BUDGET_SECONDS = 1.0  # the whole collection; what is not read in time shows as unreadable, never as fine
 DETAIL_LIMIT = 200
 GRACE_SECONDS = 300
+DEFAULT_INTERVAL_SECONDS = 3600  # a switched-off job with no interval is judged "recent" within 2x this + grace
 _KEYS = ("job", "state", "run_id", "started_at", "updated_at", "last_success_at",
          "consecutive_skips", "stale", "alert", "long_run", "recovered", "alert_file", "detail")
 _STATES = ("running", "ok", "failed", "alert-failed", "unknown")
@@ -78,7 +79,14 @@ def _judge(name, fields, spec, now, *, unreadable=False, reason=None):
            "stale": fields.get("stale") == "1", "recovered": fields.get("recovered") == "1"}
     if reason:
         row["reason"] = reason
-    if spec and spec.get("scheduled") is False:
+    switched_off = bool(spec) and spec.get("scheduled") is False
+    if switched_off and fields and not unreadable and updated is not None \
+            and now - updated <= 2 * (interval or DEFAULT_INTERVAL_SECONDS) + GRACE_SECONDS:
+        # Switched off in the setting but its status file is still being refreshed: it is really
+        # running, so a stall must not hide behind "paused". The normal rules below judge it.
+        row["scheduled_mismatch"] = True
+        switched_off = False
+    if switched_off:
         row["level"] = "paused"
     elif unreadable:
         row["level"] = "unreadable"

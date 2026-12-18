@@ -3357,10 +3357,12 @@ def _sync_record(snapshot, now=None):
     truncated = _get(seen, "truncated")
     sync = {"state": state, "counts": counts, "last_good": bool(_get(seen, "last_good", default=False)),
             "paused_observed": stamp(paused_at),
+            "mismatch": sum(1 for row in rows if row.get("scheduled_mismatch")),
             "truncated": truncated if isinstance(truncated, int) and not isinstance(truncated, bool) else 0,
             "jobs": [{"job": _text(row.get("job")) or "?", "level": _text(row.get("level")) or "none",
                       "last_observed": stamp(row.get("last_observed_at")),
-                      "scheduled": row.get("scheduled")} for row in rows]}
+                      "scheduled": row.get("scheduled"),
+                      "scheduled_mismatch": bool(row.get("scheduled_mismatch"))} for row in rows]}
     if state != "success":
         # The read failed: say so and name the last time anything was seen; assert nothing else.
         seen_at = _num(_get(seen, "last_good_observed_at"))

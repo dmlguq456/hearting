@@ -159,6 +159,9 @@ def _sync_status_suffix(system):
                 text += " (" + (ui_text("fleet.sync.observed", when=seen) if seen
                                 else ui_text("fleet.sync.never_observed")) + ")"
             parts.append(text)
+    if isinstance(sync.get("mismatch"), int) and sync["mismatch"] > 0:
+        # Switched off in the setting yet still refreshing its status file: really running.
+        parts.append(ui_text("fleet.sync.count_mismatch", count=sync["mismatch"]))
     if isinstance(sync.get("truncated"), int) and sync["truncated"] > 0:
         parts.append(ui_text("fleet.sync.count_truncated", count=sync["truncated"]))
     if sync.get("state") != "success":

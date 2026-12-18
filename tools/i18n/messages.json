@@ -4158,6 +4158,10 @@
    "en": "⚠ sync status setting is invalid",
    "ko": "⚠ 동기화 상태 설정이 올바르지 않습니다"
   },
+  "fleet.sync.count_mismatch": {
+   "en": "set to unscheduled but running {count}",
+   "ko": "예약 해제로 설정됐으나 실행 중 {count}"
+  },
   "fleet.sync.count_ok": {
    "en": "ok {count}",
    "ko": "정상 {count}"
