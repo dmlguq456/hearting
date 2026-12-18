@@ -120,6 +120,43 @@ def count_word(count, word, plural=None):
     return f"{count} {word if count == 1 else (plural or word + 's')}"
 
 
+def _sync_alert_text(alert):
+    """The pinned one-line sync warning: what is wrong, when it began, the last time it was seen."""
+    kind, reason = alert.get("kind"), str(alert.get("reason") or "")
+    observed = alert.get("observed")
+    seen = ui_text("fleet.sync.observed", when=observed) if observed else ui_text("fleet.sync.never_observed")
+    if kind == "config":
+        return ui_text("fleet.sync.config_invalid")
+    if kind == "read_failed":
+        return ui_text("fleet.sync.read_failed", seen=seen)
+    parts = [ui_text("fleet.sync.job_" + reason, job=alert.get("job", "?"))]
+    if alert.get("started"):
+        parts.append(ui_text("fleet.sync.started", when=alert["started"]))
+    publish = alert.get("publish")
+    if publish in ("failed", "pending", "clear_failed"):
+        parts.append(ui_text("fleet.sync.publish_" + publish))
+    parts.append(seen)
+    text = " · ".join(parts)
+    others = alert.get("others")
+    if isinstance(others, int) and others > 0:
+        text += f" (+{others})"
+    return "⚠ " + text
+
+
+def _sync_status_suffix(system):
+    """``· sync ok 2 / running 1 / ...`` for the SYSTEM row; empty when no sync setting exists."""
+    sync = system.get("sync") if isinstance(system, Mapping) else None
+    counts = sync.get("counts") if isinstance(sync, Mapping) else None
+    if not isinstance(counts, Mapping):
+        return ""
+    parts = [ui_text("fleet.sync.count_" + name, count=counts.get(name))
+             for name in ("ok", "running", "warn", "unobserved", "paused")
+             if isinstance(counts.get(name), int) and counts.get(name) > 0]
+    if sync.get("state") != "success":
+        parts.append(ui_text("fleet.sync.count_read_failed"))
+    return (" · " + ui_text("fleet.sync.label") + " " + " / ".join(parts)) if parts else ""
+
+
 def _view_label(view):
     return "RESOURCES" if view == "COMPUTE" else str(view)
 
@@ -659,6 +696,7 @@ def draw_chrome(grid: CellGrid, vm, state, beat=1):
             no_recipient = delivery.get("no_recipient")
             if isinstance(no_recipient, int) and not isinstance(no_recipient, bool):
                 status += ui_text("fleet.delivery.no_recipient", count=no_recipient)
+            status += _sync_status_suffix(system)
         else:
             status = ""
         grid.fill(0, width, height - 1, " ")
@@ -669,7 +707,12 @@ def draw_chrome(grid: CellGrid, vm, state, beat=1):
     if height >= 3:
         grid.fill(0, width, height - 3, " ")
         events = tuple(vm.events or ())
-        if events:
+        sync_alert = vm.system.get("sync_alert") if isinstance(vm.system, Mapping) else None
+        if isinstance(sync_alert, Mapping) and sync_alert:
+            # A stalled sync stays here until it recovers; a newer feed item never pushes it off.
+            key = "lvl_r" if sync_alert.get("level") in ("alert", "unobserved") else "lvl_y"
+            grid.put(1, height - 3, _sync_alert_text(sync_alert), key, limit=width - 1)
+        elif events:
             entry = events[0]
             if isinstance(entry, Mapping):
                 time, tag, source, kind, key, text = (entry.get(k, "") for k in

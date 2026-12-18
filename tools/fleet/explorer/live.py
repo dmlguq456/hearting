@@ -3335,6 +3335,51 @@ def _current_task_summary(accepted_detail, session_rows, session_index, routes):
             "todo": todo[:8], "doing": doing[:8], "done": done[:8]}
 
 
+def _sync_record(snapshot, now=None):
+    """``(system["sync"], system["sync_alert"])`` from the optional sync-status observation.
+
+    Neither exists when no sync setting is declared. A failed read keeps the last good rows
+    for the SYSTEM counts but pins only "status unread", never a calm or a fresh claim.
+    """
+    observations = _get(snapshot, "observations", default={}) or {}
+    seen = observations.get("optional:sync") if isinstance(observations, Mapping) else None
+    state = _text(_get(seen, "state"))
+    if state is None or state == "unconfigured":
+        return None, None
+    from ..collectors import sync_status
+    stamp = lambda epoch: _clock_or_date(epoch, now)  # noqa: E731
+    if state == "invalid":
+        return {"state": state}, {"kind": "config", "level": "unreadable", "reason": "config_invalid"}
+    rows = [row for row in (_get(seen, "jobs", default=()) or ()) if isinstance(row, Mapping)]
+    counts = sync_status.summarize(rows)
+    sync = {"state": state, "counts": counts, "last_good": bool(_get(seen, "last_good", default=False)),
+            "jobs": [{"job": _text(row.get("job")) or "?", "level": _text(row.get("level")) or "none",
+                      "last_observed": stamp(row.get("last_observed_at")),
+                      "scheduled": row.get("scheduled")} for row in rows]}
+    if state != "success":
+        # The read failed: say so and name the last time anything was seen; assert nothing else.
+        seen_at = _num(_get(seen, "last_good_observed_at"))
+        if seen_at is None:
+            seen_at = max((_num(row.get("last_observed_at")) or 0 for row in rows), default=0) or None
+        sync["observed"] = stamp(seen_at)
+        return sync, {"kind": "read_failed", "level": "unreadable", "reason": "read_failed",
+                      "observed": stamp(seen_at), "others": 0}
+    worst, others = sync_status.worst(rows)
+    if worst is None:
+        return sync, None
+    level = worst["level"]
+    reason = {"unobserved": "unobserved", "unreadable": "unreadable", "gap": "gap",
+              "warn": "remote_left"}.get(level)
+    if level == "alert":
+        reason = "stalled" if worst.get("stale") else "failed"
+    alert = {"kind": "job", "level": level, "reason": reason, "job": _text(worst.get("job")) or "?",
+             "others": others, "started": stamp(worst.get("started_at")),
+             "observed": stamp(worst.get("last_observed_at")),
+             "publish": {"publish-failed": "failed", "publish-pending": "pending",
+                         "clear-failed": "clear_failed"}.get(worst.get("alert"))}
+    return sync, alert
+
+
 def _system_record(snapshot, session_rows, compute, accepted_detail, usage, now=None):
     system = {}
     governor = _get(snapshot, "governor")
@@ -3386,6 +3431,11 @@ def _system_record(snapshot, session_rows, compute, accepted_detail, usage, now=
     install = _install_record(snapshot)
     if install is not None:
         system["install"] = install
+    sync, sync_alert = _sync_record(snapshot, now)
+    if sync is not None:
+        system["sync"] = sync
+    if sync_alert is not None:
+        system["sync_alert"] = sync_alert
     runtimes = _get(_get(snapshot, "hearting"), "runtimes")
     if isinstance(runtimes, (list, tuple)) and runtimes:
         system["runtimes"] = [str(name) for name in runtimes]
