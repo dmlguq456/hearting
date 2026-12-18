@@ -1084,7 +1084,19 @@ def remote_json(host_name: str, action: str, target: str, timeout: float = 3600.
 def remote_measure(host_name: str, raw_out: Any, *, remote_root: str = "onedrive:artifact_backup",
                    trash_root: str = "onedrive:artifact_backup_trash", prefixes: Optional[Sequence[str]] = None,
                    prefix_timeout: float = 3600.0, total_deadline: float = 14400.0) -> Dict[str, Any]:
-    """Measure the remote tree; unmeasured parts say why and never count as zero."""
+    """Measure the remote tree; unmeasured parts say why and never count as zero.
+
+    The result carries `started_at` and `finished_at` (UTC) so a report can say when it was measured."""
+    started_at = _utc_now()
+    result = _remote_measure(host_name, raw_out, remote_root=remote_root, trash_root=trash_root, prefixes=prefixes,
+                             prefix_timeout=prefix_timeout, total_deadline=total_deadline)
+    result["started_at"] = started_at
+    result["finished_at"] = _utc_now()
+    return result
+
+
+def _remote_measure(host_name: str, raw_out: Any, *, remote_root: str, trash_root: str,
+                    prefixes: Optional[Sequence[str]], prefix_timeout: float, total_deadline: float) -> Dict[str, Any]:
     result: Dict[str, Any] = {"schema": SCHEMA, "host": host_name, "remote_root": remote_root, "prefixes": []}
     probe = remote_probe(host_name)
     if not probe["ok"]:
@@ -1392,12 +1404,40 @@ def _remote_section(remote: Optional[Mapping[str, Any]], nas_groups: Sequence[Ma
         prefixes.append(item)
     trash = remote.get("trash") or {}
     trash_value = trash.get("value") if trash.get("status") == "measured" else None
+    measured_n = sum(1 for p in prefixes if p["status"] == "measured")
     return {"status": remote.get("status"), "reason": remote.get("reason"), "host": remote.get("host"),
             "remote_root": remote.get("remote_root"), "prefixes": prefixes, "totals": remote.get("totals"),
+            "measured_prefixes": measured_n, "total_prefixes": len(prefixes),
+            "unfinished_prefixes": [{"prefix": p["prefix"], "status": p["status"], "reason": p.get("reason")}
+                                    for p in prefixes if p["status"] != "measured"],
             "trash": ({"status": "measured", "files": trash_value.get("count"), "bytes": trash_value.get("bytes")}
                       if isinstance(trash_value, dict) else
                       {"status": trash.get("status") or "unmeasured", "reason": trash.get("reason", "not measured")}),
             "account_usage": remote.get("account")}
+
+
+def _hold_depth(held: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    """Held rows by how many reasons each has (a row can have several), at least 1 to 3 shown."""
+    depth = max([3] + [len(r["hold"]) for r in held])
+    counts = {str(n): 0 for n in range(1, depth + 1)}
+    for row in held:
+        counts[str(len(row["hold"]))] += 1
+    return counts
+
+
+def _hold_summary_line(ml: Mapping[str, Any]) -> str:
+    depth = ", ".join(f"{n}사유 행 {c}개" for n, c in ml["held_rows_by_reason_count"].items())
+    return (f"보류 행 {ml['held_rows']}개, 보류 사유 합 {ml['hold_reason_total']}건"
+            f"(한 행이 사유를 여러 개 가질 수 있음; {depth})")
+
+
+def _compare_section(compare: Optional[Mapping[str, Any]], remote_result: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    if compare is None:
+        if remote_result is None:
+            return {"status": "incomplete", "reason": "원격 측정이 없어 비교하지 않았다"}
+        return {"status": "incomplete", "reason": "측정을 끝낸 원격 접두가 없어 비교하지 않았다"}
+    status = "measured" if compare.get("basis") == "all-prefixes" else "partial"
+    return {"status": status, **compare}
 
 
 def _hold_counts(rows: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
@@ -1408,9 +1448,103 @@ def _hold_counts(rows: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
     return dict(sorted(counts.items()))
 
 
+RUN_LOG = "runs.jsonl"
+STAGE_ORDER = ("scan-targets", "scan-archives", "hash", "move-list", "remote", "compare", "render")
+
+
+def _append_run(path: Path, row: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def _read_runs(path: Path) -> List[Dict[str, Any]]:
+    """One merged row per run: a run's later line (its end) replaces its first (`running`)."""
+    merged: Dict[str, Dict[str, Any]] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("run_id"):
+            merged[row["run_id"]] = row
+    return list(merged.values())
+
+
+def _prefix_name(row: Mapping[str, Any]) -> str:
+    return str(row.get("name") or row.get("prefix") or "?")
+
+
+def _split_prefixes(remote_result: Optional[Mapping[str, Any]]) -> Tuple[List[Mapping[str, Any]], List[Mapping[str, Any]]]:
+    """(measured through to the end with a listing on disk, everything else)."""
+    measured: List[Mapping[str, Any]] = []
+    unfinished: List[Mapping[str, Any]] = []
+    for row in (remote_result or {}).get("prefixes", []):
+        listing = row.get("list_file")
+        if row.get("status") == "measured" and listing and Path(listing).is_file():
+            measured.append(row)
+        else:
+            unfinished.append(row)
+    return measured, unfinished
+
+
+def _compare_measured(raw_dir: Path, targets_dir: Path, remote_result: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Compare the NAS backup list with the remote prefixes that were measured to the end.
+
+    NAS lines of a partial or unmeasured prefix are left out, never matched against 0 or an older value."""
+    measured, unfinished = _split_prefixes(remote_result)
+    if not measured:
+        return None
+    folder = raw_dir / "compare"
+    folder.mkdir(parents=True, exist_ok=True)
+    pieces: List[Path] = []
+    nas_list = targets_dir / "nas-backup-list.tsv.gz"
+    filtered: Optional[Path] = None
+    try:
+        for index, row in enumerate(measured):
+            target = folder / f"remote-prefixed-{index}.tsv.gz"
+            _prefixed_listing(Path(row["list_file"]), _prefix_name(row), target)
+            pieces.append(target)
+        if unfinished:
+            drop = tuple((_prefix_name(row) + "/").encode("utf-8") for row in unfinished)
+            filtered = folder / "nas-measured-prefixes.tsv.gz"
+            with gzip.open(nas_list, "rb") as source, gzip.open(filtered, "wb") as sink:
+                for line in source:
+                    if not line.startswith(drop):
+                        sink.write(line)
+            nas_list = filtered
+        counts = compare_lists(nas_list, pieces, folder / "work")
+    finally:
+        for piece in pieces + ([filtered] if filtered else []):
+            piece.unlink(missing_ok=True)
+    counts["basis"] = "measured-prefixes" if unfinished else "all-prefixes"
+    counts["compared_prefixes"] = [_prefix_name(row) for row in measured]
+    counts["excluded_prefixes"] = [{"prefix": _prefix_name(row), "status": row.get("status"),
+                                    "reason": row.get("reason") or ("list-file-missing" if row.get("status") == "measured" else None)}
+                                   for row in unfinished]
+    return counts
+
+
+def _render_only_missing(stages: "_Stages", raw_dir: Path) -> List[str]:
+    missing = [f"{name} 단계 표지" for name in ("scan-targets", "hash", "move-list") if stages.get(name) is None]
+    for label, path in (("scan 요약", raw_dir / "targets" / "summary" / "scan-summary.json"),
+                        ("이동 목록 행", raw_dir / "targets" / "move-list-rows.json"),
+                        ("후보 목록", raw_dir / "targets" / "candidates.jsonl.gz")):
+        if not path.is_file():
+            missing.append(f"{label}({path})")
+    return missing
+
+
 def inventory(spec: Mapping[str, Any], *, deadline_seconds: Optional[float] = None,
-              now: Optional[float] = None) -> Dict[str, Any]:
-    """Five resumable stages (scan, size-only scan, hash, move list, remote), then the six report files."""
+              now: Optional[float] = None, render_only: bool = False) -> Dict[str, Any]:
+    """Five resumable stages (scan, size-only scan, hash, move list, remote), then the six report files.
+
+    With `render_only` nothing is walked, hashed or measured: finished stage results are read and the six
+    report files are written again (the comparison of measured remote prefixes is local and is redone)."""
     started_at = _utc_now()
     clock = time.monotonic()
     budget = deadline_seconds if deadline_seconds else spec.get("hash_deadline_seconds")
@@ -1427,11 +1561,53 @@ def inventory(spec: Mapping[str, Any], *, deadline_seconds: Optional[float] = No
     raw, report = check_write_roots(spec["raw_out"], spec["report_out"], groups, db_root)
     check_write_roots(raw, report, archive_groups, None)
     raw_dir, report_dir = Path(raw), Path(report)
+    stages = _Stages(raw_dir)
+    if render_only:
+        missing = _render_only_missing(stages, raw_dir)
+        if missing:
+            raise AuditError("render-only-missing-stages", "먼저 inventory를 끝까지 한 번 돌려야 한다: " + ", ".join(missing))
     raw_dir.mkdir(parents=True, exist_ok=True)
     report_dir.mkdir(parents=True, exist_ok=True)
-    stages = _Stages(raw_dir)
+    run_id = f"{started_at}-{os.getpid()}-{time.monotonic_ns()}"
+    runs_file = stages.dir / RUN_LOG
+    _append_run(runs_file, {"run_id": run_id, "started_at": started_at, "ended_at": None, "status": "running",
+                            "nas_complete": None, "skipped_stages": [], "render_only": render_only})
+    try:
+        runner = _render_only_stages if render_only else _run_stages
+        state = runner(spec, th, now, deadline, targets, archives, groups, db_root, raw_dir, stages)
+        incomplete: List[str] = state["incomplete"]
+        remote_result = state["remote_result"]
+        finished_at = _utc_now()
+        nas_incomplete = [item for item in incomplete if not item.startswith("원격")]
+        current = {"run_id": run_id, "started_at": started_at, "ended_at": finished_at,
+                   "status": "incomplete" if incomplete else "complete", "nas_complete": not nas_incomplete,
+                   "skipped_stages": state["skipped"], "render_only": render_only}
+        runs = [row for row in _read_runs(runs_file) if row.get("run_id") != run_id] + [current]
+        measurement = _measurement(spec, stages, state, remote_result, raw_dir, bool(archives), started_at,
+                                   finished_at, render_only, run_id, runs)
+        summary = _build_summary(spec, th, started_at, finished_at, parent, targets, archives, groups,
+                                 state["scan_summary"], state["archive_summary"], remote_result, state["compare"],
+                                 state["moved"], state["hash_counts"], state["skipped"], incomplete, db_root,
+                                 measurement, render_only)
+        _write_json(report_dir / "inventory-summary.json", summary)
+        _render_outputs(report_dir, summary, state["moved"])
+        _append_run(runs_file, current)
+        _write_json(report_dir / "raw-index.json", _raw_index(raw_dir))
+    except BaseException as exc:
+        _append_run(runs_file, {"run_id": run_id, "started_at": started_at, "ended_at": _utc_now(), "status": "failed",
+                                "nas_complete": False, "skipped_stages": [], "render_only": render_only,
+                                "error": f"{type(exc).__name__}: {exc}"[:300]})
+        raise
+    return {"status": current["status"], "nas_complete": current["nas_complete"], "run_id": run_id,
+            "render_only": render_only, "incomplete": incomplete, "skipped_stages": state["skipped"],
+            "files": [str(report_dir / name) for name in INVENTORY_FILES]}
+
+
+def _run_stages(spec, th, now, deadline, targets, archives, groups, db_root, raw_dir, stages) -> Dict[str, Any]:
     skipped: List[str] = []
     incomplete: List[str] = []
+    ran: List[str] = []
+    call: Dict[str, Dict[str, Any]] = {}
     remote_cfg = spec.get("remote")
     remote_proc: Optional[subprocess.Popen] = None
     remote_work = raw_dir / "remote-run"
@@ -1443,6 +1619,8 @@ def inventory(spec: Mapping[str, Any], *, deadline_seconds: Optional[float] = No
                 remote_result = previous
                 skipped.append("remote")
             else:
+                call["remote"] = {"started_at": _utc_now()}
+                ran.append("remote")
                 remote_proc = _start_remote(remote_cfg, remote_work)
         targets_dir, archives_dir = raw_dir / "targets", raw_dir / "archives"
 
@@ -1452,8 +1630,11 @@ def inventory(spec: Mapping[str, Any], *, deadline_seconds: Optional[float] = No
             if mark is not None and summary_file.exists():
                 skipped.append(name)
                 return _read_json(summary_file)
+            began = _utc_now()
+            call[name] = {"started_at": began}
+            ran.append(name)
             result = scan(roots, folder, folder / "summary", th, now=now, **options)
-            stages.mark(name, {"roots": len(roots), "finished_at": _utc_now()})
+            stages.mark(name, {"roots": len(roots), "started_at": began, "finished_at": _utc_now()})
             return result
 
         scan_summary = scan_stage("scan-targets", targets, targets_dir, db_root=db_root, nas_list=True)
@@ -1469,10 +1650,13 @@ def inventory(spec: Mapping[str, Any], *, deadline_seconds: Optional[float] = No
             skipped.append("hash")
             hash_counts = hash_mark["counts"]
         else:
+            began = _utc_now()
+            call["hash"] = {"started_at": began}
+            ran.append("hash")
             hash_candidates(candidates, hashes, thresholds=th, resume=True, retry_not_hashed=True, deadline=deadline)
             hash_counts = _hash_tally(hashes)
             if not any(str(status).startswith("not-hashed") for status in hash_counts):
-                stages.mark("hash", {"counts": hash_counts, "finished_at": _utc_now()})
+                stages.mark("hash", {"counts": hash_counts, "started_at": began, "finished_at": _utc_now()})
             else:
                 incomplete.append("해시 마감에 걸려 일부 항목이 not-hashed 상태다(다시 실행하면 이어서 한다)")
         rows_file = targets_dir / "move-list-rows.json"
@@ -1481,37 +1665,20 @@ def inventory(spec: Mapping[str, Any], *, deadline_seconds: Optional[float] = No
         if moved is not None:
             skipped.append("move-list")
         else:
+            began = _utc_now()
+            call["move-list"] = {"started_at": began}
+            ran.append("move-list")
             moved = move_list(candidates, hashes, groups, db_root, th)
             _write_json(rows_file, moved)
             if stages.get("hash") is not None:
-                stages.mark("move-list", {"rows": len(moved["rows"]), "finished_at": _utc_now()})
+                stages.mark("move-list", {"rows": len(moved["rows"]), "started_at": began, "finished_at": _utc_now()})
         if remote_proc is not None:
             remote_result = _finish_remote(remote_proc, remote_cfg, remote_work)
             remote_proc = None
+            call["remote"]["finished_at"] = _utc_now()
             if remote_result.get("status") == "measured":
                 stages.mark("remote", remote_result)
-        compare: Optional[Dict[str, Any]] = None
-        if remote_result is not None and remote_result.get("status") == "measured":
-            compare_file = raw_dir / "compare" / "compare.json"
-            if stages.get("compare") is not None and compare_file.exists():
-                skipped.append("compare")
-                compare = _read_json(compare_file)
-            else:
-                pieces = []
-                for index, row in enumerate(remote_result.get("prefixes", [])):
-                    target = raw_dir / "compare" / f"remote-prefixed-{index}.tsv.gz"
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    _prefixed_listing(Path(row["list_file"]), row["name"], target)
-                    pieces.append(target)
-                compare = compare_lists(targets_dir / "nas-backup-list.tsv.gz", pieces, raw_dir / "compare" / "work")
-                _write_json(compare_file, compare)
-                stages.mark("compare", {"finished_at": _utc_now()})
-                for piece in pieces:
-                    piece.unlink(missing_ok=True)
-        elif remote_cfg:
-            incomplete.append("원격(OneDrive) 측정 미완료: " + str((remote_result or {}).get("reason") or "unmeasured"))
-        else:
-            incomplete.append("원격(OneDrive) 측정이 spec에 없다: 미완료")
+        compare = _compare_stage(stages, raw_dir, targets_dir, remote_result, skipped, ran, call)
     finally:
         if remote_proc is not None:
             try:
@@ -1519,23 +1686,166 @@ def inventory(spec: Mapping[str, Any], *, deadline_seconds: Optional[float] = No
             except OSError:
                 pass
             remote_proc.wait()
-    if remote_result is not None and remote_result.get("status") == "partial":
-        incomplete.append("원격(OneDrive) 측정 일부 접두만 완료: 미완료")
-    finished_at = _utc_now()
-    summary = _build_summary(spec, th, started_at, finished_at, parent, targets, archives, groups, scan_summary,
-                             archive_summary, remote_result, compare, moved, hash_counts, skipped, incomplete, db_root)
-    _write_json(report_dir / "inventory-summary.json", summary)
-    _render_outputs(report_dir, summary, moved)
-    _write_json(report_dir / "raw-index.json", _raw_index(raw_dir))
-    nas_incomplete = [item for item in incomplete if not item.startswith("원격")]
-    return {"status": "incomplete" if incomplete else "complete", "nas_complete": not nas_incomplete,
-            "incomplete": incomplete, "skipped_stages": skipped,
-            "files": [str(report_dir / name) for name in INVENTORY_FILES]}
+    _remote_incomplete(remote_cfg, remote_result, incomplete)
+    return {"scan_summary": scan_summary, "archive_summary": archive_summary, "remote_result": remote_result,
+            "compare": compare, "moved": moved, "hash_counts": hash_counts, "skipped": skipped,
+            "incomplete": incomplete, "ran": ran, "call": call}
+
+
+def _compare_stage(stages, raw_dir, targets_dir, remote_result, skipped, ran, call) -> Optional[Dict[str, Any]]:
+    """Compare against the prefixes measured to the end. A finished full comparison is reused; a partial one
+    is local work and is redone each call (it is never marked, so a later full measure cannot inherit it)."""
+    if remote_result is None or not _split_prefixes(remote_result)[0]:
+        return None
+    compare_file = raw_dir / "compare" / "compare.json"
+    if remote_result.get("status") == "measured" and stages.get("compare") is not None and compare_file.exists():
+        skipped.append("compare")
+        return _read_json(compare_file)
+    began = _utc_now()
+    call["compare"] = {"started_at": began}
+    ran.append("compare")
+    compare = _compare_measured(raw_dir, targets_dir, remote_result)
+    call["compare"]["finished_at"] = _utc_now()
+    if compare is not None:
+        _write_json(compare_file, compare)
+        if compare["basis"] == "all-prefixes" and remote_result.get("status") == "measured":
+            stages.mark("compare", {"started_at": began, "finished_at": call["compare"]["finished_at"]})
+    return compare
+
+
+def _remote_incomplete(remote_cfg, remote_result, incomplete: List[str]) -> None:
+    if not remote_cfg:
+        incomplete.append("원격(OneDrive) 측정이 spec에 없다: 미완료")
+        return
+    status = (remote_result or {}).get("status")
+    if status == "measured":
+        return
+    if status == "partial":
+        measured, unfinished = _split_prefixes(remote_result)
+        total = len(remote_result.get("prefixes", []))
+        names = ", ".join(_prefix_name(row) for row in unfinished) or "없음"
+        incomplete.append(f"원격(OneDrive) 일부 접두({len(measured)}/{total}) 측정, 미완료 접두: {names}")
+    else:
+        incomplete.append("원격(OneDrive) 측정 미완료: "
+                          + str((remote_result or {}).get("reason") or "사유 미기록(상태 " + str(status or "없음") + ")"))
+
+
+def _render_only_stages(spec, th, now, deadline, targets, archives, groups, db_root, raw_dir, stages) -> Dict[str, Any]:
+    """Read what the finished stages left; never walk, hash, move-list or start the remote."""
+    skipped = ["scan-targets", "hash", "move-list"]
+    incomplete: List[str] = []
+    ran: List[str] = []
+    call: Dict[str, Dict[str, Any]] = {}
+    targets_dir, archives_dir = raw_dir / "targets", raw_dir / "archives"
+    scan_summary = _read_json(targets_dir / "summary" / "scan-summary.json")
+    archive_summary: Optional[Dict[str, Any]] = None
+    if archives:
+        archive_file = archives_dir / "summary" / "scan-summary.json"
+        if stages.get("scan-archives") is not None and archive_file.exists():
+            archive_summary = _read_json(archive_file)
+            skipped.append("scan-archives")
+        else:
+            incomplete.append("크기만 재는 보관처 순회 결과가 없다(render-only는 순회하지 않는다)")
+    moved = _read_json(targets_dir / "move-list-rows.json")
+    hash_counts = stages.get("hash")["counts"]
+    remote_cfg = spec.get("remote")
+    remote_result: Optional[Dict[str, Any]] = None
+    if remote_cfg:
+        previous = stages.get("remote")
+        recorded = _read_json(raw_dir / "remote-run" / "status" / "remote-measure.json")
+        if isinstance(previous, dict) and previous.get("status") == "measured":
+            remote_result = previous
+        elif isinstance(recorded, dict):
+            remote_result = recorded
+        else:
+            remote_result = {"status": "unmeasured", "reason": "측정 결과 파일이 없다(render-only는 원격을 다시 재지 않는다)",
+                             "host": remote_cfg.get("host"), "prefixes": []}
+        if recorded is not None or previous is not None:
+            skipped.append("remote")
+    compare = _compare_stage(stages, raw_dir, targets_dir, remote_result, skipped, ran, call)
+    _remote_incomplete(remote_cfg, remote_result, incomplete)
+    return {"scan_summary": scan_summary, "archive_summary": archive_summary, "remote_result": remote_result,
+            "compare": compare, "moved": moved, "hash_counts": hash_counts, "skipped": skipped,
+            "incomplete": incomplete, "ran": ran, "call": call}
+
+
+def _mtime_utc(path: Path) -> Optional[str]:
+    try:
+        return datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except OSError:
+        return None
+
+
+def _measurement(spec, stages, state, remote_result, raw_dir, has_archives, started_at, finished_at, render_only,
+                 run_id, runs) -> Dict[str, Any]:
+    """When each stage was measured and which calls produced it (this call only shows its own window)."""
+    skipped, ran, call = state["skipped"], state["ran"], state["call"]
+    rows: List[Dict[str, Any]] = []
+    remote_file = raw_dir / "remote-run" / "status" / "remote-measure.json"
+    for name in STAGE_ORDER:
+        row: Dict[str, Any] = {"stage": name, "started_at": None, "finished_at": None, "recorded_at": None,
+                               "this_call": name in ran, "reused": name in skipped, "status": "not-run", "note": ""}
+        mark = stages.get(name) if name not in ("render", "remote", "compare") else None
+        if name == "render":
+            row.update(started_at=finished_at, finished_at=finished_at, this_call=True, reused=False, status="done",
+                       note="보고서 여섯 파일을 이번 호출에서 썼다(시작=끝: 계산을 마친 시각)")
+        elif name == "scan-archives" and not has_archives:
+            row.update(status="not-requested", note="spec에 크기만 재는 보관처가 없다")
+        elif name == "remote":
+            if not spec.get("remote"):
+                row.update(status="not-requested", note="spec에 원격 측정이 없다")
+            else:
+                data = remote_result or {}
+                times = call.get("remote", {})
+                row["started_at"] = data.get("started_at") or times.get("started_at")
+                row["finished_at"] = data.get("finished_at") or times.get("finished_at")
+                row["recorded_at"] = _mtime_utc(remote_file)
+                status = data.get("status")
+                row["status"] = {"measured": "done", "partial": "partial"}.get(status, "incomplete" if remote_result else "not-run")
+                row["reused"] = "remote" in skipped
+                if not row["started_at"] and row["recorded_at"]:
+                    row["note"] = "측정 시각이 파일에 없어 결과 파일의 기록 시각을 적었다"
+                if render_only:
+                    row["note"] = (row["note"] + "; " if row["note"] else "") + "render-only: 원격을 다시 재지 않았다"
+        elif name == "compare":
+            compare = state["compare"]
+            data = stages.get("compare") or {}
+            times = call.get("compare") or data
+            row["started_at"], row["finished_at"] = times.get("started_at"), times.get("finished_at")
+            if compare is not None:
+                row["status"] = "done" if compare.get("basis") == "all-prefixes" else "partial"
+                if compare.get("basis") != "all-prefixes":
+                    row["note"] = "측정된 접두만 비교(표지 없음, 호출마다 다시 계산)"
+            else:
+                row["status"] = "not-run"
+                row["note"] = "측정을 끝낸 원격 접두가 없어 비교하지 않았다"
+        else:
+            data = mark or {}
+            times = data if data else call.get(name, {})
+            row["started_at"], row["finished_at"] = times.get("started_at"), times.get("finished_at")
+            if mark is not None:
+                row["status"] = "done"
+            elif name in call:
+                row["status"] = "incomplete"
+                row["note"] = "이번 호출에서 끝내지 못했다(표지 없음)"
+            if mark is not None and not row["started_at"]:
+                row["note"] = "이전 기록에 시작 시각이 없다(미상)"
+        rows.append(row)
+    by_stage = {row["stage"]: row for row in rows}
+    return {"this_call": {"run_id": run_id, "started_at": started_at, "finished_at": finished_at,
+                          "render_only": render_only,
+                          "note": "이 창은 이번 호출만이다. 재사용한 단계의 측정 시각은 단계 표를 본다"},
+            "nas_listing_at": {"started_at": by_stage["scan-targets"]["started_at"],
+                               "finished_at": by_stage["scan-targets"]["finished_at"]},
+            "hash_finished_at": by_stage["hash"]["finished_at"],
+            "stages": rows, "runs": runs,
+            "runs_note": "각 호출은 시작 줄과 끝 줄이 있고 한 행으로 합쳤다. 끝 줄이 없으면 running으로 남은 중간 종료다. "
+                         "이력은 runs.jsonl이 생긴 호출부터이며 그 이전 호출은 단계 표의 시각으로만 알 수 있다"}
 
 
 def _build_summary(spec, th, started_at, finished_at, parent, targets, archives, groups, scan_summary,
                    archive_summary, remote_result, compare, moved, hash_counts, skipped, incomplete,
-                   db_root) -> Dict[str, Any]:
+                   db_root, measurement, render_only=False) -> Dict[str, Any]:
     roots = [_root_summary(row) for row in scan_summary["roots"]]
     by_name = []
     for row in roots:
@@ -1550,7 +1860,9 @@ def _build_summary(spec, th, started_at, finished_at, parent, targets, archives,
     archive_rows = [_root_summary(row) for row in (archive_summary or {}).get("roots", [])]
     return {
         "schema": SCHEMA,
-        "measured": {"started_at": started_at, "finished_at": finished_at, "host": (spec.get("remote") or {}).get("host")},
+        "measured": {"started_at": started_at, "finished_at": finished_at, "host": (spec.get("remote") or {}).get("host"),
+                     "window": "이번 호출", "render_only": render_only},
+        "measurement": measurement,
         "scope": {"nas_parent": parent, "root_globs": list(spec["root_globs"]),
                   "size_only_globs": list(spec.get("size_only_globs") or []), "target_roots": targets,
                   "size_only_roots": archives, "thresholds": dict(th.__dict__),
@@ -1575,13 +1887,13 @@ def _build_summary(spec, th, started_at, finished_at, parent, targets, archives,
                                  "unreadable_paths": _sum(archive_rows, "unreadable_paths")},
                       "status": "measured" if archive_summary else ("not-requested" if not archives else "unmeasured")},
         "remote": _remote_section(remote_result, groups),
-        "compare": ({"status": "measured", **compare} if compare else
-                    {"status": "incomplete", "reason": "원격이 측정되지 않아 비교를 건너뛰었다"}),
+        "compare": _compare_section(compare, remote_result),
         "baseline_2026_11": dict(BASELINE_2026_11, note="비교 기준일 뿐 현재 값이 아니다"),
         "move_list": {"rows": len(rows), "movable_rows": len(movable), "held_rows": len(held),
                       "movable_bytes": sum(r["bytes"] or 0 for r in movable),
                       "held_bytes": sum(r["bytes"] or 0 for r in held),
-                      "hold_reasons": _hold_counts(rows), "cross_filesystem_rows": len(cross),
+                      "hold_reasons": _hold_counts(rows), "hold_reason_total": sum(len(r["hold"]) for r in held),
+                      "held_rows_by_reason_count": _hold_depth(held), "cross_filesystem_rows": len(cross),
                       "same_filesystem_rows": len(rows) - len(cross), "db_root": db_root,
                       "db_root_exists": os.path.exists(db_root), "unresolved_routes": moved["summary"]["unresolved_routes"],
                       "hash_status": hash_counts},
@@ -1611,14 +1923,52 @@ def _table(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> List[str]:
     return lines
 
 
+def _when(value: Any) -> str:
+    return str(value) if value else "미상"
+
+
+def _measurement_head(summary: Mapping[str, Any]) -> List[str]:
+    m = summary["measurement"]
+    call, remote = m["this_call"], next(r for r in m["stages"] if r["stage"] == "remote")
+    remote_when = (f"{_when(remote['started_at'])} ~ {_when(remote['finished_at'])}" if remote["started_at"] or remote["finished_at"]
+                   else (f"기록 시각 {remote['recorded_at']}(측정 시각 미기록)" if remote["recorded_at"] else "측정 기록 없음"))
+    return [f"- 이번 호출(이 보고서를 쓴 호출의 창): {call['started_at']} ~ {call['finished_at']} (UTC)"
+            + (" — 보고서만 다시 만듦(--render-only), 순회·해시·원격 측정 없음" if call["render_only"] else ""),
+            f"- NAS 목록 시각(scan-targets): {_when(m['nas_listing_at']['started_at'])} ~ {_when(m['nas_listing_at']['finished_at'])} (UTC)",
+            f"- 해시 종료 시각: {_when(m['hash_finished_at'])} (UTC)",
+            f"- 원격 측정 시각: {remote_when} (UTC)"]
+
+
+def _measurement_section(m: Mapping[str, Any]) -> List[str]:
+    out = ["## 측정 시각", "", "단계마다 언제 측정했고 이번 호출에서 했는지 이전 호출 결과를 재사용했는지 적는다. "
+           "머리의 \"이번 호출\" 창은 이번 호출만이다.", ""]
+    names = {"done": "완료", "partial": "일부만", "incomplete": "미완료", "not-run": "안 함", "not-requested": "요청 없음"}
+    table = []
+    for r in m["stages"]:
+        when_start = _when(r["started_at"]) if r["started_at"] or not r["recorded_at"] else f"(기록 시각 {r['recorded_at']})"
+        table.append((r["stage"], when_start, _when(r["finished_at"]) if r["finished_at"] or not r["recorded_at"] else "미상",
+                      "예" if r["this_call"] else "아니오",
+                      "예(이전 호출)" if r["reused"] else "아니오", names.get(r["status"], r["status"]), r["note"]))
+    out += _table(["단계", "시작(UTC)", "끝(UTC)", "이번 호출에서 함", "이전 호출 재사용", "상태", "비고"], table)
+    out += ["", "### 실행 이력(`stages/runs.jsonl`)", ""]
+    rows = []
+    for r in m["runs"]:
+        status = {"running": "running(끝 기록 없음, 중간 종료)"}.get(r.get("status"), r.get("status"))
+        rows.append((r["run_id"], r.get("started_at"), _when(r.get("ended_at")), status,
+                     {True: "예", False: "아니오"}.get(r.get("nas_complete"), "미상"),
+                     ", ".join(r.get("skipped_stages") or []) or "없음", "예" if r.get("render_only") else "아니오"))
+    out += _table(["실행", "시작", "끝", "상태", "NAS 완료", "재사용 단계", "render-only"], rows)
+    out += ["", f"- {m['runs_note']}", ""]
+    return out
+
+
 def _render_report(summary: Mapping[str, Any]) -> str:
     nas, remote = summary["nas"], summary["remote"]
     totals = nas["totals"]
-    out = ["# NAS·OneDrive 산출물 인벤토리", "",
-           f"- 측정 시작: {summary['measured']['started_at']} (UTC)",
-           f"- 측정 끝: {summary['measured']['finished_at']} (UTC)",
-           f"- 원격 측정 host: {summary['measured']['host'] or '없음'}",
-           f"- 상태: {'완료' if not summary['incomplete'] else '미완료 항목 있음'}", ""]
+    out = ["# NAS·OneDrive 산출물 인벤토리", ""] + _measurement_head(summary)
+    out += [f"- 원격 측정 host: {summary['measured']['host'] or '없음'}",
+            f"- 상태: {'완료' if not summary['incomplete'] else '미완료 항목 있음'}", ""]
+    out += _measurement_section(summary["measurement"])
     if summary["incomplete"]:
         out += ["## 미완료 항목", ""] + [f"- {item}" for item in summary["incomplete"]] + [""]
     scope = summary["scope"]
@@ -1655,16 +2005,24 @@ def _render_report(summary: Mapping[str, Any]) -> str:
             slot[0] += row["files"]
             slot[1] += row["bytes"]
     if kinds:
-        out += ["### 원시 후보 종류별", ""] + _table(["종류", "파일", "바이트"],
-                                                   [(k, v[0], _fmt_bytes(v[1])) for k, v in sorted(kinds.items())]) + [""]
+        cand = totals["candidates"]
+        out += ["### 원시 종류별(전체 원시 파일)", ""] + _table(["종류", "파일", "바이트"],
+                                                           [(k, v[0], _fmt_bytes(v[1])) for k, v in sorted(kinds.items())])
+        out += ["", f"- 원시 종류 전체 합계: {sum(v[0] for v in kinds.values()):,}개, "
+                    f"{_fmt_bytes(sum(v[1] for v in kinds.values()))}(위 표는 후보로 묶이지 않은 원시 파일도 센다)",
+                f"- 이동 후보 집합(낱개 {cand['files']:,}개 + 묶음 {cand['groups']:,}개) 합계: {_fmt_bytes(cand['bytes'])}", ""]
     size_only = summary["size_only"]
     out += ["## 3. 크기만 잰 보관처(이동 목록·해시 제외)", ""]
     out += (_table(["폴더", "파일", "바이트", "읽지 못한 경로"],
                    [(r["root"], r["files"], _fmt_bytes(r["bytes"]), r["unreadable_paths"]) for r in size_only["roots"]])
             if size_only["roots"] else [f"측정 없음({size_only['status']})."])
     out += ["", "## 4. 원격(OneDrive artifact_backup)", ""]
-    if remote["status"] != "measured":
-        out += [f"**미완료** — 원격 상태: {remote['status']}, 이유: {remote.get('reason') or '일부 접두 미측정'}", ""]
+    if remote["status"] == "partial":
+        names = ", ".join(f"{p['prefix']}({p['status']}{': ' + str(p['reason']) if p.get('reason') else ''})"
+                          for p in remote["unfinished_prefixes"]) or "없음"
+        out += [f"**미완료** — 일부 접두({remote['measured_prefixes']}/{remote['total_prefixes']}) 측정, 미완료 접두: {names}", ""]
+    elif remote["status"] != "measured":
+        out += [f"**미완료** — 원격 상태: {remote['status']}, 이유: {remote.get('reason') or '사유 미기록'}", ""]
     if remote["prefixes"]:
         out += _table(["접두", "종류", "상태", "파일", "바이트", "이유"],
                       [(p["prefix"], p["kind"], p["status"], p.get("files", "미측정"),
@@ -1681,11 +2039,20 @@ def _render_report(summary: Mapping[str, Any]) -> str:
     out += ([f"- {json.dumps(account, sort_keys=True)}"] if account else ["- 미완료: 측정하지 못했다"])
     out += ["", "## 5. 비교(NAS 백업 대상 ↔ 원격)", ""]
     compare = summary["compare"]
-    if compare["status"] == "measured":
+    if compare["status"] in ("measured", "partial"):
+        if compare["status"] == "partial":
+            out += [f"**미완료(일부 비교)** — 측정된 접두 {len(compare['compared_prefixes'])}개만 비교, "
+                    f"미완료 접두 {len(compare['excluded_prefixes'])}개 제외. 제외한 접두는 0이나 과거 값으로 채우지 않았다.",
+                    "- 비교한 접두: " + (", ".join(compare["compared_prefixes"]) or "없음"),
+                    "- 제외한 접두(미완료): " + ", ".join(
+                        f"{e['prefix']}({e['status']}{': ' + str(e['reason']) if e.get('reason') else ''})"
+                        for e in compare["excluded_prefixes"]), ""]
         out += [f"- NAS에만 있음(nas-only, 누락): {compare['nas_only']:,}개, {_fmt_bytes(compare['nas_only_bytes'])}",
                 f"- 원격에만 있음(remote-only): {compare['remote_only']:,}개, {_fmt_bytes(compare['remote_only_bytes'])}",
                 f"- 크기 다름(size-diff): {compare['size_diff']:,}개", f"- 같음: {compare['same']:,}개",
                 "- 규칙 재현은 근사다. 차이는 위 숫자로 드러난다."]
+        if compare["status"] == "partial":
+            out += ["- 위 숫자는 비교한 접두만의 값이다. 제외한 접두의 누락·중복은 이 보고서로 알 수 없다."]
     else:
         out += [f"**미완료** — {compare['reason']}"]
     base = summary["baseline_2026_11"]
@@ -1696,7 +2063,8 @@ def _render_report(summary: Mapping[str, Any]) -> str:
     ml = summary["move_list"]
     out += [f"- 행 {ml['rows']}개: 이동 후보 {ml['movable_rows']}개({_fmt_bytes(ml['movable_bytes'])}), "
             f"보류 {ml['held_rows']}개({_fmt_bytes(ml['held_bytes'])})",
-            f"- 보류 사유: {json.dumps(ml['hold_reasons'], ensure_ascii=False, sort_keys=True)}",
+            f"- {_hold_summary_line(ml)}",
+            f"- 보류 사유별 행 수: {json.dumps(ml['hold_reasons'], ensure_ascii=False, sort_keys=True)}",
             "- 이번 작업은 읽기와 해시만 했다. 실제 이동·삭제는 없다. 자세한 행은 `move-list.md`."]
     return "\n".join(out) + "\n"
 
@@ -1716,12 +2084,16 @@ def _render_move_list_md(summary: Mapping[str, Any], moved: Mapping[str, Any]) -
            "> **실행 전 확인(원격 보존 위험)**: 원본을 옮긴 뒤 다음 `sync --backup-dir`가 돌면 원격 `artifact_backup`의 "
            "사본이 휴지통(`artifact_backup_trash`)으로 가고 90일 뒤 비워진다. 사용자 확인이 먼저다.",
            "> **이번에는 아무것도 이동·삭제하지 않았다.** 이 문서는 읽기와 해시 결과만 담는다.", "",
-           f"- 측정 끝: {summary['measured']['finished_at']} (UTC)",
+           f"- 이번 호출 측정 끝: {summary['measured']['finished_at']} (UTC)"
+           f"{' (보고서만 다시 만듦: --render-only)' if summary['measured'].get('render_only') else ''}"
+           f" / NAS 목록 {summary['measurement']['nas_listing_at']['finished_at'] or '미상'}"
+           f" / 해시 종료 {summary['measurement']['hash_finished_at'] or '미상'} (UTC)",
            f"- 목적지 루트: `{ml['db_root']}`(존재: {'예' if ml['db_root_exists'] else '아니오 — 가장 가까운 상위 폴더의 장치로 비교'})",
            f"- 같은 파일시스템 행: {ml['same_filesystem_rows']}개, 다른 장치(보류) 행: {ml['cross_filesystem_rows']}개",
            f"- 행 {ml['rows']}개: 이동 후보 {ml['movable_rows']}개({_fmt_bytes(ml['movable_bytes'])}), "
            f"보류 {ml['held_rows']}개({_fmt_bytes(ml['held_bytes'])})",
-           f"- 보류 사유 수: {json.dumps(ml['hold_reasons'], ensure_ascii=False, sort_keys=True)}",
+           f"- {_hold_summary_line(ml)}",
+           f"- 보류 사유별 행 수: {json.dumps(ml['hold_reasons'], ensure_ascii=False, sort_keys=True)}",
            f"- 해석하지 못한 route 기록: {ml['unresolved_routes']}개(선언 출력 보류의 한계)",
            "- `not-hashed`는 해시 마감에 걸려 SHA256을 아직 못 구한 행이다. 다시 실행하면 이어서 한다.", ""]
     for title, selected in (("이동 후보", [r for r in rows if not r["hold"]]), ("보류", [r for r in rows if r["hold"]])):
@@ -1842,6 +2214,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p = sub.add_parser("inventory", help="scan, hash, move list and remote measure from a spec file; resumable")
     p.add_argument("--spec", required=True)
     p.add_argument("--deadline-seconds", type=float)
+    p.add_argument("--render-only", action="store_true",
+                   help="write the six report files again from finished stage results; no walk, hash or remote call")
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     try:
         return _run(args)
@@ -1861,7 +2235,7 @@ def _roots(args: argparse.Namespace) -> List[str]:
 
 def _run(args: argparse.Namespace) -> int:
     if args.command == "inventory":
-        result = inventory(load_spec(args.spec), deadline_seconds=args.deadline_seconds)
+        result = inventory(load_spec(args.spec), deadline_seconds=args.deadline_seconds, render_only=args.render_only)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0 if result["nas_complete"] else 3
     th = _thresholds(args)

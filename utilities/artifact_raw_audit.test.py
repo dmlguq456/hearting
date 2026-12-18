@@ -514,6 +514,7 @@ case "$verb" in
       *--dirs-only*) cat "$FAKE_DIR/dirs" ;;
       *) key=$(printf '%s' "$last" | tr '/: ' '___')
          [ "$FAKE_RCLONE_MODE" = "lsf-fail" ] && { echo "boom" >&2; exit 4; }
+         [ -f "$FAKE_DIR/hang-$key" ] && { cat "$FAKE_DIR/lsf-$key"; exec sleep 30; }
          cat "$FAKE_DIR/lsf-$key" ;;
     esac ;;
   *) echo "unexpected verb $verb" >&2; exit 9 ;;
@@ -762,6 +763,15 @@ class InventoryTests(RemoteFixture):
             self.assertNotIn(secret, json.dumps(summary))
         self.assertIn("비교 기준", text)
         self.assertIn("258.3", text)
+        self.assertIn("원시 종류별(전체 원시 파일)", text)
+        self.assertIn("이동 후보 집합(낱개", text)
+        self.assertIn("## 측정 시각", text)
+        ml = summary["move_list"]
+        self.assertEqual(ml["hold_reason_total"], sum(ml["hold_reasons"].values()))
+        self.assertEqual(sum(ml["held_rows_by_reason_count"].values()), ml["held_rows"])
+        self.assertIn(f"보류 행 {ml['held_rows']}개, 보류 사유 합 {ml['hold_reason_total']}건", text)
+        self.assertIn(f"보류 행 {ml['held_rows']}개, 보류 사유 합 {ml['hold_reason_total']}건",
+                      (self.report_out / "move-list.md").read_text(encoding="utf-8"))
         md = (self.report_out / "move-list.md").read_text(encoding="utf-8")
         for needle in ("원격 보존 위험", "90일", "사용자 확인이 먼저", "이동·삭제하지 않았다", "같은 파일시스템", "SHA256"):
             self.assertIn(needle, md)
@@ -814,6 +824,130 @@ class InventoryTests(RemoteFixture):
                 for line in (self.report_out / name).read_text(encoding="utf-8").splitlines()]
         self.assertTrue(all(r["sha256"] for r in rows))
         self.assertFalse([r for r in rows if "not-hashed" in r["hold"]])
+
+    def stage_row(self, summary, name):
+        return next(r for r in summary["measurement"]["stages"] if r["stage"] == name)
+
+    def test_report_names_each_stage_time_and_both_runs_after_a_deadline_then_a_resume(self):
+        self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path), "--deadline-seconds", "1e-9"]), 3)
+        first = self.summary()
+        self.assertTrue(self.stage_row(first, "hash")["this_call"])
+        self.assertEqual(self.stage_row(first, "hash")["status"], "incomplete")
+        self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path)]), 0)
+        summary = self.summary()
+        scan, hash_row, remote = (self.stage_row(summary, n) for n in ("scan-targets", "hash", "remote"))
+        self.assertTrue(scan["reused"] and not scan["this_call"])            # first call's scan
+        self.assertTrue(scan["started_at"] and scan["finished_at"])
+        self.assertTrue(hash_row["this_call"] and hash_row["finished_at"] and hash_row["started_at"])
+        self.assertTrue(remote["reused"] and remote["finished_at"], remote)   # measured in the first call
+        self.assertNotEqual(summary["measurement"]["this_call"]["run_id"], first["measurement"]["this_call"]["run_id"])
+        runs = summary["measurement"]["runs"]
+        self.assertEqual(len(runs), 2)
+        self.assertEqual([r["status"] for r in runs], ["incomplete", "complete"])
+        self.assertIn("scan-targets", runs[1]["skipped_stages"])
+        lines = (self.raw_out / "stages" / "runs.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([json.loads(line)["status"] for line in lines], ["running", "incomplete", "running", "complete"])
+        text = (self.report_out / "inventory-report.md").read_text(encoding="utf-8")
+        self.assertIn("## 측정 시각", text)
+        self.assertIn("예(이전 호출)", text)
+        self.assertIn(runs[0]["run_id"], text)
+        self.assertIn(runs[1]["run_id"], text)
+        self.assertIn("이번 호출", text)
+        self.assertIn(f"NAS 목록 시각(scan-targets): {scan['started_at']} ~ {scan['finished_at']}", text)
+        self.assertIn(f"해시 종료 시각: {hash_row['finished_at']}", text)
+
+    def test_a_killed_call_leaves_a_running_row_and_a_failed_one_is_recorded(self):
+        with mock.patch.object(A, "hash_candidates", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                A.inventory(A.load_spec(self.spec_path), now=FAR_FUTURE)
+        rows = [json.loads(line) for line in (self.raw_out / "stages" / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["status"] for r in rows], ["running", "failed"])
+        self.assertIn("boom", rows[1]["error"])
+        self.assertEqual(rows[0]["run_id"], rows[1]["run_id"])
+
+    def partial_remote(self):
+        (self.fake / "hang-onedrive_artifact_backup_NN_Zoo_ProjB").write_text("")
+        spec = self.write_spec()
+        spec["remote"]["prefix_timeout"] = 2
+        self.spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    def test_partial_remote_compares_only_the_measured_prefixes_and_names_the_rest(self):
+        full_raw, full_report = self.tmp / "full" / "raw", self.tmp / "full" / "report"
+        self.write_spec(raw_out=str(full_raw), report_out=str(full_report))
+        A.inventory(A.load_spec(self.spec_path), now=FAR_FUTURE)
+        full = json.loads((full_report / "inventory-summary.json").read_text(encoding="utf-8"))["compare"]
+        self.assertEqual(full["status"], "measured")
+        self.write_spec()
+        self.partial_remote()
+        result = A.inventory(A.load_spec(self.spec_path), now=FAR_FUTURE)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertTrue(result["nas_complete"])
+        summary = self.summary()
+        remote, compare = summary["remote"], summary["compare"]
+        self.assertEqual(remote["status"], "partial")
+        self.assertEqual((remote["measured_prefixes"], remote["total_prefixes"]), (3, 4))
+        self.assertEqual([p["prefix"] for p in remote["unfinished_prefixes"]], ["NN_Zoo/ProjB"])
+        self.assertEqual(compare["status"], "partial")
+        self.assertEqual(sorted(compare["compared_prefixes"]), ["NN_Zoo/ProjA", "NN_Zoo/ProjAlias", "OnlyRemote"])
+        self.assertEqual([(e["prefix"], e["status"]) for e in compare["excluded_prefixes"]], [("NN_Zoo/ProjB", "partial")])
+        # ProjB's NAS-only file and its remote-only q.md are out of the counts, nothing was filled in
+        self.assertEqual(compare["remote_only"], full["remote_only"] - 1)
+        self.assertLess(compare["nas_only"], full["nas_only"])
+        self.assertEqual((compare["size_diff"], compare["same"]), (full["size_diff"], full["same"]))
+        text = (self.report_out / "inventory-report.md").read_text(encoding="utf-8")
+        self.assertIn("일부 접두(3/4) 측정, 미완료 접두: NN_Zoo/ProjB(partial: timeout)", text)
+        self.assertIn("측정된 접두 3개만 비교, 미완료 접두 1개 제외", text)
+        self.assertNotIn("미완료: unmeasured", text)
+        self.assertIn("일부 접두(3/4) 측정", " ".join(summary["incomplete"]))
+        self.assertEqual(sum(1 for item in summary["incomplete"] if item.startswith("원격")), 1)
+        # a partial comparison is never marked, so it cannot be reused for a later full measure
+        self.assertIsNone(A._Stages(self.raw_out).get("compare"))
+
+    def raw_state(self):
+        return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in self.raw_out.rglob("*")
+                if p.is_file() and p.parent.name != "compare" and p.name != "runs.jsonl" and "work" not in p.parts}
+
+    def test_render_only_rewrites_the_reports_without_walking_hashing_or_calling_the_remote(self):
+        self.partial_remote()
+        A.inventory(A.load_spec(self.spec_path), now=FAR_FUTURE)
+        before_raw, before_zoo, verbs = self.raw_state(), tree_state(self.zoo), self.verbs()
+        for name in A.INVENTORY_FILES:
+            (self.report_out / name).unlink()
+        guards = [mock.patch.object(A, name, side_effect=AssertionError(name))
+                  for name in ("walk", "scan", "hash_candidates", "move_list", "remote_measure", "_start_remote", "_finish_remote")]
+        for guard in guards:
+            guard.start()
+            self.addCleanup(guard.stop)
+        with mock.patch.dict(os.environ, {"FAKE_SSH_MODE": "unreachable"}):
+            self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path), "--render-only"]), 0)
+        self.assertEqual(self.verbs(), verbs)                      # no second rclone call, no ssh
+        self.assertEqual(self.raw_state(), before_raw)             # hashes, lists, move-list rows untouched
+        self.assertEqual(tree_state(self.zoo), before_zoo)
+        for name in A.INVENTORY_FILES:
+            self.assertTrue((self.report_out / name).is_file(), name)
+        summary = self.summary()
+        self.assertEqual(summary["remote"]["status"], "partial")
+        self.assertEqual(summary["compare"]["status"], "partial")
+        self.assertTrue(summary["measured"]["render_only"])
+        runs = summary["measurement"]["runs"]
+        self.assertEqual([bool(r["render_only"]) for r in runs], [False, True])
+        for name in ("scan-targets", "hash", "move-list", "remote"):
+            row = self.stage_row(summary, name)
+            self.assertTrue(row["reused"] and not row["this_call"], name)
+        self.assertTrue(self.stage_row(summary, "remote")["started_at"])
+        text = (self.report_out / "inventory-report.md").read_text(encoding="utf-8")
+        self.assertIn("--render-only", text)
+        self.assertIn("일부 접두(3/4) 측정", text)
+
+    def test_render_only_without_finished_stages_writes_nothing_and_exits_2(self):
+        self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path), "--render-only"]), 2)
+        self.assertFalse(self.raw_out.exists())
+        self.assertFalse(self.report_out.exists())
+        # scan done but hash not finished: still refused, reports not written
+        self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path), "--deadline-seconds", "1e-9"]), 3)
+        (self.report_out / "inventory-report.md").unlink()
+        self.assertEqual(A.main(["inventory", "--spec", str(self.spec_path), "--render-only"]), 2)
+        self.assertFalse((self.report_out / "inventory-report.md").exists())
 
     def test_write_root_inside_an_audited_root_is_refused_before_anything_is_written(self):
         self.write_spec(raw_out=str(self.zoo / "ProjB" / ".agent_reports" / "inv"))
