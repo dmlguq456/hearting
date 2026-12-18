@@ -14,14 +14,23 @@ Neither table is part of ``RECORD_COLS``, v2 operations, export, dump or rebuild
 ``PRAGMA user_version`` is not raised, so an older release opening the same store
 ignores them.  Every function takes ``mem`` (the loaded ``mem`` module) and an open
 connection; nothing here imports ``mem``.
+
+memory-system D-94 adds reading notes: lines the automatic outputs already chose get their
+inferred topics and confirmed replacement count, and a text ``recall`` gets a separate related
+section.  Nothing here selects, ranks, adds or removes a record of those outputs.  D-95 adds
+``graph``: an anonymous relation file for a viewing app (file-local numbers and fixed words only).
 """
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 import datetime
+import errno
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import secrets
 import sqlite3
 
 import duplicate_candidates
@@ -52,6 +61,25 @@ DATE_RES = tuple(re.compile(p) for p in (
     r"^\d{4}([-./]\d{1,2}){0,2}$", r"^\d{1,2}[-./]\d{1,2}$", r"^\d{4}년", r"^\d{1,2}월(\s?\d{1,2}일)?$",
     r"^(19|20)\d{6}$"))
 TYPE_ORDER = ("decision", "user-correction", "preference", "unresolved-obligation", "artifact-pointer")
+# Reading notes and related records (D-94).
+NOTE_TOPICS = 2
+RELATED_LIMIT = 3
+RELATED_TOPICS = 3
+RELATED_SCAN = 64
+TOPIC_DISPLAY_MAX = 60
+HISTORY_TYPE_WORDS = ("decision", "user-correction", "unresolved-obligation", "artifact-pointer", "lesson",
+                      "feedback", "convention", "thread", "handoff")
+_HANDLE_RE = re.compile(r"_([0-9a-f]{6})$")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_ID_CHUNK = 500
+# Relation file for a viewing app (D-95).
+GRAPH_VERSION = 1
+GRAPH_STATES = ("active", "superseded")
+GRAPH_KINDS = ("replaced_by", "related", "topic")
+GRAPH_BASES = ("confirmed", "inferred")
+_GRAPH_RECORD_RE = re.compile(r"^R[1-9][0-9]*$")
+_GRAPH_TOPIC_RE = re.compile(r"^T[1-9][0-9]*$")
+_NO_HARD_LINK = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK, errno.ENOSYS}
 
 _SCHEMA = (
     f"""CREATE TABLE IF NOT EXISTS {INFERRED_TABLE} (
@@ -178,8 +206,9 @@ def _value_key(kind: str, value: str) -> str:
     return " ".join(value.split()).casefold() if kind == KIND_TOPIC else value
 
 
-def _valid_rows(con, rid, kind=None):
-    """Rows of ``rid`` bound to its current fingerprint (candidate rows also to the target's)."""
+def _valid_rows(con, rid, kind=None, project=None):
+    """Rows of ``rid`` bound to its current fingerprint (candidate rows also to the target's);
+    ``project`` keeps only the rows written for that project."""
     if not tables_exist(con):
         return []
     current = record_basis(con, rid)
@@ -190,6 +219,9 @@ def _valid_rows(con, rid, kind=None):
     if kind:
         sql += " AND kind=?"
         params.append(kind)
+    if project is not None:
+        sql += " AND project_key=?"
+        params.append(project)
     out = []
     for row_kind, value, key, batch, target_basis in con.execute(sql + " ORDER BY created, batch", params):
         if row_kind == KIND_CANDIDATE and record_basis(con, value) != target_basis:
@@ -835,3 +867,426 @@ def report(mem, con, project, *, split="2026-12-10", recent="2026-12-15") -> dic
         groupsMultiType=sum(len({rows[k]['type'] for k in m}) > 1 for m in groups.values()),
         groupsWithPast=with_past)
     return {"legacy": legacy, "structure": structure}
+
+
+# ---------------------------------------------------------------------------
+# Reading notes and related records (D-94)
+# ---------------------------------------------------------------------------
+
+def _chunks(ids):
+    ids = list(ids)
+    for start in range(0, len(ids), _ID_CHUNK):
+        yield ids[start:start + _ID_CHUNK]
+
+
+def fenced(mem, con, project, ids, *, allow_superseded=False) -> set:
+    """The ``ids`` that pass this project's structure fence, read by id (never a project scan).
+
+    ``allow_superseded`` admits a superseded row (history lines), as in ``history_visible_ids``."""
+    ids = [rid for rid in dict.fromkeys(ids) if isinstance(rid, str) and rid]
+    if not ids or not project:
+        return set()
+    case = duplicate_candidates.exclusion_case(mem, con, allow_superseded=allow_superseded)
+    out = set()
+    for chunk in _chunks(ids):
+        marks = ",".join("?" * len(chunk))
+        out.update(rid for (rid,) in con.execute(
+            f"SELECT r.id FROM records r WHERE r.id IN ({marks}) AND r.scope='project' AND r.cwd_origin=? "
+            f"AND ({case})=''", (*chunk, project, mem.today())))
+    return out
+
+
+def topic_key(name) -> str:
+    """The one key topics are compared by (authored, inferred and the relation file): whitespace
+    folded and casefolded, as the inferred table stores ``value_key``."""
+    return _value_key(KIND_TOPIC, name) if isinstance(name, str) else ""
+
+
+def display_topic(name) -> str:
+    """A topic name as a note shows it: control characters blanked, whitespace folded, never cut.
+    A name longer than ``TOPIC_DISPLAY_MAX`` is not shown at all (``""``)."""
+    if not isinstance(name, str):
+        return ""
+    text = " ".join(_CONTROL_RE.sub(" ", name).split())
+    return text if 0 < len(text) <= TOPIC_DISPLAY_MAX else ""
+
+
+def _note_topics(con, rid, project) -> list:
+    """``[(key, display)]`` of the valid inferred topics of ``rid`` written for ``project``, first
+    recorded first, one per key; a topic that cannot be shown is left out."""
+    if not tables_exist(con):
+        return []
+    out, seen = [], set()
+    for _kind, value, _key, _batch in _valid_rows(con, rid, KIND_TOPIC, project=project):
+        key, shown = topic_key(value), display_topic(value)
+        if not key or not shown or key in seen:
+            continue
+        seen.add(key)
+        out.append((key, shown))
+    return out
+
+
+def notes(mem, con, project, ids, *, history=True) -> dict:
+    """``{id: {"topics": [(key, display)], "replaces": (n, word)}}`` for the ``ids`` inside this
+    project's structure fence (an id outside gets no entry).
+
+    ``replaces`` counts the superseded records that name the id as their direct successor, when
+    both ends pass the fence (the earlier one as history); ``word`` is their shared type when it is
+    one of ``HISTORY_TYPE_WORDS``, else ``record``."""
+    ids = [rid for rid in dict.fromkeys(ids) if isinstance(rid, str) and rid]
+    passed = fenced(mem, con, project, ids)
+    inside = [rid for rid in ids if rid in passed]
+    out = {rid: {"topics": _note_topics(con, rid, project), "replaces": (0, "")} for rid in inside}
+    if history and inside:
+        case = duplicate_candidates.exclusion_case(mem, con, allow_superseded=True)
+        marks = ",".join("?" * len(inside))
+        earlier = defaultdict(list)
+        for newer, rtype in con.execute(
+                f"SELECT r.superseded_by, r.type FROM records r WHERE r.superseded_by IN ({marks}) "
+                f"AND r.id NOT IN ({marks}) AND r.status='superseded' AND r.scope='project' AND r.cwd_origin=? "
+                f"AND ({case})=''", (*inside, *inside, project, mem.today())):
+            earlier[newer].append(rtype)
+        for rid, types in earlier.items():
+            word = types[0] if len(set(types)) == 1 and types[0] in HISTORY_TYPE_WORDS else "record"
+            out[rid]["replaces"] = (len(types), word)
+    return out
+
+
+def shared_topics(notes_by_id, ids, limit=NOTE_TOPICS) -> list:
+    """``[(display, count)]``: topics two or more of ``ids`` share, most shared first, then the
+    first line that holds one, then the key; at most ``limit``."""
+    counts, first, shown = Counter(), {}, {}
+    for position, rid in enumerate(dict.fromkeys(ids)):
+        for key, display in (notes_by_id.get(rid) or {}).get("topics", ()):
+            counts[key] += 1
+            if key not in first:
+                first[key], shown[key] = position, display
+    keys = sorted((k for k, n in counts.items() if n >= 2), key=lambda k: (-counts[k], first[k], k))
+    return [(shown[k], counts[k]) for k in keys[:max(0, limit)]]
+
+
+def short_handle(rid) -> str:
+    """``…_<six hex>`` from the end of an id (a hash, never body words), else ``""``."""
+    found = _HANDLE_RE.search(rid) if isinstance(rid, str) else None
+    return "…_" + found.group(1) if found else ""
+
+
+def _plain(value) -> str:
+    text = " ".join(_CONTROL_RE.sub(" ", str(value or "")).split())
+    return text[:-1].rstrip() if text.endswith("…") else text
+
+
+def authored_title(mem, headline, body) -> str:
+    """The headline when someone wrote it, else ``""``.
+
+    A headline that is empty, equal to the one a write derives from the body, or a piece of the
+    body (a cut first line, a restored older headline) counts as taken from the body and is not
+    shown."""
+    head = _plain(headline)
+    if not head:
+        return ""
+    if head == _plain(mem._default_headline(body or "")) or head in _plain(body):
+        return ""
+    return _CONTROL_RE.sub(" ", str(headline)).strip()[:80]
+
+
+def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LIMIT) -> dict:
+    """Active current-project records sharing an inferred topic with the fenced ``seeds``.
+
+    Returns ``{"rows": [{"tier", "scope", "type", "handle", "topic", "title"}], "more": n,
+    "saturated": bool}``.  Topics: the seeds' valid inferred topics, seed order, at most
+    ``RELATED_TOPICS``.  Members: per topic the newest ``RELATED_SCAN`` active rows of this project
+    holding it as an inferred topic (valid fingerprint) or an authored one; a full window sets
+    ``saturated``.  ``exclude`` and the seeds are left out, the rest must pass the fence (and
+    ``tier``).  The first ``limit`` members with a short handle become rows; the others count in
+    ``more``."""
+    empty = {"rows": [], "more": 0, "saturated": False}
+    seeds = [rid for rid in dict.fromkeys(seeds) if isinstance(rid, str) and rid]
+    if not project or not seeds or not tables_exist(con):
+        return empty
+    passed = fenced(mem, con, project, seeds)
+    keys, shown = [], {}
+    for rid in seeds:
+        if rid not in passed:
+            continue
+        for key, display in _note_topics(con, rid, project):
+            if key not in shown and len(keys) < RELATED_TOPICS:
+                keys.append(key)
+                shown[key] = display
+    if not keys:
+        return empty
+    originals = defaultdict(set)
+    for chunk in _chunks([rid for rid in seeds if rid in passed]):
+        marks = ",".join("?" * len(chunk))
+        for (topics,) in con.execute(f"SELECT topics FROM records WHERE id IN ({marks})", chunk):
+            for raw in subject_topics(topics):
+                if topic_key(raw) in shown:
+                    originals[topic_key(raw)].add(raw.casefold())
+            for item in mem._normalize_capsule_list(topics):
+                if topic_key(item) in shown:
+                    originals[topic_key(item)].add(item.casefold())
+    found = defaultdict(list)   # id -> [(topic index, how, row basis)]
+    saturated = False
+    for index, key in enumerate(keys):
+        inferred_rows = con.execute(
+            f"SELECT si.record_id, si.basis FROM {INFERRED_TABLE} si JOIN records r ON r.id=si.record_id "
+            "WHERE si.kind=? AND si.value_key=? AND si.project_key=? AND r.status='active' AND r.scope='project' "
+            "AND r.cwd_origin=? ORDER BY r.updated DESC, r.id LIMIT ?",
+            (KIND_TOPIC, key, project, project, RELATED_SCAN)).fetchall()
+        names = sorted({key, *originals.get(key, ())})
+        marks = ",".join("?" * len(names))
+        authored_rows = con.execute(
+            f"SELECT DISTINCT rt.record_id, r.updated FROM record_topics rt JOIN records r ON r.id=rt.record_id "
+            f"WHERE rt.topic IN ({marks}) AND r.status='active' AND r.scope='project' AND r.cwd_origin=? "
+            "ORDER BY r.updated DESC, rt.record_id LIMIT ?", (*names, project, RELATED_SCAN)).fetchall()
+        if len(inferred_rows) >= RELATED_SCAN or len(authored_rows) >= RELATED_SCAN:
+            saturated = True
+        for rid, basis in inferred_rows:
+            found[rid].append((index, "inferred", basis))
+        for rid, _updated in authored_rows:
+            found[rid].append((index, "authored", None))
+    left_out = set(exclude) | set(seeds)
+    wanted = [rid for rid in found if rid not in left_out]
+    passed_members = fenced(mem, con, project, wanted)
+    members = []
+    for chunk in _chunks([rid for rid in wanted if rid in passed_members]):
+        marks = ",".join("?" * len(chunk))
+        for (rid, rtier, rscope, rtype, headline, body, updated, topics, cwd_origin, refs) in con.execute(
+                "SELECT id, tier, scope, type, headline, body, updated, topics, cwd_origin, artifact_refs "
+                f"FROM records WHERE id IN ({marks})", chunk):
+            if tier and rtier != tier:
+                continue
+            basis = basis_of_values(cwd_origin, rscope, rtype, headline, body, refs)
+            authored_keys = {topic_key(t) for t in subject_topics(topics)}
+            places = [index for index, how, row_basis in found[rid]
+                      if (how == "inferred" and row_basis == basis) or (how == "authored" and keys[index] in authored_keys)]
+            if not places:
+                continue
+            index = min(places)
+            members.append({"id": rid, "index": index, "updated": updated or "", "tier": rtier, "scope": rscope,
+                            "type": rtype, "handle": short_handle(rid), "topic": shown[keys[index]],
+                            "title": authored_title(mem, headline, body)})
+    members.sort(key=lambda m: m["id"])
+    members.sort(key=lambda m: m["updated"], reverse=True)
+    members.sort(key=lambda m: m["index"])
+    rows, more = [], 0
+    for member in members:
+        if member["handle"] and len(rows) < limit:
+            rows.append({k: member[k] for k in ("tier", "scope", "type", "handle", "topic", "title")})
+        else:
+            more += 1
+    return {"rows": rows, "more": more, "saturated": saturated}
+
+
+# ---------------------------------------------------------------------------
+# Relation file for a viewing app (D-95)
+# ---------------------------------------------------------------------------
+
+def graph(mem, con, project, *, rng=None) -> tuple:
+    """``(doc, private)``: this project's relations with file-local numbers only.
+
+    Records: the current ones (structure fence) and the past ones their replacement chains reach
+    (history fence at both ends).  Edges: confirmed replacement (older → newer), explicit links
+    (``related:``/bare id, both ends included, confirmed), inferred candidates (valid rows, both ends
+    current, left out when an explicit link joins the pair), topic membership of current records
+    (authored confirmed, inferred inferred; one topic per key).  Numbers are a fresh random
+    permutation (``secrets.SystemRandom`` unless ``rng`` is given); lists follow the numbers.
+    ``private`` maps the real ids and topic keys to their numbers and never leaves the process."""
+    rng = rng or secrets.SystemRandom()
+    active = fence_ids(mem, con, project)
+    hist = history_visible_ids(mem, con, project)
+    older_of = defaultdict(list)
+    for rid, newer in con.execute("SELECT id, superseded_by FROM records WHERE status='superseded' "
+                                  "AND scope='project' AND cwd_origin=?", (project,)):
+        if rid in hist and newer and newer != rid:
+            older_of[newer].append(rid)
+    included, frontier = set(active), list(active)
+    replaced = set()
+    while frontier:
+        nxt = []
+        for newer in frontier:
+            for older in older_of.get(newer, ()):
+                replaced.add((older, newer))
+                if older not in included:
+                    included.add(older)
+                    nxt.append(older)
+        frontier = nxt
+    edges = {(old, new, "replaced_by", "confirmed") for old, new in replaced}
+    explicit = set()
+    authored = defaultdict(set)
+    for chunk in _chunks(sorted(included)):
+        marks = ",".join("?" * len(chunk))
+        for rid, links, topics in con.execute(f"SELECT id, links, topics FROM records WHERE id IN ({marks})", chunk):
+            parts = split_links(links)
+            for target in dict.fromkeys(parts["related"] + parts["bare"]):
+                if target != rid and target in included:
+                    edges.add((rid, target, "related", "confirmed"))
+                    explicit.add(frozenset((rid, target)))
+            if rid in active:
+                for name in subject_topics(topics):
+                    key = topic_key(name)
+                    if key:
+                        authored[rid].add(key)
+    members = defaultdict(set)
+    for rid, keys in authored.items():
+        for key in keys:
+            members[key].add((rid, "confirmed"))
+    if tables_exist(con):
+        for name, ids in inferred_members(mem, con, project, visible=active).items():
+            key = topic_key(name)
+            for rid in ids:
+                if key and key not in authored.get(rid, ()):
+                    members[key].add((rid, "inferred"))
+        basis_cache = {}
+
+        def basis(rid):
+            if rid not in basis_cache:
+                basis_cache[rid] = record_basis(con, rid)
+            return basis_cache[rid]
+
+        seen_pairs = set()
+        for rid, target, row_basis, target_basis in con.execute(
+                f"SELECT record_id, value, basis, target_basis FROM {INFERRED_TABLE} WHERE kind=? AND project_key=? "
+                "ORDER BY created, batch, record_id, value", (KIND_CANDIDATE, project)):
+            pair = frozenset((rid, target))
+            if (rid == target or rid not in active or target not in active or pair in explicit
+                    or pair in seen_pairs or basis(rid) != row_basis or basis(target) != target_basis):
+                continue
+            seen_pairs.add(pair)
+            edges.add((rid, target, "related", "inferred"))
+    order = sorted(included)
+    rng.shuffle(order)
+    rnum = {rid: f"R{index}" for index, rid in enumerate(order, 1)}
+    keys = sorted(members)
+    rng.shuffle(keys)
+    tnum = {key: f"T{index}" for index, key in enumerate(keys, 1)}
+    for key, held in members.items():
+        for rid, basis_word in held:
+            edges.add((rid, key, "topic", basis_word))
+    out_edges = []
+    for source, target, kind, basis_word in edges:
+        out_edges.append({"source": rnum[source], "target": tnum[target] if kind == "topic" else rnum[target],
+                          "kind": kind, "basis": basis_word})
+    out_edges.sort(key=lambda e: (GRAPH_KINDS.index(e["kind"]), int(e["source"][1:]), e["target"][0],
+                                  int(e["target"][1:]), e["basis"]))
+    doc = {"version": GRAPH_VERSION,
+           "topics": [{"id": f"T{index}"} for index in range(1, len(keys) + 1)],
+           "records": [{"id": f"R{index}", "state": "active" if rid in active else "superseded"}
+                       for index, rid in enumerate(order, 1)],
+           "edges": out_edges}
+    return doc, {"records": rnum, "topics": tnum}
+
+
+def graph_problems(doc) -> list:
+    """What makes ``doc`` other than the version-1 relation file (empty when it is one)."""
+    if not isinstance(doc, dict) or set(doc) != {"version", "topics", "records", "edges"}:
+        return ["top-level keys"]
+    problems = []
+    if type(doc["version"]) is not int or doc["version"] != GRAPH_VERSION:
+        problems.append("version")
+    known = {}
+    states = {}
+    for name, pattern, fields in (("topics", _GRAPH_TOPIC_RE, {"id"}), ("records", _GRAPH_RECORD_RE, {"id", "state"})):
+        items = doc[name]
+        if not isinstance(items, list):
+            problems.append(f"{name} not a list")
+            known[name] = set()
+            continue
+        numbers = []
+        for item in items:
+            if (not isinstance(item, dict) or set(item) != fields or not isinstance(item.get("id"), str)
+                    or not pattern.match(item["id"])):
+                problems.append(f"{name} item")
+                continue
+            if name == "records":
+                if item["state"] not in GRAPH_STATES:
+                    problems.append("record state")
+                states[item["id"]] = item["state"]
+            numbers.append(int(item["id"][1:]))
+        if numbers != list(range(1, len(numbers) + 1)):
+            problems.append(f"{name} numbering")
+        known[name] = {item["id"] for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)}
+    edges = doc["edges"]
+    if not isinstance(edges, list):
+        return problems + ["edges not a list"]
+    seen = set()
+    for edge in edges:
+        if (not isinstance(edge, dict) or set(edge) != {"source", "target", "kind", "basis"}
+                or not all(isinstance(value, str) for value in edge.values())):
+            problems.append("edge item")
+            continue
+        if edge["kind"] not in GRAPH_KINDS or edge["basis"] not in GRAPH_BASES:
+            problems.append("edge vocabulary")
+            continue
+        if edge["source"] not in known.get("records", ()):
+            problems.append("edge source")
+        targets = known.get("topics", ()) if edge["kind"] == "topic" else known.get("records", ())
+        if edge["target"] not in targets:
+            problems.append("edge target")
+        if edge["kind"] != "topic" and edge["source"] == edge["target"]:
+            problems.append("edge loop")
+        if edge["kind"] == "replaced_by" and (edge["basis"] != "confirmed" or states.get(edge["source"]) != "superseded"):
+            problems.append("replacement edge")
+        if edge["kind"] == "topic" and states.get(edge["source"]) != "active":
+            problems.append("topic edge on a past record")
+        key = (edge["source"], edge["target"], edge["kind"], edge["basis"])
+        if key in seen:
+            problems.append("edge duplicate")
+        seen.add(key)
+    return problems
+
+
+def _write_new(path, data, flags):
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
+
+
+def write_new_private(path, data: bytes) -> Path:
+    """Write ``data`` to a new 0600 file at ``path``; an existing path (file, link or folder) is never
+    replaced and a failed write leaves no partial file.  Written to a private temp file first and
+    linked into place; where the file system has no hard links, ``path`` is created exclusively and
+    removed again when its write fails."""
+    path = Path(path).expanduser()
+    if os.path.lexists(path):
+        raise FileExistsError(errno.EEXIST, "already exists", str(path))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except FileExistsError:  # a file stands where the folder should be: not "the target exists"
+        raise NotADirectoryError(errno.ENOTDIR, "the parent is not a folder", str(path.parent)) from None
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        _write_new(tmp, data, flags)
+        try:
+            os.link(tmp, path, follow_symlinks=False)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if exc.errno not in _NO_HARD_LINK:
+                raise
+            try:
+                _write_new(path, data, flags)
+            except FileExistsError:
+                raise
+            except BaseException:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                raise
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+    return path
