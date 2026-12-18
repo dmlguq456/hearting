@@ -1259,7 +1259,10 @@ def write_new_private(path, data: bytes) -> Path:
     path = Path(path).expanduser()
     if os.path.lexists(path):
         raise FileExistsError(errno.EEXIST, "already exists", str(path))
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except FileExistsError:  # a file stands where the folder should be: not "the target exists"
+        raise NotADirectoryError(errno.ENOTDIR, "the parent is not a folder", str(path.parent)) from None
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:

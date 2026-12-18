@@ -376,6 +376,12 @@ class GraphFileTest(GraphCase):
         self.assertEqual((denied.returncode, denied.stdout), (1, ""))
         self.assertRegex(denied.stderr, r"^\[graph\] not written: PermissionError: ")
         self.assertEqual(list(locked.iterdir()), [])
+        blocker = self.work / "a-file"
+        blocker.write_text("not a folder\n")
+        under_file = self.mem("structure", "graph", "--out", str(blocker / "g.json"))
+        self.assertEqual((under_file.returncode, under_file.stdout), (1, ""))
+        self.assertRegex(under_file.stderr, r"^\[graph\] not written: NotADirectoryError: ")
+        self.assertEqual(blocker.read_text(), "not a folder\n")
         forced = self.iso.run([sys.executable, "-c", (
             "import sys; memdir, out = sys.argv[1], sys.argv[2]; sys.path.insert(0, memdir); import structure; "
             "structure.graph_problems = lambda doc: ['forced']; import runpy; "
