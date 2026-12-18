@@ -11763,7 +11763,7 @@ def _cli_main():
 
     sub.add_parser("curate-snapshot",
                    help="Read-only current-project durable/working snapshot and signals")
-    ta = sub.add_parser("tidy-apply", help="Apply a session-tidy actions_v1.json (add/supersede/reinforce only)")
+    ta = sub.add_parser("tidy-apply", help="Apply a session-tidy actions_v1.json (add/supersede/reinforce/classify)")
     ta.add_argument("actions")
     ta.add_argument("--input", default=None, help="input_v1.json carrying the user's choices")
     ta.add_argument("--cwd", default=None, help="project folder (default: input cwd or current)")
@@ -11772,7 +11772,8 @@ def _cli_main():
     tu.add_argument("--classification-only", action="store_true",
                     help="Remove only this batch's inferred classification in this project (records unchanged)")
     stc = sub.add_parser("structure", help="Memory structure report and classification batches (read-only)")
-    stc_sub = stc.add_subparsers(dest="structure_cmd", required=True)
+    stc_sub = stc.add_subparsers(dest="structure_cmd", required=True,
+                                 parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False))
     stc_report = stc_sub.add_parser("report", help="Topic, history, link and unclassified counts (no ids or text)")
     stc_report.add_argument("--json", action="store_true")
     stc_report.add_argument("--split", default="2026-12-10")

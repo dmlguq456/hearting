@@ -921,6 +921,14 @@ class PreserveTest(StructureCase):
 class ReportTest(StructureCase):
     """T9/T12: integer report matching hand counts and the measurement script."""
 
+    def test_structure_subcommands_require_full_option_names(self):
+        self.seed("Record for testing the structure command.")
+        for command, short, full in (("report", "--js", "--json"),
+                                     ("select", "--include-rev", "--include-reviewed")):
+            with self.subTest(command=command):
+                self.assertEqual(self.mem("structure", command, short).returncode, 2)
+                self.ok("structure", command, full)
+
     def test_report_counts_are_fixed_and_carry_no_identifiers(self):
         authored = self.seed("Authored subject record.", "--topic", "known-subject")
         routed = self.seed("Routing label only record.", "--topic", "unit:ops/x")
