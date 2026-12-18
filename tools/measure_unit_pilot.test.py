@@ -232,8 +232,8 @@ class MeasureTest(Fixture):
 
 # A line the form review marked as exposed when moved below must stay in the musts section.
 MUSTS = {
-    "qa/code-review": ("Read-only", "spec/pipeline_state.yaml", "Round 1 — front-load", "Round ≥ 2 — closure check",
-                       "Never fail a round on a", "Verdict tokens:", "they are not caps", "Unchanged code is NOT a review target",
+    "qa/code-review": ("Read-only", "spec/pipeline_state.yaml", "**Round 1.** Block (🔴) only reproducible findings", "Round ≥ 2 — closure check",
+                       "`late` ones that meet the bar", "Verdict tokens:", "they are not caps", "Unchanged code is NOT a review target",
                        "A PASS remains attached to the content it reviewed", "reusing command evidence never substitutes"),
     "qa/test": ("stop-on-failure", "Handed-over checks", "Never remove or relocate an existing reviewer", "runtime observation",
                 "tools/figure-semantic-verify.py", "failure, not a skip", "hangs beyond ~60 s", "Verdict tokens:"),
@@ -287,7 +287,7 @@ class TwoLayerRenderTest(unittest.TestCase):
 # single body (general/explore was written in the two-layer form from the start). Each anchor sits on one line of the unit and must stay in the musts.
 REST_MUSTS = {
     "qa/plan-review": ("never edit the plan", "Every round returns one closed finding set", "Round ≥ 2 — closure check",
-                       "Never fail a round on a", "Verdict tokens:", "Limit 🟡 findings to the 5–7",
+                       "`late` ones that meet the bar", "Verdict tokens:", "Limit 🟡 findings to the 5–7",
                        "A corrected plan is a new content subject but not a new review"),
     "research/plan-review": ("annotate, never alter plan substance", "limit review to that single axis only",
                              "auxiliary_findings_considered", "wrong length or a missing key is a gate failure",

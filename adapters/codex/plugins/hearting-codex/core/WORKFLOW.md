@@ -443,7 +443,10 @@ for each; the completion receipt then prints the apply task for exactly those fi
 **Screen first.** Development that changes what the person sees (layout,
 color, wording, the order of lines) shows a mockup before it opens, and opens
 from the mockup the person chose. The opening session judges whether the screen
-changes; no path signal is added. A small fix handled inline (one line of screen
+changes. When the request plainly names a screen change and no chosen mockup
+arrives with it, the development route's card adds one advice line saying so —
+advice only: the judgment stays with the opening session and nothing is blocked.
+A small fix handled inline (one line of screen
 wording, read→edit→check→reply) is not covered by this default. A change in one or two places: the opening
 session draws one mockup (one HTML page) itself. A larger change: open a design
 route (`--capability autopilot-design`) whose end product is one to three
@@ -459,6 +462,12 @@ says to go without a mockup, open at once: this is a default, not a gate, and
 no flag or check refuses it. To open the design route ahead of the choice, leave
 the packaging stage for the development job that follows:
 `--shape team --capability autopilot-design --graph refs,build,visual-verify,critic-review`.
+
+For a screen-changing development task, the first implementation is built once
+without an automatic review, and the result is shown to the person as a picture
+(`hearting show`) before any review. What the person says next is folded into
+the same work through its `correction_command`. Only once the look has settled
+does the work take its one independent review.
 
 A route made from a
 proposal (`compose --route-plan <record>#<i>`, a command the runtime prints)
@@ -932,6 +941,29 @@ recommended. A gauge the cache does not know prints no line. The answer applies
 to this request only. A unit route prints the line in `[경로]` and asks nothing.
 No line, no extra choice: a clear setup is not asked about. A review pair's legs
 are placed together at launch and get no `검토:` line.
+
+When no owner harness was named, `[경로]` also prints one
+`하네스: owner <harness> · <reason> — 남은 사용량 …` line: the harness automatic
+allocation chose and why, as closed codes from `utilities/dispatch_allocation.py`
+`REASON_CODES` in the user's language. A reason is a fact that, set equal
+between that harness and the one it was compared with, would change the pick,
+and whose words hold in the values the selection used
+(`harness-capacity.choose`, `words_hold`); a rule that outranks the automatic
+order (a pin, a closure check) names itself. A reason about a reset adds that
+side's time to reset when that reset is the window whose usage the line shows.
+Without what decides (recent attempts unread) the line reads `자동 배분`. It reads `(예정)` until the start's owner receipt
+(`allocation_reason=`) names the harness that ran. It is information only:
+copy it and ask nothing.
+
+A person may write how they want harnesses shared, one sentence per comment
+line, between `# 배분 방침 시작` and `# 배분 방침 끝` at the head of their
+`dispatch-defaults.yaml`. `hearting run dispatch-defaults allocation` then adds,
+below its unchanged lines, how each sentence was read (`policy.<n>=`: changes,
+same as now, or not translated with a closed reason) and each `preview.*` scene
+picked again by the same selector with those inputs (`compare.<scene>=`). A new
+text version is read once by the light read-only unit, started by that read
+without waiting; the table stays derived state (`utilities/allocation_policy.py`).
+No allocation reads it, and nothing writes the person's text.
 
 **Small-work confirmation (SD-136).** User-authored turns receive the card even
 for `direct` or `solo` (`quick`). A received peer envelope (the existing

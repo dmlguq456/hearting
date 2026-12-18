@@ -159,13 +159,45 @@ def _save_display_locked(path, settings):
 # Fleet's storage (the user dispatch-defaults.yaml) and Fleet's readers; this op is
 # only another writer through dispatch_settings, validated by dispatch-defaults.
 FLEET_SETTINGS = ("allocation_strategy", "allocation_window", "allocation_gate",
-                  "allocation_exponent", "steward_interval", "steward_max")
+                  "allocation_exponent", "allocation_owner_pref", "allocation_worker_pref",
+                  "allocation_pref_weight", "allocation_share_claude", "allocation_share_codex",
+                  "allocation_share_opencode", "steward_interval", "steward_max")
 _FLEET_DISPATCH_KEYS = {"allocation_strategy": ("allocation", "strategy"),
                         "allocation_window": ("allocation", "window"),
                         "allocation_gate": ("allocation", "usage_gate_used_percent"),
                         "allocation_exponent": ("allocation", "usage_headroom_exponent"),
+                        "allocation_owner_pref": ("allocation", "depth_affinity.owner"),
+                        "allocation_worker_pref": ("allocation", "depth_affinity.worker"),
+                        "allocation_pref_weight": ("allocation", "depth_affinity_weight"),
+                        "allocation_share_claude": ("allocation", "harness_weights.claude"),
+                        "allocation_share_codex": ("allocation", "harness_weights.codex"),
+                        "allocation_share_opencode": ("allocation", "harness_weights.opencode"),
                         "steward_interval": ("steward", "check_interval_seconds"),
                         "steward_max": ("steward", "max_supervisors_per_repo")}
+_FLEET_PREF_KEYS = ("allocation_owner_pref", "allocation_worker_pref")
+_FLEET_SHARE_KEYS = ("allocation_share_claude", "allocation_share_codex", "allocation_share_opencode")
+_TIER_PREFIX = "allocation_tier_"
+
+
+def _tier_key_parts(key, module):
+    """``(grade, dispatch key)`` for a panel tier key, else None.
+
+    Panel keys are ``allocation_tier_<grade>_<band>`` (the band list) and
+    ``allocation_tier_<grade>_promote`` (the relief threshold). The grade names
+    are dispatch-defaults' MODEL_PROFILES; `top` has no keys of its own.
+    """
+    if not isinstance(key, str) or not key.startswith(_TIER_PREFIX):
+        return None
+    rest = key[len(_TIER_PREFIX):]
+    for grade in sorted(module.MODEL_PROFILES, key=len, reverse=True):
+        if rest.startswith(grade + "_"):
+            tail = rest[len(grade) + 1:]
+            if tail == "promote":
+                return grade, "promote_relief_below"
+            if tail in module.QUALITY_BANDS:
+                return grade, tail
+            return None
+    return None
 
 
 def _fleet_settings_module():
@@ -184,30 +216,146 @@ def fleet_settings_values(environ=None):
         module.default_config_path(environ), module.default_topology_path())
     allocation = module.query_allocation(policy)
     steward = module.query_steward_policy(policy)
+    affinity = allocation.get("depth_affinity") or {}
+    weights = allocation.get("harness_weights") or {}
     return {"allocation_strategy": allocation.get("strategy"),
             "allocation_window": allocation.get("window"),
             "allocation_gate": allocation.get("usage_gate_used_percent"),
             "allocation_exponent": allocation.get("usage_headroom_exponent"),
+            "allocation_owner_pref": affinity.get("owner") or "none",
+            "allocation_worker_pref": affinity.get("worker") or "none",
+            "allocation_pref_weight": allocation.get("depth_affinity_weight", 0.5),
+            "allocation_share_claude": float(weights.get("claude", 1.0)),
+            "allocation_share_codex": float(weights.get("codex", 1.0)),
+            "allocation_share_opencode": float(weights.get("opencode", 1.0)),
             "steward_interval": steward.get("check_interval_seconds"),
             "steward_max": steward.get("max_supervisors_per_repo")}
 
 
+def allocation_panel_data(environ=None):
+    """The policy text's sentences and read lines, and the preview scenes, for the
+    panel's allocation folder. Reading may start the one translation call for a
+    new version and returns at once (`allocation_policy.current`); nothing here
+    waits for it and nothing here allocates."""
+    settings = _fleet_settings_module()
+    module = settings._defaults_module()
+    path = module.default_config_path(environ)
+    data = {"sentences": None, "reason": None, "state": "none", "counts": None,
+            "lines": [], "preview": [], "scenes": [], "policyRows": [],
+            "profiles": None, "enabled": []}
+    config, _ignored, _warnings = module.load_with_ignored(path, module.default_topology_path())
+    # The per-tier candidate bands ride this same read (no second read): the panel's
+    # 「등급별 후보」 rows edit exactly what `query_profile_policy` reports. A config
+    # whose bands cannot be read leaves the rows unavailable instead of failing it.
+    try:
+        data["enabled"] = list(module.current_enabled_harnesses(config))
+        data["profiles"] = {name: module.query_profile_policy(config, name)
+                            for name in module.MODEL_PROFILES}
+    except Exception:  # noqa: BLE001 -- the folder stands without the tier rows
+        data["profiles"] = None
+        data["enabled"] = []
+    import allocation_policy as policy_text
+    section = policy_text.read_section(path)
+    scenes = []
+    try:
+        data["preview"] = module.allocation_preview(config, scenes=scenes)
+    except Exception as exc:  # noqa: BLE001 -- the preview never fails the folder's read
+        data["preview"] = [f"preview=unavailable:{type(exc).__name__}"]
+        scenes = []
+    try:
+        import work_intent
+        from dispatch_allocation import reason_words
+        translator = work_intent.ui_translator()
+        data["scenes"] = [{"key": scene.get("key"), "label": scene.get("label"),
+                           "name": scene.get("name") or scene.get("label"),
+                           "pick": scene.get("pick"),
+                           "reason": reason_words(scene.get("reason"), translator)}
+                          for scene in scenes]
+    except Exception:  # noqa: BLE001 -- the preview lines stand without the short rows
+        data["scenes"] = []
+    if section["found"] is None and section["reason"] is None:
+        return data
+    try:
+        data["lines"] = module.allocation_policy_lines(config, str(path), scenes, environ=environ)
+    except Exception as exc:  # noqa: BLE001
+        data["lines"] = [f"policy=unavailable:{type(exc).__name__}"]
+    if section["reason"] is not None:
+        data["reason"] = section["reason"]
+        data["state"] = "unreadable"
+        return data
+    found = section["found"]
+    data["sentences"] = found
+    counts = {"count": len(found), "changes": 0, "same": 0, "unread": 0}
+    try:
+        state = policy_text.current(found, full=section["full"], environ=environ)
+        data["state"] = state["state"]
+        if state["state"] == "translated":
+            from dispatch_allocation import with_light_history
+            import work_intent
+            translator = work_intent.ui_translator()
+            allocation = with_light_history(module.query_allocation(config))
+            enabled = tuple(module.current_enabled_harnesses(config))
+            states = [policy_text.status(row, allocation, enabled) for row in state["table"]["rows"]]
+            counts.update(changes=states.count("changes"), same=states.count("same"),
+                          unread=states.count("unread"))
+            data["policyRows"] = [
+                {"n": row["n"], "state": row_state,
+                 "text": f"{translator('allocation.policy.status.' + row_state)}: "
+                         f"{policy_text.row_words(row, row_state, allocation, translator)}"}
+                for row, row_state in zip(state["table"]["rows"], states)]
+    except Exception:  # noqa: BLE001 -- the lines already carry what could be read
+        data["state"] = "not_translated"
+    data["counts"] = counts
+    return data
+
+
 def fleet_settings_apply(updates, environ=None, *, committed=None):
     """Write the panel's Fleet items through dispatch_settings, then read them back."""
-    if not isinstance(updates, dict) or not updates or not set(updates) <= set(FLEET_SETTINGS):
+    if not isinstance(updates, dict) or not updates:
         raise ValueError("invalid fleet settings")
     settings = _fleet_settings_module()
     module = settings._defaults_module()
+    tier_parts = {}
+    for key in updates:
+        if key in FLEET_SETTINGS:
+            continue
+        parts = _tier_key_parts(key, module)
+        if parts is None:
+            raise ValueError("invalid fleet settings")
+        tier_parts[key] = parts
     ranges = {"allocation_window": (3, 300), "allocation_gate": (0, 100),
               "allocation_exponent": (1, 4),
               "steward_interval": module.STEWARD_CHECK_INTERVAL_RANGE,
               "steward_max": module.STEWARD_MAX_SUPERVISORS_RANGE}
-    by_section = {"allocation": {}, "steward": {}}
+    by_section = {"allocation": {}, "profiles": {}, "steward": {}}
     for key, value in updates.items():
+        if key in tier_parts:
+            grade, dispatch_key = tier_parts[key]
+            if dispatch_key == "promote_relief_below":
+                if type(value) is not int or not 0 <= value <= 100:
+                    raise ValueError("invalid fleet settings")
+            elif not isinstance(value, list) or any(
+                    not isinstance(h, str) or h not in module.DISPATCHABLE_HARNESSES
+                    for h in value) or len(set(value)) != len(value):
+                raise ValueError("invalid fleet settings")
+            by_section["profiles"][f"{grade}.{dispatch_key}"] = value
+            continue
         section, dispatch_key = _FLEET_DISPATCH_KEYS[key]
         if key == "allocation_strategy":
             if value not in module.ALLOCATION_STRATEGIES:
                 raise ValueError("invalid fleet settings")
+        elif key in _FLEET_PREF_KEYS:
+            if value not in (None, "none", "claude", "codex", "opencode"):
+                raise ValueError("invalid fleet settings")
+            value = None if value in (None, "none") else value
+        elif key == "allocation_pref_weight":
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.5 <= float(value) <= 1:
+                raise ValueError("invalid fleet settings")
+            value = float(value)
+        elif key in _FLEET_SHARE_KEYS:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < float(value) <= 1:
+                raise ValueError("invalid fleet settings")
+            value = float(value)
         elif type(value) is not int or not ranges[key][0] <= value <= ranges[key][1]:
             raise ValueError("invalid fleet settings")
         by_section[section][dispatch_key] = value
@@ -221,7 +369,9 @@ def fleet_settings_apply(updates, environ=None, *, committed=None):
         if section_updates:
             settings.set_allocation(section_updates, config=path, section=section)
             if committed is not None:
-                committed.update({k: v for k, v in updates.items() if _FLEET_DISPATCH_KEYS[k][0] == section})
+                for k, v in updates.items():
+                    if ("profiles" if k in tier_parts else _FLEET_DISPATCH_KEYS[k][0]) == section:
+                        committed[k] = v
     return fleet_settings_values(environ)
 
 
@@ -3365,7 +3515,8 @@ def _busy_from_before_the_stop(record, request):
 def _backend_operation(request: dict) -> dict:
     op = request.get("op")
     binding = request.get("binding") or {}
-    if op in {"display-settings", "display-bootstrap", "display-model", "fleet-settings", "model-settings"}:
+    if op in {"display-settings", "display-bootstrap", "display-model", "fleet-settings",
+              "allocation-policy", "model-settings"}:
         # Local display preferences need no SID, but still only our live parent.
         host = process(binding.get("host_pid"))
         if not host or host["pid"] != os.getppid() or host["start"] != binding.get("host_start"):
@@ -3411,14 +3562,33 @@ def _backend_operation(request: dict) -> dict:
         if op == "fleet-settings":
             committed = {}
             try:
-                if request.get("action") == "write":
-                    return {"ok": True, "fleet": fleet_settings_apply(request.get("settings"), committed=committed)}
-                return {"ok": True, "fleet": fleet_settings_values()}
+                written = request.get("action") == "write"
+                if written:
+                    values = fleet_settings_apply(request.get("settings"), committed=committed)
+                else:
+                    values = fleet_settings_values()
             except Exception:
                 # DefaultsConfigError (a malformed user policy) is a plain Exception
                 # subclass in dispatch-defaults; it must land here as unavailable,
                 # not escape to the backend loop's generic catch.
                 return {"ok": False, "reason": "fleet-settings-unavailable", "committed": committed}
+            try:
+                data = allocation_panel_data()
+            except Exception:  # noqa: BLE001 -- the values stand without the read lines
+                data = None
+            return {"ok": True, "fleet": values, "policy": data, "committed": committed} if written \
+                else {"ok": True, "fleet": values, "policy": data}
+        if op == "allocation-policy":
+            try:
+                if request.get("action") == "write":
+                    payload = request.get("settings")
+                    sentences = payload.get("sentences") if isinstance(payload, dict) else None
+                    settings = _fleet_settings_module()
+                    saved = settings.set_policy_text(sentences, config=settings.config_path())
+                    return {"ok": True, "policy": allocation_panel_data(), "saved": saved}
+                return {"ok": True, "policy": allocation_panel_data()}
+            except Exception:
+                return {"ok": False, "reason": "allocation-policy-unavailable"}
         try:
             return {"ok": True, "settings": save_display_policy(request.get("settings"))}
         except (OSError, ValueError, TypeError):

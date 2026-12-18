@@ -9,6 +9,7 @@
 # *.test.py/*.test.sh utilities defer automatically. The short projected lists stay in the
 # script beside the checks that verify each projected link.
 list	name
+shared-utility-deferred	allocation_policy.py
 shared-utility-deferred	artifact-quiescence.py
 shared-utility-deferred	artifact_campaign.py
 shared-utility-deferred	artifact_campaign_documents.py
@@ -109,6 +110,7 @@ shared-utility-deferred	opencode_tui_exit.py
 shared-utility-deferred	owner_write_advisory.py
 shared-utility-deferred	page_delivery.py
 shared-utility-deferred	delivery_index.py
+shared-utility-deferred	cairn_register.py
 shared-utility-deferred	pane_ownership.py
 shared-utility-deferred	pr-chain.py
 shared-utility-deferred	gpu_execution_sandbox.py
@@ -381,6 +383,7 @@ utility-deferred	shared_readiness.py
 utility-deferred	review_batch_revision_fixture.py
 utility-deferred	smoke_recovery_regression.test.py
 utility-deferred	split_module_fixture.py
+utility-deferred	review_convergence.py
 utility-deferred	review_round_cap.py
 utility-deferred	review_round_cap.test.py
 utility-deferred	review_source_subject.py

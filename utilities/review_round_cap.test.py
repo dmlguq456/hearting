@@ -214,7 +214,12 @@ class RoundBudgetTest(unittest.TestCase):
                 route(cap=2), action="round", node=node, rows=rows,
                 revisions=[{revision_key: [rows[-1][1]["attempt_id"]]}], facts=facts,
             )
-            self.assertEqual((decision.budget.state, decision.budget.verdict_rounds), ("exhausted", 2))
+            # No revision buys another verdict on subject A. Two PASSes spend it; two blocking rounds
+            # without a ledger leave the list's one last check for corrected content (convergence), so
+            # the same bytes return the FAIL with its correction guidance.
+            expected = "exhausted" if note == "completed-marker" else "review-correction-required"
+            self.assertEqual((decision.budget.state, decision.budget.verdict_rounds), (expected, 2))
+            self.assertFalse(decision.allowed)
             self.assertFalse(decision.budget.closure_check_used)
 
         one_pass = [row("done", "completed-marker", extra={
@@ -243,13 +248,25 @@ class RoundBudgetTest(unittest.TestCase):
             "attempt_id": "att-review-B-crash", "review_subject_digest": "subject-B"})
         self.assertEqual(AUTH.decide_continuation(route(cap=2), action="round", node=node,
             rows=[blocked_a, crashed], facts=corrected).budget.round_kind, "closure-check")
-        # Two blocking corrections in a row never exhaust the next subject.
+        # Changed content no longer mints a fresh budget (review convergence). Two blocking
+        # rounds whose reports carry no review-ledger cannot show progress: the next corrected
+        # content gets the one last check, and a third blocking round ends the corrections.
         blocked_b = row("done", "completed-review-blocking", failure_class="fail", extra={
             "attempt_id": "att-review-B", "review_subject_digest": "subject-B"})
         third = AUTH.decide_continuation(route(cap=2), action="round", node=node,
             rows=[blocked_a, blocked_b], facts={"source_subject_digest": "subject-C"}).budget
-        self.assertEqual((third.state, third.verdict_rounds, third.round_kind),
-                         ("admit", 0, "closure-check"))
+        self.assertEqual((third.state, third.round_kind, third.cause_check, third.convergence,
+                          third.episode_verdicts), ("admit", "closure-check", True, "unproven", 2))
+        blocked_c = row("done", "completed-review-blocking", failure_class="fail", extra={
+            "attempt_id": "att-review-C", "review_subject_digest": "subject-C"})
+        fourth = AUTH.decide_continuation(route(cap=2), action="round", node=node,
+            rows=[blocked_a, blocked_b, blocked_c], facts={"source_subject_digest": "subject-D"})
+        self.assertEqual((fourth.allowed, fourth.reason, fourth.budget.state, fourth.next_action),
+                         (False, "review-round-budget-exhausted", "exhausted", "owner-report"))
+        # The same verdict on unchanged content says so at once and opens the owner-closure.
+        same = AUTH.decide_continuation(route(cap=2), action="owner-closure", node=node,
+            rows=[blocked_a, blocked_b, blocked_c], facts={"source_subject_digest": "subject-C"})
+        self.assertEqual((same.allowed, same.budget.state), (True, "exhausted"))
 
         # A list the owner already disposed by owner-closure is not open: the
         # corrected subject gets an independent first review again.
@@ -264,9 +281,11 @@ class RoundBudgetTest(unittest.TestCase):
 
         passed_a = row("done", "completed-marker", extra={
             "attempt_id": "att-review-A-pass", "review_subject_digest": "subject-A"})
+        # After a PASS the changed content is a delta check (the change and what it affects),
+        # not a fresh audit of unchanged material.
         after_pass = AUTH.decide_continuation(route(cap=2), action="round", node=node,
                                               rows=[blocked_a, passed_a], facts=corrected).budget
-        self.assertEqual((after_pass.state, after_pass.round_kind), ("admit", "first"))
+        self.assertEqual((after_pass.state, after_pass.round_kind), ("admit", "delta-check"))
         crash_only = AUTH.decide_continuation(route(cap=2), action="round", node=node,
                                               rows=[crashed], facts=corrected).budget
         self.assertEqual(crash_only.round_kind, "first")
@@ -766,7 +785,13 @@ class RoundProtocolParityTest(unittest.TestCase):
                 if worker_type == "review":
                     self.assertIn("independent first review", block)
                     self.assertIn("no blocking verdict is open in this node's lineage", block)
-                    self.assertIn("Front-load every blocker", block)
+                    self.assertIn("Block (🔴) only reproducible findings that "
+                                  "(1) leave the task's Scope or Done unmet, (2) break requested "
+                                  "behavior in ordinary use, or (3) violate a stated user requirement "
+                                  "or cause critical harm such as data loss", block)
+                    self.assertIn("Everything else is 🟡, most important first, "
+                                  "not blocking", block)
+                    self.assertNotIn("Front-load every blocker", block)
                     self.assertNotIn("full execution of the original assigned task", block)
                 else:
                     self.assertIn("full execution of the original assigned task and scope", block)

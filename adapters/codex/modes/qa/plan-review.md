@@ -99,23 +99,24 @@ prior review path arrive in the dispatch assignment (`Round protocol` block); wh
 absent, treat the pass as round 1. Every round returns one closed finding set — the
 gate must converge, not peel one layer per pass.
 
-- **Round 1 — front-load.** List **every** blocker you can substantiate now, grouped
-  by cause, and for each proposed correction also name the follow-on gaps that
-  correction will predictably open (new steps, callers, allowlists, ordering, tests).
-  The 5–7 cap below applies to 🟡 only; 🔴 is never truncated to stay under it.
-- **Round ≥ 2 — closure check, not a fresh audit.** Read the prior round's 🔴 list
-  first. Your verdict is decided by exactly two questions: (1) is every prior 🔴
-  closed, and (2) did the delta since that round introduce a correctness defect?
-  Report each prior 🔴 as `closed` / `open` / `regressed` with evidence. A finding
-  that is neither a prior 🔴 nor a defect introduced by the delta goes to 🟡 as
-  `deferred` and cannot flip the verdict. Do not re-audit unchanged material.
+- **Round 1.** Block (🔴) only substantiated findings that (1) leave the task's Scope or
+  Done unmet (a needed step, caller, or verification missing or unworkable as planned),
+  (2) would break requested behavior in ordinary use once executed as written, or
+  (3) violate a stated user requirement or cause critical harm (data loss) — grouped by
+  cause with the plan step and contradicting code state, follow-on gaps named. Everything
+  else is 🟡, most important first, not blocking. The 5–7 cap below applies to 🟡 only.
+- **Round ≥ 2 — closure check, not a fresh audit.** Read the prior 🔴 list first; the
+  verdict asks (1) is every prior 🔴 closed, and (2) did this change break the
+  requested behavior in ordinary use? Report each as `closed` / `open` / `regressed` with evidence.
+  Anything else is `late` (stance) or 🟡 `deferred`. Do not re-audit unchanged material.
+- **Delta check** (the lineage passed earlier content): judge the change, what it
+  affects, and whether a closed finding came back.
 - **Verdict.** `✅` when all prior 🔴 are closed and the delta is clean; otherwise
-  `🔴` listing only the open/regressed/new-delta items. Never fail a round on a
-  gap that was visible and unreported in an earlier round you could have raised.
+  `🔴` with only open/regressed/new-delta items and `late` ones that meet the bar.
 
-A corrected plan is a new content subject but not a new review: if a substantive
-verdict exists in the lineage, read the nearest one as the prior round even when verdict-less attempts follow it, and use the closure
-questions for that finding set plus the delta.
+A corrected plan is a new content subject but not a new review or budget: read the
+nearest substantive verdict in the lineage as the prior round even when verdict-less
+attempts follow it, and use the closure (or delta) questions for it plus the delta.
 
 ### Output
 

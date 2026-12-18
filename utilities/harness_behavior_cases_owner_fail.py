@@ -280,10 +280,12 @@ class OwnerFailCloseScenario(HeadlessParent, OwnerContinueScenario):
         ok = (len(rows) == 1 and rows[0].get("failure_class") == "fail"
               and offered.get("reason") == "owner-failed" and bool(offered.get("close_command"))
               and "accept" in (offered.get("next_step") or "") and "close_command" in (offered.get("next_step") or "")
-              # The one-line directive says the same, in the same order, with the receipt's own close command.
+              # The one-line directive says the same, in the same order: keep fixing in this work first.
               and offered.get("next_line", "").startswith(
-                  "next: the owner ended FAIL; the person decides (owner_report says what it needs): to accept the "
-                  "result as it is or stop the work, run: " + offered["close_command"] + ";")
+                  "next: the owner ended FAIL; the person decides (owner_report says what it needs): to keep "
+                  "fixing in this same work, put the fix in a file and run: " + offered["correction_command"]
+                  + " --message-file <answer file> — the next review then only checks the open findings. "
+                  "To accept the result as it is or stop the work, run: " + offered["close_command"])
               and closed["after"]["closure"].get("terminal_gate_proven") is False
               and "abandoned" in (cycle.get("state"), cycle.get("cycle_state"))
               and closed["after"]["ledger"].get("workflow_state") == "CANCELLED"

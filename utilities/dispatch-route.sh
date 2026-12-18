@@ -37,7 +37,8 @@ repo_root=$(CDPATH= cd -- "$self_dir/.." && pwd)
 defaults_script="$self_dir/dispatch-defaults.py"
 python3 "$defaults_script" validate >/dev/null || { echo 'dispatch-route: invalid dispatch-defaults config' >&2; exit 64; }
 config_affinity=$(python3 "$defaults_script" affinity --capability "$capability" --stage "$stage")
-allocation_info=$(python3 "$defaults_script" allocation)
+# This selector is read-only: the read below never starts the policy text's translation.
+allocation_info=$(AGENT_ALLOCATION_POLICY_CALL=0 python3 "$defaults_script" allocation)
 allocation_strategy=$(printf '%s\n' "$allocation_info" | awk -F= '$1=="strategy" {print $2}')
 allocation_window=$(printf '%s\n' "$allocation_info" | awk -F= '$1=="window" {print $2}')
 allocation_order=$(printf '%s\n' "$allocation_info" | awk -F= '$1=="harness_order" {print $2}')

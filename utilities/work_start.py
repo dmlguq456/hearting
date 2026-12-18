@@ -3181,17 +3181,36 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
             report_context = "No readable owner_report is available; the original result is in owner_log_file " + str(metadata["log_file"]) + "."
         else:
             report_context = "No readable owner_report or owner log is available."
+        cumulative = {}
+        if owner_stop == "FAIL":
+            # This work's whole-route turns and tokens, summed as the completion cost sums them
+            # (reused, stored nowhere new); named only past the first turn. `start_receipt.next_line`
+            # reads these same fields for its parenthetical.
+            try:
+                from dispatch_terminal_commit import _completion_cost
+                cost = _completion_cost(SimpleNamespace(jobs=jobs, owner_attempt_id=aid), route)
+            except Exception:  # noqa: BLE001 -- an unreadable registry leaves the line without the count
+                cost = {}
+            turns = cost.get("turns") if isinstance(cost, dict) else None
+            if isinstance(turns, int) and not isinstance(turns, bool) and turns > 1:
+                cumulative["work_turns"] = turns
+                if isinstance(cost.get("tokens"), int) and not isinstance(cost.get("tokens"), bool):
+                    cumulative["work_tokens"] = cost["tokens"]
+                    cumulative["work_tokens_at_least"] = bool(cost.get("partial") or cost.get("unknown"))
         return {**result, "state": "needs-attention", "reason": "owner-" + ("blocked" if owner_stop == "BLOCKED" else "failed"),
                 "required_action": "answer-blocked-owner" if owner_stop == "BLOCKED" else "answer-failed-owner",
                 "result": _outcome(jobs, aid),
                 **({"owner_report": report} if report else {}),
                 **({"owner_log_file": str(metadata["log_file"])} if not report and metadata.get("log_file") else {}),
                 "close_command": _close_command(path, jobs),
-                # A FAIL has a result the person may accept as it is (close first); a BLOCKED owner waits for an
-                # answer (the answer first, the stop after). `start_receipt.next_line` says the same in one line.
+                **cumulative,
+                # A FAIL is kept fixing in this same work first (the correction, then accept-or-stop);
+                # a BLOCKED owner waits for an answer (the answer first, the stop after).
+                # `start_receipt.next_line` says the same in one line.
                 "next_step": f"{opening} {report_context} "
-                    + (_OWNER_CLOSE_STEP + " " + _OWNER_ANSWER_STEP.format(lead="To give the owner a fix or an "
-                       "answer, get the person's answer") if owner_stop == "FAIL" else
+                    + (_OWNER_ANSWER_STEP.format(lead="To give the owner a fix or an answer, get the person's "
+                       "answer") + " The next review then only checks the open findings. " + _OWNER_CLOSE_STEP
+                       if owner_stop == "FAIL" else
                        _OWNER_ANSWER_STEP.format(lead="Get the person's answer") + " Or, to stop the work, run "
                        "close_command: the route closes as it stopped (its gate unproven, the cycle sealed abandoned, "
                        "its files kept) and no owner runs again.")

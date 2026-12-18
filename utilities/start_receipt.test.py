@@ -229,25 +229,60 @@ class NextLineTest(unittest.TestCase):
               'required_action': 'wait-for-auto-resume', 'auto_resume': {'resume_at': '2026-11-02T00:53:37Z'}},
              'next: end this turn; nothing to run - the runtime starts this route again at '
              '2026-11-02T00:53:37Z and leaves one notice'),
-            # (나) A failed owner: the person decides; close first (accept as it is, or stop), then the correction.
+            # A failed owner: keep fixing in this same work first (the correction), then accept-or-stop (close).
             ({'state': 'needs-attention', 'required_action': 'answer-failed-owner', 'owner_report': '/r/report.md',
               'correction_command': 'py capability-route.py correct --attempt-id att-o',
               'close_command': 'env AGENT_DISPATCH_JOBS=/j py capability-route.py close --route /r/rt-x.json'},
-             'next: the owner ended FAIL; the person decides (owner_report says what it needs): to accept the result '
-             'as it is or stop the work, run: env AGENT_DISPATCH_JOBS=/j py capability-route.py close --route '
-             '/r/rt-x.json; to give the owner a fix or an answer, put it in a file and run: '
-             'py capability-route.py correct --attempt-id att-o --message-file <answer file>'),
+             'next: the owner ended FAIL; the person decides (owner_report says what it needs): to keep fixing in '
+             'this same work, put the fix in a file and run: py capability-route.py correct --attempt-id att-o '
+             '--message-file <answer file> — the next review then only checks the open findings. To accept the '
+             'result as it is or stop the work, run: env AGENT_DISPATCH_JOBS=/j py capability-route.py close '
+             '--route /r/rt-x.json'),
             # No readable report: the line names what the receipt names instead (its log), or nothing.
             ({'state': 'needs-attention', 'required_action': 'answer-failed-owner', 'owner_log_file': '/l/o.jsonl',
               'correction_command': 'py correct --attempt-id att-o', 'close_command': 'py close --route rt-x'},
-             'next: the owner ended FAIL; the person decides (its result is in owner_log_file /l/o.jsonl): to '
-             'accept the result as it is or stop the work, run: py close --route rt-x; to give the owner a fix or '
-             'an answer, put it in a file and run: py correct --attempt-id att-o --message-file <answer file>'),
+             'next: the owner ended FAIL; the person decides (its result is in owner_log_file /l/o.jsonl): to keep '
+             'fixing in this same work, put the fix in a file and run: py correct --attempt-id att-o '
+             '--message-file <answer file> — the next review then only checks the open findings. To accept the '
+             'result as it is or stop the work, run: py close --route rt-x'),
             ({'state': 'needs-attention', 'required_action': 'answer-failed-owner',
               'correction_command': 'py correct --attempt-id att-o', 'close_command': 'py close --route rt-x'},
-             'next: the owner ended FAIL; the person decides: to accept the result as it is or stop the work, run: '
-             'py close --route rt-x; to give the owner a fix or an answer, put it in a file and run: '
-             'py correct --attempt-id att-o --message-file <answer file>'),
+             'next: the owner ended FAIL; the person decides: to keep fixing in this same work, put the fix in a '
+             'file and run: py correct --attempt-id att-o --message-file <answer file> — the next review then '
+             'only checks the open findings. To accept the result as it is or stop the work, run: '
+             'py close --route rt-x'),
+            # A work already on its third turn names the cumulative turns and tokens; a partly
+            # reported sum reads "at least", and unknown tokens name only the turn.
+            ({'state': 'needs-attention', 'required_action': 'answer-failed-owner', 'owner_report': '/r/report.md',
+              'correction_command': 'py correct --attempt-id att-o', 'close_command': 'py close --route rt-x',
+              'work_turns': 3, 'work_tokens': 132000000},
+             'next: the owner ended FAIL; the person decides (owner_report says what it needs) (turn 3 of this '
+             'work, about 132,000,000 tokens so far): to keep fixing in this same work, put the fix in a file '
+             'and run: py correct --attempt-id att-o --message-file <answer file> — the next review then only '
+             'checks the open findings. To accept the result as it is or stop the work, run: '
+             'py close --route rt-x'),
+            ({'state': 'needs-attention', 'required_action': 'answer-failed-owner',
+              'correction_command': 'py correct --attempt-id att-o', 'close_command': 'py close --route rt-x',
+              'work_turns': 2, 'work_tokens': 5000, 'work_tokens_at_least': True},
+             'next: the owner ended FAIL; the person decides (turn 2 of this work, at least 5,000 tokens so '
+             'far): to keep fixing in this same work, put the fix in a file and run: py correct --attempt-id '
+             'att-o --message-file <answer file> — the next review then only checks the open findings. To '
+             'accept the result as it is or stop the work, run: py close --route rt-x'),
+            ({'state': 'needs-attention', 'required_action': 'answer-failed-owner',
+              'correction_command': 'py correct --attempt-id att-o', 'close_command': 'py close --route rt-x',
+              'work_turns': 4},
+             'next: the owner ended FAIL; the person decides (turn 4 of this work): to keep fixing in this same '
+             'work, put the fix in a file and run: py correct --attempt-id att-o --message-file <answer file> '
+             '— the next review then only checks the open findings. To accept the result as it is or stop the '
+             'work, run: py close --route rt-x'),
+            # One turn only: no cumulative parenthetical (the cases above carry no work_turns at all).
+            ({'state': 'needs-attention', 'required_action': 'answer-failed-owner',
+              'correction_command': 'py correct --attempt-id att-o', 'close_command': 'py close --route rt-x',
+              'work_turns': 1, 'work_tokens': 5000},
+             'next: the owner ended FAIL; the person decides: to keep fixing in this same work, put the fix in a '
+             'file and run: py correct --attempt-id att-o --message-file <answer file> — the next review then '
+             'only checks the open findings. To accept the result as it is or stop the work, run: '
+             'py close --route rt-x'),
             # A BLOCKED owner waits for an answer: the answer first, the stop after.
             ({'state': 'needs-attention', 'required_action': 'answer-blocked-owner',
               'correction_command': 'py capability-route.py correct --attempt-id att-o',

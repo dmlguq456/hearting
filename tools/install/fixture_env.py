@@ -39,6 +39,92 @@ _SCRUB = {
     "HEARTING_FIXTURE_ROOT",
     # A dispatched worker points this at the real runtime home; fixtures must not inherit it.
     "HEARTING_MODEL_CONFIG_HOME",
+    # Launcher-pinned config locations. build_worker_home pins the operator's
+    # dispatch-defaults and compute-hosts files (and the Claude secure-storage
+    # dir) so a worker whose HOME/XDG are masked still reads them; left in a
+    # fixture env they override the fixture's own XDG paths and point writes
+    # at the real user files (2026-12-17: DISPATCH_DEFAULTS_CONFIG clobbered
+    # ~/.config/hearting/dispatch-defaults.yaml). Removing each lets its
+    # reader fall back under the fixture's XDG/HOME above.
+    "DISPATCH_DEFAULTS_CONFIG",
+    "COMPUTE_HOSTS_CONFIG",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    # Harness homes and OpenCode/Codex data locations the launcher or the
+    # operator environment can pin at the real homes; readers fall back to
+    # the fixture-rebound HOME/XDG/CLAUDE_CONFIG_DIR/CODEX_HOME above.
+    "CLAUDE_HOME",
+    "OPENCODE_CONFIG_DIR",
+    "OPENCODE_CONFIG",
+    "OPENCODE_DB",
+    "OPENCODE_AUTH",
+    "OPENCODE_DATA_DIR",
+    "OPENCODE_DATA_HOME",
+    "OPENCODE_MODELS_PATH",
+    "OPENCODE_EXPORT_FILE",
+    "HEARTING_OPENCODE_MODELS_CACHE",
+    "CODEX_SQLITE_HOME",
+    # Marks a dispatched worker's private home; a fixture is not a worker
+    # home, and inheriting the marker makes state resolution follow the
+    # real worker home instead of the fixture.
+    "HEARTING_WORKER_HOME",
+    # Real dispatch/artifact state roots and cycle outputs the launcher
+    # binds for its attempt. Fixture readers derive theirs from the
+    # rebound AGENT_ARTIFACT_ROOT/AGENT_DISPATCH_JOBS, or treat absence as
+    # unbound, so none of these may survive into a fixture.
+    "AGENT_MODEL_GOVERNOR_ROOT",
+    "AGENT_RUNTIME_DIR",
+    "AGENT_RAW_DATA_DIR",
+    "AGENT_ARTIFACT_CYCLE_DIR",
+    "AGENT_ARTIFACT_OUTPUT_DIR",
+    "AGENT_ARTIFACT_PARENT_OUTPUT_DIR",
+    "AGENT_ROUTE_FILE",
+    "AGENT_ROUTE_ID",
+    "AGENT_ROUTE_NODE",
+    "AGENT_OWNER_ROUTE_FILE",
+    "AGENT_OWNER_ROUTE_ID",
+    "AGENT_OWNER_ROUTE_HASH",
+    "AGENT_OWNER_RUNTIME_PERMISSION_CONTEXT",
+    "AGENT_DISPATCH_WORKTREE",
+    "AGENT_DISPATCH_PARENT_CWD",
+    "AGENT_REVIEW_OUTPUT",
+    "AGENT_REVIEW_CYCLE_ID",
+    "AGENT_REVIEW_PRODUCER_ID",
+    "AGENT_PEER_LEDGER_ROOT",
+    "AGENT_PEER_STATE_ROOT_IDENTITY",
+    "AGENT_WORKFLOW_ROOT",
+    "AGENT_WORKER_STATE_LEDGER",
+    "AGENT_WORKER_PHASE_BRIEF",
+    # Per-attempt lifecycle files the adapter launchers bind beside the
+    # registry; a fixture process must never write the real attempt's
+    # completion state, supervisor lease, or consume its access grant.
+    "AGENT_DISPATCH_COMPLETION_STATE_FILE",
+    "AGENT_DISPATCH_SUPERVISOR_LEASE_FILE",
+    "AGENT_DISPATCH_EXECUTION_ACCESS_FILE",
+    # Other state-file roots harness code honors over its XDG defaults.
+    # Each falls back under the fixture's XDG_STATE_HOME/XDG_DATA_HOME or
+    # the rebound MEM_STORE/AGENT_DISPATCH_JOBS when absent.
+    "HARNESS_DATA_ROOT",
+    "HARNESS_IMPROVEMENT_HOME",
+    "MEM_SYNC_DIR",
+    "MEM_EMBEDDING_MODEL_DIR",
+    "FLEET_USAGE_STATE_DIR",
+    "FLEET_TITLE_STATE_DIR",
+    "FLEET_SESSION_REGISTRY_DIR",
+    "FLEET_ROUTE_CHAIN_DIR",
+    "FLEET_ACTION_STATE_DIR",
+    "FLEET_INTERACTION_STATE_DIR",
+    "FLEET_CAPABILITY_GROUNDING_DIR",
+    # Live herdr server locations: a fixture must not reach the operator's
+    # pane server or read its real config through an inherited path.
+    "HERDR_SOCKET_PATH",
+    "HERDR_CONFIG_PATH",
+    # Bytecode cache prefix the launcher pins under the real state root.
+    # PYTHONDONTWRITEBYTECODE below already suppresses writes; dropping
+    # the inherited pin keeps the env from naming real state at all.
+    "PYTHONPYCACHEPREFIX",
+    # Temp-dir aliases rebound with TMPDIR/TMP/TEMP in values below.
+    "CLAUDE_CODE_TMPDIR",
+    "TMUX_TMPDIR",
 }
 _GIT_CONFIG_KEYS = {"GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"}
 
@@ -93,6 +179,8 @@ def build_environment(
         "TMPDIR": str(temp),
         "TMP": str(temp),
         "TEMP": str(temp),
+        "CLAUDE_CODE_TMPDIR": str(temp),
+        "TMUX_TMPDIR": str(temp),
         "HARNESS_BIN_DIR": str(codex_home / ".harness" / "bin"),
         "HARNESS_STATE_ROOT": str(state / "hearting"),
         "AGENT_DISPATCH_JOBS": str(state / "hearting" / "dispatch" / "jobs.log"),

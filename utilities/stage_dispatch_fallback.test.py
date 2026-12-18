@@ -1408,7 +1408,9 @@ class FallbackTest(unittest.TestCase):
    source_plan_marker=json.loads(
     (R.completion_dir(source["route_id"],jobs=self.jobs)/"plan.json").read_text())
    reviewed_evidence=source_plan_marker["evidence"]["path"]
-   self.seed_bound_review_rounds(source,"plan-check",cap,reviewed_evidence)
+   # Review convergence: blocking rounds without a review-ledger keep one last check after the
+   # tier's corrections, so the list ends after cap + 1 of them.
+   self.seed_bound_review_rounds(source,"plan-check",cap+1,reviewed_evidence)
    # The child route has a new ID, but every surface must count its source
    # generation before admitting a review attempt. Start's adapter call is
    # mocked so a regression cannot contact a model or append a real job.
@@ -1419,7 +1421,7 @@ class FallbackTest(unittest.TestCase):
     output="\n".join(printed)
     self.assertEqual(code,65,output)
     self.assertIn("reason=review-round-budget-exhausted",output)
-    self.assertIn(f"round={cap+1}",output)
+    self.assertIn(f"round={cap+2}",output)
     self.assertIn("child_spawned=0",output)
     self.assertEqual(spawned,[],"an over-budget continuation must not launch a child")
 

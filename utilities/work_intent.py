@@ -522,7 +522,9 @@ def launched_owner(launches) -> dict:
     """What the last owner launch receipt says ran; `{}` when no owner harness was selected.
 
     Reads the receipt lines the selector and the wrapper already print: `adapter`/`owner_harness`,
-    `model`, `model_profile`, `explicit_adapter` and each `rejected.<n>=<harness>:<state>`."""
+    `model`, `model_profile`, `explicit_adapter`, each `rejected.<n>=<harness>:<state>`, and the
+    selector's `allocation_reason`/`allocation_reason_against` with the usage it saw
+    (`capacity_raw_headroom.<h>`, else `capacity_headroom.<h>`)."""
     for launch in reversed(list(launches or [])):
         receipt = str((launch or {}).get("receipt") or "") if isinstance(launch, dict) else ""
         lines = receipt.splitlines()
@@ -547,6 +549,21 @@ def launched_owner(launches) -> dict:
                 found[name] = last[key]
         if first.get("explicit_adapter") not in (None, "", "none"):
             found["requested"] = first["explicit_adapter"]
+        if "allocation_reason" in first:
+            found["reason"] = first["allocation_reason"]
+            if first.get("allocation_reason_against"):
+                found["against"] = [name for name in first["allocation_reason_against"].split(",") if name]
+            if first.get("allocation_reason_reset_hours"):
+                from dispatch_allocation import parse_reset_hours
+                found["reset_hours"] = parse_reset_hours(first["allocation_reason_reset_hours"])
+            usage = {}
+            for name in _HARNESSES:
+                value = first.get(f"capacity_raw_headroom.{name}", first.get(f"capacity_headroom.{name}"))
+                try:
+                    usage[name] = None if value in (None, "", "unknown") else float(value)
+                except ValueError:
+                    usage[name] = None
+            found["usage"] = usage
         return found
     return {}
 
@@ -621,7 +638,7 @@ _HARNESSES = ("claude", "codex", "opencode")
 NEAR_EQUAL_USAGE_POINTS = 10
 
 
-def harness_choice_lines(route, *, t=None, scores=None, launches=None, enabled=None) -> list[str]:
+def harness_choice_lines(route, *, t=None, scores=None, launches=None, enabled=None, counts=None) -> list[str]:
     """`[경로]` lines for the two unclear harness setups, and nothing else:
 
     (a) a harness the person named (`--owner`, `--pin owner|frame|worker|review=`) that automatic
@@ -631,12 +648,16 @@ def harness_choice_lines(route, *, t=None, scores=None, launches=None, enabled=N
         it would run one profile down there (`model_profile.review_model_choice`), when another
         harness outside the usage gate keeps the tier on another model.
 
+    and (c) the owner automatic allocation places when none is named: which harness and why, as
+        the selection itself said (`harness-capacity.choose`), "(planned)" until the start's
+        owner receipt names the harness that ran (`_automatic_owner_line`).
+
     Only harnesses the user enabled are candidates. Gauges are read from what is already cached
-    (`harness-capacity.cached_scores`); a gauge that is unknown leaves its line out. [] when
-    everything is clear. Never raises and never asks: the session folds a line into the §0.4
-    card, and its answer goes back through the existing flags."""
+    (`harness-capacity.cached_scores`); a gauge that is unknown leaves (a)'s line out. Never
+    raises and never asks: the session folds a line into the §0.4 card, and its answer goes back
+    through the existing flags."""
     try:
-        return _harness_choice_lines(route, t or ui_translator(), scores, launches, enabled)
+        return _harness_choice_lines(route, t or ui_translator(), scores, launches, enabled, counts)
     except Exception:  # noqa: BLE001 -- a notice line never stops or changes the route
         return []
 
@@ -659,28 +680,113 @@ def _automatic_order(route, policy, depth, scores, *, enabled, profile=None,
     """`(band, harness)` in the order automatic allocation would take now for a launch under
     ``policy`` at ``depth``, over the enabled harnesses only, from the given gauges and no recent
     attempts; [] when it cannot be told."""
+    choice = automatic_choice(route, policy, depth, scores, enabled=enabled, profile=profile,
+                               owner_like=owner_like)
+    return choice[1] if choice else []
+
+
+def automatic_choice(route, policy, depth, scores, *, enabled, profile=None, owner_like=False, counts=None):
+    """`(choice, order)`: the shared selection (`harness-capacity.choose`, with its reason) and the
+    `(band, harness)` order automatic allocation would take now, over the enabled harnesses, from
+    the given gauges and `counts` recent attempts; None when it cannot be told. Without `counts`
+    the order assumes none and the choice carries no reason: what decided cannot be told."""
     allocation = route.get("dispatch_allocation")
     if (not isinstance(allocation, dict) or allocation.get("strategy") not in ("capacity-aware", "balanced")
             or not isinstance(policy, dict)):
-        return []
-    from dispatch_allocation import allocation_for_profile, effective_harness_weights
+        return None
+    from dispatch_allocation import allocation_for_profile, effective_harness_weights, light_reason
     capacity = _capacity()
     policy = {**policy, **{band: [name for name in policy.get(band) or () if name in enabled]
                            for band in ("primary", "relief", "last_resort")}}
     applied = allocation_for_profile(allocation, profile) if profile else allocation
     gate = applied.get("usage_gate_used_percent", 90)
-    _selected, _band, ranks, promote = capacity.select(
-        policy, dict.fromkeys(_HARNESSES, "available"), dict.fromkeys(_HARNESSES, 0),
-        applied.get("harness_order") or list(_HARNESSES), scores,
+    states = dict.fromkeys(_HARNESSES, "available")
+    recent = counts if counts is not None else dict.fromkeys(_HARNESSES, 0)
+    choice = capacity.choose(
+        policy, states, recent, applied.get("harness_order") or list(_HARNESSES), scores,
         strategy=applied["strategy"], usage_gate_used_percent=gate,
         preferred=capacity.preferred_for_depth(applied, depth),
         affinity_weight=applied.get("depth_affinity_weight", 0.5),
         headroom_exponent=applied.get("usage_headroom_exponent", 1),
         harness_weights=effective_harness_weights(applied),
-        preference_order=applied.get("owner_order") if owner_like else None)
-    band_order = ("relief", "primary", "last_resort") if promote else ("primary", "relief", "last_resort")
-    return list(capacity.ordered_candidates(ranks, band_order, scores, strategy=applied["strategy"],
-                                            usage_gate_used_percent=gate))
+        preference_order=applied.get("owner_order") if owner_like else None,
+        preferred_for="owner" if depth == 1 else "worker")
+    band_order = ("relief", "primary", "last_resort") if choice.promote else ("primary", "relief", "last_resort")
+    order = list(capacity.ordered_candidates(choice.ranks, band_order, scores, strategy=applied["strategy"],
+                                             usage_gate_used_percent=gate))
+    reason = None
+    if counts is not None:
+        # Light work leaves out the set shares: whether that decided is the same selection with them.
+        reason = light_reason(choice.reason, allocation, profile, lambda full: capacity.select(
+            policy, states, recent, full.get("harness_order") or list(_HARNESSES), scores,
+            strategy=full["strategy"], usage_gate_used_percent=full.get("usage_gate_used_percent", 90),
+            preferred=capacity.preferred_for_depth(full, depth),
+            affinity_weight=full.get("depth_affinity_weight", 0.5),
+            headroom_exponent=full.get("usage_headroom_exponent", 1),
+            harness_weights=effective_harness_weights(full),
+            preference_order=full.get("owner_order") if owner_like else None)[0])
+    return (type(choice)(choice.name, choice.band, choice.ranks, choice.promote, reason), order)
+
+
+def _recent_counts(route, profile):
+    """The registry's recent attempts the owner selection reads (`dispatch_allocation.attempt_counts`),
+    or None when the registry cannot be read. The rows this process already read
+    (`dispatch_registry_cache.held_registry_view`) are used when there are any; otherwise this
+    is the one read of the registry a card without a start makes."""
+    try:
+        from dispatch_allocation import allocation_for_profile, attempt_counts
+        from dispatch_contract import resolve_agent_home, resolve_dispatch_state_root
+        allocation = allocation_for_profile(route["dispatch_allocation"], profile)
+        jobs = resolve_dispatch_state_root(resolve_agent_home(), None) / "jobs.log"
+        lines = None
+        try:
+            import dispatch_registry_cache
+            held = dispatch_registry_cache.held_registry_view(jobs)
+            if held is not None and not held.completeness_reason:
+                lines = held.lines()
+        except Exception:  # noqa: BLE001 -- without the held rows the registry is read as before
+            lines = None
+        if lines is None and jobs.exists():
+            try:
+                lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                return None  # a registry that is there but unread is not "no recent attempts"
+        return attempt_counts(jobs, window=int(allocation["window"]), allocation=allocation, profile=profile,
+                              lines=lines)
+    except Exception:  # noqa: BLE001 -- a notice line never stops the route
+        return None
+
+
+def _automatic_owner_line(route, t, scores, launches, enabled, counts) -> str | None:
+    """`하네스: owner <harness> · <why> — 남은 사용량 …` for an owner automatic allocation places.
+
+    After the start, the owner receipt's own reason (the harness that ran, and why the selector
+    chose it, after any limit recheck); before it, the selection on today's gauges and recent
+    attempts, marked as planned. None for a named owner (its own line above), a route with no
+    launched owner, or when nothing can be told."""
+    if requested_owner(route) or route.get("capability") == "unit" or route.get("owner_dispatch_depth") == 0:
+        return None
+    from dispatch_allocation import automatic_line, parse_reason_value
+    launched = launched_owner(launches)
+    if launched.get("harness"):
+        if launched.get("source") in ("explicit", "route-pin") or "reason" not in launched:
+            return None
+        harness, against = launched["harness"], list(launched.get("against") or ())
+        reason = parse_reason_value(launched["reason"]) or {"codes": []}
+        reason["facts"] = {"against": against, "reset_hours": launched.get("reset_hours") or {},
+                           "usage": {name: (launched.get("usage") or {}).get(name) for name in [harness, *against]}}
+        return automatic_line("owner", harness, reason, t)
+    profile = route.get("owner_model_profile")
+    if counts is None:
+        counts = _recent_counts(route, profile)
+    choice = automatic_choice(route, route.get("owner_harness_policy"), 1, scores, enabled=enabled,
+                               profile=profile, owner_like=True, counts=counts)
+    if not choice or not choice[0].name:
+        return None
+    reason = choice[0].reason
+    if reason is None:  # what decided cannot be told: the harness and its usage, no reason
+        reason = {"codes": [], "facts": {"usage": {choice[0].name: _capacity().raw_headroom(scores, choice[0].name)}}}
+    return automatic_line("owner", choice[0].name, reason, t, planned=True)
 
 
 def _target_policy(route, target):
@@ -704,7 +810,7 @@ def _usage_words(names, scores) -> str:
                       for name in dict.fromkeys(names))
 
 
-def _harness_choice_lines(route, t, scores, launches, enabled) -> list[str]:
+def _harness_choice_lines(route, t, scores, launches, enabled, counts=None) -> list[str]:
     if not isinstance(route, dict) or not isinstance(route.get("dispatch_allocation"), dict):
         return []
     from route_authority import selection_pin_rows
@@ -719,6 +825,12 @@ def _harness_choice_lines(route, t, scores, launches, enabled) -> list[str]:
     named = {"owner": requested_owner(route),
              **{target: (pins.get(target) or {}).get("harness") for target in ("frame", "worker", "review")}}
     lines = []
+    try:
+        automatic = _automatic_owner_line(route, t, scores, launches, enabled, counts)
+    except Exception:  # noqa: BLE001 -- the reason line never takes the other lines with it
+        automatic = None
+    if automatic:
+        lines.append(automatic)
     for target, harness in named.items():
         if not harness or left(harness) is None:
             continue
@@ -1377,8 +1489,12 @@ def cost_line(cost, t) -> str:
     sessions = count("sessions")
     unknown, partial = count("unknown", sessions), count("partial")
     tokens = cost.get("tokens")
+    # The token sum already covers every turn of this work; past the first turn the cost line
+    # only says so ("· N차례 합") instead of repeating the same sum on its own line.
+    turns = count("turns")
+    suffix = t("completion.cost_turns_suffix", turns=turns) if turns > 1 else ""
     if not isinstance(tokens, int) or isinstance(tokens, bool) or sessions <= unknown:
-        return t("completion.cost", elapsed=elapsed, tokens=t("completion.cost_tokens_unknown"))
+        return t("completion.cost", elapsed=elapsed, tokens=t("completion.cost_tokens_unknown")) + suffix
     detail = [t("completion.cost_detail_all", sessions=sessions) if not unknown
               else t("completion.cost_detail_some", known=sessions - unknown, sessions=sessions)]
     if unknown:
@@ -1387,7 +1503,7 @@ def cost_line(cost, t) -> str:
         detail.append(t("completion.cost_detail_partial", count=partial))
     words = t("completion.cost_tokens_at_least" if partial else "completion.cost_tokens",
               tokens=f"{tokens:,}", detail=", ".join(detail))
-    return t("completion.cost", elapsed=elapsed, tokens=words)
+    return t("completion.cost", elapsed=elapsed, tokens=words) + suffix
 
 
 def _entrance_line(route, primary, t):

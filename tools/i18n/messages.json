@@ -2,6 +2,414 @@
  "schema": 1,
  "note": "User-facing text. Korean entries match the pre-catalog strings byte for byte. {name} fields are filled by str.format.",
  "messages": {
+  "allocation.policy.changes_words": {
+   "en": "{what} (now {now})",
+   "ko": "{what}(지금 {now})"
+  },
+  "allocation.policy.compare_changed": {
+   "en": "{scene} — now {before} → with the policy {after} · sentence {numbers}",
+   "ko": "{scene} — 지금 {before} → 방침 뒤 {after} · 문장 {numbers}"
+  },
+  "allocation.policy.compare_head": {
+   "en": "{scenes} scenes · {changed} change · {same} same (made-up facts · not the real allocation)",
+   "ko": "장면 {scenes}개 · 달라짐 {changed} · 같음 {same} (지어낸 사실을 넣은 결과 · 실제 배정과 무관)"
+  },
+  "allocation.policy.compare_joint": {
+   "en": "{scene} — now {before} → with the policy {after} · leaving out one sentence does not undo it",
+   "ko": "{scene} — 지금 {before} → 방침 뒤 {after} · 한 문장만 빼서는 돌아가지 않음"
+  },
+  "allocation.policy.compare_same": {
+   "en": "{scene} — now {before} · the same with the policy",
+   "ko": "{scene} — 지금 {before} · 방침 뒤도 같음"
+  },
+  "allocation.policy.head": {
+   "en": "Policy text {count} sentences · {changes} change · {same} same as now · {unread} not translated · translated {when} · not used for real allocation yet",
+   "ko": "방침 글 {count}문장 · 달라지는 문장 {changes} · 지금과 같은 문장 {same} · 못 옮긴 문장 {unread} · {when}에 옮김 · 실제 배정에는 아직 쓰지 않음"
+  },
+  "allocation.policy.named_pick": {
+   "en": "{harness} (named)",
+   "ko": "{harness}(지정)"
+  },
+  "allocation.policy.not_translated": {
+   "en": "Policy text {count} sentences · not translated yet · allocation unchanged · editing the text translates it again",
+   "ko": "방침 글 {count}문장 · 아직 옮기지 못함 · 지금 배정 그대로 · 글을 고치면 다시 옮깁니다"
+  },
+  "allocation.policy.now.no_lean": {
+   "en": "no lean",
+   "ko": "기울지 않음"
+  },
+  "allocation.policy.now.none": {
+   "en": "none",
+   "ko": "없음"
+  },
+  "allocation.policy.now.tier_no_threshold": {
+   "en": "no promotion threshold",
+   "ko": "모자랄 때 문턱 없음"
+  },
+  "allocation.policy.now.tier_threshold": {
+   "en": "promotion threshold {value}% left",
+   "ko": "모자랄 때 문턱 {value}% 아래"
+  },
+  "allocation.policy.reason.candidates_from_profile": {
+   "en": "a tier's candidates are set in its tier settings",
+   "ko": "후보는 등급 설정이 정함"
+  },
+  "allocation.policy.reason.conflict": {
+   "en": "another sentence sets the same setting differently",
+   "ko": "다른 문장과 같은 설정을 다르게 말함"
+  },
+  "allocation.policy.reason.cost_unreadable": {
+   "en": "subscription or credit cannot be read now",
+   "ko": "구독 몫인지 크레딧인지 지금은 읽을 수 없음"
+  },
+  "allocation.policy.reason.meaning_unclear": {
+   "en": "the meaning could not be settled",
+   "ko": "뜻을 정하지 못함"
+  },
+  "allocation.policy.reason.no_slot_for_scope": {
+   "en": "no setting holds it for that scope alone",
+   "ko": "그 범위에만 따로 둘 칸이 없음"
+  },
+  "allocation.policy.reason.no_such_input": {
+   "en": "allocation takes no input of this kind",
+   "ko": "지금 배정이 받는 입력에 이런 칸이 없음"
+  },
+  "allocation.policy.reason.out_of_list": {
+   "en": "the reading is outside the allowed lists, so it is not used",
+   "ko": "읽은 값이 정해진 목록 밖이라 쓰지 않음"
+  },
+  "allocation.policy.reason.short_lived": {
+   "en": "a passing fact, not kept as policy",
+   "ko": "곧 바뀌는 사실이라 방침으로 두지 않음"
+  },
+  "allocation.policy.reason.threshold_from_settings": {
+   "en": "usage limits are set in the settings",
+   "ko": "사용량 한도 기준은 설정이 정함"
+  },
+  "allocation.policy.rule.named_harness": {
+   "en": "a harness a person names is used as named",
+   "ko": "사람이 고른 하네스를 그대로 씀"
+  },
+  "allocation.policy.rule.quality_first": {
+   "en": "a tier's first-quality candidates are used first",
+   "ko": "등급의 첫 품질 후보를 먼저 씀"
+  },
+  "allocation.policy.rule.recent_balance": {
+   "en": "the one given less work lately goes first",
+   "ko": "최근에 덜 맡긴 쪽에 먼저 맡김"
+  },
+  "allocation.policy.rule.reset_time": {
+   "en": "time to reset is counted in usage left",
+   "ko": "초기화까지 남은 시간을 남은 사용량에 넣어 봄"
+  },
+  "allocation.policy.rule.usage_limit": {
+   "en": "a harness near its usage limit goes after the others",
+   "ko": "사용량 한도에 가까운 쪽은 다른 쪽 뒤로"
+  },
+  "allocation.policy.same_words": {
+   "en": "already in the settings: {what}",
+   "ko": "설정에 이미 {what}"
+  },
+  "allocation.policy.sentence": {
+   "en": "“{text}” → {status}: {words}",
+   "ko": "「{text}」 → {status}: {words}"
+  },
+  "allocation.policy.status.changes": {
+   "en": "changes",
+   "ko": "달라짐"
+  },
+  "allocation.policy.status.same": {
+   "en": "same as now",
+   "ko": "지금과 같음"
+  },
+  "allocation.policy.status.unread": {
+   "en": "not translated",
+   "ko": "못 옮김"
+  },
+  "allocation.policy.tier.band.last_resort": {
+   "en": "last",
+   "ko": "마지막"
+  },
+  "allocation.policy.tier.band.none": {
+   "en": "not used",
+   "ko": "안 씀"
+  },
+  "allocation.policy.tier.band.primary": {
+   "en": "first",
+   "ko": "먼저"
+  },
+  "allocation.policy.tier.band.relief": {
+   "en": "when the firsts run low",
+   "ko": "모자랄 때"
+  },
+  "allocation.policy.tier.not_candidate": {
+   "en": "not a candidate",
+   "ko": "후보 아님"
+  },
+  "allocation.policy.translating": {
+   "en": "Policy text {count} sentences · translating · allocation unchanged",
+   "ko": "방침 글 {count}문장 · 옮기는 중 · 지금 배정 그대로"
+  },
+  "allocation.policy.truncated.chars": {
+   "en": "each sentence read only to {limit} characters",
+   "ko": "문장은 앞 {limit}자까지 읽음"
+  },
+  "allocation.policy.truncated.sentences": {
+   "en": "read only the first {limit} sentences",
+   "ko": "앞 {limit}문장까지 읽음"
+  },
+  "allocation.policy.unreadable": {
+   "en": "Could not read the policy section: {reason} · allocation unchanged",
+   "ko": "방침 구획을 읽지 못함: {reason} · 지금 배정 그대로"
+  },
+  "allocation.policy.unreadable.empty": {
+   "en": "no sentences in it",
+   "ko": "문장이 하나도 없음"
+  },
+  "allocation.policy.unreadable.no_end": {
+   "en": "no end marker",
+   "ko": "끝 표식이 없음"
+  },
+  "allocation.policy.unreadable.not_comment": {
+   "en": "a line inside the section is not a comment",
+   "ko": "구획 안에 주석이 아닌 줄이 있음"
+  },
+  "allocation.policy.what.order": {
+   "en": "last order among candidates of the same quality {order}",
+   "ko": "같은 품질 후보 사이의 마지막 순서 {order}"
+  },
+  "allocation.policy.what.owner_order": {
+   "en": "owner candidate order {order}",
+   "ko": "owner 후보 순서 {order}"
+  },
+  "allocation.policy.what.role": {
+   "en": "the {role} role leans to {harness}",
+   "ko": "{role} 역할은 {harness} 쪽으로"
+  },
+  "allocation.policy.what.share": {
+   "en": "share per harness {shares}",
+   "ko": "하네스별 몫 {shares}"
+  },
+  "allocation.policy.what.strength": {
+   "en": " (strength {strength})",
+   "ko": "(세기 {strength})"
+  },
+  "allocation.policy.what.tier_candidates": {
+   "en": "in the {tiers} tier(s): {places}",
+   "ko": "{tiers} 등급에서 {places}"
+  },
+  "allocation.policy.what.tier_promote": {
+   "en": " · promoted when the firsts fall below {value}% left",
+   "ko": " · 모자랄 때 문턱 {value}% 아래"
+  },
+  "allocation.policy.what.usage_weight": {
+   "en": "how strongly usage left counts {value}",
+   "ko": "남은 사용량을 보는 세기 {value}"
+  },
+  "allocation.preview.all_near_limit": {
+   "en": "All near their usage limit",
+   "ko": "모두 사용량 한도에 가까울 때"
+  },
+  "allocation.preview.head": {
+   "en": "Preview: made-up facts run through today's selector (no real allocation, usage or registry read) · owner {owner_profile} candidates {owners} · light work {light_profile} candidates {light}",
+   "ko": "미리보기: 지어낸 사실을 지금 선택기에 넣은 결과(실제 배정·사용량·기록과 무관) · owner {owner_profile} 등급 후보 {owners} · 가벼운 일 {light_profile} 등급 후보 {light}"
+  },
+  "allocation.preview.hours": {
+   "en": "{hours}h",
+   "ko": "{hours}시간"
+  },
+  "allocation.preview.later": {
+   "en": " (later-order candidate)",
+   "ko": "(나중 순서 후보)"
+  },
+  "allocation.preview.light": {
+   "en": "Light work",
+   "ko": "가벼운 일"
+  },
+  "allocation.preview.line": {
+   "en": "{scene} — {facts} → {line}",
+   "ko": "{scene} — {facts} → {line}"
+  },
+  "allocation.preview.named": {
+   "en": "A person named {harness}",
+   "ko": "사람이 {harness}로 지정했을 때"
+  },
+  "allocation.preview.near_limit": {
+   "en": "{harness} near its usage limit",
+   "ko": "{harness} 사용량이 한도에 가까울 때"
+  },
+  "allocation.preview.no_line": {
+   "en": "(no card line: automatic allocation would pick the same harness)",
+   "ko": "(카드 줄 없음: 자동 배분도 같은 하네스)"
+  },
+  "allocation.preview.primary_low": {
+   "en": "When the first-choice harnesses have little left",
+   "ko": "먼저 쓰는 쪽의 남은 양이 적을 때"
+  },
+  "allocation.preview.recent": {
+   "en": "recent assignments {counts}",
+   "ko": "최근 맡긴 수 {counts}"
+  },
+  "allocation.preview.reset_soon": {
+   "en": "{harness} resets soon",
+   "ko": "{harness} 초기화가 곧일 때"
+  },
+  "allocation.preview.reset_unknown": {
+   "en": "{harness} reset time unknown",
+   "ko": "{harness} 초기화 시각을 모를 때"
+  },
+  "allocation.preview.resets": {
+   "en": "time to reset {resets}",
+   "ko": "초기화까지 {resets}"
+  },
+  "allocation.preview.same": {
+   "en": "Equal conditions",
+   "ko": "조건이 같을 때"
+  },
+  "allocation.preview.tier": {
+   "en": "{scene} (owner {tier} tier)",
+   "ko": "{scene}(owner {tier} 등급)"
+  },
+  "allocation.preview.unsupported": {
+   "en": "No preview: strategy {strategy} does not choose by usage",
+   "ko": "미리보기 없음: 배분 방식 {strategy}는 사용량으로 고르지 않음"
+  },
+  "allocation.preview.usage": {
+   "en": "usage left {usage}",
+   "ko": "남은 사용량 {usage}"
+  },
+  "allocation.reason.all-near-limit": {
+   "en": "all are near their usage limit",
+   "ko": "모두 사용량 한도에 가까움"
+  },
+  "allocation.reason.closure-reviewer": {
+   "en": "the harness whose review blocked checks again",
+   "ko": "막은 검토를 맡았던 하네스가 다시 확인"
+  },
+  "allocation.reason.env-bias": {
+   "en": "the environment puts this harness first",
+   "ko": "실행 환경이 이 하네스를 앞세움"
+  },
+  "allocation.reason.fallback-outside-set": {
+   "en": "no set candidate could run",
+   "ko": "정해 둔 후보를 모두 쓸 수 없어 다른 하네스"
+  },
+  "allocation.reason.fewer-recent": {
+   "en": "fewer recent assignments",
+   "ko": "최근에 덜 맡긴 쪽"
+  },
+  "allocation.reason.first-choice-low": {
+   "en": "the first-choice harness is below its set usage floor",
+   "ko": "먼저 쓰는 하네스의 남은 사용량이 정해 둔 기준 아래"
+  },
+  "allocation.reason.first-in-order": {
+   "en": "the harness this tier uses first",
+   "ko": "이 등급에서 먼저 쓰는 하네스"
+  },
+  "allocation.reason.frame-other-harness": {
+   "en": "a different harness from the first leg",
+   "ko": "첫 갈래와 다른 하네스"
+  },
+  "allocation.reason.light-even": {
+   "en": "light work spread evenly",
+   "ko": "가벼운 일끼리 골고루"
+  },
+  "allocation.reason.limit-lifted-by-reset": {
+   "en": "this one resets soon, so its limit is not counted",
+   "ko": "이쪽은 초기화가 가까워 한도로 보지 않음"
+  },
+  "allocation.reason.more-usage-left": {
+   "en": "more usage left",
+   "ko": "남은 사용량이 더 많음"
+  },
+  "allocation.reason.named": {
+   "en": "named by a person",
+   "ko": "사람이 지정"
+  },
+  "allocation.reason.next-after-start-failure": {
+   "en": "the first choice could not start, so the next in line",
+   "ko": "먼저 고른 하네스가 시작하지 못해 다음 후보"
+  },
+  "allocation.reason.none": {
+   "en": "automatic allocation",
+   "ko": "자동 배분"
+  },
+  "allocation.reason.only-one": {
+   "en": "the only usable harness",
+   "ko": "쓸 수 있는 하네스가 이것뿐"
+  },
+  "allocation.reason.other-resets-later": {
+   "en": "the other has over half its period left before it resets, so it is saved",
+   "ko": "다른 쪽은 초기화까지 기간의 절반 넘게 남아 아껴 씀"
+  },
+  "allocation.reason.others-near-limit": {
+   "en": "the other is near its usage limit",
+   "ko": "다른 쪽은 사용량 한도에 가까움"
+  },
+  "allocation.reason.owner-order": {
+   "en": "first in the set owner order",
+   "ko": "정해 둔 owner 순서에서 앞섬"
+  },
+  "allocation.reason.owner-preference": {
+   "en": "set to go first for owner work",
+   "ko": "owner 일에 먼저 쓰도록 정해 둔 하네스"
+  },
+  "allocation.reason.quality-peer": {
+   "en": "a harness that keeps the review tier",
+   "ko": "검토 등급을 지킬 수 있는 하네스"
+  },
+  "allocation.reason.resets-soon": {
+   "en": "uses its usage left before it resets",
+   "ko": "초기화 전에 남은 사용량을 먼저 씀"
+  },
+  "allocation.reason.retry-without-refused": {
+   "en": "leaving out the harness that refused the last attempt",
+   "ko": "앞 시도를 거절한 하네스는 빼고"
+  },
+  "allocation.reason.review-other-model": {
+   "en": "to review with a model other than the producer's",
+   "ko": "만든 쪽과 다른 모델로 검토"
+  },
+  "allocation.reason.set-share": {
+   "en": "set to take a larger share",
+   "ko": "설정에서 더 많이 맡기는 쪽"
+  },
+  "allocation.reason.stage-affinity": {
+   "en": "the harness set for this stage",
+   "ko": "이 단계에 정해 둔 하네스"
+  },
+  "allocation.reason.tie-order": {
+   "en": "weighed out even, so the set order decides",
+   "ko": "따져 본 결과가 같아 설정 순서로"
+  },
+  "allocation.reason.unsandboxed-checks": {
+   "en": "checks that must run without a sandbox",
+   "ko": "격리 없이 돌릴 확인이 있어 그런 하네스로"
+  },
+  "allocation.reason.usage-unknown": {
+   "en": "usage unknown on one side, counted as half left",
+   "ko": "사용량을 모르는 쪽은 절반 남은 것으로 봄"
+  },
+  "allocation.reason.worker-preference": {
+   "en": "set to go first for worker work",
+   "ko": "worker 일에 먼저 쓰도록 정해 둔 하네스"
+  },
+  "allocation.reset_in": {
+   "en": " (resets in {hours}h)",
+   "ko": "(초기화까지 {hours}시간)"
+  },
+  "allocation.reset_unknown": {
+   "en": " (reset time unknown)",
+   "ko": "(초기화 시각 모름)"
+  },
+  "allocation.reset_within_hour": {
+   "en": " (resets within the hour)",
+   "ko": "(초기화까지 1시간 안)"
+  },
+  "allocation.usage_unknown": {
+   "en": "unknown",
+   "ko": "모름"
+  },
   "backlog.notice.ambiguous": {
    "en": "this title does not select a single item; close it manually in {path}",
    "ko": "이 제목으로는 한 항목만 고를 수 없어 {path}에서 직접 닫기"
@@ -193,6 +601,10 @@
   "completion.cost_tokens_unknown": {
    "en": "session tokens unknown",
    "ko": "세션 토큰 unknown"
+  },
+  "completion.cost_turns_suffix": {
+   "en": " · {turns} turns of this work in total",
+   "ko": " · 이 작업 {turns}차례 합"
   },
   "completion.cost_unknown": {
    "en": "unknown",
@@ -2622,6 +3034,10 @@
    "en": "Completion unverified",
    "ko": "마감 미확인"
   },
+  "fleet.session_panel.gear_allocation": {
+   "en": "Allocation",
+   "ko": "배분"
+  },
   "fleet.session_panel.gear_allocation_exponent": {
    "en": "Headroom exponent",
    "ko": "여유 가중 지수"
@@ -2630,13 +3046,45 @@
    "en": "Usage threshold",
    "ko": "사용량 문턱"
   },
+  "fleet.session_panel.gear_allocation_owner_pref": {
+   "en": "Owner goes first",
+   "ko": "owner가 먼저 쓰는 하네스"
+  },
+  "fleet.session_panel.gear_allocation_policy": {
+   "en": "Policy text",
+   "ko": "방침 글"
+  },
+  "fleet.session_panel.gear_allocation_pref_weight": {
+   "en": "Preference strength",
+   "ko": "선호 세기"
+  },
+  "fleet.session_panel.gear_allocation_share_claude": {
+   "en": "Share claude",
+   "ko": "몫 claude"
+  },
+  "fleet.session_panel.gear_allocation_share_codex": {
+   "en": "Share codex",
+   "ko": "몫 codex"
+  },
+  "fleet.session_panel.gear_allocation_share_opencode": {
+   "en": "Share opencode",
+   "ko": "몫 opencode"
+  },
   "fleet.session_panel.gear_allocation_strategy": {
    "en": "Allocation strategy",
    "ko": "배분 방식"
   },
+  "fleet.session_panel.gear_allocation_tiers": {
+   "en": "Tier candidates",
+   "ko": "등급별 후보"
+  },
   "fleet.session_panel.gear_allocation_window": {
    "en": "Recent attempts",
    "ko": "최근 시도"
+  },
+  "fleet.session_panel.gear_allocation_worker_pref": {
+   "en": "Worker goes first",
+   "ko": "worker가 먼저 쓰는 하네스"
   },
   "fleet.session_panel.gear_appearance": {
    "en": "Appearance & details",
@@ -2706,6 +3154,10 @@
    "en": "Models",
    "ko": "모델"
   },
+  "fleet.session_panel.gear_none": {
+   "en": "None",
+   "ko": "없음"
+  },
   "fleet.session_panel.gear_panel": {
    "en": "Panel",
    "ko": "패널"
@@ -2721,6 +3173,54 @@
   "fleet.session_panel.gear_placement": {
    "en": "Layout & size",
    "ko": "배치와 크기"
+  },
+  "fleet.session_panel.gear_policy_absent": {
+   "en": "None · Enter to write",
+   "ko": "없음 · Enter로 쓰기"
+  },
+  "fleet.session_panel.gear_policy_count": {
+   "en": "{count} sentences",
+   "ko": "{count}문장"
+  },
+  "fleet.session_panel.gear_policy_edit": {
+   "en": "Enter to edit",
+   "ko": "Enter 편집"
+  },
+  "fleet.session_panel.gear_policy_hint": {
+   "en": "One line, one sentence",
+   "ko": "한 줄이 한 문장"
+  },
+  "fleet.session_panel.gear_policy_keys": {
+   "en": "Enter save · Ctrl+J newline · Esc leave (draft kept) · Tab view scenes · PgUp/PgDn scroll",
+   "ko": "Enter 저장 · Ctrl+J 줄바꿈 · Esc 나가기(쓰던 글은 남음) · Tab 장면 보기 · PgUp/PgDn 넘기기"
+  },
+  "fleet.session_panel.gear_policy_result": {
+   "en": "Moved result",
+   "ko": "옮긴 결과"
+  },
+  "fleet.session_panel.gear_policy_summary": {
+   "en": "Policy text {count} sentences · {changes} changed · {same} same · {unread} not translated",
+   "ko": "방침 글 {count}문장 · 달라짐 {changes} · 같음 {same} · 못 옮김 {unread}"
+  },
+  "fleet.session_panel.gear_policy_title": {
+   "en": "Allocation policy text",
+   "ko": "배분 방침 글"
+  },
+  "fleet.session_panel.gear_policy_translating": {
+   "en": "Translating…",
+   "ko": "옮기는 중"
+  },
+  "fleet.session_panel.gear_preview": {
+   "en": "Preview",
+   "ko": "미리보기"
+  },
+  "fleet.session_panel.gear_preview_all": {
+   "en": "{count} scenes, show all",
+   "ko": "장면 {count}개 모두 보기"
+  },
+  "fleet.session_panel.gear_preview_hide": {
+   "en": "Hide scenes",
+   "ko": "장면 접기"
   },
   "fleet.session_panel.gear_profiles": {
    "en": "Profiles",
@@ -2750,6 +3250,10 @@
    "en": "Saving…",
    "ko": "저장 중…"
   },
+  "fleet.session_panel.gear_scenes_keys": {
+   "en": "↑↓ scroll · PgUp · PgDn page · Esc back",
+   "ko": "↑↓ 넘기기 · PgUp · PgDn 한 화면 · Esc 돌아가기"
+  },
   "fleet.session_panel.gear_search_hint": {
    "en": "↑↓ Move · Enter Go to setting",
    "ko": "↑↓ 이동 · Enter 항목으로"
@@ -2765,6 +3269,30 @@
   "fleet.session_panel.gear_steward_max": {
    "en": "Stewards per repo",
    "ko": "저장소당 감독"
+  },
+  "fleet.session_panel.gear_tier_last_resort": {
+   "en": "Last resort",
+   "ko": "마지막"
+  },
+  "fleet.session_panel.gear_tier_primary": {
+   "en": "First",
+   "ko": "먼저"
+  },
+  "fleet.session_panel.gear_tier_relief": {
+   "en": "Relief",
+   "ko": "모자랄 때"
+  },
+  "fleet.session_panel.gear_tier_relief_below": {
+   "en": "Relief (below {value}%)",
+   "ko": "모자랄 때({value}% 아래)"
+  },
+  "fleet.session_panel.gear_tier_threshold": {
+   "en": "Switch-to-relief threshold",
+   "ko": "「모자랄 때」로 넘기는 문턱"
+  },
+  "fleet.session_panel.gear_tier_unused": {
+   "en": "Not used",
+   "ko": "안 씀"
   },
   "fleet.session_panel.gear_title": {
    "en": "Settings",
@@ -4518,6 +5046,14 @@
    "en": "frame assembles and proposes the direction and route",
    "ko": "frame이 방향과 경로를 조립해 제안합니다"
   },
+  "route.card.harness_auto": {
+   "en": "Harness: {target} {harness} · {reason} — usage left {usage}",
+   "ko": "하네스: {target} {harness} · {reason} — 남은 사용량 {usage}"
+  },
+  "route.card.harness_auto_planned": {
+   "en": "Harness: {target} {harness} (planned) · {reason} — usage left {usage}",
+   "ko": "하네스: {target} {harness}(예정) · {reason} — 남은 사용량 {usage}"
+  },
   "route.card.harness_choice": {
    "en": "Harness: {target} {named} (named) · automatic allocation would pick {automatic} now — usage left {usage}",
    "ko": "하네스: {target} {named}(지정) · 지금 자동 배분이면 {automatic} — 남은 사용량 {usage}"
@@ -4550,6 +5086,10 @@
    "en": " (inherited)",
    "ko": " (상속)"
   },
+  "route.card.prior_fail": {
+   "en": "Advisory: this folder's previous work ({route_id}) ended FAIL. To keep fixing it: {command} — starting fresh reruns the review from the first round. Starting as-is is fine too.",
+   "ko": "안내: 이 폴더의 앞 작업({route_id})이 FAIL로 끝났습니다. 이어서 고치려면: {command} — 새로 시작하면 검토가 처음부터 다시 돕니다. 그대로 시작해도 됩니다."
+  },
   "route.card.review_model": {
    "en": "Review: {node} on {harness} — same {model} as its producer ({producer}), so {rotated} ({profile}){keep} · usage left {usage}",
    "ko": "검토: {node} {harness} — 만든 쪽({producer})과 같은 {model}라 {rotated}({profile})으로{keep} · 남은 사용량 {usage}"
@@ -4561,6 +5101,10 @@
   "route.card.scope": {
    "en": "Execution scope {scope}",
    "ko": "실행 범위 {scope}"
+  },
+  "route.card.screen_advice": {
+   "en": "Advisory: this looks like screen-changing work. Showing mockups first and letting you choose is an available path (--capability autopilot-design). Show the first implementation as a picture before review (hearting show). Starting as-is is fine too.",
+   "ko": "안내: 화면이 바뀌는 작업으로 보입니다. 시안을 먼저 보여 고르시게 하는 길이 있습니다(--capability autopilot-design). 첫 구현은 검토 전에 그림으로 먼저 보여 주세요(hearting show). 그대로 시작해도 됩니다."
   },
   "route.card.split": {
    "en": "Approved split: {items}",
@@ -4818,6 +5362,270 @@
    "en": "{name} [{id}]: {files} files, {size}",
    "ko": "{name} [{id}]: 파일 {files}개, {size}"
   },
+  "show.cairn.accepted": {
+   "en": "Received by the Cairn server — {title} · {label} (sequence {sequence})",
+   "ko": "케언 서버에 접수됨 — {title} · {label}(순번 {sequence})"
+  },
+  "show.cairn.already": {
+   "en": "Already received by the Cairn server — {title} · {label} (sequence {sequence})",
+   "ko": "케언 서버에 이미 접수됨 — {title} · {label}(순번 {sequence})"
+  },
+  "show.cairn.ask.approve": {
+   "en": "Please decide whether to approve it.",
+   "ko": "승인할지 정해 주세요."
+  },
+  "show.cairn.ask.new_result": {
+   "en": "A new result is ready; please take a look.",
+   "ko": "새 결과물입니다. 열어서 확인해 주세요."
+  },
+  "show.cairn.ask.review": {
+   "en": "Please review it.",
+   "ko": "검토해 주세요."
+  },
+  "show.cairn.ask.select": {
+   "en": "Please choose one of the options.",
+   "ko": "시안 가운데 하나를 골라 주세요."
+  },
+  "show.cairn.config": {
+   "en": "Cairn setting error — {detail} ({path}). Nothing is registered",
+   "ko": "케언 설정 오류 — {detail} ({path}). 등록하지 않음"
+  },
+  "show.cairn.deferred": {
+   "en": "{count} Cairn records or waiting copies could not be read or written now; left as they are and read again at the next `hearting show`",
+   "ko": "케언 등록 기록 · 대기 사본 {count}개를 지금 읽거나 쓰지 못해 그대로 둠 — 다음 `hearting show` 때 다시 읽음"
+  },
+  "show.cairn.deferred_one": {
+   "en": "1 Cairn record or waiting copy could not be read or written now; left as it is and read again at the next `hearting show`",
+   "ko": "케언 등록 기록 · 대기 사본 1개를 지금 읽거나 쓰지 못해 그대로 둠 — 다음 `hearting show` 때 다시 읽음"
+  },
+  "show.cairn.earlier": {
+   "en": "{count} Cairn registrations that were waiting from before:",
+   "ko": "앞서 대기하던 케언 등록 {count}건:"
+  },
+  "show.cairn.earlier.accepted": {
+   "en": "received (sequence {sequence})",
+   "ko": "접수됨(순번 {sequence})"
+  },
+  "show.cairn.earlier.failed": {
+   "en": "Trying earlier Cairn registrations again stopped on an error; tried again at the next `hearting show`",
+   "ko": "앞서 대기하던 케언 등록을 다시 시도하다 오류로 멈춤 — 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.earlier.fix_note": {
+   "en": "Fix that page, then hand it over again to register it",
+   "ko": "그 페이지를 고쳐 다시 건네면 등록됩니다"
+  },
+  "show.cairn.earlier.item": {
+   "en": "{page} · {label} — {what}",
+   "ko": "{page} · {label} — {what}"
+  },
+  "show.cairn.earlier.pending": {
+   "en": "still waiting: {reason}. Tried again at the next `hearting show`",
+   "ko": "아직 대기: {reason}. 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.earlier.refused": {
+   "en": "refused: {reason}. {note}",
+   "ko": "거절: {reason}. {note}"
+  },
+  "show.cairn.earlier.refused_detail": {
+   "en": "refused: {detail} {note} ({reason})",
+   "ko": "거절: {detail} {note} ({reason})"
+  },
+  "show.cairn.earlier.unsent": {
+   "en": "not registered: {reason}",
+   "ko": "등록하지 않음: {reason}"
+  },
+  "show.cairn.earlier_one": {
+   "en": "1 Cairn registration that was waiting from before:",
+   "ko": "앞서 대기하던 케언 등록 1건:"
+  },
+  "show.cairn.field.kind": {
+   "en": "kind",
+   "ko": "자료 종류"
+  },
+  "show.cairn.field.reason": {
+   "en": "reason",
+   "ko": "이유 글"
+  },
+  "show.cairn.field.title": {
+   "en": "title",
+   "ko": "제목"
+  },
+  "show.cairn.fix_note": {
+   "en": "Fix it, then hand this page over again to register it",
+   "ko": "고친 뒤 이 페이지를 다시 건네면 등록됩니다"
+  },
+  "show.cairn.hand_again": {
+   "en": "Cairn registration deferred{which} — {reason}. Hand this page over again to register it",
+   "ko": "케언 등록 미룸{which} — {reason}. 이 페이지를 다시 건네면 등록"
+  },
+  "show.cairn.held": {
+   "en": "Cairn registration being sent{which} — another command is sending it; see `hearting show --status` for the result",
+   "ko": "케언 등록 보내는 중{which} — 다른 명령이 이 등록을 보내고 있음. 결과는 `hearting show --status`에서"
+  },
+  "show.cairn.not_taken": {
+   "en": "not taken in ({fields}): the request first sent stands",
+   "ko": "반영되지 않음({fields}): 처음 보낸 요청 그대로입니다"
+  },
+  "show.cairn.pending": {
+   "en": "Cairn registration waiting{which} — {reason}. Tried again at the next `hearting show`",
+   "ko": "케언 등록 대기{which} — {reason}. 다음 `hearting show` 때 다시 시도"
+  },
+  "show.cairn.problem.cli-missing": {
+   "en": "\"cli_path\" is not a file",
+   "ko": "\"cli_path\"가 파일이 아님"
+  },
+  "show.cairn.problem.json": {
+   "en": "not valid JSON",
+   "ko": "JSON으로 읽을 수 없음"
+  },
+  "show.cairn.problem.missing": {
+   "en": "\"{key}\" is missing",
+   "ko": "\"{key}\" 값이 없음"
+  },
+  "show.cairn.problem.not-file": {
+   "en": "not a regular file",
+   "ko": "보통 파일이 아님"
+  },
+  "show.cairn.problem.relative": {
+   "en": "\"{key}\" must be an absolute path",
+   "ko": "\"{key}\"는 절대 경로여야 함"
+  },
+  "show.cairn.problem.schema": {
+   "en": "needs a JSON object with \"schema_version\": 1",
+   "ko": "\"schema_version\": 1인 JSON 객체여야 함"
+  },
+  "show.cairn.problem.synthetic": {
+   "en": "\"synthetic\" must be true or false",
+   "ko": "\"synthetic\"은 true 또는 false여야 함"
+  },
+  "show.cairn.problem.unreadable": {
+   "en": "cannot be read",
+   "ko": "읽을 수 없음"
+  },
+  "show.cairn.project.none": {
+   "en": "Outside any project",
+   "ko": "프로젝트 밖 자료"
+  },
+  "show.cairn.refused": {
+   "en": "Cairn registration refused{which} — {reason}. {note}",
+   "ko": "케언 등록 거절{which} — {reason}. {note}"
+  },
+  "show.cairn.refused_detail": {
+   "en": "Cairn registration refused{which} — {detail} {note} ({reason})",
+   "ko": "케언 등록 거절{which} — {detail} {note} ({reason})"
+  },
+  "show.cairn.skipped": {
+   "en": "Not sent to Cairn: {count} files the entry page does not reach (they still open at the address above)",
+   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 {count}개(위 주소에서는 그대로 열림)"
+  },
+  "show.cairn.skipped_one": {
+   "en": "Not sent to Cairn: 1 file the entry page does not reach (it still opens at the address above)",
+   "ko": "케언에 보내지 않음 — 진입 페이지가 닿지 않는 파일 1개(위 주소에서는 그대로 열림)"
+  },
+  "show.cairn.stale": {
+   "en": "The page's last hand-over is not noted here, so the line above is from the hand-over before it; hand the page over again to see the current one",
+   "ko": "이 페이지의 마지막 건넴이 여기 적히지 않아 위 줄은 그 앞 건넴의 것입니다. 다시 건네면 지금 판으로 확인"
+  },
+  "show.cairn.unsent": {
+   "en": "Not registered on Cairn{which} — {reason}",
+   "ko": "케언에 등록하지 않음{which} — {reason}"
+  },
+  "show.cairn.which": {
+   "en": " ({label})",
+   "ko": "({label})"
+  },
+  "show.cairn.why.busy": {
+   "en": "the Cairn server is busy",
+   "ko": "케언 서버가 바쁨"
+  },
+  "show.cairn.why.copy-changed": {
+   "en": "the waiting copy no longer matches; hand it over again to fix and register it anew",
+   "ko": "대기 사본이 처음과 달라짐 — 다시 건네면 새로 고정해 등록"
+  },
+  "show.cairn.why.deferred-copy": {
+   "en": "the waiting copy could not be read or written",
+   "ko": "대기 사본을 읽거나 쓰지 못함"
+  },
+  "show.cairn.why.deferred-error": {
+   "en": "the registration step stopped on an error",
+   "ko": "등록 단계가 오류로 멈춤"
+  },
+  "show.cairn.why.deferred-lock": {
+   "en": "another command is writing this artifact's records",
+   "ko": "다른 명령이 같은 산출물의 기록을 쓰는 중"
+  },
+  "show.cairn.why.deferred-record": {
+   "en": "the registration record could not be read or written",
+   "ko": "등록 기록을 읽거나 쓰지 못함"
+  },
+  "show.cairn.why.error": {
+   "en": "the registration command failed",
+   "ko": "등록 명령이 실패함"
+  },
+  "show.cairn.why.held": {
+   "en": "another command is sending the same registration",
+   "ko": "다른 명령이 같은 등록을 보내는 중"
+  },
+  "show.cairn.why.launch": {
+   "en": "the registration command could not be started",
+   "ko": "등록 명령을 실행하지 못함"
+  },
+  "show.cairn.why.mismatch": {
+   "en": "the answer named another registration",
+   "ko": "응답의 등록 ID가 다름"
+  },
+  "show.cairn.why.no-copy": {
+   "en": "the waiting copy is gone; hand it over again to register it",
+   "ko": "대기 사본이 없음 — 다시 건네면 등록"
+  },
+  "show.cairn.why.no-record": {
+   "en": "no registration record; hand it over again to register it",
+   "ko": "등록 기록이 없음 — 다시 건네면 등록"
+  },
+  "show.cairn.why.rejected": {
+   "en": "the request was refused",
+   "ko": "입력이 거절됨"
+  },
+  "show.cairn.why.scratch": {
+   "en": "the source is in a test place (/tmp and the like)",
+   "ko": "원본이 시험 자리(/tmp 등)에 있음"
+  },
+  "show.cairn.why.source-changed": {
+   "en": "the source changed while it was handed over; hand it over again to register the new version",
+   "ko": "건네는 사이 원본이 바뀜 — 다시 건네면 새 판으로 등록"
+  },
+  "show.cairn.why.timeout": {
+   "en": "no answer in time",
+   "ko": "응답 시간 초과"
+  },
+  "show.cairn.why.too-large": {
+   "en": "over 1 GB",
+   "ko": "1 GB가 넘음"
+  },
+  "show.cairn.why.unreadable": {
+   "en": "the answer could not be read",
+   "ko": "응답을 읽지 못함"
+  },
+  "show.cairn.why.unreadable-source": {
+   "en": "the source files could not be read",
+   "ko": "원본 파일을 읽지 못함"
+  },
+  "show.cairn.why.usage": {
+   "en": "the registration command was used wrongly",
+   "ko": "등록 명령 사용법 오류"
+  },
+  "show.cairn.why.waiting": {
+   "en": "not sent yet",
+   "ko": "아직 보내지 못함"
+  },
+  "show.cairn.work.campaign": {
+   "en": "{title} (provisional, by campaign)",
+   "ko": "{title} (캠페인 기준 임시 분류)"
+  },
+  "show.cairn.work.unsorted": {
+   "en": "Unsorted (provisional)",
+   "ko": "분류 전 (임시)"
+  },
   "show.check": {
    "en": "Server self-check: {ok}/{total} files served (the command's own requests, not the person's)",
    "ko": "서버 자체 확인: 파일 {ok}/{total}개 받아짐 (명령 자신의 요청, 사용자 요청 아님)"
@@ -4849,6 +5657,10 @@
   "show.index.incomplete": {
    "en": "Copy incomplete",
    "ko": "복사 불완전"
+  },
+  "show.index.kept": {
+   "en": "Last verified copy",
+   "ko": "마지막 확인본"
   },
   "show.index.no_project": {
    "en": "No project",
@@ -4954,6 +5766,22 @@
    "en": "Laptop: arrival confirmed ({files} files, {size} match)",
    "ko": "노트북: 도착 확인됨 (파일 {files}개, {size} 일치)"
   },
+  "show.laptop.edited": {
+   "en": "Laptop: this version is already there but only {matched}/{total} files match; files changed or removed there are left as they are",
+   "ko": "노트북: 이 판은 이미 있지만 파일 {matched}/{total}개만 일치 — 그곳에서 바뀌거나 없어진 파일은 그대로 둠"
+  },
+  "show.laptop.extra": {
+   "en": "Laptop: {count} files that were not sent are in the new copy; it was not used",
+   "ko": "노트북: 보내지 않은 파일 {count}개가 새 판에 있어 쓰지 않음"
+  },
+  "show.laptop.kept": {
+   "en": "Laptop: the last verified copy still opens: {url}",
+   "ko": "노트북: 마지막 확인본은 그대로 열립니다: {url}"
+  },
+  "show.laptop.left_out": {
+   "en": "Laptop: left out {count} files whose names hold a backslash (they cannot be opened here): {names}",
+   "ko": "노트북: 이름에 역슬래시가 든 파일 {count}개는 여기서 열 수 없어 빼고 보냄: {names}"
+  },
   "show.laptop.mismatch": {
    "en": "Laptop: copy incomplete ({matched}/{total} files match); run the same command again",
    "ko": "노트북: 복사 불완전 (파일 {matched}/{total}개 일치) — 같은 명령을 다시 실행하세요"
@@ -4961,6 +5789,10 @@
   "show.laptop.missing": {
    "en": "Laptop: not delivered ({reason})",
    "ko": "노트북: 미도착 ({reason})"
+  },
+  "show.laptop.resumed": {
+   "en": "Laptop: {sent} of {total} files sent; the rest were already there and verified",
+   "ko": "노트북: 파일 {total}개 중 {sent}개만 보냄 — 나머지는 이미 있어 확인함"
   },
   "show.link.index": {
    "en": "List (laptop): {url}",
@@ -5010,9 +5842,21 @@
    "en": "{file}: \"{ref}\" differs from the file's name only in Unicode form; rename one to match",
    "ko": "{file}: \"{ref}\"와 실제 파일 이름이 유니코드 형태만 다릅니다. 한쪽 이름을 맞추세요"
   },
+  "show.reason.conflict": {
+   "en": "the laptop holds other content under the same version; left as it is",
+   "ko": "노트북에 같은 판으로 다른 내용이 있어 그대로 둠"
+  },
   "show.reason.copy-failed": {
    "en": "the copy stopped",
    "ko": "복사가 중간에 멈춤"
+  },
+  "show.reason.entry-name": {
+   "en": "the entry page's name holds a backslash, which cannot be opened here; rename it",
+   "ko": "진입 파일 이름에 역슬래시가 있어 여기서 열 수 없음 — 이름을 바꾸세요"
+  },
+  "show.reason.launch": {
+   "en": "the copy could not be started on this computer",
+   "ko": "이 컴퓨터에서 복사를 시작하지 못함"
   },
   "show.reason.name-taken": {
    "en": "the laptop folder name is used by other files; pass another --name",
@@ -5021,6 +5865,10 @@
   "show.reason.pending": {
    "en": "this hand-over's copy has not been compared yet",
    "ko": "이번 건네기의 복사가 아직 대조되지 않음"
+  },
+  "show.reason.slow": {
+   "en": "the laptop folder could not be read in time; nothing was sent",
+   "ko": "노트북 폴더를 제때 읽지 못해 보내지 않음"
   },
   "show.reason.timeout": {
    "en": "the copy timed out",
@@ -5033,6 +5881,10 @@
   "show.reason.unreachable": {
    "en": "no connection to the laptop",
    "ko": "노트북 연결 없음"
+  },
+  "show.reason.unsafe": {
+   "en": "a Hearting folder on the laptop is a link; left alone",
+   "ko": "노트북의 하팅 폴더가 링크라 그대로 둠"
   },
   "show.refused": {
    "en": "Not handed over: fix these {count} problems in {folder}, then run the same command again.",

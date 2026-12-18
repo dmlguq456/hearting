@@ -25,7 +25,7 @@ import re
 import time
 import unicodedata
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 MARK = 'hearting-show-index'          # the page's ownership mark; any other index.html is left alone
 ROOT_NAMES = ('.agent_reports', '.claude_reports')
@@ -41,15 +41,18 @@ GENERIC = frozenset({'show', 'show2', 'page', 'page-impl', 'pages', 'preview', '
                      'designs', 'plans', 'draft', 'evidence', 'html', 'out', 'output'})
 
 # Shell text run on the laptop with `$base` set. First the names: one `@@ent`
-# row per visible folder (mtime, marker id or `-`, name), then `@@end`. Then
-# the counts, which may be cut short: one `@@size` row (file count, KB, name)
-# per folder without a hand-over marker, then `@@sized`. A marked folder is
-# never walked; its size is in the record.
+# row per visible folder (mtime, marker id or `-`, name), then `@@end`; a
+# hand-over's link to its checked version (`.hearting-delivery/...`) counts as
+# its folder, any other link is skipped. Then the counts, which may be cut
+# short: one `@@size` row (file count, KB, name) per folder without a
+# hand-over marker, then `@@sized`. A marked folder is never walked; its size
+# is in the record.
 LISTING = r'''
 ( set +e
   case $(uname -s 2>/dev/null) in Darwin|*BSD) mt='stat -f %m';; *) mt='stat -c %Y';; esac
   for d in "$base"/*; do
-    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    [ -d "$d" ] || continue
+    if [ -L "$d" ]; then case $(readlink "$d") in .hearting-delivery/*) ;; *) continue;; esac; fi
     n=${d##*/}
     case $n in *'
 '*) continue;; esac
@@ -300,7 +303,7 @@ def parse_listing(text: str) -> tuple[list[dict], bool]:
     folders: dict[str, dict] = {}
     sizes: dict[str, tuple[int, int]] = {}
     complete = False
-    for line in text.splitlines():
+    for line in text.split('\n'):      # a folder name may hold U+2028 and the like: only a newline ends a row
         if line == '@@end':
             complete = True
         elif line.startswith('@@ent\t'):
@@ -384,6 +387,16 @@ def deliveries(bundles: dict, folders: list[dict], *, now: float, scratch=SCRATC
                      'files': int(_number(record.get('files'))), 'bytes': _number(record.get('bytes')),
                      'laptop_dir': folder['dir'] if folder else None,
                      'laptop_state': laptop.get('state'),
+                     # a checked earlier copy opens there while this hand-over's copy has not passed
+                     'laptop_kept': bool(_obj(record.get('laptop_current'))) and laptop.get('state') != 'arrived',
+                     # the laptop said nothing whole opens there: no link, whatever folder is there
+                     'laptop_none': 'laptop_current' in record and record.get('laptop_current') is None,
+                     # the checked version's own path: it keeps opening that version after newer ones arrive
+                     'laptop_open': _obj(record.get('laptop_current')).get('open')
+                     if isinstance(_obj(record.get('laptop_current')).get('open'), str) else None,
+                     # the link a person was given for that version (its name path when the alias pointed at it)
+                     'laptop_current_url': _obj(record.get('laptop_current')).get('url')
+                     if isinstance(_obj(record.get('laptop_current')).get('url'), str) else None,
                      'laptop_reason': laptop.get('reason') if isinstance(laptop.get('reason'), str) else None,
                      'scratch': is_scratch(record['source'], scratch),
                      'gone': not os.path.isdir(record['source'])})
@@ -423,13 +436,17 @@ def _work(row: dict) -> tuple[str, str]:
     return f"{row['campaign_key']}|{row.get('item') or ''}", label
 
 
-def _row(row: dict, t, now: float, days: list[str]) -> str:
+def _row(row: dict, t, now: float, days: list[str], base=None) -> str:
     day, clock = _when(row['updated'], now, days)
     key, label = _work(row)
     title = row.get('title') or row['name']
     project = row.get('project') or ''
-    folder = row['laptop_dir']
-    if folder and row.get('laptop_state') == 'mismatch':
+    folder = None if row.get('laptop_none') else row['laptop_dir']
+    if row.get('laptop_none') and row['laptop_dir']:
+        badge = '<span class="badge warn">' + _esc(t('show.index.incomplete')) + '</span>'
+    elif folder and row.get('laptop_kept'):
+        badge = '<span class="badge warn">' + _esc(t('show.index.kept')) + '</span>'
+    elif folder and row.get('laptop_state') == 'mismatch':
         badge = '<span class="badge warn">' + _esc(t('show.index.incomplete')) + '</span>'
     elif folder:
         badge = '<span class="badge ok">' + _esc(t('show.index.on_laptop')) + '</span>'
@@ -442,7 +459,24 @@ def _row(row: dict, t, now: float, days: list[str]) -> str:
         meta.append(_esc(t('show.index.source_gone')))
     chip = f'<button class="work" data-work="{_esc(key)}">{_esc(label)}</button>' if key else ''
     text = ' '.join(filter(None, [title, row['name'], label, row.get('campaign_title'), project, row.get('item')])).lower()
-    link = (f'<a class="open" href="{_esc(_href(folder, row["entry"]))}">{_esc(t("show.index.open"))}</a>' if folder
+    target = None
+    shown = row.get('laptop_current_url')
+    if shown and folder:
+        path = shown[len('file://'):] if shown.startswith('file://') else shown
+        rel = None
+        if base:
+            prefix = quote(str(base).rstrip('/') + '/', safe='/')
+            if path.startswith(prefix):
+                rel = unquote(path[len(prefix):])
+        if rel is None:
+            needle = '/' + quote(folder, safe='/') + '/'
+            if needle in path:
+                rel = folder + '/' + unquote(path.split(needle, 1)[1])
+        if rel:
+            target = _href(rel)                  # the name path the person was given
+    if not target:
+        target = _href(row['laptop_open']) if row.get('laptop_open') else _href(folder, row['entry']) if folder else None
+    link = (f'<a class="open" href="{_esc(target)}">{_esc(t("show.index.open"))}</a>' if folder
             else '<span class="open off">—</span>')
     return (f'<div class="row{" gone" if row["gone"] else ""}" data-id="{_esc(row["id"])}" data-proj="{_esc(project)}" '
             f'data-work="{_esc(key)}" data-text="{_esc(text)}">'
@@ -502,7 +536,7 @@ def build(bundles: dict, folders: list[dict], *, base: str, now: float, t, lang:
         work = ' '.join(filter(None, [head.get('campaign_short'), head.get('campaign_title') or _short_key(head.get('campaign_key'))]))
         out.append(f'<section class="sec" data-group data-proj="{_esc(name)}"><h3>{_esc(name or t("show.index.no_project"))}'
                    f'<span class="c">{len(rows)}</span><span class="r">{_esc(work)}</span></h3>'
-                   + ''.join(_row(r, t, now, days) for r in rows) + '</section>\n')
+                   + ''.join(_row(r, t, now, days, base) for r in rows) + '</section>\n')
     if others:
         out.append(f'<section class="sec" data-group data-proj="{OTHER}"><h3>{_esc(t("show.index.others"))}'
                    f'<span class="c">{len(others)}</span><span class="r">{_esc(t("show.index.others_note"))}</span></h3>'
@@ -513,7 +547,7 @@ def build(bundles: dict, folders: list[dict], *, base: str, now: float, t, lang:
                    + ''.join(_other_row(f, t, now, days, ORPHAN) for f in orphans) + '</section>\n')
     if past:
         out.append(f'<details class="past" data-group><summary>{_esc(t("show.index.past", count=len(past)))}</summary>'
-                   + ''.join(_row(r, t, now, days) for r in past) + '</details>\n')
+                   + ''.join(_row(r, t, now, days, base) for r in past) + '</details>\n')
     foot = [t('show.index.folders', count=data['folders'])]
     if hidden:
         foot.append(t('show.index.hidden', count=len(hidden), names=', '.join(r['name'] for r in hidden[:5])))

@@ -1464,6 +1464,195 @@ def allocation_warnings(config, config_path=None):
     return warnings
 
 
+PREVIEW_OWNER_PROFILE = "deep"
+PREVIEW_WIDE_PROFILE = "balanced"
+PREVIEW_LIGHT_PROFILE = "light"
+
+
+def allocation_preview(config, *, t=None, now=None, scenes=None) -> list[str]:
+    """Made-up scenes run through today's selector, as `preview.<scene>=` lines.
+
+    Each scene gives the shared selector (`harness-capacity.choose`, through the same
+    `work_intent` code the `[경로]` card uses) invented gauges and recent attempts under
+    this config's own allocation and profile bands, and prints whom it picks with the
+    card's line. Nothing is read from the live gauges or registry and nothing is written:
+    the preview and a real allocation run the same code on different facts. A `scenes` list
+    receives each scene's facts and pick, for `allocation_policy_lines` to run again."""
+    import importlib.util
+    import time as _time
+    import work_intent
+    from dispatch_allocation import automatic_line, usage_words, with_light_history
+
+    t = t or work_intent.ui_translator()
+    now = _time.time() if now is None else now
+    allocation = with_light_history(query_allocation(config))
+    if allocation["strategy"] not in ("balanced", "capacity-aware"):
+        return [f"preview={t('allocation.preview.unsupported', strategy=allocation['strategy'])}"]
+    spec = importlib.util.spec_from_file_location(
+        "dispatch_defaults_preview_capacity", os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                                           "harness-capacity.py"))
+    capacity = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(capacity)
+    enabled = tuple(current_enabled_harnesses(config))
+    owner_policy = restrict_harness_policy(query_profile_policy(config, PREVIEW_OWNER_PROFILE), enabled)
+    light_policy = restrict_harness_policy(query_profile_policy(config, PREVIEW_LIGHT_PROFILE), enabled)
+    members = lambda policy: [h for band in QUALITY_BANDS for h in policy[band]]
+    owners = members(owner_policy)
+    lines = [f"preview={t('allocation.preview.head', owner_profile=PREVIEW_OWNER_PROFILE, owners=', '.join(owners) or '-', light_profile=PREVIEW_LIGHT_PROFILE, light=', '.join(members(light_policy)) or '-')}"]
+    if not owners:
+        return lines
+    route = {"route_id": "rt-allocation-preview", "capability": "preview", "dispatch_allocation": allocation,
+             "owner_harness_policy": owner_policy, "owner_model_profile": PREVIEW_OWNER_PROFILE,
+             "work_request": {"owner_harness": None}, "nodes": []}
+    gate = 100 - float(allocation["usage_gate_used_percent"])
+    hour = 3600.0
+    week = 7 * 24 * hour
+
+    def scored(used_reset):
+        """`{harness: score}` for `{harness: (left %, hours to reset or None)}` on a week window."""
+        out = {}
+        for name, (left, hours) in used_reset.items():
+            out[name] = (float(left) if hours is None else
+                         capacity.windows_score([(100.0 - left, now + hours * hour, week)], now))
+        return out
+
+    def later(policy):
+        """Candidates in a band after the first band that has any: ranked after the others."""
+        first = next((band for band in QUALITY_BANDS if policy[band]), None)
+        return {h for band in QUALITY_BANDS if band != first for h in policy[band]} if first else set()
+
+    def scene(key, label, scores, counts, *, policy=owner_policy, profile=PREVIEW_OWNER_PROFILE, depth=1,
+              target="owner", resets=None, tier=PREVIEW_OWNER_PROFILE):
+        names = members(policy)
+        given_scores, given_counts = scores, counts
+        scores = {name: scores.get(name) for name in names}
+        choice = work_intent.automatic_choice(
+            {**route, "dispatch_allocation": allocation}, policy, depth, scores, enabled=enabled,
+            profile=profile, owner_like=depth == 1, counts={name: counts.get(name, 0) for name in names})
+        behind = later(policy)
+        facts = [t("allocation.preview.usage", usage=usage_words(
+                     names, {name: capacity.raw_headroom(scores, name) for name in names}, t)),
+                 t("allocation.preview.recent", counts=" · ".join(
+                     f"{name} {counts.get(name, 0)}" + (t("allocation.preview.later") if name in behind else "")
+                     for name in names))]
+        if resets:
+            facts.append(t("allocation.preview.resets", resets=" · ".join(
+                f"{name} " + (t("allocation.preview.hours", hours=f"{hours:g}") if hours is not None
+                              else t("allocation.usage_unknown")) for name, hours in resets.items())))
+        if not choice or not choice[0].name:
+            return None
+        line = automatic_line(target, choice[0].name, choice[0].reason, t)
+        title = t("allocation.preview.tier", scene=label, tier=tier) if target == "owner" else label
+        lines.append(f"preview.{key}=" + t("allocation.preview.line", scene=title, facts=" · ".join(facts), line=line))
+        if scenes is not None:
+            # Kept for every enabled harness, not only today's members: the policy compare re-runs
+            # the scene under a table whose tier bands may name a harness today's bands do not.
+            scenes.append({"key": key, "label": title, "name": label, "policy": policy, "profile": profile, "depth": depth,
+                           "scores": {name: given_scores.get(name) for name in enabled},
+                           "counts": {name: given_counts.get(name, 0) for name in enabled},
+                           "pick": choice[0].name, "reason": choice[0].reason})
+        return choice[0].name
+
+    if len(owners) == 1:
+        scene("same", t("allocation.preview.same"), {owners[0]: 60.0}, {owners[0]: 5})
+        return lines
+    a, b = owners[:2]
+    even = {a: 5, b: 5}
+    winner = scene("same", t("allocation.preview.same"), {a: 60.0, b: 60.0}, even)
+    loser = b if winner == a else a
+    scene("near_limit", t("allocation.preview.near_limit", harness=winner),
+          {winner: max(gate - 3, 1.0), loser: gate + 10}, even)
+    low = {winner: max(gate - 8, 1.0), loser: max(gate - 3, 2.0)}
+    scene("all_near_limit", t("allocation.preview.all_near_limit"), low, even)
+    wide_policy = restrict_harness_policy(query_profile_policy(config, PREVIEW_WIDE_PROFILE), enabled)
+    if set(members(wide_policy)) - set(owners):
+        # The tier most code work runs its owner in may have a later candidate the deep tier has not:
+        # the same scarce gauges can pick it there, and the card shows that tier's answer.
+        scene("all_near_limit_" + PREVIEW_WIDE_PROFILE, t("allocation.preview.all_near_limit"), low, even,
+              policy=wide_policy, profile=PREVIEW_WIDE_PROFILE, tier=PREVIEW_WIDE_PROFILE)
+    # The deep tier with its first-choice harnesses low on usage, every enabled harness scored:
+    # a policy that puts another harness in this tier's relief band (promoted when the firsts run
+    # low) changes the pick here, so the compare can name the sentence behind it.
+    low_wide = {**low, **{name: 60.0 for name in enabled if name not in low}}
+    scene("primary_low", t("allocation.preview.primary_low"), low_wide, even)
+    soon = {loser: (45.0, 2.0), winner: (45.0, 96.0)}
+    scene("reset_soon", t("allocation.preview.reset_soon", harness=loser), scored(soon), even,
+          resets={loser: 2.0, winner: 96.0})
+    unknown = {loser: (45.0, 2.0), winner: (45.0, None)}
+    scene("reset_unknown", t("allocation.preview.reset_unknown", harness=winner), scored(unknown), even,
+          resets={loser: 2.0, winner: None})
+    light = members(light_policy)
+    if light:
+        light_scores = {name: 60.0 for name in light}
+        light_counts = {name: (3 if name == winner else 1 if name == loser else 0) for name in light}
+        scene("light", t("allocation.preview.light"), light_scores, light_counts, policy=light_policy,
+              profile=PREVIEW_LIGHT_PROFILE, depth=2, target="worker")
+    named_scores = {winner: 80.0, loser: 40.0}
+    named = work_intent.harness_choice_lines(
+        {**route, "work_request": {"owner_harness": loser}}, t=t, scores=named_scores, enabled=enabled,
+        counts=even)
+    facts = " · ".join([t("allocation.preview.usage", usage=usage_words([loser, winner], named_scores, t)),
+                        t("allocation.preview.recent", counts=f"{loser} 5 · {winner} 5")])
+    named_name = t("allocation.preview.named", harness=loser)
+    named_title = t("allocation.preview.tier", scene=named_name, tier=PREVIEW_OWNER_PROFILE)
+    for line in named[:1] or [t("allocation.preview.no_line")]:
+        lines.append("preview.named=" + t("allocation.preview.line", scene=named_title, facts=facts, line=line))
+    if scenes is not None:
+        # A named harness is used as named (`work_request.owner_harness`): no automatic input decides it.
+        scenes.append({"key": "named", "label": named_title, "name": named_name, "pinned": loser, "pick": loser,
+                       "reason": {"codes": ["named"]}})
+    return lines
+
+
+def allocation_policy_lines(config, config_path, scenes, *, t=None, environ=None, now=None) -> list[str]:
+    """The person's allocation policy text as read (`policy=`, `policy.<n>=`), and each preview scene
+    picked again by the same selector with the read table's inputs laid on today's (`compare=`,
+    `compare.<scene>=`). Nothing when the file has no policy start marker; one `policy=` line naming
+    why when a start marker is there but its section cannot be read. The real allocation never
+    reads the table (`utilities/allocation_policy.py`)."""
+    import allocation_policy as policy_text
+    section = policy_text.read_section(config_path)
+    if section["found"] is None and section["reason"] is None:
+        return []
+    import work_intent
+    from dispatch_allocation import with_light_history
+
+    t = t or work_intent.ui_translator()
+    if section["reason"] is not None:
+        return [f"policy={t('allocation.policy.unreadable', reason=t('allocation.policy.unreadable.' + section['reason']))}"]
+    found = section["found"]
+    if not found:
+        return []
+    state = policy_text.current(found, full=section["full"], environ=environ, now=now)
+    allocation = with_light_history(query_allocation(config))
+    enabled = tuple(current_enabled_harnesses(config))
+    route = {"route_id": "rt-allocation-preview", "capability": "preview",
+             "owner_harness_policy": None, "owner_model_profile": PREVIEW_OWNER_PROFILE,
+             "work_request": {"owner_harness": None}, "nodes": []}
+
+    def pick(scene, applied):
+        if scene.get("pinned"):
+            return scene["pinned"] if scene["pinned"] in enabled else None
+        policy = scene["policy"]
+        override = (applied.get("profile_bands") or {}).get(scene["profile"])
+        if override:
+            policy = policy_text.apply_profile_override(policy, override)
+        choice = work_intent.automatic_choice(
+            {**route, "dispatch_allocation": {k: v for k, v in applied.items() if k != "profile_bands"}},
+            policy, scene["depth"], scene["scores"],
+            enabled=enabled, profile=scene["profile"], owner_like=scene["depth"] == 1, counts=scene["counts"])
+        return choice[0].name if choice and choice[0].name else None
+
+    profiles = {}
+    for name in MODEL_PROFILES:
+        try:
+            profiles[name] = restrict_harness_policy(query_profile_policy(config, name), enabled)
+        except Exception:  # noqa: BLE001 -- a tier without today's bands reads as a change below
+            pass
+    return policy_text.lines(found, state, allocation, enabled, scenes, pick, t,
+                             truncated=section["truncated"], profiles=profiles)
+
+
 def _arg(args, flag, default=None):
     if flag in args:
         i = args.index(flag)
@@ -1535,6 +1724,19 @@ def main(argv):
         if allocation.get("harness_weights"):
             weights = allocation["harness_weights"]
             print("harness_weights=" + ",".join(f"{key}:{weights[key]}" for key in sorted(weights)))
+        # Made-up scenes through the real selector: who would be picked and the card's line for it.
+        scenes = []
+        try:
+            preview = allocation_preview(config, scenes=scenes)
+        except Exception as exc:  # noqa: BLE001 -- the preview never fails the settings read
+            preview, scenes = [f"preview=unavailable:{type(exc).__name__}"], []
+        # The person's policy text, as read and beside each scene: shown only, never applied.
+        try:
+            preview += allocation_policy_lines(config, config_path, scenes)
+        except Exception as exc:  # noqa: BLE001 -- the policy lines never fail the settings read
+            preview.append(f"policy=unavailable:{type(exc).__name__}")
+        for line in preview:
+            print(line)
         return 0
     if op == "opencode-policy":
         print(query_opencode_policy(config))
