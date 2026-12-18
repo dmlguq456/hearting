@@ -216,9 +216,9 @@ class WorkerBootstrapTest(unittest.TestCase):
             prompt = W.artifact_context_prompt({"AGENT_ARTIFACT_OUTPUT_DIR": "/out",
                                                "AGENT_RUNTIME_DIR": str(explicit)})
             self.assertIn(f"- runtime_dir: {explicit}", prompt)
-            # No separate raw_data_dir: the old runtime line, letter for letter.
-            self.assertIn("- Put environments, caches, external checkouts, and checkpoints under runtime_dir; "
-                          "keep reports and provenance in artifacts.\n", prompt)
+            # No separate raw_data_dir: the runtime line says so (no reason given here).
+            self.assertIn("- Put environments, caches, external checkouts, checkpoints and raw results under "
+                          "runtime_dir (no separate raw_data_dir); keep reports and provenance in artifacts.\n", prompt)
             prompt = W.artifact_context_prompt({"AGENT_ARTIFACT_OUTPUT_DIR": "/out",
                                                "AGENT_RUNTIME_DIR": str(explicit),
                                                "AGENT_RAW_DATA_DIR": "/raw/proj"})

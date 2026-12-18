@@ -316,6 +316,9 @@ def seal_launch_input(args, harness: str, task: str) -> str:
     # (`dispatch_wrapper_common.recorded_worker_temp_dir`). Absent otherwise.
     if getattr(args, 'worker_temp_dir', ''):
         payload['worker_temp_dir'] = str(args.worker_temp_dir)
+    # Why the launch had no separate raw_data_dir; display only, never compared on restart.
+    if getattr(args, 'raw_data_source', ''):
+        payload['raw_data_source'] = str(args.raw_data_source)
     path = _directory(jobs)/'inputs'/(aid+'.json')
     try:
         _once(path, payload)

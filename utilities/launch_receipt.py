@@ -185,6 +185,8 @@ def identity_lines(args, action: str, *, after_scope: Iterable[str] = ()) -> Ite
     yield f"worktree={args.worktree}"
     yield f"artifact_root={args.artifact_root}"
     yield "artifact_write_scope=canonical-only"
+    yield f"raw_data_dir={getattr(args, 'raw_data_dir', '') or '-'}"
+    yield f"raw_data_source={getattr(args, 'raw_data_source', '') or '-'}"
     yield from after_scope
     yield f"slug={args.slug}"
     yield f"capability={args.capability}"

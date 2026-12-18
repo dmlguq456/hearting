@@ -506,31 +506,34 @@ def raw_data_root_setting(environ=None) -> str:
     return ""
 
 
-def raw_data_dir_candidate(artifact_root, runtime_dir, environ=None, *, source_root=None) -> str:
-    """`<raw_data_root>/<project>` when that folder is usable, else `runtime_dir` unchanged.
+def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_root=None) -> tuple[str, str]:
+    """`(path, reason)`: `<raw_data_root>/<project>` when usable, else `runtime_dir` unchanged.
 
     The project is the directory that holds the resolved artifact root, the
     same directory that names the runtime home, so linked names of one project
     share one folder. A missing, invisible, unwritable or overlapping location
-    falls back without a question, a gate or a notice. Never creates anything.
+    falls back without a question or a gate; the reason says which one, so the
+    launcher can show it. Reasons: `configured` (the folder is used),
+    `not-configured`, `setting-invalid`, `root-unusable`,
+    `project-folder-unusable`, `overlap`, `error`. Never creates anything.
     """
     fallback = runtime_dir or ""
     setting = raw_data_root_setting(environ)
     if not setting:
-        return fallback
+        return fallback, "not-configured"
     try:
         if not Path(setting).is_absolute():
-            return fallback
+            return fallback, "setting-invalid"
         root = Path(os.path.realpath(setting))
         if not root.is_dir() or not os.access(root, os.W_OK | os.X_OK):
-            return fallback
+            return fallback, "root-unusable"
         project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
         if project.name in ("", ".", ".."):
-            return fallback
+            return fallback, "project-folder-unusable"
         candidate = root / project.name
         if candidate.is_symlink() or (candidate.exists() and (
                 not candidate.is_dir() or not os.access(candidate, os.W_OK | os.X_OK))):
-            return fallback
+            return fallback, "project-folder-unusable"
         values = os.environ if environ is None else environ
         homes = {Path(os.path.realpath(Path.home()))}
         if values.get("HOME"):
@@ -544,10 +547,15 @@ def raw_data_dir_candidate(artifact_root, runtime_dir, environ=None, *, source_r
         if (candidate == Path("/") or any(overlaps(candidate, home) for home in homes)
                 or overlaps(candidate, project) or overlaps(candidate, source)
                 or "releases" in candidate.parts or ".harness" in candidate.parts):
-            return fallback
-        return str(candidate)
+            return fallback, "overlap"
+        return str(candidate), "configured"
     except (OSError, RuntimeError, TypeError, ValueError):
-        return fallback
+        return fallback, "error"
+
+
+def raw_data_dir_candidate(artifact_root, runtime_dir, environ=None, *, source_root=None) -> str:
+    """The path of `raw_data_dir_resolution`: the project folder, else `runtime_dir` unchanged."""
+    return raw_data_dir_resolution(artifact_root, runtime_dir, environ, source_root=source_root)[0]
 
 
 def prepare_raw_data_dir(candidate: str, runtime_dir: str) -> str:
@@ -651,9 +659,12 @@ def artifact_context_prompt(environ) -> str:
     if not runtime:
         runtime_line = ""
     elif not raw or raw == runtime:
-        # No separate raw place: the old line, byte for byte (checkpoints do go to runtime_dir).
+        # No separate raw place: say so, with the launcher's reason when it gave one.
+        source = environ.get("AGENT_RAW_DATA_SOURCE", "")
+        why = f": {source}" if source else ""
         runtime_line = (f"- runtime_dir: {runtime}\n"
-                        "- Put environments, caches, external checkouts, and checkpoints under runtime_dir; keep reports and provenance in artifacts.\n")
+                        "- Put environments, caches, external checkouts, checkpoints and raw results under runtime_dir "
+                        f"(no separate raw_data_dir{why}); keep reports and provenance in artifacts.\n")
     else:
         runtime_line = (f"- runtime_dir: {runtime}\n"
                         "- Put environments, caches, external checkouts under runtime_dir; "
