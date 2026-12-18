@@ -4574,10 +4574,10 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
         notice_ref = delay["observation"]["transfer_ref"]
         return store, delay, pm._read_pending(notice_ref), sender, original_ref
 
-    def _ordinary_message_duty(self, sid):
+    def _ordinary_message_duty(self, sid, harness="codex"):
         peer = peer_steward.peer_message
         sender = {"harness": "claude", "session_id": "exact-sender", "name": "sender"}
-        recipient = {"harness": "codex", "session_id": sid, "name": "worker"}
+        recipient = {"harness": harness, "session_id": sid, "name": "worker"}
         _text, ref = peer.prepare_peer_message("[request] sealed work", sender, recipient, defer=True)
         row = peer._read_pending(ref)
         store = peer_steward.peer_obligations.ObligationStore()
@@ -4604,6 +4604,34 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
                           settled["observation"]["reason"]),
                          ("cancelled","failed","recipient-session-ended"))
         sender_notice.assert_called_once()
+
+    def test_resumed_claude_hook_keeps_the_senders_already_received_delay_notice(self):
+        from fleet.collectors import steward
+
+        store, duty, row, recipient = self._ordinary_message_duty("resumed-recipient", "claude")
+        with mock.patch.object(peer_steward, "_current_shell_binding",
+                               return_value=(None, "attachment-missing")), \
+             mock.patch("peer_steward_native.native_lifetime", return_value="ended"), \
+             mock.patch.object(steward, "session_liveness", return_value="ended"), \
+             mock.patch("dispatch_seat_handover._chain_end", return_value=("resumed-recipient", "self")), \
+             mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"):
+            peer_steward._resume_message_obligation(duty, store)
+        self.assertEqual(store.get(duty["id"])["state"], "cancelled")
+        delay_id = "delay-" + row["ref"]
+        peer = peer_steward.peer_message
+        notice = peer._read_pending(store.get(delay_id)["observation"]["transfer_ref"])
+        sender = row["from"]
+        self.assertEqual(peer.receive_peer_message(notice["text"], sender), 0)
+        acknowledged_notice = store.get(delay_id)
+        self.assertEqual(acknowledged_notice["delivery"], "acknowledged")
+
+        peer.emit_peer_context(recipient, "UserPromptSubmit", stream=io.StringIO(), native_delivery=True)
+        self.assertEqual(peer._read_pending(row["ref"])["state"], "received")
+        self.assertEqual(store.get(duty["id"])["state"], "complete")
+        self.assertEqual(store.get(delay_id), acknowledged_notice)
+        stream = io.StringIO()
+        peer.emit_peer_context(sender, "UserPromptSubmit", stream=stream, native_delivery=True)
+        self.assertEqual(stream.getvalue(), "")
 
     def test_unknown_native_recipient_lifetime_keeps_pending_message(self):
         store,duty,row,_recipient=self._ordinary_message_duty("unknown-recipient")
