@@ -67,8 +67,9 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `candidates "<prompt>" --session-id <id> [--turn-id <id>] [--hook]` | Main-prompt mechanical capsule lookup. By default exposes at most three active current-project/global headline-and-ID candidates within 600 UTF-8 bytes; the explicit `MEM_CANDIDATE_BODY=1` opt-in adds at most 600 characters for one clearly leading new candidate, paid for by half of the bytes the session already saved. A successful probe publishes a same-turn opportunity receipt. A session is shown each record once: the ranked top three is chosen as before and the ones already shown are dropped, so a repeat prompt can print nothing (the receipt is still written). The history is `<runtime-state>/candidate-seen/`, one 0600 file per session hash and project (512 ids, 24 hours), and every failure to read or write it lets the candidate through. `--session-id` empty or a bridge placeholder means no session and no de-duplication. Compact and `/clear` empty the history; resume and start keep it. |
 | `bootstrap-context --query <q>... [--topic <label>...] --cwd <dir> [--limit 4] [--max-bytes 6144]` | Runtime-only; read by the runtime while it assembles a worker prompt (the node's `unit:` and the route's `field:` labels, plus the query groups a unit declares in `bootstrap.memory`). Each `--topic` is an exact capsule label (see Work-style records): matching records print first (every condition a record states must hold; see Work-style records), direct instruction before unmarked before observed, then `unit:` before `field:`, then strength and update order; query groups fill the rest. Prints at most four active global/current-project feedback, decision, convention, preference, and user-correction bodies within 6,144 UTF-8 bytes (query groups rank in order); a record past either limit stays as a title-and-ID line, and each line ends with what it matched. It opens the database read-only and writes no access date, recall event, or receipt, and leaves a pending sync-failure notice for the next foreground command; a missing or unreadable store prints nothing and exits 0. |
 | `recall-gate --decision recall\|skip --reason … [--query …]` | Record the work-start opportunity decision without raw prompts; recall executes immediately. Applied outcomes require `--gate-id` and at least one `--record-id`; miss has no record ID. |
-| `recall "<query>" [--topic] [--include-superseded] …` | Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". |
-| `topics [topic] [--include-superseded]` | List normalized topics or visible records for one exact topic. |
+| `recall ["<query>"] [--topic] [--include-superseded] …` | `--topic` also finds the records tidy classified under that topic (marked ` · inferred`), and without a query lists the topic's records newest first. Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". |
+| `topics [topic] [--include-superseded]` | List normalized topics (an `## inferred` section follows only when tidy inferred some) or one topic's records grouped as current by type, past, and other (not default-visible). |
+| `structure report [--json] \| select \| batches` | Count topic, history, link and unclassified coverage without IDs or text; list unclassified IDs oldest first; list this project's classification batches with their undo commands. See "Structure". |
 | `show <id> [--all] [--include-superseded]` | Show one visible record with capsule, temporal metadata, and full body. An ID a merge took out of the table prints where it went and the command for its earlier body; `--include-superseded` prints that body as merged, with `merged_into` (and `current_id` after a later merge). |
 | `consume <id>` | Move a pending handoff/thread to consumed. Retrieval and injection never consume records implicitly. |
 | `restore <id>` | Restore one deleted record. A v2 merge stays in effect. Use `show <id> --include-superseded` to read the retired source. |
@@ -105,8 +106,8 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `reattribute <id>` | Reassign a true orphan to the current project without deleting it. Reverse gates reject live, global, profile, or self targets. |
 | `supersede <old> --by <new>` | Preserve the older row as historical and route its canonical id to the newer active record. Cross-scope/project, pending, profile, and cycle cases fail closed. |
 | `activate <id>` | Guardedly reactivate a historical row only when its successor is no longer active and no canonical ambiguity exists. |
-| `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce; no delete, graveyard unchanged), after recording answered-question decisions. Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
-| `tidy-undo <batch-id>` | Reverse one tidy batch from its journal (a preference it updated gets back the words, grounds and time it replaced); refuses without changing anything if a touched record changed after the batch. |
+| `tidy-apply <actions.json> [--input <input_v1.json>] [--cwd DIR]` | Apply a session-tidy action list through a closed set (add, supersede, reinforce, classify; no delete, graveyard unchanged), after recording answered-question decisions. Prints a final `[tidy] 묶음 <id>: …` line with the undo command. Exit 0 applied, 1 partial, 2 input/state error. |
+| `tidy-undo <batch-id> [--classification-only]` | Reverse one tidy batch from its journal (a preference it updated gets back the words, grounds and time it replaced) and remove its inferred classification; refuses without changing anything if a touched record changed after the batch. `--classification-only` removes only this project's classification rows of the batch. |
 | `register-postit <path>` | Deprecated legacy-migration-only registry command. Working notes write DB working records directly. |
 
 ## Existing-store migration
@@ -174,7 +175,7 @@ binary remains fail-closed until a new checked cutover.
 
 ## Background exchange
 
-Nothing in memory runs when a session ends (D-82). Instead one background
+Nothing in memory runs when a session ends (2026-09-30 design D-82). Instead one background
 exchange does the pull, fold, push, dump export and local dump commit, and
 working-expiry, without a migrate, a full index rebuild or a duplicate scan:
 
@@ -258,7 +259,7 @@ supersession, merge removal, and pending consumption remain effective only when
 their operation causally covers the required complete frontier. First-release
 v2 operation/tombstone compaction and physical deletion are unsupported.
 
-## Work-style records and exact label lookup (D-82)
+## Work-style records and exact label lookup (memory-system D-82)
 
 One record is one way the user works, in one or two sentences. A direction
 that follows from a passing condition, such as a harness's usage, limit or
@@ -468,6 +469,51 @@ labels on the record without changing its identity when another session updates 
 mem add durable preference "Put the date in the first column of every table." \
   --source table-first-column --tags preference-origin:direct --topic field:docs
 ```
+
+## Structure: topics, history, links (memory-system D-89–D-93)
+
+| Layer | Stored in | Written by | Read as |
+|---|---|---|---|
+| Authored topic | `topics` (not `field:`/`unit:`/`repo:`/`audience:`) | a caller that states it (`mem add --topic`), a supersede carrying the old record's | the same work or subject, not the same decision; capsule search, candidates, bootstrap, duplicates as before |
+| Inferred topic | local table `structure_inferred` (kind `topic`) | `mem tidy-apply`: `classify`, and the `topics` the tidy worker gives an add/supersede | `mem topics`, `mem topics <t>`, `recall --topic`, `show`, browse, marked `inferred`; never candidates, bootstrap or duplicates |
+| History | `superseded_by`/`canonical_id`, source history, merge trail | existing commands | the only current/past evidence |
+| Explicit link | `links` `related:<id>`, a bare record id, `evidence:`/`approval:`, `artifact_refs` | tidy `related` (records the conversation itself connects), manual | the author's stated relation |
+| Candidate | computed (2–8 records sharing an entity or artifact) or `structure_inferred` kind `candidate` | code / the tidy worker | "candidates (not evidence)" only |
+
+The two local tables (`structure_inferred`, `structure_review`) live in `memory.db` and are created on first use without
+raising `user_version`. They are not records: no v2 operation, export, dump, import or rebuild carries them, so an
+older release on the same store and every other machine see exactly what they saw before. A row is bound to the
+fingerprint of the record it classified (cwd origin, scope, type, headline, body, artifact refs) and to its project:
+when the record changes the row is no longer shown and the record counts as unclassified again.
+
+A supersede carries the old record's routing labels first, then its authored topics, artifact refs and explicit
+links; an inferred topic is not copied (the worker repeats the ones that still fit). Duplicate signals are never
+consolidated: a `duplicate_group` action and a representative with a member's own text are refused
+(`duplicate-consolidation-retired`); a correction replacing several members through one `new_ref` needs members of
+exactly the same text and writes one representative per routing-label set (`split_groups`). An ordinary write that
+repeats a superseded record's last or earlier state (text plus the fields the caller states) writes nothing and
+prints one line; `mem history --restore` and `mem activate` remain the explicit way back.
+
+Older records are classified only on request: `hearting run session_tidy structure [--dry-run] [--batches N]
+[--batch-size N≤40] [--include-reviewed] [--list]` gives the oldest unclassified records of this project to the
+memory worker and applies its `classify` answers. A worker session is refused; waiting user choices are left for
+the conversation tidy; a failed batch marks its records `failed` so the next run moves on.
+
+Restore: `mem tidy-undo <batch>` (record operations within the 60-day journal window, then the batch's rows);
+`mem tidy-undo <batch> --classification-only` (this project's rows only, no time limit). A structure batch holds
+classification only, so the plain command works without its journal; a conversation batch without its journal
+names the `--classification-only` form. `mem structure batches` or `--list` shows every batch with its command.
+Undoing a batch removes only its own review rows, so an earlier batch's review applies again. After an older
+release's `tidy-undo` of a mixed batch, the remaining rows of records it took out of use are not shown and
+`--classification-only` removes them. Classification is local to the machine: another machine classifies through
+its own tidy or structure command, and a store rebuilt from a dump runs the structure command again.
+
+`mem structure report --json` prints `legacy` (the 2026-12-17 measurement formula: routing labels are
+`unit:`/`field:`/`repo:`; inferred classification never changes it) and `structure` per cohort (subject topics also
+leave out `audience:`): `withSubjectTopic`, `withAuthoredSubjectTopic`, `withInferredTopicOnly`,
+`withVerifiedHistory`, `withExplicitLink`, `withCandidateOnly`, `unclassifiedReviewed|Unreviewed|Failed|Skipped`
+(records with no subject topic, authored or inferred, split by their last review — the set the structure command
+offers), `inferredBatches` and topic-group counts.
 
 ## Curator safety invariant (D-18/D-35/D-40)
 

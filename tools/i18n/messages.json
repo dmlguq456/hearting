@@ -5974,9 +5974,25 @@
    "en": "batch {batch}: {text}",
    "ko": "묶음 {batch}: {text}"
   },
+  "tidy.apply.candidates": {
+   "en": "candidate links {count}",
+   "ko": "후보 연결 {count}"
+  },
   "tidy.apply.choice_over_cap": {
    "en": "choice records went {count} over the limit of {limit}; all were recorded",
    "ko": "선택지 기록이 상한 {limit}건을 {count}건 넘어 모두 기록"
+  },
+  "tidy.apply.classified": {
+   "en": "classified {count}",
+   "ko": "분류 {count}"
+  },
+  "tidy.apply.conflicts": {
+   "en": "suspected conflicts {count}",
+   "ko": "충돌 의심 {count}"
+  },
+  "tidy.apply.dropped": {
+   "en": "dropped items {count}",
+   "ko": "버린 항목 {count}"
   },
   "tidy.apply.integrity": {
    "en": "deletion check failed (what was applied can be undone)",
@@ -6005,6 +6021,10 @@
   "tidy.apply.skipped": {
    "en": "skipped {count}",
    "ko": "건너뜀 {count}"
+  },
+  "tidy.apply.unclassified": {
+   "en": "unclassified {count}",
+   "ko": "미분류 {count}"
   },
   "tidy.apply.undo_hint": {
    "en": "undo: mem tidy-undo {batch}",
@@ -6481,6 +6501,22 @@
   "tidy.undo.changed": {
    "en": "record {record} changed after the batch was applied",
    "ko": "{record} 기록이 묶음 적용 뒤에 바뀌었습니다"
+  },
+  "tidy.undo.classification_done": {
+   "en": "classification removed: topics {topics} · candidates {candidates} · reviews {reviews}",
+   "ko": "분류 묶음 되돌림: 주제 {topics} · 후보 {candidates} · 검토 {reviews}"
+  },
+  "tidy.undo.classification_hint": {
+   "en": "to remove only its classification: mem tidy-undo {batch} --classification-only",
+   "ko": "분류만 되돌리려면: mem tidy-undo {batch} --classification-only"
+  },
+  "tidy.undo.classification_none": {
+   "en": "no classification of this batch in this project (already undone)",
+   "ko": "이 프로젝트에 이 묶음의 분류가 없습니다(이미 되돌려짐)"
+  },
+  "tidy.undo.classification_other_project": {
+   "en": "this batch belongs to another project; nothing removed",
+   "ko": "다른 프로젝트의 묶음이라 지우지 않았습니다"
   },
   "tidy.undo.conflict": {
    "en": "record {record} has unresolved sync variants; settle them with mem resolve, then run undo again",

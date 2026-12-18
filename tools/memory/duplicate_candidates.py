@@ -37,6 +37,30 @@ EVIDENCE_ORDER = ("same-body", "prefix80", "headline", "topic+entity",
 AUDIENCE_PREFIXES = ("unit:", "field:", "repo:")
 
 
+def exclusion_case(mem, con, alias="r", *, allow_superseded=False):
+    """SQL ``CASE`` naming why a row is outside the current-read fence, ``''`` when inside.
+
+    One ``?`` placeholder: ``mem.today()``. The memory-structure reads (memory-system D-89)
+    share this fence; ``allow_superseded`` admits a superseded row for history lines only.
+    """
+    conflict = ""
+    if mem.has_sync_conflicts(con):
+        conflict = f"""WHEN EXISTS (SELECT 1 FROM sync_conflicts c
+                      WHERE c.record_id={alias}.id AND c.resolved_by IS NULL) THEN 'sync-conflict'"""
+    status = (f"WHEN {alias}.status NOT IN ('active','superseded') THEN 'superseded'" if allow_superseded
+              else f"WHEN {alias}.status IS NOT 'active' THEN 'superseded'")
+    return f"""CASE
+            WHEN {alias}.tier NOT IN ('working','durable') THEN 'other-tier'
+            {status}
+            WHEN {alias}.delivery_state='pending' THEN 'pending'
+            WHEN COALESCE({alias}.delivery_state,'ordinary') NOT IN ('ordinary','consumed') THEN 'other-state'
+            WHEN COALESCE({alias}.injection_flag,0)!=0 THEN 'flagged'
+            WHEN NOT {mem._unexpired_sql(alias)} THEN 'expired'
+            WHEN NOT ({mem.settled_preference_sql(con, alias + '.id')}) THEN 'disputed-preference'
+            {conflict}
+            ELSE '' END"""
+
+
 def load(mem, db_file, project, *, authorizer=None):
     """Return ``(records, excluded)`` from one read-only snapshot of ``project``."""
     uri = Path(db_file).resolve(strict=True).as_uri() + "?mode=ro"
@@ -46,20 +70,7 @@ def load(mem, db_file, project, *, authorizer=None):
             con.set_authorizer(authorizer)
         con.execute("PRAGMA query_only=ON")
         con.execute("BEGIN")
-        conflict = ""
-        if mem.has_sync_conflicts(con):
-            conflict = """WHEN EXISTS (SELECT 1 FROM sync_conflicts c
-                          WHERE c.record_id=r.id AND c.resolved_by IS NULL) THEN 'sync-conflict'"""
-        reason = f"""CASE
-            WHEN r.tier NOT IN ('working','durable') THEN 'other-tier'
-            WHEN r.status IS NOT 'active' THEN 'superseded'
-            WHEN r.delivery_state='pending' THEN 'pending'
-            WHEN COALESCE(r.delivery_state,'ordinary') NOT IN ('ordinary','consumed') THEN 'other-state'
-            WHEN COALESCE(r.injection_flag,0)!=0 THEN 'flagged'
-            WHEN NOT {mem._unexpired_sql('r')} THEN 'expired'
-            WHEN NOT ({mem.settled_preference_sql(con, 'r.id')}) THEN 'disputed-preference'
-            {conflict}
-            ELSE '' END"""
+        reason = exclusion_case(mem, con)
         records, excluded = {}, Counter()
         for row in con.execute(
                 f"""SELECT r.id,r.tier,r.type,r.source,r.headline,r.body,r.entities,
