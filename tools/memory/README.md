@@ -64,10 +64,10 @@ python3 <agent-home>/tools/memory/mem.py <command>
 |---|---|
 | `add <tier> <type> "<body>" [--headline] [--alias] [--entity] [--topic] [--artifact-ref] …` | Add a record and bounded retrieval capsule after mechanical validation. Repeat capsule-list options as needed. |
 | `note "<body>" [--type] [--requires-consume]` | Shorthand for a working record. Use `--requires-consume` for delivery-bearing threads. |
-| `candidates "<prompt>" --session-id <id> [--turn-id <id>] [--hook]` | Main-prompt mechanical capsule lookup. By default exposes at most three active current-project/global headline-and-ID candidates within 600 UTF-8 bytes; the explicit `MEM_CANDIDATE_BODY=1` opt-in adds at most 600 characters for one clearly leading new candidate, paid for by half of the bytes the session already saved. A successful probe publishes a same-turn opportunity receipt. A session is shown each record once: the ranked top three is chosen as before and the ones already shown are dropped, so a repeat prompt can print nothing (the receipt is still written). The history is `<runtime-state>/candidate-seen/`, one 0600 file per session hash and project (512 ids, 24 hours), and every failure to read or write it lets the candidate through. `--session-id` empty or a bridge placeholder means no session and no de-duplication. Compact and `/clear` empty the history; resume and start keep it. |
+| `candidates "<prompt>" --session-id <id> [--turn-id <id>] [--hook]` | Main-prompt mechanical capsule lookup. By default exposes at most three active current-project/global headline-and-ID candidates within 600 UTF-8 bytes; the explicit `MEM_CANDIDATE_BODY=1` opt-in adds at most 600 characters for one clearly leading new candidate, paid for by half of the bytes the session already saved. A successful probe publishes a same-turn opportunity receipt. A session is shown each record once: the ranked top three is chosen as before and the ones already shown are dropped, so a repeat prompt can print nothing (the receipt is still written). The history is `<runtime-state>/candidate-seen/`, one 0600 file per session hash and project (512 ids, 24 hours), and every failure to read or write it lets the candidate through. `--session-id` empty or a bridge placeholder means no session and no de-duplication. Compact and `/clear` empty the history; resume and start keep it. A shown line may carry D-94 notes (`confirmed: replaces …`, `inferred topic (not evidence): …`) in the same budget; selection is unchanged. |
 | `bootstrap-context --query <q>... [--topic <label>...] --cwd <dir> [--limit 4] [--max-bytes 6144]` | Runtime-only; read by the runtime while it assembles a worker prompt (the node's `unit:` and the route's `field:` labels, plus the query groups a unit declares in `bootstrap.memory`). Each `--topic` is an exact capsule label (see Work-style records): matching records print first (every condition a record states must hold; see Work-style records), direct instruction before unmarked before observed, then `unit:` before `field:`, then strength and update order; query groups fill the rest. Prints at most four active global/current-project feedback, decision, convention, preference, and user-correction bodies within 6,144 UTF-8 bytes (query groups rank in order); a record past either limit stays as a title-and-ID line, and each line ends with what it matched. It opens the database read-only and writes no access date, recall event, or receipt, and leaves a pending sync-failure notice for the next foreground command; a missing or unreadable store prints nothing and exits 0. |
 | `recall-gate --decision recall\|skip --reason … [--query …]` | Record the work-start opportunity decision without raw prompts; recall executes immediately. Applied outcomes require `--gate-id` and at least one `--record-id`; miss has no record ID. |
-| `recall ["<query>"] [--topic] [--include-superseded] …` | `--topic` also finds the records tidy classified under that topic (marked ` · inferred`), and without a query lists the topic's records newest first. Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". |
+| `recall ["<query>"] [--topic] [--include-superseded] …` | `--topic` also finds the records tidy classified under that topic (marked ` · inferred`), and without a query lists the topic's records newest first. Search active capsules first, then body/CJK/LIKE compatibility paths. Historical rows require explicit inclusion. With `MEM_EMBEDDING_RECALL=1` (off by default), up to three local-embedding neighbors (cosine ≥ 0.85, marked `(임베딩 이웃)` / `embedding_neighbor`) trail the FTS results; see "Embedding neighbors". Text output adds a `## related` section after the results (D-94; `--json` unchanged); see "Reading notes". |
 | `topics [topic] [--include-superseded]` | List normalized topics (an `## inferred` section follows only when tidy inferred some) or one topic's records grouped as current by type, past, and other (not default-visible). |
 | `structure report [--json] \| select \| batches` | Count topic, history, link and unclassified coverage without IDs or text; list unclassified IDs oldest first; list this project's classification batches with their undo commands. See "Structure". |
 | `show <id> [--all] [--include-superseded]` | Show one visible record with capsule, temporal metadata, and full body. An ID a merge took out of the table prints where it went and the command for its earlier body; `--include-superseded` prints that body as merged, with `merged_into` (and `current_id` after a later merge). |
@@ -86,7 +86,7 @@ python3 <agent-home>/tools/memory/mem.py <command>
 | `stats` | Print a grouped store snapshot. |
 | `log [--limit 20] [--action] [--tier] [--actor] [--json]` | Read the bounded write-event timeline (D-38), complementing the `stats` snapshot. |
 | `doctor` | Run bounded read-only local and v2 protocol checks covering integrity, schema/index invariants, pending/capacity/graveyard/dump consistency, and outbox/peer/migration state. Exit 0 is clean, 1 is WARN, and 2 is FAIL. |
-| `inject [--hook]` | Build bounded SessionStart context from working and durable records. Defaults to 2,000 characters and 15 bullets; `--hook` emits `additionalContext` JSON and reads the SessionStart hook JSON on stdin without waiting for it: `source` `compact` or `clear` empties that session's candidate history. |
+| `inject [--hook]` | Build bounded SessionStart context from working and durable records. Defaults to 2,000 characters and 15 bullets; `--hook` emits `additionalContext` JSON and reads the SessionStart hook JSON on stdin without waiting for it: `source` `compact` or `clear` empties that session's candidate history. May name inferred topics shared by two or more shown lines (D-94). |
 | `sync [--json]` | Explicit full maintenance (nothing runs it at session end): lifecycle maintenance, index rebuild, and the compatibility projection. Does not absorb built-in file memory (D-79). With remote sync explicitly enabled, finalize/render/fetch/validate/integrate/fold/export/push/fresh-confirm immutable operations. `--json` emits the versioned status and phase outcomes described below. |
 | `conflicts` | List bounded unresolved conflict identities without adopting a provisional body. |
 | `show-conflict <id>` | Show every full concurrent variant with explicit labels. |
@@ -475,7 +475,7 @@ mem add durable preference "Put the date in the first column of every table." \
 | Layer | Stored in | Written by | Read as |
 |---|---|---|---|
 | Authored topic | `topics` (not `field:`/`unit:`/`repo:`/`audience:`) | a caller that states it (`mem add --topic`), a supersede carrying the old record's | the same work or subject, not the same decision; capsule search, candidates, bootstrap, duplicates as before |
-| Inferred topic | local table `structure_inferred` (kind `topic`) | `mem tidy-apply`: `classify`, and the `topics` the tidy worker gives an add/supersede | `mem topics`, `mem topics <t>`, `recall --topic`, `show`, browse, marked `inferred`; never candidates, bootstrap or duplicates |
+| Inferred topic | local table `structure_inferred` (kind `topic`) | `mem tidy-apply`: `classify`, and the `topics` the tidy worker gives an add/supersede | `mem topics`, `mem topics <t>`, `recall --topic`, `show`, browse, marked `inferred`; D-94 notes on lines already shown and a separate related section of text `recall`; never selects candidates, bootstrap or duplicates |
 | History | `superseded_by`/`canonical_id`, source history, merge trail | existing commands | the only current/past evidence |
 | Explicit link | `links` `related:<id>`, a bare record id, `evidence:`/`approval:`, `artifact_refs` | tidy `related` (records the conversation itself connects), manual | the author's stated relation |
 | Candidate | computed (2–8 records sharing an entity or artifact) or `structure_inferred` kind `candidate` | code / the tidy worker | "candidates (not evidence)" only |
@@ -514,6 +514,36 @@ leave out `audience:`): `withSubjectTopic`, `withAuthoredSubjectTopic`, `withInf
 `withVerifiedHistory`, `withExplicitLink`, `withCandidateOnly`, `unclassifiedReviewed|Unreviewed|Failed|Skipped`
 (records with no subject topic, authored or inferred, split by their last review — the set the structure command
 offers), `inferredBatches` and topic-group counts.
+
+### Reading notes (memory-system D-94)
+
+The everyday reads show the classification already made on lines they already chose. They never select, rank,
+add or remove a record, and the notes drop first when space runs out:
+
+- `mem inject`: after the record sections, `## Inferred topics shared by the lines above (not evidence)` names at
+  most two inferred topics that two or more shown lines share (`  <topic>: <n> of the lines above`). The note lines
+  are not bullets, so `MEM_INJECT_MAX_BULLETS` and the record lines are unchanged; a block that was already cut, or
+  that cannot hold the note, gets none. The ids touched and logged stay the same.
+- `mem candidates`: under a shown candidate line (under its optional `  > ` body line), `  confirmed: replaces <n>
+  earlier <type>` counts the earlier records it directly replaced (both ends inside the fence below; no id, no text)
+  and `  inferred topic (not evidence): <topic>[, <topic>]` names its inferred topics. They go in line by line within
+  the same byte budget, history first; candidate lines, the selection, the seen history and the receipt are as before.
+- Text `mem recall "<query>"` (current project, not `--topic`, `--all` or `--scope global`): after the results,
+  `## related — shares an inferred topic with the results above (not evidence, not results)` lists at most three
+  active records sharing an inferred topic of a result, each as `[tier/scope/type] …_<six hex> · <topic>` plus its
+  title only when someone wrote it (a title taken from the body shows `(title from the body; not shown)`); the six
+  characters are the end of the id, and `mem recall <six characters>` finds the record. `--tier` applies. A
+  `(+<m> more …)` line counts the rest (`or more` when a topic's newest-64 window was full). Related records are
+  not results: no access date, no event, nothing in `--json`.
+
+Every note uses only records inside this project's structure fence (active working/durable; not pending, flagged,
+expired, a disputed preference or in an unresolved sync conflict; history also admits the superseded end) and only
+classification rows whose fingerprint still matches and that no undo removed. A topic name is shown whole with
+control characters blanked (a name over 60 characters is not shown) and is never put into a command. A missing or
+unreadable classification table leaves every output as it was. There is no switch; worker sessions still get no
+candidates or SessionStart summary, and `bootstrap-context` is unchanged. Authored-topic members of a related
+topic are found by exact index match on the topic key and the result's own spelling, so a spacing variant held by
+neither can be missing from the related section.
 
 ## Curator safety invariant (D-18/D-35/D-40)
 

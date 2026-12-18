@@ -993,6 +993,66 @@ def _render_candidate_context(rows, max_bytes=CANDIDATE_MAX_UTF8_BYTES):
     return _render_candidate_block(rows, max_bytes)[0]
 
 
+CANDIDATE_NOTE_TOPICS = 2
+
+
+def _annotate_candidate_block(text, rows, notes, max_bytes=CANDIDATE_MAX_UTF8_BYTES):
+    """Add memory-system D-94 notes under candidate lines already rendered in ``text``.
+
+    ``rows``: the shown ``(id, tier, type, headline)`` rows; ``notes``: ``structure.notes`` output.
+    A note goes right under its candidate line (under the optional ``  > `` body line), line by
+    line, only while the whole block stays within ``max_bytes``: first every confirmed-history
+    line in candidate order, then every inferred-topic line (two topics, else one). Candidate and
+    body lines are never removed or cut; a note that does not fit is left out.
+    """
+    if not text or not notes:
+        return text
+    lines = text.split("\n")
+    anchors = {}
+    for row in rows:
+        rid, tier, rtype = row[0], row[1], row[2]
+        if rid not in notes or rid in anchors:
+            continue
+        prefix = f"- [{tier}/{rtype}] {rid}: "
+        for index, line in enumerate(lines):
+            if line.startswith(prefix):
+                while index + 1 < len(lines) and lines[index + 1].startswith("  > "):
+                    index += 1
+                anchors[rid] = index
+                break
+    if not anchors:
+        return text
+    added = {rid: [] for rid in anchors}
+
+    def build():
+        out = []
+        for index, line in enumerate(lines):
+            out.append(line)
+            for rid, at in anchors.items():
+                if at == index:
+                    out.extend(added[rid])
+        return "\n".join(out)
+
+    def try_add(rid, line):
+        added[rid].append(line)
+        if len(build().encode("utf-8")) <= max_bytes:
+            return True
+        added[rid].pop()
+        return False
+
+    order = [row[0] for row in rows if row[0] in anchors]
+    for rid in dict.fromkeys(order):
+        count, word = notes[rid].get("replaces") or (0, "")
+        if count:
+            try_add(rid, f"  confirmed: replaces {count} earlier {word or 'record'}{'s' if count > 1 else ''}")
+    for rid in dict.fromkeys(order):
+        names = [shown for _key, shown in notes[rid].get("topics") or ()][:CANDIDATE_NOTE_TOPICS]
+        for size in range(len(names), 0, -1):
+            if try_add(rid, "  inferred topic (not evidence): " + ", ".join(names[:size])):
+                break
+    return build()
+
+
 def _seen_session(session_id):
     """The session key for the display history, or "" when there is no real session."""
     sid = (session_id or "").strip()

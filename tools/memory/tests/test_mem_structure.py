@@ -424,7 +424,13 @@ class ClassifyTest(StructureCase):
         self.assertEqual(doc["classified"], [a])
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.bootstrap("--query", "anchor", "--limit", "1"), boot)
-        self.assertEqual(self.candidates("anchor release docs"), cands)
+        # The candidate lines are the same; memory-system D-94 only adds an inferred-topic note under them.
+        after = self.candidates("anchor release docs")
+        self.assertEqual([l for l in after.splitlines() if l.startswith("- [")],
+                         [l for l in cands.splitlines() if l.startswith("- [")])
+        added = [l for l in after.splitlines() if l not in cands.splitlines()]
+        self.assertTrue(added)
+        self.assertTrue(all(l.startswith("  inferred topic (not evidence): ") for l in added), added)
         journal = json.loads((self.state / "runs" / batch / "undo.json").read_text())
         self.assertEqual(journal["ops"], [])
         doc, _ = self.classify(a, ["release-train"], candidates=[b])

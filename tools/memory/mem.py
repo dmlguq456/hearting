@@ -96,7 +96,7 @@ from mem_base import (  # noqa: F401
     _normalize_explicit_entity_candidate, _normalize_headline, _opencode_first_str,
     _opencode_items, _opencode_role, _opencode_text, _opencode_tool_name, _pending_backfill,
     _PROBE_PROGRESS_STEPS, _recall_receipt_key, _recall_turn_digest,
-    _record_state, _render_candidate_block, _render_candidate_context,
+    _record_state, _render_candidate_block, _render_candidate_context, _annotate_candidate_block,
     _repository_auto_rekey_suppressed, _repository_frontier_heads,
     _repository_operation_is_ancestor, _repository_prior_state,
     _repository_reapply_descends_undo, _repository_rekey_batches, _REPOSITORY_REKEY_EVIDENCE,
@@ -2873,6 +2873,7 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
     rows = []
     scores = []
     lead_body = ""
+    notes = {}
     probe_ok = True
     want_body = _candidate_body_enabled()
     terms = _tokenize_query((query or "")[:CANDIDATE_MAX_QUERY_CHARS])[
@@ -2923,6 +2924,14 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                             "SELECT body FROM records WHERE id=?", (rows[0][0],)
                         ).fetchone()
                         lead_body = _candidate_body_text(got[0] if got else "")
+                if rows and (deadline is None or _probe_clock() < deadline):
+                    # Notes for lines already chosen (memory-system D-94), same snapshot; a
+                    # failure here only drops the notes.
+                    try:
+                        import structure
+                        notes = structure.notes(_this_module(), con, project, [row[0] for row in rows])
+                    except Exception:  # noqa: BLE001 - notes are optional
+                        notes = {}
         except (OSError, sqlite3.Error):
             rows = []
             probe_ok = False
@@ -2983,6 +2992,8 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                     }
     if context is None:
         context = _render_candidate_context(rows, max_bytes=max_bytes)
+    if notes and context:
+        context = _annotate_candidate_block(context, shown_rows, notes, max_bytes)
     result_ids = [row[0] for row in shown_rows]
     event = {
         "at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -3874,6 +3885,19 @@ def _topic_filter(con, topic):
     return "(t.topic=? OR (t.topic=? AND mem_legacy_repo_matches(r.topics)))", [stored, raw.casefold()]
 
 
+def _print_related_section(info):
+    """The text ``recall`` related section (memory-system D-94): short handles, authored titles."""
+    print("## related — shares an inferred topic with the results above (not evidence, not results)")
+    for row in info["rows"]:
+        head = f"  [{row['tier']}/{row['scope']}/{row['type']}] {row['handle']} · {row['topic']}"
+        print(f"{head}: {row['title']}" if row["title"] else f"{head} (title from the body; not shown)")
+    if info["more"]:
+        more = f"+{info['more']} or more" if info.get("saturated") else f"+{info['more']} more"
+        print(f"  ({more} under the same topics; list them with `mem topics <topic>`)")
+    if info["rows"]:
+        print("  (`mem recall <six characters after …_>` finds one)")
+
+
 def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
            full=False, touch=True, json_output=False, topic=None,
            include_superseded=False, gate_id=None):
@@ -3892,6 +3916,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
         return hits
 
     con = get_con() if touch else _migration_read_connection()
+    related_info = {"rows": [], "more": 0, "saturated": False}
     try:
         try:
             encc = project_key(Path.cwd()) if cwd else None
@@ -4075,6 +4100,17 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     query, {row[0] for row in rows_final[:limit]}, con,
                     tier=tier, scope=scope, cwd=encc,
                     include_superseded=include_superseded, topic=topic)
+            # A separate related section after the results (memory-system D-94); never a result.
+            if (not json_output and encc and not topic and scope in (None, "project")
+                    and str(query or "").strip() and rows_final):
+                try:
+                    import structure
+                    shown_ids = [row[0] for row in rows_final[:limit]]
+                    related_info = structure.related(
+                        _this_module(), con, encc, shown_ids,
+                        exclude=[*shown_ids, *(row[0] for row in neighbor_rows)], tier=tier)
+                except Exception:  # noqa: BLE001 - the results never depend on this section
+                    related_info = {"rows": [], "more": 0, "saturated": False}
         finally:
             if touch:
                 con.close()
@@ -4144,6 +4180,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     print(f"  [{rt}/{rs}/{rtype}] {identifier}{mark}:\n{snip}")
                 else:
                     print(f"  [{rt}/{rs}/{rtype}] {identifier}: {snip}{mark}")
+            if hits and (related_info["rows"] or related_info["more"]):
+                _print_related_section(related_info)
         if sessions:
             print(f"\n# raw session transcript: \"{query}\"  (unrefined)")
             _recall_sessions(query, cwd)
@@ -8372,6 +8410,24 @@ def _session_start_repeat(payload, block):
     return False
 
 
+def _inject_shared_topics(project, ids):
+    """``structure.shared_topics`` over the SessionStart ids, read-only; ``[]`` on any failure."""
+    if not ids or not project:
+        return []
+    con = None
+    try:
+        import structure
+        con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        con.execute("BEGIN")
+        found = structure.notes(_this_module(), con, project, ids, history=False)
+        return structure.shared_topics(found, ids)
+    except Exception:  # noqa: BLE001 - the summary never depends on its notes
+        return []
+    finally:
+        if con is not None:
+            con.close()
+
+
 def inject(max_working=None, max_durable=None, hook=False, payload=None):
     """Build the SessionStart memory block and optional hook JSON wrapper."""
     payload = payload if isinstance(payload, dict) else {}
@@ -8465,6 +8521,7 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
         if len(dur) > shown:
             omitted.append(f"durable {len(dur) - shown}")
         _append_inject_line(entries, "")
+    notes_at = len(entries)
     # Informational cleanup signals; housekeeping is a manual pass (D-80).
     if cleanup_lines:
         _append_inject_line(entries, "## 🧹 Cleanup signals (manual cleanup pass)")
@@ -8489,6 +8546,18 @@ def inject(max_working=None, max_durable=None, hook=False, payload=None):
     _append_inject_line(entries, "> Detailed recall: `bash <agent-home>/tools/memory/recall.sh \"<query>\"` (store and session FTS)")
 
     block, emitted_ids = _inject_block(entries, max_chars)
+    if emitted_ids and block == "\n".join(line for line, _ in entries):
+        # Inferred topics the shown lines share (memory-system D-94): not bullets, never a record
+        # line, only when the whole block still fits; the emitted ids stay as they are.
+        shared = _inject_shared_topics(encc, emitted_ids)
+        for size in range(len(shared), 0, -1):
+            extra = [("## Inferred topics shared by the lines above (not evidence)", None),
+                     *((f"  {name}: {count} of the lines above", None) for name, count in shared[:size]),
+                     ("", None)]
+            trial = "\n".join(line for line, _ in entries[:notes_at] + extra + entries[notes_at:])
+            if max_chars <= 0 or len(trial) <= max_chars:
+                block = trial
+                break
 
     # Update last_accessed for emitted project records as a fail-open cold-decay signal.
     if emitted_ids:
