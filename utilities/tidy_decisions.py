@@ -282,13 +282,17 @@ def write_decision(mem, payload: dict, cwd_origin: Optional[str] = None):
         con.close()
     if duplicate:
         return "skipped", duplicate
+    report: dict = {}
     rid = mem.write_record(
         DECISION_TIER, "project", DECISION_TYPE, body, cwd_origin=cwd_origin,
         source=payload["source"], quiet=True, journal_action="decision-record",
         journal_insert_only=True, journal_actor=DECISION_ACTOR, journal_cwd=payload.get("cwd"),
-        headline=decision_headline(payload))
+        headline=decision_headline(payload), report=report)
     if not rid:
         return "quality", None
+    if report.get("status"):
+        # The same answer was recorded before and later replaced: nothing written (memory-system D-90).
+        return "skipped", rid
     return "written", rid
 
 

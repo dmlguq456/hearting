@@ -107,6 +107,8 @@ PENDING_DECISIONS_MAX = 20
 DUPLICATE_SIGNAL_MAX = 5
 ACTIONS_MAX_BYTES = 1024 * 1024
 RELATED_MAX = 20
+RECENT_UNCLASSIFIED_DAYS = 21
+RECENT_UNCLASSIFIED_MAX = 20
 KEEP_FINISHED_DAYS = 14
 KEEP_RUN_DAYS = 60
 MAX_ITEMS_PER_RUN = 10
@@ -448,6 +450,62 @@ def _tokens(text: str) -> set:
     return {t for t in re.findall(r"[0-9A-Za-z가-힣_]{3,}", text.lower())}
 
 
+def _record_topics(ids: list) -> dict:
+    """Authored subject topics of each id (routing labels left out), read only, best effort."""
+    out: dict = {}
+    try:
+        mem = td.load_mem()
+        if not mem.DB.exists():
+            return out
+        import structure
+        con = mem.get_con()
+        try:
+            for rid in ids:
+                row = con.execute("SELECT topics FROM records WHERE id=?", (rid,)).fetchone()
+                if row:
+                    out[rid] = structure.subject_topics(row[0])
+        finally:
+            con.close()
+    except BaseException:  # noqa: BLE001 - scoring help only
+        return out
+    return out
+
+
+def structure_inputs(cwd: str, existing: list, *, recent: bool = True) -> dict:
+    """The structure part of a tidy input (memory-system D-90), from one read snapshot: each existing
+    record's card fields, the project's topic vocabulary, the recent unclassified cards (21 days,
+    oldest first), cards of linked records outside the batch, and every offered id's fingerprint."""
+    mem = td.load_mem()
+    if not mem.DB.exists():
+        return {}
+    import structure
+    project = td.project_origin(mem, cwd)
+    con = mem.get_con()
+    try:
+        con.execute("BEGIN")
+        visible = structure.fence_ids(mem, con, project)
+        hist_visible = structure.history_visible_ids(mem, con, project)
+        cards = {}
+        for row in existing:
+            card = structure.record_card(mem, con, row["id"], visible=visible, hist_visible=hist_visible)
+            if card:
+                cards[row["id"]] = card
+        since = (datetime.date.today() - datetime.timedelta(days=RECENT_UNCLASSIFIED_DAYS)).isoformat()
+        recent_ids = structure.select_unclassified(mem, con, project, limit=RECENT_UNCLASSIFIED_MAX,
+                                                   order="oldest", created_since=since) if recent else []
+        recent_cards = [structure.record_card(mem, con, rid, visible=visible, hist_visible=hist_visible)
+                        for rid in recent_ids]
+        batch_ids = [row["id"] for row in existing] + recent_ids
+        linked = structure.linked_context(mem, con, batch_ids, project, visible=visible, hist_visible=hist_visible)
+        vocabulary = structure.topic_vocabulary(mem, con, project, visible=visible)
+        bases = structure.bases_of(con, [*batch_ids, *(c["id"] for c in linked)])
+        con.rollback()
+    finally:
+        con.close()
+    return {"cards": cards, "recent_unclassified": [c for c in recent_cards if c], "linked_context": linked,
+            "topic_vocabulary": vocabulary, "bases": bases}
+
+
 def existing_records(cwd: str, conversation: str) -> tuple[list, list]:
     """(related active records of this project, duplicate-group signals), both read only."""
     try:
@@ -458,7 +516,10 @@ def existing_records(cwd: str, conversation: str) -> tuple[list, list]:
         return [], []
     rows, ids = parse_snapshot(snap.stdout)
     wanted = _tokens(conversation)
-    scored = sorted(rows, key=lambda r: -len(wanted & _tokens(r["headline"])))[:CANDIDATE_MAX]
+    # Topic words count with the title words (D-90): a record filed under the conversation's work ranks up.
+    topics = _record_topics([r["id"] for r in rows])
+    scored = sorted(rows, key=lambda r: -len(wanted & (_tokens(r["headline"]) | _tokens(" ".join(
+        topics.get(r["id"], []))))))[:CANDIDATE_MAX]
     bodies = _excerpts([r["id"] for r in scored], cwd)
     for row in scored:
         row["excerpt"] = bodies.get(row["id"], "")
@@ -508,6 +569,7 @@ class Bundle:
         self.unreadable: list = []      # sessions whose record could not be read (never "nothing new")
         self.idle_card_requested = False
         self.idle_card_body: Optional[str] = None
+        self.mode = "conversation"
 
 
 def _target_sessions(item: dict, seat) -> list:
@@ -593,6 +655,17 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
     pending = _pending_decisions(project_key)
     conversation = "\n".join(s["text"] for s in sessions)
     records, groups = existing_records(item["cwd"], conversation) if (sessions or pending or choices) else ([], [])
+    structured: dict = {}
+    if sessions or pending or choices:
+        try:
+            structured = structure_inputs(item["cwd"], records)
+        except BaseException:  # noqa: BLE001 - the structure part never stops the memory batch
+            structured = {}
+        for row in records:
+            card = (structured.get("cards") or {}).get(row["id"]) or {}
+            for key in ("type", "created", "topics", "inferred", "history", "links", "source"):
+                if key in card:
+                    row[key] = card[key]
     card = st.read_latest_card(card_seat)
     doc = {"schema_version": 1, "batch_id": batch, "created": st.iso_utc(_now()), "cwd": item["cwd"],
            "project_key": project_key, "seat": {"kind": seat.kind, "key": seat.key},
@@ -602,6 +675,10 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
            "automatic_records": automatic_records,
            "pending_decisions": pending, "existing_records": records, "duplicate_groups": groups,
            "limits": {"max_new_records": 10, "max_duplicate_groups": DUPLICATE_SIGNAL_MAX}}
+    if structured:
+        doc.update(mode="conversation", topic_vocabulary=structured["topic_vocabulary"],
+                   recent_unclassified=structured["recent_unclassified"], linked_context=structured["linked_context"],
+                   bases=structured["bases"])
     if item.get("idle_card"):
         import session_tidy_idle_card
         try:
@@ -615,7 +692,9 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
     st.atomic_write_json(path, doc)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     empty = not (sessions or choices or pending or doc.get("idle_card"))
-    bundle = Bundle(path, digest, cursors, empty, unread, {r["id"] for r in records})
+    allowed = {r["id"] for r in records} | {c["id"] for c in structured.get("recent_unclassified") or []} | {
+        c["id"] for c in structured.get("linked_context") or []}
+    bundle = Bundle(path, digest, cursors, empty, unread, allowed)
     bundle.idle_card_requested = "idle_card" in doc
     bundle.unreadable = [s for s in skipped if str(s.get("reason", "")).startswith("unreadable")]
     return bundle
@@ -640,7 +719,9 @@ def write_prompt(run_dir: Path, batch: str, bundle: Bundle) -> Path:
     where = bundle.exchange or run_dir          # the worker's own folder when there is one
     actions = where / "actions.json"
     text = (
-        "Session-tidy memory worker. Follow the unit instructions (ops/session-tidy-memory).\n\n"
+        "Session-tidy memory worker. Follow the unit instructions (ops/session-tidy-memory).\n"
+        + ("mode: structure — classify only (see \"Structure\" in the unit)\n" if bundle.mode == "structure" else "")
+        + "\n"
         f"batch_id: {batch}\n"
         f"input (read only): {where / 'input_v1.json' if bundle.exchange else bundle.path}\n"
         f"input_digest: {bundle.digest}\n"
@@ -984,6 +1065,7 @@ def validate_actions(run_dir: Path, batch: str, bundle: Bundle) -> None:
         bundle.idle_card_body = body
     # The runner owns the identity of the batch; the worker's copies are not trusted.
     doc["schema_version"], doc["batch_id"], doc["input_digest"] = 1, batch, bundle.digest
+    doc["mode"] = getattr(bundle, "mode", "conversation")
     # Optional: which existing records of this project the conversation relates to (ids only).
     named = doc.get("related_existing_ids")
     related: list = []
