@@ -148,7 +148,7 @@ const toSection=async(name,ms=500)=>{await flush();const s=await screen(),b=box(
   // 12-01: the STATUS head stands in the records tab (right under QUESTIONS): press the tab's name on the tab row first.
   await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/작업( \d+)? │ 소통.*│ 기록/.test(l)),'the panel with its tab row');
   {const t=await at('│ 기록');await press(t.x+2,t.y,300);}
-  let s=await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/STATUS( \+\d+)? +›/.test(l))&&has('QUESTIONS')(s),'the panel with its status button');
+  let s=await until(s=>has('READY_'+cfg.harness)(s)&&s.some(l=>/STATUS(?: \+\d+)? +/.test(l))&&has('QUESTIONS')(s),'the panel with its status button');
   await sleep(600);s=await screen();frames.panel=s;
   const repo=await at('REPO'),button=await at('STATUS'),head=await at('QUESTIONS');
   checks.button_row=head&&button&&button.y>head.y&&button.y<=head.y+6;   // (12-01: the head stands under the QUESTIONS box, in the records tab)
@@ -354,7 +354,7 @@ class SessionShellStatusPopupTest(unittest.TestCase):
         # The head: under the QUESTIONS box (records tab), `›` in the section heads' column, the word in the title role (as every section head's).
         self.assertTrue(checks['button_row'], panel)
         arrow, heads = checks['arrow_column']
-        self.assertEqual(arrow, heads, panel)
+        self.assertEqual(arrow, -1, panel)   # 12-18: no arrow in the heads' column any more (the button's tint is the mark)
         self.assertEqual([c[0] for c in checks['button_look']], ['S', 'T', 'A', 'T', 'U', 'S'])
         # The value was read for this session's folder and its routes; a hundred paints and two projections read nothing.
         # (The first projection may come before the routes do: the route list's change reads it again.)

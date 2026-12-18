@@ -123,7 +123,7 @@ for(const width of [36,44,60]){
  const all=lines(draw(width,33,many,{routeScroll:2}));
  // 12-02 (the work tab's boxes): beside the native area the routes stand in a box per zone; a route without a zone is `dispatch`.
  const top=all.find(s=>s.includes('35 DISPATCH')),bottom=all.find(s=>/↓ \d+ more ─╯/.test(s));
- assert(top&&/ ↑ 2 more ›─╮ │$/.test(top),width+'\n'+all.join('\n'));
+ assert(top&&/ ↑ 2 more ─╮ │$/.test(top),width+'\n'+all.join('\n'));
  assert(bottom,all.join('\n'));
  // The hidden note is six cells longer than `↑2` / `↓22`: the line before it is six cells shorter, the box as wide.
  assert.equal([...top].length,width);assert.equal([...bottom].length,width);
@@ -145,22 +145,22 @@ const route=i=>({id:'rt-'+String(i).padStart(16,'0'),title:'Route '+i,state:'idl
 const many=n=>({route_count:n,route_total:n,route_label:'route '+n,routes:Array.from({length:n},(_,i)=>route(i))});
 // The review's window: 20 columns, the bottom layout 14 rows high, 130 routes, scrolled by 100.
 const v=draw(20,14,many(130),{side:false,routeScroll:100}),all=lines(v);
-assert(all.includes('│ ╭────── ↑100 ›─╮ │'),all.join('\n'));         // the short form, the one drawn before
+assert(all.includes('│ ╭─ ↑ 100 more ─╮ │'),all.join('\n'));         // the short form, the one drawn before
 assert(all.includes('│ ╰── ↓ 23 more ─╯ │'),all.join('\n'));         // the whole one where it fits
-const top=all.indexOf('│ ╭────── ↑100 ›─╮ │');
+const top=all.indexOf('│ ╭─ ↑ 100 more ─╮ │');
 assert.deepEqual(v.hits.filter(h=>h.row===top),[{row:top,left:2,right:17,action:'popup:ROUTE'}]);
 assert.deepEqual(v.hits.filter(h=>/^popup:ROUTE:/.test(h.action)).map(h=>h.row),[4,5,6,7,8,9,10]);
 // At 36 cells both whole notes stand at once, the title whole beside the upper one (12-01: beside the native area the tab row and its spacer
 // take two rows of the 33, so three more routes are below: `↓ 10 more`; 12-02: the spacer and the rule under the head give way to the box
 // that scrolls, so two of them stand: `↓ 8 more`; 12-02, the work tab's boxes: the zone's box is `35 DISPATCH` (no zone gives dispatch) and the
 // wordless rows give way once more, so one more route stands: `↓ 7 more`).
-for(const [side,height,n,scroll,upper,lower] of [[true,33,35,2,'│ ╭─ 35 DISPATCH ──── ↑ 2 more ›─╮ │','│ ╰─────────────────── ↓ 7 more ─╯ │'],
-  [false,14,130,100,'│ ╭─ route 130 ──── ↑ 100 more ›─╮ │','│ ╰────────────────── ↓ 23 more ─╯ │']]){
+for(const [side,height,n,scroll,upper,lower] of [[true,33,35,2,'│ ╭─ 35 DISPATCH ───── ↑ 2 more ─╮ │','│ ╰─────────────────── ↓ 7 more ─╯ │'],
+  [false,14,130,100,'│ ╭─ route 130 ───── ↑ 100 more ─╮ │','│ ╰────────────────── ↓ 23 more ─╯ │']]){
  const w=lines(draw(36,height,many(n),{side,routeScroll:scroll}));
  assert(w.includes(upper)&&w.includes(lower),w.join('\n'));
 }
 // Where the whole note would fit only by taking the title, the short one stands and the title stays.
-for(const [width,n,scroll,upper] of [[28,35,2,'│ ╭─ 35 DISPATCH ── ↑2 ›─╮ │'],[31,130,100,'│ ╭─ 130 DISPATCH ── ↑100 ›─╮ │']]){
+for(const [width,n,scroll,upper] of [[28,35,2,'│ ╭─ 35 DISPATCH ─── ↑2 ─╮ │'],[31,130,100,'│ ╭─ 130 DISPATCH ─── ↑100 ─╮ │']]){
  const w=lines(draw(width,33,many(n),{routeScroll:scroll}));
  assert(w.includes(upper),w.join('\n'));
 }
@@ -256,7 +256,7 @@ const arrow=s.hits.find(h=>h.action==='row:0:down');assert.equal(rows[arrow.row-
         self.assertIn("  all 4 ▸", rows)
         self.assertIn("  ▸ Planned 1", rows)
         self.assertEqual(alts, ["  all 4 ▾", "  ▾ Planned 1"])
-        self.assertIn("  full document ›", rows)                 # a press that opens another place keeps `›`
+        self.assertIn("  full document", rows)                 # 12-18: no press arrow on it any more
 
     def test_the_question_popup_marks_its_place_and_keeps_the_answer_row_lead(self):
         node(self, r"""

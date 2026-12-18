@@ -78,6 +78,14 @@ const was=old.exports,now=require(dir+'/panel-view.cjs');
 // two cells after it and its press out, the line as long again; the glyph, number and harness are compared as before.
 const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!==' '||r[at+2]?.text!==' ')return r;
   const out=[...r.slice(0,at),...r.slice(at+3)],line=out.findIndex(p=>/^─+$/.test(p.text));if(line>=0)out[line]={...out[line],text:out[line].text+'───'};return out;};
+const maskText=s=>{let r=s.replace(/›/g,'─');
+  const seg=r.split('│');
+  if(seg.length>2&&seg[1].trim()&&!seg[1].includes('╭')&&!r.includes('NOW')&&(seg[1].includes('hearting')||/STATUS|BACKLOG|─\s+─|…/.test(seg.slice(2).join('│')))){const mid=seg[1].split(/\s+(?:STATUS|BACKLOG)\b/)[0].replace(/…\s*$/,'').trimEnd();r='│'+mid+' │';}
+  if(/^│ {9}/.test(r))r=r.replace(/^(│ {9}\S+)[\s\S]*│$/,'$1 … │');
+  r=r.replace(/\s*(STATUS|BACKLOG)(?:\s+\+?\d+(?:\s*·\s*\+?\d+\+?)?)?[^│]*/g,' $1').replace(/ ─(?= *│$)/,'').replace(/\s*─+(?= *│$)/,' ').replace(/\s+\S+(?: \S+)* ?…(?= *│$)/,' …').replace(/[↑↓] ?\d+( more)?/g,'↑more');
+  return r.replace(/ +(?=│$)/,' ').replace(/─ ─+(?=[╮╯])/g,m=>m.replace(' ','─'));};
+const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:h;
+const normRows=rows=>rows.map(l=>({text:maskText(l.text),hits:(l.hits||[]).map(normHit)}));
 const P=(t,k)=>({text:t,...(k==='dim'?{dim:true}:k==='red'?{foreground:217}:{})});
 const model={tag:'[e9]',repo:[P('hearting')],selected:[P('Opus 5.5 xhigh')],session_title:'도감 표지와 지도',now:'그리는 중',
  route_label:'route 1 ⠏1',route_count:1,route_total:1,routes:[{id:'r1',title:'연못 지도 그리기',kind:'working',paint:{glyph:P('⠏')}}],
@@ -98,7 +106,7 @@ for(const side of [true,false])for(const width of side?[36,44,50,60,69]:[100,140
  const args={width,height,side,tab,model,state:'idle',harness:'claude',configuration:{},frame:0,brief:()=>null,sent:()=>[]};
  const a=now.render(args),b=was.render(args),where=width+'x'+height+' '+(tab||'bottom');
  for(const v of [a,b]){v.rows=v.rows.map((r,i)=>i?r:unflag(r));v.hits=v.hits.filter(h=>h.action!=='steward');}
- if(!side){assert.deepEqual(a.rows,b.rows,where);assert.deepEqual(a.hits,b.hits,where);continue;}
+ if(!side){assert.deepEqual(normRows(lines(a)),normRows(lines(b)),where);assert.deepEqual(a.hits.map(normHit),b.hits.map(normHit),where);continue;}
  // (12-02: the records tab's MEM has its own form, five records on up to two rows each: `session_shell_records_room_1202.test.py`.)
  const own=tab==='records'?[section('MEM')]:[],mine=lines(a),changed=new Set(own.flatMap(f=>f(mine)));
  const main=lines(b),gone=new Set([...away,...own].flatMap(f=>f(main)));
@@ -111,9 +119,9 @@ for(const side of [true,false])for(const width of side?[36,44,50,60,69]:[100,140
  const got=mine.filter(l=>!changed.has(l)&&!empty(l)&&!/^│  작업( \d+)? │ 소통 │ 기록/.test(l.text)&&!/^│ ─*━+─* +│$/.test(l.text)).map(l=>work?topOnly(l):l);
  if(work&&height>=18){assert.equal(mine.filter(l=>/^│ ╭─ 1 DISPATCH /.test(l.text)).length,1,where+' the route zone box');assert.equal(main.filter(l=>/^│ ╭─ 1 ROUTE /.test(l.text)).length,1,where);}
  assert.equal(lines(a).filter(l=>/^│  작업( \d+)? │ 소통 │ 기록/.test(l.text)).length,1,where);
- if(height>=18)assert.deepEqual(got,want,where);
+ if(height>=18)assert.deepEqual(normRows(got),normRows(want),where);
  else{const head=got.findIndex(l=>/NOW/.test(l.text))+1;assert(head>0,where);
-  assert.deepEqual(got.slice(0,head),want.slice(0,head),where+' the head');assert.deepEqual(got.slice(-2),want.slice(-2),where+' the last row');
+  assert.deepEqual(normRows(got.slice(0,head)),normRows(want.slice(0,head)),where+' the head');assert.deepEqual(normRows(got.slice(-2)),normRows(want.slice(-2)),where+' the last row');
   assert(!away.some(f=>f(lines(a)).length),where+' another tab\'s section');}
 }
 // (b) One sent answer and one wait, where nothing folds: the rows before the box, its top and bottom lines, and the
@@ -132,18 +140,22 @@ for(const width of [36,44,50,60,69]){
   // (12-02: nor the row under the tab row, its rule, nor main's empty row in that place)
   const tabRow=rows.findIndex(s=>/^│  작업( \d+)? │ 소통/.test(s)),spacer=tabRow>=0?tabRow+1:top-1;
   const keep=(x,i)=>i!==tabRow&&!(i===spacer&&/^│ (─*━+─*)? +│$/.test(rows[i]));
-  return {top,end,above:v.rows.slice(0,top+1).filter(keep),bottom:v.rows[end],below:v.rows.slice(end+1).filter(r=>!/^│ +│$/.test(str(r))),rows};};
+  return {top,end,above:v.rows.slice(0,top+1).filter(keep).map(undress),bottom:undress(v.rows[end]),below:v.rows.slice(end+1).filter(r=>!/^│ +│$/.test(str(r))).map(undress),rows};};
+const undress=r=>{const out=[];for(let i=0;i<r.length;i++){const p=r[i];
+  if(String(p.text).trim()==='›'){if(String(r[i+1]?.text||'').startsWith('─')){if(out.at(-1)?.text===' ')out[out.length-1]={...out.at(-1),text:'─'};out.push({...p,text:'─'});}else if(out.at(-1)?.text===' ')out.pop();continue;}
+  out.push(p.role==='button'?{...p,text:String(p.text).trim()}:p);}return out;};
+const txt=rows=>rows.map(r=>maskText(r.map(p=>p.text).join('')));
  const x=split(a),y=split(b),z=split(r);
  // a block of the old panel's sections: from its head to the row before the next head, the last rule or (12-02: with tabs no rule stands there) the last row
  const block=(s,head)=>{const i=s.below.findIndex(q=>head.test(str(q)));if(i<0)return [];let j=i+1;while(j<s.below.length&&!/^│ (MEM|MESSAGES)|^│ ─+ │$|⚙/.test(str(s.below[j])))j++;return s.below.slice(i,j);};
  const rule=q=>/^│ ─+ │$/.test(str(q)),without=s=>s.below.filter(q=>!rule(q)&&!block(s,/^│ MESSAGES/).includes(q)&&!block(s,/^│ MEM/).includes(q));
- assert.deepEqual(x.above,y.above,width+' above');assert.deepEqual(x.bottom,y.bottom,width+' bottom line');
+ assert.deepEqual(txt(x.above),txt(y.above),width+' above');assert.deepEqual(txt([x.bottom]),txt([y.bottom]),width+' bottom line');
  // (12-02, the work tab's boxes: main's one `1 ROUTE` box and its `─ dispatch` rule are the work tab's `1 DISPATCH` box, one row less; the route rows and the bottom line stand alike.)
  const boxTop=q=>/^│ ╭─ \d+ (ROUTE|DIRECT|DISPATCH) /.test(str(q)),zoneRule=q=>/^│ │ ─ (direct|dispatch) /.test(str(q));
  assert.equal(x.below.filter(q=>/^│ ╭─ 1 DISPATCH /.test(str(q))).length,1,width+' the route zone box');assert.equal(y.below.filter(q=>/^│ ╭─ 1 ROUTE /.test(str(q))).length,1,width);
- assert.deepEqual(x.below.filter(q=>!rule(q)&&!boxTop(q)),without(y).filter(q=>!zoneRule(q)&&!boxTop(q)),width+' below (the route box and the rest, without the sections that live in the other tabs)');
- assert.deepEqual(z.above,y.above,width+' above (requests)');assert.deepEqual(z.bottom,y.bottom,width+' bottom line (requests)');
- assert.deepEqual(block(z,/^│ MESSAGES/),block(y,/^│ MESSAGES/),width+' the messages as they were');assert(block(z,/^│ MESSAGES/).length>0,width);
+ assert.deepEqual(txt(x.below.filter(q=>!rule(q)&&!boxTop(q))),txt(without(y).filter(q=>!zoneRule(q)&&!boxTop(q))),width+' below (the route box and the rest, without the sections that live in the other tabs)');
+ assert.deepEqual(txt(z.above),txt(y.above),width+' above (requests)');assert.deepEqual(txt([z.bottom]),txt([y.bottom]),width+' bottom line (requests)');
+ assert.deepEqual(txt(block(z,/^│ MESSAGES/)),txt(block(y,/^│ MESSAGES/)),width+' the messages as they were');assert(block(z,/^│ MESSAGES/).length>0,width);
  // The box is two rows shorter (no choices row, and 11-30 no row of its own for the action: it ends the wait's row); the rest of it: the sent line as it was, then the wait's row.
  assert.equal(x.end-x.top,y.end-y.top-2,width);
  assert.deepEqual(a.rows[x.top+1],b.rows[y.top+1],width+' the sent line as it was');

@@ -71,9 +71,11 @@ class DirectRoutePanelTests(unittest.TestCase):
         self.assertEqual((row["state"], row["outcome"], row["shape"]), ("done", "success", "direct"))
         label = ""
         self.assertEqual([r["id"] for r in shown(panels, label, now=NOW)["routes"]], ["rt-direct"])
-        # The person's next input, or ten minutes, takes it off (the rule every finished route follows).
-        self.assertEqual(shown(panels, label, now=NOW, human_at=NOW - 30)["routes"], [])
-        self.assertEqual(shown(panels, label, now=NOW + 601)["routes"], [])
+        # 12-18: the person's next input never takes it off; its hour does (the rule every
+        # finished route follows).
+        self.assertEqual([r["id"] for r in shown(panels, label, now=NOW, human_at=NOW - 30)["routes"]], ["rt-direct"])
+        self.assertEqual([r["id"] for r in shown(panels, label, now=NOW + 3539)["routes"]], ["rt-direct"])
+        self.assertEqual(shown(panels, label, now=NOW + 3541)["routes"], [])
 
     def test_a_declaration_older_than_this_session_process_is_not_a_standing_route(self):
         # Fleet's open-route rule (route_chain.current_capability): `ts >= session_start - slack`, the start

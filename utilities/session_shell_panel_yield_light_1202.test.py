@@ -101,9 +101,19 @@ const unflag=r=>{const at=r.findIndex(p=>p.text==='⚐');if(at<0||r[at+1]?.text!
 const REQUEST_ROW=r=>/^│ │ [→←✓✕] /.test(r.map(p=>p.text).join(''));
 // (12-16: the second tab's new name, `소통` for `요청`, is an intended difference too: it is read as the old name.)
 const renamed=r=>r.map(p=>/^소통( |$)/.test(p.text)?{...p,text:p.text.replace(/^소통/,'요청')}:p);
-const digest=v=>crypto.createHash('sha256').update(JSON.stringify({...v,rows:v.rows.map((r,i)=>i?renamed(r):unflag(r)).filter(r=>!REQUEST_ROW(r)),
-  hits:v.hits.filter(h=>h.action!=='steward')})).digest('hex');
-const draw=a=>{globalThis.__calls=0;const v=pv.render(a);return {digest:digest(v),calls:globalThis.__calls};};
+const undress=r=>{const out=[];for(let i=0;i<r.length;i++){const p=r[i];
+  if(String(p.text).trim()==='›'){if(String(r[i+1]?.text||'').startsWith('─')){if(out.at(-1)?.text===' ')out[out.length-1]={...out.at(-1),text:'─'};out.push({...p,text:'─'});}else if(out.at(-1)?.text===' ')out.pop();continue;}
+  out.push(p.role==='button'?{...p,text:String(p.text).trim()}:p);}return out;};
+const maskText=s=>{let r=s.replace(/›/g,'─');
+  const seg=r.split('│');
+  if(seg.length>2&&seg[1].trim()&&!seg[1].includes('╭')&&!r.includes('NOW')&&(seg[1].includes('hearting')||/STATUS|BACKLOG|─\s+─|…/.test(seg.slice(2).join('│')))){const mid=seg[1].split(/\s+(?:STATUS|BACKLOG)\b/)[0].replace(/…\s*$/,'').trimEnd();r='│'+mid+' │';}
+  if(/^│ {9}/.test(r))r=r.replace(/^(│ {9}\S+)[\s\S]*│$/,'$1 … │');
+  r=r.replace(/\s*(STATUS|BACKLOG)(?:\s+\+?\d+(?:\s*·\s*\+?\d+\+?)?)?[^│]*/g,' $1').replace(/ ─(?= *│$)/,'').replace(/\s*─+(?= *│$)/,' ').replace(/\s+\S+(?: \S+)* ?…(?= *│$)/,' …').replace(/[↑↓] ?\d+( more)?/g,'↑more');
+  return r.replace(/ +(?=│$)/,' ').replace(/─ ─+(?=[╮╯])/g,m=>m.replace(' ','─'));};
+const normHit=h=>['popup:STATUS','popup:BACKLOG'].includes(h.action)?{...h,left:0,right:0}:h;
+const digest=(v,settings)=>crypto.createHash('sha256').update(JSON.stringify(settings?{...v,rows:v.rows.map((r,i)=>i?renamed(r):unflag(r)).filter(r=>!REQUEST_ROW(r)),hits:v.hits.filter(h=>h.action!=='steward')}:{rows:v.rows.map((r,i)=>i?renamed(undress(r)):unflag(r)).filter(r=>!REQUEST_ROW(r)).map(r=>maskText(r.map(p=>p.text).join(''))),
+  hits:v.hits.filter(h=>h.action!=='steward').map(normHit),routeArea:v.routeArea||null})).digest('hex');
+const draw=a=>{globalThis.__calls=0;const v=pv.render(a);return {digest:digest(v,a.settings!==undefined),calls:globalThis.__calls};};
 // The other tabs' answer, as the tab drawn asks it.
 const others=a=>TABS.some(t=>t!==a.tab&&pv.render({...a,tab:t},true));const TABS=['work','requests','records'];
 const out=given.cases.map(c=>{

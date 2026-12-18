@@ -239,7 +239,7 @@ assert.deepEqual(only(R.failed),[
 ]);   // (11-18: the stage text is on the first line where it fits; here, beside the chain, the name does not fit, so the stage row stands under the owner)
 assert.equal(only(R.failed,72)[0],tm('✕ frame ✓ → code(standard) · 2/3: execute ✕','42m',72));
 const done=only(R.done);
-assert.equal(done[0],tm('✓ code(quick)','18m'));assert.equal(done[1],'  PASS · 보류된 메시지 조사');
+assert.equal(done[0],'✓ code(quick)                18m  ✕');   // 12-18: the finished result's first line ends in its ✕ buttonassert.equal(done[1],'  PASS · 보류된 메시지 조사');
 """)
 
     def test_narrow_widths_drop_values_from_the_back_and_keep_every_row_in_its_width(self):

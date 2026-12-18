@@ -55,7 +55,7 @@ const draw=(routes,reqs,width,height,o)=>plain(render(routes,reqs,width,height,o
 const zoneTop=/^│ ╭─ (?:\d+ )?(?:ROUTE|DIRECT|DISPATCH) /;
 const box=rows=>{const out=[];let i=rows.findIndex(s=>zoneTop.test(s));
   for(;i>=0&&i<rows.length;i++){const s=rows[i];
-    if(zoneTop.test(s))out.push(s.replace(/^│ ╭─ /,'╭─ ').replace(/ ─+ .*$/,''));
+    if(zoneTop.test(s))out.push(s.replace(/^│ ╭─ /,'╭─ ').replace(/ ─+.*$/,''));
     else if(/^│ ╰/.test(s)){out.push('╰');if(!zoneTop.test(rows[i+1]||''))break;}
     else out.push(s.replace(/^│ │ ?/,'').replace(/ ?│ │$/,'').replace(/\s+$/,''));}
   return out;};
@@ -100,7 +100,7 @@ const work=render([direct,dispatch],requests,44,60),wr=plain(work);
 assert(!wr.some(s=>/\[6c\]|\[c2\]|받은 요청의 제목|보낸 요청의 제목|REQUEST|─ (direct|dispatch|request) ─/.test(s)),wr.join('\n'));
 assert(!work.hits.some(h=>/^(?:tab:requests|popup:MESSAGES)$/.test(h.action)&&wr[h.row].startsWith('│ │')),JSON.stringify(work.hits));
 // The requests tab holds them in one box: the one this session has to answer stands first (11-30).
-const own=draw([direct,dispatch],requests,44,60,{tab:'requests'}),at=own.findIndex(s=>/^│ ╭─ 2 REQUESTS ─+ ›─╮ │$/.test(s));
+const own=draw([direct,dispatch],requests,44,60,{tab:'requests'}),at=own.findIndex(s=>/^│ ╭─ 2 REQUESTS ─+╮ │$/.test(s));
 assert(at>0,own.join('\n'));assert(/^│ │ ← \[6c\]/.test(own[at+1])&&own.findIndex(s=>/^│ │ → \[c2\]/.test(s))>at+1,own.join('\n'));
 // The session rows are the same under `worker_box: none` apart from the box: the stage row and the `↳` indent come back.
 const none=box(draw([direct,dispatch],requests,44,60,{configuration:{worker_box:'none'}}));
@@ -114,7 +114,7 @@ assert.deepEqual(none.slice(none.indexOf(hb('dispatch',1))+1,none.lastIndexOf('�
  '        route 기록에 갈래 칸을…  12m',
 ],none.join('\n'));
 // Each title counts its zone's routes alone: no request is in a title, and none is a tab of it.
-assert(draw([direct,dispatch],requests,44,60).filter(s=>/^│ ╭─/.test(s)).every(s=>/╭─ 1 (DIRECT|DISPATCH) ─+ ›─╮/.test(s)&&!/REQUEST/.test(s)));
+assert(draw([direct,dispatch],requests,44,60).filter(s=>/^│ ╭─/.test(s)).every(s=>/╭─ 1 (DIRECT|DISPATCH) ─+╮/.test(s)&&!/REQUEST/.test(s)));
 // The routes' order: direct first, then dispatch, whatever order they came in; a route with no recorded zone stands in `dispatch`.
 const mixed=box(draw([dispatch,direct,bare],requests,44,80));
 assert.deepEqual(heads(mixed),[hb('direct',1),hb('dispatch',2)]);
@@ -133,7 +133,7 @@ assert.deepEqual(heads(disp).map(zoneOf),['dispatch']);
 // Requests and no route: no box in the work tab (a request is no route); the requests tab's box is `REQUESTS`, no tab text of a route.
 const reqs=draw([],requests,44,60);
 assert(!reqs.some(s=>/^│ ╭─/.test(s)),reqs.join('\n'));
-assert(draw([],requests,44,60,{tab:'requests'}).some(s=>/╭─ 2 REQUESTS ─+ ›─╮/.test(s)));
+assert(draw([],requests,44,60,{tab:'requests'}).some(s=>/╭─ 2 REQUESTS ─+╮/.test(s)));
 assert(!reqs.some(s=>/PEER REQUEST|REQUEST/.test(s)));
 const none=draw([],[],44,60);
 assert(!none.some(s=>/ROUTE|DIRECT|DISPATCH|─ (direct|dispatch|request) ─/.test(s)),none.join('\n'));   // the empty form it was
@@ -176,10 +176,10 @@ const long={...direct,title:'Intent: 패널 DIRECT 칸의 일 설명 줄이 점 
 const done={...direct,kind:'done',state:'done',outcome:'success',outcome_key:'lvl_g'};
 assert.deepEqual(box(draw([direct],[],36,60)),[hb('direct',1),'● code                    2m','  README 넷째 줄 고침','╰']);
 assert.deepEqual(box(draw([long],[],36,60)),[hb('direct',1),'● code                    2m','  Intent: 패널 DIRECT 칸의','  일 설명 줄이 점 하나로만…','╰']);
-assert.deepEqual(box(draw([done],[],36,60)),[hb('direct',1),'⠸ code                    2m','  success · README 넷째 줄','  고침','╰']);
+assert.deepEqual(box(draw([done],[],36,60)),[hb('direct',1),'⠸ code                2m  ✕','  success · README 넷째 줄','  고침','╰']);
 assert.deepEqual(box(draw([direct],[],32,60)),[hb('direct',1),'● code                2m','  README 넷째 줄 고침','╰']);
 assert.deepEqual(box(draw([long],[],32,60)),[hb('direct',1),'● code                2m','  Intent: 패널 DIRECT','  칸의 일 설명 줄이 점…','╰']);
-assert.deepEqual(box(draw([done],[],32,60)),[hb('direct',1),'⠸ code                2m','  success · README 넷째','  줄 고침','╰']);
+assert.deepEqual(box(draw([done],[],32,60)),[hb('direct',1),'⠸ code            2m  ✕','  success · README 넷째','  줄 고침','╰']);
 """)
 
     def test_short_of_rows_content_rows_go_first_and_a_zone_keeps_its_rule_while_one_of_its_rows_shows(self):
@@ -283,7 +283,7 @@ for(const side of [true,false])for(const width of [36,44,60])for(const [label,o,
     for(const p of line){assert.equal(p.foreground,hue[zone],at+' '+zone+' '+k);assert.equal(p.dim,true,at+' '+zone+' '+k);
      if(ground!==undefined)assert.equal(p.background,ground,at);}}
    const top=v.rows[a],run=lineOf(top);
-   assert.equal(run.length,2,at);assert.equal(top.find(p=>p.text==='╭').role,'zone-rule',at);   // the run after the name and the `─` before the corner
+   assert.equal(run.length,1,at);assert.equal(top.find(p=>p.text==='╭').role,'zone-rule',at);   // the run after the name (12-18: no `›` part after it)
    const name=top.find(p=>p.text===zone.toUpperCase());
    assert.equal(name.role,'zone',at);assert.notEqual(name.dim,true,at);   // the name stays brighter than its line
    // (as the rule's name did, the lit hue on every face and shade)
